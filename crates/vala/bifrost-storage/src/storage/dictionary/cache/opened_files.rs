@@ -850,7 +850,11 @@ impl FrontCodedFingerprintsStore {
     pub fn census(&self) -> (u64, usize, usize) {
         let state = lock_fingerprint_store(&self.state);
         let count = |kind| state.entries.keys().filter(|(_, k)| *k == kind).count();
-        (state.next_flight, count(FingerprintSlotKind::Runs), count(FingerprintSlotKind::Fp128))
+        (
+            state.next_flight,
+            count(FingerprintSlotKind::Runs),
+            count(FingerprintSlotKind::Fp128),
+        )
     }
 
     /// Returns any resident fingerprint table slot's entry, for borrower
@@ -960,9 +964,7 @@ impl FrontCodedFingerprintsStore {
         self.front_coded_profile.record_hit();
         self.fingerprint_profile.record_hit();
         #[cfg(any(test, feature = "test-support"))]
-        crate::storage::dictionary::diagnostics::record_warm_resident_reuse(
-            entry.table_identity(),
-        );
+        crate::storage::dictionary::diagnostics::record_warm_resident_reuse(entry.table_identity());
         Some(entry)
     }
 
@@ -1217,25 +1219,6 @@ impl FrontCodedFingerprintsStore {
             .values()
             .filter(|slot| slot.fp128().is_some())
             .count()
-    }
-
-    /// Returns `(table_identity, active_external_borrowers)` for every resident
-    /// fingerprint table currently cached, where `active_external_borrowers`
-    /// excludes the cache's own `Arc` reference.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn resident_identities(&self) -> Vec<(usize, usize)> {
-        lock_fingerprint_store(&self.state)
-            .entries
-            .values()
-            .filter_map(ResidentFingerprintSlot::fp128)
-            .map(|entry| {
-                (
-                    entry.table_identity(),
-                    Arc::strong_count(entry).saturating_sub(1),
-                )
-            })
-            .collect()
     }
 }
 

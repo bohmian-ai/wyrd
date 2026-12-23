@@ -66,11 +66,9 @@ pub(crate) struct OpenPartitionWriter {
 pub(crate) struct StreamingSealer {
     /// Bounded channel carrying memory-reserved batches into the sealer thread.
     pub(crate) tx: std::sync::mpsc::SyncSender<ReservedBatch>,
-    /// Latest `writer.estimated_size()` published by the sealer thread.
+    /// Latest `writer.estimated_size()` published by the sealer thread, zero
+    /// until it finishes writing its first batch.
     pub(crate) estimated_bytes: Arc<AtomicU64>,
-    /// Uncompressed bytes currently queued in `tx` ahead of the sealer thread's
-    /// first `estimated_size()` update.
-    pub(crate) queued_bytes: Arc<AtomicU64>,
     /// Join handle for the background sealer thread.
     pub(crate) handle: std::thread::JoinHandle<SealerOutcome>,
 }
@@ -315,8 +313,6 @@ pub(crate) fn spawn_streaming_sealer(
     let (tx, rx) = std::sync::mpsc::sync_channel::<ReservedBatch>(SEALER_CHANNEL_CAPACITY);
     let estimated_bytes = Arc::new(AtomicU64::new(0));
     let est_writer = Arc::clone(&estimated_bytes);
-    let queued_bytes = Arc::new(AtomicU64::new(0));
-    let queued_writer = Arc::clone(&queued_bytes);
     let handle = std::thread::Builder::new()
         .name(format!("bifrost-sealer-{ordinal}"))
         .spawn(move || {
@@ -347,8 +343,6 @@ pub(crate) fn spawn_streaming_sealer(
                     return Err(BulkIngestError::ShuttingDown);
                 }
                 let batch_rows = u64::try_from(reserved.batch.num_rows()).unwrap_or(u64::MAX);
-                let batch_bytes =
-                    u64::try_from(reserved.batch.get_array_memory_size()).unwrap_or(u64::MAX);
                 open_writer.writer.write(&reserved.batch).map_err(|error| {
                     BulkIngestError::Internal {
                         detail: format!("Vortex encode failed for {}: {error}", params.table_fqn),
@@ -357,7 +351,6 @@ pub(crate) fn spawn_streaming_sealer(
                 drop(reserved);
                 open_writer.rows = open_writer.rows.saturating_add(batch_rows);
                 est_writer.store(open_writer.writer.estimated_size(), Ordering::Release);
-                queued_writer.fetch_sub(batch_bytes, Ordering::AcqRel);
             }
             if params.cancel.is_cancelled() {
                 return Err(BulkIngestError::ShuttingDown);
@@ -373,7 +366,6 @@ pub(crate) fn spawn_streaming_sealer(
         Ok(Ok(())) => Ok(StreamingSealer {
             tx,
             estimated_bytes,
-            queued_bytes,
             handle,
         }),
         Ok(Err(error)) => {
@@ -444,7 +436,6 @@ pub(crate) fn spawn_unsorted_part_worker(
 
             let slice_rows = roll_slice_rows(roll_target_bytes);
             let mut open_writer: Option<(u32, OpenPartitionWriter)> = None;
-            let mut written_uncompressed: u64 = 0;
             let mut results = Vec::new();
 
             while remaining.batch.num_rows() > 0 {
@@ -475,8 +466,6 @@ pub(crate) fn spawn_unsorted_part_worker(
                 };
 
                 let chunk_rows = u64::try_from(chunk.batch.num_rows()).unwrap_or(u64::MAX);
-                let chunk_bytes =
-                    u64::try_from(chunk.batch.get_array_memory_size()).unwrap_or(u64::MAX);
                 entry
                     .writer
                     .write(&chunk.batch)
@@ -485,12 +474,9 @@ pub(crate) fn spawn_unsorted_part_worker(
                     })?;
                 drop(chunk);
                 entry.rows = entry.rows.saturating_add(chunk_rows);
-                written_uncompressed = written_uncompressed.saturating_add(chunk_bytes);
 
-                let est = entry.writer.estimated_size();
-                let effective = if est > 0 { est } else { written_uncompressed };
                 if rest.is_some()
-                    && effective >= roll_target_bytes
+                    && entry.writer.estimated_size() >= roll_target_bytes
                     && let Some((ordinal, writer)) = open_writer.take()
                 {
                     if worker_cancel.load(Ordering::Acquire) || params.cancel.is_cancelled() {
@@ -499,7 +485,6 @@ pub(crate) fn spawn_unsorted_part_worker(
                     let (data_file, file_size) =
                         seal_partition_writer(&params, &partition, writer)?;
                     results.push((partition.clone(), ordinal, data_file, file_size));
-                    written_uncompressed = 0;
                 }
 
                 match rest {
@@ -610,7 +595,6 @@ pub(crate) fn open_partition_writer(
             row_block_size: Some(BULK_ROW_BLOCK_SIZE),
             compression_preset: None,
             parallel_encode,
-            shared_onpair_parsers: None,
             two_layer_compact: true,
         },
         params.effective_cpu,

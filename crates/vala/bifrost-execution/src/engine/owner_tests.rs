@@ -21,6 +21,12 @@ use crate::fused::test_support::count_thread_allocations;
 use crate::resources::memory::TrackedReservation;
 use crate::storage::dictionary::key::KeyHash;
 
+/// Keeps the one group with the highest count, read from output slot 0.
+const TOP_ONE: ResultForm = ResultForm::CountTopK {
+    k: 1,
+    count_slot: 0,
+};
+
 /// Heap allocations for one [`OwnerRegion::try_open`] (`2`) and one
 /// spill-backed [`OwnerFold`] `T1CancelRegistration` (`2`).
 const REGION_ALLOCS: usize = 2;
@@ -1472,7 +1478,6 @@ fn extrema_validity_and_distinct_topk_parity() {
         SlotKind::MinF64,
         SlotKind::MaxF64,
         SlotKind::MaxCode,
-        SlotKind::BitAnd,
     ] {
         assert!(RecordDesc::try_new(1, 1, &[kind], None, false).is_err());
     }
@@ -1709,17 +1714,17 @@ fn round2_spill_flush_failure_propagates_and_settles_zero() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Builds a dense two-round distinct [`OwnerPlan`] carrying three `SumI128`
+/// Builds a dense two-round distinct [`OwnerPlan`] carrying three `AvgF64`
 /// riders over `[0, span)` and the requested output `result` form.
-fn dense_sum3_i128_plan(span: u32, result: ResultForm) -> OwnerPlan {
-    let riders = [SlotKind::SumI128, SlotKind::SumI128, SlotKind::SumI128];
+fn dense_avg3_plan(span: u32, result: ResultForm) -> OwnerPlan {
+    let riders = [SlotKind::AvgF64, SlotKind::AvgF64, SlotKind::AvgF64];
     let pair = RecordDesc::try_new(2, 1, &riders, None, false).expect("p");
     let acc_slots = [
         SlotKind::Count,
         SlotKind::Count,
-        SlotKind::SumI128,
-        SlotKind::SumI128,
-        SlotKind::SumI128,
+        SlotKind::AvgF64,
+        SlotKind::AvgF64,
+        SlotKind::AvgF64,
     ];
     let acc = RecordDesc::try_new(1, 1, &acc_slots, Some(0), false).expect("a");
     let distinct = DistinctDesc {
@@ -1753,12 +1758,13 @@ fn dense_sum3_i128_plan(span: u32, result: ResultForm) -> OwnerPlan {
 fn build_dense_14k_input() -> InMemoryPartitionInput {
     let mut input = InMemoryPartitionInput::new(9);
     let mut blk = Vec::with_capacity(14_100 * 9);
+    let three = 3.0_f64.to_bits();
     for g in 0..14_000_u64 {
-        blk.extend_from_slice(&[g, 1, 3, 0, 0, 0, 0, 0, 1]);
+        blk.extend_from_slice(&[g, 1, three, 1, 0, 0, 0, 0, 1]);
     }
     for g in 0..8_u64 {
         for a in 0..(10 - g) {
-            blk.extend_from_slice(&[g, 100 + a, 3, 0, 0, 0, 0, 0, 1]);
+            blk.extend_from_slice(&[g, 100 + a, three, 1, 0, 0, 0, 0, 1]);
         }
     }
     input.push_block(0, blk);
@@ -1775,7 +1781,7 @@ fn run_dense_14k_overflow(
     result: ResultForm,
     tag: &'static str,
 ) -> (OwnedOutput, PreallocatedSpill) {
-    let plan = dense_sum3_i128_plan(14_000, result);
+    let plan = dense_avg3_plan(14_000, result);
     let mut r2_spill = PreallocatedSpill::try_new(16, 9, 2_048, pool, tag).expect("prealloc");
     let spill_bytes = r2_spill.reserved_bytes();
     let res = TrackedReservation::new(tag, pool);
@@ -1824,7 +1830,8 @@ fn dense_round2_overflow_flushes_and_folds_through_round2() {
     for i in 0..8_usize {
         let cnt = 11 - u64::try_from(i).expect("i");
         let off = base + i * 9;
-        assert_eq!(out_topk.words()[off..off + 4], [i as u64, 1, cnt, cnt * 3]);
+        let sum = (f64::from(u32::try_from(cnt).expect("count")) * 3.0).to_bits();
+        assert_eq!(out_topk.words()[off..off + 5], [i as u64, 1, cnt, sum, cnt]);
     }
     drop(out_topk);
     drop(r2_topk);
@@ -1838,7 +1845,8 @@ fn dense_round2_overflow_flushes_and_folds_through_round2() {
         let g = usize::try_from(rec[0]).expect("g");
         seen[g] += 1;
         let cnt = if g < 8 { 11 - g as u64 } else { 1 };
-        assert_eq!(&rec[1..4], &[1, cnt, cnt * 3]);
+        assert_eq!(rec[1..3], [1, cnt]);
+        assert_eq!((f64::from_bits(rec[3]), rec[4]), (cnt as f64 * 3.0, cnt));
     }
     assert!(seen.iter().all(|&c| c == 1));
     drop(out_runs);
@@ -1879,10 +1887,7 @@ fn count_topk_signed_ties_and_heap_k1_and_larger_k() {
         vec![(-10, 5), (-2, 5), (-1, 5), (0, 5)]
     );
     plan.group_key = GroupKeyKind::UnsignedInt;
-    plan.result = ResultForm::CountTopK {
-        k: 1,
-        count_slot: 0,
-    };
+    plan.result = TOP_ONE;
     let r =
         OwnerRegion::try_open(TrackedReservation::new("u", &pool), 256 << 10, &plan).expect("r");
     let mut f = OwnerFold::try_open(plan, r, CancellationToken::new()).expect("f");
@@ -2190,10 +2195,10 @@ fn count_topk_float64_ties_including_neg_zero_and_finite() {
 }
 
 /// Verifies mixed composite keys (`SignedI64` nullable, `UnsignedU64` non-null,
-/// `Float64` nullable, `Fingerprint128` nullable) across `CountTopK`, `KeyTopK`,
+/// `Float64` nullable, `Fingerprint128` nullable) through `CountTopK`,
 /// and `OwnerPlan::validate` negative bounds.
 #[test]
-fn count_and_key_topk_mixed_composite_keys_through_heap_and_sort() {
+fn count_topk_mixed_composite_keys_through_heap_and_sort() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
     let desc = RecordDesc::try_new(6, 6, &[SlotKind::Count], Some(0), false).expect("d");
     let comps = [
@@ -2246,21 +2251,17 @@ fn count_and_key_topk_mixed_composite_keys_through_heap_and_sort() {
                 k: 4,
                 count_slot: 0,
             },
-            cmp.clone(),
+            cmp,
         ),
         7,
-        rows.clone(),
+        rows,
         &pool,
     );
     assert_eq!(got_count, vec![r_hi_cnt, r_neg, r_u1, r_fp_lo]);
 
-    let got_key =
-        run_ordinary_topk_rows(mk_plan(ResultForm::KeyTopK { k: 3 }, cmp), 7, rows, &pool);
-    assert_eq!(got_key, vec![r_neg, r_u1, r_fp_lo]);
-
     assert!(KeyTieCmp::try_composite(&comps, None).is_err());
     let bad_fw = mk_plan(
-        ResultForm::KeyTopK { k: 1 },
+        TOP_ONE,
         KeyTieCmp::try_composite(&comps, Some(6)).expect("cmp"),
     );
     assert!(bad_fw.validate().is_err());
@@ -2314,7 +2315,7 @@ fn validate_key_cmp_rejects_malformed_descriptors_before_open() {
         ),
     ];
     for (label, kw, gk, cmp) in cases {
-        let plan = build_ordinary_topk_plan(kw, gk, ResultForm::KeyTopK { k: 1 }, cmp);
+        let plan = build_ordinary_topk_plan(kw, gk, TOP_ONE, cmp);
         assert!(
             matches!(plan.validate(), Err(DataFusionError::Plan(_))),
             "{label}"
@@ -2331,7 +2332,7 @@ fn validate_key_cmp_rejects_malformed_descriptors_before_open() {
     let exact_64 = build_ordinary_topk_plan(
         65,
         GroupKeyKind::Composite,
-        ResultForm::KeyTopK { k: 1 },
+        TOP_ONE,
         KeyTieCmp::uniform(KeyWordOrder::SignedI64, Some(64)),
     );
     assert!(exact_64.validate().is_ok());
@@ -2357,20 +2358,11 @@ fn composite_topk_final_component_determines_winner() {
         None,
     )
     .expect("cmp");
-    for form in [
-        ResultForm::CountTopK {
-            k: 1,
-            count_slot: 0,
-        },
-        ResultForm::KeyTopK { k: 1 },
-    ] {
-        let plan = build_ordinary_topk_plan(2, GroupKeyKind::Composite, form, cmp.clone());
+    let form = TOP_ONE;
+    let plan = build_ordinary_topk_plan(2, GroupKeyKind::Composite, form, cmp);
+    for rows in [vec![7, 9, 5, 7, 1, 5], vec![7, 1, 5, 7, 9, 5]] {
         assert_eq!(
-            run_ordinary_topk_rows(plan.clone(), 3, vec![7, 9, 5, 7, 1, 5], &pool),
-            vec![vec![7, 1, 5]]
-        );
-        assert_eq!(
-            run_ordinary_topk_rows(plan, 3, vec![7, 1, 5, 7, 9, 5], &pool),
+            run_ordinary_topk_rows(plan.clone(), 3, rows, &pool),
             vec![vec![7, 1, 5]]
         );
     }
@@ -2383,14 +2375,7 @@ fn composite_topk_final_component_determines_winner() {
 #[test]
 fn validate_key_cmp_rejects_omitted_odd_width_fingerprint() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
-    for form in [
-        ResultForm::KeyTopK { k: 1 },
-        ResultForm::CountTopK {
-            k: 1,
-            count_slot: 0,
-        },
-        ResultForm::Runs,
-    ] {
+    for form in [TOP_ONE, ResultForm::Runs] {
         let mut plan = build_ordinary_topk_plan(
             3,
             GroupKeyKind::Bytes,
@@ -2414,12 +2399,12 @@ fn validate_key_cmp_rejects_omitted_odd_width_fingerprint() {
 fn poisoned_region_dense_domain_miss_replays_through_round2_spill() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
     let mut input = build_dense_14k_input();
-    input.push_block(1, vec![20_000, 1, 3, 0, 0, 0, 0, 0, 1]);
+    input.push_block(1, vec![20_000, 1, 3.0_f64.to_bits(), 1, 0, 0, 0, 0, 1]);
     let schedule = [0, 1].map(|partition| PartitionEntry {
         partition,
         input: &input,
     });
-    let plan = dense_sum3_i128_plan(14_000, ResultForm::Runs);
+    let plan = dense_avg3_plan(14_000, ResultForm::Runs);
     let mut region =
         OwnerRegion::try_open(TrackedReservation::new("pd", &pool), 4_200_000, &plan).expect("o");
     region.split().table.fill(u64::MAX);
@@ -2440,7 +2425,8 @@ fn poisoned_region_dense_domain_miss_replays_through_round2_spill() {
     let mut seen = std::collections::BTreeSet::new();
     for rec in decoded {
         let cnt = if rec[0] < 8 { 11 - rec[0] } else { 1 };
-        assert_eq!(&rec[1..4], &[1, cnt, cnt * 3]);
+        assert_eq!(rec[1..3], [1, cnt]);
+        assert_eq!((f64::from_bits(rec[3]), rec[4]), (cnt as f64 * 3.0, cnt));
         assert!(seen.insert(rec[0]));
     }
     assert!(seen.contains(&20_000));

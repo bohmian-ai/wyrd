@@ -807,7 +807,11 @@ fn sortedness_owner_for_decoded_view(
             ptr: Arc::as_ptr(entry) as usize,
             weak: Arc::downgrade(entry),
         }),
-        Some(RetainedFlatDict::CachedNullable(_) | RetainedFlatDict::UncachedNullable(_)) => None,
+        Some(
+            RetainedFlatDict::CachedNullable(_)
+            | RetainedFlatDict::Column(_)
+            | RetainedFlatDict::UncachedNullable(_),
+        ) => None,
         None => {
             if let Some(digest) = decoded_view.cache_key_digest() {
                 Some(SortednessOwnerHandle::CacheDigest(digest))
@@ -1441,7 +1445,7 @@ fn decode_dict_ids(
     ids.resize(len, NULL_DICT_ID);
     let all_valid = matches!(codes_validity, Mask::AllTrue(_));
     let mut out_of_range = None;
-    crate::vortex_engine::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
+    crate::vortex_scan::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
         if !all_valid && !codes_validity.value(offset + r) {
             return;
         }
@@ -1546,7 +1550,7 @@ fn count_dict_heads(
     let mut out_of_range = None;
     #[cfg(test)]
     let mut visits = 0_usize;
-    crate::vortex_engine::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
+    crate::vortex_scan::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
         #[cfg(test)]
         {
             visits += 1;
@@ -1888,7 +1892,7 @@ impl Phase1SegmentIngestor<'_> {
             .flatten()
             .map(|table| (table.part_for(dict.key()), table));
         let mut local_cut = cut.as_ref().map_or(seed, |(p, t)| t.current_cut(*p).min(seed));
-        crate::vortex_engine::vector::visit_dict_codes(codes, offset, rows.seg.len, self.ctx, |r, code| {
+        crate::vortex_scan::vector::visit_dict_codes(codes, offset, rows.seg.len, self.ctx, |r, code| {
             if !rows.is_selected(r) {
                 return;
             }

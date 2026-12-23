@@ -265,7 +265,7 @@ impl FrontLightWorkerState<'_> {
     ///
     /// Propagates Vortex peel/slice errors or leaf consumption errors.
     fn consume_vortex_chunk(&mut self, chunk: &vortex::array::ArrayRef) -> DataFusionResult<()> {
-        use crate::vortex_engine::vector::{peel_chunked_and_slice, slice_validity};
+        use crate::vortex_scan::vector::{peel_chunked_and_slice, slice_validity};
         use vortex::array::arrays::StructArray;
         use vortex::array::arrays::struct_::StructArrayExt as _;
         use vortex::array::validity::Validity;
@@ -320,7 +320,7 @@ impl FrontLightWorkerState<'_> {
         base_anc: &vortex::array::validity::Validity,
     ) -> DataFusionResult<()> {
         use crate::engine::front_light::MAX_LIGHT_KEYS;
-        use crate::vortex_engine::vector::slice_validity;
+        use crate::vortex_scan::vector::slice_validity;
         use vortex::array::validity::Validity;
 
         let nkeys = spans_per_key.len();

@@ -322,14 +322,14 @@ async fn r3_cancel_build_dict_agg_plan(
     )
     .expect("base scan");
     let raw = df_ctx
-        .sql("SELECT cat, COUNT(*) FROM t GROUP BY cat")
+        .sql("SELECT cat, COUNT(*), SUM(val) FROM t GROUP BY cat")
         .await
         .expect("sql")
         .create_physical_plan()
         .await
         .expect("plan");
     let swapped = swap_leaf_scans_with_projection(raw, &schema, &base_scan);
-    bifrost_execution::fused::fuse_vortex_engine_plans_for_test(swapped)
+    bifrost_execution::fused::fuse_vortex_plans(swapped)
 }
 
 impl R3CancelTestHarness {
@@ -1069,7 +1069,7 @@ impl R3CancelTestHarness {
 
         let dict_misses_before = self.file_cache.stats()[2].misses;
         let dict_builds_before = self.file_cache.dict_hot_path_stats().flat_dict_builds;
-        let dict_fallbacks_before = self.file_cache.dict_hot_path_stats().legacy_dict_fallbacks;
+        let dict_fallbacks_before = self.file_cache.dict_hot_path_stats().dict_fallbacks;
         d_cancelled.cancel_and_expect_err("flat_dicts").await;
         assert_eq!(
             self.file_cache.stats()[2].misses,
@@ -1082,7 +1082,7 @@ impl R3CancelTestHarness {
             "cancelled dict waiter must not start a duplicate FlatDict build while leader is held"
         );
         assert_eq!(
-            self.file_cache.dict_hot_path_stats().legacy_dict_fallbacks,
+            self.file_cache.dict_hot_path_stats().dict_fallbacks,
             dict_fallbacks_before,
             "cancelled dict waiter must not fall back to default decode while leader is held"
         );

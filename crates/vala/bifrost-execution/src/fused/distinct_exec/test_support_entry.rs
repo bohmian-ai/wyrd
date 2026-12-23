@@ -8,7 +8,6 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 
 use crate::fused::top_k_scan::{merge_worker_iter_into_global_heap, try_drain_sorted_in_batches};
-use crate::hash_partition::SubSplitFilter;
 use crate::resources::memory::{REGION_MIN, TrackedReservation};
 
 /// Number of `i64` values per 4 KiB page-aligned backing block (`512 × 8 = 4,096 B`).
@@ -37,8 +36,6 @@ pub struct TopKMultiRunMergeObservation {
     pub max_drain_batch_rows: usize,
     /// Number of independent worker runs consumed.
     pub runs_consumed: usize,
-    /// Observed subdivision fan-out from walking [`SubSplitFilter`] children.
-    pub subdivision: usize,
     /// Merged sorted values across all runs, retained under `merged_res`.
     merged: Vec<i64>,
     /// Governed memory reservation keeping `merged` charged until this
@@ -63,7 +60,6 @@ impl std::fmt::Debug for TopKMultiRunMergeObservation {
             .field("drain_batches", &self.drain_batches)
             .field("max_drain_batch_rows", &self.max_drain_batch_rows)
             .field("runs_consumed", &self.runs_consumed)
-            .field("subdivision", &self.subdivision)
             .field("merged_len", &self.merged.len())
             .field("reserved_bytes", &self.merged_res.reserved())
             .finish()
@@ -194,20 +190,12 @@ pub fn observe_top_k_multi_run_merge_with_shape(
         Ok(())
     })?;
 
-    let mut subdivision = 0usize;
-    let mut cur = Some(SubSplitFilter::root(5).refine_child(0));
-    while let Some(child) = cur {
-        subdivision = subdivision.saturating_add(1);
-        cur = child.next_after_subtree();
-    }
-
     Ok(TopKMultiRunMergeObservation {
         align_bytes: min_observed_align,
         drain_rows,
         drain_batches,
         max_drain_batch_rows,
         runs_consumed,
-        subdivision,
         merged,
         merged_res: global_res,
     })
@@ -298,7 +286,6 @@ mod multi_run_merge_tests {
         assert_eq!(full.max_drain_batch_rows, TOP_K_DRAIN_BATCH_ROWS);
         assert_eq!(full.merged().len(), 8_192);
         assert_eq!(full.align_bytes, 4_096);
-        assert_eq!(full.subdivision, 8);
         for (idx, &val) in full.merged().iter().enumerate() {
             let expected = i64::try_from(idx).expect("idx fits i64") * 3 - 5_000;
             assert_eq!(val, expected, "mismatch at merged index {idx}");

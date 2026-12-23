@@ -624,6 +624,8 @@ fn canonical_work_contribution_round_trips_losslessly_through_work_diagnostics()
             decoded_values: Some(1024),
             decompressed_bytes: Some(65536),
             fallback_rows: None,
+            preparation_refusals: Some(0),
+            scalar_packed_executions: Some(0),
         },
         dictionary: DictionaryProfile {
             evaluated_entries: Some(128),
@@ -631,6 +633,7 @@ fn canonical_work_contribution_round_trips_losslessly_through_work_diagnostics()
             materialized_bytes: Some(2048),
             code_lookups: Some(512),
             reconstructions: None,
+            length_builds: Some(1),
         },
         payload: PayloadProfile {
             requested_rows: Some(100),
@@ -638,6 +641,7 @@ fn canonical_work_contribution_round_trips_losslessly_through_work_diagnostics()
             materialized_bytes: Some(9000),
             winners: Some(10),
             gather_batches: Some(0),
+            payload_reads: Some(2),
         },
         spill: SpillProfile {
             events: Some(0),
@@ -671,6 +675,8 @@ fn canonical_work_contribution_round_trips_losslessly_through_work_diagnostics()
             declined_granules: Some(0),
             answered_rows: Some(8192),
             residual_scanned_rows: None,
+            zone_reads: Some(4),
+            surviving_granules: Some(12),
         },
         conditions: ConditionsProfile {
             known_none: Some(1),
@@ -685,6 +691,12 @@ fn canonical_work_contribution_round_trips_losslessly_through_work_diagnostics()
             emitted_rows: Some(100),
             active_workers: Some(4),
             useful_overlap: Some(0),
+            ordered_claims: Some(6),
+            emitted_pairs: Some(120),
+            emitted_pair_bytes: Some(1920),
+            pool_growths: Some(1),
+            copied_bytes: Some(0),
+            owner_splits: Some(0),
         },
         caches,
     };
@@ -812,4 +824,527 @@ fn canonical_work_contribution_round_trips_losslessly_through_work_diagnostics()
             .iter()
             .any(|(name, value)| name == "arrow.rows" && *value == Some(4096))
     );
+}
+
+#[test]
+fn cold_per_query_parses_and_rejects_single_pid_profiler_or_load_only() {
+    let parse = |items: &[&str]| {
+        let args: Vec<String> = items.iter().map(|s| (*s).to_owned()).collect();
+        ClickBenchRunner::parse_args(&args, Path::new("."))
+    };
+
+    assert_eq!(
+        parse(&[]).expect("official default").config.cold_isolation,
+        ColdRunIsolation::PerQueryRestart
+    );
+    assert_eq!(
+        parse(&["--shared-server"])
+            .expect("explicit shared-server")
+            .config
+            .cold_isolation,
+        ColdRunIsolation::SharedServer
+    );
+    assert_eq!(
+        parse(&["--diagnostics"])
+            .expect("diagnostics default")
+            .config
+            .cold_isolation,
+        ColdRunIsolation::SharedServer
+    );
+    assert_eq!(
+        parse(&["--cold-per-query"])
+            .expect("default+cold")
+            .config
+            .cold_isolation,
+        ColdRunIsolation::PerQueryRestart
+    );
+    assert_eq!(
+        parse(&["--cold-per-query", "--diagnostics"])
+            .expect("diagnostics+cold")
+            .config
+            .cold_isolation,
+        ColdRunIsolation::PerQueryRestart
+    );
+    assert!(parse(&["--cold-per-query", "--shared-server"]).is_err());
+    assert!(parse(&["--cold-per-query", "--profile", "cpu"]).is_err());
+    assert!(parse(&["--cold-per-query", "--profile", "heap"]).is_err());
+    assert!(parse(&["--cold-per-query", "--allocations"]).is_err());
+    assert!(parse(&["--cold-per-query", "--hardware"]).is_err());
+    assert!(parse(&["--cold-per-query", "--load-only", "--keep-state", "/tmp/x"]).is_err());
+    assert!(parse(&["--load-only", "--keep-state", "/tmp/x"]).is_ok());
+}
+
+/// Recursively sums `spill_count` across all nodes in a `DataFusion` physical plan.
+fn sum_spill_count(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> usize {
+    let own = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    own + plan
+        .children()
+        .into_iter()
+        .map(sum_spill_count)
+        .sum::<usize>()
+}
+
+/// Verifies the bounded `DataFusion` verifier:
+/// 1. Executes a wide grouping/sorting query under a tight spill-capable pool.
+/// 2. Rejects any missing captured repetition (never silently skips `None` or
+///    short `run_rows`).
+/// 3. Rejects value mismatches naming both query ID and 1-based run index.
+#[tokio::test]
+async fn bounded_verifier_spills_and_rejects_missing_or_mismatched_runs() {
+    use arrow::array::Int32Array;
+    use parquet::arrow::ArrowWriter;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spill_dir = dir.path().join("spill");
+    fs::create_dir_all(&spill_dir).expect("spill dir");
+    let pq_path = dir.path().join("hits_mini.parquet");
+
+    let n = 4_096_usize;
+    let raw_schema = Arc::new(Schema::new(vec![
+        Field::new("EventDate", DataType::UInt16, false),
+        Field::new("UserID", DataType::Int64, false),
+        Field::new("AdvEngineID", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&raw_schema),
+        vec![
+            Arc::new(UInt16Array::from(
+                (0..n)
+                    .map(|i| 15_888 + u16::try_from(i % 29).expect("u16"))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                (0..n)
+                    .map(|i| i64::try_from(i).expect("i64"))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                (0..n)
+                    .map(|i| i32::try_from(i % 7).expect("i32"))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("batch");
+    let file = File::create(&pq_path).expect("create parquet");
+    let mut writer = ArrowWriter::try_new(file, raw_schema, None).expect("parquet writer");
+    writer.write(&batch).expect("write batch");
+    writer.close().expect("close parquet");
+
+    // 1. Tight 4 MiB spill-capable verifier executes Q0 (`SELECT COUNT(*) FROM hits`)
+    //    and a bounded sort/group query without OOM.
+    let ctx = report::build_bounded_verifier_context(4 * 1024 * 1024, 2, Some(&spill_dir))
+        .expect("bounded verifier ctx");
+    let (budget_bytes, budget_parts) =
+        report::verifier_resource_budget(16, 32 * 1024 * 1024 * 1024);
+    assert_eq!(budget_bytes, 6 * 1024 * 1024 * 1024);
+    assert_eq!(budget_parts, 4);
+
+    let ok_rows = vec![vec![n.to_string()]];
+    let ok_timing = QueryTiming {
+        query_id: 0,
+        sql: "SELECT COUNT(*) FROM hits;".to_owned(),
+        run_secs: vec![Some(0.01), Some(0.01), Some(0.01)],
+        run_trace_ids: vec![None; 3],
+        run_cancelled: vec![false; 3],
+        run_errors: vec![None; 3],
+        rows: Some(1),
+        sample_col_names: Some(vec!["count(*)".to_owned()]),
+        run_rows: vec![
+            Some(ok_rows.clone()),
+            Some(ok_rows.clone()),
+            Some(ok_rows.clone()),
+        ],
+        error: None,
+        rss: None,
+    };
+    let verified = report::verify_timings_against_datafusion(
+        &ctx,
+        std::slice::from_ref(&pq_path),
+        std::slice::from_ref(&ok_timing),
+        &[0],
+        3,
+    )
+    .await
+    .expect("valid 3-run verification passes");
+    assert_eq!(verified, 3);
+
+    // 2. Missing expected query ID must fail qualification.
+    let ctx_missing_q =
+        report::build_bounded_verifier_context(4 * 1024 * 1024, 2, Some(&spill_dir)).expect("ctx");
+    let missing_q_err = report::verify_timings_against_datafusion(
+        &ctx_missing_q,
+        std::slice::from_ref(&pq_path),
+        std::slice::from_ref(&ok_timing),
+        &[0, 1],
+        3,
+    )
+    .await
+    .expect_err("missing expected query must fail");
+    assert!(
+        missing_q_err.contains("missing"),
+        "expected missing query message: {missing_q_err}"
+    );
+
+    // 3. Duplicate query ID must fail qualification.
+    let ctx_dup_q =
+        report::build_bounded_verifier_context(4 * 1024 * 1024, 2, Some(&spill_dir)).expect("ctx");
+    let dup_q_err = report::verify_timings_against_datafusion(
+        &ctx_dup_q,
+        std::slice::from_ref(&pq_path),
+        &[ok_timing.clone(), ok_timing.clone()],
+        &[0],
+        3,
+    )
+    .await
+    .expect_err("duplicate query must fail");
+    assert!(
+        dup_q_err.contains("duplicate"),
+        "expected duplicate query message: {dup_q_err}"
+    );
+
+    // 4. Missing repetition (None in slot 2) must fail qualification.
+    let mut missing_timing = ok_timing.clone();
+    missing_timing.run_rows[1] = None;
+    let ctx_missing =
+        report::build_bounded_verifier_context(4 * 1024 * 1024, 2, Some(&spill_dir)).expect("ctx");
+    let missing_err = report::verify_timings_against_datafusion(
+        &ctx_missing,
+        std::slice::from_ref(&pq_path),
+        &[missing_timing],
+        &[0],
+        3,
+    )
+    .await
+    .expect_err("missing repetition must fail");
+    assert!(
+        missing_err.contains("Q0") && missing_err.contains("run 2"),
+        "expected Q0 run 2 in error: {missing_err}"
+    );
+
+    // 5. Value mismatch on run 3 must fail naming Q0 and run 3.
+    let mut bad_timing = ok_timing;
+    bad_timing.run_rows[2] = Some(vec![vec!["999999".to_owned()]]);
+    let ctx_bad =
+        report::build_bounded_verifier_context(4 * 1024 * 1024, 2, Some(&spill_dir)).expect("ctx");
+    let bad_err = report::verify_timings_against_datafusion(
+        &ctx_bad,
+        std::slice::from_ref(&pq_path),
+        &[bad_timing],
+        &[0],
+        3,
+    )
+    .await
+    .expect_err("value mismatch must fail");
+    assert!(
+        bad_err.contains("Q0") && bad_err.contains("run 3"),
+        "expected Q0 run 3 in error: {bad_err}"
+    );
+
+    // 6. Prove real spilling occurs under a tight 512 KiB FairSpillPool on a
+    //    high-cardinality sort/aggregation plan by inspecting `spill_count`.
+    let tight_ctx =
+        report::build_bounded_verifier_context(512 * 1024, 1, Some(&spill_dir)).expect("tight");
+    tight_ctx
+        .register_parquet(
+            "hits_spill",
+            pq_path.to_string_lossy().as_ref(),
+            datafusion::prelude::ParquetReadOptions::default(),
+        )
+        .await
+        .expect("register spill parquet");
+    let spill_plan = tight_ctx
+        .sql(
+            r#"SELECT a."UserID" * 10000 + b."UserID" AS k, COUNT(*) FROM hits_spill a CROSS JOIN (SELECT "UserID" FROM hits_spill LIMIT 32) b GROUP BY 1 ORDER BY 1"#,
+        )
+        .await
+        .expect("plan spill query")
+        .create_physical_plan()
+        .await
+        .expect("physical spill plan");
+    let spill_batches =
+        datafusion::physical_plan::collect(Arc::clone(&spill_plan), tight_ctx.task_ctx())
+            .await
+            .expect("exec spill query");
+    let total_rows: usize = spill_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, n * 32);
+    assert!(
+        sum_spill_count(&spill_plan) > 0,
+        "tight bounded verifier context must actually spill to disk (spill_count == 0)"
+    );
+}
+
+/// Verifies Q31 and Q32 end-to-end through `verify_timings_against_datafusion`
+/// against real Parquet input containing one `WatchID` paired with 50 distinct
+/// `ClientIP`s, mixed frequencies (`c = 3`, `c = 2`, tied `c = 1`), and rows
+/// with empty vs non-empty `SearchPhrase`:
+/// - confirms `fetch_watch_id_group_reference` bounds cardinality strictly to
+///   captured `(WatchID, ClientIP)` pairs rather than all `ClientIP`s sharing a
+///   `WatchID`;
+/// - accepts valid alternate tied `c = 1` winners on both Q31 and Q32;
+/// - rejects swapped intact groups (ordering alone), fabricated keys, duplicate
+///   keys, wrong aggregates, mismatched row counts, and empty-`SearchPhrase`
+///   rows injected into Q31.
+#[tokio::test]
+async fn q31_q32_watch_id_verifier_validates_tied_groups_without_boundary_pool_oom() {
+    use arrow::array::{Int32Array, StringArray};
+    use parquet::arrow::ArrowWriter;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spill_dir = dir.path().join("spill");
+    fs::create_dir_all(&spill_dir).expect("spill dir");
+    let pq_path = dir.path().join("hits_q31_q32.parquet");
+
+    let mut watch_ids = Vec::new();
+    let mut client_ips = Vec::new();
+    let mut is_refresh = Vec::new();
+    let mut res_width = Vec::new();
+    let mut search_phrase = Vec::new();
+    let mut push_row = |wid: i64, cip: i32, refr: i32, rw: i32, sp: &str| {
+        watch_ids.push(wid);
+        client_ips.push(cip);
+        is_refresh.push(refr);
+        res_width.push(rw);
+        search_phrase.push(sp.to_owned());
+    };
+
+    // High-frequency non-boundary groups (non-empty SearchPhrase -> in both Q31 and Q32):
+    // (10, 1): c = 3, sum(IsRefresh) = 1, avg(ResolutionWidth) = 1600.0
+    push_row(10, 1, 1, 1200, "alpha");
+    push_row(10, 1, 0, 1600, "alpha");
+    push_row(10, 1, 0, 2000, "alpha");
+    // (20, 2): c = 2, sum(IsRefresh) = 1, avg(ResolutionWidth) = 1400.0
+    push_row(20, 2, 1, 1200, "beta");
+    push_row(20, 2, 0, 1600, "beta");
+    // Group with EMPTY SearchPhrase (c = 4 in Q32, MUST be excluded in Q31!):
+    for _ in 0..4 {
+        push_row(5, 5, 0, 1024, "");
+    }
+    // Singleton EMPTY SearchPhrase group (c = 1, sum = 0, avg = 1024.0): injecting
+    // this exact group into Q31's c = 1 tie slot MUST fail ONLY because of Q31's
+    // `SearchPhrase <> ''` filter (removing the filter would falsely pass it).
+    push_row(6, 6, 0, 1024, "");
+    // Single WatchID = 999 paired with 50 distinct ClientIPs (1..=50), all c = 1
+    // with non-empty SearchPhrase. Filtering only by WatchID would return 50 groups;
+    // pair-filtering must return strictly <= captured pairs.
+    for cip in 1..=50_i32 {
+        push_row(999, cip, cip % 2, 1000 + cip * 10, "gamma");
+    }
+
+    let row_count = watch_ids.len();
+    let raw_schema = Arc::new(Schema::new(vec![
+        Field::new("EventDate", DataType::UInt16, false),
+        Field::new("WatchID", DataType::Int64, false),
+        Field::new("ClientIP", DataType::Int32, false),
+        Field::new("IsRefresh", DataType::Int32, false),
+        Field::new("ResolutionWidth", DataType::Int32, false),
+        Field::new("SearchPhrase", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&raw_schema),
+        vec![
+            Arc::new(UInt16Array::from(vec![15_888_u16; row_count])),
+            Arc::new(Int64Array::from(watch_ids)),
+            Arc::new(Int32Array::from(client_ips)),
+            Arc::new(Int32Array::from(is_refresh)),
+            Arc::new(Int32Array::from(res_width)),
+            Arc::new(StringArray::from(search_phrase)),
+        ],
+    )
+    .expect("batch");
+    let file = File::create(&pq_path).expect("create parquet");
+    let mut writer = ArrowWriter::try_new(file, raw_schema, None).expect("parquet writer");
+    writer.write(&batch).expect("write batch");
+    writer.close().expect("close parquet");
+
+    let q31_sql = r#"SELECT "WatchID", "ClientIP", COUNT(*) AS c, SUM("IsRefresh"), AVG("ResolutionWidth") FROM hits WHERE "SearchPhrase" <> '' GROUP BY "WatchID", "ClientIP" ORDER BY c DESC LIMIT 10;"#;
+    let q32_sql = r#"SELECT "WatchID", "ClientIP", COUNT(*) AS c, SUM("IsRefresh"), AVG("ResolutionWidth") FROM hits GROUP BY "WatchID", "ClientIP" ORDER BY c DESC LIMIT 10;"#;
+
+    let make_row = |wid: i64, cip: i32, c: i64, sum_r: i64, avg_w: f64| -> Vec<String> {
+        vec![
+            wid.to_string(),
+            cip.to_string(),
+            c.to_string(),
+            sum_r.to_string(),
+            format!("{avg_w:.1}"),
+        ]
+    };
+    let tied_row = |cip: i32| -> Vec<String> {
+        make_row(999, cip, 1, i64::from(cip % 2), f64::from(1000 + cip * 10))
+    };
+
+    // Valid Q31: (10,1) c=3, (20,2) c=2, plus 8 alternate tied (999, 41..=48) c=1 groups.
+    let mut valid_q31 = vec![make_row(10, 1, 3, 1, 1600.0), make_row(20, 2, 2, 1, 1400.0)];
+    for cip in 41..=48 {
+        valid_q31.push(tied_row(cip));
+    }
+    // Valid Q32: (5,5) c=4 (empty SearchPhrase included), (10,1) c=3, (20,2) c=2, plus 7 tied.
+    let mut valid_q32 = vec![
+        make_row(5, 5, 4, 0, 1024.0),
+        make_row(10, 1, 3, 1, 1600.0),
+        make_row(20, 2, 2, 1, 1400.0),
+    ];
+    for cip in 31..=37 {
+        valid_q32.push(tied_row(cip));
+    }
+
+    let make_timing = |qid: usize, sql: &str, rows: Vec<Vec<String>>| QueryTiming {
+        query_id: qid,
+        sql: sql.to_owned(),
+        run_secs: vec![Some(0.01)],
+        run_trace_ids: vec![None],
+        run_cancelled: vec![false],
+        run_errors: vec![None],
+        rows: Some(rows.len()),
+        sample_col_names: Some(vec![
+            "WatchID".to_owned(),
+            "ClientIP".to_owned(),
+            "c".to_owned(),
+            "sum(hits.IsRefresh)".to_owned(),
+            "avg(hits.ResolutionWidth)".to_owned(),
+        ]),
+        run_rows: vec![Some(rows)],
+        error: None,
+        rss: None,
+    };
+
+    // 1. Direct cardinality check: pair-filtered reference query returns strictly 10
+    //    groups (not all 50 ClientIPs sharing WatchID = 999!).
+    let ref_ctx =
+        report::build_bounded_verifier_context(8 * 1024 * 1024, 2, Some(&spill_dir)).expect("ctx");
+    ref_ctx
+        .register_parquet(
+            "hits",
+            pq_path.to_string_lossy().as_ref(),
+            datafusion::prelude::ParquetReadOptions::default(),
+        )
+        .await
+        .expect("register parquet");
+    let ref_map = report::fetch_watch_id_group_reference(&ref_ctx, 31, &[(0, &valid_q31)], 10)
+        .await
+        .expect("reference query succeeds");
+    assert_eq!(
+        ref_map.len(),
+        10,
+        "reference map must be bounded strictly to the 10 captured (WatchID, ClientIP) pairs, not all 50 ClientIPs of WatchID 999"
+    );
+
+    // 2. End-to-end verification through `verify_timings_against_datafusion` passes
+    //    for both Q31 and Q32 with alternate tied winners.
+    let ok_ctx =
+        report::build_bounded_verifier_context(8 * 1024 * 1024, 2, Some(&spill_dir)).expect("ctx");
+    let ok_timings = vec![
+        make_timing(31, q31_sql, valid_q31.clone()),
+        make_timing(32, q32_sql, valid_q32.clone()),
+    ];
+    let verified = report::verify_timings_against_datafusion(
+        &ok_ctx,
+        std::slice::from_ref(&pq_path),
+        &ok_timings,
+        &[31, 32],
+        1,
+    )
+    .await
+    .expect("valid Q31 and Q32 tied winners must pass end-to-end verification");
+    assert_eq!(verified, 2);
+
+    // Helper to assert an altered timing fails end-to-end verification.
+    let assert_rejected =
+        |qid: usize, sql: &'static str, rows: Vec<Vec<String>>, label: &'static str| {
+            let pq = pq_path.clone();
+            let spill = spill_dir.clone();
+            async move {
+                let ctx = report::build_bounded_verifier_context(8 * 1024 * 1024, 2, Some(&spill))
+                    .expect("ctx");
+                let timing = make_timing(qid, sql, rows);
+                assert!(
+                    report::verify_timings_against_datafusion(&ctx, &[pq], &[timing], &[qid], 1)
+                        .await
+                        .is_err(),
+                    "expected rejection for {label}"
+                );
+            }
+        };
+
+    // 3. Swapped intact valid groups (c=2 before c=3) -> rejects on ordering alone.
+    let mut swapped = valid_q31.clone();
+    swapped.swap(0, 1);
+    assert_rejected(31, q31_sql, swapped, "swapped intact groups out of order").await;
+
+    // 4. Singleton empty-SearchPhrase group (6,6) with exact c=1 aggregates injected
+    //    into Q31's c=1 tie slot -> fails ONLY because Q31's reference query filters
+    //    `SearchPhrase <> ''`.
+    let mut empty_sp_in_q31 = valid_q31.clone();
+    empty_sp_in_q31[9] = make_row(6, 6, 1, 0, 1024.0);
+    assert_rejected(
+        31,
+        q31_sql,
+        empty_sp_in_q31,
+        "singleton empty SearchPhrase row in Q31",
+    )
+    .await;
+
+    // 5. Duplicate (WatchID, ClientIP) key -> rejected.
+    let mut dup_key = valid_q32.clone();
+    dup_key[9] = dup_key[8].clone();
+    assert_rejected(32, q32_sql, dup_key, "duplicate (WatchID, ClientIP)").await;
+
+    // 6. Fabricated (WatchID, ClientIP) key -> rejected.
+    let mut fab_key = valid_q32.clone();
+    fab_key[9] = make_row(999, 9999, 1, 0, 1000.0);
+    assert_rejected(32, q32_sql, fab_key, "fabricated (WatchID, ClientIP)").await;
+
+    // 7. Wrong aggregate value -> rejected.
+    let mut bad_agg = valid_q32.clone();
+    bad_agg[3][4] = "9999.0".to_owned();
+    assert_rejected(32, q32_sql, bad_agg, "wrong AVG aggregate").await;
+
+    // 8. Short captured row count with matching outer `timing.rows = Some(10)` so
+    //    `fetch_watch_id_group_reference`'s own row-count guard executes and rejects.
+    let mut short_rows = valid_q32.clone();
+    short_rows.pop();
+    {
+        let ctx = report::build_bounded_verifier_context(8 * 1024 * 1024, 2, Some(&spill_dir))
+            .expect("ctx");
+        let mut timing = make_timing(32, q32_sql, short_rows);
+        timing.rows = Some(10);
+        let err = report::verify_timings_against_datafusion(
+            &ctx,
+            std::slice::from_ref(&pq_path),
+            &[timing],
+            &[32],
+            1,
+        )
+        .await
+        .expect_err("short captured rows must fail inside fetch_watch_id_group_reference");
+        assert_eq!(
+            err,
+            "verification mismatch on Q32 run 1: Bifrost returned 9 rows, DataFusion returned 10 rows",
+            "short-row error must come from fetch_watch_id_group_reference"
+        );
+    }
+
+    // 9. Malformed column count (4 columns instead of 5) with `timing.rows = Some(10)`
+    //    must be rejected inside `fetch_watch_id_group_reference` before building SQL.
+    let mut bad_cols = valid_q32;
+    bad_cols[9].pop();
+    {
+        let ctx = report::build_bounded_verifier_context(8 * 1024 * 1024, 2, Some(&spill_dir))
+            .expect("ctx");
+        let mut timing = make_timing(32, q32_sql, bad_cols);
+        timing.rows = Some(10);
+        let err = report::verify_timings_against_datafusion(
+            &ctx,
+            std::slice::from_ref(&pq_path),
+            &[timing],
+            &[32],
+            1,
+        )
+        .await
+        .expect_err("malformed column count must fail inside fetch_watch_id_group_reference");
+        assert_eq!(
+            err, "verification mismatch on Q32 run 1 row 9: expected 5 columns, got 4",
+            "malformed-column error must come from fetch_watch_id_group_reference"
+        );
+    }
 }

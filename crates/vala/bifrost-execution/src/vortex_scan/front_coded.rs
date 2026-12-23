@@ -42,10 +42,49 @@ const ONPAIR_DECOMPRESS_PADDING: usize = vortex_onpair::MAX_TOKEN_SIZE;
 struct OnPairStagingPlan {
     /// Exact sum of `uncompressed_lengths` (decoded front-coded payload bytes).
     decoded_payload_bytes: usize,
-    /// Exact pre-decode staging reservation (`decoded_payload_bytes` +
+    /// Pre-decode staging reservation (`decoded_payload_bytes` +
     /// [`ONPAIR_DECOMPRESS_PADDING`] + `u32` offsets + transient materialized
-    /// lengths buffer when `uncompressed_lengths` is encoded).
+    /// lengths buffer when `uncompressed_lengths` is encoded +
+    /// [`onpair_decode_scratch_bytes`]).
     pre_decode_bytes: usize,
+}
+
+/// Bounds what decoding `payload` bytes of `onpair` allocates besides its
+/// output: the token ids and token offsets when they are stored encoded, and
+/// the token table the decoder expands to one [`vortex_onpair::MAX_TOKEN_SIZE`]
+/// row and one length byte per token.
+///
+/// The decoder expands the table only for at least as many token ids as there
+/// are tokens, and every id decodes to at least one byte, so a smaller payload
+/// needs no table.
+pub(crate) fn onpair_decode_scratch_bytes(
+    onpair: vortex::array::ArrayView<'_, vortex_onpair::OnPair>,
+    payload: usize,
+) -> usize {
+    use vortex::array::arrays::Primitive;
+    use vortex_onpair::OnPairArraySlotsExt as _;
+
+    let ids = onpair.codes().len().min(payload);
+    let id_bytes = if onpair.codes().is::<Primitive>() {
+        0
+    } else {
+        ids.saturating_mul(size_of::<u16>())
+    };
+    let offsets = onpair.dict_offsets().len();
+    let offset_bytes = if onpair.dict_offsets().is::<Primitive>() {
+        0
+    } else {
+        offsets.saturating_mul(size_of::<u32>())
+    };
+    let tokens = offsets.saturating_sub(1);
+    let table_bytes = if ids < tokens {
+        0
+    } else {
+        tokens.saturating_mul(vortex_onpair::MAX_TOKEN_SIZE + 1)
+    };
+    id_bytes
+        .saturating_add(offset_bytes)
+        .saturating_add(table_bytes)
 }
 
 /// Returns the uncompressed heap byte footprint required to materialize
@@ -116,7 +155,8 @@ fn compute_onpair_staging_plan(
     let pre_decode_bytes = decoded_payload_bytes
         .saturating_add(ONPAIR_DECOMPRESS_PADDING)
         .saturating_add(offsets_bytes)
-        .saturating_add(transient_lengths_bytes);
+        .saturating_add(transient_lengths_bytes)
+        .saturating_add(onpair_decode_scratch_bytes(onpair, decoded_payload_bytes));
     Ok(OnPairStagingPlan {
         decoded_payload_bytes,
         pre_decode_bytes,
@@ -157,8 +197,8 @@ fn open_entry_source(
 }
 
 /// Charges `charge` for decoding entries `rows` of encoded front-coded
-/// `values` before any decode allocates: the exact payload of `OnPair` or FSST
-/// rows ([`vortex_array_decode_payload_bound`](crate::vortex_engine::key_layout::vortex_array_decode_payload_bound)),
+/// `values` before any decode allocates: the payload bound of compressed
+/// rows ([`vortex_array_decode_payload_bound`](crate::vortex_scan::vector::arrow::vortex_array_decode_payload_bound)),
 /// else the whole array's encoded size, plus one 16-byte view and one
 /// validity bit per row.
 ///
@@ -173,7 +213,7 @@ fn charge_entry_decode(
     exec_ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<()> {
     let len = rows.len();
-    let payload = crate::vortex_engine::key_layout::vortex_array_decode_payload_bound(
+    let payload = crate::vortex_scan::vector::arrow::vortex_array_decode_payload_bound(
         values, rows, charge, exec_ctx,
     )?
     .unwrap_or_else(|| usize::try_from(values.nbytes()).unwrap_or(usize::MAX));
@@ -374,14 +414,14 @@ impl DeferredFrontCoded {
             .get_opt::<VortexFrontCodedCacheSession>()
             .map(|var| Arc::clone(&var.0))?;
         let (backing, start) = Self::backing(values)?;
-        let (key, is_mapped) = fc.resolve_key_mapped(extract_segment_identity_from_array(&backing)?);
-        (is_mapped && fc.attempt.is_hash_only_col(key.col_id) && fc.is_hash_only_front_coded_key(&key))
-            .then(|| Self {
-                values: backing,
-                start,
-                len: values.len(),
-                key,
-            })
+        let identity = extract_segment_identity_from_array(&backing)?;
+        let key = fc.lookup_hash_only_front_coded_key(&identity)?;
+        fc.attempt.is_hash_only_col(key.col_id).then(|| Self {
+            values: backing,
+            start,
+            len: values.len(),
+            key,
+        })
     }
 
     /// Peels `Shared` wrappers and lazy `Slice`s off `values`, returning the
@@ -752,7 +792,7 @@ fn estimate_front_coded_expanded_payload_bytes(
 /// separating recoverable overflow fallbacks from actual corrupt streams.
 enum FrontCodedDecodeErr {
     /// Dictionary cannot use the flat path (`u32` offset overflow);
-    /// fall back to legacy `VarBinView` decoding.
+    /// fall back to generic `VarBinView` decoding.
     FallbackToDefault,
     /// Corrupt or unreadable front-coded Vortex stream error.
     Vortex(vortex::error::VortexError),

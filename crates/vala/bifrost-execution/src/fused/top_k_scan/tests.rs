@@ -1179,7 +1179,7 @@ async fn phase1_row_filter_admits_plain_column_conversion_peak() {
             )),
             schema: Arc::clone(&schema),
             seg_col: 0,
-            verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+            verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(&pool),
         };
         let lane = filter
             .resolve_lane(&dict_seg, &mut ctx, &CancellationToken::new(), None)
@@ -1255,7 +1255,7 @@ async fn phase1_row_filter_admits_onpair_dictionary_lengths_before_execution() {
             )),
             schema: Arc::clone(&schema),
             seg_col: 0,
-            verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+            verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(&pool),
         };
         let lane = filter
             .resolve_lane(&seg, &mut ctx, &CancellationToken::new(), None)
@@ -1319,8 +1319,8 @@ fn onpair_with_pco_lengths(entries: &[String], ctx: &mut ExecutionCtx) -> Vortex
 /// Q23 `LIKE` over an `OnPair` column whose lengths are `Pco`-encoded keeps
 /// the staged lengths charged while the payload decodes, for both the
 /// dictionary judge and the plain-column filter: a pool that fits the views,
-/// validity, and payload but not the lengths as well refuses the payload
-/// with views and lengths held and leaks nothing, and an ample pool selects
+/// validity, and payload but not the lengths and token table as well refuses
+/// the payload with those held and leaks nothing, and an ample pool selects
 /// exactly and settles to zero.
 ///
 /// # Panics
@@ -1338,8 +1338,15 @@ async fn phase1_row_filter_holds_encoded_onpair_lengths_through_decode() {
     let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
     let values = onpair_with_pco_lengths(&entries, &mut ctx);
     let n = entries.len();
-    let (slots, staged) = (n * 16 + n.div_ceil(8), n * 4 + n.div_ceil(8));
-    let payload = entries.iter().map(String::len).sum::<usize>() + vortex_onpair::MAX_TOKEN_SIZE;
+    let text: usize = entries.iter().map(String::len).sum();
+    let table = crate::vortex_scan::onpair_decode_scratch_bytes(
+        values
+            .as_opt::<vortex_onpair::OnPair>()
+            .expect("onpair values"),
+        text,
+    );
+    let (slots, staged) = (n * 16 + n.div_ceil(8), n * 4 + n.div_ceil(8) + table);
+    let payload = text + vortex_onpair::MAX_TOKEN_SIZE;
     let dict = make_code_segment(&values, &[Some(0), Some(1), None, Some(2)]);
     let column = VortexColumn::OnPair {
         array: values,
@@ -1368,7 +1375,7 @@ async fn phase1_row_filter_holds_encoded_onpair_lengths_through_decode() {
             )),
             schema: Arc::clone(&schema),
             seg_col: 0,
-            verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+            verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(&pool),
         };
         let mut selected = Vec::new();
         let rows = filter.select_rows(&plain, None, &mut selected, &mut ctx, None);
@@ -2407,7 +2414,7 @@ async fn row_filter_lane_stays_charged_through_cache_refusal_and_releases() {
             )),
             schema: Arc::clone(&schema),
             seg_col: 0,
-            verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+            verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(&pool),
         };
         let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
         let cancel = CancellationToken::new();

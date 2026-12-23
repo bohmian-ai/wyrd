@@ -413,9 +413,84 @@ impl LocalServer {
     /// outlives its grace, or the new one cannot spawn, exits, or never
     /// becomes ready.
     pub async fn restart(&mut self, binary: &Path, env: &[(&str, &str)]) -> Result<()> {
+        self.restart_after(binary, env, |_, _| Ok(())).await
+    }
+
+    /// Terminates the running server process, invokes `between` with the
+    /// durable storage directory and server working directory (where
+    /// `.wyrd/bifrost` WAL/local state lives) while zero server processes hold
+    /// file descriptors or memory mappings, and launches `binary` again.
+    ///
+    /// Used by ClickBench's official true-cold query cycle (`stop -> flush OS
+    /// page cache -> start`) so kernel page eviction runs after the server
+    /// process has exited.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the old process fails to stop, `between` fails,
+    /// or the new process cannot spawn or become ready.
+    pub async fn restart_after<F>(
+        &mut self,
+        binary: &Path,
+        env: &[(&str, &str)],
+        between: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Path, &Path) -> std::result::Result<(), String>,
+    {
         self.terminate().await?;
-        let storage_url = format!("file://{}", self.storage_dir().display());
+        let storage_dir = self.storage_dir();
+        let workdir = self.root.path().to_path_buf();
+        between(&storage_dir, &workdir)?;
+        let storage_url = format!("file://{}", storage_dir.display());
         self.launch(binary, &storage_url, env).await
+    }
+
+    /// Stops the server, invokes `between(&storage_dir, &workdir)` while zero
+    /// server processes exist, spawns `binary` WITHOUT waiting for `/readyz`,
+    /// and returns the [`Instant`] recorded immediately before `spawn` (strictly
+    /// after shutdown and cache eviction) so callers can mirror upstream
+    /// ClickBench's `startup_time` formula.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the old process fails to stop, `between` fails,
+    /// or the new process cannot be spawned.
+    pub async fn respawn_unready_after<F>(
+        &mut self,
+        binary: &Path,
+        env: &[(&str, &str)],
+        between: F,
+    ) -> Result<Instant>
+    where
+        F: FnOnce(&Path, &Path) -> std::result::Result<(), String>,
+    {
+        self.terminate().await?;
+        let storage_dir = self.storage_dir();
+        let workdir = self.root.path().to_path_buf();
+        between(&storage_dir, &workdir)?;
+        let storage_url = format!("file://{}", storage_dir.display());
+        let spawned_at = Instant::now();
+        self.spawn_process(binary, &storage_url, env)?;
+        Ok(spawned_at)
+    }
+
+    /// Returns `Ok(Some(status))` if the child exited early, `Ok(None)` if it
+    /// is still running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if querying process exit status fails.
+    pub fn try_wait_exit(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        Ok(child.try_wait()?)
+    }
+
+    /// The server working directory (containing `server.log` and `.wyrd/`).
+    pub fn workdir(&self) -> &Path {
+        self.root.path()
     }
 
     /// Spawns the serving process with resource limits resolved via
@@ -435,7 +510,7 @@ impl LocalServer {
     ///
     /// Returns an error when the log cannot open or the process cannot
     /// spawn, exits, or never becomes ready.
-    async fn launch(
+    fn spawn_process(
         &mut self,
         binary: &Path,
         storage_url: &str,
@@ -465,6 +540,16 @@ impl LocalServer {
             .stderr(log)
             .spawn()?;
         self.child = Some(child);
+        Ok(())
+    }
+
+    async fn launch(
+        &mut self,
+        binary: &Path,
+        storage_url: &str,
+        env: &[(&str, &str)],
+    ) -> Result<()> {
+        self.spawn_process(binary, storage_url, env)?;
         self.await_ready().await
     }
 
@@ -1341,6 +1426,35 @@ impl Drop for OperatorRun {
             );
         }
     }
+}
+
+/// Resolves the effective `(vcpus, memory_bytes)` pod budget from the exact
+/// same environment contract [`LocalServer::launch`] applies when spawning
+/// `wyrd-server`.
+#[must_use]
+pub fn effective_pod_budget(host: &Host) -> (usize, u64) {
+    let use_native = std::env::var("WYRD_USE_NATIVE_RESOURCES").ok();
+    let cpu_limit = std::env::var("WYRD_CPU_LIMIT").ok();
+    let effective_cpu = std::env::var("WYRD_BIFROST_EFFECTIVE_CPU").ok();
+    let mem_limit = std::env::var("WYRD_MEMORY_LIMIT_BYTES").ok();
+    let process_mem_limit = std::env::var("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES").ok();
+    let (resolved_cpu, resolved_mem) = resolve_resource_limits(
+        use_native.as_deref(),
+        cpu_limit.as_deref(),
+        effective_cpu.as_deref(),
+        mem_limit.as_deref(),
+        process_mem_limit.as_deref(),
+        host.memory_bytes,
+    );
+    let vcpus = resolved_cpu
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(host.cpus);
+    let mem_bytes = resolved_mem
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(host.memory_bytes);
+    (vcpus, mem_bytes)
 }
 
 /// Resolves the `(WYRD_BIFROST_EFFECTIVE_CPU, WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES)`

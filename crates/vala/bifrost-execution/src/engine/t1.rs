@@ -1,5 +1,5 @@
 //! Shared safe-Rust phase-1 table (`T1`), partition block chains, home-eviction
-//! probing, adaptive bypass transitions, and window run-collapse carry.
+//! probing, and adaptive bypass transitions.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -404,7 +404,7 @@ impl T1PhasePlan {
                 step = meta.saturating_add(cap.saturating_mul(2 * rec));
             }
             let cap_end = ((step - 1) & !7).min(hi);
-            // Table, side words, and carry scratch (`pool_off - table_off`)
+            // Table and side words (`pool_off - table_off`)
             // stay fixed across the run, so the pool is the opening less
             // `meta` and those bytes.
             let end = compute_t1_geometry(cap_end, desc, &plan)
@@ -526,8 +526,6 @@ pub(crate) struct T1Plan {
     pub(crate) share_cut_bytes: usize,
     /// Optional explicit hot-table request (used by owner Round-2 shared `T1`).
     pub(crate) table_request_override: Option<usize>,
-    /// Disables reserving `desc.words()` of run-carry scratch inside storage.
-    pub(crate) disable_run_carry: bool,
     /// Pins exact partition bits directly without machine/grant/fit recutting.
     pub(crate) pinned_partition_bits: Option<u8>,
 }
@@ -693,10 +691,6 @@ pub(crate) struct T1Geometry {
     pub(crate) table_off: usize,
     /// Byte offset of `side_words` inside `storage`.
     pub(crate) side_off: usize,
-    /// Byte offset of `carry_words` inside `storage`.
-    pub(crate) carry_off: usize,
-    /// Length of `carry_words` in `u64` words (`0` when run carry is disabled).
-    pub(crate) carry_words: usize,
     /// Byte offset of `pool_words` inside `storage`.
     pub(crate) pool_off: usize,
     /// Initial bypass/reservation mode flags.
@@ -729,12 +723,6 @@ pub(crate) struct T1State {
     pub(crate) win_at: u64,
     /// `evictions` watermark at the start of the current observed-bypass window.
     pub(crate) win_ev: u64,
-    /// Diagnostic count of run-carry key comparisons.
-    pub(crate) run_key_comparisons: u64,
-    /// Diagnostic count of closed runs flushed from carry scratch.
-    pub(crate) run_closes: u64,
-    /// Diagnostic count of straight-path row pushes.
-    pub(crate) straight_pushes: u64,
 }
 
 impl T1State {
@@ -752,9 +740,6 @@ impl T1State {
             flushes: 0,
             win_at: 0,
             win_ev: 0,
-            run_key_comparisons: 0,
-            run_closes: 0,
-            straight_pushes: 0,
         }
     }
 }
@@ -783,12 +768,12 @@ fn block_size_for(pool: usize, parts: usize, rec: usize) -> usize {
 }
 
 /// Computes `T1Geometry` and validates that `limit` holds metadata, table,
-/// side words, optional carry scratch, and at least one pool block.
+/// side words, and at least one pool block.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if `limit` is smaller than
-/// required metadata, table slots, carry scratch, or a single pool block.
+/// required metadata, table slots, side words, or a single pool block.
 fn compute_t1_geometry(
     limit: usize,
     desc: &RecordDesc,
@@ -811,16 +796,9 @@ fn compute_t1_geometry(
     let cap = floor_pow2_usize((slots_budget / rec).max(2));
     let open_cap = (cap / 8).max(2);
     let side = 4 * cap + 4 * open_cap + T1_SIDE_BYTES;
-    let carry_words = if plan.disable_run_carry {
-        0
-    } else {
-        desc.words()
-    };
-    let carry_bytes = carry_words * 8;
     let fixed = cap
         .checked_mul(rec)
         .and_then(|t| t.checked_add(side))
-        .and_then(|t| t.checked_add(carry_bytes))
         .ok_or_else(|| DataFusionError::ResourcesExhausted("T1 fixed bytes overflow".to_owned()))?;
     if fixed.checked_add(2 * rec).is_none_or(|need| need > avail) {
         return Err(DataFusionError::ResourcesExhausted(format!(
@@ -852,8 +830,7 @@ fn compute_t1_geometry(
 
     let table_off = (meta + 4 * reserved_blocks + 7) & !7;
     let side_off = table_off + cap * rec;
-    let carry_off = side_off + side;
-    let pool_off = carry_off + carry_bytes;
+    let pool_off = side_off + side;
     if pool_off + nblocks * block_bytes > limit {
         return Err(DataFusionError::ResourcesExhausted(
             "T1 pool exceeds storage bounds".to_owned(),
@@ -876,8 +853,6 @@ fn compute_t1_geometry(
         reserved_blocks,
         table_off,
         side_off,
-        carry_off,
-        carry_words,
         pool_off,
         flags,
     })
@@ -978,10 +953,9 @@ impl<'a> T1View<'a> {
         let geo = state.geo;
         let meta_len = geo.table_off / 8;
         let table_len = geo.cap * desc.words();
-        let side_len = (geo.carry_off - geo.side_off) / 8;
-        let carry_len = geo.carry_words;
+        let side_len = (geo.pool_off - geo.side_off) / 8;
         let pool_len = geo.nblocks * geo.block_words;
-        let need = meta_len + table_len + side_len + carry_len + pool_len;
+        let need = meta_len + table_len + side_len + pool_len;
         if storage.len() < need {
             return Err(DataFusionError::ResourcesExhausted(
                 "T1 storage slice shorter than saved geometry".to_owned(),
@@ -990,7 +964,6 @@ impl<'a> T1View<'a> {
         let (meta_words, rest) = storage.split_at(meta_len);
         let (table_words, rest) = rest.split_at(table_len);
         let (side_words, rest) = rest.split_at(side_len);
-        let (_, rest) = rest.split_at(carry_len);
         let (pool_words, _) = rest.split_at(pool_len);
         Ok(Self {
             desc,
@@ -1179,7 +1152,7 @@ impl<'a> T1View<'a> {
 }
 
 /// Mutable disjoint view of [`T1`]'s pool chains and block pool used to
-/// flush or append records from `table_words` or `carry_words` without
+/// flush or append records from `table_words` without
 /// intermediate heap allocations.
 pub(super) struct T1PoolRef<'w> {
     pub(super) heads: &'w mut [u64],
@@ -1310,9 +1283,6 @@ pub(crate) struct T1<'a> {
     pub(super) table_words: &'a mut [u64],
     /// Packed `parts_of[cap]` and `opened_list[open_cap]` `u32` words.
     side_words: &'a mut [u64],
-    /// Admitted run-carry scratch (`carry_words` words) inside `storage`.
-    #[cfg(test)]
-    carry_words: &'a mut [u64],
     /// Contiguous block pool (`nblocks * block_words` words).
     pub(super) pool_words: &'a mut [u64],
     hosted: bool,
@@ -1325,12 +1295,6 @@ pub(crate) struct T1<'a> {
     pub(super) flushes: u64,
     win_at: u64,
     win_ev: u64,
-    /// Diagnostic count of run-carry key comparisons.
-    run_key_comparisons: u64,
-    /// Diagnostic count of closed runs flushed from carry scratch.
-    run_closes: u64,
-    /// Diagnostic count of straight-path row pushes.
-    straight_pushes: u64,
     /// Optional deterministic test hook tripping cancellation on the `n`-th
     /// no-flush drain poll (`1`-based).
     #[cfg(test)]
@@ -1359,7 +1323,7 @@ impl<'a> T1<'a> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `storage` is too small
-    /// to hold metadata, table slots, side arrays, carry scratch, and at least
+    /// to hold metadata, table slots, side arrays, and at least
     /// one pool block.
     pub(crate) fn try_open(
         storage: &'a mut [u64],
@@ -1379,7 +1343,7 @@ impl<'a> T1<'a> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `storage` is too small
-    /// to hold metadata, table slots, side arrays, carry scratch, and at least
+    /// to hold metadata, table slots, side arrays, and at least
     /// one pool block.
     pub(super) fn try_open_impl(
         storage: &'a mut [u64],
@@ -1394,10 +1358,6 @@ impl<'a> T1<'a> {
         let mut t = Self::resume(storage, desc, T1State::opened(geo, plan.policy.hosted))?;
         if !already_zeroed && (geo.flags & T1_FLAG_BYPASS) == 0 {
             t.table_words.fill(0);
-        }
-        #[cfg(test)]
-        if !already_zeroed {
-            t.carry_words.fill(0);
         }
         t.init_pool_metadata();
         Ok(t)
@@ -1418,12 +1378,10 @@ impl<'a> T1<'a> {
         let geo = state.geo;
         let meta_words_len = geo.table_off / 8;
         let table_words_len = geo.cap * desc.words();
-        let side_words_len = (geo.carry_off - geo.side_off) / 8;
-        let carry_words_len = geo.carry_words;
+        let side_words_len = (geo.pool_off - geo.side_off) / 8;
         validate_packed_pool(geo.nblocks, geo.block_words)?;
         let pool_words_len = geo.nblocks * geo.block_words;
-        let need =
-            meta_words_len + table_words_len + side_words_len + carry_words_len + pool_words_len;
+        let need = meta_words_len + table_words_len + side_words_len + pool_words_len;
         if storage.len() < need {
             return Err(DataFusionError::ResourcesExhausted(
                 "T1 storage slice shorter than saved geometry".to_owned(),
@@ -1433,9 +1391,6 @@ impl<'a> T1<'a> {
         let (meta_words, rest) = storage.split_at_mut(meta_words_len);
         let (table_words, rest) = rest.split_at_mut(table_words_len);
         let (side_words, rest) = rest.split_at_mut(side_words_len);
-        let (carry_words, rest) = rest.split_at_mut(carry_words_len);
-        #[cfg(not(test))]
-        let _ = carry_words;
         let (pool_words, _) = rest.split_at_mut(pool_words_len);
         Ok(Self {
             desc,
@@ -1443,8 +1398,6 @@ impl<'a> T1<'a> {
             meta_words,
             table_words,
             side_words,
-            #[cfg(test)]
-            carry_words,
             pool_words,
             hosted: state.hosted,
             len: state.len,
@@ -1456,9 +1409,6 @@ impl<'a> T1<'a> {
             flushes: state.flushes,
             win_at: state.win_at,
             win_ev: state.win_ev,
-            run_key_comparisons: state.run_key_comparisons,
-            run_closes: state.run_closes,
-            straight_pushes: state.straight_pushes,
             #[cfg(test)]
             drain_trip_after_polls: None,
             #[cfg(test)]
@@ -1490,9 +1440,6 @@ impl<'a> T1<'a> {
             flushes: self.flushes,
             win_at: self.win_at,
             win_ev: self.win_ev,
-            run_key_comparisons: self.run_key_comparisons,
-            run_closes: self.run_closes,
-            straight_pushes: self.straight_pushes,
         }
     }
 
@@ -2488,6 +2435,12 @@ fn validate_packed_pool(nblocks: usize, block_words: usize) -> DataFusionResult<
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "t1_plan_tests.rs"]
+mod plan_tests;
+#[cfg(test)]
+#[path = "t1_retirement_tests.rs"]
+pub(crate) mod retirement_tests;
 #[cfg(test)]
 #[path = "t1_tests.rs"]
 pub(super) mod tests;

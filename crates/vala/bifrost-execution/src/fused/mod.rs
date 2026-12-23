@@ -1,7 +1,6 @@
 //! Prepared-tile fused physical execution engine for Vortex-backed Oracle plans.
 //!
-//! This module replaces the legacy `vortex_engine` execution path incrementally
-//! across Journeys 3.2–3.6. Journey 3.2 owns scalar zero-group-key
+//! It owns scalar zero-group-key
 //! `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` execution over [`vortex::encodings::fastlanes::PreparedPrimitive`]
 //! tiles with reusable `<=1,024`-value scratch buffers and zero per-tile heap
 //! allocations.
@@ -170,30 +169,8 @@ pub use self::worker_span::WorkerSpanScope;
 
 pub use self::aggregate_exec::FusedScalarAggregateExec;
 pub use self::distinct_exec::FusedDistinctRidersExec;
-#[cfg(feature = "test-support")]
-pub use self::distinct_exec::{TopKMultiRunMergeObservation, observe_top_k_multi_run_merge};
 pub use self::grouped_exec::FusedDictGroupExec;
 pub use self::planner::{fuse_vortex_plans, fuse_worker_vortex_plans};
-
-/// Estimates the backing byte footprint of a flat-tag table for `cap` buckets
-/// under `test-support`.
-#[cfg(feature = "test-support")]
-#[must_use]
-pub const fn estimate_flat_tag_table_bytes(cap: usize) -> usize {
-    self::memory::estimate_flat_tag_table_bytes(cap)
-}
-
-/// Rewrites eligible Vortex aggregation subtrees into
-/// [`crate::vortex_engine::VortexAggregateExec`] alone, skipping the fused
-/// operators [`fuse_vortex_plans`] tries first, so a test outside this crate
-/// can drive the engine's own dictionary and scan paths.
-#[cfg(feature = "test-support")]
-#[must_use]
-pub fn fuse_vortex_engine_plans_for_test(
-    plan: std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>,
-) -> std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan> {
-    crate::vortex_engine::planner::fuse_vortex_plans(plan)
-}
 
 pub use self::top_k_scan::VortexTopKScanExec;
 pub use self::two_pass_exec::FusedTwoPassTopKExec;

@@ -56,6 +56,25 @@ pub fn warehouse_objects(root: &std::path::Path) -> Arc<BifrostIcebergStorage> {
 pub static FIXTURE_TENANT: std::sync::LazyLock<DataTenantId> =
     std::sync::LazyLock::new(DataTenantId::new_v7);
 
+/// The seal segments of a fixture object written without the Bifrost writer,
+/// with no column statistics recorded.
+///
+/// # Panics
+/// Panics when the seal cannot be encoded.
+pub fn seal_segments(
+    schema: &SchemaRef,
+    object: &str,
+    tenant: DataTenantId,
+) -> Vec<(String, vortex::buffer::ByteBuffer)> {
+    use bifrost_storage::vortex::{VortexCompressionPreset, VortexSeal, hll};
+
+    let stats_dir = hll::encode_stats_dir_v2(&[]).expect("empty column statistics encode");
+    let preset = VortexCompressionPreset::default();
+    VortexSeal::new(schema, object.to_owned(), tenant, None, preset, stats_dir)
+        .segments()
+        .expect("fixture seal encodes")
+}
+
 /// The time column every Oracle fixture table declares.
 pub const FIXTURE_TIME_COLUMN: &str = "event_time";
 

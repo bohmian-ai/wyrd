@@ -11,7 +11,7 @@
 //! - **Sorted tables (`sort_keys` declared):** verify full cluster-key order on
 //!   every incoming batch via `SortKeySpec::inspect_batch_order_reserved`.
 //!   Monotonic batches stream directly into `StreamingSealer` workers (rolling
-//!   into balanced parts at `sorted_part_roll_target_bytes` and cleanly
+//!   into balanced parts at `roll_target_bytes` and cleanly
 //!   rolling on cross-batch wraparounds); `BatchOrder::SingleWraparound`
 //!   batches split zero-copy into monotonic head + tail across part boundaries
 //!   when a streaming sealer is already open for the partition (and otherwise
@@ -65,16 +65,6 @@ pub(crate) const fn roll_target_bytes(target_file_size_bytes: u64) -> u64 {
         .saturating_mul(7)
         .saturating_add((target_file_size_bytes % 8).saturating_mul(7) / 8);
     if scaled == 0 { 1 } else { scaled }
-}
-
-/// Derives the per-part rolling threshold for sorted bulk loads from
-/// `roll_target_bytes` and `effective_cpu`, targeting balanced multi-part
-/// parallelism (`~8–16` independently sorted Vortex parts on 100M-row loads)
-/// with no arbitrary cap.
-#[must_use]
-pub(crate) fn sorted_part_roll_target_bytes(roll_target_bytes: u64, effective_cpu: usize) -> u64 {
-    let divisor = u64::try_from((effective_cpu.max(1) / 4).max(2)).unwrap_or(2);
-    (roll_target_bytes / divisor).max(1)
 }
 
 /// Returns `true` when `definition` requires active sort verification /
@@ -345,7 +335,11 @@ impl BulkWriterState {
 
     /// Sends one memory-reserved `slice` to `partition`'s active background
     /// Vortex sealer (spawning one if none is open) and returns `true` when
-    /// the part has reached `roll_target_bytes`.
+    /// the part's estimated encoded size has reached `roll_target_bytes`.
+    ///
+    /// A part whose sealer has published no estimate yet never rolls: the memory
+    /// that queued Arrow batches hold says nothing about their encoded size. The
+    /// bounded sealer channel limits what can queue meanwhile.
     ///
     /// # Errors
     ///
@@ -399,24 +393,15 @@ impl BulkWriterState {
         }
 
         let slice_rows = u64::try_from(slice.batch.num_rows()).unwrap_or(u64::MAX);
-        let slice_bytes = u64::try_from(slice.batch.get_array_memory_size()).unwrap_or(u64::MAX);
         let send_failed_or_roll = {
             let sealer = self
                 .open_sealers
                 .get(partition)
                 .expect("partition sealer was just inserted or existed");
-            sealer.queued_bytes.fetch_add(slice_bytes, Ordering::AcqRel);
             if sealer.tx.send(slice).is_err() {
-                sealer.queued_bytes.fetch_sub(slice_bytes, Ordering::AcqRel);
                 None
             } else {
-                let est = sealer.estimated_bytes.load(Ordering::Acquire);
-                let effective = if est > 0 {
-                    est
-                } else {
-                    sealer.queued_bytes.load(Ordering::Acquire)
-                };
-                Some(effective >= roll_target_bytes)
+                Some(sealer.estimated_bytes.load(Ordering::Acquire) >= roll_target_bytes)
             }
         };
         let Some(should_roll) = send_failed_or_roll else {
@@ -632,8 +617,7 @@ impl BulkWriterState {
             return Ok(());
         };
 
-        let roll_target =
-            sorted_part_roll_target_bytes(self.params.roll_target_bytes, self.params.effective_cpu);
+        let roll_target = self.params.roll_target_bytes;
 
         match order {
             BatchOrder::Monotonic {
@@ -832,8 +816,7 @@ impl BulkWriterState {
     /// when sorting or sealing fails.
     fn finish(mut self, stream_ms: u64) -> Result<BulkWriteOutput, BulkIngestError> {
         let seal_drain_start = Instant::now();
-        let roll_target =
-            sorted_part_roll_target_bytes(self.params.roll_target_bytes, self.params.effective_cpu);
+        let roll_target = self.params.roll_target_bytes;
 
         let sorted_partitions = std::mem::take(&mut self.sorted_partitions);
         for (partition, state) in sorted_partitions {

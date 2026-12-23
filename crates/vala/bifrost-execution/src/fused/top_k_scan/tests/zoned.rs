@@ -1038,6 +1038,7 @@ async fn expand_unfiltered_prescan_morsels(
     let (morsels, _owned, pre_pruned) = ZonedMorselExpander {
         session,
         object_store: store,
+        leading_field_id: None,
         leading_col_name: "event_time",
         primary_dt: &DataType::Int64,
         primary_opts,
@@ -1301,6 +1302,7 @@ async fn assert_filtered_waves_direct_expansion(
     let (batch_morsels, _owned, pre_pruned) = ZonedMorselExpander {
         session,
         object_store: store,
+        leading_field_id: None,
         leading_col_name: "event_time",
         primary_dt: &DataType::Int64,
         primary_opts: asc_opts,
@@ -1894,6 +1896,7 @@ fn q25_dict_write_strategy(
             max_ndv_ratio: Some(0.95),
             max_rows: Some(32_768),
             sort_values,
+            ..Default::default()
         })
         .with_btrblocks_builder(
             BtrBlocksCompressorBuilder::from_session(session)

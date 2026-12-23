@@ -58,10 +58,9 @@ use vortex::encodings::fastlanes::{
     FL_CHUNK_SIZE, FoR, FoRArrayExt as _, FoRArraySlotsExt as _, FoRReferences, RLE,
     RLEArraySlotsExt as _,
 };
-use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt as _};
 use vortex::expr::root as vortex_root;
 use vortex::layout::layouts::chunked::Chunked as ChunkedLayout;
-use vortex::layout::layouts::dict::Dict as DictLayoutTag;
+use vortex::layout::layouts::dict::{Dict as DictLayoutTag, IndexedDict as IndexedDictLayoutTag};
 use vortex::layout::layouts::struct_::Struct as StructLayoutTag;
 use vortex::layout::layouts::zoned::Zoned as ZonedLayoutTag;
 use vortex::layout::{LayoutReaderContext, LayoutRef};
@@ -75,8 +74,8 @@ use crate::diagnostics::{
     FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, HASHES_COMPUTED_METRIC,
     INGEST_NS_METRIC, MERGE_NS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
 };
-use crate::vortex_engine::morsel::{MorselScheduler, file_scanned_bytes};
-use crate::vortex_engine::vector::unwrap_shared;
+use crate::vortex_scan::morsel::{MorselScheduler, file_scanned_bytes};
+use crate::vortex_scan::vector::unwrap_shared;
 
 use self::metrics::DistinctExecutionMetrics;
 #[cfg(test)]
@@ -782,8 +781,23 @@ fn collect_field_full_dict_slices(
     if row_count_u64 == 0 {
         return Ok(true);
     }
-    if let Some(dict) = layout.as_opt::<DictLayoutTag>() {
-        if !dict.has_all_values_referenced() {
+    let dict_meta = if let Some(dict) = layout.as_opt::<DictLayoutTag>() {
+        Some((
+            dict.has_all_values_referenced(),
+            dict.is_front_coded(),
+            dict.is_sorted(),
+        ))
+    } else {
+        layout.as_opt::<IndexedDictLayoutTag>().map(|dict| {
+            (
+                dict.has_all_values_referenced(),
+                dict.is_front_coded(),
+                dict.is_sorted(),
+            )
+        })
+    };
+    if let Some((all_values_referenced, is_front_coded, is_sorted)) = dict_meta {
+        if !all_values_referenced {
             return Ok(false);
         }
         let Ok(children) = layout.children() else {
@@ -811,8 +825,8 @@ fn collect_field_full_dict_slices(
             codes_layout: codes_layout.clone(),
             values_len,
             row_count,
-            is_front_coded: dict.is_front_coded(),
-            is_sorted: dict.is_sorted(),
+            is_front_coded,
+            is_sorted,
             dictionary: None,
         });
         return Ok(true);
@@ -831,7 +845,11 @@ fn collect_field_full_dict_slices(
         }
         return Ok(true);
     }
-    if layout.is::<ZonedLayoutTag>() {
+    if layout.is::<ZonedLayoutTag>()
+        || layout.is::<bifrost_storage::vortex::bloom::WyrdBloom>()
+        || layout.is::<bifrost_storage::vortex::bloom::WyrdAutoBloom>()
+        || layout.is::<bifrost_storage::vortex::ndv::WyrdNdv>()
+    {
         let Ok(children) = layout.children() else {
             return Ok(false);
         };
@@ -1044,10 +1062,8 @@ async fn inspect_file_full_dict_slices(
     })
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(test)]
 mod test_support_entry;
-#[cfg(feature = "test-support")]
-pub use test_support_entry::{TopKMultiRunMergeObservation, observe_top_k_multi_run_merge};
 
 #[cfg(test)]
 mod tests;

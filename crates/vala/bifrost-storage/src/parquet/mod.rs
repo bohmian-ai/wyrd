@@ -1,7 +1,7 @@
 //! Shared Parquet producer and consumer contract.
 
 pub mod footer;
-pub mod object_uploader;
+pub mod published_object;
 pub mod variant_residual;
 pub mod writer_properties;
 

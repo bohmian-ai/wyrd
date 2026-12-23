@@ -58,10 +58,6 @@ pub fn float64(name: &str, nullable: bool) -> Field {
     Field::new(name, DataType::Float64, nullable)
 }
 
-pub fn fixed_binary(name: &str, size: i32, nullable: bool) -> Field {
-    Field::new(name, DataType::FixedSizeBinary(size), nullable)
-}
-
 /// Projection and permission class of one canonical signal field.
 ///
 /// The class is declared once per ledger entry and drives two separate

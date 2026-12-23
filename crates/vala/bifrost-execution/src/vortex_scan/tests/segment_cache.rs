@@ -107,8 +107,6 @@ impl datafusion::execution::memory_pool::MemoryPool for RecordingMemoryPool {
 enum R3ScanBinding {
     /// Standard V2 warehouse source (`scan_v2 = true`).
     V2,
-    /// Legacy V1 warehouse source (`scan_v2 = false`).
-    V1,
     /// Follower binding via `bind_warehouse_source_with_options` (`scan_v2 = true`).
     Follower,
 }
@@ -183,7 +181,7 @@ fn write_r3_two_layer_sealed(batch: &RecordBatch, name: &str) -> Bytes {
 }
 
 /// Builds a [`FileSource`] bound through the requested production `binding`
-/// path (`V2`, `V1`, or `Follower`).
+/// path (`V2` or `Follower`).
 fn build_r3_scan_source(
     warehouse: &Arc<BifrostIcebergStorage>,
     schema: &SchemaRef,
@@ -210,22 +208,6 @@ fn build_r3_scan_source(
             cache_writes,
             None,
         ),
-        R3ScanBinding::V1 => {
-            let mut opts = vortex_datafusion::VortexTableOptions::default();
-            opts.scan_v2 = false;
-            let src = VortexSource::new(
-                TableSchema::from(Arc::clone(schema)),
-                oracle_vortex_session(),
-            )
-            .with_options(opts)
-            .with_projection_pushdown(true);
-            tenant_reads(
-                src,
-                &HotObjects::Warehouse(Arc::clone(warehouse)),
-                tenant,
-                cache_writes,
-            )
-        }
     }
 }
 
@@ -396,46 +378,41 @@ async fn verify_r3_cold_and_warm_layer1_reads(
     verify_r3_cold_footer_seeded_read(warehouse, file_cache, schema, small_path, small_len).await;
 }
 
-/// Verifies cold V1 and follower binding paths admit Layer-1 segments and that
+/// Verifies the cold follower binding path admits Layer-1 segments and that
 /// a foreign tenant cannot observe or scan `*FIXTURE_TENANT`'s cached object.
 ///
 /// # Panics
 ///
-/// Panics if V1/follower admission fails or tenant isolation is violated.
-async fn verify_r3_v1_follower_and_tenant_isolation(
+/// Panics if follower admission fails or tenant isolation is violated.
+async fn verify_r3_follower_and_tenant_isolation(
     warehouse: &Arc<BifrostIcebergStorage>,
     file_cache: &Arc<ImmutableFileCache>,
     schema: &SchemaRef,
     big_path: &Path,
     big_len: usize,
 ) {
-    for (label, binding) in [
-        ("V1", R3ScanBinding::V1),
-        ("follower", R3ScanBinding::Follower),
-    ] {
-        warehouse.storage().clear_data_cache_for_test();
-        opened_vortex_file_cache().invalidate_and_sync(big_path, *FIXTURE_TENANT);
-        let before = file_cache.stats()[0].misses;
-        let src = build_r3_scan_source(warehouse, schema, binding, true, *FIXTURE_TENANT);
-        let rows: usize = execute_r3_scan(
-            warehouse,
-            src,
-            big_path,
-            big_len,
-            schema,
-            RecordingMemoryPool::new(64 * 1024 * 1024),
-        )
-        .await
-        .expect(label)
-        .iter()
-        .map(RecordBatch::num_rows)
-        .sum();
-        assert_eq!(rows, 20_000, "{label} row count");
-        assert!(
-            file_cache.stats()[0].misses > before,
-            "{label} cold path must admit unwrapped segments into Layer-1 cache"
-        );
-    }
+    warehouse.storage().clear_data_cache_for_test();
+    opened_vortex_file_cache().invalidate_and_sync(big_path, *FIXTURE_TENANT);
+    let before = file_cache.stats()[0].misses;
+    let src = build_r3_scan_source(warehouse, schema, R3ScanBinding::Follower, true, *FIXTURE_TENANT);
+    let rows: usize = execute_r3_scan(
+        warehouse,
+        src,
+        big_path,
+        big_len,
+        schema,
+        RecordingMemoryPool::new(64 * 1024 * 1024),
+    )
+    .await
+    .expect("follower scan")
+    .iter()
+    .map(RecordBatch::num_rows)
+    .sum();
+    assert_eq!(rows, 20_000, "follower row count");
+    assert!(
+        file_cache.stats()[0].misses > before,
+        "follower cold path must admit unwrapped segments into Layer-1 cache"
+    );
 
     let wrong_tenant = DataTenantId::new_v7();
     assert!(
@@ -800,6 +777,7 @@ async fn verify_r3_namespace_refusal_before_decode(
     );
     let unwrapper = ImmutableSegmentUnwrapCache {
         immutable_file_cache: Arc::clone(file_cache),
+        range_cache: None,
         attempt: Arc::clone(&refusal_attempt),
     };
     let sync_refusal_err = vortex::layout::layouts::flat::SegmentUnwrapCache::unwrap_segment(
@@ -919,6 +897,7 @@ async fn verify_r3_ample_pool_borrowed_unwrap(
     );
     let ample_unwrapper = ImmutableSegmentUnwrapCache {
         immutable_file_cache: Arc::clone(file_cache),
+        range_cache: None,
         attempt: Arc::clone(&ample_attempt),
     };
     let tagged_real =
@@ -958,7 +937,7 @@ async fn verify_r3_ample_pool_borrowed_unwrap(
     );
 }
 
-/// Verifies V2, V1, and follower bindings all succeed under namespace refusal
+/// Verifies V2 and follower bindings all succeed under namespace refusal
 /// with an ample execution pool, record positive peak execution pool charging,
 /// and release reservations to zero on drop.
 ///
@@ -974,7 +953,6 @@ async fn verify_r3_ample_pool_refusal_scans(
 ) {
     for (label, binding) in [
         ("V2-refusal-ok", R3ScanBinding::V2),
-        ("V1-refusal-ok", R3ScanBinding::V1),
         ("follower-refusal-ok", R3ScanBinding::Follower),
     ] {
         warehouse.storage().clear_data_cache_for_test();
@@ -1043,7 +1021,7 @@ async fn put_r3_test_fixtures(
 }
 
 /// R3 proof for FIND-R12-02: cold range-backed and footer-seeded Zstd
-/// segment reads across V2, V1, and follower bindings carry canonical
+/// segment reads across V2 and follower bindings carry canonical
 /// segment identity, decode once into Layer-1 `ImmutableFileCache`, retain
 /// reservations across eviction while a view is borrowed, isolate tenants,
 /// track concurrent distinct-key `resident + in_flight`, and charge query
@@ -1071,7 +1049,7 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         small_bytes.len(),
     )
     .await;
-    verify_r3_v1_follower_and_tenant_isolation(
+    verify_r3_follower_and_tenant_isolation(
         &warehouse,
         file_cache,
         &schema,
@@ -2097,4 +2075,269 @@ async fn local_cold_vortex_read_admits_zero_copy_and_large_prefix_bytes_never_pi
     assert_eq!(cache.aligned_copy_count(), 0);
     cache.clear();
     assert_eq!(used(), idle);
+}
+
+/// Verifies that both sync and async identity-less Zstd segment unwraps admit
+/// `uncompressed_len` against the executing query pool **before** decompressing
+/// and keep the reservation alive until the unwrapped buffer drops.
+#[tokio::test]
+async fn identityless_zstd_unwrap_is_governed_by_execution_pool() {
+    use vortex::buffer::ByteBuffer;
+    use vortex::layout::layouts::flat::SegmentUnwrapCache as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ReadLog::default());
+    let oracle = crate::resources::OracleResources::for_test();
+    let warehouse = build_r3_logged_warehouse(dir.path(), &log, &oracle);
+    let (_, _, big_bytes, _, _) = put_r3_test_fixtures(&warehouse).await;
+    let (_, uncompressed_len, real_seg_bytes) = extract_largest_zstd_flat_segment(&big_bytes).await;
+    let expected_len = usize::try_from(uncompressed_len).expect("len fits usize");
+    // Strip any external owner so the buffer has no SegmentIdentity.
+    let untagged = ByteBuffer::from(real_seg_bytes.as_slice().to_vec());
+    assert!(buffer_segment_identity(&untagged).is_none());
+
+    let file_cache = Arc::new(crate::storage::ImmutableFileCache::new(0, None));
+
+    // 1. Tight execution pool refuses BEFORE Zstd decompression on both sync and async paths.
+    let mut corrupt = untagged.as_slice().to_vec();
+    corrupt[0] ^= 0xFF;
+    let untagged_corrupt = ByteBuffer::from(corrupt);
+    let tight_pool = RecordingMemoryPool::new(128);
+    let tight_attempt = VortexAttemptContext::new();
+    tight_attempt.bind(
+        None,
+        Some(Arc::clone(&tight_pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+    );
+    let tight_unwrapper = ImmutableSegmentUnwrapCache {
+        immutable_file_cache: Arc::clone(&file_cache),
+        range_cache: None,
+        attempt: tight_attempt,
+    };
+    let sync_err = tight_unwrapper
+        .unwrap_segment(
+            BufferHandle::new_host(untagged_corrupt.clone()),
+            uncompressed_len,
+        )
+        .expect_err("sync identity-less unwrap must refuse under tight pool");
+    assert!(
+        sync_err.to_string().contains("query memory pool exhausted"),
+        "expected pool exhaustion before decode, got: {sync_err}"
+    );
+    assert_eq!(tight_pool.reserved(), 0);
+
+    let async_err = tight_unwrapper
+        .unwrap_segment_async(BufferHandle::new_host(untagged_corrupt), uncompressed_len)
+        .await
+        .expect_err("async identity-less unwrap must refuse under tight pool");
+    assert!(
+        async_err
+            .to_string()
+            .contains("query memory pool exhausted"),
+        "expected pool exhaustion before decode, got: {async_err}"
+    );
+    assert_eq!(tight_pool.reserved(), 0);
+
+    // 2. Ample execution pool charges `expected_len` while unwrapped handle lives and settles to 0 on drop.
+    let ample_pool = RecordingMemoryPool::new(expected_len * 4);
+    let ample_attempt = VortexAttemptContext::new();
+    ample_attempt.bind(
+        None,
+        Some(Arc::clone(&ample_pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+    );
+    let ample_unwrapper = ImmutableSegmentUnwrapCache {
+        immutable_file_cache: file_cache,
+        range_cache: None,
+        attempt: ample_attempt,
+    };
+    let unwrapped_sync = ample_unwrapper
+        .unwrap_segment(BufferHandle::new_host(untagged.clone()), uncompressed_len)
+        .expect("sync unwrap succeeds");
+    assert_eq!(unwrapped_sync.to_host_sync().len(), expected_len);
+    assert_eq!(ample_pool.reserved(), expected_len);
+    drop(unwrapped_sync);
+    assert_eq!(ample_pool.reserved(), 0);
+
+    let unwrapped_async = ample_unwrapper
+        .unwrap_segment_async(BufferHandle::new_host(untagged), uncompressed_len)
+        .await
+        .expect("async unwrap succeeds");
+    assert_eq!(unwrapped_async.to_host_sync().len(), expected_len);
+    assert_eq!(ample_pool.reserved(), expected_len);
+    drop(unwrapped_async);
+    assert_eq!(ample_pool.reserved(), 0);
+}
+
+/// Asserts that a `cap = 0` [`ImmutableFileCache`] refusal keeps the raw Zstd
+/// segment intact in `range_cache` and falls back to execution-pool-governed
+/// unwrap that settles to zero on drop.
+async fn assert_refusal_keeps_raw_zstd_in_range_cache(
+    range_cache: &Arc<RangeCache>,
+    meta_resources: &crate::resources::OracleMetadataResources,
+    path_str: &Arc<str>,
+    seg_id: vortex::layout::segments::SegmentId,
+    uncompressed_len: u64,
+    real_seg_bytes: &vortex::buffer::ByteBuffer,
+) {
+    use vortex::layout::layouts::flat::SegmentUnwrapCache as _;
+    use vortex::layout::segments::SegmentCache as _;
+
+    let expected_len = usize::try_from(uncompressed_len).expect("len fits usize");
+    let zero_file_cache = Arc::new(crate::storage::ImmutableFileCache::new(
+        0,
+        Some(meta_resources.clone()),
+    ));
+    let segs_refused = CachedSegments {
+        cache: Some(Arc::clone(range_cache)),
+        immutable_file_cache: Some(Arc::clone(&zero_file_cache)),
+        tenant: Some(*FIXTURE_TENANT),
+        object: ObjectIdentity::from_path(path_str.as_ref(), None),
+        path: Arc::clone(path_str),
+        cache_writes: true,
+    };
+    let tagged_raw = segs_refused.tag_segment(seg_id, real_seg_bytes.clone());
+    segs_refused
+        .put(seg_id, tagged_raw.clone())
+        .await
+        .expect("put raw");
+    assert!(range_cache.peek_segment_arc(path_str, *seg_id).is_some());
+    assert!(range_cache.total_bytes() > 0);
+
+    let refused_pool = RecordingMemoryPool::new(expected_len * 4);
+    let refused_attempt = VortexAttemptContext::new();
+    refused_attempt.bind(
+        None,
+        Some(Arc::clone(&refused_pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+    );
+    let refused_unwrapper = ImmutableSegmentUnwrapCache {
+        immutable_file_cache: zero_file_cache,
+        range_cache: Some(Arc::clone(range_cache)),
+        attempt: refused_attempt,
+    };
+    let uncached = refused_unwrapper
+        .unwrap_segment(BufferHandle::new_host(tagged_raw), uncompressed_len)
+        .expect("refusal falls back to governed uncached unwrap");
+    assert_eq!(uncached.to_host_sync().len(), expected_len);
+    assert!(
+        range_cache.peek_segment_arc(path_str, *seg_id).is_some(),
+        "namespace refusal must leave raw Zstd segment intact in RangeCache"
+    );
+    drop(uncached);
+    assert_eq!(refused_pool.reserved(), 0);
+}
+
+/// Verifies that admitting a Layer-1 post-Zstd-unwrap segment into
+/// [`ImmutableFileCache`] evicts the superseded dead raw Zstd segment from
+/// [`RangeCache`] while keeping live borrower-pinned raw charges intact during
+/// overlap, prevents racing `put` calls from re-inserting raw copies, serves
+/// warm reads directly from `UnwrappedSegment`, and leaves the raw Zstd copy
+/// intact in `RangeCache` when `ImmutableFileCache` refuses admission.
+#[tokio::test]
+async fn unwrapped_segment_admission_evicts_raw_zstd_from_range_cache_preserving_overlap_and_refusal()
+{
+    use vortex::layout::layouts::flat::SegmentUnwrapCache as _;
+    use vortex::layout::segments::SegmentCache as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ReadLog::default());
+    let oracle = crate::resources::OracleResources::for_test();
+    let warehouse = build_r3_logged_warehouse(dir.path(), &log, &oracle);
+    let (_, _, big_bytes, _, _) = put_r3_test_fixtures(&warehouse).await;
+    let (seg_id, uncompressed_len, real_seg_bytes) =
+        extract_largest_zstd_flat_segment(&big_bytes).await;
+    let expected_len = usize::try_from(uncompressed_len).expect("len fits usize");
+
+    let meta_resources = warehouse
+        .storage()
+        .metadata_resources()
+        .expect("metadata resources")
+        .clone();
+    let range_cache = Arc::new(RangeCache::new(64 << 20, meta_resources.clone()));
+    let path_str: Arc<str> = Arc::from("warehouse/t/zstd_evict.vortex");
+    let object = ObjectIdentity::from_path(path_str.as_ref(), None);
+
+    assert_refusal_keeps_raw_zstd_in_range_cache(
+        &range_cache,
+        &meta_resources,
+        &path_str,
+        seg_id,
+        uncompressed_len,
+        &real_seg_bytes,
+    )
+    .await;
+
+    let file_cache = Arc::new(crate::storage::ImmutableFileCache::new(
+        64 << 20,
+        Some(meta_resources),
+    ));
+    let segs = CachedSegments {
+        cache: Some(Arc::clone(&range_cache)),
+        immutable_file_cache: Some(Arc::clone(&file_cache)),
+        tenant: Some(*FIXTURE_TENANT),
+        object,
+        path: Arc::clone(&path_str),
+        cache_writes: true,
+    };
+    let live_raw_borrow = segs
+        .get(seg_id)
+        .await
+        .expect("get raw")
+        .expect("raw resident in RangeCache");
+    let used = || oracle.snapshot().expect("snap").oracle_memory_used_bytes;
+    let used_before_unwrap = used();
+    let unwrapper = ImmutableSegmentUnwrapCache {
+        immutable_file_cache: Arc::clone(&file_cache),
+        range_cache: Some(Arc::clone(&range_cache)),
+        attempt: VortexAttemptContext::new(),
+    };
+    let unwrapped = unwrapper
+        .unwrap_segment_async(
+            BufferHandle::new_host(live_raw_borrow.clone()),
+            uncompressed_len,
+        )
+        .await
+        .expect("unwrap admits and evicts raw");
+    assert_eq!(unwrapped.to_host_sync().len(), expected_len);
+    assert!(
+        range_cache.peek_segment_arc(&path_str, *seg_id).is_none(),
+        "admitted UnwrappedSegment must evict dead raw Zstd entry from RangeCache"
+    );
+    assert_eq!(range_cache.total_bytes(), 0);
+    let used_during_overlap = used();
+    assert!(
+        used_during_overlap >= used_before_unwrap + expected_len,
+        "overlap must charge both live raw borrow and unwrapped entry ({used_during_overlap} vs {used_before_unwrap} + {expected_len})"
+    );
+    drop(live_raw_borrow);
+    assert!(
+        used() < used_during_overlap,
+        "dropping last raw borrower must release raw ChargedSegmentBacking reservation"
+    );
+
+    segs.put(seg_id, real_seg_bytes)
+        .await
+        .expect("racing put");
+    assert_eq!(range_cache.total_bytes(), 0);
+    let warm = segs
+        .get(seg_id)
+        .await
+        .expect("warm get")
+        .expect("warm hit");
+    assert_eq!(warm.len(), expected_len);
+    // CacheOnlySegments (used by ScanSizer and whole_dict_heads) must also serve
+    // the admitted UnwrappedSegment after raw Zstd eviction from RangeCache.
+    let cache_only = CacheOnlySegments {
+        cache: Some(Arc::clone(&range_cache)),
+        immutable_file_cache: Some(Arc::clone(&file_cache)),
+        tenant: Some(*FIXTURE_TENANT),
+        object,
+        path: Arc::clone(&path_str),
+    };
+    let cache_only_hit = cache_only
+        .request(seg_id)
+        .await
+        .expect("CacheOnlySegments must hit UnwrappedSegment after RangeCache eviction");
+    assert_eq!(cache_only_hit.to_host_sync().len(), expected_len);
+    drop(cache_only_hit);
+    drop(warm);
+    drop(unwrapped);
 }

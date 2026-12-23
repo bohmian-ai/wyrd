@@ -13,7 +13,7 @@ struct Phase1RowFilter {
     seg_col: usize,
     /// Query-scoped single-flight registry of per-dictionary verdict lanes;
     /// it pins each judged values array, so address keys stay sound.
-    verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry,
+    verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry,
 }
 
 /// Process-wide test counter of the input rows (dictionary entries or plain
@@ -495,16 +495,122 @@ impl<'a> LiteralMatch<'a> {
         Ok(words)
     }
 
+    /// Evaluates an emptiness predicate (`= ''` or `<> ''`) directly over an
+    /// `OnPair` dictionary's `uncompressed_lengths` child without decompressing
+    /// any dictionary payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if memory admission, validity decoding, or
+    /// executing `uncompressed_lengths` fails.
+    fn judge_onpair_emptiness(
+        onpair: vortex::array::ArrayView<'_, vortex_onpair::OnPair>,
+        selects_empty: bool,
+        ctx: &mut ExecutionCtx,
+        reservation: &mut MemoryReservation,
+    ) -> DataFusionResult<Vec<u64>> {
+        use num_traits::ToPrimitive as _;
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex_onpair::OnPairArraySlotsExt as _;
+
+        let external = |e| DataFusionError::External(Box::new(e));
+        let len = onpair.len();
+        let lengths_child = onpair.uncompressed_lengths();
+        let lengths_bytes = if lengths_child.is::<vortex::array::arrays::Primitive>() {
+            0
+        } else {
+            len.saturating_mul(lengths_child.dtype().as_ptype().byte_width())
+        };
+        let mask_bytes = len.div_ceil(8);
+        let packed_bytes = packed_verdict_bytes(len);
+        reservation.try_grow(
+            lengths_bytes
+                .saturating_add(mask_bytes)
+                .saturating_add(packed_bytes),
+        )?;
+        let lengths = lengths_child
+            .clone()
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(external)?;
+        let mask = onpair
+            .array()
+            .validity()
+            .map_err(external)?
+            .execute_mask(len, ctx)
+            .map_err(external)?;
+        let all_valid = mask.all_true();
+        let mut words = vec![0_u64; len.div_ceil(64)];
+        vortex::array::match_each_integer_ptype!(lengths.ptype(), |P| {
+            for (i, &n) in lengths.as_slice::<P>().iter().enumerate() {
+                let byte_len = n.to_u64().ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "OnPair dictionary entry {i}: negative uncompressed length"
+                    ))
+                })?;
+                if (all_valid || mask.value(i)) && ((byte_len == 0) == selects_empty) {
+                    set_verdict_bit(&mut words, i);
+                }
+            }
+        });
+        #[cfg(test)]
+        ROW_FILTER_EVALUATED_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
+        Ok(words)
+    }
+
+    /// Evaluates emptiness (`= ''` / `<> ''`) directly from `offsets` of a
+    /// positively UTF-8-validated `VarBin` dictionary without touching the
+    /// string byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if verdict bitset
+    /// reservation fails, or [`DataFusionError::Execution`] on out-of-bounds
+    /// offsets.
+    fn judge_varbin_emptiness<P: num_traits::ToPrimitive>(
+        offsets: &[P],
+        bytes_len: usize,
+        mask: &Mask,
+        selects_empty: bool,
+        reservation: &MemoryReservation,
+    ) -> DataFusionResult<Vec<u64>> {
+        let len = mask.len();
+        reservation.try_grow(packed_verdict_bytes(len))?;
+        let mut words = vec![0_u64; len.div_ceil(64)];
+        let all_valid = mask.all_true();
+        for i in 0..len {
+            if !all_valid && !mask.value(i) {
+                continue;
+            }
+            let start = offsets.get(i).and_then(num_traits::ToPrimitive::to_usize);
+            let end = offsets
+                .get(i + 1)
+                .and_then(num_traits::ToPrimitive::to_usize);
+            let Some((s, e)) = start.zip(end).filter(|&(s, e)| s <= e && e <= bytes_len) else {
+                return Err(DataFusionError::Execution(format!(
+                    "dictionary entry {i}: offsets out of bounds"
+                )));
+            };
+            if (s == e) == selects_empty {
+                set_verdict_bit(&mut words, i);
+            }
+        }
+        #[cfg(test)]
+        ROW_FILTER_EVALUATED_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
+        Ok(words)
+    }
+
     /// Judges every entry of `values` from its native string bytes into a
     /// packed `u64` bitset, never converting to Arrow or casting. Only an
     /// unsliced `DType::Utf8` `VarBin` carrying positive `FlatDictBytesOwner`
     /// provenance from `build_varbin_array_from_retained` (`!is_binary`) skips
     /// per-entry UTF-8 re-validation and, for nonempty case-sensitive
     /// `LIKE '%needle%'` / `NOT LIKE '%needle%'`, scans its contiguous buffer
-    /// once via [`Self::judge_varbin_contains_contiguous`]. All other `VarBin`,
-    /// `VarBinView`, rebuilt (`OnPair`, FSST), and binary dictionaries validate
-    /// every non-NULL entry. On return `reservation` holds exactly the packed
-    /// bitset's bytes (`len.div_ceil(64) * 8`).
+    /// once via [`Self::judge_varbin_contains_contiguous`]. Emptiness checks
+    /// (`= ''` / `<> ''`) over `OnPair` dictionaries inspect
+    /// `uncompressed_lengths` directly without decompressing dictionary text.
+    /// All other `VarBin`, `VarBinView`, rebuilt (`OnPair`), and binary
+    /// dictionaries validate every non-NULL entry. On return `reservation`
+    /// holds exactly the packed bitset's bytes (`len.div_ceil(64) * 8`).
     ///
     /// # Errors
     ///
@@ -524,7 +630,14 @@ impl<'a> LiteralMatch<'a> {
         use vortex::array::stats::{Stat, StatsProviderExt as _};
         let external = |e| DataFusionError::External(Box::new(e));
         let len = values.len();
-        let (words, is_direct) = if let Some(vb) = values.as_opt::<VarBin>() {
+        let (words, is_direct) = if let Some(selects_empty) = self.emptiness()
+            && let Some(onpair) = values.as_opt::<vortex_onpair::OnPair>()
+        {
+            (
+                Self::judge_onpair_emptiness(onpair, selects_empty, ctx, reservation)?,
+                true,
+            )
+        } else if let Some(vb) = values.as_opt::<VarBin>() {
             let offsets_array = vb.offsets();
             let provenance = Self::retained_utf8_provenance(values);
             let offsets_sorted = offsets_array
@@ -548,22 +661,16 @@ impl<'a> LiteralMatch<'a> {
             let is_contains = matches!(self.shape, LiteralShape::Contains) && !self.needle.is_empty();
             let words = vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
                 let offsets = offsets.as_slice::<P>();
-                if provenance == Utf8Provenance::Validated && offsets_sorted && is_contains {
-                    self.judge_varbin_contains_contiguous(
-                        self.needle.as_bytes(),
-                        offsets,
-                        bytes,
-                        &mask,
-                        reservation,
-                    )?
+                if provenance == Utf8Provenance::Validated && let Some(sel) = self.emptiness() {
+                    Self::judge_varbin_emptiness(offsets, bytes.len(), &mask, sel, reservation)?
+                } else if provenance == Utf8Provenance::Validated && offsets_sorted && is_contains {
+                    self.judge_varbin_contains_contiguous(self.needle.as_bytes(), offsets, bytes, &mask, reservation)?
                 } else {
                     self.verdict_lane(&mask, reservation, provenance, |i| {
                         let start = offsets.get(i).and_then(ToPrimitive::to_usize);
                         let end = offsets.get(i + 1).and_then(ToPrimitive::to_usize);
                         start.zip(end).and_then(|(s, e)| bytes.get(s..e)).ok_or_else(|| {
-                            DataFusionError::Execution(format!(
-                                "dictionary entry {i}: offsets out of bounds"
-                            ))
+                            DataFusionError::Execution(format!("dictionary entry {i}: offsets out of bounds"))
                         })
                     })?
                 }
@@ -622,7 +729,7 @@ impl<'a> LiteralMatch<'a> {
         ROW_FILTER_VIEW_REBUILT_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
         reservation.try_grow(len.saturating_mul(16).saturating_add(len.div_ceil(8)))?;
         let entry_bytes =
-            crate::vortex_engine::key_layout::vortex_array_decode_payload_bound(
+            crate::vortex_scan::vector::arrow::vortex_array_decode_payload_bound(
                 values,
                 0..len,
                 reservation,
@@ -755,7 +862,7 @@ impl Phase1RowFilter {
         cancel: &CancellationToken,
         mut work: Option<&mut TopKWork>,
     ) -> DataFusionResult<Option<VerdictLane>> {
-        use crate::vortex_engine::dict_eval::CachedEvalResult;
+        use crate::vortex_scan::dict_eval::CachedEvalResult;
         let VortexColumn::Dict { values, .. } = &seg.columns[self.seg_col] else {
             return Ok(None);
         };
@@ -844,13 +951,12 @@ impl Phase1RowFilter {
             ..
         } = &seg.columns[self.seg_col]
         else {
-            use crate::vortex_engine::key_layout as kl;
             let col = &seg.columns[self.seg_col];
             let bitmap = seg.len.div_ceil(8);
             let scratch = self.verdicts.new_eval_scratch_reservation();
             scratch.try_grow(seg.len.saturating_mul(16).saturating_add(bitmap))?;
-            scratch.try_grow(kl::vortex_col_decode_payload_bound(col, &scratch, ctx)?)?;
-            let raw = kl::vortex_col_to_arrow_raw(col, ctx)?;
+            scratch.try_grow(crate::vortex_scan::vector::arrow::vortex_col_decode_payload_bound(col, &scratch, ctx)?)?;
+            let raw = crate::vortex_scan::vector::arrow::vortex_col_to_arrow_raw(col, ctx)?;
             scratch.try_resize(raw.get_array_memory_size())?;
             let input = self.cast_admitted(raw, &scratch)?;
             scratch.try_resize(
@@ -876,7 +982,7 @@ impl Phase1RowFilter {
         let all_valid = matches!(codes_validity, Mask::AllTrue(_));
         let mut count = 0_usize;
         let mut out_of_range = None;
-        crate::vortex_engine::vector::visit_dict_codes(
+        crate::vortex_scan::vector::visit_dict_codes(
             codes,
             *offset,
             seg.len,
@@ -937,7 +1043,7 @@ impl Phase1RowFilter {
         let packed_bytes = packed_verdict_bytes(len);
         reservation.try_grow(len.saturating_mul(16).saturating_add(len.div_ceil(8)))?;
         let entry_bytes =
-            crate::vortex_engine::key_layout::vortex_array_decode_payload_bound(
+            crate::vortex_scan::vector::arrow::vortex_array_decode_payload_bound(
                 values,
                 0..len,
                 reservation,
@@ -1229,6 +1335,41 @@ impl DeferredChunk {
         )
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
     }
+}
+
+/// Evaluates a single-column Top-K [`Phase1RowFilter`] predicate over a
+/// dictionary's `values` array using the production [`Phase1RowFilter::judge_dictionary`]
+/// path (including [`crate::vortex_scan::DeferredFrontCoded`] detection) and
+/// returns one boolean verdict per dictionary code.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if predicate evaluation or memory reservation
+/// fails.
+#[cfg(test)]
+pub(crate) fn evaluate_dict_values_with_top_k_filter_for_test(
+    expr: Arc<dyn PhysicalExpr>,
+    schema: SchemaRef,
+    values: &VortexArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Vec<bool>> {
+    use datafusion::execution::memory_pool::{MemoryConsumer, UnboundedMemoryPool};
+
+    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+        Arc::new(UnboundedMemoryPool::default());
+    let verdicts = crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(&pool);
+    let filter = Phase1RowFilter {
+        expr,
+        schema,
+        seg_col: 0,
+        verdicts,
+    };
+    let mut res = MemoryConsumer::new("top_k_dict_filter_test").register(&pool);
+    let (packed, len) = filter.judge_dictionary(values, ctx, &mut res, None)?;
+    let words = packed.as_slice::<u64>();
+    Ok((0..len)
+        .map(|i| ((words[i >> 6] >> (i & 63)) & 1) != 0)
+        .collect())
 }
 
 /// Regression tests for [`LiteralMatch::next_contiguous_hit`] delegating to

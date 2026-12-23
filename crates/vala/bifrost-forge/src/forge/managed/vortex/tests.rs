@@ -53,7 +53,9 @@ use crate::forge::managed::policy::ForgeTablePolicy;
 use bifrost_storage::resources::vortex_runtime::laned_vortex_runtime;
 use bifrost_storage::resources::{BifrostRole, BifrostRuntimeResources};
 use bifrost_storage::tables::fields::PARQUET_FIELD_ID;
-use bifrost_storage::vortex::{BifrostVortexWriter, VortexSeal, bifrost_session, storage_schema};
+use bifrost_storage::vortex::{
+    BifrostVortexWriter, VortexSeal, VortexWriterOptions, bifrost_session, storage_schema,
+};
 
 /// Builds a local filesystem [`iceberg::io::FileIO`] rooted at the host filesystem.
 fn local_file_io() -> iceberg::io::FileIO {
@@ -65,16 +67,36 @@ fn test_tenant() -> DataTenantId {
     DataTenantId::new(Uuid::now_v7()).expect("test tenant")
 }
 
-/// Writes one sealed `.vortex` file to `path` and returns its byte length.
+/// Writes one sealed `.vortex` file to `path` as streaming ingest does and
+/// returns its byte length.
 fn write_vortex_fixture(
     path: &Path,
     batch: &RecordBatch,
     tenant: DataTenantId,
     object_identity: &str,
 ) -> u64 {
+    write_vortex_fixture_with(
+        path,
+        batch,
+        tenant,
+        object_identity,
+        VortexWriterOptions::default(),
+    )
+}
+
+/// Writes one sealed `.vortex` file to `path` with `options` and returns its
+/// byte length.
+fn write_vortex_fixture_with(
+    path: &Path,
+    batch: &RecordBatch,
+    tenant: DataTenantId,
+    object_identity: &str,
+    options: VortexWriterOptions<'_>,
+) -> u64 {
     let file = std::fs::File::create(path).expect("create fixture file");
-    let mut writer = BifrostVortexWriter::try_new(file, &batch.schema(), object_identity, &[])
-        .expect("open BifrostVortexWriter");
+    let mut writer =
+        BifrostVortexWriter::try_new_with_options(file, &batch.schema(), object_identity, options)
+            .expect("open BifrostVortexWriter");
     writer.write(batch).expect("write fixture batch");
     let (_summary, _seal, mut file) = writer.finish(tenant, None).expect("finish fixture");
     file.flush().expect("flush fixture");
@@ -410,7 +432,11 @@ fn write_descending_payload_fixtures(
         .expect("batch");
         let path = dir.join(format!("in_{file_idx:02}.vortex"));
         let uri = path.to_string_lossy().into_owned();
-        let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+        let compacted = VortexWriterOptions {
+            two_layer_compact: true,
+            ..Default::default()
+        };
+        let len = write_vortex_fixture_with(&path, &batch, tenant, &uri, compacted);
         let (first_row_id, data_seq) = lineage(file_idx);
         tasks.push(vortex_scan_task(
             uri,

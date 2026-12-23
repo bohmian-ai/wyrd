@@ -1,7 +1,5 @@
 //! Redux Bifrost namespace enum, including caller-owned datasets.
 
-use iceberg::NamespaceIdent;
-
 /// Closed set of Bifrost logical namespaces a table may belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BifrostNamespace {
@@ -102,12 +100,6 @@ impl BifrostNamespace {
             }
         }
         None
-    }
-
-    /// # Panics
-    /// Never panics — all variant strings are valid Iceberg namespace identifiers.
-    pub fn to_namespace_ident(self) -> NamespaceIdent {
-        NamespaceIdent::from_strs([self.as_str()]).expect("namespace identifier is always valid")
     }
 }
 

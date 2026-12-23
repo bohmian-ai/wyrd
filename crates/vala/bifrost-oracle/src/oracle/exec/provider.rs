@@ -49,6 +49,11 @@ pub(crate) struct OracleTableProvider {
     /// own scope; the routes are set once, before the physical plan reads
     /// them in [`TableProvider::scan`].
     live: std::sync::OnceLock<super::super::live::LiveTableRoutes>,
+    /// Multi-file HLL-10 (`wyrd.ndv.v1`) demand derived from the optimized
+    /// logical plan before physical planning. Defaults to
+    /// [`OwnedHllUnionDemand::AllProjected`] when unset (e.g. direct unit
+    /// callers).
+    hll_demand: std::sync::OnceLock<OwnedHllUnionDemand>,
     /// The files planned per distinct pushed-filter set for this query,
     /// capped at [`MAX_SCAN_MEMO_ENTRIES`].
     ///
@@ -74,6 +79,95 @@ pub(crate) struct OracleTableProvider {
     /// plans so the subsequent warm query can pre-prune from cached footers
     /// and cache the optimal plan instead.
     cold_sizing: AtomicBool,
+}
+
+/// Owned multi-file HLL-10 union demand derived from the query's optimized
+/// [`datafusion::logical_expr::LogicalPlan`] before physical planning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::oracle) enum OwnedHllUnionDemand {
+    /// Extrema-only / filter-sort / ungrouped scalar plan: zero HLL lookups.
+    None,
+    /// Only the explicitly named grouping / `DISTINCT` columns need HLL unions.
+    Columns(Vec<String>),
+    /// General grouping / join / distinct plan: demand HLL for all projected fields.
+    AllProjected,
+}
+
+impl OwnedHllUnionDemand {
+    /// Derives minimal multi-file HLL-10 demand from `logical`: pure
+    /// ungrouped non-`DISTINCT` aggregates (e.g. `MIN`/`MAX`/`COUNT`/`SUM`),
+    /// projections, filters, sorts, and limits require zero HLL lookups, while
+    /// `GROUP BY` / `DISTINCT` / `JOIN` / `Window` / hash `Repartition` demand
+    /// HLL only for the columns that drive cardinality estimation.
+    pub(in crate::oracle) fn from_logical_plan(
+        logical: &datafusion::logical_expr::LogicalPlan,
+    ) -> Self {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::logical_expr::LogicalPlan;
+
+        let mut all_projected = false;
+        let mut cols: Vec<String> = Vec::new();
+        let _ = logical.apply(|node| {
+            match node {
+                LogicalPlan::Aggregate(agg) => {
+                    if !agg.group_expr.is_empty() {
+                        for expr in &agg.group_expr {
+                            for col in expr.column_refs() {
+                                if !cols.iter().any(|c| c == col.name()) {
+                                    cols.push(col.name().to_owned());
+                                }
+                            }
+                        }
+                    }
+                    for expr in &agg.aggr_expr {
+                        if expr_has_distinct(expr) {
+                            let refs = expr.column_refs();
+                            if refs.is_empty() {
+                                all_projected = true;
+                            } else {
+                                for col in refs {
+                                    if !cols.iter().any(|c| c == col.name()) {
+                                        cols.push(col.name().to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                LogicalPlan::Distinct(_)
+                | LogicalPlan::Join(_)
+                | LogicalPlan::Window(_)
+                | LogicalPlan::Repartition(_) => {
+                    all_projected = true;
+                }
+                _ => {}
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if all_projected {
+            Self::AllProjected
+        } else if cols.is_empty() {
+            Self::None
+        } else {
+            Self::Columns(cols)
+        }
+    }
+}
+
+/// Returns `true` when `expr` contains a `DISTINCT` aggregate function.
+fn expr_has_distinct(expr: &Expr) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        if let Expr::AggregateFunction(agg) = node
+            && agg.params.distinct
+        {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
 }
 
 /// Maximum number of distinct filter-set entries retained in each per-query
@@ -444,12 +538,18 @@ pub(super) fn scope_filters_match_pushed(pushed: &[Expr], scope_filters: &[Expr]
 pub(super) struct PrePrunedPlan {
     /// Files with at least one possibly matching row (or unread footer).
     pub(super) surviving_files: Vec<HotFileSource>,
+    /// Conservative surviving physical row ranges aligned with `surviving_files`
+    /// (`None` when the full file survived or sizing fell back).
+    pub(super) surviving_row_ranges: Vec<Option<Vec<std::ops::Range<u64>>>>,
     /// Kept split count across `surviving_files`, capping `max_partitions`.
     kept_splits: usize,
     /// Files ruled out by file-level bounds or zone-map statistics during sizing.
     pruned_by_statistics: usize,
     /// Files ruled out by Bloom filters alone during sizing.
     pruned_by_bloom: usize,
+    /// Intra-file rows excluded by `surviving_row_ranges` before `VortexOpener`
+    /// runs, attributed to `page_index_rows_pruned`.
+    pruned_page_index_rows: usize,
     /// Persisted projected compressed segment bytes across `surviving_files`,
     /// used by [`OracleTableProvider::persisted_input`] to decide `RangeCache`
     /// write admission for this scan independently of other scans.
@@ -461,7 +561,7 @@ pub(super) struct PrePrunedPlan {
 ///
 /// Each kept file's statistics are built and its footer looked up once per
 /// query here rather than once per caller.
-pub(super) struct PlannedFiles {
+pub(in crate::oracle) struct PlannedFiles {
     /// The files whose declared bounds leave them possibly matching the
     /// pushed filters; a footer is read only for these.
     pub(super) kept: Vec<HotFileSource>,
@@ -559,6 +659,7 @@ impl OracleTableProvider {
             context,
             table: table_name,
             live: live.map(std::sync::OnceLock::from).unwrap_or_default(),
+            hll_demand: std::sync::OnceLock::new(),
             planned: std::sync::Mutex::new(Vec::new()),
             pruned: std::sync::Mutex::new(Vec::new()),
             cold_sizing: AtomicBool::new(false),
@@ -619,7 +720,10 @@ impl OracleTableProvider {
                 let opened = super::super::vortex_scan::open_cached_vortex_file(
                     store,
                     cache,
-                    self.objects.storage().data_cache(),
+                    super::super::vortex_scan::VortexSegmentCaches {
+                        ranges: self.objects.storage().data_cache(),
+                        immutable_file_cache: self.objects.storage().immutable_file_cache(),
+                    },
                     metadata_resources,
                     tenant,
                     path,
@@ -754,6 +858,12 @@ impl OracleTableProvider {
     /// keeps the first routes.
     pub(in crate::oracle) fn set_live(&self, routes: super::super::live::LiveTableRoutes) {
         let _ = self.live.set(routes);
+    }
+
+    /// Binds the query's logical-plan-derived HLL-10 demand once before
+    /// physical planning so extrema-only plans issue zero HLL segment lookups.
+    pub(in crate::oracle) fn set_hll_demand(&self, demand: OwnedHllUnionDemand) {
+        let _ = self.hll_demand.set(demand);
     }
 
     /// Returns `true` when [`Self::scan_size`] encountered any candidate file
@@ -960,9 +1070,11 @@ impl OracleTableProvider {
         let mut persisted = crate::scan_sizing::ScanSize::default();
         let mut persisted_compressed = 0_u64;
         let mut surviving_files = Vec::with_capacity(results.len());
+        let mut surviving_row_ranges = Vec::with_capacity(results.len());
         let mut kept_splits = 0_usize;
         let mut pruned_by_statistics = dropped_bounds;
         let mut pruned_by_bloom = 0_usize;
+        let mut pruned_page_index_rows = 0_usize;
         let mut had_cold_fallback = false;
         for (file, sizing) in results {
             had_cold_fallback |= sizing.fell_back;
@@ -970,6 +1082,10 @@ impl OracleTableProvider {
             persisted_compressed = persisted_compressed.saturating_add(sizing.compressed_bytes);
             if sizing.keep {
                 surviving_files.push(file.clone());
+                surviving_row_ranges.push(sizing.kept_row_ranges);
+                pruned_page_index_rows = pruned_page_index_rows.saturating_add(
+                    usize::try_from(sizing.kept_row_ranges_pruned_rows).unwrap_or(usize::MAX),
+                );
                 let file_splits = usize::try_from(sizing.size.row_groups)
                     .unwrap_or(usize::MAX)
                     .max(1);
@@ -991,9 +1107,11 @@ impl OracleTableProvider {
         if let Some(filter_key) = memo_key {
             let plan = PrePrunedPlan {
                 surviving_files,
+                surviving_row_ranges,
                 kept_splits,
                 pruned_by_statistics,
                 pruned_by_bloom,
+                pruned_page_index_rows,
                 compressed_bytes: persisted_compressed,
             };
             if let Ok(mut guard) = self.pruned.lock() {
@@ -1037,6 +1155,37 @@ impl OracleTableProvider {
         sizer.keep(&statistics, files.len())
     }
 
+    /// Looks up the memoized [`PrePrunedPlan`] for `filter_key`, returning
+    /// `(plan, true)` on a memo hit or `(fallback, false)` derived from
+    /// `planned` when sizing did not memoize one.
+    fn resolve_pre_pruned(
+        &self,
+        filter_key: &[Expr],
+        planned: &PlannedFiles,
+    ) -> (PrePrunedPlan, bool) {
+        let pre_pruned = self.pruned.lock().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|(pruned_filters, _)| pruned_filters.as_slice() == filter_key)
+                .map(|(_, plan)| plan.clone())
+        });
+        match pre_pruned {
+            Some(plan) => (plan, true),
+            None => (
+                PrePrunedPlan {
+                    surviving_files: planned.kept.clone(),
+                    surviving_row_ranges: Vec::new(),
+                    kept_splits: 0,
+                    pruned_by_statistics: planned.pre_dropped_bounds,
+                    pruned_by_bloom: 0,
+                    pruned_page_index_rows: 0,
+                    compressed_bytes: 0,
+                },
+                false,
+            ),
+        }
+    }
+
     /// Builds this cut's persisted leaf: one Vortex scan over
     /// the published Iceberg objects and the unpublished hot files, as a
     /// listing table plans one `DataSourceExec` over all of its files.
@@ -1061,30 +1210,15 @@ impl OracleTableProvider {
         let planned = self
             .planned_files_with_key(state, filters, &filter_key, None)
             .await?;
-        let pre_pruned = self.pruned.lock().ok().and_then(|guard| {
-            guard
-                .iter()
-                .find(|(pruned_filters, _)| *pruned_filters == filter_key)
-                .map(|(_, plan)| plan.clone())
-        });
         let objects = HotObjects::Warehouse(Arc::clone(&self.objects));
-        let (files, max_partitions, pruned_stats, pruned_bloom, compressed_bytes) = match pre_pruned
-        {
-            Some(pruned) => (
-                pruned.surviving_files,
-                Some(pruned.kept_splits.max(1)),
-                pruned.pruned_by_statistics,
-                pruned.pruned_by_bloom,
-                Some(pruned.compressed_bytes),
-            ),
-            None => (
-                planned.kept.clone(),
-                None,
-                planned.pre_dropped_bounds,
-                0,
-                None,
-            ),
-        };
+        let (resolved, pre_pruned_hit) = self.resolve_pre_pruned(&filter_key, &planned);
+        let files = resolved.surviving_files;
+        let row_ranges = resolved.surviving_row_ranges;
+        let max_partitions = pre_pruned_hit.then(|| resolved.kept_splits.max(1));
+        let pruned_stats = resolved.pruned_by_statistics;
+        let pruned_bloom = resolved.pruned_by_bloom;
+        let pruned_page_rows = resolved.pruned_page_index_rows;
+        let compressed_bytes = pre_pruned_hit.then_some(resolved.compressed_bytes);
         let cache_writes = self.admit_cache_writes_for_persisted(
             &files,
             &planned,
@@ -1102,10 +1236,11 @@ impl OracleTableProvider {
                 .cached_snapshot
                 .as_ref()
                 .is_none_or(|snapshot| !snapshot.has_deletes);
-        let exact_statistics = if allow_exact {
-            exact_persisted_statistics(&files, &planned, required_schema)
+        let (exact_statistics, persisted_top_q16) = if allow_exact {
+            self.resolve_exact_persisted_statistics(&files, &planned, required_schema)
+                .await?
         } else {
-            None
+            (None, Vec::new())
         };
         let effective_partitions = max_partitions
             .map_or(options.execution.target_partitions, |cap| {
@@ -1124,10 +1259,18 @@ impl OracleTableProvider {
             cache_writes,
             Some(scan_concurrency),
         );
-        if allow_exact {
-            attach_persisted_top_q16(source.as_ref(), &files, &planned);
+        if !persisted_top_q16.is_empty() {
+            super::super::vortex_scan::set_source_column_top_q16(
+                source.as_ref(),
+                persisted_top_q16,
+            );
         }
-        record_pre_pruned_metrics(source.as_ref(), pruned_stats, pruned_bloom);
+        record_pre_pruned_metrics(
+            source.as_ref(),
+            pruned_stats,
+            pruned_bloom,
+            pruned_page_rows,
+        );
         let footers = aligned_footers(&files, &planned.kept, &planned.footers);
         hot_file_scan_with_statistics(
             source,
@@ -1136,14 +1279,50 @@ impl OracleTableProvider {
             required_schema,
             Some(self.time_axis.column()),
             options,
-            (
+            bifrost_execution::hot_files::HotFileScanHints {
                 max_partitions,
                 exact_statistics,
-                self.cached_snapshot.as_deref(),
-                Some(self.context.data_tenant_id),
-                &footers,
-            ),
+                cached_snapshot: self.cached_snapshot.as_deref(),
+                tenant: Some(self.context.data_tenant_id),
+                footers: &footers,
+                row_ranges: &row_ranges,
+            },
         )
+    }
+
+    /// Evaluates verified persisted statistics and heavy-hitter `top_q16`
+    /// shares using this provider's logical-plan-derived HLL-10 demand.
+    pub(in crate::oracle) async fn resolve_exact_persisted_statistics(
+        &self,
+        files: &[HotFileSource],
+        planned: &PlannedFiles,
+        required_schema: &SchemaRef,
+    ) -> DataFusionResult<(Option<Statistics>, Vec<(String, u16)>)> {
+        let owned_demand = self
+            .hll_demand
+            .get()
+            .cloned()
+            .unwrap_or(OwnedHllUnionDemand::AllProjected);
+        let col_refs: Vec<&str> = match &owned_demand {
+            OwnedHllUnionDemand::Columns(names) => names.iter().map(String::as_str).collect(),
+            OwnedHllUnionDemand::None | OwnedHllUnionDemand::AllProjected => Vec::new(),
+        };
+        let demand = match &owned_demand {
+            OwnedHllUnionDemand::None => crate::vortex::evidence::HllUnionDemand::None,
+            OwnedHllUnionDemand::Columns(_) => {
+                crate::vortex::evidence::HllUnionDemand::Columns(&col_refs)
+            }
+            OwnedHllUnionDemand::AllProjected => {
+                crate::vortex::evidence::HllUnionDemand::AllProjected
+            }
+        };
+        match exact_persisted_statistics_and_top_q16(files, planned, required_schema, demand)
+            .await
+            .map_err(|err| DataFusionError::External(Box::new(err)))?
+        {
+            Some((stats, top_q16)) => Ok((Some(stats), top_q16)),
+            None => Ok((None, Vec::new())),
+        }
     }
 
     /// Evaluates whether a persisted scan should admit segment cache writes
@@ -1191,15 +1370,18 @@ impl OracleTableProvider {
     }
 }
 
-/// Derives verified exact Vortex statistics when every surviving persisted file
-/// has a tenant-proved cached footer.
-fn exact_persisted_statistics(
+/// Aggregates verified persisted Vortex statistics and `top_q16` skew shares
+/// when every surviving persisted file has a tenant-proved cached footer,
+/// unioning compatible per-field HLL-10 (`wyrd.ndv.v1`) register segments only
+/// for columns matched by `demand` on multi-file scans.
+async fn exact_persisted_statistics_and_top_q16(
     files: &[HotFileSource],
     planned: &PlannedFiles,
     required_schema: &SchemaRef,
-) -> Option<Statistics> {
+    demand: crate::vortex::evidence::HllUnionDemand<'_>,
+) -> Result<Option<(Statistics, Vec<(String, u16)>)>, bifrost_storage::vortex::VortexFormatError> {
     if files.len() != planned.footers.len() || !planned.footers.iter().all(Option::is_some) {
-        return None;
+        return Ok(None);
     }
     let validated: Vec<_> = planned
         .footers
@@ -1210,37 +1392,23 @@ fn exact_persisted_statistics(
                 .map(|cached| (cached.file(), cached.storage_schema().as_ref()))
         })
         .collect();
-    crate::vortex::evidence::exact_vortex_statistics_from_files(required_schema, &validated)
+    crate::vortex::evidence::exact_vortex_statistics_and_top_q16_from_files_with_demand(
+        required_schema,
+        &validated,
+        demand,
+    )
+    .await
 }
 
-/// Attaches merged `wyrd.col_stats.v1` heavy-hitter `top_q16` shares from
-/// validated cached footers onto `source`'s scan session.
-fn attach_persisted_top_q16(
+/// Records truthful pre-scan statistics, bloom, and page-index row pruning
+/// counts on `source` for files and row ranges eliminated before
+/// `DataSourceExec` construction.
+pub(in crate::oracle) fn record_pre_pruned_metrics(
     source: &dyn FileSource,
-    files: &[HotFileSource],
-    planned: &PlannedFiles,
+    pruned_stats: usize,
+    pruned_bloom: usize,
+    pruned_page_rows: usize,
 ) {
-    if files.len() != planned.footers.len() || !planned.footers.iter().all(Option::is_some) {
-        return;
-    }
-    let vfiles: Vec<&vortex::file::VortexFile> = planned
-        .footers
-        .iter()
-        .filter_map(|entry| entry.as_ref().map(|cached| cached.file()))
-        .collect();
-    if let Some(merged) = crate::vortex::evidence::merged_column_distribution_stats(&vfiles) {
-        super::super::vortex_scan::set_source_column_top_q16(
-            source,
-            merged
-                .into_iter()
-                .map(|(name, stats)| (name, stats.summary.top_q16)),
-        );
-    }
-}
-
-/// Records truthful pre-scan statistics and bloom pruning counts on `source`
-/// for files dropped before `DataSourceExec` construction.
-fn record_pre_pruned_metrics(source: &dyn FileSource, pruned_stats: usize, pruned_bloom: usize) {
     if pruned_stats > 0 || pruned_bloom > 0 {
         let stats_pm = datafusion::physical_plan::metrics::PruningMetrics::new();
         if pruned_stats > 0 {
@@ -1260,6 +1428,14 @@ fn record_pre_pruned_metrics(source: &dyn FileSource, pruned_stats: usize, prune
         MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
             name: "row_groups_pruned_bloom_filter".into(),
             pruning_metrics: bloom_pm,
+        });
+    }
+    if pruned_page_rows > 0 {
+        let page_pm = datafusion::physical_plan::metrics::PruningMetrics::new();
+        page_pm.add_pruned(pruned_page_rows);
+        MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
+            name: "page_index_rows_pruned".into(),
+            pruning_metrics: page_pm,
         });
     }
 }
@@ -1569,4 +1745,218 @@ pub(in crate::oracle) fn project_batch(
         &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
     )
     .map_err(DataFusionError::from)
+}
+
+#[cfg(test)]
+pub(in crate::oracle) mod p0_stats_propagation_tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::HashMap as DfHashMap;
+    use datafusion::execution::cache::cache_manager::FileMetadata;
+    use object_store::ObjectMeta;
+    use object_store::path::Path as ObjectPath;
+    use vortex::buffer::ByteBuffer;
+    use vortex::file::OpenOptionsSessionExt as _;
+    use vortex::io::runtime::BlockingRuntime as _;
+    use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+
+    struct FailingSegmentSource;
+
+    impl SegmentSource for FailingSegmentSource {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            Box::pin(async move {
+                Err(vortex::error::vortex_err!(
+                    "injected storage read failure for segment {id}"
+                ))
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct DummyFileMetadata;
+
+    impl FileMetadata for DummyFileMetadata {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn memory_size(&self) -> usize {
+            0
+        }
+        fn extra_info(&self) -> DfHashMap<String, String> {
+            DfHashMap::new()
+        }
+    }
+
+    pub(in crate::oracle) fn build_two_file_hll_fixture(
+        schema: &SchemaRef,
+    ) -> (Vec<HotFileSource>, PlannedFiles) {
+        let tenant = wyrd_spec::DataTenantId::new_v7();
+        let rt = vortex::io::runtime::current::CurrentThreadRuntime::new();
+        let session = bifrost_storage::vortex::bifrost_session(rt.handle());
+        let write_bytes = |path: &str, start: i64| -> Vec<u8> {
+            let batch = RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![Arc::new(Int64Array::from_iter_values(start..start + 4_096))],
+            )
+            .expect("batch");
+            let mut writer = bifrost_storage::vortex::BifrostVortexWriter::try_new(
+                Vec::new(),
+                schema,
+                path,
+                &[],
+            )
+            .expect("writer");
+            writer.write(&batch).expect("write");
+            writer.finish(tenant, None).expect("finish").2
+        };
+        let owner_cache = datafusion::execution::runtime_env::RuntimeEnv::default()
+            .cache_manager
+            .get_file_metadata_cache();
+        let make_cached = |path: &str, bytes: &[u8], failing: bool| {
+            let mem = session
+                .open_options()
+                .include_metadata()
+                .open_buffer(ByteBuffer::copy_from(bytes))
+                .expect("open");
+            let vfile = if failing {
+                mem.with_segment_source(Arc::new(FailingSegmentSource))
+            } else {
+                mem
+            };
+            let sizing_summary =
+                bifrost_storage::vortex::evidence::VortexFileSizingSummary::from_footer(
+                    vfile.footer(),
+                );
+            Arc::new(crate::storage::dictionary::cache::CachedOpenedVortexFile {
+                file: Arc::new(vfile),
+                file_metadata: Arc::new(DummyFileMetadata),
+                storage_schema: Arc::clone(schema),
+                sizing_summary,
+                dict_slice_coords: Arc::from([]),
+                object_meta: ObjectMeta {
+                    location: ObjectPath::from(path),
+                    last_modified: chrono::Utc::now(),
+                    size: bytes.len() as u64,
+                    e_tag: None,
+                    version: None,
+                },
+                store: None,
+                owner: Arc::downgrade(&owner_cache),
+                charged_bytes: 0,
+                prepared_index: Arc::new(OnceLock::new()),
+                reservation: None,
+            })
+        };
+        let bytes_a = write_bytes("p0_prov/a.vortex", 0);
+        let bytes_b = write_bytes("p0_prov/b.vortex", 4_096);
+        let files = vec![
+            HotFileSource {
+                location: "p0_prov/a.vortex".to_owned(),
+                size_bytes: bytes_a.len(),
+                row_count: Some(4_096),
+                event_time: crate::catalog::event_time::EventTimeStatistics::Bounded {
+                    min_micros: 0,
+                    max_micros: 1_000,
+                },
+            },
+            HotFileSource {
+                location: "p0_prov/b.vortex".to_owned(),
+                size_bytes: bytes_b.len(),
+                row_count: Some(4_096),
+                event_time: crate::catalog::event_time::EventTimeStatistics::Bounded {
+                    min_micros: 0,
+                    max_micros: 1_000,
+                },
+            },
+        ];
+        let planned = PlannedFiles {
+            kept: files.clone(),
+            pre_dropped_bounds: 0,
+            footers: vec![
+                Some(make_cached("p0_prov/a.vortex", &bytes_a, true)),
+                Some(make_cached("p0_prov/b.vortex", &bytes_b, false)),
+            ],
+        };
+        (files, planned)
+    }
+
+    #[tokio::test]
+    async fn exact_persisted_statistics_propagates_genuine_hll_read_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let (files, planned) = build_two_file_hll_fixture(&schema);
+        // 1. Extrema-only logical plan (`SELECT MIN(k), MAX(k) FROM t`) derives
+        //    `OwnedHllUnionDemand::None` and reads ZERO HLL segments even when
+        //    the underlying segment source fails every request, while preserving
+        //    exact multi-file min/max and row count.
+        let ctx = datafusion::prelude::SessionContext::new();
+        let mem_table = datafusion::datasource::MemTable::try_new(
+            Arc::clone(&schema),
+            vec![vec![RecordBatch::new_empty(Arc::clone(&schema))]],
+        )
+        .expect("mem table");
+        ctx.register_table("t", Arc::new(mem_table))
+            .expect("register");
+        let extrema_lp = ctx
+            .state()
+            .create_logical_plan("SELECT MIN(k), MAX(k) FROM t")
+            .await
+            .expect("extrema plan");
+        assert_eq!(
+            OwnedHllUnionDemand::from_logical_plan(&extrema_lp),
+            OwnedHllUnionDemand::None
+        );
+        let (extrema_stats, _) = exact_persisted_statistics_and_top_q16(
+            &files,
+            &planned,
+            &schema,
+            crate::vortex::evidence::HllUnionDemand::None,
+        )
+        .await
+        .expect("extrema-only demand must not read HLL segments")
+        .expect("exact footer stats");
+        assert_eq!(
+            extrema_stats.num_rows,
+            datafusion::common::stats::Precision::Exact(8_192)
+        );
+        assert_eq!(
+            extrema_stats.column_statistics[0].min_value,
+            datafusion::common::stats::Precision::Exact(datafusion::scalar::ScalarValue::Int64(
+                Some(0)
+            ))
+        );
+        assert_eq!(
+            extrema_stats.column_statistics[0].max_value,
+            datafusion::common::stats::Precision::Exact(datafusion::scalar::ScalarValue::Int64(
+                Some(8_191)
+            ))
+        );
+
+        // 2. Grouped logical plan (`SELECT k, COUNT(*) FROM t GROUP BY k`)
+        //    demands HLL for `k`, so genuine HLL read failure propagates.
+        let grouped_lp = ctx
+            .state()
+            .create_logical_plan("SELECT k, COUNT(*) FROM t GROUP BY k")
+            .await
+            .expect("grouped plan");
+        assert_eq!(
+            OwnedHllUnionDemand::from_logical_plan(&grouped_lp),
+            OwnedHllUnionDemand::Columns(vec!["k".to_owned()])
+        );
+        let err = exact_persisted_statistics_and_top_q16(
+            &files,
+            &planned,
+            &schema,
+            crate::vortex::evidence::HllUnionDemand::Columns(&["k"]),
+        )
+        .await
+        .expect_err("genuine HLL segment error must propagate out of provider helper");
+        let df_err = DataFusionError::External(Box::new(err));
+        assert!(
+            df_err.to_string().contains("injected storage read failure"),
+            "unexpected error: {df_err}"
+        );
+    }
 }

@@ -1434,42 +1434,6 @@ fn assert_derived_one_pass_counts_and_stream_oom(
     assert_eq!(tight_pool.reserved(), 0);
 }
 
-/// Verifies [`DerivedFingerprintTable`] prefix-delim edge cases, NULL bits,
-/// and adjacent-entry fingerprint reuse.
-fn assert_derived_fp_table_edges(
-    raw_entries: &[Option<&str>],
-    pattern: crate::storage::dictionary::derive::PrefixDelimPattern,
-) {
-    use crate::engine::countwalk::{
-        DerivedEval, DerivedFingerprintTable, DictBindingId, ExprBindingKey,
-    };
-    use crate::storage::dictionary::derive::DerivedLengthMetric;
-    use crate::storage::dictionary::derive::extract_prefix_delim_bytes;
-    use crate::storage::dictionary::key::FingerprintKeys;
-
-    let built = DerivedFingerprintTable::build(
-        DictBindingId {
-            dict_id: 1,
-            part_id: 0,
-            ncodes: u32::try_from(raw_entries.len()).expect("ncodes"),
-        },
-        ExprBindingKey::prefix_delim(b"/", 1, DerivedLengthMetric::None),
-        FingerprintKeys::process(),
-        |c| match raw_entries[c as usize] {
-            Some(s) => {
-                DerivedEval::Value(extract_prefix_delim_bytes(s.as_bytes(), pattern, true).0)
-            }
-            None => DerivedEval::Null,
-        },
-    )
-    .expect("build derived key image table");
-    assert!(built.is_null(6) && built.is_null(13));
-    assert_eq!(built.fingerprints()[0], built.fingerprints()[3]);
-    assert_eq!(built.fingerprints()[0], built.fingerprints()[14]);
-    assert_ne!(built.fingerprints()[5], built.fingerprints()[7]);
-    assert!(!built.is_null(10) && built.fingerprints()[11] == built.fingerprints()[12]);
-}
-
 /// Verifies that derived dictionary keys build `16 B/code` `Fp128` key
 /// images in one dictionary sweep with adjacent-value fingerprint reuse,
 /// delimiter edge cases, NULLs, collision resolution, and lazy
@@ -1499,7 +1463,6 @@ fn derived_one_pass_sample_entries() -> Vec<Option<&'static str>> {
 fn derived_dictionary_keys_build_images_in_one_pass() {
     use crate::fused::dictionary::DictFlushCtx;
     use crate::fused::memory::FusedReservation;
-    use crate::storage::dictionary::derive::PrefixDelimPattern;
     use arrow::datatypes::FieldRef;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
@@ -1507,7 +1470,6 @@ fn derived_dictionary_keys_build_images_in_one_pass() {
     let mut vx_ctx = vx_session.create_execution_ctx();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
     let raw_entries = derived_one_pass_sample_entries();
-    assert_derived_fp_table_edges(&raw_entries, PrefixDelimPattern { strip_www: true });
     let dict_len = raw_entries.len();
     let fp_entry = build_nullable_front_coded_entry(&raw_entries, &pool);
     let dict_slice = DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry));
@@ -1622,7 +1584,7 @@ fn assert_mixed_avg_len_batch(acc: DictGroupAccumulator) {
 fn derived_fp_keys_mixed_dict_and_fallback_arrow_preserves_counts_and_avg_length() {
     use super::LengthMetric;
     use crate::storage::dictionary::derive::PrefixDelimPattern;
-    use crate::vortex_engine::dict_eval::{NativeKernel, detect_native_kernel};
+    use crate::vortex_scan::dict_eval::{NativeKernel, detect_native_kernel};
     use arrow::array::ArrayRef;
 
     let pattern = PrefixDelimPattern { strip_www: true };
@@ -1909,37 +1871,27 @@ fn assert_decode_and_tight_pool_refusal(
     fc_arr: vortex::array::ArrayRef,
 ) {
     use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
-    use crate::vortex_engine::german_str::{BorrowedDict, GermanStr, StrStore};
-    use crate::vortex_engine::key_layout::decode_german_str_array;
-    use arrow::array::{Array as _, StringArray};
     use datafusion::error::DataFusionError;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     let n = raw_entries.len();
-    let dicts = [BorrowedDict::FrontCodedFingerprints(Arc::clone(fp_entry))];
-    let store = StrStore::new(&dicts, &[]);
-    let german_keys: Vec<GermanStr> = (0..n)
-        .map(|i| {
-            GermanStr::from_fp128_dict_entry(0, u32::try_from(i).expect("u32"), fp_table[i][0])
-        })
-        .collect();
     fp_entry.reset_resolve_metrics();
-    let decoded_arr =
-        decode_german_str_array(&DataType::Utf8, &german_keys, &store).expect("decode array");
+    let mut scratch = crate::vortex_scan::FrontCodedResolveScratch::for_entry(fp_entry);
+    for (i, expected) in raw_entries.iter().enumerate() {
+        let code = u32::try_from(i).expect("u32");
+        scratch
+            .with_entry(fp_entry, code, |bytes| {
+                assert_eq!(bytes, Some(expected.as_bytes()));
+            })
+            .expect("decode entry");
+    }
+    drop(scratch);
     let decode_metrics = fp_entry.resolve_metrics();
     assert_eq!(decode_metrics.valid_misses, n);
     assert_eq!(decode_metrics.scratch_constructions, 1);
     assert_eq!(decode_metrics.warm_resolution_alloc_calls, 0);
     assert_eq!(decode_metrics.warm_resolution_realloc_calls, 0);
     assert_eq!(decode_metrics.warm_resolution_allocated_bytes, 0);
-    let decoded_utf8 = decoded_arr
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("decoded utf8");
-    assert_eq!(decoded_utf8.len(), n);
-    for (i, expected) in raw_entries.iter().enumerate() {
-        assert_eq!(decoded_utf8.value(i), expected.as_str());
-    }
 
     let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8));
     let tight_entry = CachedFrontCodedFingerprintsEntry::new_for_test(

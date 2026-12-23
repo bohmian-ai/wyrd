@@ -7,6 +7,7 @@ use std::ops::ControlFlow;
 use arrow::array::{Int32Array, Int64Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::GreedyMemoryPool;
+use vortex::session::VortexSession;
 
 use super::*;
 use crate::fused::distinct_exec::spec::{DistinctColSpec, FusedDistinctSpec, RiderColSpec};
@@ -339,10 +340,10 @@ fn worker_lane_storage_charges_query_pool_on_first_use() -> Result<(), Box<dyn s
     let mut worker = open(&pool)?;
     let opened = pool.reserved();
     assert_eq!(lanes(&worker), 0);
-    worker.consume_vortex_chunk(chunk.clone(), &session, &mut ctx)?;
+    worker.consume_vortex_chunk(chunk.clone(), &mut ctx)?;
     let (charged, cold) = (lanes(&worker), pool.reserved());
     assert!(charged > 0 && cold >= opened + charged, "{charged} {cold}");
-    worker.consume_vortex_chunk(chunk.clone(), &session, &mut ctx)?;
+    worker.consume_vortex_chunk(chunk.clone(), &mut ctx)?;
     assert_eq!((lanes(&worker), pool.reserved()), (charged, cold));
     drop(worker);
     assert_eq!(pool.reserved(), 0);
@@ -350,7 +351,7 @@ fn worker_lane_storage_charges_query_pool_on_first_use() -> Result<(), Box<dyn s
     let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(opened + charged - 1));
     let mut worker = open(&tight)?;
     let err = worker
-        .consume_vortex_chunk(chunk, &session, &mut ctx)
+        .consume_vortex_chunk(chunk, &mut ctx)
         .expect_err("tight pool refuses the first lane decode");
     assert!(err.to_string().contains("DistinctPreparedLane[0]"), "{err}");
     drop(worker);
@@ -901,7 +902,7 @@ fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult
             &pool,
             CancellationToken::new(),
         )?;
-        w.consume_vortex_chunk(chunk, &session, &mut ctx)?;
+        w.consume_vortex_chunk(chunk, &mut ctx)?;
         let res = w.finish()?;
         let pushes = res.pair_emit.direct_pair_pushes;
         let count: usize = collect_partition_records(&res, &layout.fold.record)?
@@ -935,8 +936,8 @@ fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult
         &[true, true, true],
         &[Some(1), Some(2), Some(4)],
     );
-    w.consume_vortex_chunk(c1, &session, &mut ctx)?;
-    w.consume_vortex_chunk(c2, &session, &mut ctx)?;
+    w.consume_vortex_chunk(c1, &mut ctx)?;
+    w.consume_vortex_chunk(c2, &mut ctx)?;
     let res = w.finish()?;
     let pushes = res.pair_emit.direct_pair_pushes;
     let keys: BTreeSet<Vec<u64>> = collect_partition_records(&res, &layout.fold.record)?
@@ -1448,7 +1449,7 @@ fn assert_dict_and_composite_collisions(pool: &Arc<dyn MemoryPool>) -> DataFusio
             CancellationToken::new(),
         )?;
         w.set_forced_composite_hash(Some(hash));
-        w.consume_vortex_chunk(chunk, &session, ctx)?;
+        w.consume_vortex_chunk(chunk, ctx)?;
         let res = w.finish()?;
         collect_sorted(&res, layout)
     };
@@ -1475,7 +1476,7 @@ fn assert_dict_and_composite_collisions(pool: &Arc<dyn MemoryPool>) -> DataFusio
         CancellationToken::new(),
     )?;
     w_di_bypass.set_forced_composite_hash(Some(0xDEAD_BEEF));
-    w_di_bypass.consume_vortex_chunk(di_chunk, &session, &mut ctx)?;
+    w_di_bypass.consume_vortex_chunk(di_chunk, &mut ctx)?;
     let res_di_bypass = w_di_bypass.finish()?;
     assert!(res_di_bypass.pair_emit.appender_opens > 0);
     assert_eq!(res_di_bypass.pair_emit.appender_records, 4);
@@ -1709,7 +1710,7 @@ fn assert_const_window_100m_zero_alloc(pool: &Arc<dyn MemoryPool>) -> DataFusion
     )?;
     let struct_arr = chunk.execute::<StructArray>(&mut ctx).expect("struct");
     let (prepared, const_mask) =
-        w100.prepare_sub_span_cols(&struct_arr, 0, tile_len, &[], &session, &mut ctx)?;
+        w100.prepare_sub_span_cols(&struct_arr, 0, tile_len, &[], &mut ctx)?;
     assert_eq!(const_mask, 0b011_u64, "g and d proven constant, r varying");
     w100.ingest_prepared_sub_span(&prepared, tile_len, None, const_mask)?;
     let (stream_res, allocs) = crate::fused::test_support::count_thread_allocations(|| {

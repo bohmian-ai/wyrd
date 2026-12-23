@@ -720,20 +720,6 @@ impl ResolvedSchemaIdentity {
             canonical_physical_fingerprint: (definition.canonical_physical_fingerprint)(),
         }
     }
-
-    /// Resolve the identity of a caller-registered dynamic table.
-    ///
-    /// A dynamic table never has a canonical physical fingerprint: its catalog
-    /// fingerprint is the only identity its registration contract commits to.
-    #[must_use]
-    pub fn for_dynamic(user_fields: &[Field]) -> Self {
-        Self {
-            catalog_fingerprint: crate::schema::SchemaFingerprint::from_arrow_schema(&Schema::new(
-                user_fields.to_vec(),
-            )),
-            canonical_physical_fingerprint: None,
-        }
-    }
 }
 
 /// Convert one physical Arrow schema into its Iceberg schema.

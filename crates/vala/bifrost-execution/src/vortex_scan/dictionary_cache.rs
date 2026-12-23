@@ -85,13 +85,15 @@ pub(crate) struct FrontCodedDictCache {
     /// the same [`FlatDictKey`].
     fingerprints_in_flight:
         std::sync::Mutex<HashMap<FlatDictKey, Arc<crate::storage::SingleFlightGate>>>,
-    /// Governed set of [`FlatDictKey`]s that Vortex's `DictLayout` confirmed
-    /// are front-coded (`decode_front_coded` / `decode_front_coded_async` ran
-    /// on them while `hash_only_cols` contained their `col_id`), paired with
-    /// its query-execution [`MemoryReservation`]. Cleared and freed completely
-    /// when [`HashOnlyColsGuard`] drops so zero uncharged metadata is retained.
+    /// Physical [`SegmentIdentity`] -> logical [`FlatDictKey`] map of
+    /// Vortex-confirmed front-coded dictionaries deferred for fingerprint-only
+    /// resolution on this session (so deferred detection survives `dict_slices`
+    /// eviction), paired with its query-execution [`MemoryReservation`].
+    /// Entries are retained for the lifetime of the attempt and cleared
+    /// completely when [`HashOnlyColsGuard`] drops so zero uncharged metadata
+    /// is retained.
     hash_only_front_coded_keys: std::sync::Mutex<(
-        std::collections::HashSet<FlatDictKey>,
+        HashMap<SegmentIdentity, FlatDictKey>,
         Option<MemoryReservation>,
     )>,
 }
@@ -170,6 +172,17 @@ enum FrontCodedEstimate {
     FallbackToDefault,
 }
 
+/// Cold-miss dictionary cache target pairing the expanded [`FlatDictKey`] with
+/// its underlying Layer-1 [`SegmentIdentity`] so admission can evict the
+/// superseded [`UnwrappedSegment`] without retaining duplicate copies.
+#[derive(Clone, Copy)]
+struct ColdDictTarget {
+    /// Target [`FlatDict`] cache key.
+    key: FlatDictKey,
+    /// Underlying Layer-1 unwrapped segment identity.
+    identity: SegmentIdentity,
+}
+
 impl FrontCodedDictCache {
     /// Constructs a new session-scoped [`FrontCodedDictCache`].
     pub(crate) fn new(
@@ -187,10 +200,7 @@ impl FrontCodedDictCache {
             lengths_in_flight: std::sync::Mutex::new(HashMap::new()),
             fingerprints_cache: std::sync::Mutex::new(HashMap::new()),
             fingerprints_in_flight: std::sync::Mutex::new(HashMap::new()),
-            hash_only_front_coded_keys: std::sync::Mutex::new((
-                std::collections::HashSet::new(),
-                None,
-            )),
+            hash_only_front_coded_keys: std::sync::Mutex::new((HashMap::new(), None)),
         }
     }
 
@@ -207,36 +217,50 @@ impl FrontCodedDictCache {
         self
     }
 
-    /// Records `key` as a Vortex-confirmed front-coded dictionary deferred for
-    /// fingerprint-only resolution on this session, pre-admitting set backing
-    /// bytes against `self.attempt`'s memory pool BEFORE growing the set.
+    /// Records `(identity -> key)` as a Vortex-confirmed front-coded dictionary
+    /// deferred for fingerprint-only resolution on this session, keyed by
+    /// immutable physical [`SegmentIdentity`] so deferred detection survives
+    /// `dict_slices` map eviction. Pre-admits map backing bytes against
+    /// `self.attempt`'s memory pool BEFORE growing the map.
+    ///
+    /// Returns `Ok(true)` when `identity` is tracked (already present or newly
+    /// inserted). Returns `Ok(false)` when the map has reached
+    /// [`MAX_FINGERPRINT_CACHE_ENTRIES`], preserving every previously deferred
+    /// dictionary's provenance so the caller expands this dictionary instead of
+    /// returning untracked raw front-coded bytes.
     ///
     /// # Errors
     ///
     /// Returns a Vortex error if the query memory pool refuses backing growth.
-    fn record_hash_only_front_coded_key(&self, key: FlatDictKey) -> VortexResult<()> {
+    fn record_hash_only_front_coded_key(
+        &self,
+        identity: SegmentIdentity,
+        key: FlatDictKey,
+    ) -> VortexResult<bool> {
         let mut guard = self
             .hash_only_front_coded_keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (set, res_slot) = &mut *guard;
-        if set.contains(&key) {
-            return Ok(());
+        let (map, res_slot) = &mut *guard;
+        if map.contains_key(&identity) {
+            return Ok(true);
         }
-        if set.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
-            set.clear();
+        if map.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
+            return Ok(false);
         }
-        if set.len() >= set.capacity() {
-            let next_cap = set.capacity().saturating_mul(2).max(16);
+        if map.len() >= map.capacity() {
+            let next_cap = map.capacity().saturating_mul(2).max(16);
             let next_bytes = next_cap
                 .saturating_mul(8)
                 .div_ceil(7)
                 .next_power_of_two()
-                .saturating_mul(std::mem::size_of::<FlatDictKey>().saturating_add(1))
+                .saturating_mul(
+                    std::mem::size_of::<(SegmentIdentity, FlatDictKey)>().saturating_add(1),
+                )
                 .saturating_add(16);
             if let Some(res) = res_slot {
                 // Pre-admit old + replacement hash table peak during reallocation,
-                // then settle down to `next_bytes` after `set.reserve` completes.
+                // then settle down to `next_bytes` after `map.reserve` completes.
                 let cur = res.size();
                 let peak_bytes = cur.saturating_add(next_bytes);
                 res.try_grow(peak_bytes.saturating_sub(cur))
@@ -245,7 +269,7 @@ impl FrontCodedDictCache {
                             "query memory pool exhausted tracking hash-only front-coded keys: {err}"
                         )
                     })?;
-                set.reserve(next_cap.saturating_sub(set.len()));
+                map.reserve(next_cap.saturating_sub(map.len()));
                 let excess = res.size().saturating_sub(next_bytes);
                 if excess > 0 {
                     res.shrink(excess);
@@ -257,11 +281,11 @@ impl FrontCodedDictCache {
                     next_bytes,
                     "tracking hash-only front-coded dictionary keys",
                 )?;
-                set.reserve(next_cap.saturating_sub(set.len()));
+                map.reserve(next_cap.saturating_sub(map.len()));
             }
         }
-        set.insert(key);
-        Ok(())
+        map.insert(identity, key);
+        Ok(true)
     }
 
     /// Releases all backing memory and the [`MemoryReservation`] held by
@@ -271,19 +295,25 @@ impl FrontCodedDictCache {
             .hash_only_front_coded_keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.0 = std::collections::HashSet::new();
+        guard.0 = HashMap::new();
         guard.1 = None;
     }
 
-    /// Returns whether `key` was confirmed front-coded by Vortex on this
-    /// session via [`Self::record_hash_only_front_coded_key`].
+    /// Returns the recorded logical [`FlatDictKey`] when `identity` was
+    /// confirmed front-coded by Vortex on this session via
+    /// [`Self::record_hash_only_front_coded_key`], independent of subsequent
+    /// `dict_slices` eviction.
     #[must_use]
-    fn is_hash_only_front_coded_key(&self, key: &FlatDictKey) -> bool {
+    pub(crate) fn lookup_hash_only_front_coded_key(
+        &self,
+        identity: &SegmentIdentity,
+    ) -> Option<FlatDictKey> {
         self.hash_only_front_coded_keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0
-            .contains(key)
+            .get(identity)
+            .copied()
     }
 
     /// Synchronously claims single-flight leadership for fingerprint-only
@@ -367,11 +397,10 @@ impl FrontCodedDictCache {
         let Some(identity) = extract_segment_identity_from_array(values) else {
             return Ok(None);
         };
-        let (key, is_mapped) = self.resolve_key_mapped(identity);
-        if !is_mapped
-            || !self.attempt.is_hash_only_col(key.col_id)
-            || !self.is_hash_only_front_coded_key(&key)
-        {
+        let Some(key) = self.lookup_hash_only_front_coded_key(&identity) else {
+            return Ok(None);
+        };
+        if !self.attempt.is_hash_only_col(key.col_id) {
             return Ok(None);
         }
         self.decode_front_coded_fingerprints_sync(values, exec_ctx)
@@ -698,6 +727,9 @@ impl FrontCodedDictCache {
         let cancel = self.attempt.cancellation_token();
         let _leader_guard = match self.acquire_lengths_flight_sync(key, demand, &cancel)? {
             LengthsFlightAcquire::CachedFlat(retained) => {
+                if let Some(identity) = extract_segment_identity_from_array(&values) {
+                    self.evict_superseded_unwrapped_segment(identity);
+                }
                 return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
             }
             LengthsFlightAcquire::CachedLengths(entry) => {
@@ -719,7 +751,7 @@ impl FrontCodedDictCache {
         let entry = Arc::new(match built {
             Ok(entry) => entry,
             Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                self.immutable_file_cache.record_legacy_dict_fallback();
+                self.immutable_file_cache.record_dict_fallback();
                 return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
             }
             Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
@@ -755,6 +787,9 @@ impl FrontCodedDictCache {
             .await?
         {
             LengthsFlightAcquire::CachedFlat(retained) => {
+                if let Some(identity) = extract_segment_identity_from_array(&values) {
+                    self.evict_superseded_unwrapped_segment(identity);
+                }
                 return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
             }
             LengthsFlightAcquire::CachedLengths(entry) => {
@@ -777,7 +812,7 @@ impl FrontCodedDictCache {
         let entry = Arc::new(match built {
             Ok(entry) => entry,
             Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                self.immutable_file_cache.record_legacy_dict_fallback();
+                self.immutable_file_cache.record_dict_fallback();
                 return decode_front_coded_default_charged(values, &mut exec_ctx, &self.attempt);
             }
             Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
@@ -891,23 +926,30 @@ impl FrontCodedDictCache {
     /// Resolves the canonical [`FlatDictKey`] for `identity` in O(1) without
     /// inspecting dictionary values, returning whether `(object, segment_id)`
     /// was explicitly mapped in `dict_slices`.
+    ///
+    /// Mapped segments use [`FlatDictKey::logical`] while unmapped segments
+    /// use the disjoint [`FlatDictKey::unmapped_segment`] namespace so map
+    /// eviction can never collide with legitimately mapped coordinates.
     fn resolve_key_mapped(&self, identity: SegmentIdentity) -> (FlatDictKey, bool) {
-        let mapped = self
+        match self
             .dict_slices
             .read()
             .ok()
-            .and_then(|guard| guard.get(&(identity.object, identity.segment_id)).copied());
-        let is_mapped = mapped.is_some();
-        let (col_id, dict_slice_id) = mapped.unwrap_or((identity.segment_id, identity.segment_id));
-        (
-            FlatDictKey {
-                tenant_id: identity.tenant_id,
-                object: identity.object,
-                col_id,
-                dict_slice_id,
-            },
-            is_mapped,
-        )
+            .and_then(|guard| guard.get(&(identity.object, identity.segment_id)).copied())
+        {
+            Some((col_id, dict_slice_id)) => (
+                FlatDictKey::logical(identity.tenant_id, identity.object, col_id, dict_slice_id),
+                true,
+            ),
+            None => (
+                FlatDictKey::unmapped_segment(
+                    identity.tenant_id,
+                    identity.object,
+                    identity.segment_id,
+                ),
+                false,
+            ),
+        }
     }
 
     /// Decompresses a non-`OnPair` compressed values leaf into a canonical
@@ -1119,11 +1161,11 @@ impl FrontCodedDictCache {
     }
 
     /// Maps a [`FrontCodedDecodeErr`] result onto either the decoded array, a
-    /// charged legacy fallback decode, or a propagated Vortex error.
+    /// charged generic fallback decode, or a propagated Vortex error.
     ///
     /// # Errors
     ///
-    /// Returns a Vortex error if decoding or legacy fallback fails.
+    /// Returns a Vortex error if decoding or the generic fallback fails.
     fn resolve_front_coded_result(
         &self,
         result: Result<vortex::array::ArrayRef, FrontCodedDecodeErr>,
@@ -1133,11 +1175,24 @@ impl FrontCodedDictCache {
         match result {
             Ok(arr) => Ok(arr),
             Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                self.immutable_file_cache.record_legacy_dict_fallback();
+                self.immutable_file_cache.record_dict_fallback();
                 decode_front_coded_default_charged(values, exec_ctx, &self.attempt)
             }
             Err(FrontCodedDecodeErr::Vortex(err)) => Err(err),
         }
+    }
+
+    /// Evicts the superseded Layer-1 [`UnwrappedSegment`] backing `identity`
+    /// once its expanded [`FlatDict`] is admitted into `self.immutable_file_cache`
+    /// so both representations are never retained concurrently.
+    fn evict_superseded_unwrapped_segment(&self, identity: SegmentIdentity) {
+        let _ = self
+            .immutable_file_cache
+            .remove_unwrapped_segment(&UnwrappedSegmentKey {
+                tenant_id: identity.tenant_id,
+                object: identity.object,
+                segment_id: identity.segment_id,
+            });
     }
 
     /// Synchronously admits and expands a nullable front-coded dictionary into
@@ -1150,13 +1205,14 @@ impl FrontCodedDictCache {
     /// dictionary data.
     fn admit_nullable_cold_miss_sync(
         &self,
-        key: FlatDictKey,
+        target: ColdDictTarget,
         dtype: vortex::array::dtype::DType,
         values: vortex::array::ArrayRef,
         est: FrontCodedReadyEstimate,
         cancel: &CancellationToken,
         exec_ctx: &mut vortex::array::ExecutionCtx,
     ) -> VortexResult<vortex::array::ArrayRef> {
+        let ColdDictTarget { key, identity } = target;
         let FrontCodedReadyEstimate {
             estimated_bytes,
             precomputed_payload_bytes,
@@ -1196,6 +1252,9 @@ impl FrontCodedDictCache {
                 return self.resolve_front_coded_result(Err(err), values, exec_ctx);
             }
         };
+        if matches!(outcome, CacheAdmissionOutcome::Cached(_)) {
+            self.evict_superseded_unwrapped_segment(identity);
+        }
         let staged = matches!(outcome, CacheAdmissionOutcome::Refused).then_some(staged);
         let result = finish_nullable_front_coded_admission(
             outcome,
@@ -1234,13 +1293,14 @@ impl FrontCodedDictCache {
     /// dictionary data.
     fn admit_flat_cold_miss_sync(
         &self,
-        key: FlatDictKey,
+        target: ColdDictTarget,
         dtype: vortex::array::dtype::DType,
         values: vortex::array::ArrayRef,
         est: FrontCodedReadyEstimate,
         cancel: &CancellationToken,
         exec_ctx: &mut vortex::array::ExecutionCtx,
     ) -> VortexResult<vortex::array::ArrayRef> {
+        let ColdDictTarget { key, identity } = target;
         let FrontCodedReadyEstimate {
             estimated_bytes,
             precomputed_payload_bytes,
@@ -1275,6 +1335,9 @@ impl FrontCodedDictCache {
                 return self.resolve_front_coded_result(Err(err), values, exec_ctx);
             }
         };
+        if matches!(outcome, CacheAdmissionOutcome::Cached(_)) {
+            self.evict_superseded_unwrapped_segment(identity);
+        }
         let staged = matches!(outcome, CacheAdmissionOutcome::Refused).then_some(staged);
         let result =
             finish_front_coded_admission(outcome, estimated_bytes, dtype, &self.attempt, || {
@@ -1308,7 +1371,7 @@ impl FrontCodedDictCache {
     /// dictionary data.
     async fn admit_nullable_cold_miss_async(
         &self,
-        key: FlatDictKey,
+        target: ColdDictTarget,
         dtype: vortex::array::dtype::DType,
         values: vortex::array::ArrayRef,
         est: FrontCodedReadyEstimate,
@@ -1316,6 +1379,8 @@ impl FrontCodedDictCache {
         session: &VortexSession,
     ) -> VortexResult<vortex::array::ArrayRef> {
         use vortex::array::VortexSessionExecute as _;
+
+        let ColdDictTarget { key, identity } = target;
 
         let FrontCodedReadyEstimate {
             estimated_bytes,
@@ -1360,6 +1425,9 @@ impl FrontCodedDictCache {
                 return self.resolve_front_coded_result(Err(err), values, &mut fallback_ctx);
             }
         };
+        if matches!(outcome, CacheAdmissionOutcome::Cached(_)) {
+            self.evict_superseded_unwrapped_segment(identity);
+        }
         let staged = matches!(outcome, CacheAdmissionOutcome::Refused).then_some(staged);
         let mut refused_ctx = session.create_execution_ctx();
         let result = finish_nullable_front_coded_admission(
@@ -1400,7 +1468,7 @@ impl FrontCodedDictCache {
     /// dictionary data.
     async fn admit_flat_cold_miss_async(
         &self,
-        key: FlatDictKey,
+        target: ColdDictTarget,
         dtype: vortex::array::dtype::DType,
         values: vortex::array::ArrayRef,
         est: FrontCodedReadyEstimate,
@@ -1408,6 +1476,8 @@ impl FrontCodedDictCache {
         session: &VortexSession,
     ) -> VortexResult<vortex::array::ArrayRef> {
         use vortex::array::VortexSessionExecute as _;
+
+        let ColdDictTarget { key, identity } = target;
 
         let FrontCodedReadyEstimate {
             estimated_bytes,
@@ -1447,6 +1517,9 @@ impl FrontCodedDictCache {
                 return self.resolve_front_coded_result(Err(err), values, &mut fallback_ctx);
             }
         };
+        if matches!(outcome, CacheAdmissionOutcome::Cached(_)) {
+            self.evict_superseded_unwrapped_segment(identity);
+        }
         let staged = matches!(outcome, CacheAdmissionOutcome::Refused).then_some(staged);
         let mut refused_ctx = session.create_execution_ctx();
         let result =
@@ -1474,9 +1547,15 @@ impl FrontCodedDictCache {
 
     /// Expands a front-coded `values` array into an owned UTF-8 flat or nullable
     /// dictionary through `ImmutableFileCache` and `self.attempt`'s pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error on cancellation, memory-pool exhaustion, or
+    /// corrupt front-coded stream data.
     fn decode_front_coded_expanded_sync(
         &self,
         key: FlatDictKey,
+        identity: SegmentIdentity,
         dtype: vortex::array::dtype::DType,
         values: vortex::array::ArrayRef,
         exec_ctx: &mut vortex::array::ExecutionCtx,
@@ -1484,6 +1563,7 @@ impl FrontCodedDictCache {
         let cancel = self.attempt.cancellation_token();
         let _leader_guard = match self.acquire_cold_flight_sync(key, &cancel)? {
             ColdFlightAcquire::Cached(retained) => {
+                self.evict_superseded_unwrapped_segment(identity);
                 return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
             }
             ColdFlightAcquire::Leader(guard) => guard,
@@ -1491,14 +1571,15 @@ impl FrontCodedDictCache {
         let est = match self.estimate_cold_miss(&values, exec_ctx)? {
             FrontCodedEstimate::Ready(est) => est,
             FrontCodedEstimate::FallbackToDefault => {
-                self.immutable_file_cache.record_legacy_dict_fallback();
+                self.immutable_file_cache.record_dict_fallback();
                 return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
             }
         };
+        let target = ColdDictTarget { key, identity };
         if est.has_nulls {
-            self.admit_nullable_cold_miss_sync(key, dtype, values, est, &cancel, exec_ctx)
+            self.admit_nullable_cold_miss_sync(target, dtype, values, est, &cancel, exec_ctx)
         } else {
-            self.admit_flat_cold_miss_sync(key, dtype, values, est, &cancel, exec_ctx)
+            self.admit_flat_cold_miss_sync(target, dtype, values, est, &cancel, exec_ctx)
         }
     }
 }
@@ -1520,7 +1601,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
     ) -> VortexResult<vortex::array::ArrayRef> {
         let dtype = values.dtype().clone();
         let Some(identity) = extract_segment_identity_from_array(&values) else {
-            self.immutable_file_cache.record_legacy_dict_fallback();
+            self.immutable_file_cache.record_dict_fallback();
             return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
         };
         let (key, is_mapped) = self.resolve_key_mapped(identity);
@@ -1528,10 +1609,20 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             return self.decode_front_coded_lengths_sync(key, demand, values, dtype, exec_ctx);
         }
         if is_mapped && self.attempt.is_hash_only_col(key.col_id) {
-            self.record_hash_only_front_coded_key(key)?;
-            return Ok(values);
+            if self.immutable_file_cache.get_flat_dict_any(&key).is_some() {
+                self.evict_superseded_unwrapped_segment(identity);
+            }
+            if self.record_hash_only_front_coded_key(identity, key)? {
+                return Ok(values);
+            }
+            // Tracking map reached capacity: keep earlier deferred provenance
+            // intact and expand this dictionary instead of returning untracked
+            // raw front-coded bytes.
         }
         if is_mapped && self.attempt.is_hash_only_emptiness_col(key.col_id) {
+            if self.immutable_file_cache.get_flat_dict_any(&key).is_some() {
+                self.evict_superseded_unwrapped_segment(identity);
+            }
             let entry = self.decode_front_coded_fingerprints_sync(&values, exec_ctx)?;
             return varbinview_from_front_coded_fingerprints_emptiness(
                 &entry,
@@ -1539,7 +1630,46 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 &self.attempt,
             );
         }
-        self.decode_front_coded_expanded_sync(key, dtype, values, exec_ctx)
+        self.decode_front_coded_expanded_sync(key, identity, dtype, values, exec_ctx)
+    }
+
+    /// Returns a warm zero-copy `VarBinArray` backed by a resident [`FlatDict`]
+    /// or [`NullableFlatDict`] before `DictReader` reads or unwraps the raw
+    /// front-coded values segment, enforcing tenant isolation, exact entry
+    /// count, UTF-8/binary compatibility, and nullability compatibility.
+    fn try_get_cached_front_coded(
+        &self,
+        tenant_bytes: [u8; 16],
+        object_bytes: [u8; 32],
+        segment_id: u32,
+        dtype: &vortex::array::dtype::DType,
+        values_len: usize,
+    ) -> Option<vortex::array::ArrayRef> {
+        let identity = SegmentIdentity {
+            tenant_id: DataTenantId::from_bytes(tenant_bytes).ok()?,
+            object: ObjectIdentity::from_bytes(object_bytes),
+            segment_id,
+        };
+        let (key, is_mapped) = self.resolve_key_mapped(identity);
+        if !is_mapped {
+            return None;
+        }
+        let retained = self.immutable_file_cache.get_flat_dict_any(&key)?;
+        let is_binary = match dtype {
+            vortex::array::dtype::DType::Binary(_) => true,
+            vortex::array::dtype::DType::Utf8(_) => false,
+            _ => return None,
+        };
+        if retained.flat().len() != values_len
+            || retained.flat().is_binary != is_binary
+            || (!dtype.is_nullable() && retained.has_nulls())
+        {
+            return None;
+        }
+        Some(varbin_array_from_retained_flat_dict(
+            retained,
+            dtype.clone(),
+        ))
     }
 
     /// Asynchronously decodes a front-coded dictionary values array using
@@ -1562,7 +1692,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
         Box::pin(async move {
             let dtype = values.dtype().clone();
             let Some(identity) = extract_segment_identity_from_array(&values) else {
-                self.immutable_file_cache.record_legacy_dict_fallback();
+                self.immutable_file_cache.record_dict_fallback();
                 let mut exec_ctx = session.create_execution_ctx();
                 return decode_front_coded_default_charged(values, &mut exec_ctx, &self.attempt);
             };
@@ -1573,10 +1703,20 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     .await;
             }
             if is_mapped && self.attempt.is_hash_only_col(key.col_id) {
-                self.record_hash_only_front_coded_key(key)?;
-                return Ok(values);
+                if self.immutable_file_cache.get_flat_dict_any(&key).is_some() {
+                    self.evict_superseded_unwrapped_segment(identity);
+                }
+                if self.record_hash_only_front_coded_key(identity, key)? {
+                    return Ok(values);
+                }
+                // Tracking map reached capacity: keep earlier deferred
+                // provenance intact and expand this dictionary instead of
+                // returning untracked raw front-coded bytes.
             }
             if is_mapped && self.attempt.is_hash_only_emptiness_col(key.col_id) {
+                if self.immutable_file_cache.get_flat_dict_any(&key).is_some() {
+                    self.evict_superseded_unwrapped_segment(identity);
+                }
                 let mut exec_ctx = session.create_execution_ctx();
                 let entry = self.decode_front_coded_fingerprints_sync(&values, &mut exec_ctx)?;
                 return varbinview_from_front_coded_fingerprints_emptiness(
@@ -1588,6 +1728,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             let cancel = self.attempt.cancellation_token();
             let _leader_guard = match self.acquire_cold_flight_async(key, &cancel).await? {
                 ColdFlightAcquire::Cached(retained) => {
+                    self.evict_superseded_unwrapped_segment(identity);
                     return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
                 }
                 ColdFlightAcquire::Leader(guard) => guard,
@@ -1596,7 +1737,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             let est = match self.estimate_cold_miss(&values, &mut exec_ctx)? {
                 FrontCodedEstimate::Ready(est) => est,
                 FrontCodedEstimate::FallbackToDefault => {
-                    self.immutable_file_cache.record_legacy_dict_fallback();
+                    self.immutable_file_cache.record_dict_fallback();
                     return decode_front_coded_default_charged(
                         values,
                         &mut exec_ctx,
@@ -1604,11 +1745,12 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     );
                 }
             };
+            let target = ColdDictTarget { key, identity };
             if est.has_nulls {
-                self.admit_nullable_cold_miss_async(key, dtype, values, est, &cancel, session)
+                self.admit_nullable_cold_miss_async(target, dtype, values, est, &cancel, session)
                     .await
             } else {
-                self.admit_flat_cold_miss_async(key, dtype, values, est, &cancel, session)
+                self.admit_flat_cold_miss_async(target, dtype, values, est, &cancel, session)
                     .await
             }
         })
@@ -1652,22 +1794,25 @@ pub(crate) fn expand_front_coded_values_for_arrow(
             return match extract_segment_identity_from_array(&raw) {
                 Some(id) => {
                     let (key, _) = fc.resolve_key_mapped(id);
-                    fc.decode_front_coded_expanded_sync(key, dtype, raw, exec_ctx)
+                    fc.decode_front_coded_expanded_sync(key, id, dtype, raw, exec_ctx)
                 }
                 None => decode_front_coded_default_charged(raw, exec_ctx, &fc.attempt),
             }
             .map_err(map_err);
         }
-        if let Some(id) = extract_segment_identity_from_array(&values) {
-            let (key, is_mapped) = fc.resolve_key_mapped(id);
-            if is_mapped
-                && fc.attempt.is_hash_only_col(key.col_id)
-                && fc.is_hash_only_front_coded_key(&key)
-            {
-                return fc
-                    .decode_front_coded_expanded_sync(key, values.dtype().clone(), values, exec_ctx)
-                    .map_err(map_err);
-            }
+        if let Some(id) = extract_segment_identity_from_array(&values)
+            && let Some(key) = fc.lookup_hash_only_front_coded_key(&id)
+            && fc.attempt.is_hash_only_col(key.col_id)
+        {
+            return fc
+                .decode_front_coded_expanded_sync(
+                    key,
+                    id,
+                    values.dtype().clone(),
+                    values,
+                    exec_ctx,
+                )
+                .map_err(map_err);
         }
         return Ok(values);
     }

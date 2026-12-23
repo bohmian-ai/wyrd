@@ -337,13 +337,12 @@ impl PreparedIndexBudgetHarness {
             &self.schema,
             None,
             &options,
-            (
-                Some(1),
-                None,
-                Some(self.snapshot.as_ref()),
-                Some(tenant),
-                &[],
-            ),
+            crate::hot_files::HotFileScanHints {
+                max_partitions: Some(1),
+                cached_snapshot: Some(self.snapshot.as_ref()),
+                tenant: Some(tenant),
+                ..Default::default()
+            },
         )
         .expect("hot_file_scan_with_statistics")
     }
@@ -487,7 +486,10 @@ impl PreparedIndexBudgetHarness {
         crate::vortex_scan::open_cached_vortex_file(
             storage.objects(),
             metadata_cache,
-            storage.data_cache(),
+            crate::vortex_scan::VortexSegmentCaches {
+                ranges: storage.data_cache(),
+                immutable_file_cache: storage.immutable_file_cache(),
+            },
             storage.metadata_resources(),
             self.tenant_a,
             self.rel_path.clone(),

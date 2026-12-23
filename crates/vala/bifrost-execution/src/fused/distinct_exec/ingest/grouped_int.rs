@@ -17,8 +17,8 @@ use crate::engine::distinct::{SINGLE_ARG_PAIR_MAX_WORDS, SingleArgPairLayout};
 use crate::engine::key::CodeRepresentative;
 use crate::engine::t1::T1Writer;
 use crate::engine::t1_batch::UNLIFTED;
-use crate::vortex_engine::vector::peel_chunked_and_slice;
 use crate::vortex_scan::prepared_lanes::dict::PreparedDictLane;
+use crate::vortex_scan::vector::peel_chunked_and_slice;
 
 #[cfg(any(test, feature = "test-support"))]
 use super::super::extract::force_route_collision;
@@ -189,8 +189,8 @@ pub(super) fn span_col_is_constant(field_arr: &VortexArrayRef, ancestors: &[Vali
     if field_arr.as_opt::<Constant>().is_some() {
         return true;
     }
-    let unwrapped = crate::vortex_engine::vector::unwrap_prim_extension(
-        crate::vortex_engine::vector::unwrap_shared(field_arr.clone()),
+    let unwrapped = crate::vortex_scan::vector::unwrap_prim_extension(
+        crate::vortex_scan::vector::unwrap_shared(field_arr.clone()),
     );
     if unwrapped.as_opt::<Constant>().is_some() {
         return true;

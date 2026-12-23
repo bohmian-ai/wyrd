@@ -117,13 +117,13 @@ use crate::storage::file_cache::{
     UncachedFlatDictReservation,
 };
 use crate::storage::{CachedDecodedVarBinView, DecodedOnPairCache};
-use crate::vortex_engine::dict_eval::{COMPACT_NULL_ID, CacheMap, DictFlight, optional_cache};
-use crate::vortex_engine::morsel::{MorselScheduler, file_scanned_bytes};
-use crate::vortex_engine::vector::{
+use crate::vortex_scan::dict_eval::{COMPACT_NULL_ID, CacheMap, DictFlight, optional_cache};
+use crate::vortex_scan::morsel::{MorselScheduler, file_scanned_bytes};
+use crate::vortex_scan::prepared_lanes::df_vortex_err;
+use crate::vortex_scan::vector::{
     DecodedEntries, DecodedSegment, DictCodes, DictValuesCache, VortexColumn, peel_scan_batch,
     read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_u64_col_row, resolve_u64_segment,
 };
-use crate::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Maximum `skip + fetch` eligible for 2-phase late-materialization [`VortexTopKScanExec`].
 pub const MAX_TOP_K_SCAN_FETCH: usize = 10_000;

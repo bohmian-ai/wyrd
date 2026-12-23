@@ -12,7 +12,27 @@ impl ExecutedIntCol {
     fn execute(arr: &VortexArrayRef, exec: &mut ExecutionCtx) -> Option<Self> {
         let len = arr.len();
         let mask = arr.validity().ok()?.execute_mask(len, exec).ok()?;
-        match arr.dtype() {
+        let storage = match arr.dtype() {
+            DType::Extension(ext)
+                if ext.storage_dtype().is_primitive()
+                    || matches!(ext.storage_dtype(), DType::Decimal(_, _)) =>
+            {
+                let unwrapped = crate::vortex_scan::vector::unwrap_prim_extension(
+                    crate::vortex_scan::vector::unwrap_shared(arr.clone()),
+                );
+                if matches!(unwrapped.dtype(), DType::Extension(_)) {
+                    unwrapped
+                        .execute::<ExtensionArray>(exec)
+                        .ok()?
+                        .storage_array()
+                        .clone()
+                } else {
+                    unwrapped
+                }
+            }
+            _ => arr.clone(),
+        };
+        match storage.dtype() {
             DType::Primitive(
                 PType::I8
                 | PType::I16
@@ -24,11 +44,11 @@ impl ExecutedIntCol {
                 | PType::U64,
                 _,
             ) => Some(Self::Primitive(
-                arr.clone().execute::<PrimitiveArray>(exec).ok()?,
+                storage.execute::<PrimitiveArray>(exec).ok()?,
                 mask,
             )),
             DType::Decimal(_, _) => Some(Self::Decimal(
-                arr.clone().execute::<DecimalArray>(exec).ok()?,
+                storage.execute::<DecimalArray>(exec).ok()?,
                 mask,
             )),
             _ => None,

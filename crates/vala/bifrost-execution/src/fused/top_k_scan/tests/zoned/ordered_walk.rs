@@ -259,6 +259,10 @@ struct OrderedWalkCaseSpec<'a> {
     expected_decisions: Vec<ZoneWalkEligibility>,
     /// Whether granule pruning must be strictly positive (`true`) or zero (`false`).
     expect_pruning: bool,
+    /// Whether `TOPK_GRANULES_CLAIMED_METRIC` must be strictly below 16
+    /// (true for Option-A ordered walks, false when declined to `ZonedMorselExpander`
+    /// which may pre-prune granules before workers claim waves).
+    expect_bounded_claims: bool,
 }
 
 /// Executes one `VortexTopKScanExec` query (`LIMIT 4 OFFSET 2`) and compares
@@ -326,16 +330,18 @@ async fn assert_ordered_walk_case_parity(
     let claimed = metric_count(exec.as_ref(), TOPK_GRANULES_CLAIMED_METRIC).unwrap_or(0);
     let pruned = metric_count(exec.as_ref(), TOPK_GRANULES_PRUNED_METRIC).unwrap_or(0);
     if spec.expect_pruning {
-        assert!(
-            claimed > 0 && claimed < 16,
-            "{}: claimed={claimed}",
-            spec.sql
-        );
+        if spec.expect_bounded_claims {
+            assert!(
+                claimed > 0 && claimed < 16,
+                "{}: claimed={claimed}",
+                spec.sql
+            );
+        }
         assert!(pruned > 0, "{}: pruned={pruned}", spec.sql);
     } else {
         assert_eq!(
             pruned, 0,
-            "{}: declined ordered walk must not prune granules, got pruned={pruned}",
+            "{}: inexact stats must not prune granules, got pruned={pruned}",
             spec.sql
         );
     }
@@ -539,6 +545,7 @@ async fn run_four_ordered_walk_directions(
                 },
             ],
             true,
+            true,
         ),
         (
             SortOptions {
@@ -555,6 +562,7 @@ async fn run_four_ordered_walk_directions(
                 },
             ],
             true,
+            true,
         ),
         (
             SortOptions {
@@ -566,6 +574,7 @@ async fn run_four_ordered_walk_directions(
                 ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::NullOrderMismatch),
                 ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::NullOrderMismatch),
             ],
+            true,
             false,
         ),
         (
@@ -578,10 +587,11 @@ async fn run_four_ordered_walk_directions(
                 ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::NullOrderMismatch),
                 ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::NullOrderMismatch),
             ],
+            true,
             false,
         ),
     ];
-    for (opts, sql, expected_decisions, expect_pruning) in cases {
+    for (opts, sql, expected_decisions, expect_pruning, expect_bounded_claims) in cases {
         assert_ordered_walk_case_parity(
             single_ctx,
             fsc_sorted.clone(),
@@ -594,6 +604,7 @@ async fn run_four_ordered_walk_directions(
                 sql,
                 expected_decisions,
                 expect_pruning,
+                expect_bounded_claims,
             },
         )
         .await;
@@ -632,14 +643,19 @@ async fn g4_zone_ordered_walk_asc_desc_nulls() {
         .expect("register baseline table");
 
     let _diag_guard = crate::diagnostics::enable_work_diagnostics_for_test().await;
-    let fsc_sorted = attach_part_sort_evidence(&base_fsc, &[ev0, ev1]);
+    let fsc_sorted = attach_part_sort_evidence(&base_fsc, &[ev0, ev1.clone()]);
     run_four_ordered_walk_directions(&single_ctx, &fsc_sorted, &vs, &scan_schema).await;
 
     let asc_nl = SortOptions {
         descending: false,
         nulls_first: false,
     };
-    let fsc_declined = attach_part_sort_evidence(&base_fsc, &[inexact_ev, missing_meta]);
+    let _ = missing_meta;
+    let missing_meta_p1 = PartSortEvidence {
+        sort_columns: Vec::new(),
+        prepared_index: ev1.prepared_index.clone(),
+    };
+    let fsc_declined = attach_part_sort_evidence(&base_fsc, &[inexact_ev.clone(), missing_meta_p1]);
     assert_ordered_walk_case_parity(
         &single_ctx,
         fsc_declined,
@@ -654,13 +670,38 @@ async fn g4_zone_ordered_walk_asc_desc_nulls() {
                 ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::InexactStatistics),
                 ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::MissingSortMetadata),
             ],
+            expect_pruning: true,
+            expect_bounded_claims: false,
+        },
+    )
+    .await;
+
+    // Conservative all-inexact stats: neither Option-A nor ZonedMorselExpander
+    // may prune any granule.
+    let fsc_all_inexact = attach_part_sort_evidence(&base_fsc, &[inexact_ev.clone(), inexact_ev]);
+    assert_ordered_walk_case_parity(
+        &single_ctx,
+        fsc_all_inexact,
+        vs.clone(),
+        Arc::clone(&scan_schema),
+        OrderedWalkCaseSpec {
+            sort_exprs: make_event_time_lex_ordering(asc_nl),
+            leading_field_id: ORDERED_WALK_EVENT_TIME_FIELD_ID,
+            leading_opts: asc_nl,
+            sql: "SELECT event_time, tie_key, row_id, payload FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC, row_id ASC LIMIT 4 OFFSET 2",
+            expected_decisions: vec![
+                ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::InexactStatistics),
+                ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::InexactStatistics),
+            ],
             expect_pruning: false,
+            expect_bounded_claims: false,
         },
     )
     .await;
 
     // Wrong-field SQL decline: parts are sorted by `event_time` (7101) while
-    // query orders by `tie_key` (7102).
+    // query orders by `tie_key` (7102); Option-A declines SortKeyMismatch and
+    // ZonedMorselExpander orders/prunes by `tie_key`'s own zones.
     let wrong_field_order = LexOrdering::new(vec![
         PhysicalSortExpr::new(Arc::new(Column::new("tie_key", 1)), asc_nl),
         PhysicalSortExpr::new(Arc::new(Column::new("row_id", 2)), asc_nl),
@@ -680,11 +721,235 @@ async fn g4_zone_ordered_walk_asc_desc_nulls() {
                 ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::SortKeyMismatch),
                 ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::SortKeyMismatch),
             ],
-            expect_pruning: false,
+            expect_pruning: true,
+            expect_bounded_claims: false,
         },
     )
     .await;
 
     // Unsupported-type SQL decline (`Decimal128(10, 2)`).
     assert_unsupported_sort_type_sql_decline().await;
+}
+
+/// Verifies Bug A (`is_streamable_packed_int` matches `PreparedPrimitive`
+/// eligibility and rejects `FoR(Filter(BitPacked))`).
+fn assert_t1_packed_preparation_eligibility() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{FilterArray, PrimitiveArray};
+    use vortex::array::scalar::Scalar;
+    use vortex::encodings::fastlanes::{BitPacked, FoR};
+    use vortex::mask::Mask;
+
+    let session = bifrost_storage::vortex::bifrost_process_session();
+    let mut ctx = session.create_execution_ctx();
+    let vals: Vec<i32> = (0..2048).map(|i| 50_000 + (i % 97)).collect();
+    let prim_arr = PrimitiveArray::from_iter(vals).into_array();
+    let bp = BitPacked::encode(&prim_arr, 16, &mut ctx)
+        .expect("bitpack")
+        .into_array();
+    let for_bp = FoR::try_new(bp.clone(), Scalar::from(100_i32))
+        .expect("for bp")
+        .into_array();
+    let sliced_for_bp = for_bp.slice(17..1600).expect("slice for bp");
+
+    assert!(crate::vortex_scan::vector::is_streamable_packed_int(&bp));
+    assert!(crate::vortex_scan::vector::is_streamable_packed_int(
+        &for_bp
+    ));
+    assert!(crate::vortex_scan::vector::is_streamable_packed_int(
+        &sliced_for_bp
+    ));
+
+    let mask = Mask::from_iter((0..2048).map(|i| i % 2 == 0));
+    let filtered_bp = FilterArray::new(bp, mask).into_array();
+    let for_filtered = FoR::try_new(filtered_bp, Scalar::from(100_i32))
+        .expect("for filter bp")
+        .into_array();
+    assert!(
+        !crate::vortex_scan::vector::is_streamable_packed_int(&for_filtered),
+        "FoR(Filter(BitPacked)) must be rejected so build_primitive_column canonicalizes once"
+    );
+    assert!(
+        crate::vortex_scan::vector::vortex_column_decode_bound(&for_filtered) >= 1024 * 4,
+        "rejected packed tree must reserve canonical bytes before execution"
+    );
+}
+
+/// Verifies both T1 regression fixes directly:
+/// - Bug A: `is_streamable_packed_int` shares `PreparedPrimitive` eligibility so
+///   `FoR(Filter(BitPacked))` canonicalizes once per admitted segment under
+///   reservation rather than entering `PackedPrimitive` / per-row slicing, while
+///   supported `BitPacked` and sliced `FoR(BitPacked)` stay streamable.
+/// - Bug B: mixed per-file sort metadata (one file sorted by `event_time`, one
+///   file sorted by `tie_key`) routes the eligible file through Option-A and the
+///   declined file through `expand_split_or_zoned_morsels` with ordered warm
+///   claims, exact reverse ordering, equal primary keys with distinct secondary
+///   keys, and decoupled `has_whole_dict_evidence`.
+///
+/// # Panics
+///
+/// Panics if any eligibility, canonicalization, schedule ordering, or SQL
+/// parity assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_packed_preparation_eligibility_and_mixed_zone_walk_schedule() {
+    use datafusion::prelude::SessionConfig;
+
+    assert_t1_packed_preparation_eligibility();
+
+    // --- Bug B: mixed per-file sort metadata + Q24/Q26-style mismatched lead ---
+    let (schema, (batch0, ev0), (batch1, mut ev1)) = make_overlapping_nullable_sorted_parts();
+    // Make file 1 carry a mismatched physical lead (`tie_key` instead of `event_time`),
+    // while file 0 keeps `event_time` as its physical lead.
+    ev1.sort_columns[0].field_id = ORDERED_WALK_TIE_KEY_FIELD_ID;
+
+    let (base_ctx, base_fsc, vs, scan_schema) =
+        setup_vortex_scan_fixture(&[batch0.clone(), batch1.clone()], None).await;
+    let single_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        SessionConfig::new().with_target_partitions(1),
+        Arc::clone(&base_ctx.runtime_env()),
+    );
+    let mem_table =
+        datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![vec![batch0, batch1]])
+            .expect("mem table");
+    single_ctx
+        .register_table("t", Arc::new(mem_table))
+        .expect("register baseline table");
+
+    let _diag_guard = crate::diagnostics::enable_work_diagnostics_for_test().await;
+    let fsc_mixed = attach_part_sort_evidence(&base_fsc, &[ev0.clone(), ev1.clone()]);
+
+    // Both ASC NULLS LAST and DESC NULLS FIRST on mixed parts must match DataFusion
+    // exactly (including equal primary keys broken by secondary `tie_key`) and
+    // emit observable ordered claims.
+    for (opts, sql) in [
+        (
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+            "SELECT event_time, tie_key, row_id, payload FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC, row_id ASC LIMIT 6 OFFSET 1",
+        ),
+        (
+            SortOptions {
+                descending: true,
+                nulls_first: true,
+            },
+            "SELECT event_time, tie_key, row_id, payload FROM t ORDER BY event_time DESC NULLS FIRST, tie_key ASC, row_id ASC LIMIT 6 OFFSET 1",
+        ),
+    ] {
+        let sort_exprs = make_event_time_lex_ordering(opts);
+        let top_k = Arc::new(
+            VortexTopKScanExec::try_new(
+                sort_exprs,
+                1,
+                6,
+                fsc_mixed.clone(),
+                vs.clone(),
+                Arc::clone(&scan_schema),
+                None,
+            )
+            .expect("top_k mixed"),
+        );
+        let expected = single_ctx
+            .sql(sql)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("collect");
+        let actual = datafusion::physical_plan::collect(
+            Arc::clone(&top_k) as Arc<dyn ExecutionPlan>,
+            single_ctx.task_ctx(),
+        )
+        .await
+        .expect("collect top_k");
+        assert_eq!(
+            concat_batches(&top_k.schema(), &actual).expect("actual concat"),
+            concat_batches(&scan_schema, &expected).expect("expected concat"),
+            "mixed sort-key Top-K must match DataFusion for {sql}"
+        );
+        let ordered_claims = metric_count(
+            top_k.as_ref(),
+            crate::diagnostics::v2_metrics::EXEC_ORDERED_CLAIMS,
+        )
+        .unwrap_or(0);
+        assert!(
+            ordered_claims > 0,
+            "mixed schedule must produce observable ordered claims"
+        );
+    }
+
+    assert_t1_all_declined_mismatch_and_whole_dict_evidence(
+        &single_ctx,
+        &base_fsc,
+        vs,
+        scan_schema,
+        ev0,
+        ev1,
+    )
+    .await;
+}
+
+/// Verifies that an all-declined Q24/Q26-style sort-lead mismatch routes
+/// through `expand_split_or_zoned_morsels` for ordered warm claims while
+/// keeping `has_whole_dict_evidence` independent.
+async fn assert_t1_all_declined_mismatch_and_whole_dict_evidence(
+    single_ctx: &datafusion::prelude::SessionContext,
+    base_fsc: &FileScanConfig,
+    vs: vortex_datafusion::VortexSource,
+    scan_schema: SchemaRef,
+    mut ev0_mismatch: PartSortEvidence,
+    ev1: PartSortEvidence,
+) {
+    ev0_mismatch.sort_columns = ev1.sort_columns.clone();
+    let fsc_all_mismatch = attach_part_sort_evidence(base_fsc, &[ev0_mismatch, ev1]);
+    let asc_nl = SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
+    let top_k_mismatch = Arc::new(
+        VortexTopKScanExec::try_new(
+            make_event_time_lex_ordering(asc_nl),
+            0,
+            5,
+            fsc_all_mismatch,
+            vs,
+            Arc::clone(&scan_schema),
+            None,
+        )
+        .expect("top_k mismatch"),
+    );
+    let (_, _, _, raw_morsels, _) =
+        deduplicate_raw_morsels(&top_k_mismatch.spec.file_scan_config.file_groups)
+            .expect("dedup");
+    assert!(
+        has_whole_dict_evidence(&top_k_mismatch.spec, &raw_morsels),
+        "has_whole_dict_evidence must stay true independently of physical sort-lead mismatch"
+    );
+    let actual_mismatch = datafusion::physical_plan::collect(
+        Arc::clone(&top_k_mismatch) as Arc<dyn ExecutionPlan>,
+        single_ctx.task_ctx(),
+    )
+    .await
+    .expect("collect mismatch");
+    let expected_mismatch = single_ctx
+        .sql("SELECT event_time, tie_key, row_id, payload FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC, row_id ASC LIMIT 5")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("collect");
+    assert_eq!(
+        concat_batches(&top_k_mismatch.schema(), &actual_mismatch).expect("mismatch concat"),
+        concat_batches(&scan_schema, &expected_mismatch).expect("expected concat"),
+    );
+    let mismatch_ordered = metric_count(
+        top_k_mismatch.as_ref(),
+        crate::diagnostics::v2_metrics::EXEC_ORDERED_CLAIMS,
+    )
+    .unwrap_or(0);
+    assert!(
+        mismatch_ordered > 0,
+        "all-declined Q24/Q26-style mismatch must route through expand_split_or_zoned_morsels for ordered warm claims"
+    );
 }

@@ -278,7 +278,7 @@ fn merge_opt_rep(
     }
 }
 
-/// Surviving candidate row produced by [`OwnerFold`] / [`reduce_parted_having`]
+/// Surviving candidate row produced by [`OwnerFold`] / [`reduce_parted_having_into`]
 /// for [`CountWalk`] finalization and output batch emission.
 #[derive(Clone)]
 struct CountWalkCandidateRow {
@@ -1008,7 +1008,7 @@ fn finish_countwalk_partition_rows(
 }
 
 /// Folds one [`CountWalk`] radix partition through [`OwnerFold`] and applies
-/// [`reduce_parted_having`] when `append_part_key == true`.
+/// [`reduce_parted_having_into`] when `append_part_key == true`.
 fn fold_countwalk_partition(
     (worker_idx, part_idx, est): (usize, usize, usize),
     combined: &CombinedBlockStores<'_>,
@@ -1360,7 +1360,7 @@ fn prepare_countwalk_scan(
 }
 
 /// Executes [`CountWalk`] + `T1` + [`BlockStore`] + [`OwnerFold`] + optional
-/// [`reduce_parted_having`] end-to-end for eligible derived/length-agg queries.
+/// [`reduce_parted_having_into`] end-to-end for eligible derived/length-agg queries.
 ///
 /// # Errors
 ///

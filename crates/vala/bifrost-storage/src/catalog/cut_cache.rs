@@ -645,12 +645,7 @@ mod tests {
 
     /// Returns the dictionary key a scan admits `path`'s fingerprints under.
     fn key(tenant: DataTenantId, path: &str) -> FlatDictKey {
-        FlatDictKey {
-            tenant_id: tenant,
-            object: warehouse_object_identity(path),
-            col_id: 0,
-            dict_slice_id: 0,
-        }
+        FlatDictKey::logical(tenant, warehouse_object_identity(path), 0, 0)
     }
 
     /// Seeds one resident fingerprint table per `(tenant, path)` into a fresh

@@ -10,7 +10,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::object_store::ObjectStore;
 use datafusion::physical_expr::expressions::Column;
@@ -42,7 +42,7 @@ use super::super::{UnorderedLimitRunEnv, execute_unordered_limit_inner};
 use super::{
     CompositeKeyVal, FusedReservation, GroupEntry, ZONE_SCHEDULE_CONSUMER, cmp_key_val,
     cmp_row_val, composite_key_owned_bytes, discarded_key_bytes, extract_composite_key_val,
-    leading_col_is_proven_non_null, merge_sorted_groups, run_zone_walk,
+    finish_counts, leading_col_is_proven_non_null, merge_sorted_groups, run_zone_walk,
 };
 use crate::attempt::{ExecutionAttempt, bind_test_attempt};
 use crate::fused::test_support::{ControlledObjectStore, PARK_WAIT, PeakTrackingPool};
@@ -1291,4 +1291,54 @@ async fn q17_nullable_schema_exact_nonnull_zone_walk_100m() {
     let parts: Vec<Part<'_>> = owned.iter().map(Vec::as_slice).collect();
     assert_q17_activations(&parts, &expected_k2).await;
     assert_q17_refusals(&parts).await;
+}
+
+/// Building the output charges the row vector and then the columns, each
+/// before allocating it: a pool one byte short of either refuses at that step
+/// and keeps nothing.
+///
+/// # Panics
+///
+/// Panics if a step is not refused, or a different one is.
+#[tokio::test]
+async fn output_charges_rows_and_columns_before_building_them() {
+    const GROUPS: usize = 64;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let ctx = zone_table_ctx(store, "output-steps", &[&[(Some(1), "a")]], (None, 1)).await;
+    let spec = plan_zone_spec(&ctx, GROUPS).await;
+    let phrase = |i: i64| format!("{i:02}-{}", "p".repeat(500));
+    let build = |limit: usize| {
+        let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            limit,
+        ))));
+        let dyn_pool: Arc<dyn MemoryPool> = pool.clone();
+        let mut res = FusedReservation::new("output_steps", &dyn_pool);
+        let keys: Vec<Vec<CompositeKeyVal>> = (0_i64..)
+            .take(GROUPS)
+            .map(|i| vec![CompositeKeyVal::Int64(i), CompositeKeyVal::Str(phrase(i))])
+            .collect();
+        let key_bytes = keys
+            .iter()
+            .map(|key| composite_key_owned_bytes(key, key.capacity()))
+            .sum::<usize>();
+        let rows = GROUPS * size_of::<GroupEntry>() + key_bytes;
+        let input = keys.capacity() * size_of::<Vec<CompositeKeyVal>>() + GROUPS * size_of::<i64>();
+        let batch = finish_counts(&spec, keys, vec![1; GROUPS], key_bytes, &mut res);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+        (batch, pool.peak_reserved(), input + rows)
+    };
+
+    let (batch, peak, row_step) = build(1 << 20);
+    assert_eq!(batch.expect("ample pool").num_rows(), GROUPS);
+    assert!(peak > row_step, "the columns are the larger step");
+    for (limit, reached) in [(row_step - 1, 0), (peak - 1, row_step)] {
+        let (refused, held, _) = build(limit);
+        let err = refused.expect_err("one byte short");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "{err}"
+        );
+        assert_eq!(held, reached, "refused at {limit}");
+    }
 }

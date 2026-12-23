@@ -483,7 +483,7 @@ async fn run_zone_walk_worker(
 ) -> DataFusionResult<(SmallestGroups, FusedReservation, Option<LimitWork>)> {
     let spec = &shared.spec;
     let cancel = Some(&shared.cancel);
-    let (_pco_res, session) = crate::vortex_engine::create_worker_execution_session(
+    let (_pco_res, session) = crate::vortex_scan::worker_session::create_worker_execution_session(
         spec.vortex_source.vortex_session(),
         &shared.pool,
         &format!("FusedUnorderedLimitExec[zone_pco:{worker_idx}]"),
@@ -559,7 +559,7 @@ async fn run_zone_walk_worker(
 /// proven free of SQL `NULL`s across every covered file.
 ///
 /// Short-circuits in O(1) when the field schema is `NOT NULL`; otherwise
-/// delegates to [`crate::vortex_engine::planner::scan_col_has_exact_zero_nulls`]
+/// delegates to [`crate::fused::planner::leaf::scan_col_has_exact_zero_nulls`]
 /// over projected scan-level or per-file `Precision::Exact(0)` null statistics
 /// with zero additional I/O and no dependency on warmed file-handle caches.
 ///
@@ -596,7 +596,7 @@ fn leading_col_is_proven_non_null(
                 .flatten()
         }
     };
-    crate::vortex_engine::planner::scan_col_has_exact_zero_nulls(
+    crate::fused::planner::leaf::scan_col_has_exact_zero_nulls(
         fsc,
         &spec.raw_schema,
         projected_stats.as_ref(),
@@ -682,6 +682,7 @@ async fn plan_zone_morsels(
     let expanded = ZonedMorselExpander {
         session: env.spec.vortex_source.vortex_session(),
         object_store: &env.object_store,
+        leading_field_id: None,
         leading_col_name: field.name(),
         primary_dt: dt,
         primary_opts: ZONE_ORDER,

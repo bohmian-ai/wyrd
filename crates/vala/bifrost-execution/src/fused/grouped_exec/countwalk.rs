@@ -140,7 +140,7 @@ impl EngineCountWalkLayout {
     ) -> DataFusionResult<Self> {
         use crate::storage::dictionary::derive::DerivedLengthMetric;
         use crate::engine::countwalk::{CountWalkPlan, REFERENCE_DECLINE_WEIGHTS};
-        use crate::vortex_engine::dict_eval::{NativeKernel, detect_native_kernel};
+        use crate::vortex_scan::dict_eval::{NativeKernel, detect_native_kernel};
 
         let length_metric = countwalk_length_metric(&spec.aggs).ok_or_else(|| {
             DataFusionError::Plan("mixed length metrics are unsupported in CountWalk".to_owned())
@@ -633,7 +633,7 @@ impl CountWalkWorkerState<'_> {
     /// Returns [`DataFusionError::Execution`] on cancellation or propagates Vortex
     /// decode and leaf consumption errors.
     fn consume_vortex_chunk(&mut self, chunk: &vortex::array::ArrayRef) -> DataFusionResult<()> {
-        use crate::vortex_engine::vector::{peel_chunked_and_slice, slice_validity};
+        use crate::vortex_scan::vector::{peel_chunked_and_slice, slice_validity};
         use vortex::array::arrays::StructArray;
         use vortex::array::arrays::struct_::StructArrayExt as _;
         use vortex::array::validity::Validity;
@@ -1740,62 +1740,6 @@ fn eval_surviving_rows_individually(
     build_engine_key_col_from_fn(n, schema.field(0).data_type(), 0, |i| vals[i].as_deref())
 }
 
-/// Folds one unsorted derived group occurrence into `groups`, admitting
-/// prospective map bucket and owned-byte growth under `group_res` before allocating.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if `group_res` denies growth.
-#[cfg(test)]
-pub(crate) fn fold_unsorted_group_entry(
-    groups: &mut HashMap<[u64; 2], (u64, u64, u32, Vec<u8>)>,
-    group_res: &mut FusedReservation,
-    fp: [u64; 2],
-    len: u64,
-    code: u32,
-    orig_bytes: &[u8],
-) -> DataFusionResult<()> {
-    type EntryVal = (u64, u64, u32, Vec<u8>);
-    use crate::resources::hashmap_bytes::{hashmap_backing_bytes, hashmap_next_backing_bytes};
-    if let Some(entry) = groups.get_mut(&fp) {
-        if orig_bytes < entry.3.as_slice() {
-            admit_copy_bytes(&mut entry.3, orig_bytes, Some(group_res))?;
-            entry.2 = code;
-        }
-        entry.0 += 1;
-        entry.1 += len;
-        return Ok(());
-    }
-    let old_cap = groups.capacity();
-    let old_phys = hashmap_backing_bytes::<[u64; 2], EntryVal>(old_cap);
-    let next_phys = if groups.len() >= old_cap {
-        hashmap_next_backing_bytes::<[u64; 2], EntryVal>(old_cap)
-    } else {
-        0
-    };
-    group_res.try_grow(next_phys.saturating_add(orig_bytes.len()))?;
-    let mut owned = Vec::new();
-    if !orig_bytes.is_empty() {
-        owned.reserve_exact(orig_bytes.len());
-        owned.extend_from_slice(orig_bytes);
-    }
-    if owned.capacity() > orig_bytes.len() {
-        group_res.try_grow(owned.capacity() - orig_bytes.len())?;
-    }
-    if next_phys > 0 {
-        groups.reserve(1);
-        let new_phys = hashmap_backing_bytes::<[u64; 2], EntryVal>(groups.capacity());
-        let both = old_phys.saturating_add(next_phys);
-        if new_phys > both {
-            group_res.try_grow(new_phys - both)?;
-        } else if both > new_phys {
-            let _ = group_res.sync_exact(group_res.reserved().saturating_sub(both - new_phys));
-        }
-    }
-    groups.insert(fp, (1, len, code, owned));
-    Ok(())
-}
-
 /// Measures length of one non-null fallback row according to `layout`.
 ///
 /// # Errors
@@ -2116,23 +2060,14 @@ fn dispatch_q27_tile(
 ) -> DataFusionResult<()> {
     use crate::engine::FrontDecision;
     use crate::storage::dictionary::derive::DerivedLengthMetric;
-    use crate::engine::countwalk::{DerivedWindow, LengthLane};
-    #[cfg(test)]
-    use crate::engine::countwalk::PerCodeVerdict;
+    use crate::engine::countwalk::DerivedWindow;
     let win = DerivedWindow {
         part_id,
         ncodes,
         codes,
-        sel: None,
-        row_valid: None,
         derived_fps: fps,
-        derived_lengths: Some(byte_lens),
-        length_lane: LengthLane::PerRow(lengths),
+        derived_lengths: byte_lens,
         length_metric: DerivedLengthMetric::ByteLength,
-        #[cfg(test)]
-        verdict: PerCodeVerdict::AllKeep,
-        all_codes_valid: true,
-        condition_cache_covered: true,
     };
     let decision = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
         cw.consume(win, t1, store)
@@ -2353,7 +2288,6 @@ struct CountWalkSlotLayout {
 ///
 /// Propagates [`RecordDesc::try_new`] descriptor errors.
 fn build_general_slot_layout(
-    count_op: crate::engine::countwalk::CountWalkSlotOp,
     parted_floor: crate::engine::countwalk::PartHavingFloor,
     flags: (bool, bool, bool, bool),
 ) -> DataFusionResult<CountWalkSlotLayout> {
@@ -2361,7 +2295,7 @@ fn build_general_slot_layout(
     use crate::engine::{RecordDesc, SlotKind};
 
     let (has_sum_len, has_min_len, has_max_len, has_max_col) = flags;
-    let (mut kinds, mut slot_ops) = (vec![SlotKind::Count], vec![count_op]);
+    let (mut kinds, mut slot_ops) = (vec![SlotKind::Count], vec![CountWalkSlotOp::RowCount]);
     let mut push_opt = |enabled: bool, kind: SlotKind, op: CountWalkSlotOp| -> Option<usize> {
         enabled.then(|| {
             let idx = kinds.len();
@@ -2422,14 +2356,8 @@ fn build_countwalk_slot_layout(
         k: having.map_or(Some(0), |hf| i64::try_from(hf.min_count).ok()),
         strict_gt: false,
     };
-    let count_op = if spec.has_filter {
-        CountWalkSlotOp::SumVerdict
-    } else {
-        CountWalkSlotOp::RowCount
-    };
     if !use_parted {
         return build_general_slot_layout(
-            count_op,
             parted_floor,
             (has_sum_len, has_min_len, has_max_len, has_max_col),
         );
@@ -2438,7 +2366,7 @@ fn build_countwalk_slot_layout(
     let (slot_ops, sum_len_slot, min_code_slot) = if has_sum_len {
         (
             vec![
-                count_op,
+                CountWalkSlotOp::RowCount,
                 CountWalkSlotOp::SumLength,
                 CountWalkSlotOp::MinCode,
             ],
@@ -2446,7 +2374,7 @@ fn build_countwalk_slot_layout(
             2,
         )
     } else {
-        (vec![count_op, CountWalkSlotOp::MinCode], None, 1)
+        (vec![CountWalkSlotOp::RowCount, CountWalkSlotOp::MinCode], None, 1)
     };
     Ok(CountWalkSlotLayout {
         desc,

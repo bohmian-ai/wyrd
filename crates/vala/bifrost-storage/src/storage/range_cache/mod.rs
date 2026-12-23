@@ -28,7 +28,7 @@ pub use decoded_onpair::{DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES};
 pub use decoded_view::CachedDecodedVarBinView;
 pub use provenance::{
     SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_segment_identity,
-    buffer_storage_origin,
+    buffer_segment_path, buffer_storage_origin, origin_in_larger_read,
 };
 use provenance::{SegmentOrigin, find_charged_segment_backing};
 
@@ -61,11 +61,6 @@ const RANGE_CACHE_SHARDING_THRESHOLD_BYTES: usize = RANGE_CACHE_SHARDS * 64 * 10
 /// Cache key identifying one cached byte range or Vortex segment by object path
 /// and span.
 type RangeKey = (Arc<str>, Span);
-
-/// Cached segment lookup result exposed under `test-support`: `(bytes,
-/// alignment, optional (path_hash, file_offset))`.
-#[cfg(feature = "test-support")]
-pub type CachedSegmentHit = (Bytes, usize, Option<([u8; 32], u64)>);
 
 /// One lock-independent LRU shard of [`RangeCache`] with its own retained-byte
 /// accounting.
@@ -433,49 +428,6 @@ impl RangeCache {
         Self::new(limit, resources)
     }
 
-    /// Stages a segment read buffer for zero-copy adoption under `test-support`.
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn prepare_segment_read_for_test(&self, buffer: ByteBuffer) -> ByteBuffer {
-        self.prepare_segment_read(buffer)
-    }
-
-    /// Inserts a segment buffer using the production adoption path under
-    /// `test-support`.
-    #[cfg(feature = "test-support")]
-    pub fn put_segment_buffer_arc_for_test(
-        &self,
-        path: &Arc<str>,
-        segment: u32,
-        buffer: ByteBuffer,
-    ) {
-        self.put_segment_buffer_arc(path, segment, buffer);
-    }
-
-    /// Inserts a segment buffer requiring explicit `alignment` under
-    /// `test-support`.
-    #[cfg(feature = "test-support")]
-    pub fn put_segment_buffer_with_alignment_for_test(
-        &self,
-        path: &Arc<str>,
-        segment: u32,
-        buffer: ByteBuffer,
-        alignment: usize,
-    ) {
-        self.put_segment_buffer_with_alignment(path, segment, buffer, alignment);
-    }
-
-    /// Looks up a cached segment under `test-support`.
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn get_segment_arc_for_test(
-        &self,
-        path: &Arc<str>,
-        segment: u32,
-    ) -> Option<CachedSegmentHit> {
-        self.get_segment_arc(path, segment)
-    }
-
     /// Synchronously evicts one specific `(path, span)` entry for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn invalidate_for_test(&self, path: &Path, span: Span) {
@@ -556,6 +508,31 @@ impl RangeCache {
     pub fn peek_segment_arc(&self, path: &Arc<str>, segment: u32) -> Option<(Bytes, usize)> {
         self.peek_entry(path, Span::Segment(segment))
             .map(|entry| (entry.bytes, entry.alignment))
+    }
+
+    /// Removes a cached Vortex segment `(path, Span::Segment(segment))` from
+    /// its owning shard if resident, updating `used_bytes` and `total_bytes`
+    /// under the shard lock and dropping the evicted [`Entry`] outside the lock
+    /// so any live borrower-pinned [`ChargedSegmentBacking`] remains charged
+    /// until its last borrower drops.
+    pub fn remove_segment(&self, path: &Arc<str>, segment: u32) -> bool {
+        let span = Span::Segment(segment);
+        let idx = self.shard_index(path, &span);
+        let removed = {
+            let Ok(mut guard) = self.shards[idx].lock() else {
+                return false;
+            };
+            let Some(entry) = guard.lru.pop(&(Arc::clone(path), span)) else {
+                return false;
+            };
+            guard.used_bytes = guard.used_bytes.saturating_sub(entry.charged_bytes);
+            self.total_bytes
+                .fetch_sub(entry.charged_bytes, AtomicOrdering::AcqRel);
+            self.profile.record_eviction(1);
+            entry
+        };
+        drop(removed);
+        true
     }
 
     /// Maximum byte size of a single entry admitted to this cache.

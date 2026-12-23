@@ -112,57 +112,6 @@ fn nullable_varbinview_dict_validity_and_zero_copy_countwalk() {
     );
 }
 
-/// Verifies `estimate_radix_dest_bytes_cancellable` bounds actual
-/// `allocated_bytes()` for small dictionary counts (`total_dicts` in `{1, 2}`).
-fn assert_radix_dest_bytes_bounds_small_dicts(source_field: &Arc<Field>) {
-    let vx_session = vortex::session::VortexSession::empty();
-    let mut vx_ctx = vx_session.create_execution_ctx();
-    let ext_aggs = [DictGroupAggKind::MinSameCol {
-        data_type: DataType::Utf8,
-    }];
-    let counter = make_all_valid_counter(2, &[0u32, 1]);
-    let mut ext_sources = Vec::new();
-    for dict_idx in 0..2_usize {
-        let vals = [
-            format!("https://example.com/dict-{dict_idx}/alpha"),
-            format!("https://example.com/dict-{dict_idx}/beta"),
-        ];
-        let dict_slice = make_vbv_slice(vals.iter().map(|s| Some(s.as_str())), &mut vx_ctx);
-        let mut ext_acc = DictGroupAccumulator::new(&ext_aggs);
-        ext_acc
-            .consume_live_codes(dict_slice, &counter.view(), source_field, None, None, None)
-            .expect("live codes");
-        ext_sources.push(ext_acc);
-    }
-    for count in [1_usize, 2] {
-        let slice = &ext_sources[..count];
-        let sel: Vec<(u32, u32)> = slice
-            .iter()
-            .enumerate()
-            .flat_map(|(s, a)| {
-                (0..a.len()).map(move |g| {
-                    (
-                        u32::try_from(s).expect("s fits u32"),
-                        u32::try_from(g).expect("g fits u32"),
-                    )
-                })
-            })
-            .collect();
-        let (est, arena_hint) = DictGroupAccumulator::estimate_radix_dest_bytes_cancellable(
-            slice, &sel, &ext_aggs, None,
-        )
-        .expect("estimate");
-        let mut dst =
-            DictGroupAccumulator::with_capacity_and_arena(&ext_aggs, sel.len(), arena_hint);
-        dst.merge_selected_from(slice, &sel).expect("merge ext");
-        assert!(
-            est >= dst.allocated_bytes(),
-            "estimate_radix_dest_bytes ({est}) must cover actual allocated_bytes ({}) for total_dicts={count}",
-            dst.allocated_bytes()
-        );
-    }
-}
-
 /// Class C proof: `DictGroupAccumulator::merge_from` and
 /// `merge_selected_from` reuse precomputed 64-bit hashes with ZERO
 /// re-hashing (`merge_rehash_count == 0`).
@@ -202,8 +151,6 @@ fn cached_hash_accumulator_merge_zero_rehashes() {
         .expect("merge_selected_from");
     assert_eq!(part.keys().hash_computations(), 0);
     assert_eq!(part.len(), 120);
-
-    assert_radix_dest_bytes_bounds_small_dicts(&source_field);
 }
 
 /// Verifies partitioned radix Top-K emission matches single-accumulator Top-K
@@ -437,9 +384,13 @@ fn assert_dict_str_forced_hash_collisions(slice0: DictValuesSlice) {
     assert_eq!(ga, ga2);
     assert_eq!(col_table.arena().allocated_bytes(), 0);
 
-    let emitted_col = col_table
-        .emit_arrow_column_selected(&DataType::Utf8, &[ga, gb], &col_reg)
-        .expect("emit colliding dict keys");
+    let emitted_col = GroupKeyTable::emit_arrow_column_from_pairs(
+        &DataType::Utf8,
+        [ga, gb]
+            .into_iter()
+            .map(|idx| (&col_table.keys()[idx], col_table.arena(), &col_reg)),
+    )
+    .expect("emit colliding dict keys");
     let emitted_str = emitted_col
         .as_any()
         .downcast_ref::<StringArray>()
@@ -1308,12 +1259,12 @@ fn cached_flat_dict_reuses_entry_hashes_with_zero_rehash_dense_and_sparse() {
     };
 
     let cache = ImmutableFileCache::new(4 << 20, None);
-    let key = FlatDictKey {
-        tenant_id: wyrd_spec::DataTenantId::new_v7(),
-        object: ObjectIdentity::from_path("warehouse/hits/rehash_test.vortex", None),
-        col_id: 7,
-        dict_slice_id: 0,
-    };
+    let key = FlatDictKey::logical(
+        wyrd_spec::DataTenantId::new_v7(),
+        ObjectIdentity::from_path("warehouse/hits/rehash_test.vortex", None),
+        7,
+        0,
+    );
     let n = 64_usize;
     let (mut offsets, mut bytes) = (vec![0_u32], Vec::new());
     for i in 0..n {
@@ -1715,67 +1666,4 @@ async fn unsorted_dict_min_text_skips_excluded_fault_before_eval() {
         err.to_string().contains("injected unsorted fault"),
         "err={err}"
     );
-}
-
-#[test]
-fn unsorted_group_initial_insert_refusal_settles_zero() {
-    use crate::fused::grouped_exec::fold_unsorted_group_entry;
-    use crate::fused::memory::FusedReservation;
-    use crate::resources::hashmap_bytes::{hashmap_backing_bytes, hashmap_next_backing_bytes};
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use std::collections::HashMap;
-
-    type V = (u64, u64, u32, Vec<u8>);
-    let init = hashmap_next_backing_bytes::<[u64; 2], V>(0);
-    let grow = hashmap_next_backing_bytes::<[u64; 2], V>(3);
-    // Exact 1-byte-short refusal on initial allocation.
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(init + 128 - 1));
-    let mut group_res = FusedReservation::new("cw_unsorted_init_oom", &pool);
-    let mut groups: HashMap<[u64; 2], V> = HashMap::new();
-    let err = fold_unsorted_group_entry(&mut groups, &mut group_res, [1, 2], 128, 0, &[b'z'; 128])
-        .unwrap_err();
-    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-    assert_eq!((groups.len(), groups.capacity()), (0, 0));
-    drop(group_res);
-    assert_eq!(pool.reserved(), 0);
-    // Exact initial funding + 1-byte-short resize-overlap refusal on 4th group.
-    let pool2: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(init + grow + 4 - 1));
-    let mut res2 = FusedReservation::new("cw_unsorted_grow_oom", &pool2);
-    let mut g2: HashMap<[u64; 2], V> = HashMap::new();
-    for i in 0_u32..3 {
-        let k = u64::from(i);
-        fold_unsorted_group_entry(&mut g2, &mut res2, [k, k + 1], 1, i, b"a").unwrap();
-    }
-    assert_eq!(
-        pool2.reserved(),
-        hashmap_backing_bytes::<[u64; 2], V>(g2.capacity()) + 3
-    );
-    let err2 = fold_unsorted_group_entry(&mut g2, &mut res2, [9, 9], 1, 9, b"b").unwrap_err();
-    assert!(matches!(err2, DataFusionError::ResourcesExhausted(_)));
-    assert_eq!((g2.len(), g2.capacity()), (3, 3));
-    drop((g2, res2));
-    assert_eq!(pool2.reserved(), 0);
-}
-
-#[test]
-fn unsorted_group_min_replacement_refusal_settles_zero() {
-    use crate::fused::grouped_exec::fold_unsorted_group_entry;
-    use crate::fused::memory::FusedReservation;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use std::collections::HashMap;
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512));
-    let mut group_res = FusedReservation::new("cw_unsorted_min_oom", &pool);
-    let mut groups: HashMap<[u64; 2], (u64, u64, u32, Vec<u8>)> = HashMap::new();
-    fold_unsorted_group_entry(&mut groups, &mut group_res, [1, 2], 4, 0, b"zzzz").unwrap();
-    let used = pool.reserved();
-    let rem = 512 - used;
-    let bigger_min = vec![b'a'; rem + 64];
-    let err = fold_unsorted_group_entry(&mut groups, &mut group_res, [1, 2], 1, 1, &bigger_min)
-        .unwrap_err();
-    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-    assert_eq!(groups[&[1, 2]].3.as_slice(), b"zzzz");
-    assert!(groups[&[1, 2]].3.capacity() < bigger_min.len());
-    drop((groups, group_res));
-    assert_eq!(pool.reserved(), 0);
 }

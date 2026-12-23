@@ -29,6 +29,7 @@ fn sample_load_metrics() -> LoadMetrics {
         total_vortex_bytes: 64 * 1024 * 1024,
         total_vortex_objects: 2,
         storage_format: "vortex".to_owned(),
+        startup_time_secs: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn sample_config(profile: Option<ProfileMode>) -> ClickBenchConfig {
         run_mode: ClickBenchRunMode::Full,
         verify: true,
         tuned: false,
+        cold_isolation: crate::clickbench::ColdRunIsolation::SharedServer,
         allow_dirty: false,
         mode,
         run_id: None,
@@ -519,6 +521,7 @@ fn work_diagnostics_preserves_official_result_json_schema() {
         "date",
         "machine",
         "cluster_size",
+        "tuned",
         "comment",
         "tags",
         "load_time",

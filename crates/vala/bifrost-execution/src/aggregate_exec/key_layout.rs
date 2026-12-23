@@ -1,0 +1,701 @@
+//! Physical group-key layout descriptors, fixed-width packing, and Arrow key
+//! array emission for [`super::VortexAggregateExec`].
+
+use std::sync::Arc;
+
+use arrow::array::{Array as _, ArrayRef, BooleanBuilder, PrimitiveBuilder};
+use arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Date32Type, Date64Type, FieldRef, Float32Type, Float64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
+};
+
+use crate::fused::top_k::BorrowedSortVal;
+use crate::vortex_scan::vector::arrow::is_str_or_bin_type;
+
+/// Describes one fixed-width key column packed into a `u32`, `u64`, or `u128`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixedKeyCol {
+    /// Column index inside the scan's needed-column projection.
+    pub(crate) proj_col: usize,
+    /// Arrow data type of this key column.
+    pub(crate) data_type: DataType,
+    /// Whether this column may contain SQL `NULL`.
+    pub(crate) nullable: bool,
+    /// Starting bit offset of the value bits in the packed integer.
+    pub(crate) bit_offset: u8,
+    /// Number of value bits (`1`, `8`, `16`, `32`, or `64`).
+    pub(crate) bit_width: u8,
+    /// Bit position of the validity flag (`1` = non-null, `0` = null), when `nullable`.
+    pub(crate) null_bit: Option<u8>,
+}
+
+/// Bit-packed layout for 1 or more fixed-width key columns fitting in `u32`/`u64`/`u128`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixedKeySchema {
+    /// Packed columns in output order.
+    pub(crate) cols: Vec<FixedKeyCol>,
+    /// Total bits consumed (including nullability flags).
+    pub(crate) total_bits: u16,
+    /// When `true`, `cols.len() == 1` is a nullable 32-bit or 64-bit column
+    /// packed with 0 null bits into `u32`/`u64`, routing `NULL` key rows into
+    /// a dedicated 1-slot side accumulator instead of widening to `u64`/`u128`.
+    pub(crate) single_col_null_side: bool,
+}
+
+/// Describes one UTF-8 or binary string key column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StrKeySchema {
+    /// Column index inside the scan's needed-column projection.
+    pub(crate) proj_col: usize,
+    /// Arrow output data type (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary`, `BinaryView`).
+    pub(crate) data_type: DataType,
+    /// Whether this column may contain SQL `NULL`.
+    pub(crate) nullable: bool,
+}
+
+/// Output slot selector normalizing column order for [`KeyLayout::FixedPlusStr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedPlusStrOutputSlot {
+    /// Emit fixed column at index `i` in `fixed_schema.cols`.
+    Fixed(usize),
+    /// Emit the single string column.
+    Str,
+}
+
+/// Normalized schema for 1–2 fixed-width columns (fitting in `u128`) plus 1 string column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixedPlusStrSchema {
+    /// Packed fixed-width columns (total bits `<= 128`, accommodating nullable `Int64` + narrow keys).
+    pub(crate) fixed_schema: FixedKeySchema,
+    /// The single variable-length string column.
+    pub(crate) str_col: StrKeySchema,
+    /// Output column order mapping back to the original SQL `GROUP BY` order.
+    pub(crate) output_order: Vec<FixedPlusStrOutputSlot>,
+}
+
+/// Integer comparison operator supported by native [`CaseIntPred`] evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntCmpOp {
+    /// Equal (`=`).
+    Eq,
+    /// Not equal (`<>` / `!=`).
+    NotEq,
+    /// Less than (`<`).
+    Lt,
+    /// Less than or equal (`<=`).
+    LtEq,
+    /// Greater than (`>`).
+    Gt,
+    /// Greater than or equal (`>=`).
+    GtEq,
+}
+
+impl IntCmpOp {
+    /// Flips the comparison operator when swapping left and right operands.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::NotEq => Self::NotEq,
+            Self::Lt => Self::Gt,
+            Self::LtEq => Self::GtEq,
+            Self::Gt => Self::Lt,
+            Self::GtEq => Self::LtEq,
+        }
+    }
+
+    /// Evaluates `lhs <self> rhs` for signed 64-bit integers.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn eval_i64(self, lhs: i64, rhs: i64) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::NotEq => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::LtEq => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::GtEq => lhs >= rhs,
+        }
+    }
+
+    /// Evaluates `lhs <self> rhs` for unsigned 64-bit integers.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn eval_u64(self, lhs: u64, rhs: u64) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::NotEq => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::LtEq => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::GtEq => lhs >= rhs,
+        }
+    }
+}
+
+/// Native integer predicate tree for `CASE WHEN <pred> THEN <str_col> ELSE <const> END`.
+///
+/// Evaluated with exact SQL three-valued logic (`NULL` propagates through
+/// `AND`/`OR`/`NOT`, and `CASE WHEN NULL ...` takes the `ELSE` branch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CaseIntPred {
+    /// Signed integer column comparison (`proj_col <op> rhs`).
+    ColCmpI64 {
+        /// Column index inside `DecodedSegment::columns`.
+        proj_col: usize,
+        /// Comparison operator.
+        op: IntCmpOp,
+        /// Right-hand signed integer literal.
+        rhs: i64,
+    },
+    /// Unsigned 64-bit integer column comparison (`proj_col <op> rhs`).
+    ColCmpU64 {
+        /// Column index inside `DecodedSegment::columns`.
+        proj_col: usize,
+        /// Comparison operator.
+        op: IntCmpOp,
+        /// Right-hand unsigned 64-bit integer literal.
+        rhs: u64,
+    },
+    /// Conjunction (`lhs AND rhs`) with SQL three-valued logic.
+    And(Box<Self>, Box<Self>),
+    /// Disjunction (`lhs OR rhs`) with SQL three-valued logic.
+    Or(Box<Self>, Box<Self>),
+    /// Negation (`NOT inner`) with SQL three-valued logic.
+    Not(Box<Self>),
+}
+
+/// Native `CASE WHEN <pred> THEN <dict_col> ELSE <else_bytes> END` selection
+/// evaluated by selecting dictionary codes without materializing string payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaseDictSelect {
+    /// Native integer predicate evaluated with SQL three-valued logic.
+    pub(crate) pred: CaseIntPred,
+    /// Constant bytes returned when `pred` is `false` or `NULL`, or `None` for `ELSE NULL`.
+    pub(crate) else_bytes: Option<Vec<u8>>,
+}
+
+/// One string/binary key column inside [`CompositeDictKeySchema`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompositeStrCol {
+    /// Source string column index inside `DecodedSegment::columns`.
+    pub(crate) proj_col: usize,
+    /// Arrow output data type (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary`, `BinaryView`).
+    pub(crate) data_type: DataType,
+    /// Whether this output column may contain SQL `NULL`.
+    pub(crate) nullable: bool,
+    /// Optional native `CASE` handle selection over `proj_col` and a constant.
+    pub(crate) case_sel: Option<CaseDictSelect>,
+}
+
+/// Output slot selector normalizing column order for [`CompositeDictKeySchema`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompositeOutputSlot {
+    /// Emit fixed column at index `i` in `fixed_schema.cols`.
+    Fixed(usize),
+    /// Emit string column at index `i` in `str_cols`.
+    Str(usize),
+}
+
+/// Composite key schema packing `0..=128` bits of fixed-width columns plus
+/// `1..=64` string/binary columns, each a fingerprint image in the record key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompositeDictKeySchema {
+    /// Packed fixed-width columns (may be empty for pure multi-string keys).
+    pub(crate) fixed_schema: FixedKeySchema,
+    /// Fixed-width header class: `0` (0 B), `1` (8 B), or `2` (16 B).
+    pub(crate) fixed_class: u8,
+    /// String/binary columns, each keyed by its value's fingerprint image.
+    pub(crate) str_cols: Vec<CompositeStrCol>,
+    /// Output column order mapping back to original SQL `GROUP BY` order.
+    pub(crate) output_order: Vec<CompositeOutputSlot>,
+}
+
+impl FixedKeySchema {
+    /// Packs `specs` sequentially into a [`FixedKeySchema`] if all types are fixed-width
+    /// and total bit width is `<= max_bits`.
+    ///
+    /// When `allow_null_side` is `true` and `specs` is a single nullable column
+    /// whose value width equals `max_bits` (e.g. nullable `Int32` in `u32` or
+    /// nullable `Int64` in `u64`), packs the value with 0 null bits and sets
+    /// `single_col_null_side = true`.
+    pub(crate) fn try_new(
+        specs: &[(usize, DataType, bool)],
+        max_bits: u16,
+        allow_null_side: bool,
+    ) -> Option<Self> {
+        if allow_null_side && specs.len() == 1 && specs[0].2 {
+            let width = fixed_bit_width(&specs[0].1)?;
+            if u16::from(width) <= max_bits && u16::from(width) + 1 > max_bits {
+                return Some(Self {
+                    cols: vec![FixedKeyCol {
+                        proj_col: specs[0].0,
+                        data_type: specs[0].1.clone(),
+                        nullable: true,
+                        bit_offset: 0,
+                        bit_width: width,
+                        null_bit: None,
+                    }],
+                    total_bits: u16::from(width),
+                    single_col_null_side: true,
+                });
+            }
+        }
+        let mut cols = Vec::with_capacity(specs.len());
+        let mut bit_cursor: u16 = 0;
+        for (proj_col, dt, nullable) in specs {
+            let width = fixed_bit_width(dt)?;
+            let null_bit = if *nullable {
+                let nb = bit_cursor;
+                bit_cursor = bit_cursor.checked_add(1)?;
+                Some(u8::try_from(nb).ok()?)
+            } else {
+                None
+            };
+            let bit_offset = u8::try_from(bit_cursor).ok()?;
+            bit_cursor = bit_cursor.checked_add(u16::from(width))?;
+            if bit_cursor > max_bits {
+                return None;
+            }
+            cols.push(FixedKeyCol {
+                proj_col: *proj_col,
+                data_type: dt.clone(),
+                nullable: *nullable,
+                bit_offset,
+                bit_width: width,
+                null_bit,
+            });
+        }
+        Some(Self {
+            cols,
+            total_bits: bit_cursor,
+            single_col_null_side: false,
+        })
+    }
+
+    /// Decodes the key columns of `len` groups whose packed words `word_at`
+    /// returns, `None` standing for the separate single-column null group.
+    pub(crate) fn decode_keys(
+        &self,
+        len: usize,
+        word_at: impl Fn(usize) -> Option<u128>,
+    ) -> Vec<ArrayRef> {
+        self.cols
+            .iter()
+            .map(|col| decode_fixed_col(col, len, &word_at))
+            .collect()
+    }
+}
+
+impl CaseIntPred {
+    /// Returns the integer type this predicate reads projected column
+    /// `proj_col` as, or `None` when it does not read that column.
+    fn column_type(&self, proj_col: usize) -> Option<&'static DataType> {
+        match self {
+            Self::ColCmpI64 { proj_col: c, .. } => (*c == proj_col).then_some(&DataType::Int64),
+            Self::ColCmpU64 { proj_col: c, .. } => (*c == proj_col).then_some(&DataType::UInt64),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.column_type(proj_col).or_else(|| b.column_type(proj_col))
+            }
+            Self::Not(inner) => inner.column_type(proj_col),
+        }
+    }
+}
+
+impl CompositeDictKeySchema {
+    /// Returns the integer type the `CASE` predicates read projected column
+    /// `proj_col` as, or `None` when no predicate reads it.
+    pub(crate) fn predicate_type(&self, proj_col: usize) -> Option<&'static DataType> {
+        let mut cases = self.str_cols.iter().filter_map(|c| c.case_sel.as_ref());
+        cases.find_map(|case| case.pred.column_type(proj_col))
+    }
+
+    /// Attempts to build a [`CompositeDictKeySchema`] from `key_cols` and
+    /// optional per-key [`CaseDictSelect`] overrides.
+    ///
+    /// Returns `None` if any column is neither fixed-width nor string/binary,
+    /// if fixed columns exceed 128 bits, or if the string column count is `0`
+    /// or exceeds `64`.
+    #[must_use]
+    pub(crate) fn try_new(
+        key_cols: &[(usize, FieldRef)],
+        case_selects: &[Option<CaseDictSelect>],
+    ) -> Option<Self> {
+        let mut fixed_specs: Vec<(usize, DataType, bool)> = Vec::new();
+        let mut str_cols: Vec<CompositeStrCol> = Vec::new();
+        let mut output_order: Vec<CompositeOutputSlot> = Vec::with_capacity(key_cols.len());
+
+        for (idx, (proj_col, field)) in key_cols.iter().enumerate() {
+            let dt = field.data_type();
+            if is_str_or_bin_type(dt) {
+                let case_sel = case_selects.get(idx).cloned().flatten();
+                output_order.push(CompositeOutputSlot::Str(str_cols.len()));
+                str_cols.push(CompositeStrCol {
+                    proj_col: *proj_col,
+                    data_type: dt.clone(),
+                    nullable: field.is_nullable(),
+                    case_sel,
+                });
+            } else if fixed_bit_width(dt).is_some() {
+                if case_selects.get(idx).is_some_and(Option::is_some) {
+                    return None;
+                }
+                output_order.push(CompositeOutputSlot::Fixed(fixed_specs.len()));
+                fixed_specs.push((*proj_col, dt.clone(), field.is_nullable()));
+            } else {
+                return None;
+            }
+        }
+        if str_cols.is_empty() || str_cols.len() > 64 {
+            return None;
+        }
+        let fixed_schema = if fixed_specs.is_empty() {
+            FixedKeySchema {
+                cols: Vec::new(),
+                total_bits: 0,
+                single_col_null_side: false,
+            }
+        } else {
+            FixedKeySchema::try_new(&fixed_specs, 128, false)?
+        };
+        let fixed_class = if fixed_schema.cols.is_empty() {
+            0
+        } else if fixed_schema.total_bits <= 64 {
+            1
+        } else {
+            2
+        };
+        Some(Self {
+            fixed_schema,
+            fixed_class,
+            str_cols,
+            output_order,
+        })
+    }
+}
+
+impl FixedKeySchema {
+    /// Extracts a [`BorrowedSortVal`] from a packed fixed-width `u128` word for
+    /// key column `col_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `col_idx >= self.cols.len()`.
+    #[inline]
+    pub(crate) fn borrowed_sort_val(&self, word: u128, col_idx: usize) -> BorrowedSortVal<'static> {
+        let col = &self.cols[col_idx];
+        if let Some(nb) = col.null_bit
+            && ((word >> nb) & 1) == 0
+        {
+            return match col.data_type {
+                DataType::Float32 | DataType::Float64 => BorrowedSortVal::F64(None),
+                DataType::UInt64 => BorrowedSortVal::U64(None),
+                _ => BorrowedSortVal::I64(None),
+            };
+        }
+        let mask = if col.bit_width == 64 {
+            u128::from(u64::MAX)
+        } else {
+            (1u128 << col.bit_width) - 1
+        };
+        let raw = u64::try_from((word >> col.bit_offset) & mask).expect("masked value fits in u64");
+        let bs = raw.to_le_bytes();
+        match col.data_type {
+            DataType::Float32 => {
+                BorrowedSortVal::F64(Some(f64::from(f32::from_bits(u32::from_le_bytes([
+                    bs[0], bs[1], bs[2], bs[3],
+                ])))))
+            }
+            DataType::Float64 => BorrowedSortVal::F64(Some(f64::from_bits(raw))),
+            DataType::UInt64 => BorrowedSortVal::U64(Some(raw)),
+            DataType::Int8 => BorrowedSortVal::I64(Some(i64::from(bs[0].cast_signed()))),
+            DataType::Int16 => BorrowedSortVal::I64(Some(i64::from(
+                u16::from_le_bytes([bs[0], bs[1]]).cast_signed(),
+            ))),
+            DataType::Int32 | DataType::Date32 => BorrowedSortVal::I64(Some(i64::from(
+                u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]]).cast_signed(),
+            ))),
+            _ => BorrowedSortVal::I64(Some(raw.cast_signed())),
+        }
+    }
+}
+
+/// Seven orthogonal width-driven physical key layouts supported by the
+/// permanent native grouped execution engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyLayout {
+    /// Global aggregation (0 GROUP BY keys).
+    Empty,
+    /// Packed fixed-width keys fitting in `u32` (`<= 32` bits).
+    FixedU32(FixedKeySchema),
+    /// Packed fixed-width keys fitting in `u64` (`33..=64` bits).
+    FixedU64(FixedKeySchema),
+    /// Packed fixed-width keys fitting in `u128` (`65..=128` bits).
+    FixedU128(FixedKeySchema),
+    /// Single string/binary key.
+    SingleString(StrKeySchema),
+    /// Fixed-width key(s) fitting in `u128` plus one string/binary key.
+    FixedPlusStr(FixedPlusStrSchema),
+    /// Multi-string or conditional composite dictionary key schema.
+    Composite(CompositeDictKeySchema),
+}
+
+impl KeyLayout {
+    /// Selects the narrowest native [`KeyLayout`] strictly from the key
+    /// columns' types, nullability, total bit width, and optional native `CASE`
+    /// dictionary-handle selections; returns `None` when the key shape must
+    /// remain on DataFusion.
+    #[must_use]
+    pub(crate) fn try_choose_with_case(
+        key_cols: &[(usize, FieldRef)],
+        case_selects: &[Option<CaseDictSelect>],
+    ) -> Option<Self> {
+        if case_selects.iter().any(Option::is_some) {
+            return CompositeDictKeySchema::try_new(key_cols, case_selects).map(Self::Composite);
+        }
+        Self::try_choose(key_cols)
+    }
+
+    /// Selects the narrowest native [`KeyLayout`] strictly from the key
+    /// columns' types, nullability, and total bit width; returns `None` when
+    /// the key shape cannot be represented natively.
+    #[must_use]
+    pub(crate) fn try_choose(key_cols: &[(usize, FieldRef)]) -> Option<Self> {
+        if key_cols.is_empty() {
+            return Some(Self::Empty);
+        }
+        if key_cols.len() == 1 && is_str_or_bin_type(key_cols[0].1.data_type()) {
+            return Some(Self::SingleString(StrKeySchema {
+                proj_col: key_cols[0].0,
+                data_type: key_cols[0].1.data_type().clone(),
+                nullable: key_cols[0].1.is_nullable(),
+            }));
+        }
+
+        let fixed_specs: Vec<(usize, DataType, bool)> = key_cols
+            .iter()
+            .map(|(col, f)| (*col, f.data_type().clone(), f.is_nullable()))
+            .collect();
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 32, true) {
+            return Some(Self::FixedU32(schema));
+        }
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 64, true) {
+            return Some(Self::FixedU64(schema));
+        }
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 128, false) {
+            return Some(Self::FixedU128(schema));
+        }
+
+        let str_positions: Vec<usize> = key_cols
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, f))| is_str_or_bin_type(f.data_type()))
+            .map(|(idx, _)| idx)
+            .collect();
+        if str_positions.len() == 1 && key_cols.len() >= 2 {
+            let str_pos = str_positions[0];
+            let mut fixed_only = Vec::with_capacity(key_cols.len() - 1);
+            let mut output_order = Vec::with_capacity(key_cols.len());
+            for (idx, (proj_col, f)) in key_cols.iter().enumerate() {
+                if idx == str_pos {
+                    output_order.push(FixedPlusStrOutputSlot::Str);
+                } else {
+                    output_order.push(FixedPlusStrOutputSlot::Fixed(fixed_only.len()));
+                    fixed_only.push((*proj_col, f.data_type().clone(), f.is_nullable()));
+                }
+            }
+            if let Some(fixed_schema) = FixedKeySchema::try_new(&fixed_only, 128, false) {
+                let (str_proj_col, str_field) = &key_cols[str_pos];
+                return Some(Self::FixedPlusStr(FixedPlusStrSchema {
+                    fixed_schema,
+                    str_col: StrKeySchema {
+                        proj_col: *str_proj_col,
+                        data_type: str_field.data_type().clone(),
+                        nullable: str_field.is_nullable(),
+                    },
+                    output_order,
+                }));
+            }
+        }
+
+        CompositeDictKeySchema::try_new(key_cols, &[]).map(Self::Composite)
+    }
+
+    /// Returns the number of output GROUP BY key columns.
+    #[inline]
+    pub(crate) fn num_key_cols(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::FixedU32(s) | Self::FixedU64(s) | Self::FixedU128(s) => s.cols.len(),
+            Self::SingleString(_) => 1,
+            Self::FixedPlusStr(s) => s.output_order.len(),
+            Self::Composite(s) => s.output_order.len(),
+        }
+    }
+
+    /// Returns a concise display name for EXPLAIN output.
+    #[inline]
+    pub(crate) const fn display_name(&self) -> &'static str {
+        match self {
+            Self::Empty => "Empty",
+            Self::FixedU32(_) => "FixedU32",
+            Self::FixedU64(_) => "FixedU64",
+            Self::FixedU128(_) => "FixedU128",
+            Self::SingleString(_) => "SingleString",
+            Self::FixedPlusStr(_) => "FixedPlusStr",
+            Self::Composite(_) => "CompositeDict",
+        }
+    }
+}
+
+/// Generic helper building a primitive Arrow array of type `T` from an index
+/// closure `value_at(i) -> Option<T::Native>`.
+pub(crate) fn emit_prim_array<T: ArrowPrimitiveType>(
+    len: usize,
+    value_at: impl Fn(usize) -> Option<T::Native>,
+) -> ArrayRef {
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+    for i in 0..len {
+        builder.append_option(value_at(i));
+    }
+    Arc::new(builder.finish())
+}
+
+/// Generic helper building a timestamp Arrow array with optional timezone.
+pub(crate) fn emit_timestamp_array<T: ArrowPrimitiveType<Native = i64>>(
+    len: usize,
+    tz: Option<Arc<str>>,
+    value_at: impl Fn(usize) -> Option<i64>,
+) -> ArrayRef {
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+    for i in 0..len {
+        builder.append_option(value_at(i));
+    }
+    let arr = builder.finish();
+    let unit = match arr.data_type() {
+        DataType::Timestamp(u, _) => *u,
+        _ => TimeUnit::Microsecond,
+    };
+    let arr = match tz {
+        Some(tz) => arr.with_data_type(DataType::Timestamp(unit, Some(tz))),
+        None => arr,
+    };
+    Arc::new(arr)
+}
+
+/// Returns the fixed bit width of `dt`, or `None` if not a supported fixed-width key type.
+#[inline]
+const fn fixed_bit_width(dt: &DataType) -> Option<u8> {
+    match dt {
+        DataType::Boolean => Some(1),
+        DataType::Int8 | DataType::UInt8 => Some(8),
+        DataType::Int16 | DataType::UInt16 => Some(16),
+        DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => Some(32),
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Date64
+        | DataType::Float64
+        | DataType::Timestamp(_, _) => Some(64),
+        _ => None,
+    }
+}
+
+/// Extracts a packed column directly from the caller's native key words.
+fn decode_fixed_col(
+    col: &FixedKeyCol,
+    len: usize,
+    word_at: impl Fn(usize) -> Option<u128>,
+) -> ArrayRef {
+    let val_mask: u128 = if col.bit_width == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << col.bit_width) - 1
+    };
+    decode_fixed_col_with(col, len, |i| {
+        let word = word_at(i)?;
+        if let Some(nb) = col.null_bit
+            && ((word >> nb) & 1) == 0
+        {
+            return None;
+        }
+        Some(u64::try_from((word >> col.bit_offset) & val_mask).expect("masked value fits in u64"))
+    })
+}
+
+/// Shared decoder turning per-row `Option<u64>` extracted bits into a typed Arrow array.
+fn decode_fixed_col_with(
+    col: &FixedKeyCol,
+    len: usize,
+    extract: impl Fn(usize) -> Option<u64>,
+) -> ArrayRef {
+    let u16_of = |v: u64| {
+        let bs = v.to_le_bytes();
+        u16::from_le_bytes([bs[0], bs[1]])
+    };
+    let u32_of = |v: u64| {
+        let bs = v.to_le_bytes();
+        u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])
+    };
+
+    match &col.data_type {
+        DataType::Boolean => {
+            let mut b = BooleanBuilder::with_capacity(len);
+            for i in 0..len {
+                b.append_option(extract(i).map(|v| v != 0));
+            }
+            Arc::new(b.finish())
+        }
+        DataType::Int8 => emit_prim_array::<Int8Type>(len, |i| {
+            extract(i).map(|v| v.to_le_bytes()[0].cast_signed())
+        }),
+        DataType::Int16 => {
+            emit_prim_array::<Int16Type>(len, |i| extract(i).map(|v| u16_of(v).cast_signed()))
+        }
+        DataType::Int32 => {
+            emit_prim_array::<Int32Type>(len, |i| extract(i).map(|v| u32_of(v).cast_signed()))
+        }
+        DataType::Int64 => emit_prim_array::<Int64Type>(len, |i| extract(i).map(u64::cast_signed)),
+        DataType::UInt8 => {
+            emit_prim_array::<UInt8Type>(len, |i| extract(i).map(|v| v.to_le_bytes()[0]))
+        }
+        DataType::UInt16 => emit_prim_array::<UInt16Type>(len, |i| extract(i).map(u16_of)),
+        DataType::UInt32 => emit_prim_array::<UInt32Type>(len, |i| extract(i).map(u32_of)),
+        DataType::UInt64 => emit_prim_array::<UInt64Type>(len, extract),
+        DataType::Date32 => {
+            emit_prim_array::<Date32Type>(len, |i| extract(i).map(|v| u32_of(v).cast_signed()))
+        }
+        DataType::Date64 => {
+            emit_prim_array::<Date64Type>(len, |i| extract(i).map(u64::cast_signed))
+        }
+        DataType::Float32 => {
+            emit_prim_array::<Float32Type>(len, |i| extract(i).map(|v| f32::from_bits(u32_of(v))))
+        }
+        DataType::Float64 => {
+            emit_prim_array::<Float64Type>(len, |i| extract(i).map(f64::from_bits))
+        }
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            emit_timestamp_array::<TimestampSecondType>(len, tz.clone(), |i| {
+                extract(i).map(u64::cast_signed)
+            })
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            emit_timestamp_array::<TimestampMillisecondType>(len, tz.clone(), |i| {
+                extract(i).map(u64::cast_signed)
+            })
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            emit_timestamp_array::<TimestampMicrosecondType>(len, tz.clone(), |i| {
+                extract(i).map(u64::cast_signed)
+            })
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            emit_timestamp_array::<TimestampNanosecondType>(len, tz.clone(), |i| {
+                extract(i).map(u64::cast_signed)
+            })
+        }
+        other => unreachable!("unsupported fixed key column type: {other:?}"),
+    }
+}

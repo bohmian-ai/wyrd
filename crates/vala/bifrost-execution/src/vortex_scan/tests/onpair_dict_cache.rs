@@ -343,7 +343,7 @@ async fn verify_onpair_cold_and_warm(
         stats_cold.staged_varbinview_copies, 0,
         "OnPair cold miss must perform 0 VarBinView copies ({path_str}, is_async={is_async})"
     );
-    assert_eq!(stats_cold.legacy_dict_fallbacks, 0);
+    assert_eq!(stats_cold.dict_fallbacks, 0);
     assert_eq!(stats_cold.prefix_scans, 1);
     assert_eq!(stats_cold.flat_dict_builds, 1);
 
@@ -484,7 +484,7 @@ async fn front_coded_dict_cache_onpair_cache_refusal_charges_and_releases_cleanl
                 "uncached OnPair dict must retain execution-pool reservation"
             );
             assert_eq!(file_cache.dict_hot_path_stats().staged_varbinview_copies, 0);
-            assert_eq!(file_cache.dict_hot_path_stats().legacy_dict_fallbacks, 0);
+            assert_eq!(file_cache.dict_hot_path_stats().dict_fallbacks, 0);
             drop(retained);
             drop(decoded);
             drop(fc_cache);

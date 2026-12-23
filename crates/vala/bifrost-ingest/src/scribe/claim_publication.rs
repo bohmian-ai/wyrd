@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use crate::catalog::TenantTableBinding;
 use crate::contracts::ScribeError;
-use crate::parquet::object_uploader::VerifiedParquetObject;
+use crate::parquet::published_object::VerifiedParquetObject;
 use crate::scribe::assembly::{ScribeAssemblyKey, StagedMemberId, StagingClaim};
 use crate::scribe::file_list_writer::{self, FileListCommitKey};
 use crate::scribe::hot_stage::{ClaimCommit, DirectMember, ScribeHotStage, StagedLsnRange};
@@ -86,7 +86,7 @@ pub struct ClaimPublisher {
 }
 
 impl ClaimPublisher {
-    /// Binds the publisher to the staged namespace, uploader, and fenced owner.
+    /// Binds the publisher to the staged namespace and fenced owner.
     #[must_use]
     pub const fn new(
         stage: Arc<ScribeHotStage>,

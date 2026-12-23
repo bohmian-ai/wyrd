@@ -186,7 +186,7 @@ async fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
         EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 1500, 1, &pool, cancel.clone())
             .expect("worker");
     worker
-        .consume_vortex_chunk(struct_arr.into_array(), &vx_session, &mut ctx)
+        .consume_vortex_chunk(struct_arr.into_array(), &mut ctx)
         .expect("consume vortex chunk");
     assert!(worker.prepared_tiles_consumed > 0);
     let wres = worker.finish().expect("finish worker");
@@ -565,7 +565,14 @@ async fn assert_sql_parity(
         .create_physical_plan()
         .await
         .expect("base plan");
-    let fused_plan = fuse_vortex_plans(Arc::clone(&base_plan));
+    let fused_input = ctx
+        .sql(sql)
+        .await
+        .expect("fused sql")
+        .create_physical_plan()
+        .await
+        .expect("fused input plan");
+    let fused_plan = fuse_vortex_plans(fused_input);
     assert_eq!(
         plan_contains_fused_distinct(&fused_plan),
         expect_fused,
@@ -934,14 +941,11 @@ async fn assert_topk_in_flight_cancel_settles(
     raw_store: &Arc<dyn object_store::ObjectStore>,
     exec_cancel_arc: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 ) {
+    use crate::fused::test_support::ControlledObjectStore;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::collect;
     use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::ObjectStore;
     use tokio::sync::{Notify, watch};
-    use url::Url;
-
-    use crate::fused::test_support::ControlledObjectStore;
 
     let park_ready = Arc::new(Notify::new());
     let (park_tx, park_rx) = watch::channel(false);
@@ -958,34 +962,39 @@ async fn assert_topk_in_flight_cancel_settles(
         .build_arc()
         .expect("rt");
     rt_cancel.register_object_store(
-        &Url::parse("memory://live-cancel/").expect("url"),
-        Arc::clone(&controlled) as Arc<dyn ObjectStore>,
+        &url::Url::parse("memory://live-cancel/").expect("url"),
+        Arc::clone(&controlled) as Arc<dyn object_store::ObjectStore>,
     );
-    let ctx_cancel = SessionContext::new_with_config_rt(
+    let task_ctx_cancel = SessionContext::new_with_config_rt(
         SessionConfig::new().with_target_partitions(4),
         rt_cancel,
-    );
-    let task_ctx_cancel = ctx_cancel.task_ctx();
+    )
+    .task_ctx();
 
     let handle = tokio::spawn(async move { collect(exec_cancel_arc, task_ctx_cancel).await });
     tokio::time::timeout(std::time::Duration::from_secs(5), park_ready.notified())
         .await
         .expect("at least 2 workers must overlap and park inside ControlledObjectStore");
-    assert!(controlled.peak_active() >= 2);
-    assert!(cancel_pool.reserved() > 0);
-
+    assert!(controlled.peak_active() >= 2 && cancel_pool.reserved() > 0);
     handle.abort();
     let _ = handle.await;
+    await_settled(&controlled, cancel_pool.as_ref()).await;
+    drop(park_tx);
+}
 
+/// Waits briefly for detached `vortex-io` `ObjectStoreReadAt` tasks to observe
+/// worker cancellation/abort and drop active-I/O guards, asserting zero settle.
+async fn await_settled(
+    controlled: &crate::fused::test_support::ControlledObjectStore,
+    pool: &dyn MemoryPool,
+) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while (controlled.current_active() > 0 || cancel_pool.reserved() > 0)
+    while (controlled.current_active() > 0 || pool.reserved() > 0)
         && tokio::time::Instant::now() < deadline
     {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert_eq!(controlled.current_active(), 0);
-    assert_eq!(cancel_pool.reserved(), 0);
-    drop(park_tx);
+    assert_eq!((controlled.current_active(), pool.reserved()), (0, 0));
 }
 
 /// Asserts that live boundary OOM under fused Top-K occurs after `>= 2`
@@ -1055,10 +1064,9 @@ async fn assert_topk_live_boundary_oom_settles(
     .await
     .expect_err("tight pool must trigger ResourcesExhausted");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-    assert!(oom_controlled.peak_active() >= 2);
-    assert!(oom_tracker.peak_reserved() > 0);
-    assert_eq!(oom_controlled.current_active(), 0);
+    assert!(oom_controlled.peak_active() >= 2 && oom_tracker.peak_reserved() > 0);
     assert_eq!(tight_pool.reserved(), 0);
+    await_settled(&oom_controlled, tight_pool.as_ref()).await;
 }
 
 /// Proves live in-flight cancellation (while `>= 2` workers are actively
@@ -1195,7 +1203,6 @@ fn build_bitpacked_64k_fixture(
 fn assert_compressed_prep_boundary_oom(
     struct_arr: vortex::array::ArrayRef,
     layout: Arc<DistinctEngineLayout>,
-    session: &VortexSession,
     ctx: &mut vortex::array::ExecutionCtx,
 ) {
     use datafusion::error::DataFusionError;
@@ -1212,7 +1219,7 @@ fn assert_compressed_prep_boundary_oom(
             &tight_pool,
             CancellationToken::new(),
         )?;
-        tight_worker.consume_vortex_chunk(struct_arr, session, ctx)?;
+        tight_worker.consume_vortex_chunk(struct_arr, ctx)?;
         Ok(())
     })()
     .expect_err("tight pool must return ResourcesExhausted");
@@ -1242,11 +1249,11 @@ async fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
         EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 65_536, 1, &pool, cancel.clone())
             .expect("worker");
     worker
-        .consume_vortex_chunk(struct_arr.clone(), &vx_session, &mut ctx)
+        .consume_vortex_chunk(struct_arr.clone(), &mut ctx)
         .expect("consume compressed span 1");
     assert!(worker.prepared_tiles_consumed >= 64);
     worker
-        .consume_vortex_chunk(struct_arr.clone(), &vx_session, &mut ctx)
+        .consume_vortex_chunk(struct_arr.clone(), &mut ctx)
         .expect("consume compressed span 2");
     assert!(worker.prepared_tiles_consumed >= 128);
 
@@ -1265,7 +1272,7 @@ async fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
     drop((out, out_res));
     assert_eq!(pool.reserved(), 0);
 
-    assert_compressed_prep_boundary_oom(struct_arr, layout, &vx_session, &mut ctx);
+    assert_compressed_prep_boundary_oom(struct_arr, layout, &mut ctx);
 }
 
 /// Proves composite grouped DISTINCT (ClickBench Q11 shape) executes through
@@ -1280,22 +1287,18 @@ fn inspect_q11_plan(
     plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     fused_count: &mut usize,
     top_k_limit: &mut Option<usize>,
-    legacy_agg_count: &mut usize,
+    generic_agg_count: &mut usize,
 ) {
     let plan_any = plan.as_ref() as &dyn std::any::Any;
     if let Some(exec) = plan_any.downcast_ref::<FusedDistinctRidersExec>() {
         *fused_count += 1;
         *top_k_limit = exec.top_k.map(|tk| tk.limit);
     }
-    if plan_any
-        .downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>()
-        .is_some()
-        || plan.name().contains("VortexGroupBy")
-    {
-        *legacy_agg_count += 1;
+    if plan_any.is::<datafusion::physical_plan::aggregates::AggregateExec>() {
+        *generic_agg_count += 1;
     }
     for child in plan.children() {
-        inspect_q11_plan(child, fused_count, top_k_limit, legacy_agg_count);
+        inspect_q11_plan(child, fused_count, top_k_limit, generic_agg_count);
     }
 }
 
@@ -1483,16 +1486,16 @@ async fn assert_q11_top10_width_invariance(
             .await
             .expect("plan");
         let fused = fuse_vortex_plans(plan);
-        let (mut fused_count, mut top_k_limit, mut legacy_agg_count) = (0, None, 0);
+        let (mut fused_count, mut top_k_limit, mut generic_agg_count) = (0, None, 0);
         inspect_q11_plan(
             &fused,
             &mut fused_count,
             &mut top_k_limit,
-            &mut legacy_agg_count,
+            &mut generic_agg_count,
         );
         assert_eq!(fused_count, 1, "expected one FusedDistinctRidersExec");
         assert_eq!(top_k_limit, Some(10), "expected internal Top-K limit 10");
-        assert_eq!(legacy_agg_count, 0, "no legacy grouping/merge allowed");
+        assert_eq!(generic_agg_count, 0, "no generic grouping or merge allowed");
 
         let probe = Arc::new(ParallelScanProbe::default());
         let probed = attach_scan_probe(fused, &probe);

@@ -39,8 +39,6 @@ use super::topk::{
     CANCEL_POLL_INTERVAL, CancelFlag, CancelPoll, CountTopConfig, KeyTieCmp, OwnerHeader,
     T1CancelRegistration, sort_count_topk, unpack_u32_pair,
 };
-#[cfg(test)]
-use super::topk::{KeyTopConfig, sort_key_topk};
 use super::{RecordDesc, set_record_valid};
 use crate::storage::dictionary::key::MAX_ROUTE_BITS;
 
@@ -158,7 +156,6 @@ fn open_round2_t1(
             ..T1BypassPolicy::default()
         },
         table_request_override: Some(hot_bytes),
-        disable_run_carry: true,
         pinned_partition_bits: Some(r2_pbits),
         ..T1Plan::default()
     };
@@ -323,8 +320,6 @@ impl<'a> OwnerFold<'a> {
         let layout = *region.layout();
         let n_u32 = match plan.result {
             ResultForm::CountTopK { k, .. } => u32::try_from(k).unwrap_or(u32::MAX),
-            #[cfg(test)]
-            ResultForm::KeyTopK { k } => u32::try_from(k).unwrap_or(u32::MAX),
             ResultForm::Runs => 0,
         };
         let header = OwnerHeader {
@@ -673,18 +668,6 @@ impl<'a> OwnerFold<'a> {
                     key_cmp,
                 };
                 sort_count_topk(slices.result, self.exec.header.len as usize, cfg, &mut poll)?;
-                OWNER_HDR_BYTES / 8 + (self.exec.header.len as usize) * rw
-            }
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => {
-                let slices = self.exec.region.split_active_round1(0);
-                let key_cmp = &self.exec.key_tie_cmp;
-                self.exec.header.write_to(slices.result);
-                let cfg = KeyTopConfig {
-                    desc: acc_desc,
-                    key_cmp,
-                };
-                sort_key_topk(slices.result, self.exec.header.len as usize, cfg, &mut poll)?;
                 OWNER_HDR_BYTES / 8 + (self.exec.header.len as usize) * rw
             }
         };
@@ -1956,8 +1939,6 @@ pub(crate) fn owned_result_records(words: &[u64], form: ResultForm, rw: usize) -
             let end = (RUN_OFF + total_bytes) / 8;
             (words.get(start..end).unwrap_or(&[]), 0)
         }
-        #[cfg(test)]
-        ResultForm::KeyTopK { .. } => (&[], 0),
     }
 }
 
@@ -2341,6 +2322,9 @@ mod tests;
 #[cfg(test)]
 #[path = "owner_recovery_tests.rs"]
 pub(crate) mod recovery_tests;
+#[cfg(test)]
+#[path = "owner_retirement_tests.rs"]
+pub(crate) mod retirement_tests;
 
 /// Verifies `fill_dense_ident_from_input` records partial `input_words`,
 /// `probe_ops`, `root_visits`, and `saturated_visits == 0` when a partition

@@ -373,30 +373,57 @@ fn arrow_matches_vortex_gather_dtype(
     arrow_dt: &DataType,
     vortex_dt: &vortex::dtype::DType,
 ) -> bool {
+    use arrow::datatypes::TimeUnit as ArrowTimeUnit;
+    use vortex::array::extension::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VTimeUnit};
     use vortex::dtype::{DType as Vdt, PType};
 
-    matches!(
-        (arrow_dt, vortex_dt),
+    match (arrow_dt, vortex_dt) {
         (DataType::Int8, Vdt::Primitive(PType::I8, _))
-            | (DataType::Int16, Vdt::Primitive(PType::I16, _))
-            | (DataType::Int32, Vdt::Primitive(PType::I32, _))
-            | (DataType::Int64, Vdt::Primitive(PType::I64, _))
-            | (DataType::UInt8, Vdt::Primitive(PType::U8, _))
-            | (DataType::UInt16, Vdt::Primitive(PType::U16, _))
-            | (DataType::UInt32, Vdt::Primitive(PType::U32, _))
-            | (DataType::UInt64, Vdt::Primitive(PType::U64, _))
-            | (DataType::Float32, Vdt::Primitive(PType::F32, _))
-            | (DataType::Float64, Vdt::Primitive(PType::F64, _))
-            | (DataType::Boolean, Vdt::Bool(_))
-            | (
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                Vdt::Utf8(_),
+        | (DataType::Int16, Vdt::Primitive(PType::I16, _))
+        | (DataType::Int32, Vdt::Primitive(PType::I32, _))
+        | (DataType::Int64, Vdt::Primitive(PType::I64, _))
+        | (DataType::UInt8, Vdt::Primitive(PType::U8, _))
+        | (DataType::UInt16, Vdt::Primitive(PType::U16, _))
+        | (DataType::UInt32, Vdt::Primitive(PType::U32, _))
+        | (DataType::UInt64, Vdt::Primitive(PType::U64, _))
+        | (DataType::Float32, Vdt::Primitive(PType::F32, _))
+        | (DataType::Float64, Vdt::Primitive(PType::F64, _))
+        | (DataType::Boolean, Vdt::Bool(_))
+        | (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            Vdt::Utf8(_),
+        )
+        | (
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            Vdt::Binary(_),
+        ) => true,
+        (DataType::Date32, Vdt::Extension(ext)) => {
+            matches!(
+                ext.metadata_opt::<AnyTemporal>(),
+                Some(TemporalMetadata::Date(VTimeUnit::Days))
             )
-            | (
-                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-                Vdt::Binary(_),
+        }
+        (DataType::Date64, Vdt::Extension(ext)) => {
+            matches!(
+                ext.metadata_opt::<AnyTemporal>(),
+                Some(TemporalMetadata::Date(VTimeUnit::Milliseconds))
             )
-    )
+        }
+        (DataType::Timestamp(arrow_unit, arrow_tz), Vdt::Extension(ext)) => {
+            matches!(
+                ext.metadata_opt::<AnyTemporal>(),
+                Some(TemporalMetadata::Timestamp(v_unit, v_tz))
+                    if matches!(
+                        (arrow_unit, v_unit),
+                        (ArrowTimeUnit::Second, VTimeUnit::Seconds)
+                            | (ArrowTimeUnit::Millisecond, VTimeUnit::Milliseconds)
+                            | (ArrowTimeUnit::Microsecond, VTimeUnit::Microseconds)
+                            | (ArrowTimeUnit::Nanosecond, VTimeUnit::Nanoseconds)
+                    ) && arrow_tz.as_deref() == v_tz.as_deref()
+            )
+        }
+        _ => false,
+    }
 }
 
 /// Derives the deduplicated Phase-2 gather schema matching `self.opener`'s
@@ -615,10 +642,76 @@ fn primitive_scalars_to_arrow(
             }
             Ok(Arc::new(b.finish()))
         }
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
+            Ok(temporal_scalars_to_arrow(dt, scalars))
+        }
         other => Err(DataFusionError::Execution(format!(
             "unsupported primitive gather type {other:?}"
         ))),
     }
+}
+
+/// Converts gathered temporal (`Date32`, `Date64`, `Timestamp`)
+/// [`vortex::scalar::Scalar`]s into an Arrow temporal array matching `dt`.
+fn temporal_scalars_to_arrow(dt: &DataType, scalars: &[vortex::scalar::Scalar]) -> ArrayRef {
+    use arrow::array::{
+        Date32Array, Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray,
+    };
+    use arrow::datatypes::TimeUnit;
+
+    let extract_i64 = |s: &vortex::scalar::Scalar| {
+        let storage = s
+            .as_extension_opt()
+            .map_or_else(|| s.clone(), |ext| ext.to_storage_scalar());
+        storage
+            .as_primitive_opt()
+            .and_then(|p| p.typed_value::<i64>())
+    };
+    match dt {
+        DataType::Date32 => Arc::new(Date32Array::from_iter(scalars.iter().map(|s| {
+            let storage = s
+                .as_extension_opt()
+                .map_or_else(|| s.clone(), |ext| ext.to_storage_scalar());
+            storage
+                .as_primitive_opt()
+                .and_then(|p| p.typed_value::<i32>())
+        }))),
+        DataType::Date64 => Arc::new(Date64Array::from_iter(scalars.iter().map(extract_i64))),
+        DataType::Timestamp(TimeUnit::Second, tz) => Arc::new(
+            TimestampSecondArray::from_iter(scalars.iter().map(extract_i64))
+                .with_timezone_opt(tz.clone()),
+        ),
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => Arc::new(
+            TimestampMillisecondArray::from_iter(scalars.iter().map(extract_i64))
+                .with_timezone_opt(tz.clone()),
+        ),
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => Arc::new(
+            TimestampMicrosecondArray::from_iter(scalars.iter().map(extract_i64))
+                .with_timezone_opt(tz.clone()),
+        ),
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => Arc::new(
+            TimestampNanosecondArray::from_iter(scalars.iter().map(extract_i64))
+                .with_timezone_opt(tz.clone()),
+        ),
+        _ => unreachable!("caller filters to Date32/Date64/Timestamp"),
+    }
+}
+
+/// Extracts a UTF-8 string slice from `scalar` when non-null.
+fn scalar_utf8(scalar: &vortex::scalar::Scalar) -> Option<&str> {
+    scalar
+        .as_utf8_opt()
+        .and_then(|u| u.value())
+        .map(vortex::buffer::BufferString::as_str)
+}
+
+/// Extracts a binary byte slice from `scalar` when non-null.
+fn scalar_binary(scalar: &vortex::scalar::Scalar) -> Option<&[u8]> {
+    scalar
+        .as_binary_opt()
+        .and_then(|u| u.value())
+        .map(vortex::buffer::Buffer::as_slice)
 }
 
 /// Converts gathered [`vortex::scalar::Scalar`]s into an Arrow array matching
@@ -634,62 +727,48 @@ fn scalars_to_arrow_array(
     let n = scalars.len();
     match dt {
         DataType::Utf8 => {
-            let mut b = StringBuilder::with_capacity(n, n.saturating_mul(16));
+            let bytes: usize = scalars.iter().filter_map(scalar_utf8).map(str::len).sum();
+            let mut b = StringBuilder::with_capacity(n, bytes);
             for s in scalars {
-                match s.as_utf8_opt().and_then(|u| u.value()) {
-                    Some(v) => b.append_value(v.as_str()),
-                    None => b.append_null(),
-                }
+                b.append_option(scalar_utf8(s));
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::LargeUtf8 => {
-            let mut b = LargeStringBuilder::with_capacity(n, n.saturating_mul(16));
+            let bytes: usize = scalars.iter().filter_map(scalar_utf8).map(str::len).sum();
+            let mut b = LargeStringBuilder::with_capacity(n, bytes);
             for s in scalars {
-                match s.as_utf8_opt().and_then(|u| u.value()) {
-                    Some(v) => b.append_value(v.as_str()),
-                    None => b.append_null(),
-                }
+                b.append_option(scalar_utf8(s));
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::Utf8View => {
             let mut b = StringViewBuilder::with_capacity(n);
             for s in scalars {
-                match s.as_utf8_opt().and_then(|u| u.value()) {
-                    Some(v) => b.append_value(v.as_str()),
-                    None => b.append_null(),
-                }
+                b.append_option(scalar_utf8(s));
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::Binary => {
-            let mut b = BinaryBuilder::with_capacity(n, n.saturating_mul(16));
+            let bytes: usize = scalars.iter().filter_map(scalar_binary).map(<[u8]>::len).sum();
+            let mut b = BinaryBuilder::with_capacity(n, bytes);
             for s in scalars {
-                match s.as_binary_opt().and_then(|u| u.value()) {
-                    Some(v) => b.append_value(v.as_slice()),
-                    None => b.append_null(),
-                }
+                b.append_option(scalar_binary(s));
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::LargeBinary => {
-            let mut b = LargeBinaryBuilder::with_capacity(n, n.saturating_mul(16));
+            let bytes: usize = scalars.iter().filter_map(scalar_binary).map(<[u8]>::len).sum();
+            let mut b = LargeBinaryBuilder::with_capacity(n, bytes);
             for s in scalars {
-                match s.as_binary_opt().and_then(|u| u.value()) {
-                    Some(v) => b.append_value(v.as_slice()),
-                    None => b.append_null(),
-                }
+                b.append_option(scalar_binary(s));
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::BinaryView => {
             let mut b = BinaryViewBuilder::with_capacity(n);
             for s in scalars {
-                match s.as_binary_opt().and_then(|u| u.value()) {
-                    Some(v) => b.append_value(v.as_slice()),
-                    None => b.append_null(),
-                }
+                b.append_option(scalar_binary(s));
             }
             Ok(Arc::new(b.finish()))
         }
@@ -849,6 +928,93 @@ enum Phase2FooterBound {
     UncompressedBytes(usize),
 }
 
+/// Computes exact per-row structural overhead bytes (offsets, views, fixed
+/// payload, and validity bitmap) for one output column `field`, and returns
+/// `(overhead_bytes, is_varlen_or_nested)`.
+fn column_phase2_overhead_bytes(field: &arrow::datatypes::Field, row_count: usize) -> (usize, bool) {
+    let validity_bytes = if field.is_nullable() {
+        row_count.div_ceil(8)
+    } else {
+        0
+    };
+    match field.data_type() {
+        DataType::Utf8 | DataType::Binary => (
+            row_count
+                .saturating_add(1)
+                .saturating_mul(size_of::<i32>())
+                .saturating_add(validity_bytes),
+            true,
+        ),
+        DataType::LargeUtf8 | DataType::LargeBinary => (
+            row_count
+                .saturating_add(1)
+                .saturating_mul(size_of::<i64>())
+                .saturating_add(validity_bytes),
+            true,
+        ),
+        DataType::Utf8View | DataType::BinaryView => (
+            row_count.saturating_mul(16).saturating_add(validity_bytes),
+            true,
+        ),
+        DataType::Boolean => (row_count.div_ceil(8).saturating_add(validity_bytes), false),
+        DataType::FixedSizeBinary(w) => (
+            row_count
+                .saturating_mul(usize::try_from(*w).unwrap_or(0))
+                .saturating_add(validity_bytes),
+            false,
+        ),
+        other => {
+            if let Some(width) = other.primitive_width() {
+                (
+                    row_count
+                        .saturating_mul(width)
+                        .saturating_add(validity_bytes),
+                    false,
+                )
+            } else {
+                (
+                    row_count
+                        .saturating_mul(size_of::<i64>())
+                        .saturating_add(validity_bytes),
+                    true,
+                )
+            }
+        }
+    }
+}
+
+/// Validates and extracts exact per-column uncompressed byte bounds from
+/// `footer` for every projected variable-length or nested column in
+/// `varlen_col_names`.
+///
+/// Fails closed with [`DataFusionError::ResourcesExhausted`] if any projected
+/// column lacks exact `UncompressedSizeInBytes` leaf statistics (or exact
+/// Variant layout totals).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when any projected column
+/// lacks an exact footer bound.
+fn validate_footer_varlen_column_bounds<'a>(
+    footer: &vortex::file::Footer,
+    varlen_col_names: &'a [String],
+    location: &object_store::path::Path,
+) -> DataFusionResult<HashMap<&'a str, usize>> {
+    let mut bounds = HashMap::with_capacity(varlen_col_names.len());
+    for col_name in varlen_col_names {
+        let Some(col_bytes) = footer_column_uncompressed_bytes(footer, col_name) else {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "VortexTopKScanExec[phase2_fetch]: refusing Phase-2 payload materialization for {location} because footer lacks exact UncompressedSizeInBytes statistics for all projected variable-length/nested columns ({varlen_col_names:?})"
+            )));
+        };
+        bounds.insert(
+            col_name.as_str(),
+            usize::try_from(col_bytes).unwrap_or(usize::MAX),
+        );
+    }
+    Ok(bounds)
+}
+
 /// Estimates a decoded byte upper bound for one Phase 2 file gather over
 /// `row_count` selected rows BEFORE materializing the batch.
 ///
@@ -866,7 +1032,6 @@ fn estimate_phase2_payload_bytes(
     if row_count == 0 {
         return 0;
     }
-    let validity_bytes = row_count.div_ceil(8);
     let mut seen_p2_cols: Vec<usize> = Vec::new();
     let mut fixed_and_overhead_bytes = 0usize;
     let mut varlen_or_nested_cols = 0usize;
@@ -878,47 +1043,10 @@ fn estimate_phase2_payload_bytes(
             }
             seen_p2_cols.push(p2_idx);
         }
-        let field_validity = if field.is_nullable() {
-            validity_bytes
-        } else {
-            0
-        };
-        let col_overhead = match field.data_type() {
-            DataType::Utf8 | DataType::Binary => {
-                varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
-                row_count
-                    .saturating_add(1)
-                    .saturating_mul(size_of::<i32>())
-                    .saturating_add(field_validity)
-            }
-            DataType::LargeUtf8 | DataType::LargeBinary => {
-                varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
-                row_count
-                    .saturating_add(1)
-                    .saturating_mul(size_of::<i64>())
-                    .saturating_add(field_validity)
-            }
-            DataType::Utf8View | DataType::BinaryView => {
-                varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
-                row_count.saturating_mul(16).saturating_add(field_validity)
-            }
-            DataType::Boolean => row_count.div_ceil(8).saturating_add(field_validity),
-            DataType::FixedSizeBinary(w) => row_count
-                .saturating_mul(usize::try_from(*w).unwrap_or(0))
-                .saturating_add(field_validity),
-            other => {
-                if let Some(width) = other.primitive_width() {
-                    row_count
-                        .saturating_mul(width)
-                        .saturating_add(field_validity)
-                } else {
-                    varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
-                    row_count
-                        .saturating_mul(size_of::<i64>())
-                        .saturating_add(field_validity)
-                }
-            }
-        };
+        let (col_overhead, is_varlen) = column_phase2_overhead_bytes(field, row_count);
+        if is_varlen {
+            varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
+        }
         fixed_and_overhead_bytes = fixed_and_overhead_bytes.saturating_add(col_overhead);
     }
     let varlen_payload_bound = if varlen_or_nested_cols > 0 {
@@ -938,8 +1066,8 @@ fn estimate_phase2_payload_bytes(
 }
 
 /// Shared query-scoped Phase 2 gather owner binding the file opener, store,
-/// Vortex session, compacted winning file handles, output projection, metrics,
-/// and cancellation token.
+/// Vortex session, query memory pool, compacted winning file handles, output
+/// projection, metrics, and cancellation token.
 struct Phase2GatherContext {
     /// Phase 2 Vortex file opener projected to output columns.
     opener: Arc<dyn FileOpener>,
@@ -947,6 +1075,8 @@ struct Phase2GatherContext {
     object_store: Arc<dyn datafusion::object_store::ObjectStore>,
     /// Vortex session used for fallback footer reads.
     vortex_session: VortexSession,
+    /// Query memory pool queried for available headroom when sizing column batches.
+    pool: Arc<dyn MemoryPool>,
     /// Compacted winning file handles and retained Phase 1 footers.
     handles: Arc<Phase2FileHandles>,
     /// Final projected output schema.
@@ -957,6 +1087,10 @@ struct Phase2GatherContext {
     phase2_varlen_col_names: Arc<[String]>,
     /// Optional diagnostic counter for `Selection::IncludeByIndex` selected rows.
     phase2_selected_rows_metric: Option<Count>,
+    /// When `true`, push exact `Selection::IncludeByIndex` directly into
+    /// `VortexFile::scan` instead of reading whole 65,536-row granules into
+    /// `CrossPartPositionalGatherer` / `Phase2AdaptiveLaneSession`.
+    direct_index_gather: bool,
     /// Substrate counters updated across Phase 2 file opens and scans.
     substrate: TopKSubstrateMetrics,
     /// Cancellation token polled around async IO boundaries.
@@ -964,75 +1098,47 @@ struct Phase2GatherContext {
 }
 
 impl Phase2GatherContext {
-    /// Performs Stage 2 footer-based pre-admission for variable-length and
-    /// nested columns BEFORE opening the Phase 2 payload stream.
+    /// Opens `base_file` when Phase 1 did not retain its [`vortex::file::VortexFile`],
+    /// polling `self.cancel` around the metadata open and recording the file open once.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] on cancellation, footer open failure,
-    /// missing `UncompressedSizeInBytes` metadata, or pool exhaustion.
-    async fn pre_admit_footer_bound(
+    /// Returns [`DataFusionError`] on cancellation or Vortex open failure.
+    async fn open_vortex_file_if_needed(
         &self,
+        win_idx: usize,
         base_file: &PartitionedFile,
-        opened_file: Option<&Arc<vortex::file::VortexFile>>,
-        row_count: usize,
-        pre_open_est: usize,
-        with_sel_base: usize,
-        res: &mut FusedReservation,
-    ) -> DataFusionResult<usize> {
-        if self.phase2_varlen_col_names.is_empty() || row_count == 0 {
-            return Ok(pre_open_est);
-        }
-        let uncompressed_opt = if let Some(vxf) = opened_file {
-            footer_varlen_uncompressed_bytes(vxf.footer(), &self.phase2_varlen_col_names)
-        } else {
-            let open_footer_fut = crate::vortex_scan::open_session_footer(
-                &self.vortex_session,
-                &self.object_store,
-                base_file,
-            );
-            let footer = tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                opened = open_footer_fut => opened?,
-            };
+    ) -> DataFusionResult<vortex::file::VortexFile> {
+        let open_fut = crate::vortex_scan::open_session_vortex_file(
+            &self.vortex_session,
+            &self.object_store,
+            base_file,
+        );
+        let opened = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            res = open_fut => res?,
+        };
+        if !self.handles.opened_file_flags[win_idx].swap(true, AtomicOrdering::AcqRel) {
             self.substrate.files_opened.add(1);
-            let uncompressed =
-                footer_varlen_uncompressed_bytes(&footer, &self.phase2_varlen_col_names);
-            drop(footer);
-            uncompressed
-        };
-        let Some(uncompressed_bytes) = uncompressed_opt else {
-            return Err(DataFusionError::ResourcesExhausted(format!(
-                "VortexTopKScanExec[phase2_fetch]: refusing Phase-2 payload materialization for {} because footer lacks exact UncompressedSizeInBytes statistics for all projected variable-length/nested columns ({:?})",
-                base_file.object_meta.location, self.phase2_varlen_col_names
-            )));
-        };
-        let file_size_bytes = usize::try_from(base_file.object_meta.size).unwrap_or(usize::MAX);
-        let decoded_est = estimate_phase2_payload_bytes(
-            &self.output_schema,
-            self.phase2_col_remap.as_deref(),
-            row_count,
-            file_size_bytes,
-            Phase2FooterBound::UncompressedBytes(uncompressed_bytes),
-        )
-        .max(pre_open_est);
-        res.sync_exact(with_sel_base.saturating_add(decoded_est))?;
-        Ok(decoded_est)
+        }
+        Ok(opened)
     }
 
     /// Fetches the strictly ascending `row_ranks` rows from winning file
-    /// `win_idx` via one coalesced `Selection::IncludeByIndex` scan, reusing
-    /// any Phase-1 retained [`vortex::file::VortexFile`] handle without
-    /// intermediate batch concatenation.
+    /// `win_idx`, preferring bounded per-column/batch positional gathering via
+    /// [`Self::fetch_file_positional`] and falling back to a coalesced
+    /// `Selection::IncludeByIndex` DataFusion scan only for nested or unmatched
+    /// column types.
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if the file cannot be opened/read, if
-    /// `self.cancel` triggers, if memory reservation exceeds the pool limit, or
-    /// if the returned row count does not match `row_ranks.len()`.
+    /// `self.cancel` triggers, if footer bounds are missing, if memory
+    /// reservation exceeds the pool limit, or if the returned row count does
+    /// not match `row_ranks.len()`.
     async fn fetch_file(
         &self,
         win_idx: usize,
@@ -1044,6 +1150,77 @@ impl Phase2GatherContext {
         let base_file = &self.handles.winning_files[win_idx];
         let opened_file = self.handles.opened_files[win_idx].as_ref();
         let sel_bytes = row_ranks.len().saturating_mul(size_of::<u64>());
+        let with_sel_base = base_retained_bytes.saturating_add(sel_bytes);
+        res.sync_exact(with_sel_base)?;
+
+        let opened_owned = if opened_file.is_some() {
+            None
+        } else {
+            Some(self.open_vortex_file_if_needed(win_idx, base_file).await?)
+        };
+        let vxf = opened_file
+            .map(Arc::as_ref)
+            .or(opened_owned.as_ref())
+            .expect("Phase 2 VortexFile handle opened");
+
+        let varlen_bounds = validate_footer_varlen_column_bounds(
+            vxf.footer(),
+            &self.phase2_varlen_col_names,
+            &base_file.object_meta.location,
+        )?;
+
+        if let Some(gather_schema) = resolve_phase2_positional_gather_schema(
+            vxf,
+            &self.output_schema,
+            self.phase2_col_remap.as_deref(),
+            &row_ranks,
+        ) {
+            return self
+                .fetch_file_positional(
+                    (base_file, vxf),
+                    gather_schema,
+                    &varlen_bounds,
+                    row_ranks,
+                    res,
+                    Phase2PositionalBudget {
+                        base_retained_bytes,
+                        with_sel_base,
+                    },
+                )
+                .await;
+        }
+
+        self.fetch_file_fallback(
+            base_file,
+            &varlen_bounds,
+            row_ranks,
+            res,
+            Phase2PositionalBudget {
+                base_retained_bytes,
+                with_sel_base,
+            },
+        )
+        .await
+    }
+
+    /// Fallback `Selection::IncludeByIndex` DataFusion opener path for nested
+    /// or non-positional column types, pre-admitting summed footer bounds
+    /// before opening the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on pool exhaustion, cancellation, stream
+    /// error, or row count mismatch.
+    async fn fetch_file_fallback(
+        &self,
+        base_file: &PartitionedFile,
+        varlen_bounds: &HashMap<&str, usize>,
+        row_ranks: Vec<(u64, usize)>,
+        res: &mut FusedReservation,
+        budget: Phase2PositionalBudget,
+    ) -> DataFusionResult<Phase2FetchedFile> {
+        let with_sel_base = budget.with_sel_base;
+        let base_retained_bytes = budget.base_retained_bytes;
         let file_size_bytes = usize::try_from(base_file.object_meta.size).unwrap_or(usize::MAX);
         let pre_open_est = estimate_phase2_payload_bytes(
             &self.output_schema,
@@ -1052,43 +1229,23 @@ impl Phase2GatherContext {
             file_size_bytes,
             Phase2FooterBound::PreOpen,
         );
-        let with_sel_base = base_retained_bytes.saturating_add(sel_bytes);
-        res.sync_exact(with_sel_base.saturating_add(pre_open_est))?;
-
-        let est_payload_bytes = self
-            .pre_admit_footer_bound(
-                base_file,
-                opened_file,
-                row_ranks.len(),
-                pre_open_est,
-                with_sel_base,
-                res,
-            )
-            .await?;
-
-        if let Some(vxf) = opened_file
-            && let Some(gather_schema) = resolve_phase2_positional_gather_schema(
-                vxf,
+        let total_varlen_bytes = varlen_bounds
+            .values()
+            .copied()
+            .fold(0_usize, usize::saturating_add);
+        let est_payload_bytes = if self.phase2_varlen_col_names.is_empty() || row_ranks.is_empty() {
+            pre_open_est
+        } else {
+            estimate_phase2_payload_bytes(
                 &self.output_schema,
                 self.phase2_col_remap.as_deref(),
-                &row_ranks,
+                row_ranks.len(),
+                file_size_bytes,
+                Phase2FooterBound::UncompressedBytes(total_varlen_bytes),
             )
-        {
-            return self
-                .fetch_file_positional(
-                    base_file,
-                    vxf,
-                    gather_schema,
-                    row_ranks,
-                    res,
-                    Phase2PositionalBudget {
-                        base_retained_bytes,
-                        with_sel_base,
-                        est_payload_bytes,
-                    },
-                )
-                .await;
-        }
+            .max(pre_open_est)
+        };
+        res.sync_exact(with_sel_base.saturating_add(est_payload_bytes))?;
 
         let sorted_indices: Vec<u64> = row_ranks.iter().map(|&(r, _)| r).collect();
         let strict = StrictSortedBuffer::try_new(Buffer::from(sorted_indices))
@@ -1363,83 +1520,27 @@ impl Phase2GatherContext {
         scratch_res.sync_exact(total_scratch_bytes)
     }
 
-    /// Gathers every column in `gather_schema` from `per_col_parts` using
-    /// shared scratch buffers, dynamically syncing `scratch_res` before any
-    /// per-part vector or resolution-scratch growth and syncing `res` before
-    /// retaining each output column.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation, pool exhaustion, or decode
-    /// failure.
-    fn gather_positional_columns(
-        &self,
-        gather_schema: &SchemaRef,
-        file_id: crate::storage::file_cache::ObjectIdentity,
-        inputs: (&ColumnPositionalParts, &[std::ops::Range<u64>], &[u64]),
-        limits: (usize, Phase2PositionalBudget),
-        reservations: (&mut FusedReservation, &mut FusedReservation),
-        exec_ctx: &mut vortex::array::ExecutionCtx,
-    ) -> DataFusionResult<Vec<ArrayRef>> {
-        let (per_col_parts, touched_ranges, gather_positions) = inputs;
-        let (max_granule_rows, budget) = limits;
-        let (res, scratch_res) = reservations;
-        let row_count = gather_positions.len();
-        let mut scratch = Phase2PositionalScratch::default();
-        let mut admitted_part_cap = 0_usize;
-        let mut arrow_cols = Vec::with_capacity(gather_schema.fields().len());
-        let mut retained_arrow_bytes = 0_usize;
-        for (col_idx, raw_parts) in per_col_parts.iter().enumerate() {
-            check_cancelled(Some(&self.cancel))?;
-            let needed_parts = raw_parts.len().max(scratch.parts.capacity());
-            if needed_parts > admitted_part_cap {
-                Self::sync_positional_scratch(
-                    gather_schema,
-                    touched_ranges.len(),
-                    needed_parts,
-                    max_granule_rows,
-                    row_count,
-                    scratch_res,
-                )?;
-                admitted_part_cap = needed_parts;
+    /// Computes the per-batch variable-length admission budget from the live
+    /// query memory pool so small files scan in one pass while wide large
+    /// files split into independently bounded column batches (down to one
+    /// column at a time).
+    fn positional_varlen_batch_budget(&self, max_single_varlen: usize) -> usize {
+        use datafusion::execution::memory_pool::MemoryLimit;
+        match self.pool.memory_limit() {
+            MemoryLimit::Finite(limit) => {
+                let avail = limit.saturating_sub(self.pool.reserved());
+                (avail / 2).max(max_single_varlen)
             }
-            let col_arr = self.gather_one_positional_column(
-                (gather_schema.field(col_idx), col_idx, file_id),
-                (raw_parts, touched_ranges, gather_positions),
-                &mut scratch,
-                res,
-                exec_ctx,
-            )?;
-            if scratch.parts.capacity() > admitted_part_cap {
-                admitted_part_cap = scratch.parts.capacity();
-                Self::sync_positional_scratch(
-                    gather_schema,
-                    touched_ranges.len(),
-                    admitted_part_cap,
-                    max_granule_rows,
-                    row_count,
-                    scratch_res,
-                )?;
-            }
-            retained_arrow_bytes =
-                retained_arrow_bytes.saturating_add(col_arr.get_array_memory_size());
-            res.sync_exact(
-                budget
-                    .with_sel_base
-                    .saturating_add(budget.est_payload_bytes.max(retained_arrow_bytes)),
-            )?;
-            arrow_cols.push(col_arr);
+            MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
         }
-        drop(scratch);
-        Ok(arrow_cols)
     }
 
     /// Executes eligible Phase-2 positional gathering through
     /// [`crate::vortex_scan::CrossPartPositionalGatherer`] and
-    /// [`crate::vortex_scan::PreparedDecodeLane`], pre-admitting
-    /// scratch, scanned chunks, adaptive lanes, and output batches under
-    /// independent reservations held strictly through final consumption while
-    /// reusing the already-opened `vxf` handle and honoring `self.cancel`.
+    /// [`crate::vortex_scan::PreparedDecodeLane`], pre-admitting each
+    /// independently materializable column/batch (never summing whole-file
+    /// uncompressed columns simultaneously) and transferring retained Arrow
+    /// charges while releasing temporary storage between batches.
     ///
     /// # Errors
     ///
@@ -1447,62 +1548,90 @@ impl Phase2GatherContext {
     /// decode failure, or output row-count mismatch.
     async fn fetch_file_positional(
         &self,
-        base_file: &PartitionedFile,
-        vxf: &vortex::file::VortexFile,
+        target: (&PartitionedFile, &vortex::file::VortexFile),
         gather_schema: SchemaRef,
+        varlen_bounds: &HashMap<&str, usize>,
         row_ranks: Vec<(u64, usize)>,
         res: &mut FusedReservation,
         budget: Phase2PositionalBudget,
     ) -> DataFusionResult<Phase2FetchedFile> {
+        let (base_file, vxf) = target;
         check_cancelled(Some(&self.cancel))?;
+        let plan = PositionalColumnPlan::build(&gather_schema, varlen_bounds, row_ranks.len());
+
+        let (range_count, max_granule_rows) =
+            count_touched_granule_ranges(&row_ranks, vxf.row_count());
+        let is_sparse_large_granule = max_granule_rows > 4_096
+            && row_ranks.len().saturating_mul(64) < max_granule_rows;
+        let use_direct_index_scan = range_count > 1
+            || gather_schema.fields().len() > 8
+            || (self.direct_index_gather && is_sparse_large_granule);
+        let mut scratch_res = res.new_empty();
+        if !use_direct_index_scan {
+            Self::sync_positional_scratch(
+                &gather_schema,
+                range_count,
+                range_count.max(1),
+                max_granule_rows,
+                row_ranks.len(),
+                &mut scratch_res,
+            )?;
+        }
+
+        // Fail closed BEFORE any Phase-2 data scan or selected-row metric
+        // increment if even the single largest projected variable-length
+        // column plus positional scratch cannot fit in the query memory pool.
+        res.sync_exact(
+            budget
+                .with_sel_base
+                .saturating_add(plan.all_fixed_overhead)
+                .saturating_add(plan.max_single_varlen),
+        )?;
+        res.sync_exact(budget.with_sel_base)?;
+
         let file_id = crate::storage::file_cache::ObjectIdentity::from_path(
             base_file.object_meta.location.as_ref(),
             base_file.object_meta.e_tag.as_deref(),
         );
-        let (range_count, max_granule_rows) =
-            count_touched_granule_ranges(&row_ranks, vxf.row_count());
-        let mut scratch_res = res.new_empty();
-        Self::sync_positional_scratch(
-            &gather_schema,
-            range_count,
-            0,
-            max_granule_rows,
-            row_ranks.len(),
-            &mut scratch_res,
-        )?;
-        let (touched_ranges, gather_positions) =
-            build_touched_granule_ranges(&row_ranks, vxf.row_count(), range_count);
+        let (touched_ranges, gather_positions, direct_selection) = if use_direct_index_scan {
+            let sorted_indices: Vec<u64> = row_ranks.iter().map(|&(r, _)| r).collect();
+            let strict = StrictSortedBuffer::try_new(Buffer::from(sorted_indices))
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            (Vec::new(), Vec::new(), Some(Selection::IncludeByIndex(strict)))
+        } else {
+            let (ranges, positions) =
+                build_touched_granule_ranges(&row_ranks, vxf.row_count(), range_count);
+            (ranges, positions, None)
+        };
 
         if let Some(counter) = &self.phase2_selected_rows_metric {
             counter.add(row_ranks.len());
         }
 
         let mut exec_ctx = self.vortex_session.create_execution_ctx();
-        let mut parts_res = res.new_empty();
-        let per_col_parts = self
-            .load_or_scan_positional_parts(
-                vxf,
-                file_id,
-                &gather_schema,
-                &touched_ranges,
-                &mut parts_res,
-                &mut exec_ctx,
-            )
-            .await?;
-
-        let arrow_cols = self.gather_positional_columns(
-            &gather_schema,
+        let mut run = PositionalGatherRun {
+            ctx: self,
+            vxf,
+            gather_schema: &gather_schema,
             file_id,
-            (&per_col_parts, &touched_ranges, &gather_positions),
-            (max_granule_rows, budget),
-            (res, &mut scratch_res),
-            &mut exec_ctx,
-        )?;
+            touched_ranges: &touched_ranges,
+            gather_positions: &gather_positions,
+            direct_selection: direct_selection.as_ref(),
+            expected_rows: row_ranks.len(),
+            max_granule_rows,
+            budget,
+            all_fixed_overhead: plan.all_fixed_overhead,
+            col_overheads: &plan.col_overheads,
+            retained_arrow_bytes: 0,
+            res,
+            scratch_res: &mut scratch_res,
+            exec_ctx: &mut exec_ctx,
+        };
+        let arrow_cols = run.execute(&plan).await?;
+        drop(direct_selection);
         drop(gather_positions);
         drop(touched_ranges);
-        drop(per_col_parts);
         drop(exec_ctx);
-        drop(parts_res);
         drop(scratch_res);
 
         let batch = RecordBatch::try_new(gather_schema, arrow_cols)
@@ -1531,32 +1660,6 @@ impl Phase2GatherContext {
             batch_bytes,
             batches_vec_bytes,
         })
-    }
-
-    /// Loads cached adaptive dictionary parts for `file_id` matching the exact
-    /// touched range, or scans the touched granule ranges directly from the
-    /// already-supplied `vxf` handle without reopening object storage.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation, pool exhaustion, or Vortex
-    /// scan error.
-    async fn load_or_scan_positional_parts(
-        &self,
-        vxf: &vortex::file::VortexFile,
-        file_id: crate::storage::file_cache::ObjectIdentity,
-        gather_schema: &SchemaRef,
-        touched_ranges: &[std::ops::Range<u64>],
-        parts_res: &mut FusedReservation,
-        exec_ctx: &mut vortex::array::ExecutionCtx,
-    ) -> DataFusionResult<ColumnPositionalParts> {
-        if let Some(parts) =
-            self.try_load_cached_adaptive_parts(file_id, gather_schema, touched_ranges, parts_res)?
-        {
-            return Ok(parts);
-        }
-        self.scan_touched_granule_parts(vxf, gather_schema, touched_ranges, parts_res, exec_ctx)
-            .await
     }
 
     /// Reuses already-cached single-range adaptive dictionary columns from
@@ -1771,8 +1874,463 @@ struct Phase2PositionalBudget {
     base_retained_bytes: usize,
     /// Baseline including selection index buffer bytes.
     with_sel_base: usize,
-    /// Footer-bound estimated payload bytes already pre-admitted.
-    est_payload_bytes: usize,
+}
+
+/// Partitioned fixed and variable-length column plan for one Phase-2
+/// positional file gather.
+struct PositionalColumnPlan {
+    /// Summed fixed-width and structural per-row overhead across all columns.
+    all_fixed_overhead: usize,
+    /// Per-column structural overhead bytes indexed by `gather_schema` ordinal.
+    col_overheads: Vec<usize>,
+    /// Largest single projected variable-length column uncompressed bound.
+    max_single_varlen: usize,
+    /// Sum of all projected variable-length column uncompressed bounds.
+    total_varlen: usize,
+    /// `gather_schema` indices of fixed-width columns.
+    fixed_indices: Vec<usize>,
+    /// `(gather_schema_idx, uncompressed_bound)` pairs for variable-length columns.
+    varlen_cols: Vec<(usize, usize)>,
+}
+
+impl PositionalColumnPlan {
+    /// Classifies `gather_schema` columns into fixed-width and variable-length
+    /// sets paired with exact footer uncompressed bounds.
+    fn build(
+        gather_schema: &SchemaRef,
+        varlen_bounds: &HashMap<&str, usize>,
+        row_count: usize,
+    ) -> Self {
+        let mut all_fixed_overhead = 0_usize;
+        let mut col_overheads = Vec::with_capacity(gather_schema.fields().len());
+        let mut max_single_varlen = 0_usize;
+        let mut total_varlen = 0_usize;
+        let mut fixed_indices = Vec::new();
+        let mut varlen_cols = Vec::new();
+        for (col_idx, field) in gather_schema.fields().iter().enumerate() {
+            let (overhead, is_varlen) = column_phase2_overhead_bytes(field, row_count);
+            col_overheads.push(overhead);
+            all_fixed_overhead = all_fixed_overhead.saturating_add(overhead);
+            if is_varlen {
+                let col_bound = varlen_bounds
+                    .get(field.name().as_str())
+                    .copied()
+                    .unwrap_or(0);
+                max_single_varlen = max_single_varlen.max(col_bound);
+                total_varlen = total_varlen.saturating_add(col_bound);
+                varlen_cols.push((col_idx, col_bound));
+            } else {
+                fixed_indices.push(col_idx);
+            }
+        }
+        Self {
+            all_fixed_overhead,
+            col_overheads,
+            max_single_varlen,
+            total_varlen,
+            fixed_indices,
+            varlen_cols,
+        }
+    }
+}
+
+/// Stateful per-file positional gather execution binding shared file, schema,
+/// range, reservation, and execution handles across bounded column batches.
+struct PositionalGatherRun<'a> {
+    ctx: &'a Phase2GatherContext,
+    vxf: &'a vortex::file::VortexFile,
+    gather_schema: &'a SchemaRef,
+    file_id: crate::storage::file_cache::ObjectIdentity,
+    touched_ranges: &'a [std::ops::Range<u64>],
+    gather_positions: &'a [u64],
+    direct_selection: Option<&'a Selection>,
+    expected_rows: usize,
+    max_granule_rows: usize,
+    budget: Phase2PositionalBudget,
+    all_fixed_overhead: usize,
+    col_overheads: &'a [usize],
+    retained_arrow_bytes: usize,
+    res: &'a mut FusedReservation,
+    scratch_res: &'a mut FusedReservation,
+    exec_ctx: &'a mut vortex::array::ExecutionCtx,
+}
+
+/// Converts one non-empty Vortex struct scan chunk into an Arrow [`RecordBatch`]
+/// matching `target_field`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if Vortex Arrow conversion fails or does not
+/// yield a struct array.
+fn vortex_chunk_to_record_batch(
+    chunk: vortex::array::ArrayRef,
+    target_field: &arrow::datatypes::Field,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<RecordBatch> {
+    use vortex::arrow::ExecuteArrowExt as _;
+
+    let arrow_arr = chunk
+        .execute_arrow(Some(target_field), exec_ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let Some(struct_arr) = arrow_arr
+        .as_any()
+        .downcast_ref::<arrow::array::StructArray>()
+    else {
+        return Err(DataFusionError::Internal(
+            "VortexTopKScanExec Phase 2 direct index scan did not yield StructArray".to_owned(),
+        ));
+    };
+    Ok(RecordBatch::from(struct_arr.clone()))
+}
+
+impl PositionalGatherRun<'_> {
+    /// Executes cached adaptive reuse, single-pass full-schema gather when the
+    /// whole file fits the batch budget, or bounded column-batch gathering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, pool exhaustion, or decode
+    /// failure.
+    async fn execute(&mut self, plan: &PositionalColumnPlan) -> DataFusionResult<Vec<ArrayRef>> {
+        let all_indices: Vec<usize> = (0..self.gather_schema.fields().len()).collect();
+        if self.direct_selection.is_none() {
+            let mut parts_res = self.res.new_empty();
+            if let Some(cached_parts) = self.ctx.try_load_cached_adaptive_parts(
+                self.file_id,
+                self.gather_schema,
+                self.touched_ranges,
+                &mut parts_res,
+            )? {
+                let cols =
+                    self.gather_batch_parts(&all_indices, &cached_parts, self.all_fixed_overhead)?;
+                drop(cached_parts);
+                drop(parts_res);
+                return Ok(cols);
+            }
+            drop(parts_res);
+        }
+
+        let batch_budget = self
+            .ctx
+            .positional_varlen_batch_budget(plan.max_single_varlen);
+        if plan.total_varlen <= batch_budget {
+            match self
+                .scan_and_gather_batch(&all_indices, plan.total_varlen)
+                .await
+            {
+                Ok(cols) => return Ok(cols),
+                Err(DataFusionError::ResourcesExhausted(_)) if plan.varlen_cols.len() > 1 => {
+                    self.retained_arrow_bytes = 0;
+                    self.res.sync_exact(self.budget.with_sel_base)?;
+                    return self.execute_batched(plan, plan.max_single_varlen).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.execute_batched(plan, batch_budget).await
+    }
+
+    /// Gathers one pre-scanned column subset `col_indices` from `per_col_parts`,
+    /// keeping `active_batch_bound` admitted until temporary parts drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, pool exhaustion, or decode
+    /// failure.
+    fn gather_batch_parts(
+        &mut self,
+        col_indices: &[usize],
+        per_col_parts: &ColumnPositionalParts,
+        active_batch_bound: usize,
+    ) -> DataFusionResult<Vec<ArrayRef>> {
+        let row_count = self.gather_positions.len();
+        let mut scratch = Phase2PositionalScratch::default();
+        let mut admitted_part_cap = 0_usize;
+        let mut arrow_cols = Vec::with_capacity(col_indices.len());
+        for (&orig_col_idx, raw_parts) in col_indices.iter().zip(per_col_parts.iter()) {
+            check_cancelled(Some(&self.ctx.cancel))?;
+            let needed_parts = raw_parts.len().max(scratch.parts.capacity());
+            if needed_parts > admitted_part_cap {
+                Phase2GatherContext::sync_positional_scratch(
+                    self.gather_schema,
+                    self.touched_ranges.len(),
+                    needed_parts,
+                    self.max_granule_rows,
+                    row_count,
+                    self.scratch_res,
+                )?;
+                admitted_part_cap = needed_parts;
+            }
+            let col_arr = self.ctx.gather_one_positional_column(
+                (self.gather_schema.field(orig_col_idx), orig_col_idx, self.file_id),
+                (raw_parts, self.touched_ranges, self.gather_positions),
+                &mut scratch,
+                self.res,
+                self.exec_ctx,
+            )?;
+            if scratch.parts.capacity() > admitted_part_cap {
+                admitted_part_cap = scratch.parts.capacity();
+                Phase2GatherContext::sync_positional_scratch(
+                    self.gather_schema,
+                    self.touched_ranges.len(),
+                    admitted_part_cap,
+                    self.max_granule_rows,
+                    row_count,
+                    self.scratch_res,
+                )?;
+            }
+            self.retained_arrow_bytes = self
+                .retained_arrow_bytes
+                .saturating_add(col_arr.get_array_memory_size());
+            self.res.sync_exact(
+                self.budget
+                    .with_sel_base
+                    .saturating_add(self.retained_arrow_bytes.max(active_batch_bound)),
+            )?;
+            arrow_cols.push(col_arr);
+        }
+        drop(scratch);
+        Ok(arrow_cols)
+    }
+
+    /// Scans `batch_schema` using exact `Selection::IncludeByIndex` pushdown
+    /// against the already-opened `self.vxf`, converting only the selected rows
+    /// directly to Arrow columns without decoding full 65,536-row granules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, pool exhaustion, Vortex
+    /// scan/conversion failure, or row count mismatch.
+    async fn scan_by_index_batch(
+        &mut self,
+        batch_schema: &SchemaRef,
+        selection: &Selection,
+        active_bound: usize,
+    ) -> DataFusionResult<Vec<ArrayRef>> {
+        let names: Vec<&str> = batch_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        let projection = vortex::expr::select(names, vortex::expr::root())
+            .bind(self.vxf.dtype())
+            .and_then(|e| e.optimize_recursive())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let target_field = arrow::datatypes::Field::new(
+            "root",
+            DataType::Struct(batch_schema.fields().clone()),
+            false,
+        );
+        let mut stream = self
+            .vxf
+            .scan()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .with_projection(projection)
+            .with_selection(selection.clone())
+            .with_ordered(true)
+            .into_array_stream()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let mut batches: Vec<RecordBatch> = Vec::new();
+        let mut chunks_bytes = 0_usize;
+        let mut total_rows = 0_usize;
+        loop {
+            let next_item = tokio::select! {
+                biased;
+                () = self.ctx.cancel.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                item = stream.next() => item,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
+            let chunk = item.map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if chunk.is_empty() {
+                continue;
+            }
+            let batch = vortex_chunk_to_record_batch(chunk, &target_field, self.exec_ctx)?;
+            total_rows = total_rows.saturating_add(batch.num_rows());
+            chunks_bytes = chunks_bytes.saturating_add(batch.get_array_memory_size());
+            let projected_cap = projected_vec_capacity(batches.len(), batches.capacity())?;
+            let projected_vec_bytes = projected_cap.saturating_mul(size_of::<RecordBatch>());
+            let batch_peak = self
+                .retained_arrow_bytes
+                .saturating_add(chunks_bytes)
+                .max(active_bound);
+            self.res.sync_exact(
+                self.budget
+                    .with_sel_base
+                    .saturating_add(batch_peak)
+                    .saturating_add(projected_vec_bytes),
+            )?;
+            batches.push(batch);
+        }
+        drop(stream);
+        if total_rows != self.expected_rows {
+            return Err(DataFusionError::Execution(format!(
+                "VortexTopKScanExec Phase 2 direct index gather row count mismatch: expected {}, got {total_rows}",
+                self.expected_rows
+            )));
+        }
+
+        let cols = if batches.len() == 1 {
+            batches.pop().expect("single batch").columns().to_vec()
+        } else {
+            arrow::compute::concat_batches(batch_schema, &batches)
+                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
+                .columns()
+                .to_vec()
+        };
+        drop(batches);
+        let batch_cols_bytes: usize = cols
+            .iter()
+            .map(arrow::array::Array::get_array_memory_size)
+            .sum();
+        self.retained_arrow_bytes = self
+            .retained_arrow_bytes
+            .saturating_add(batch_cols_bytes);
+        self.res.sync_exact(
+            self.budget
+                .with_sel_base
+                .saturating_add(self.retained_arrow_bytes),
+        )?;
+        Ok(cols)
+    }
+
+    /// Scans and gathers `col_indices` under `batch_varlen_bound`, releasing
+    /// scanned parts and temporary reservation before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, pool exhaustion, scan or
+    /// decode failure.
+    async fn scan_and_gather_batch(
+        &mut self,
+        col_indices: &[usize],
+        batch_varlen_bound: usize,
+    ) -> DataFusionResult<Vec<ArrayRef>> {
+        check_cancelled(Some(&self.ctx.cancel))?;
+        let batch_overhead = col_indices
+            .iter()
+            .map(|&idx| self.col_overheads[idx])
+            .fold(0_usize, usize::saturating_add);
+        let active_bound = self
+            .retained_arrow_bytes
+            .saturating_add(batch_overhead)
+            .saturating_add(batch_varlen_bound);
+        self.res
+            .sync_exact(self.budget.with_sel_base.saturating_add(active_bound))?;
+
+        let batch_schema = if col_indices.len() == self.gather_schema.fields().len()
+            && col_indices.iter().enumerate().all(|(i, &c)| i == c)
+        {
+            Arc::clone(self.gather_schema)
+        } else {
+            let fields: Vec<Arc<arrow::datatypes::Field>> = col_indices
+                .iter()
+                .map(|&idx| Arc::clone(&self.gather_schema.fields()[idx]))
+                .collect();
+            Arc::new(arrow::datatypes::Schema::new(fields))
+        };
+
+        if let Some(selection) = self.direct_selection {
+            return self
+                .scan_by_index_batch(&batch_schema, selection, active_bound)
+                .await;
+        }
+
+        let mut parts_res = self.res.new_empty();
+        let per_col_parts = self
+            .ctx
+            .scan_touched_granule_parts(
+                self.vxf,
+                &batch_schema,
+                self.touched_ranges,
+                &mut parts_res,
+                self.exec_ctx,
+            )
+            .await?;
+        let batch_cols = self.gather_batch_parts(col_indices, &per_col_parts, active_bound)?;
+        drop(per_col_parts);
+        drop(parts_res);
+        self.res.sync_exact(
+            self.budget
+                .with_sel_base
+                .saturating_add(self.retained_arrow_bytes),
+        )?;
+        Ok(batch_cols)
+    }
+
+    /// Gathers variable-length columns in bounded batches (falling back to one
+    /// column at a time under contention) followed by fixed-width columns in
+    /// one scan, reassembling all columns in `gather_schema` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, pool exhaustion, or decode
+    /// failure.
+    async fn execute_batched(
+        &mut self,
+        plan: &PositionalColumnPlan,
+        batch_budget: usize,
+    ) -> DataFusionResult<Vec<ArrayRef>> {
+        let mut assembled: Vec<Option<ArrayRef>> = vec![None; self.gather_schema.fields().len()];
+        let mut cursor = 0_usize;
+        while cursor < plan.varlen_cols.len() {
+            let mut batch_indices = vec![plan.varlen_cols[cursor].0];
+            let mut batch_bound = plan.varlen_cols[cursor].1;
+            cursor += 1;
+            while cursor < plan.varlen_cols.len() {
+                let (next_idx, next_bound) = plan.varlen_cols[cursor];
+                if batch_bound.saturating_add(next_bound) > batch_budget {
+                    break;
+                }
+                batch_indices.push(next_idx);
+                batch_bound = batch_bound.saturating_add(next_bound);
+                cursor += 1;
+            }
+            let saved_retained = self.retained_arrow_bytes;
+            match self.scan_and_gather_batch(&batch_indices, batch_bound).await {
+                Ok(cols) => {
+                    for (orig_idx, arr) in batch_indices.into_iter().zip(cols) {
+                        assembled[orig_idx] = Some(arr);
+                    }
+                }
+                Err(DataFusionError::ResourcesExhausted(_)) if batch_indices.len() > 1 => {
+                    self.retained_arrow_bytes = saved_retained;
+                    self.res
+                        .sync_exact(self.budget.with_sel_base.saturating_add(saved_retained))?;
+                    for orig_idx in batch_indices {
+                        let col_bound = plan
+                            .varlen_cols
+                            .iter()
+                            .find_map(|&(idx, b)| (idx == orig_idx).then_some(b))
+                            .unwrap_or(0);
+                        let mut single = self.scan_and_gather_batch(&[orig_idx], col_bound).await?;
+                        assembled[orig_idx] = single.pop();
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if !plan.fixed_indices.is_empty() {
+            let fixed_cols = self.scan_and_gather_batch(&plan.fixed_indices, 0).await?;
+            for (&orig_idx, arr) in plan.fixed_indices.iter().zip(fixed_cols) {
+                assembled[orig_idx] = Some(arr);
+            }
+        }
+
+        assembled
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                DataFusionError::Internal(
+                    "VortexTopKScanExec Phase 2 positional gather missing output column".to_owned(),
+                )
+            })
+    }
 }
 
 /// Reusable scratch buffers shared across output columns during one
@@ -1873,11 +2431,13 @@ impl Phase2PositionalGatherHarness {
             opener,
             object_store: store,
             vortex_session,
+            pool: Arc::clone(pool),
             handles,
             output_schema,
             phase2_col_remap: None,
             phase2_varlen_col_names: Arc::from(varlen_cols),
             phase2_selected_rows_metric: None,
+            direct_index_gather: false,
             substrate,
             cancel: CancellationToken::new(),
         };

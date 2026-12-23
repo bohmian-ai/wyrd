@@ -2068,7 +2068,7 @@ impl Oracle {
     /// executable. Before optimization, [`restrict_verification_rows`]
     /// limits every managed verification scan to the reader's visible rows.
     #[cfg(test)]
-    async fn plan_logical(
+    pub(in crate::oracle) async fn plan_logical(
         session: &SessionContext,
         context: &AuthorizedQueryContext,
         statement: &DfStatement,
@@ -2127,6 +2127,7 @@ impl Oracle {
                 rebind_logical_plan_sources(template.plan.clone(), ctx.registered)
         {
             authorize_payload_columns(context, &rebound)?;
+            bind_hll_demand_to_plan_providers(&rebound, ctx.registered);
             return Ok((rebound, true));
         }
 
@@ -2185,6 +2186,10 @@ impl Oracle {
             .into_optimized_plan()
             .map_err(|error| map_sql_planning_error(&error))?;
         authorize_payload_columns(context, &plan)?;
+        bind_hll_demand_to_plan_providers(
+            &plan,
+            cache_ctx.as_ref().map_or(&[], |ctx| ctx.registered),
+        );
         if cacheable
             && let (Some(ctx), Some(key)) = (&cache_ctx, opt_key)
             && let Some(stripped) = strip_logical_plan_sources(plan.clone())
@@ -2206,7 +2211,7 @@ impl Oracle {
     /// # Errors
     ///
     /// Returns the planner's `DataFusion` error unchanged.
-    async fn plan_physical(
+    pub(in crate::oracle) async fn plan_physical(
         session: &SessionContext,
         logical: &datafusion::logical_expr::LogicalPlan,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -2216,6 +2221,33 @@ impl Oracle {
             .create_physical_plan(logical, &state)
             .await
     }
+}
+
+/// Binds per-query HLL union demand derived from the optimized `LogicalPlan`
+/// onto every [`OracleTableProvider`] in `registered` and in the plan's
+/// `TableScan` nodes so physical planning reads persisted HLL segments only for
+/// columns that actually need multi-file NDV estimation.
+fn bind_hll_demand_to_plan_providers(
+    plan: &datafusion::logical_expr::LogicalPlan,
+    registered: &[Arc<OracleTableProvider>],
+) {
+    use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+    use datafusion::datasource::source_as_provider;
+
+    let hll_demand = exec::OwnedHllUnionDemand::from_logical_plan(plan);
+    for provider in registered {
+        provider.set_hll_demand(hll_demand.clone());
+    }
+    let _ = plan.apply(|node| {
+        if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node
+            && let Ok(source) = source_as_provider(&scan.source)
+            && let Ok(provider) =
+                (source as Arc<dyn std::any::Any + Send + Sync>).downcast::<OracleTableProvider>()
+        {
+            provider.set_hll_demand(hll_demand.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
 }
 
 /// Borrowed inputs for looking up and rebinding a cached pre-bind or
@@ -2325,15 +2357,16 @@ fn physical_expr_has_dynamic_filter(
     found
 }
 
-/// Extracts pre-execution `(pruned_stats, pruned_bloom)` counts recorded on a
-/// `VortexSource` before `DataSourceExec` runs.
+/// Extracts pre-execution `(pruned_stats, pruned_bloom, pruned_page_index_rows)`
+/// counts recorded on a `VortexSource` before `DataSourceExec` runs.
 fn extract_pre_pruned_metrics(
     metrics: &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     use datafusion::physical_plan::metrics::MetricValue;
 
     let mut pruned_stats = 0_usize;
     let mut pruned_bloom = 0_usize;
+    let mut pruned_page_index_rows = 0_usize;
     for metric in metrics.clone_inner().iter() {
         if let MetricValue::PruningMetrics {
             name,
@@ -2344,39 +2377,11 @@ fn extract_pre_pruned_metrics(
                 pruned_stats = pruned_stats.saturating_add(pruning_metrics.pruned());
             } else if name == "row_groups_pruned_bloom_filter" {
                 pruned_bloom = pruned_bloom.saturating_add(pruning_metrics.pruned());
+            } else if name == "page_index_rows_pruned" {
+                pruned_page_index_rows =
+                    pruned_page_index_rows.saturating_add(pruning_metrics.pruned());
             }
         }
     }
-    (pruned_stats, pruned_bloom)
-}
-
-/// Restores pre-execution pruning metrics onto a freshly decoded `VortexSource`.
-fn restore_pre_pruned_metrics(
-    source: &dyn datafusion::datasource::physical_plan::FileSource,
-    pruned_stats: usize,
-    pruned_bloom: usize,
-) {
-    use datafusion::physical_plan::metrics::{MetricBuilder, MetricValue, PruningMetrics};
-
-    if pruned_stats > 0 || pruned_bloom > 0 {
-        let stats_pm = PruningMetrics::new();
-        if pruned_stats > 0 {
-            stats_pm.add_pruned(pruned_stats);
-        }
-        if pruned_bloom > 0 {
-            stats_pm.add_matched(pruned_bloom);
-        }
-        MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
-            name: "row_groups_pruned_statistics".into(),
-            pruning_metrics: stats_pm,
-        });
-    }
-    if pruned_bloom > 0 {
-        let bloom_pm = PruningMetrics::new();
-        bloom_pm.add_pruned(pruned_bloom);
-        MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
-            name: "row_groups_pruned_bloom_filter".into(),
-            pruning_metrics: bloom_pm,
-        });
-    }
+    (pruned_stats, pruned_bloom, pruned_page_index_rows)
 }

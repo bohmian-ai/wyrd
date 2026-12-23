@@ -28,7 +28,8 @@ use crate::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec, RiderKind};
 use crate::resources::hashmap_bytes::{hashmap_backing_bytes, hashmap_next_backing_bytes};
 
 use super::plan::{
-    DistinctEngineLayout, GroupColRep, RiderPlan, TextPart, with_resolved_rep_bytes,
+    DistinctEngineLayout, GroupColRep, RiderPlan, TextPart, resolved_rep_byte_len,
+    with_resolved_rep_bytes,
 };
 use super::spec::DistinctValKind;
 
@@ -92,10 +93,6 @@ pub(crate) fn visit_owned_output_records(
                     visitor(rec)?;
                 }
             }
-        }
-        #[cfg(test)]
-        ResultForm::KeyTopK { .. } => {
-            unreachable!("distinct_exec never uses ResultForm::KeyTopK");
         }
     }
     Ok(())
@@ -662,7 +659,7 @@ fn rep_payload_bytes(
             check_cancel(cancel)?;
         }
         if !is_null_at(rec) && rec[rep_off] != MINCODE_NONE {
-            let len = with_resolved_rep_bytes(worker_parts, rec[rep_off], |bs| Ok(bs.len()))?;
+            let len = resolved_rep_byte_len(worker_parts, rec[rep_off])?;
             if !out_of_line_only || len > MAX_INLINE_VIEW_LEN {
                 payload = payload.saturating_add(len);
             }
@@ -1143,10 +1140,6 @@ fn for_each_record_run(out: &OwnedOutput, form: ResultForm, mut visit: impl FnMu
                     visit((off_bytes as usize) / 8, count as usize);
                 }
             }
-        }
-        #[cfg(test)]
-        ResultForm::KeyTopK { .. } => {
-            unreachable!("distinct_exec never uses ResultForm::KeyTopK");
         }
     }
 }
@@ -1789,16 +1782,16 @@ struct PartialBytesLists<'a> {
 }
 
 impl PartialBytesLists<'_> {
-    /// Visits every group's resolved representative bytes in order, calling
-    /// `end_group` after each group.
+    /// Visits every group's representatives in order, calling `end_group`
+    /// after each group.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if a representative is missing or fails to
-    /// resolve, a visitor fails, or execution is cancelled.
+    /// Returns [`DataFusionError`] if a representative is missing, a visitor
+    /// fails, or execution is cancelled.
     fn visit(
         &self,
-        mut value: impl FnMut(&[u8]) -> DataFusionResult<()>,
+        mut value: impl FnMut(u64) -> DataFusionResult<()>,
         mut end_group: impl FnMut(),
     ) -> DataFusionResult<()> {
         for (gi, g) in self.group_lists.iter().enumerate() {
@@ -1806,24 +1799,25 @@ impl PartialBytesLists<'_> {
                 check_cancel(self.cancel)?;
             }
             for w in &g[self.d_idx] {
-                let rep = partial_rep(self.partial_arg_reps, w)?;
-                with_resolved_rep_bytes(self.worker_parts, rep, &mut value)?;
+                value(partial_rep(self.partial_arg_reps, w)?)?;
             }
             end_group();
         }
         Ok(())
     }
 
-    /// Returns the exact `(items, payload bytes)` the lists hold.
+    /// Returns the exact `(items, payload bytes)` the lists hold, decoding none
+    /// of them.
     ///
     /// # Errors
     ///
-    /// As [`Self::visit`].
+    /// As [`Self::visit`], and if a representative names no value.
     fn measure(&self) -> DataFusionResult<(usize, usize)> {
         let (mut items, mut payload) = (0_usize, 0_usize);
         self.visit(
-            |bs| {
-                (items, payload) = (items + 1, payload.saturating_add(bs.len()));
+            |rep| {
+                let len = resolved_rep_byte_len(self.worker_parts, rep)?;
+                (items, payload) = (items + 1, payload.saturating_add(len));
                 Ok(())
             },
             || {},
@@ -1836,7 +1830,7 @@ impl PartialBytesLists<'_> {
     ///
     /// # Errors
     ///
-    /// As [`Self::visit`], and any `append` failure.
+    /// As [`Self::visit`], and any resolution or `append` failure.
     fn fill<B: arrow::array::ArrayBuilder>(
         &self,
         values: B,
@@ -1845,7 +1839,11 @@ impl PartialBytesLists<'_> {
         let lb =
             std::cell::RefCell::new(ListBuilder::with_capacity(values, self.group_lists.len()));
         self.visit(
-            |bs| append(lb.borrow_mut().values(), bs),
+            |rep| {
+                with_resolved_rep_bytes(self.worker_parts, rep, |bs| {
+                    append(lb.borrow_mut().values(), bs)
+                })
+            },
             || lb.borrow_mut().append(true),
         )?;
         Ok(Arc::new(lb.into_inner().finish()))

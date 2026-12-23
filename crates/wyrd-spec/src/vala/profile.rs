@@ -168,6 +168,10 @@ pub mod v2_metrics {
     pub const DECODE_DECOMPRESSED_BYTES: &str = "wp_decode_decompressed_bytes";
     /// Decode: fallback rows.
     pub const DECODE_FALLBACK_ROWS: &str = "wp_decode_fallback_rows";
+    /// Decode: prepared-lane eligibility refusals.
+    pub const DECODE_PREPARATION_REFUSALS: &str = "wp_decode_preparation_refusals";
+    /// Decode: per-row scalar packed integer executions.
+    pub const DECODE_SCALAR_PACKED_EXECUTIONS: &str = "wp_decode_scalar_packed_executions";
 
     /// Dictionary: evaluated entries.
     pub const DICT_EVALUATED_ENTRIES: &str = "wp_dict_evaluated_entries";
@@ -179,6 +183,8 @@ pub mod v2_metrics {
     pub const DICT_CODE_LOOKUPS: &str = "wp_dict_code_lookups";
     /// Dictionary: reconstructions.
     pub const DICT_RECONSTRUCTIONS: &str = "wp_dict_reconstructions";
+    /// Dictionary: length-table builds.
+    pub const DICT_LENGTH_BUILDS: &str = "wp_dict_length_builds";
 
     /// Payload: requested rows.
     pub const PAYLOAD_REQUESTED_ROWS: &str = "wp_payload_requested_rows";
@@ -190,6 +196,8 @@ pub mod v2_metrics {
     pub const PAYLOAD_WINNERS: &str = "wp_payload_winners";
     /// Payload: gather batches issued.
     pub const PAYLOAD_GATHER_BATCHES: &str = "wp_payload_gather_batches";
+    /// Payload: storage payload reads issued.
+    pub const PAYLOAD_READS: &str = "wp_payload_reads";
 
     /// Spill: spill events.
     pub const SPILL_EVENTS: &str = "wp_spill_events";
@@ -241,6 +249,10 @@ pub mod v2_metrics {
     pub const METADATA_ANSWERED_ROWS: &str = "wp_metadata_answered_rows";
     /// Metadata: residual rows scanned.
     pub const METADATA_RESIDUAL_SCANNED_ROWS: &str = "wp_metadata_residual_scanned_rows";
+    /// Metadata: zone-map segment reads issued.
+    pub const METADATA_ZONE_READS: &str = "wp_metadata_zone_reads";
+    /// Metadata: granules surviving pruning.
+    pub const METADATA_SURVIVING_GRANULES: &str = "wp_metadata_surviving_granules";
 
     /// Conditions: known-none granules.
     pub const CONDITION_KNOWN_NONE: &str = "wp_condition_known_none";
@@ -263,6 +275,18 @@ pub mod v2_metrics {
     pub const EXEC_ACTIVE_WORKERS: &str = "wp_exec_active_workers";
     /// Execution: useful overlap count.
     pub const EXEC_USEFUL_OVERLAP: &str = "wp_exec_useful_overlap";
+    /// Execution: ordered granule or zone-walk claims scheduled.
+    pub const EXEC_ORDERED_CLAIMS: &str = "wp_exec_ordered_claims";
+    /// Execution: physical distinct/group pairs actually emitted.
+    pub const EXEC_EMITTED_PAIRS: &str = "wp_exec_emitted_pairs";
+    /// Execution: physical bytes actually emitted for distinct/group pairs.
+    pub const EXEC_EMITTED_PAIR_BYTES: &str = "wp_exec_emitted_pair_bytes";
+    /// Execution: T1 pool growth events admitted.
+    pub const EXEC_POOL_GROWTHS: &str = "wp_exec_pool_growths";
+    /// Execution: bytes copied during pool/flush/relocation work.
+    pub const EXEC_COPIED_BYTES: &str = "wp_exec_copied_bytes";
+    /// Execution: owner partition splits performed.
+    pub const EXEC_OWNER_SPLITS: &str = "wp_exec_owner_splits";
 }
 
 /// Evidence completeness status for a profile or individual cache owner.
@@ -385,6 +409,8 @@ pub enum ProfileFoldError {
 pub enum CacheOwner {
     /// Warehouse byte-range / Vortex segment cache (`RangeCache`).
     Range,
+    /// Post-wrapper unwrapped Vortex segment cache (`ImmutableFileCache`).
+    UnwrappedSegment,
     /// Parquet footer metadata cache (`FooterCache`).
     Footer,
     /// Opened `VortexFile` cache (`OpenedVortexFileCache`).
@@ -409,8 +435,9 @@ pub enum CacheOwner {
 
 impl CacheOwner {
     /// Every cache owner required by schema v2 in canonical order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Range,
+        Self::UnwrappedSegment,
         Self::Footer,
         Self::OpenedFile,
         Self::PreparedIndex,
@@ -428,6 +455,7 @@ impl CacheOwner {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Range => "range",
+            Self::UnwrappedSegment => "unwrapped_segment",
             Self::Footer => "footer",
             Self::OpenedFile => "opened_file",
             Self::PreparedIndex => "prepared_index",
@@ -682,6 +710,12 @@ pub struct DecodeProfile {
     /// Fallback rows decoded outside specialized fast paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_rows: Option<u64>,
+    /// Prepared-lane eligibility refusals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_refusals: Option<u64>,
+    /// Per-row scalar packed integer executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scalar_packed_executions: Option<u64>,
 }
 
 impl DecodeProfile {
@@ -715,6 +749,16 @@ impl DecodeProfile {
             &mut self.fallback_rows,
             other.fallback_rows,
             "decode.fallback_rows",
+        )?;
+        fold_add_opt(
+            &mut self.preparation_refusals,
+            other.preparation_refusals,
+            "decode.preparation_refusals",
+        )?;
+        fold_add_opt(
+            &mut self.scalar_packed_executions,
+            other.scalar_packed_executions,
+            "decode.scalar_packed_executions",
         )
     }
 }
@@ -737,6 +781,9 @@ pub struct DictionaryProfile {
     /// Dictionary entry reconstructions performed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconstructions: Option<u64>,
+    /// Dictionary length-table builds performed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_builds: Option<u64>,
 }
 
 impl DictionaryProfile {
@@ -770,6 +817,11 @@ impl DictionaryProfile {
             &mut self.reconstructions,
             other.reconstructions,
             "dictionary.reconstructions",
+        )?;
+        fold_add_opt(
+            &mut self.length_builds,
+            other.length_builds,
+            "dictionary.length_builds",
         )
     }
 }
@@ -792,6 +844,9 @@ pub struct PayloadProfile {
     /// Gather batches executed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gather_batches: Option<u64>,
+    /// Physical payload storage reads issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_reads: Option<u64>,
 }
 
 impl PayloadProfile {
@@ -821,6 +876,11 @@ impl PayloadProfile {
             &mut self.gather_batches,
             other.gather_batches,
             "payload.gather_batches",
+        )?;
+        fold_add_opt(
+            &mut self.payload_reads,
+            other.payload_reads,
+            "payload.payload_reads",
         )
     }
 }
@@ -1029,6 +1089,12 @@ pub struct MetadataProfile {
     /// Residual rows scanned after metadata pruning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residual_scanned_rows: Option<u64>,
+    /// Zone-map segment reads issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_reads: Option<u64>,
+    /// Granules surviving pruning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surviving_granules: Option<u64>,
 }
 
 impl MetadataProfile {
@@ -1057,6 +1123,16 @@ impl MetadataProfile {
             &mut self.residual_scanned_rows,
             other.residual_scanned_rows,
             "metadata.residual_scanned_rows",
+        )?;
+        fold_add_opt(
+            &mut self.zone_reads,
+            other.zone_reads,
+            "metadata.zone_reads",
+        )?;
+        fold_add_opt(
+            &mut self.surviving_granules,
+            other.surviving_granules,
+            "metadata.surviving_granules",
         )
     }
 }
@@ -1126,6 +1202,24 @@ pub struct ExecutionProfile {
     /// Useful concurrent overlap count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub useful_overlap: Option<u64>,
+    /// Ordered granule or zone-walk claims scheduled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_claims: Option<u64>,
+    /// Physical distinct/group pairs actually emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_pairs: Option<u64>,
+    /// Physical bytes actually emitted for distinct/group pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_pair_bytes: Option<u64>,
+    /// T1 pool growth events admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_growths: Option<u64>,
+    /// Bytes copied during pool/flush/relocation work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_bytes: Option<u64>,
+    /// Owner partition splits performed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_splits: Option<u64>,
 }
 
 impl ExecutionProfile {
@@ -1156,6 +1250,36 @@ impl ExecutionProfile {
             &mut self.useful_overlap,
             other.useful_overlap,
             "execution.useful_overlap",
+        )?;
+        fold_add_opt(
+            &mut self.ordered_claims,
+            other.ordered_claims,
+            "execution.ordered_claims",
+        )?;
+        fold_add_opt(
+            &mut self.emitted_pairs,
+            other.emitted_pairs,
+            "execution.emitted_pairs",
+        )?;
+        fold_add_opt(
+            &mut self.emitted_pair_bytes,
+            other.emitted_pair_bytes,
+            "execution.emitted_pair_bytes",
+        )?;
+        fold_add_opt(
+            &mut self.pool_growths,
+            other.pool_growths,
+            "execution.pool_growths",
+        )?;
+        fold_add_opt(
+            &mut self.copied_bytes,
+            other.copied_bytes,
+            "execution.copied_bytes",
+        )?;
+        fold_add_opt(
+            &mut self.owner_splits,
+            other.owner_splits,
+            "execution.owner_splits",
         )
     }
 }
@@ -1594,16 +1718,20 @@ impl QueryProfileV2 {
             m::DECODE_VALUES => Some(&mut self.decode.decoded_values),
             m::DECODE_DECOMPRESSED_BYTES => Some(&mut self.decode.decompressed_bytes),
             m::DECODE_FALLBACK_ROWS => Some(&mut self.decode.fallback_rows),
+            m::DECODE_PREPARATION_REFUSALS => Some(&mut self.decode.preparation_refusals),
+            m::DECODE_SCALAR_PACKED_EXECUTIONS => Some(&mut self.decode.scalar_packed_executions),
             m::DICT_EVALUATED_ENTRIES => Some(&mut self.dictionary.evaluated_entries),
             m::DICT_EXPANSIONS => Some(&mut self.dictionary.expansions),
             m::DICT_MATERIALIZED_BYTES => Some(&mut self.dictionary.materialized_bytes),
             m::DICT_CODE_LOOKUPS => Some(&mut self.dictionary.code_lookups),
             m::DICT_RECONSTRUCTIONS => Some(&mut self.dictionary.reconstructions),
+            m::DICT_LENGTH_BUILDS => Some(&mut self.dictionary.length_builds),
             m::PAYLOAD_REQUESTED_ROWS => Some(&mut self.payload.requested_rows),
             m::PAYLOAD_GATHERED_ROWS => Some(&mut self.payload.gathered_rows),
             m::PAYLOAD_MATERIALIZED_BYTES => Some(&mut self.payload.materialized_bytes),
             m::PAYLOAD_WINNERS => Some(&mut self.payload.winners),
             m::PAYLOAD_GATHER_BATCHES => Some(&mut self.payload.gather_batches),
+            m::PAYLOAD_READS => Some(&mut self.payload.payload_reads),
             m::SPILL_EVENTS => Some(&mut self.spill.events),
             m::SPILL_BYTES_WRITTEN => Some(&mut self.spill.bytes_written),
             m::SPILL_BYTES_READ => Some(&mut self.spill.bytes_read),
@@ -1626,6 +1754,8 @@ impl QueryProfileV2 {
             m::METADATA_DECLINED_GRANULES => Some(&mut self.metadata.declined_granules),
             m::METADATA_ANSWERED_ROWS => Some(&mut self.metadata.answered_rows),
             m::METADATA_RESIDUAL_SCANNED_ROWS => Some(&mut self.metadata.residual_scanned_rows),
+            m::METADATA_ZONE_READS => Some(&mut self.metadata.zone_reads),
+            m::METADATA_SURVIVING_GRANULES => Some(&mut self.metadata.surviving_granules),
             m::CONDITION_KNOWN_NONE => Some(&mut self.conditions.known_none),
             m::CONDITION_KNOWN_ALL => Some(&mut self.conditions.known_all),
             m::CONDITION_KNOWN_MIXED => Some(&mut self.conditions.known_mixed),
@@ -1635,6 +1765,12 @@ impl QueryProfileV2 {
             m::EXEC_SELECTED_ROWS => Some(&mut self.execution.selected_rows),
             m::EXEC_EMITTED_ROWS => Some(&mut self.execution.emitted_rows),
             m::EXEC_USEFUL_OVERLAP => Some(&mut self.execution.useful_overlap),
+            m::EXEC_ORDERED_CLAIMS => Some(&mut self.execution.ordered_claims),
+            m::EXEC_EMITTED_PAIRS => Some(&mut self.execution.emitted_pairs),
+            m::EXEC_EMITTED_PAIR_BYTES => Some(&mut self.execution.emitted_pair_bytes),
+            m::EXEC_POOL_GROWTHS => Some(&mut self.execution.pool_growths),
+            m::EXEC_COPIED_BYTES => Some(&mut self.execution.copied_bytes),
+            m::EXEC_OWNER_SPLITS => Some(&mut self.execution.owner_splits),
             _ => None,
         }
     }

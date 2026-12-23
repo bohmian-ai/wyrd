@@ -83,7 +83,6 @@ workspace-hack = { path = "crates/shared/workspace-hack" }
 tokio = { version = "1.49", features = ["macros", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 pin-project = "1"
-async-channel = "2.5"
 async-trait = "0.1"
 async-stream = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
@@ -297,9 +296,10 @@ datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/dataf
 # strategy hooks and per-function expression conversion. Bifrost's own layouts
 # live in `bifrost-storage`. The crates.io patches below put it on the same
 # DataFusion 56 / Arrow 60.2 graph.
-vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "d2499f7c8b100907d61d55862090ca061ef9d4f7", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
-vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "d2499f7c8b100907d61d55862090ca061ef9d4f7" }
-vortex-onpair = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "d2499f7c8b100907d61d55862090ca061ef9d4f7", default-features = false }
+vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "f15a5b52d0aa1cfb6c6dd4a63dc7c67d1cf06763", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
+vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "f15a5b52d0aa1cfb6c6dd4a63dc7c67d1cf06763" }
+vortex-btrblocks = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "f15a5b52d0aa1cfb6c6dd4a63dc7c67d1cf06763", default-features = false }
+vortex-onpair = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "f15a5b52d0aa1cfb6c6dd4a63dc7c67d1cf06763", default-features = false }
 
 # The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
 # requirements, nested statistics pruning, the Variant functions, the per-file

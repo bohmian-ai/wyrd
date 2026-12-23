@@ -481,6 +481,16 @@ impl WorkCountsV2 {
             merge_counter_field(&mut t.decoded_values, inc.decoded_values, conflict);
             merge_counter_field(&mut t.decompressed_bytes, inc.decompressed_bytes, conflict);
             merge_counter_field(&mut t.fallback_rows, inc.fallback_rows, conflict);
+            merge_counter_field(
+                &mut t.preparation_refusals,
+                inc.preparation_refusals,
+                conflict,
+            );
+            merge_counter_field(
+                &mut t.scalar_packed_executions,
+                inc.scalar_packed_executions,
+                conflict,
+            );
         }
         if let Some(inc) = &incoming.dictionary {
             let t = self.dictionary.get_or_insert_with(Default::default);
@@ -489,6 +499,7 @@ impl WorkCountsV2 {
             merge_counter_field(&mut t.materialized_bytes, inc.materialized_bytes, conflict);
             merge_counter_field(&mut t.code_lookups, inc.code_lookups, conflict);
             merge_counter_field(&mut t.reconstructions, inc.reconstructions, conflict);
+            merge_counter_field(&mut t.length_builds, inc.length_builds, conflict);
         }
     }
 
@@ -501,6 +512,7 @@ impl WorkCountsV2 {
             merge_counter_field(&mut t.materialized_bytes, inc.materialized_bytes, conflict);
             merge_counter_field(&mut t.winners, inc.winners, conflict);
             merge_counter_field(&mut t.gather_batches, inc.gather_batches, conflict);
+            merge_counter_field(&mut t.payload_reads, inc.payload_reads, conflict);
         }
         if let Some(inc) = &incoming.spill {
             let t = self.spill.get_or_insert_with(Default::default);
@@ -559,6 +571,8 @@ impl WorkCountsV2 {
                 inc.residual_scanned_rows,
                 conflict,
             );
+            merge_counter_field(&mut t.zone_reads, inc.zone_reads, conflict);
+            merge_counter_field(&mut t.surviving_granules, inc.surviving_granules, conflict);
         }
         if let Some(inc) = &incoming.conditions {
             let t = self.conditions.get_or_insert_with(Default::default);
@@ -579,6 +593,12 @@ impl WorkCountsV2 {
             merge_counter_field(&mut t.emitted_rows, inc.emitted_rows, conflict);
             t.active_workers = t.active_workers.max(inc.active_workers);
             merge_counter_field(&mut t.useful_overlap, inc.useful_overlap, conflict);
+            merge_counter_field(&mut t.ordered_claims, inc.ordered_claims, conflict);
+            merge_counter_field(&mut t.emitted_pairs, inc.emitted_pairs, conflict);
+            merge_counter_field(&mut t.emitted_pair_bytes, inc.emitted_pair_bytes, conflict);
+            merge_counter_field(&mut t.pool_growths, inc.pool_growths, conflict);
+            merge_counter_field(&mut t.copied_bytes, inc.copied_bytes, conflict);
+            merge_counter_field(&mut t.owner_splits, inc.owner_splits, conflict);
         }
     }
 }

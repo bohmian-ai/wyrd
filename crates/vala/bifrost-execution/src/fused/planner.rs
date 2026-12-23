@@ -16,8 +16,8 @@
 //!   [`VortexTopKScanExec`] and unordered grouped `LIMIT K` into
 //!   [`FusedUnorderedLimitExec`].
 //!
-//! Any remaining unreplaced shapes delegate to
-//! `oracle::vortex_engine::planner::fuse_vortex_plans`.
+//! Grouped aggregates no fused operator takes go to
+//! [`crate::aggregate_exec::planner::fuse_vortex_plans`].
 
 use std::any::Any;
 use std::sync::Arc;
@@ -26,7 +26,9 @@ use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, CastExpr, Column, DynamicFilterPhysicalExpr, Literal,
+};
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -63,16 +65,17 @@ use super::two_pass_exec::{
 };
 use super::unordered_limit_exec::{FusedUnorderedLimitExec, FusedUnorderedLimitSpec};
 use super::work_diagnostics_enabled;
-use crate::vortex_engine::key_layout::is_str_or_bin_type;
-use crate::vortex_engine::planner::{
+pub(crate) mod leaf;
+use self::leaf::{
     LeafCol, LeafMatchOptions, MatchedLeaf, compose_expr_onto_raw, intern_col, is_count_star_aggr,
     is_minmax_numeric_type, is_numeric_agg_input, match_vortex_leaf_with, peel_exchange,
     unwrap_lossless_numeric_expr,
 };
+use crate::vortex_scan::vector::arrow::is_str_or_bin_type;
 
 /// Rewrites eligible Vortex-backed physical subtrees in `plan` into
-/// `oracle/fused/` operators across Journeys 3.2–3.6, delegating any remaining
-/// unreplaced shapes to `oracle::vortex_engine::planner::fuse_vortex_plans`.
+/// fused operators, passing grouped aggregates none of them takes to
+/// [`crate::aggregate_exec::planner::fuse_vortex_plans`].
 #[must_use]
 pub fn fuse_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     let fused = rewrite_fused_plans(plan, false);
@@ -80,7 +83,7 @@ pub fn fuse_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>
     {
         return fused;
     }
-    crate::vortex_engine::planner::fuse_vortex_plans(fused)
+    crate::aggregate_exec::planner::fuse_vortex_plans(fused)
 }
 
 /// Rewrites eligible Vortex-backed physical subtrees on a distributed Oracle
@@ -242,6 +245,56 @@ fn compose_col_maps(outer_map: &[usize], inner_map: Option<&[usize]>) -> Option<
     }
 }
 
+/// Strips ONLY [`DynamicFilterPhysicalExpr`] conjuncts whose
+/// [`PhysicalExpr::expression_id`] belongs to `owned_dyn_ids` (the dynamic
+/// filters produced by the scalar `AggregateExec` being fused away), leaving
+/// every real `WHERE` predicate and every unrelated dynamic filter (including
+/// same-column or empty-children filters from other operators) intact.
+fn strip_owned_dynamic_filters(
+    source: Arc<vortex_datafusion::VortexSource>,
+    owned_dyn_ids: &std::collections::HashSet<u64>,
+) -> Arc<vortex_datafusion::VortexSource> {
+    if owned_dyn_ids.is_empty() {
+        return source;
+    }
+    let Some(pred) = source.predicate() else {
+        return source;
+    };
+    let is_owned = |expr: &Arc<dyn PhysicalExpr>| -> bool {
+        (expr.as_ref() as &dyn Any)
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .is_some()
+            && expr
+                .expression_id()
+                .is_some_and(|id| owned_dyn_ids.contains(&id))
+    };
+    let conjuncts = datafusion::physical_expr::utils::split_conjunction(pred);
+    if !conjuncts.iter().any(|expr| is_owned(expr)) {
+        return source;
+    }
+    let kept: Vec<_> = conjuncts
+        .into_iter()
+        .filter(|expr| !is_owned(expr))
+        .map(Arc::clone)
+        .collect();
+    let base = source.as_ref().clone().without_predicates();
+    if kept.is_empty() {
+        return Arc::new(base);
+    }
+    datafusion::datasource::physical_plan::FileSource::try_pushdown_filters(
+        &base,
+        kept,
+        &datafusion::config::ConfigOptions::default(),
+    )
+    .ok()
+    .and_then(|prop| prop.updated_node)
+    .and_then(|node| {
+        node.downcast_ref::<vortex_datafusion::VortexSource>()
+            .cloned()
+    })
+    .map_or(source, Arc::new)
+}
+
 /// Attempts to fuse a zero-group-key scalar `AggregateExec` (`Single`,
 /// `Partial`, or `Final` over `Partial`) into [`FusedScalarAggregateExec`].
 fn try_fuse_scalar_aggregate(
@@ -306,11 +359,26 @@ fn try_fuse_scalar_aggregate(
     }
 
     let col_to_aggs = FusedScalarSpec::build_col_to_aggs(needed_scan_cols.len(), &aggs);
-    let has_filter = leaf.vortex_source.predicate().is_some();
+    // Strip ONLY orphaned DynamicFilterPhysicalExpr conjuncts whose
+    // `expression_id()` matches a dynamic filter produced by the scalar
+    // `AggregateExec`(s) being replaced, leaving real WHERE predicates and
+    // unrelated dynamic filters (even on the same column) intact.
+    let mut owned_dyn_ids = std::collections::HashSet::new();
+    for expr in outer
+        .dynamic_expressions_produced()
+        .into_iter()
+        .chain(bottom_agg.dynamic_expressions_produced())
+    {
+        if let Some(id) = expr.expression_id() {
+            owned_dyn_ids.insert(id);
+        }
+    }
+    let vortex_source = strip_owned_dynamic_filters(leaf.vortex_source, &owned_dyn_ids);
+    let has_filter = vortex_source.predicate().is_some();
 
     let exec = FusedScalarAggregateExec::from_spec(FusedScalarSpec {
         file_scan_config: leaf.file_scan_config,
-        vortex_source: leaf.vortex_source,
+        vortex_source,
         needed_scan_cols,
         col_to_aggs,
         aggs,

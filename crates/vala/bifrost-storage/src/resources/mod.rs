@@ -10,13 +10,11 @@
 //! Detection uses only process-visible operating-system interfaces.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 #[cfg(any(test, feature = "test-support"))]
 use datafusion::config::ConfigOptions;
@@ -78,12 +76,6 @@ pub const ORACLE_PARTITION_MEMORY_BYTES: usize = 256 * MIB;
 /// It is deliberately far smaller than [`ORACLE_PARTITION_MEMORY_BYTES`], which
 /// caps a whole query's memory envelope.
 pub const ORACLE_PARTITION_WORKING_MEMORY_BYTES: usize = 32 * MIB;
-/// Retry delays for exact-prefix scratch cleanup before fail-stop poisoning.
-const SCRATCH_CLEANUP_BACKOFFS: [Duration; 3] = [
-    Duration::from_millis(10),
-    Duration::from_millis(50),
-    Duration::from_millis(250),
-];
 
 /// Resolves how many Oracle slot units this node admits concurrently.
 ///
@@ -422,192 +414,6 @@ fn record_oracle_capacity(
         .set(f64::from(split.total_units()));
     metrics::gauge!("bifrost_oracle_local_slot_units", "kind" => "used")
         .set(f64::from(state.oracle_active_queries()));
-}
-
-/// Name prefix of the scratch directory one assembly claim merges into.
-const CLAIM_SCRATCH_PREFIX: &str = "scribe-claim-";
-
-/// Reports whether one directory name is a scratch directory this capability
-/// created and may therefore delete.
-///
-/// Deletion is gated on the same prefixes creation stamps, so a directory this
-/// process does not own — anything else sharing the registered namespace — is
-/// never a cleanup or reconciliation target.
-fn is_owned_scratch_name(name: &str) -> bool {
-    name.starts_with(CLAIM_SCRATCH_PREFIX)
-}
-
-/// Clears only process-owned Scribe runtime directories before readiness.
-///
-/// # Errors
-///
-/// Returns unavailable when the registered namespace cannot be listed or an
-/// exact runtime child cannot be removed and parent-directory fsync confirmed.
-fn reconcile_scribe_scratch_namespace(root: &Path) -> Result<(), BifrostResourceError> {
-    let entries = fs::read_dir(root).map_err(|error| BifrostResourceError::Unavailable {
-        detail: format!("cannot reconcile Scribe scratch namespace: {error}"),
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|error| BifrostResourceError::Unavailable {
-            detail: format!("cannot inspect Scribe scratch namespace entry: {error}"),
-        })?;
-        let name = entry.file_name();
-        if name.to_str().is_some_and(is_owned_scratch_name) {
-            retry_scratch_cleanup(|| remove_exact_scratch_prefix(root, &entry.path())).map_err(
-                |error| BifrostResourceError::Unavailable {
-                    detail: format!("cannot remove retained Scribe scratch namespace: {error}"),
-                },
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Scribe output scratch namespace where assembly claims write their Parquet.
-///
-/// Not capacity-governed: a full device surfaces as the writer's own IO error.
-/// Registration clears only claim directories this process family created, so
-/// residue from an interrupted claim never outlives a restart.
-#[derive(Debug, Clone)]
-pub struct ScratchVolume {
-    /// Registered Scribe output namespace.
-    root: PathBuf,
-}
-
-impl ScratchVolume {
-    /// Clears retained claim directories and binds the namespace.
-    ///
-    /// # Errors
-    ///
-    /// Returns unavailable when the namespace cannot be listed or a retained
-    /// claim directory cannot be removed and its parent fsynced.
-    pub fn register(root: PathBuf) -> Result<Self, BifrostResourceError> {
-        reconcile_scribe_scratch_namespace(&root)?;
-        Ok(Self { root })
-    }
-
-    /// Creates the exact owned output directory one assembly claim merges into.
-    ///
-    /// A claim spans several shard generations, so its directory is named after
-    /// the claim rather than after any one of them; restart reconciliation then
-    /// attributes surviving residue to the publication that was interrupted.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed plan error for an unsafe stream or claim component, or
-    /// an unavailable error when the exact owned directory cannot be created.
-    pub fn create_scribe_claim(
-        &self,
-        stream: &str,
-        claim: &str,
-    ) -> Result<ScribeClaimScratch, BifrostResourceError> {
-        let component = safe_scratch_component(stream)?;
-        let claim = safe_scratch_component(claim)?;
-        let suffix = SCRATCH_NAMESPACE_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
-        let path = self.root.join(format!(
-            "{CLAIM_SCRATCH_PREFIX}{component}-{claim}-{suffix}"
-        ));
-        fs::create_dir(&path).map_err(|error| BifrostResourceError::Unavailable {
-            detail: format!("cannot create Scribe claim scratch: {error}"),
-        })?;
-        Ok(ScribeClaimScratch {
-            path,
-            namespace_root: self.root.clone(),
-        })
-    }
-}
-
-/// Process-local suffix preventing generation-directory collisions.
-static SCRATCH_NAMESPACE_SEQUENCE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Validates a stream identity for use as one filesystem path component.
-///
-/// # Errors
-///
-/// Returns an invalid-plan error when the identity is empty or contains a
-/// character outside the stable ASCII identifier alphabet.
-fn safe_scratch_component(stream: &str) -> Result<&str, BifrostResourceError> {
-    if stream.is_empty()
-        || !stream
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(BifrostResourceError::InvalidPlan {
-            detail: "Scribe scratch stream identity is not a safe path component".to_owned(),
-        });
-    }
-    Ok(stream)
-}
-
-/// Claim-owned Scribe output directory.
-///
-/// Dropping it without [`Self::cleanup`] leaves the directory for the next
-/// registration's reconciliation to remove.
-#[derive(Debug)]
-pub struct ScribeClaimScratch {
-    /// Exact directory created for this claim.
-    path: PathBuf,
-    /// Registered parent used to prove cleanup containment and fsync completion.
-    namespace_root: PathBuf,
-}
-
-impl ScribeClaimScratch {
-    /// Returns the exact directory available to the claim writer.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Removes the exact claim directory with bounded retries.
-    ///
-    /// # Errors
-    ///
-    /// Returns unavailable after all bounded cleanup attempts fail; the
-    /// directory is then left for restart reconciliation.
-    pub fn cleanup(self) -> Result<(), BifrostResourceError> {
-        retry_scratch_cleanup(|| remove_exact_scratch_prefix(&self.namespace_root, &self.path))
-            .map_err(|error| BifrostResourceError::Unavailable {
-                detail: format!("Scribe claim scratch cleanup exhausted bounded retries: {error}"),
-            })
-    }
-}
-
-/// Retries one exact cleanup operation at the constitution's bounded delays.
-fn retry_scratch_cleanup(mut cleanup: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
-    let mut final_error = match cleanup() {
-        Ok(()) => return Ok(()),
-        Err(error) => error,
-    };
-    for delay in SCRATCH_CLEANUP_BACKOFFS {
-        std::thread::sleep(delay);
-        match cleanup() {
-            Ok(()) => return Ok(()),
-            Err(error) => final_error = error,
-        }
-    }
-    Err(final_error)
-}
-
-/// Deletes one proven child directory and fsyncs its registered parent.
-fn remove_exact_scratch_prefix(root: &Path, owned: &Path) -> std::io::Result<()> {
-    if owned.parent() != Some(root)
-        || !owned
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_owned_scratch_name)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "scratch cleanup target escaped its registered namespace",
-        ));
-    }
-    match fs::remove_dir_all(owned) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    fs::File::open(root)?.sync_all()
 }
 
 /// Exact immutable capacity calculation shared by boot, telemetry, and tests.
@@ -1230,9 +1036,6 @@ impl BifrostRuntimeResources {
         transport_message_limit_bytes: usize,
     ) -> Result<Self, BifrostResourceError> {
         let volumes = policy.volume_roots.clone();
-        if let Some(roots) = &volumes {
-            ScratchVolume::register(roots.scribe_output_scratch.clone())?;
-        }
         let scratch_root = policy.scratch_root.take();
         let root = BifrostResourceGovernor::from_snapshot(snapshot, policy)?;
         let oracle_spill = match scratch_root {
@@ -1737,13 +1540,6 @@ impl ScribeResources {
             .map(|volumes| volumes.scribe_stage.as_path())
     }
 
-    /// Returns the Scribe output scratch namespace reconciled at registration.
-    #[must_use]
-    pub fn output_scratch(&self) -> Option<ScratchVolume> {
-        self.volumes.as_ref().map(|volumes| ScratchVolume {
-            root: volumes.scribe_output_scratch.clone(),
-        })
-    }
     /// Acquires one exact root-owned Scribe lease with lifecycle attribution.
     ///
     /// # Errors

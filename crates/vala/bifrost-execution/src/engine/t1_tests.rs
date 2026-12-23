@@ -54,8 +54,41 @@ impl BlockSink for VecSink {
     }
 }
 
-fn count_desc() -> RecordDesc {
+pub(super) fn count_desc() -> RecordDesc {
     RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc")
+}
+
+/// Partition fanout follows the byte estimate, then the grant, group fit and
+/// worker-width floors, saturating instead of overflowing.
+#[test]
+fn partition_bits_respect_estimate_grant_fit_and_width() {
+    let slice = PARTITION_SLICE as u64;
+    for (rows, record_bytes, slice_bytes, expected) in [
+        (0, 32, slice, PARTITION_DEFAULT_BITS),
+        (1, 16, slice, PARTITION_MIN_BITS),
+        (32 * slice / 32, 32, slice, 5),
+        (100_000_000, 32, slice, PARTITION_MAX_BITS),
+        (u64::MAX, u64::MAX, slice, PARTITION_MAX_BITS),
+        (1_000, 32, 0, PARTITION_MAX_BITS),
+    ] {
+        assert_eq!(partition_bits(rows, record_bytes, slice_bytes), expected);
+    }
+
+    assert_eq!(granted_bits(9, 0, 256 << 10), 9, "no grant keeps the plan");
+    assert_eq!(granted_bits(10, 4 << 20, 256 << 10), 6);
+    assert_eq!(granted_bits(10, 64 << 10, 0), PARTITION_MIN_BITS);
+
+    assert_eq!(fit_bits(9, 1_000_000, 32, 0), 9, "no grant keeps the plan");
+    assert_eq!(fit_bits(10, 1_000_000, 32, 4 << 20), 4);
+    assert_eq!(fit_bits(10, 1_000_000, 32, 1 << 20), 6);
+
+    assert_eq!(opened_bits(4, PARTITION_WIDE_WIDTH - 1, false), 4);
+    assert_eq!(
+        opened_bits(3, PARTITION_WIDE_WIDTH, false),
+        PARTITION_WIDE_MIN_BITS
+    );
+    assert_eq!(opened_bits(8, PARTITION_WIDE_WIDTH, false), 8);
+    assert_eq!(opened_bits(11, 1, true), ARM_RUN_PBITS);
 }
 
 #[test]
@@ -97,7 +130,6 @@ fn machine_estimate_and_grant_sizing() {
         groups: 200_000,
         width: 1,
         table_request_override: Some(32 << 10),
-        disable_run_carry: true,
         pinned_partition_bits: Some(4),
         ..T1Plan::default()
     };
@@ -292,45 +324,6 @@ fn observed_bypass_is_strict_after_four_turns() {
 }
 
 #[test]
-fn run_carry_closes_at_window_boundary() {
-    let desc = count_desc();
-    let mut storage = vec![0_u64; (2 << 20) / 8];
-    let mut t1 = T1::try_open(&mut storage, &desc, T1Plan::default()).expect("open");
-    let mut sink = VecSink::new(2);
-    let rows: Vec<u64> = (0..12_u64).flat_map(|i| [i / 4, 1]).collect();
-
-    for runs in [Some(0), None, Some(1)] {
-        t1.push_window(
-            RecordWindow {
-                records: &rows,
-                selection: None,
-                runs,
-                const_key: false,
-            },
-            &mut sink,
-        )
-        .expect("win");
-    }
-    let const_rows: Vec<u64> = (0..5_u64).flat_map(|_| [99_u64, 1]).collect();
-    t1.push_window(
-        RecordWindow {
-            records: &const_rows,
-            selection: None,
-            runs: Some(1),
-            const_key: true,
-        },
-        &mut sink,
-    )
-    .expect("const");
-    assert_eq!(t1.run_counters(), (22, 7, 12));
-    t1.finish(&mut sink).expect("finish");
-    assert_eq!(
-        sink.sum_by_key(),
-        BTreeMap::from([(0, 12), (1, 12), (2, 12), (99, 5)])
-    );
-}
-
-#[test]
 fn block_geometry_and_flush_preserve_every_record() {
     let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count, SlotKind::SumI64], Some(0), false)
         .expect("desc");
@@ -518,16 +511,9 @@ fn run_wide_t1_zero_alloc() {
     }
     let mut wide_sink = CountSink(0);
     let ((), allocs) = count_thread_allocations(|| {
-        t1.push_window(
-            RecordWindow {
-                records: &rows,
-                selection: None,
-                runs: Some(1),
-                const_key: false,
-            },
-            &mut wide_sink,
-        )
-        .expect("wide window");
+        for record in rows.as_chunks::<40>().0 {
+            t1.push(record, &mut wide_sink).expect("wide push");
+        }
         assert!(t1.evictions() > 0);
         t1.finish(&mut wide_sink).expect("wide finish");
     });
@@ -1661,494 +1647,6 @@ fn push_fixed_wrong_width_falls_back_to_push() {
     assert_eq!(got, [1, 1, 1, 2, 3, 4, 5, 6]);
 }
 
-/// Borrowed input window of contiguous `u64` records with optional selection,
-/// run-collapse evidence, and constant-key proof.
-#[derive(Clone, Copy, Debug)]
-struct RecordWindow<'a> {
-    /// Row-major record buffer (`rows * desc.words()` words).
-    records: &'a [u64],
-    /// Optional row indices selecting a subset of rows from `records`.
-    selection: Option<&'a [u32]>,
-    /// Optional runs word (`Some(0)` = straight path, `None` or `Some(>0)` = run carry).
-    runs: Option<u64>,
-    /// Exact zone/segment proof that all selected rows in this window share one key.
-    const_key: bool,
-}
-
-impl T1<'_> {
-    /// Consumes a window of records using run carry (`runs` absent or `> 0`),
-    /// constant-key proof (`const_key`), or the straight per-row path (`runs == Some(0)`).
-    ///
-    /// Reuses admitted `carry_words` inside `storage` with zero heap
-    /// allocation. Every open run is closed into the table at window end.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if row dimensions are invalid, run carry
-    /// scratch was disabled, float merging overflows, or flushing fails.
-    fn push_window(
-        &mut self,
-        window: RecordWindow<'_>,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let rw = self.desc.words();
-        if !window.records.len().is_multiple_of(rw) {
-            return Err(DataFusionError::Plan(format!(
-                "window record slice {} is not a multiple of record words {rw}",
-                window.records.len()
-            )));
-        }
-        let total_rows = window.records.len() / rw;
-        if window.runs == Some(0) {
-            return self.push_window_straight(&window, total_rows, rw, sink);
-        }
-        if self.carry_words.len() != rw {
-            return Err(DataFusionError::Plan(
-                "T1 opened without run-carry scratch cannot execute push_window".to_owned(),
-            ));
-        }
-
-        let kw = self.desc.key_words;
-        let mut open = false;
-        let mut carried_hash: Option<KeyHash> = None;
-
-        let count = window.selection.map_or(total_rows, <[u32]>::len);
-        for pos in 0..count {
-            let row_idx = window.selection.map_or(pos, |s| s[pos] as usize);
-            if row_idx >= total_rows {
-                return Err(DataFusionError::Plan(format!(
-                    "window selection index {row_idx} out of range ({total_rows})"
-                )));
-            }
-            let row = &window.records[row_idx * rw..(row_idx + 1) * rw];
-            if !open {
-                self.carry_words.copy_from_slice(row);
-                open = true;
-                if kw > 1 {
-                    carried_hash = Some(KeyHash::of(&row[..kw]));
-                }
-                continue;
-            }
-            let same = if window.const_key {
-                true
-            } else {
-                self.run_key_comparisons += 1;
-                self.carry_words[..kw] == row[..kw]
-            };
-            if same {
-                fold_record(self.desc, self.carry_words, row)?;
-            } else {
-                self.close_carried_run(carried_hash, sink)?;
-                self.carry_words.copy_from_slice(row);
-                if kw > 1 {
-                    carried_hash = Some(KeyHash::of(&row[..kw]));
-                }
-            }
-        }
-        if open {
-            self.close_carried_run(carried_hash, sink)?;
-        }
-        Ok(())
-    }
-
-    /// Straight path for windows whose `runs` word is `0`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if a selection index is out of bounds or
-    /// pushing a row fails.
-    fn push_window_straight(
-        &mut self,
-        window: &RecordWindow<'_>,
-        total_rows: usize,
-        rw: usize,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let count = window.selection.map_or(total_rows, <[u32]>::len);
-        for pos in 0..count {
-            let row_idx = window.selection.map_or(pos, |s| s[pos] as usize);
-            if row_idx >= total_rows {
-                return Err(DataFusionError::Plan(format!(
-                    "window selection index {row_idx} out of range ({total_rows})"
-                )));
-            }
-            let row = &window.records[row_idx * rw..(row_idx + 1) * rw];
-            self.straight_pushes += 1;
-            self.push(row, sink)?;
-        }
-        Ok(())
-    }
-
-    /// Flushes `self.carry_words` into the table without allocating or copying
-    /// out to an intermediate buffer.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error from [`Self::push_with_hashes`].
-    fn close_carried_run(
-        &mut self,
-        carried_hash: Option<KeyHash>,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        self.run_closes += 1;
-        let kw = self.desc.key_words;
-        let rw = self.desc.words();
-        let full_hash = carried_hash.unwrap_or_else(|| KeyHash::of(&self.carry_words[..kw]));
-        let route_hash = if self.desc.route_words >= kw {
-            full_hash
-        } else {
-            KeyHash::of(&self.carry_words[..self.desc.route_words])
-        };
-        let part = route_hash.partition(u32::from(self.geo.pbits));
-        if self.is_bypass() {
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        // Carry lives inside caller storage disjoint from table/pool/meta; copy
-        // into table slot or pool using field-disjoint access without allocating.
-        let cap = self.geo.cap;
-        let cap_bits = cap.trailing_zeros();
-        let mask = cap - 1;
-        let home = full_hash.home(cap_bits, 0);
-        let next = (home + 1) & mask;
-        let sentinel = self.desc.sentinel();
-        for slot in [home, next] {
-            let off = slot * rw;
-            if self.table_words[off + sentinel] == 0 {
-                self.table_words[off..off + rw].copy_from_slice(self.carry_words);
-                self.set_part_of_slot(slot, part);
-                self.note_open(slot);
-                self.len += 1;
-                self.inserts += 1;
-                return Ok(());
-            }
-            if self.table_words[off..off + kw] == self.carry_words[..kw] {
-                return fold_record(
-                    self.desc,
-                    &mut self.table_words[off..off + rw],
-                    self.carry_words,
-                );
-            }
-        }
-        if self.is_est() && self.evictions >= EST_CONFIRM_EVICTIONS && 2 * self.len >= cap {
-            self.drain_all(sink, None)?;
-            self.geo.flags = (self.geo.flags & !T1_FLAG_EST) | T1_FLAG_BYPASS;
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        let home_off = home * rw;
-        let home_part = self.part_of_slot(home);
-        self.evict_slot(home_off, home_part, sink, None)?;
-        let can_observe =
-            self.desc.bytes() <= OBSERVE_MAX_RECORD_BYTES && !self.is_est() && !self.hosted;
-        self.inserts += 1;
-        if can_observe && self.observe_window() {
-            self.drain_all(sink, None)?;
-            self.geo.flags |= T1_FLAG_BYPASS;
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        self.table_words[home_off..home_off + rw].copy_from_slice(self.carry_words);
-        self.set_part_of_slot(home, part);
-        self.len += 1;
-        Ok(())
-    }
-
-    /// Appends `self.carry_words` into `part`'s block chain, flushing on pool full.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if `sink` fails or the pool cannot accept
-    /// the record after flushing.
-    fn append_carry_with_flush(
-        &mut self,
-        rw: usize,
-        part: u32,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let carry = std::mem::take(&mut self.carry_words);
-        let res = self.append_with_flush(part, &carry[..rw], sink, None);
-        self.carry_words = carry;
-        res
-    }
-
-    /// Returns `(run_key_comparisons, run_closes, straight_pushes)` diagnostic counters.
-    #[must_use]
-    const fn run_counters(&self) -> (u64, u64, u64) {
-        (
-            self.run_key_comparisons,
-            self.run_closes,
-            self.straight_pushes,
-        )
-    }
-}
-
-/// A 64-byte record: seven key words plus a count.
-///
-/// # Panics
-///
-/// Panics if the fixed seven-key-word descriptor is rejected.
-fn wide64_desc() -> RecordDesc {
-    RecordDesc::try_new(7, 7, &[SlotKind::Count], Some(0), false).expect("64B")
-}
-
-/// Phase storage stays row-derived and capped instead of growing with
-/// fanout: 100M 64-byte rows over 16 workers plan 32 MiB at 11 bits under a
-/// 1 GiB grant (cut by grant share, not the 32 MiB storage cap), a 16 MiB
-/// grant caps storage at its 8 MiB share, and small inputs keep row-sized
-/// storage even under an unlimited grant.
-///
-/// # Panics
-///
-/// Panics if fixture setup fails or an assertion does not hold.
-#[test]
-fn plan_phase_storage_is_row_derived_and_grant_capped() {
-    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
-    assert_eq!(desc.bytes(), 64);
-    let wide =
-        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 30, facts).expect("wide");
-    assert_eq!(
-        (wide.common_pbits, wide.worker_storage_bytes),
-        (11, 32 << 20)
-    );
-    let mut storage = vec![0_u64; wide.worker_storage_bytes / 8];
-    let geo = T1::try_open(&mut storage, &desc, wide.t1_plan)
-        .expect("open")
-        .geometry();
-    assert_eq!(geo.parts, 1 << 11);
-    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
-
-    let tight =
-        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 24, facts).expect("tight");
-    assert_eq!(tight.worker_storage_bytes, 8 << 20);
-
-    let small = T1Plan::plan_phase(&desc, 10_000, 2_500, 16, 1 << 30, facts).expect("small");
-    assert_eq!(small.common_pbits, PARTITION_WIDE_MIN_BITS);
-    assert!(small.worker_storage_bytes < 1 << 20, "{small:?}");
-
-    let narrow = RecordDesc::try_new(4, 4, &[SlotKind::Count], Some(0), false).expect("40B");
-    let fits = T1Plan::plan_phase(&narrow, 8_192, 2_048, 4, usize::MAX, facts).expect("fits");
-    assert_eq!(fits.common_pbits, PARTITION_DEFAULT_BITS);
-    assert!(fits.worker_storage_bytes < 1 << 20, "{fits:?}");
-}
-
-/// A non-page-aligned 66 KiB per-worker grant plans 32 KiB of storage (its
-/// 33 KiB half aligned down to whole pages) with multi-record blocks at the
-/// common bits, and eight simultaneous leases charge the same bytes from a
-/// cold depot and from one holding an oversized warm buffer, all within
-/// `8 x 33 KiB`.
-///
-/// # Panics
-///
-/// Panics if planning or a lease fails, or an assertion does not hold.
-#[test]
-fn plan_phase_page_aligns_half_grant_for_warm_and_cold_leases() {
-    use crate::resources::memory::{PooledInitializedU64, RegionDepot};
-    let region = Arc::new(RegionDepot::with_max_bytes(4 << 20));
-    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
-    let (grant, workers) = (66 << 10, 8_usize);
-    let phase = T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, grant, facts).expect("plan");
-    assert_eq!(phase.worker_storage_bytes, 32 << 10);
-    let geo =
-        compute_t1_geometry(phase.worker_storage_bytes, &desc, &phase.t1_plan).expect("geometry");
-    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
-    let words = phase.worker_storage_bytes / 8;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(workers * grant));
-    let open_all = || {
-        let leases: Vec<_> = (0..workers)
-            .map(|w| {
-                PooledInitializedU64::try_take(
-                    Arc::clone(&region),
-                    words,
-                    format!("t1[{w}]"),
-                    &pool,
-                )
-            })
-            .collect::<DataFusionResult<_>>()
-            .expect("every planned lease is admitted");
-        let reserved = pool.reserved();
-        drop(leases);
-        reserved
-    };
-    let cold = open_all();
-    region.put_initialized_u64_vec(vec![7_u64; 2 * words + 512]);
-    let warm = open_all();
-    assert_eq!(warm, cold, "oversized warm buffer changes no admission");
-    assert!(cold <= workers * (33 << 10), "{cold}");
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// A small worker opening keeps the most partition bits whose chain blocks
-/// still hold [`T1_MIN_BLOCK_RECS`] records: each halving of a 512 KiB
-/// opening drops one bit, one more bit would leave one-record blocks, a
-/// 1.5 MiB opening holds 10 bits, and a 4 MiB opening keeps all 11 planned
-/// bits.
-///
-/// # Panics
-///
-/// Panics if planning fails or an assertion does not hold.
-#[test]
-fn fit_open_bytes_drops_bits_only_to_avoid_one_record_blocks() {
-    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
-    let phase =
-        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 30, facts).expect("plan");
-    for (open, bits) in [
-        (32 << 10, 5),
-        (128 << 10, 7),
-        (512 << 10, 9),
-        (1536 << 10, 10),
-        (4 << 20, 11),
-    ] {
-        let mut fitted = phase;
-        fitted.fit_open_bytes(&desc, open);
-        assert_eq!(fitted.common_pbits, bits, "{open}");
-        let geo = compute_t1_geometry(open, &desc, &fitted.t1_plan).expect("geometry");
-        assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{open}: {geo:?}");
-        if bits < phase.common_pbits {
-            let mut wider = fitted.t1_plan;
-            wider.pinned_partition_bits = Some(bits + 1);
-            let geo = compute_t1_geometry(open, &desc, &wider).map(|g| g.block_recs);
-            assert!(!matches!(geo, Ok(r) if r >= T1_MIN_BLOCK_RECS), "{open}");
-        }
-    }
-}
-
-/// A 512-byte record whose 32 KiB opening still gives one-record blocks at
-/// [`PARTITION_MIN_BITS`] raises the fitted opening within worker storage
-/// until blocks hold [`T1_MIN_BLOCK_RECS`] records, and a phase whose worker
-/// storage admits no such opening refuses every admission candidate.
-///
-/// # Panics
-///
-/// Panics if planning fails or an assertion does not hold.
-#[test]
-fn fit_open_bytes_raises_wide_record_floor_or_refuses_admission() {
-    let (desc, facts) = (
-        RecordDesc::try_new(63, 63, &[SlotKind::Count], Some(0), false).expect("512B"),
-        MachineFacts::reference(),
-    );
-    assert_eq!(desc.bytes(), 512);
-    let mut phase = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 1 << 30, facts).expect("plan");
-    phase.fit_open_bytes(&desc, 32 << 10);
-    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
-    assert!(phase.min_open_bytes > 32 << 10, "{phase:?}");
-    let open = phase.admit_open_bytes(&desc, 32 << 10).expect("admitted");
-    let geo = compute_t1_geometry(open, &desc, &phase.t1_plan).expect("geometry");
-    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
-
-    let mut tight = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 64 << 10, facts).expect("plan");
-    tight.fit_open_bytes(&desc, 32 << 10);
-    assert_eq!(tight.admit_open_bytes(&desc, 32 << 10), None, "{tight:?}");
-}
-
-/// A 504-byte record at [`PARTITION_MIN_BITS`] under a 64 KiB storage
-/// ceiling gives one-record blocks at 32 and 64 KiB but two-record blocks
-/// just below the 64-slot table step: the fitted floor is the smallest
-/// multi-record opening, admission opens the largest, and a worker opened
-/// there drains with every reservation released.
-///
-/// # Panics
-///
-/// Panics if fixture setup fails or an assertion does not hold.
-#[test]
-fn fit_open_bytes_finds_multi_record_opening_below_table_step() {
-    let (desc, facts) = (
-        RecordDesc::try_new(62, 62, &[SlotKind::Count], Some(0), false).expect("504B"),
-        MachineFacts::reference(),
-    );
-    assert_eq!(desc.bytes(), 504);
-    let mut phase = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 128 << 10, facts).expect("plan");
-    assert_eq!(phase.worker_storage_bytes, 64 << 10);
-    phase.fit_open_bytes(&desc, 32 << 10);
-    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
-    let recs = |bytes: usize| {
-        compute_t1_geometry(bytes, &desc, &phase.t1_plan).map_or(0, |geo| geo.block_recs)
-    };
-    assert_eq!((recs(32 << 10), recs(60 << 10), recs(64 << 10)), (1, 2, 1));
-    let fitting: Vec<usize> = ((32 << 10)..=(64 << 10))
-        .step_by(8)
-        .filter(|&bytes| recs(bytes) >= T1_MIN_BLOCK_RECS)
-        .collect();
-    assert_eq!(Some(&phase.min_open_bytes), fitting.first(), "{phase:?}");
-    let open = phase.admit_open_bytes(&desc, 64 << 10).expect("admitted");
-    assert_eq!(Some(&open), fitting.last());
-    assert_eq!(
-        phase.admit_open_bytes(&desc, 32 << 10),
-        fitting.first().copied()
-    );
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-    let mut storage = vec![0_u64; open / 8];
-    let mut t1 = T1::try_open(&mut storage, &desc, phase.t1_plan).expect("open");
-    assert!(t1.geometry().block_recs >= T1_MIN_BLOCK_RECS);
-    let res = TrackedReservation::new("wide504", &pool);
-    let mut store = BlockStore::new(1 << phase.common_pbits, desc.words(), res).expect("store");
-    let mut rec = [0_u64; 63];
-    rec[62] = 1;
-    for k in 0..2_000_u64 {
-        rec[0] = k;
-        t1.push(&rec, &mut store).expect("push");
-    }
-    t1.finish(&mut store).expect("finish");
-    drop(store);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// A 6,144-byte record at [`PARTITION_MIN_BITS`] under a 728 KiB storage
-/// ceiling gives two-record blocks at 640 KiB but one-record blocks at the
-/// same table capacity once the pool crosses the eight-blocks-per-partition
-/// threshold: the fitted floor and the admitted opening are the smallest
-/// and largest multi-record openings, and a worker opened there drains with
-/// every reservation released.
-///
-/// # Panics
-///
-/// Panics if fixture setup fails or an assertion does not hold.
-#[test]
-fn fit_open_bytes_splits_runs_at_block_halving_threshold() {
-    let (desc, facts) = (
-        RecordDesc::try_new(767, 767, &[SlotKind::Count], Some(0), false).expect("6144B"),
-        MachineFacts::reference(),
-    );
-    assert_eq!(desc.bytes(), 6_144);
-    let mut phase =
-        T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 1_456 << 10, facts).expect("plan");
-    assert_eq!(phase.worker_storage_bytes, 728 << 10);
-    phase.fit_open_bytes(&desc, 32 << 10);
-    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
-    let recs = |bytes: usize| {
-        compute_t1_geometry(bytes, &desc, &phase.t1_plan).map_or(0, |geo| geo.block_recs)
-    };
-    assert_eq!(
-        (recs(32 << 10), recs(640 << 10), recs(728 << 10)),
-        (1, 2, 1)
-    );
-    let fitting: Vec<usize> = ((32 << 10)..=(728 << 10))
-        .step_by(8)
-        .filter(|&bytes| recs(bytes) >= T1_MIN_BLOCK_RECS)
-        .collect();
-    assert_eq!(
-        (fitting.first(), fitting.last()),
-        (Some(&596_392), Some(&727_456))
-    );
-    assert_eq!(phase.min_open_bytes, 596_392, "{phase:?}");
-    let open = phase.admit_open_bytes(&desc, 728 << 10).expect("admitted");
-    assert_eq!(open, 727_456);
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-    let mut storage = vec![0_u64; open / 8];
-    let mut t1 = T1::try_open(&mut storage, &desc, phase.t1_plan).expect("open");
-    assert!(t1.geometry().block_recs >= T1_MIN_BLOCK_RECS);
-    let res = TrackedReservation::new("wide6144", &pool);
-    let mut store = BlockStore::new(1 << phase.common_pbits, desc.words(), res).expect("store");
-    let mut rec = vec![0_u64; desc.words()];
-    rec[767] = 1;
-    for k in 0..2_000_u64 {
-        rec[0] = k;
-        t1.push(&rec, &mut store).expect("push");
-    }
-    t1.finish(&mut store).expect("finish");
-    drop(store);
-    assert_eq!(pool.reserved(), 0);
-}
-
 /// Workers opened at a small fitted size from one phase plan route every key
 /// to the partition its route hash names, and their drains reach per-worker
 /// block stores exactly once with every reservation released.
@@ -2158,7 +1656,7 @@ fn fit_open_bytes_splits_runs_at_block_halving_threshold() {
 /// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn fitted_phase_workers_route_identically_and_drain_exactly_once() {
-    let desc = wide64_desc();
+    let desc = super::plan_tests::wide64_desc();
     let facts = MachineFacts::reference();
     let mut phase =
         T1Plan::plan_phase(&desc, 6_000_000, 1_500_000, 4, 1 << 28, facts).expect("plan");
@@ -2305,42 +1803,6 @@ fn bypass_writers_cancel_before_spare_block_rollover() -> DataFusionResult<()> {
         recs.sort_unstable();
         assert_eq!(emitted, recs, "fixed={fixed}");
     }
-    Ok(())
-}
-
-/// Phase fanout follows group cardinality capped at rows on a host with a
-/// 128 KiB partition slice and 32 workers: 100M rows of 25M high-cardinality
-/// 56-byte groups keep the 11-bit ceiling, a 65,536-group key domain over
-/// 15M rows plans only the wide-worker floor instead of 11 bits, unknown
-/// groups fall back to rows, and groups beyond the rows never widen fanout.
-///
-/// # Errors
-///
-/// Propagates a planning or descriptor failure.
-///
-/// # Panics
-///
-/// Panics if an assertion does not hold.
-#[test]
-fn plan_phase_partitions_by_groups_capped_at_rows() -> DataFusionResult<()> {
-    let facts = MachineFacts::with_l2(Some(512 << 10));
-    assert_eq!(facts.partition_slice_bytes, 128 << 10);
-    let bits = |desc: &RecordDesc, rows: u64, groups: u64| {
-        T1Plan::plan_phase(desc, rows, groups, 32, 1 << 30, facts).map(|p| p.common_pbits)
-    };
-    let wide = RecordDesc::try_new(6, 6, &[SlotKind::Count], Some(0), false)?;
-    assert_eq!(bits(&wide, 100_000_000, 25_000_000)?, PARTITION_MAX_BITS);
-
-    let narrow = count_desc();
-    assert_eq!(bits(&narrow, 15_000_000, 15_000_000)?, PARTITION_MAX_BITS);
-    assert_eq!(bits(&narrow, 15_000_000, 0)?, PARTITION_MAX_BITS);
-    assert_eq!(bits(&narrow, 15_000_000, 65_536)?, PARTITION_WIDE_MIN_BITS);
-    assert_eq!(
-        bits(&narrow, 1_000_000, 1 << 40)?,
-        bits(&narrow, 1_000_000, 1_000_000)?
-    );
-    let unknown = T1Plan::plan_phase(&narrow, 0, 65_536, 32, 1 << 30, facts)?;
-    assert_eq!(unknown.t1_plan.partition_bits, None);
     Ok(())
 }
 

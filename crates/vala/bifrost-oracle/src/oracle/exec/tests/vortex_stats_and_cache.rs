@@ -1641,3 +1641,228 @@ fn ordinary_metrics_recorder_emits_no_work_diagnostics_for_a_real_query() {
         );
     }
 }
+
+/// P0.1 witness: exercises the real `OracleTableProvider::set_hll_demand` ->
+/// `OracleTableProvider::resolve_exact_persisted_statistics` binding path.
+/// Removing `provider.set_hll_demand(...)` makes the extrema provider default
+/// to `AllProjected`, hit `FailingSegmentSource`, and fail immediately.
+#[tokio::test]
+async fn provider_bound_hll_demand_skips_hll_for_extrema_and_propagates_on_group_by() {
+    let tenant = DataTenantId::new_v7();
+    let (table, write_schema) = projection_table_and_schema().await;
+    let batch = exact_stats_batch(&write_schema, &[Some(10)], &[1_700_000_000_000_000]);
+    let (_dir, objects, _log, snapshot) = exact_stats_fixture(true, &[(tenant, batch)]);
+
+    let k_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let (files, planned) =
+        crate::oracle::exec::provider::p0_stats_propagation_tests::build_two_file_hll_fixture(
+            &k_schema,
+        );
+
+    let ctx = datafusion::prelude::SessionContext::new();
+    let mem = datafusion::datasource::MemTable::try_new(
+        Arc::clone(&k_schema),
+        vec![vec![RecordBatch::new_empty(Arc::clone(&k_schema))]],
+    )
+    .expect("mem table");
+    ctx.register_table("t", Arc::new(mem)).expect("register");
+    let extrema_lp = ctx
+        .state()
+        .create_logical_plan("SELECT MIN(k), MAX(k) FROM t")
+        .await
+        .expect("extrema lp");
+    let grouped_lp = ctx
+        .state()
+        .create_logical_plan("SELECT k, COUNT(*) FROM t GROUP BY k")
+        .await
+        .expect("grouped lp");
+
+    // 1. Provider bound with extrema-only logical plan issues ZERO HLL reads.
+    let provider_extrema =
+        spans_provider(table.clone(), Arc::clone(&snapshot), Arc::clone(&objects), tenant).await;
+    provider_extrema.set_hll_demand(
+        crate::oracle::exec::OwnedHllUnionDemand::from_logical_plan(&extrema_lp),
+    );
+    let (stats_opt, _) = provider_extrema
+        .resolve_exact_persisted_statistics(&files, &planned, &k_schema)
+        .await
+        .expect("extrema-bound provider must not touch HLL segments");
+    let stats = stats_opt.expect("exact footer stats");
+    assert_eq!(stats.num_rows, datafusion::common::stats::Precision::Exact(8_192));
+    assert_eq!(
+        stats.column_statistics[0].min_value,
+        datafusion::common::stats::Precision::Exact(datafusion::scalar::ScalarValue::Int64(Some(0)))
+    );
+    assert_eq!(
+        stats.column_statistics[0].max_value,
+        datafusion::common::stats::Precision::Exact(datafusion::scalar::ScalarValue::Int64(Some(
+            8_191
+        )))
+    );
+
+    // 2. Provider bound with grouped logical plan demands HLL for `k` -> propagates error.
+    let provider_grouped =
+        spans_provider(table.clone(), Arc::clone(&snapshot), Arc::clone(&objects), tenant).await;
+    provider_grouped.set_hll_demand(
+        crate::oracle::exec::OwnedHllUnionDemand::from_logical_plan(&grouped_lp),
+    );
+    let grouped_err = provider_grouped
+        .resolve_exact_persisted_statistics(&files, &planned, &k_schema)
+        .await
+        .expect_err("grouped-bound provider must request HLL and propagate error");
+    assert!(grouped_err.to_string().contains("injected storage read failure"));
+
+    // 3. Unbound provider defaults to AllProjected -> proves set_hll_demand is load-bearing.
+    let provider_unbound = spans_provider(table, snapshot, objects, tenant).await;
+    let unbound_err = provider_unbound
+        .resolve_exact_persisted_statistics(&files, &planned, &k_schema)
+        .await
+        .expect_err("unbound provider defaults to AllProjected and hits failing HLL");
+    assert!(unbound_err.to_string().contains("injected storage read failure"));
+}
+
+/// Overwrites the on-disk `wyrd.ndv.v1` (`WHL2`) segment bytes for `column` in
+/// `path` with `0xFF`, returning the segment's `zstd_uncompressed_len`.
+fn corrupt_column_ndv_segment_on_disk(path: &std::path::Path, column: &str) -> u32 {
+    use bifrost_storage::vortex::ndv::{WyrdNdvLayoutState, try_find_column_ndv_data};
+    use vortex::file::OpenOptionsSessionExt as _;
+    use vortex::io::runtime::BlockingRuntime as _;
+
+    let session_vx = bifrost_storage::vortex::bifrost_session(
+        vortex::io::runtime::current::CurrentThreadRuntime::new().handle(),
+    );
+    let mut raw = std::fs::read(path).expect("read sealed vortex file");
+    let opened = session_vx
+        .open_options()
+        .open_buffer(vortex::buffer::ByteBuffer::from(raw.clone()))
+        .expect("open sealed vortex file");
+    let ndv = try_find_column_ndv_data(opened.footer(), column)
+        .expect("inspect ndv layout")
+        .expect("column must carry wyrd.ndv.v1");
+    let WyrdNdvLayoutState::Valid(data) = ndv else {
+        panic!("expected valid wyrd.ndv.v1 layout");
+    };
+    let seg_idx = usize::try_from(*data.segment()).expect("segment index");
+    let spec = opened.footer().segment_map()[seg_idx];
+    let start = usize::try_from(spec.offset).expect("offset");
+    let end = start + usize::try_from(spec.length).expect("length");
+    raw[start..end].fill(0xFF);
+    std::fs::write(path, &raw).expect("write corrupted HLL bytes");
+    data.zstd_uncompressed_len()
+}
+
+/// P0.1 end-to-end production-wiring witness: runs real `Oracle::plan_logical`
+/// -> `Oracle::plan_physical` (ZERO manual `set_hll_demand` calls) against two
+/// sealed Vortex files whose on-disk `wyrd.ndv.v1` (`WHL2`) segment bytes for
+/// `duration_ms` have been corrupted.
+///
+/// - `SELECT MIN(duration_ms), MAX(duration_ms)` succeeds with zero HLL reads
+///   because `Oracle::plan_logical_cached` binds `OwnedHllUnionDemand` onto
+///   every plan provider; reverting `bind_hll_demand_to_plan_providers` causes
+///   this query to read the corrupted HLL segment and FAIL.
+/// - `SELECT duration_ms, COUNT(*) ... GROUP BY duration_ms` demands HLL union
+///   on `duration_ms`, reads the corrupted `WHL2` bytes, and propagates the
+///   exact `WHL2` corruption error.
+#[tokio::test]
+async fn oracle_logical_to_physical_plan_skips_hll_for_extrema_and_reads_for_group_by() {
+    use datafusion::sql::parser::DFParser;
+
+    let tenant = DataTenantId::new_v7();
+    let (table, write_schema) = projection_table_and_schema().await;
+    let batch_a = exact_stats_batch(
+        &write_schema,
+        &[Some(10), Some(20), Some(30)],
+        &[
+            1_700_000_000_000_000,
+            1_700_000_000_001_000,
+            1_700_000_000_002_000,
+        ],
+    );
+    let batch_b = exact_stats_batch(
+        &write_schema,
+        &[Some(40), Some(50), Some(60)],
+        &[
+            1_700_000_000_003_000,
+            1_700_000_000_004_000,
+            1_700_000_000_005_000,
+        ],
+    );
+    let (dir, objects, _log, snapshot) =
+        exact_stats_fixture(true, &[(tenant, batch_a), (tenant, batch_b)]);
+
+    let mut corrupted_zstd_len = 0_u32;
+    for idx in 0..2 {
+        let path = dir.path().join(format!("tenant/spans/part-{idx}.vortex"));
+        corrupted_zstd_len = corrupt_column_ndv_segment_on_disk(&path, "duration_ms");
+    }
+
+    let parse_stmt = |sql: &str| {
+        DFParser::parse_sql(sql)
+            .expect("parse sql")
+            .pop_front()
+            .expect("statement")
+    };
+    let context = exact_stats_context(tenant);
+
+    // 1. Extrema query through real Oracle::plan_logical -> Oracle::plan_physical
+    //    must bind empty HLL demand automatically and succeed without touching HLL.
+    let session_extrema = fixture_session();
+    let provider_extrema =
+        spans_provider(table.clone(), Arc::clone(&snapshot), Arc::clone(&objects), tenant).await;
+    session_extrema
+        .register_table("spans", Arc::new(provider_extrema))
+        .expect("register spans");
+    let logical_extrema = crate::oracle::Oracle::plan_logical(
+        &session_extrema,
+        &context,
+        &parse_stmt("SELECT MIN(duration_ms), MAX(duration_ms) FROM spans"),
+        &[],
+    )
+    .await
+    .expect("plan logical extrema");
+    let physical_extrema = crate::oracle::Oracle::plan_physical(&session_extrema, &logical_extrema)
+        .await
+        .expect("extrema physical planning must skip corrupted HLL segment");
+    let extrema_str = datafusion::physical_plan::displayable(physical_extrema.as_ref())
+        .indent(false)
+        .to_string();
+    assert!(
+        extrema_str.contains("DataSourceExec") || extrema_str.contains("PlaceholderRowExec"),
+        "unexpected extrema plan: {extrema_str}"
+    );
+
+    // 2. Grouped query through real Oracle::plan_logical -> Oracle::plan_physical
+    //    demands HLL union for `duration_ms` and propagates the exact WHL2 error.
+    let session_grouped = fixture_session();
+    let provider_grouped = spans_provider(table, snapshot, objects, tenant).await;
+    session_grouped
+        .register_table("spans", Arc::new(provider_grouped))
+        .expect("register spans");
+    let logical_grouped = crate::oracle::Oracle::plan_logical(
+        &session_grouped,
+        &context,
+        &parse_stmt("SELECT duration_ms, COUNT(*) FROM spans GROUP BY duration_ms"),
+        &[],
+    )
+    .await
+    .expect("plan logical grouped");
+    let grouped_err = crate::oracle::Oracle::plan_physical(&session_grouped, &logical_grouped)
+        .await
+        .expect_err("grouped physical planning must read HLL segment and propagate corruption");
+    let mut err_chain = grouped_err.to_string();
+    let mut source = std::error::Error::source(&grouped_err);
+    while let Some(s) = source {
+        err_chain.push_str(" | ");
+        err_chain.push_str(&s.to_string());
+        source = s.source();
+    }
+    let expected_msg = if corrupted_zstd_len > 0 {
+        "corrupt Zstd-wrapped WHL2 HLL segment"
+    } else {
+        "invalid WHL2 HLL magic"
+    };
+    assert!(
+        err_chain.contains(expected_msg),
+        "expected WHL2 corruption error ({expected_msg:?}) in error chain: {err_chain}"
+    );
+}

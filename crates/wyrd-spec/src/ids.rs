@@ -217,6 +217,14 @@ impl DataTenantId {
         }
     }
 
+    /// Build a tenant isolation key from raw 16-byte UUIDv7 bytes.
+    ///
+    /// # Errors
+    /// Returns an error when the bytes do not encode a version 7 UUID.
+    pub fn from_bytes(bytes: [u8; 16]) -> Result<Self, IdError> {
+        Self::new(uuid::Uuid::from_bytes(bytes))
+    }
+
     /// Borrow the underlying UUID.
     #[must_use]
     pub fn as_uuid(&self) -> uuid::Uuid {

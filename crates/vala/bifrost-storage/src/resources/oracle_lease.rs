@@ -80,13 +80,6 @@ impl DecodeBufferDepot {
         self.inner.recycler.reset_stats();
     }
 
-    /// Adjusts the underlying recycler's retained-byte limit under `test-support`
-    /// to exercise memory-pressure shrinking without releasing live borrowers.
-    #[cfg(feature = "test-support")]
-    pub fn set_max_retained_bytes_for_test(&self, max_bytes: usize) {
-        self.inner.recycler.set_max_retained_bytes(max_bytes);
-    }
-
     /// Returns the exact governed capacity currently reserved by this depot
     /// in both [`ResourceState`] and the process memory ledger (`0` while
     /// suspended, trimmed, or dropped).
@@ -415,7 +408,11 @@ impl GovernedMemoryRoot {
             pool,
             governor,
             limit_bytes,
-            region_depot: RegionDepot::governed_by(parking, limit_bytes / 8),
+            // Derive cross-query scratch soft retention from the managed memory
+            // root (`limit_bytes / 32`, ~992 MiB on a 32 GiB pod); the depot's
+            // existing sole-newest exception can still retain a single entry up
+            // to `limit_bytes / 2` until replaced or reclaimed under pressure.
+            region_depot: RegionDepot::governed_by(parking, limit_bytes / 32),
         }
     }
 
@@ -470,16 +467,22 @@ impl GovernedMemoryRoot {
     /// Returns [`BifrostResourceError::Poisoned`] when the query-view
     /// registry lock is poisoned.
     pub(crate) fn oracle_query_reserved(&self) -> Result<usize, BifrostResourceError> {
-        let views = self.governor.inner.query_views.lock().map_err(|_| {
-            BifrostResourceError::Poisoned {
-                detail: "Oracle query-view registry lock poisoned".to_owned(),
-            }
-        })?;
+        let views =
+            self.governor
+                .inner
+                .query_views
+                .lock()
+                .map_err(|_| BifrostResourceError::Poisoned {
+                    detail: "Oracle query-view registry lock poisoned".to_owned(),
+                })?;
         Ok(views
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|view| view.holder == MemoryHolder::Oracle)
-            .map(|view| view.reserved_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|view| {
+                view.reserved_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
             .fold(0, usize::saturating_add))
     }
 

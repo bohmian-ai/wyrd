@@ -1113,12 +1113,7 @@ mod fingerprint_strict_order_tests {
 
         let oracle = crate::resources::OracleResources::for_test();
         let meta = oracle.metadata();
-        let key = FlatDictKey {
-            tenant_id: wyrd_spec::DataTenantId::new_v7(),
-            object: crate::storage::file_cache::ObjectIdentity::from_path("t/sorted.vortex", None),
-            col_id: 1,
-            dict_slice_id: 1,
-        };
+        let key = FlatDictKey::logical(wyrd_spec::DataTenantId::new_v7(), crate::storage::file_cache::ObjectIdentity::from_path("t/sorted.vortex", None), 1, 1);
         let store = file_cache.front_coded_fingerprints();
         let epoch = store.admission_epoch();
         let resident = store

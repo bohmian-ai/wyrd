@@ -662,7 +662,6 @@ fn extract_table_winners(
         &mut table.reservation,
         base_bytes,
     )?;
-    let empty_store = StrStore::new(&[], &[]);
     let scalar_pos = spec.scalar_group_pos;
     let mut inline_buf = [0u8; INLINE_STR_MAX];
 
@@ -683,7 +682,6 @@ fn extract_table_winners(
             slot,
             &acc_slots,
             |_| scalar_val,
-            &empty_store,
             &mut table.reservation,
             base_bytes,
         )?;
@@ -832,7 +830,6 @@ fn reduce_owner_sub_winners(
         &mut topk_res,
         0,
     )?;
-    let empty_store = StrStore::new(&[], &[]);
     let scalar_pos = spec.scalar_group_pos;
     let mut inline_buf = [0u8; INLINE_STR_MAX];
     let mut seen = 0usize;
@@ -858,7 +855,6 @@ fn reduce_owner_sub_winners(
                 (p_idx, row_idx),
                 &acc_slots,
                 |_| scalar_val,
-                &empty_store,
                 &mut topk_res,
                 0,
             )?;

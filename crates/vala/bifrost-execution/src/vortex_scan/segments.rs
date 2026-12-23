@@ -332,22 +332,43 @@ impl AsRef<[u8]> for UnwrappedPoolReservation {
     }
 }
 
-/// Decodes `host` through Zstd-3 and tags the resulting post-wrapper buffer
-/// with `identity` and `origin_pair` for Layer-1 [`ImmutableFileCache`] storage.
+/// Decodes `host` through Zstd-3 (governing every byte of transient `WZB2`
+/// `IntPre` decode scratch growth on `attempt`'s bound query pool BEFORE
+/// allocation) and tags the resulting post-wrapper buffer with `identity` and
+/// `origin_pair` for Layer-1 [`ImmutableFileCache`] storage.
 ///
 /// # Errors
 ///
-/// Propagates any Zstd decompression error from `zstd_unwrap_segment`.
+/// Propagates any query-pool admission refusal, cancellation, or Zstd/IntPre
+/// decompression error.
 fn build_unwrapped_segment(
     host: &ByteBuffer,
     uncompressed_len: u64,
     origin_pair: ([u8; 32], u64),
     identity: SegmentIdentity,
+    attempt: &VortexAttemptContext,
+    cancel: &CancellationToken,
 ) -> VortexResult<UnwrappedSegment> {
-    let unwrapped = vortex::layout::layouts::flat::zstd_unwrap_segment(
+    let mut scratch_res = attempt.memory_pool().as_ref().map(|pool| {
+        MemoryConsumer::new("bifrost-vortex-intpre-decode-scratch").register(pool)
+    });
+    let unwrapped = vortex::layout::layouts::flat::zstd_unwrap_segment_governed(
         BufferHandle::new_host(host.clone()),
         uncompressed_len,
+        || cancel.is_cancelled(),
+        |delta| {
+            if let Some(res) = scratch_res.as_mut() {
+                res.try_grow(delta).map_err(|err| {
+                    vortex::error::vortex_err!(
+                        "query memory pool exhausted growing IntPre decode scratch for segment {} (+{delta} B): {err}",
+                        identity.segment_id
+                    )
+                })?;
+            }
+            Ok(())
+        },
     )?;
+    drop(scratch_res);
     let unwrapped_buf = unwrapped.to_host_sync();
     let align = unwrapped_buf.alignment();
     let origin = StorageOrigin {
@@ -444,10 +465,88 @@ fn wrap_uncached_unwrapped_segment(
     Ok(BufferHandle::new_host(seg.bytes))
 }
 
+/// Unwraps a Zstd-wrapped segment lacking immutable [`SegmentIdentity`] under
+/// the bound query [`MemoryPool`], admitting `target_len` **before** running
+/// `zstd_unwrap_segment` and retaining the reconciled reservation until the
+/// returned buffer drops.
+///
+/// # Errors
+///
+/// Returns a Vortex error if the attempt is cancelled, the query pool refuses
+/// admission, or Zstd decompression fails.
+fn unwrap_identityless_segment_governed(
+    host: ByteBuffer,
+    uncompressed_len: u64,
+    target_len: usize,
+    attempt: &VortexAttemptContext,
+) -> VortexResult<BufferHandle> {
+    if attempt.cancellation_token().is_cancelled() {
+        return Err(vortex::error::vortex_err!(
+            "segment unwrap cancelled for identity-less segment"
+        ));
+    }
+    let mut reservation = reserve_execution_before_alloc(
+        attempt,
+        "bifrost-vortex-unwrapped-segment",
+        target_len,
+        "unwrapping identity-less segment",
+    )?;
+    let mut scratch_res = attempt.memory_pool().as_ref().map(|pool| {
+        MemoryConsumer::new("bifrost-vortex-intpre-decode-scratch").register(pool)
+    });
+    let cancel = attempt.cancellation_token();
+    let unwrapped = vortex::layout::layouts::flat::zstd_unwrap_segment_governed(
+        BufferHandle::new_host(host),
+        uncompressed_len,
+        || cancel.is_cancelled(),
+        |delta| {
+            if let Some(res) = scratch_res.as_mut() {
+                res.try_grow(delta).map_err(|err| {
+                    vortex::error::vortex_err!(
+                        "query memory pool exhausted growing identity-less IntPre decode scratch (+{delta} B): {err}"
+                    )
+                })?;
+            }
+            Ok(())
+        },
+    )?;
+    drop(scratch_res);
+    let bytes = unwrapped.to_host_sync();
+    if bytes.is_empty() {
+        return Ok(BufferHandle::new_host(bytes));
+    }
+    let actual_len = bytes.len();
+    if let Some(ref mut res) = reservation {
+        let reserved = res.size();
+        if actual_len > reserved {
+            res.try_grow(actual_len - reserved).map_err(|err| {
+                vortex::error::vortex_err!(
+                    "query memory pool exhausted unwrapping identity-less segment: {err}"
+                )
+            })?;
+        } else if actual_len < reserved {
+            res.shrink(reserved - actual_len);
+        }
+    }
+    if let Some(res) = reservation {
+        let align = bytes.alignment();
+        let owned = ByteBuffer::from_external_owner(
+            UnwrappedPoolReservation {
+                bytes,
+                _reservation: res,
+            },
+            align,
+        );
+        return Ok(BufferHandle::new_host(owned));
+    }
+    Ok(BufferHandle::new_host(bytes))
+}
+
 /// Converts a Layer-1 [`CacheAdmissionOutcome`] into a [`BufferHandle`],
-/// pinning cache reservations for admitted segments, or admitting execution
-/// memory **before** calling `build_refused` when namespace admission was
-/// refused.
+/// pinning cache reservations for admitted segments (and evicting any dead
+/// raw compressed copy from [`RangeCache`] when `evict_raw` is provided), or
+/// admitting execution memory **before** calling `build_refused` when
+/// namespace admission was refused.
 ///
 /// # Errors
 ///
@@ -458,11 +557,15 @@ fn finish_unwrapped_admission(
     target_len: usize,
     identity: SegmentIdentity,
     origin_pair: ([u8; 32], u64),
+    evict_raw: Option<(&RangeCache, &Arc<str>)>,
     attempt: &VortexAttemptContext,
     build_refused: impl FnOnce() -> VortexResult<UnwrappedSegment>,
 ) -> VortexResult<BufferHandle> {
     match outcome {
         CacheAdmissionOutcome::Cached(entry) => {
+            if let Some((range_cache, path)) = evict_raw {
+                let _ = range_cache.remove_segment(path, identity.segment_id);
+            }
             Ok(BufferHandle::new_host(pin_charged_unwrapped_segment(
                 entry,
                 identity.tenant_id,
@@ -491,11 +594,16 @@ fn finish_unwrapped_admission(
 ///
 /// Reserves `uncompressed_len` before calling `zstd_unwrap_segment`, caches
 /// post-wrapper Layer-1 bytes once per `(DataTenantId, ObjectIdentity, SegmentId)`
-/// with single-flight coalescing and attempt cancellation propagation, and
-/// falls back cleanly to query-governed uncached unwrap on namespace refusal.
+/// with single-flight coalescing and attempt cancellation propagation, evicts
+/// the superseded raw Zstd copy from `range_cache` on cache admission so both
+/// forms are never retained permanently, and falls back cleanly to
+/// query-governed uncached unwrap on namespace refusal.
 struct ImmutableSegmentUnwrapCache {
     /// Unified tenant-isolated Layer-1 cache.
     immutable_file_cache: Arc<ImmutableFileCache>,
+    /// Optional raw byte-range/segment cache from which dead raw Zstd copies
+    /// are evicted once their unwrapped representation is admitted.
+    range_cache: Option<Arc<RangeCache>>,
     /// Shared mutable per-attempt cancellation and execution-pool binding.
     attempt: Arc<VortexAttemptContext>,
 }
@@ -527,9 +635,11 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
         }
         let host = segment.to_host_sync();
         let Some((identity, _)) = buffer_segment_identity(&host) else {
-            return vortex::layout::layouts::flat::zstd_unwrap_segment(
-                BufferHandle::new_host(host),
+            return unwrap_identityless_segment_governed(
+                host,
                 uncompressed_len,
+                target_len,
+                &self.attempt,
             );
         };
         let origin_pair = buffer_storage_origin(&host).unwrap_or((identity.object.to_bytes(), 0));
@@ -543,7 +653,14 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
         let outcome = match self
             .immutable_file_cache
             .try_get_or_insert_unwrapped_segment_cancellable(key, estimated, &cancel, || {
-                build_unwrapped_segment(&host, uncompressed_len, origin_pair, identity)
+                build_unwrapped_segment(
+                    &host,
+                    uncompressed_len,
+                    origin_pair,
+                    identity,
+                    &self.attempt,
+                    &cancel,
+                )
             }) {
             Ok(outcome) => outcome,
             Err(CacheAdmissionError::Cancelled) => {
@@ -554,13 +671,24 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
             }
             Err(CacheAdmissionError::Build(err)) => return Err(err),
         };
+        let raw_path = buffer_segment_path(&host);
         finish_unwrapped_admission(
             outcome,
             target_len,
             identity,
             origin_pair,
+            self.range_cache.as_deref().zip(raw_path.as_ref()),
             &self.attempt,
-            || build_unwrapped_segment(&host, uncompressed_len, origin_pair, identity),
+            || {
+                build_unwrapped_segment(
+                    &host,
+                    uncompressed_len,
+                    origin_pair,
+                    identity,
+                    &self.attempt,
+                    &cancel,
+                )
+            },
         )
     }
 
@@ -581,9 +709,11 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
             }
             let host = segment.into_host().await;
             let Some((identity, _)) = buffer_segment_identity(&host) else {
-                return vortex::layout::layouts::flat::zstd_unwrap_segment(
-                    BufferHandle::new_host(host),
+                return unwrap_identityless_segment_governed(
+                    host,
                     uncompressed_len,
+                    target_len,
+                    &self.attempt,
                 );
             };
             let origin_pair =
@@ -602,7 +732,14 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
                     estimated,
                     Some(&cancel),
                     || async {
-                        build_unwrapped_segment(&host, uncompressed_len, origin_pair, identity)
+                        build_unwrapped_segment(
+                            &host,
+                            uncompressed_len,
+                            origin_pair,
+                            identity,
+                            &self.attempt,
+                            &cancel,
+                        )
                     },
                 )
                 .await
@@ -616,13 +753,24 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
                 }
                 Err(CacheAdmissionError::Build(err)) => return Err(err),
             };
+            let raw_path = buffer_segment_path(&host);
             finish_unwrapped_admission(
                 outcome,
                 target_len,
                 identity,
                 origin_pair,
+                self.range_cache.as_deref().zip(raw_path.as_ref()),
                 &self.attempt,
-                || build_unwrapped_segment(&host, uncompressed_len, origin_pair, identity),
+                || {
+                    build_unwrapped_segment(
+                        &host,
+                        uncompressed_len,
+                        origin_pair,
+                        identity,
+                        &self.attempt,
+                        &cancel,
+                    )
+                },
             )
         })
     }
@@ -657,6 +805,44 @@ pub(crate) fn extract_segment_identity_from_array(
         }
     }
     found
+}
+
+impl CachedSegments {
+    /// Returns segment `id` on its own allocation when `buffer` is a slice of
+    /// a much larger store read ([`origin_in_larger_read`]), so nothing that
+    /// keeps the segment keeps the read.
+    ///
+    /// The byte cache makes and owns the copy when it admits the segment, and
+    /// later calls for the same segment share it. A segment the cache does not
+    /// hold is copied for this caller alone.
+    fn detach_from_larger_read(&self, id: SegmentId, buffer: ByteBuffer) -> ByteBuffer {
+        let Some((path_hash, file_offset)) = origin_in_larger_read(&buffer) else {
+            return buffer;
+        };
+        let alignment = buffer.alignment();
+        let cached = self.cache.as_deref().and_then(|cache| {
+            if self.cache_writes {
+                cache.put_segment_buffer_arc(&self.path, *id, buffer.clone());
+            }
+            cache.peek_segment_arc(&self.path, *id)
+        });
+        let own = match cached {
+            Some((bytes, _)) if bytes.len() == buffer.len() => {
+                ByteBuffer::from(bytes).aligned(alignment)
+            }
+            _ => ByteBuffer::copy_from_aligned(&buffer, alignment),
+        };
+        let origin = StorageOrigin {
+            path_hash,
+            file_offset,
+            base_ptr: own.as_ptr().addr(),
+            base_len: own.len(),
+        };
+        ByteBuffer::from_external_owner(
+            SegmentExternalOwner::from_byte_buffer(own, origin),
+            alignment,
+        )
+    }
 }
 
 #[async_trait::async_trait]
@@ -711,14 +897,15 @@ impl SegmentCache for CachedSegments {
                                 object: self.object,
                                 segment_id: *id,
                             },
-                        ),
+                        )
+                        .with_path(Arc::clone(&self.path)),
                         None => SegmentExternalOwner::from_bytes(bytes, storage_origin),
                     };
                     ByteBuffer::from_external_owner(owner, align)
                 } else {
                     let raw = ByteBuffer::from(bytes).aligned(align);
                     match self.tenant {
-                        Some(tenant_id) => SegmentExternalOwner::tag_buffer(
+                        Some(tenant_id) => SegmentExternalOwner::tag_buffer_with_path(
                             raw,
                             SegmentIdentity {
                                 tenant_id,
@@ -726,6 +913,7 @@ impl SegmentCache for CachedSegments {
                                 segment_id: *id,
                             },
                             path_hash_of(self.path.as_ref()),
+                            Arc::clone(&self.path),
                         ),
                         None => raw,
                     }
@@ -734,14 +922,24 @@ impl SegmentCache for CachedSegments {
     }
 
     /// Caches raw segment `id` in [`RangeCache`] when `cache_writes` is
-    /// enabled. Post-wrapper Layer-1 segments are admitted exclusively after
-    /// Zstd unwrap inside [`ImmutableSegmentUnwrapCache`].
+    /// enabled and its post-wrapper Layer-1 copy is not already resident in
+    /// [`ImmutableFileCache`]. Post-wrapper Layer-1 segments are admitted
+    /// exclusively after Zstd unwrap inside [`ImmutableSegmentUnwrapCache`].
     ///
     /// # Errors
     ///
     /// Never fails; a segment refused by the cache ceiling or Oracle memory
     /// root is left uncached.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
+        if let (Some(file_cache), Some(tenant_id)) = (&self.immutable_file_cache, self.tenant)
+            && file_cache.contains_unwrapped_segment(&UnwrappedSegmentKey {
+                tenant_id,
+                object: self.object,
+                segment_id: *id,
+            })
+        {
+            return Ok(());
+        }
         if self.cache_writes
             && let Some(cache) = &self.cache
         {
@@ -750,11 +948,14 @@ impl SegmentCache for CachedSegments {
         Ok(())
     }
 
+    /// Attaches this object's identity to a freshly read segment, detached from
+    /// any much larger read by [`Self::detach_from_larger_read`].
     fn tag_segment(&self, id: SegmentId, buffer: ByteBuffer) -> ByteBuffer {
+        let buffer = self.detach_from_larger_read(id, buffer);
         let Some(tenant_id) = self.tenant else {
             return buffer;
         };
-        SegmentExternalOwner::tag_buffer(
+        SegmentExternalOwner::tag_buffer_with_path(
             buffer,
             SegmentIdentity {
                 tenant_id,
@@ -762,7 +963,13 @@ impl SegmentCache for CachedSegments {
                 segment_id: *id,
             },
             path_hash_of(self.path.as_ref()),
+            Arc::clone(&self.path),
         )
+    }
+
+    fn cache_object_key(&self) -> Option<([u8; 16], [u8; 32])> {
+        self.tenant
+            .map(|tenant_id| (*tenant_id.as_uuid().as_bytes(), self.object.to_bytes()))
     }
 }
 
@@ -774,8 +981,8 @@ impl SegmentCache for CachedSegments {
 /// `RangeCache` hit/miss counters. A cache miss returns an error so the caller
 /// fails open (keeps the file) for execution to fetch and cache the segment.
 struct CacheOnlySegments {
-    /// The node's byte cache.
-    cache: Arc<RangeCache>,
+    /// Optional node byte cache checked after `immutable_file_cache`.
+    cache: Option<Arc<RangeCache>>,
     /// Optional unified [`ImmutableFileCache`] checked before `cache`.
     immutable_file_cache: Option<Arc<ImmutableFileCache>>,
     /// Owning tenant scoping [`ImmutableFileCache`] lookups.
@@ -803,12 +1010,15 @@ impl SegmentSource for CacheOnlySegments {
             ))))
             .boxed();
         }
-        let hit = self.cache.peek_segment_arc(&self.path, *id);
+        let hit = self
+            .cache
+            .as_deref()
+            .and_then(|cache| cache.peek_segment_arc(&self.path, *id));
         let result = match hit {
             Some((bytes, alignment)) => {
                 let raw = ByteBuffer::from(bytes).aligned(Alignment::new(alignment));
                 let tagged = match self.tenant {
-                    Some(tenant_id) => SegmentExternalOwner::tag_buffer(
+                    Some(tenant_id) => SegmentExternalOwner::tag_buffer_with_path(
                         raw,
                         SegmentIdentity {
                             tenant_id,
@@ -816,17 +1026,22 @@ impl SegmentSource for CacheOnlySegments {
                             segment_id: *id,
                         },
                         path_hash_of(self.path.as_ref()),
+                        Arc::clone(&self.path),
                     ),
                     None => raw,
                 };
                 Ok(BufferHandle::new_host(tagged))
             }
-            None => Err(vortex::error::vortex_err!(
-                "segment {} not cached in RangeCache",
-                *id
+            None => Err(vortex::error::VortexError::external(
+                bifrost_storage::vortex::evidence::OptionalSegmentUnavailable::not_cached(*id),
             )),
         };
         std::future::ready(result).boxed()
+    }
+
+    fn cache_object_key(&self) -> Option<([u8; 16], [u8; 32])> {
+        self.tenant
+            .map(|tenant_id| (*tenant_id.as_uuid().as_bytes(), self.object.to_bytes()))
     }
 }
 
@@ -837,9 +1052,8 @@ struct MetadataOnlySegments;
 
 impl SegmentSource for MetadataOnlySegments {
     fn request(&self, id: SegmentId) -> SegmentFuture {
-        std::future::ready(Err(vortex::error::vortex_err!(
-            "segment {} unavailable on metadata-only sizing handle",
-            *id
+        std::future::ready(Err(vortex::error::VortexError::external(
+            bifrost_storage::vortex::evidence::OptionalSegmentUnavailable::metadata_only(*id),
         )))
         .boxed()
     }
@@ -1667,22 +1881,11 @@ impl GatherPartColumn {
     }
 
     /// Overrides the logical granule width in rows (clamped to `>= 1`).
+    #[cfg(test)]
     #[must_use]
     pub fn with_granule_rows(mut self, granule_rows: usize) -> Self {
         self.granule_rows = granule_rows.max(1);
         self
-    }
-
-    /// Returns the number of rows in this part column.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.array.len()
-    }
-
-    /// Returns `true` when this part column has zero rows.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.array.is_empty()
     }
 }
 
@@ -1709,6 +1912,7 @@ pub struct CrossPartGatherStats {
 }
 
 /// Full result returned by [`CrossPartPositionalGatherer::gather_positions`].
+#[cfg(test)]
 #[derive(Debug)]
 pub struct CrossPartGatherResult {
     /// Gathered values in exact caller request order preserving duplicates and
@@ -1927,6 +2131,7 @@ impl CrossPartPositionalGatherer {
     /// # Errors
     ///
     /// Same error conditions as [`Self::gather_positions_into`].
+    #[cfg(test)]
     pub fn gather_positions(
         &mut self,
         parts: &[GatherPartColumn],
@@ -2058,22 +2263,232 @@ impl CrossPartPositionalGatherer {
         parts_total.checked_add(resolved_total)
     }
 
-    /// Returns a conservative byte upper bound for internal resolution scratch
-    /// (`part_end_offsets`, `resolved`, `per_part_granules`, and the returned
-    /// per-part counter snapshot) covering `num_parts` parts and
-    /// `num_positions` requested global positions.
-    #[must_use]
-    pub const fn estimate_scratch_bytes(num_parts: usize, num_positions: usize) -> usize {
-        match Self::checked_estimate_scratch_bytes(num_parts, num_positions) {
-            Some(bytes) => bytes,
-            None => usize::MAX,
-        }
-    }
-
     /// Releases all retained scratch buffer capacity immediately.
     pub fn clear(&mut self) {
         self.part_end_offsets = Vec::new();
         self.resolved = Vec::new();
         self.per_part_granules = Vec::new();
+    }
+}
+
+#[cfg(test)]
+mod p0_p1_governance_tests {
+    use super::*;
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::io::runtime::BlockingRuntime as _;
+    use vortex::layout::layouts::flat::{intpre::IntPreView, zstd_wrap_segment_with_intpre};
+
+    #[test]
+    fn narrow_intpre_unwrap_governs_actual_scratch_refusal_cancel_and_settlement() {
+        let block_len = 8_192_usize;
+        let raw: Vec<u8> = (0..block_len)
+            .map(|i| u8::try_from((i / 16) % 251).expect("u8"))
+            .collect();
+        let (wrapped, unc_len) = zstd_wrap_segment_with_intpre(
+            &[ByteBuffer::copy_from(&raw)],
+            &[block_len],
+            1,
+            IntPreView::Words(1),
+            None,
+        )
+        .expect("wrap")
+        .expect("narrow RLE wraps as WZB2");
+        assert_eq!(&wrapped.as_slice()[..4], b"WZB2");
+
+        // Tight 40 KiB pool fits raw output (8 KiB) + old 3x bound (28 KiB),
+        // but MUST refuse narrow width-1 decode scratch (vals alone = 64 KiB).
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(40 * 1024));
+        let tight_attempt = VortexAttemptContext::new();
+        tight_attempt.bind(Some(CancellationToken::new()), Some(Arc::clone(&tight_pool)));
+        let id = SegmentIdentity {
+            tenant_id: DataTenantId::new_v7(),
+            object: ObjectIdentity::from_bytes([7_u8; 32]),
+            segment_id: 0,
+        };
+        assert!(
+            build_unwrapped_segment(
+                &wrapped,
+                unc_len,
+                ([7_u8; 32], 0),
+                id,
+                &tight_attempt,
+                &CancellationToken::new()
+            )
+            .is_err()
+        );
+        assert_eq!(tight_pool.reserved(), 0);
+        assert!(
+            unwrap_identityless_segment_governed(
+                wrapped.clone(),
+                unc_len,
+                block_len,
+                &tight_attempt
+            )
+            .is_err()
+        );
+        assert_eq!(tight_pool.reserved(), 0);
+
+        // Pre-cancelled token aborts cleanly and settles to 0.
+        let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancel_attempt = VortexAttemptContext::new();
+        cancel_attempt.bind(Some(cancelled.clone()), Some(Arc::clone(&ok_pool)));
+        assert!(
+            build_unwrapped_segment(
+                &wrapped,
+                unc_len,
+                ([7_u8; 32], 0),
+                id,
+                &cancel_attempt,
+                &cancelled
+            )
+            .is_err()
+        );
+        assert_eq!(ok_pool.reserved(), 0);
+
+        // Sufficient pool succeeds and settles scratch reservation back to 0.
+        let ok_attempt = VortexAttemptContext::new();
+        ok_attempt.bind(Some(CancellationToken::new()), Some(Arc::clone(&ok_pool)));
+        let unwrapped = build_unwrapped_segment(
+            &wrapped,
+            unc_len,
+            ([7_u8; 32], 0),
+            id,
+            &ok_attempt,
+            &CancellationToken::new(),
+        )
+        .expect("sufficient pool unwraps narrow WZB2");
+        assert_eq!(unwrapped.bytes.as_slice(), raw.as_slice());
+        assert_eq!(ok_pool.reserved(), 0);
+    }
+
+    fn write_int64_vortex_fixture(
+        schema: &Arc<Schema>,
+        tenant: DataTenantId,
+        path: &str,
+        start: i64,
+    ) -> Vec<u8> {
+        let batch = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![Arc::new(Int64Array::from_iter_values(start..start + 4_096))],
+        )
+        .expect("batch");
+        let mut writer =
+            bifrost_storage::vortex::BifrostVortexWriter::try_new(Vec::new(), schema, path, &[])
+                .expect("writer");
+        writer.write(&batch).expect("write");
+        writer.finish(tenant, None).expect("finish").2
+    }
+
+    #[tokio::test]
+    async fn cache_only_and_metadata_only_segments_preserve_exact_stats_without_remote_io() {
+        let meta_err = MetadataOnlySegments
+            .request(SegmentId::from(0_u32))
+            .await
+            .expect_err("metadata-only rejects segment reads");
+        assert!(bifrost_storage::vortex::evidence::is_optional_segment_unavailable(&meta_err));
+
+        let tenant = DataTenantId::new_v7();
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let bytes_a = write_int64_vortex_fixture(&schema, tenant, "p0/a.vortex", 0);
+        let bytes_b = write_int64_vortex_fixture(&schema, tenant, "p0/b.vortex", 2_048);
+        let cache = Arc::new(ImmutableFileCache::new(16 << 20, None));
+        let rt = vortex::io::runtime::current::CurrentThreadRuntime::new();
+        let session = bifrost_storage::vortex::bifrost_session(rt.handle());
+        let open_cache_only = |path: &str, bytes: &[u8]| {
+            let mem = session
+                .open_options()
+                .include_metadata()
+                .open_buffer(ByteBuffer::copy_from(bytes))
+                .expect("open mem");
+            let object = ObjectIdentity::from_path(path, None);
+            let source: Arc<dyn SegmentSource> = Arc::new(CacheOnlySegments {
+                cache: None,
+                immutable_file_cache: Some(Arc::clone(&cache)),
+                tenant: Some(tenant),
+                object,
+                path: Arc::from(path),
+            });
+            let file = mem.clone().with_segment_source(source);
+            (mem, file, object)
+        };
+        let (mem_a, file_a, obj_a) = open_cache_only("p0/a.vortex", &bytes_a);
+        let (mem_b, file_b, obj_b) = open_cache_only("p0/b.vortex", &bytes_b);
+
+        // Cold cache miss degrades cleanly preserving exact footer stats.
+        let (cold_stats, _) =
+            bifrost_storage::vortex::evidence::exact_vortex_statistics_and_top_q16_from_files_async(
+                &schema,
+                &[(&file_a, &schema), (&file_b, &schema)],
+            )
+            .await
+            .expect("cold cache-only miss degrades cleanly")
+            .expect("exact footer stats preserved");
+        assert_eq!(
+            cold_stats.num_rows,
+            datafusion::common::stats::Precision::Exact(8_192)
+        );
+        assert_eq!(
+            cold_stats.column_statistics[0].min_value,
+            datafusion::common::stats::Precision::Exact(datafusion::scalar::ScalarValue::Int64(
+                Some(0)
+            ))
+        );
+        assert_eq!(
+            cold_stats.column_statistics[0].max_value,
+            datafusion::common::stats::Precision::Exact(datafusion::scalar::ScalarValue::Int64(
+                Some(6_143)
+            ))
+        );
+        let datafusion::common::stats::Precision::Inexact(cold_ndv) =
+            cold_stats.column_statistics[0].distinct_count
+        else {
+            panic!("cold cache-only miss must preserve fallback WCD2 distinct_count");
+        };
+        assert_eq!(
+            cold_ndv, 8_192,
+            "fallback cold WCD2 merge NDV must equal exact WCD2 sum (8,192)"
+        );
+
+        // Warm cache hit unions exact HLL-10 registers (~6,144 distinct).
+        for (mem, object) in [(&mem_a, obj_a), (&mem_b, obj_b)] {
+            let ndv = bifrost_storage::vortex::ndv::find_column_ndv_data(mem.footer(), "k")
+                .expect("ndv layout");
+            let raw = mem
+                .segment_source()
+                .request(ndv.segment())
+                .await
+                .expect("read hll")
+                .to_host_sync();
+            let raw_len = raw.len();
+            let key = UnwrappedSegmentKey {
+                tenant_id: tenant,
+                object,
+                segment_id: *ndv.segment(),
+            };
+            cache
+                .get_or_insert_unwrapped_segment::<std::convert::Infallible>(key, raw_len, || {
+                    Ok(UnwrappedSegment { bytes: raw })
+                })
+                .expect("insert hll");
+        }
+        let (warm_stats, _) =
+            bifrost_storage::vortex::evidence::exact_vortex_statistics_and_top_q16_from_files_async(
+                &schema,
+                &[(&file_a, &schema), (&file_b, &schema)],
+            )
+            .await
+            .expect("warm cache-only hits HLL")
+            .expect("exact footer stats preserved");
+        let datafusion::common::stats::Precision::Inexact(warm_ndv) =
+            warm_stats.column_statistics[0].distinct_count
+        else {
+            panic!("expected inexact distinct count");
+        };
+        assert!((5_000..=7_300).contains(&warm_ndv), "warm_ndv={warm_ndv}");
     }
 }

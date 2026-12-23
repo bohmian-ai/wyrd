@@ -301,15 +301,16 @@ fn lift_phase1_row_filter(
         let kept = conjuncts.iter().enumerate().filter(|&(pos, _)| pos != skip);
         kept.map(|(_, expr)| Arc::clone(*expr)).collect()
     };
-    let like_pos = conjuncts.iter().position(|expr| {
+    let direct_lift_pos = conjuncts.iter().position(|expr| {
         (expr.as_ref() as &dyn Any)
             .downcast_ref::<LikeExpr>()
             .is_some_and(|like| {
                 (like.expr().as_ref() as &dyn Any).is::<Column>()
                     && (like.pattern().as_ref() as &dyn Any).is::<Literal>()
             })
+            || LiteralMatch::classify(expr).is_some_and(|m| m.emptiness().is_some())
     });
-    let lift_pos = like_pos.or_else(|| {
+    let lift_pos = direct_lift_pos.or_else(|| {
         conjuncts.iter().position(|expr| {
             let cols = datafusion::physical_expr::utils::collect_columns(expr);
             !cols.is_empty()
@@ -319,7 +320,7 @@ fn lift_phase1_row_filter(
     })?;
     let mut columns = datafusion::physical_expr::utils::collect_columns(conjuncts[lift_pos]);
     let column = columns.drain().next()?;
-    if like_pos.is_none() && lazy_front_coded_col(spec, &others(lift_pos)).is_none() {
+    if direct_lift_pos.is_none() && lazy_front_coded_col(spec, &others(lift_pos)).is_none() {
         return None;
     }
     let scan_schema = spec.file_scan_config.projected_schema().ok()?;
@@ -354,7 +355,7 @@ fn lift_phase1_row_filter(
         Some(worker_cancel.clone()),
         Some(Arc::clone(pool)),
     );
-    let verdicts = crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(pool)
+    let verdicts = crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(pool)
         .with_cancellation(worker_cancel.clone());
     Some((
         source,
@@ -870,8 +871,8 @@ struct Phase2FetchedFile {
 type Phase2WorkerOutput = (Vec<Phase2GatheredFile>, usize, FusedReservation);
 
 /// Production drain batch boundary (`8,192` rows) shared with
-/// [`crate::vortex_engine::output::OUTPUT_BATCH_ROWS`].
-pub(crate) const TOP_K_DRAIN_BATCH_ROWS: usize = crate::vortex_engine::output::OUTPUT_BATCH_ROWS;
+/// [`crate::aggregate_exec::output::OUTPUT_BATCH_ROWS`].
+pub(crate) const TOP_K_DRAIN_BATCH_ROWS: usize = crate::aggregate_exec::output::OUTPUT_BATCH_ROWS;
 
 /// Drains `sorted` in production [`TOP_K_DRAIN_BATCH_ROWS`] (`8,192`-row)
 /// slices without allocating, invoking fallible `on_batch` for each slice and

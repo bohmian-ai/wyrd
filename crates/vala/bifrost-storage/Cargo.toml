@@ -29,7 +29,6 @@ wyrd-tonic = { workspace = true, features = ["server"] }
 vala-sql = { workspace = true }
 
 arc-swap = { workspace = true }
-async-channel = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 bytes = "1"
@@ -68,6 +67,7 @@ twox-hash = { workspace = true }
 typetag = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 vortex = { workspace = true }
+vortex-btrblocks = { workspace = true }
 vortex-datafusion = { workspace = true }
 vortex-onpair = { workspace = true }
 

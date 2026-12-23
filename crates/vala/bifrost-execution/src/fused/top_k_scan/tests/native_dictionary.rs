@@ -16,7 +16,7 @@ fn url_filter(expr: &Arc<dyn PhysicalExpr>, pool: &Arc<dyn MemoryPool>) -> Phase
         expr: Arc::clone(expr),
         schema: Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)])),
         seg_col: 0,
-        verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(pool),
+        verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(pool),
     }
 }
 
@@ -634,12 +634,7 @@ async fn reset_1e_cut_slot_collision() -> Result<(), Box<dyn std::error::Error>>
     assert!(table.admit(p, 30, CUT_NO_SEED), "a lost entry costs work, never rows");
     assert_eq!(table.entry(q)[1], tag(p));
     drop(table);
-    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey {
-        tenant_id: *crate::test_fixtures::FIXTURE_TENANT,
-        object: crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-cut-iso", None),
-        col_id: 7,
-        dict_slice_id,
-    };
+    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey::logical(*crate::test_fixtures::FIXTURE_TENANT, crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-cut-iso", None), 7, dict_slice_id);
     let mut iso = PartCutTable::try_new(2, 0, MemoryConsumer::new("cut_iso").register(&pool)).ok_or("iso")?;
     let part = iso.part_for(key(0));
     assert!(iso.admit(part, 1, CUT_NO_SEED) && iso.admit(part, 2, CUT_NO_SEED));
@@ -826,12 +821,7 @@ fn assert_cut_saturation_and_reset(pool: &Arc<dyn MemoryPool>) -> Result<(), &'s
     }
     assert_eq!(cut_rest_calls(1, 0), 1);
     assert_eq!(cut_rest_calls(1 << 20, u64::MAX), CUT_REST_MAX);
-    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey {
-        tenant_id: *crate::test_fixtures::FIXTURE_TENANT,
-        object: crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-ids", None),
-        col_id: 7,
-        dict_slice_id,
-    };
+    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey::logical(*crate::test_fixtures::FIXTURE_TENANT, crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-ids", None), 7, dict_slice_id);
     let held = pool.reserved();
     let ids: Vec<_> = [0, 1, 0, 2, 1].map(|slice| table.part_for(key(slice))).into();
     assert_eq!((ids[2], ids[4]), (ids[0], ids[1]), "a revisited slice keeps its id");
@@ -1677,7 +1667,7 @@ async fn phase1_row_filter_reuses_dictionary_verdicts_and_rejects_nulls() {
         )),
         schema: Arc::clone(&schema),
         seg_col: 0,
-        verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+        verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(&pool),
     };
     let (a, b, c) = (
         "https://google.com/a",
@@ -1745,18 +1735,22 @@ async fn topk_work_compressed_dict_and_verdict_reuse_attribution() {
     let eq = |s: &'static str| -> Arc<dyn PhysicalExpr> {
         Arc::new(BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::Eq, lit(s)))
     };
-    for (expr, want) in [
-        (url_like(false, false, "%google%"), vec![false, false, true, false, false]),
-        (url_like(true, false, "%google%"), vec![true, true, false, false, true]),
-        (eq("https://2.google/x"), vec![false, false, true, false, false]),
-        (url_like(false, false, "https://1%"), vec![false, true, false, false, false]),
-        (url_like(false, false, "%/x"), vec![false, true, true, false, true]),
-        (eq(""), vec![true, false, false, false, false]),
+    let neq = |s: &'static str| -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::NotEq, lit(s)))
+    };
+    for (expr, want, expected_work) in [
+        (url_like(false, false, "%google%"), vec![false, false, true, false, false], (64, 0, 0, 1, 0)),
+        (url_like(true, false, "%google%"), vec![true, true, false, false, true], (64, 0, 0, 1, 0)),
+        (eq("https://2.google/x"), vec![false, false, true, false, false], (64, 0, 0, 1, 0)),
+        (url_like(false, false, "https://1%"), vec![false, true, false, false, false], (64, 0, 0, 1, 0)),
+        (url_like(false, false, "%/x"), vec![false, true, true, false, true], (64, 0, 0, 1, 0)),
+        (eq(""), vec![true, false, false, false, false], (0, 64, 0, 1, 0)),
+        (neq(""), vec![false, true, true, false, true], (0, 64, 0, 1, 0)),
     ] {
         let f = url_filter(&expr, &pool);
         let mut w = TopKWork::default();
         assert_eq!(select_seg(&f, &seg, &mut ctx, Some(&mut w)).await.expect("sel"), want);
-        assert_eq!((w.rebuilt_onpair_entries, w.direct_entries, w.deferred_entries, w.lane_builds, w.lane_reuses), (64, 0, 0, 1, 0));
+        assert_eq!((w.rebuilt_onpair_entries, w.direct_entries, w.deferred_entries, w.lane_builds, w.lane_reuses), expected_work);
     }
     assert_eq!(pool.reserved(), 0);
 }

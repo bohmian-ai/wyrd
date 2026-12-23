@@ -8,6 +8,10 @@ struct TopKV2Metrics {
     answered_granules: Count,
     /// Emitted rows (`wp_exec_emitted_rows`).
     emitted_rows: Count,
+    /// Ordered granule or zone-walk claims scheduled (`wp_exec_ordered_claims`).
+    ordered_claims: Count,
+    /// Surviving granules scheduled for execution (`wp_metadata_surviving_granules`).
+    surviving_granules: Count,
 }
 
 /// Execution-scoped metric handles allocated at the start of [`VortexTopKScanExec::run_top_k`].
@@ -69,6 +73,10 @@ impl TopKRunMetrics {
                     .counter(crate::diagnostics::v2_metrics::METADATA_ANSWERED_GRANULES, 0),
                 emitted_rows: MetricBuilder::new(metrics)
                     .counter(crate::diagnostics::v2_metrics::EXEC_EMITTED_ROWS, 0),
+                ordered_claims: MetricBuilder::new(metrics)
+                    .counter(crate::diagnostics::v2_metrics::EXEC_ORDERED_CLAIMS, 0),
+                surviving_granules: MetricBuilder::new(metrics)
+                    .counter(crate::diagnostics::v2_metrics::METADATA_SURVIVING_GRANULES, 0),
             }),
         }
     }
@@ -210,12 +218,22 @@ fn deduplicate_raw_morsels(
             granule_count: 1,
         });
     }
-    let coalesced_whole_files = raw_morsels.len() == unique_files.len()
-        && raw_morsels.iter().all(|m| {
-            m.file.range.is_none()
-                && m.file.extensions.get::<VortexAccessPlan>().is_none()
-                && !m.file.object_meta.location.as_ref().is_empty()
-        });
+    let coalesced_whole_files = raw_morsels.iter().all(|m| {
+        m.file.range.is_none()
+            && !m.file.object_meta.location.as_ref().is_empty()
+            && (m.file.extensions.get::<VortexAccessPlan>().is_none()
+                || m.file
+                    .extensions
+                    .get::<crate::hot_files::PredicateSupersetRowRanges>()
+                    .is_some())
+    }) && (raw_morsels.len() == unique_files.len()
+        || raw_morsels.iter().all(|m| {
+            m.file.extensions.get::<VortexAccessPlan>().is_none()
+                || m.file
+                    .extensions
+                    .get::<crate::hot_files::PredicateSupersetRowRanges>()
+                    .is_some()
+        }));
     Ok((
         unique_files,
         file_caches,
@@ -486,18 +504,184 @@ fn populate_cached_opened_files(
     }
 }
 
-/// Returns `true` when `spec` carries a leading field ID and at least one
-/// unsliced morsel carries a prepared-index [`PartSortEvidence`].
-fn has_option_a_evidence(spec: &TopKScanSpec, raw_morsels: &[TopKMorsel]) -> bool {
+/// Evaluates [`evaluate_part_zone_walk`] for one raw morsel, returning
+/// `Some(eligibility)` when the morsel is unsliced, carries no explicit
+/// [`VortexAccessPlan`], and has a [`PartSortEvidence`] with a prepared index.
+fn evaluate_morsel_option_a(
+    spec: &TopKScanSpec,
+    morsel: &TopKMorsel,
+) -> Option<ZoneWalkEligibility> {
+    let leading_field_id = spec.leading_field_id?;
+    if morsel.file.range.is_some()
+        || morsel.file.extensions.get::<VortexAccessPlan>().is_some()
+    {
+        return None;
+    }
+    let ev = morsel.file.extensions.get::<PartSortEvidence>()?;
+    ev.prepared_index.as_ref()?;
+    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+    let primary_opts = spec.sort_options[0];
+    Some(evaluate_part_zone_walk(
+        ev,
+        leading_field_id,
+        primary_dt,
+        primary_opts,
+    ))
+}
+
+/// Evaluates Option-A physical ZoneWalk eligibility for every morsel in
+/// `raw_morsels`, returning `(eligible_morsels, declined_morsels)`.
+///
+/// Only files whose [`evaluate_part_zone_walk`] decision is
+/// [`ZoneWalkEligibility::Eligible`] enter the Option-A physical walk; all
+/// declined files (including `SortKeyMismatch`, e.g., a `CounterID`-led file
+/// queried with `ORDER BY EventTime`) route through
+/// [`expand_split_or_zoned_morsels`] so `ZonedMorselExpander` can order their
+/// granules by the query's actual leading sort column.
+fn partition_option_a_morsels(
+    spec: &TopKScanSpec,
+    raw_morsels: &[TopKMorsel],
+) -> (Vec<TopKMorsel>, Vec<TopKMorsel>) {
+    let mut eligible = Vec::new();
+    let mut declined = Vec::new();
+    #[cfg(test)]
+    let mut observed_decisions: Vec<ZoneWalkEligibility> = Vec::with_capacity(raw_morsels.len());
+    #[cfg(test)]
+    let mut any_evidence = false;
+
+    for m in raw_morsels {
+        if let Some(decision) = evaluate_morsel_option_a(spec, m) {
+            #[cfg(test)]
+            {
+                any_evidence = true;
+                observed_decisions.push(decision);
+            }
+            if matches!(decision, ZoneWalkEligibility::Eligible { .. }) {
+                eligible.push(m.clone());
+            } else {
+                declined.push(m.clone());
+            }
+        } else {
+            #[cfg(test)]
+            observed_decisions.push(ZoneWalkEligibility::Declined(
+                ZoneWalkDeclineReason::MissingPreparedIndex,
+            ));
+            declined.push(m.clone());
+        }
+    }
+    // When all parts decline Option-A, record the per-part decisions here so
+    // test observers still see why Option-A was declined without entering
+    // `expand_option_a_zone_walk_morsels`.
+    #[cfg(test)]
+    if any_evidence
+        && eligible.is_empty()
+        && let Some(leading_field_id) = spec.leading_field_id
+    {
+        record_zone_walk_plan_decision(leading_field_id, spec.sort_options[0], observed_decisions);
+    }
+    (eligible, declined)
+}
+
+/// Returns `true` when `raw_morsels` carry prepared-index [`PartSortEvidence`]
+/// eligible for whole-dictionary Top-K heads (either unsliced whole files or
+/// conservative [`crate::hot_files::PredicateSupersetRowRanges`] files).
+///
+/// Decoupled from physical Option-A zone-walk eligibility so queries such as
+/// Q25 (`ORDER BY SearchPhrase`) retain whole-dictionary sorted heads even
+/// when the table's physical sort lead is a different column.
+fn has_whole_dict_evidence(spec: &TopKScanSpec, raw_morsels: &[TopKMorsel]) -> bool {
     spec.leading_field_id.is_some()
         && raw_morsels.iter().any(|m| {
             m.file.range.is_none()
-                && m.file.extensions.get::<VortexAccessPlan>().is_none()
+                && (m.file.extensions.get::<VortexAccessPlan>().is_none()
+                    || m.file
+                        .extensions
+                        .get::<crate::hot_files::PredicateSupersetRowRanges>()
+                        .is_some())
                 && m.file
                     .extensions
                     .get::<PartSortEvidence>()
                     .is_some_and(|ev| ev.prepared_index.is_some())
         })
+}
+
+/// Expands `raw_morsels` into scheduled Top-K morsels, routing eligible
+/// physical-sort files through Option-A ZoneWalk and declined files through
+/// [`expand_split_or_zoned_morsels`], handling mixed per-file eligibility.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on reservation exhaustion, IO failure, or cancellation.
+async fn expand_scheduled_top_k_morsels(
+    spec: &TopKScanSpec,
+    raw_morsels: &[TopKMorsel],
+    path_to_idx: &HashMap<String, u32>,
+    env: (&Arc<dyn object_store::ObjectStore>, usize, usize),
+    sched_res: &mut FusedReservation,
+    opened_files: &mut [Option<Arc<vortex::file::VortexFile>>],
+    obs: (Option<&Count>, &CancellationToken),
+) -> DataFusionResult<(Vec<TopKMorsel>, usize)> {
+    let (object_store, target_partitions, raw_sched_bytes) = env;
+    let (option_a_morsels, declined_morsels) = partition_option_a_morsels(spec, raw_morsels);
+    match (
+        option_a_morsels.is_empty(),
+        declined_morsels.is_empty(),
+        spec.leading_field_id,
+    ) {
+        (false, true, Some(leading_field_id)) => expand_option_a_zone_walk_morsels(
+            &option_a_morsels,
+            spec,
+            leading_field_id,
+            raw_sched_bytes,
+            sched_res,
+        ),
+        (false, false, Some(leading_field_id)) => {
+            let (opt_a, opt_a_bytes) = expand_option_a_zone_walk_morsels(
+                &option_a_morsels,
+                spec,
+                leading_field_id,
+                raw_sched_bytes,
+                sched_res,
+            )?;
+            let mut declined_cfg = spec.file_scan_config.clone();
+            declined_cfg.file_groups = vec![datafusion::datasource::physical_plan::FileGroup::new(
+                declined_morsels.iter().map(|m| m.file.clone()).collect(),
+            )];
+            let (declined_expanded, declined_bytes) = expand_split_or_zoned_morsels_for_config(
+                (&declined_cfg, spec),
+                &declined_morsels,
+                path_to_idx,
+                (
+                    object_store,
+                    target_partitions,
+                    raw_sched_bytes.saturating_add(opt_a_bytes),
+                ),
+                sched_res,
+                opened_files,
+                obs,
+            )
+            .await?;
+            Ok(merge_mixed_top_k_morsels(
+                opt_a,
+                declined_expanded,
+                opt_a_bytes.saturating_add(declined_bytes),
+                &spec.narrow_types[spec.sort_narrow_indices[0]],
+                spec.sort_options[0],
+            ))
+        }
+        _ => {
+            expand_split_or_zoned_morsels(
+                spec,
+                raw_morsels,
+                path_to_idx,
+                env,
+                sched_res,
+                opened_files,
+                obs,
+            )
+            .await
+        }
+    }
 }
 
 /// Builds the admitted Phase 1 [`TopKSchedule`] (file deduplication, Option-A
@@ -549,34 +733,30 @@ async fn build_top_k_schedule(
         ),
     );
 
-    let has_option_a = has_option_a_evidence(spec, &raw_morsels);
-    let (scheduled_morsels, scheduled_owned_bytes) =
-        if has_option_a && let Some(leading_field_id) = spec.leading_field_id {
-            expand_option_a_zone_walk_morsels(
-                &raw_morsels,
-                spec,
-                leading_field_id,
-                raw_sched_bytes,
-                &mut sched_res,
-            )?
-        } else {
-            expand_split_or_zoned_morsels(
-                spec,
-                &raw_morsels,
-                &path_to_idx,
-                (object_store, target_partitions, raw_sched_bytes),
-                &mut sched_res,
-                &mut opened_files,
-                (run_metrics.granules_pruned.as_ref(), worker_cancel),
-            )
-            .await?
-        };
+    let (scheduled_morsels, scheduled_owned_bytes) = expand_scheduled_top_k_morsels(
+        spec,
+        &raw_morsels,
+        &path_to_idx,
+        (object_store, target_partitions, raw_sched_bytes),
+        &mut sched_res,
+        &mut opened_files,
+        (run_metrics.granules_pruned.as_ref(), worker_cancel),
+    )
+    .await?;
+    let whole_dict_ev = has_whole_dict_evidence(spec, &raw_morsels);
+    if let Some(v2) = &run_metrics.v2 {
+        let granules: usize = scheduled_morsels
+            .iter()
+            .map(|m| m.granule_count.max(1))
+            .sum();
+        v2.surviving_granules.add(granules);
+    }
     drop(raw_morsels);
     drop(file_caches);
     drop(path_to_idx);
 
     let (cached_opened_files, cached_opened_bytes) = populate_cached_opened_files(
-        has_option_a && coalesced_whole_files && is_whole_dict_candidate_shape(spec),
+        whole_dict_ev && coalesced_whole_files && is_whole_dict_candidate_shape(spec),
         (spec, object_store),
         (&unique_files, &scheduled_morsels, &opened_files),
         (target_partitions, &mut retained_file_handles_bytes),
@@ -638,6 +818,34 @@ fn measure_file_handles_bytes(
         .saturating_add(flags_cap.saturating_mul(size_of::<AtomicBool>()))
 }
 
+/// Merges Option-A ordered morsels and declined/zoned morsels into a single
+/// schedule: non-prunable morsels precede ordered-prunable morsels (so early
+/// stopping never skips an unbounded file), and all ordered-prunable morsels
+/// are sorted by their exact leading-key [`granule_best_possible_value`].
+fn merge_mixed_top_k_morsels(
+    opt_a: Vec<TopKMorsel>,
+    declined: Vec<TopKMorsel>,
+    owned_bytes: usize,
+    primary_dt: &DataType,
+    primary_opts: SortOptions,
+) -> (Vec<TopKMorsel>, usize) {
+    let mut unbounded = Vec::new();
+    let mut ordered = Vec::with_capacity(opt_a.len().saturating_add(declined.len()));
+    for m in opt_a.into_iter().chain(declined) {
+        if m.ordered_prunable
+            && let Some(stats) = m.granule_stats.as_ref()
+            && let Some(best) = granule_best_possible_value(stats, primary_dt, primary_opts)
+        {
+            ordered.push((best, m));
+        } else {
+            unbounded.push(m);
+        }
+    }
+    ordered.sort_by(|(a, _), (b, _)| a.cmp_with(b, primary_opts));
+    unbounded.extend(ordered.into_iter().map(|(_, m)| m));
+    (unbounded, owned_bytes)
+}
+
 /// Builds fallback `MorselScheduler` splits and attempts [`ZonedMorselExpander`]
 /// upgrade over unsliced Vortex files.
 ///
@@ -653,12 +861,66 @@ async fn expand_split_or_zoned_morsels(
     opened_files: &mut [Option<Arc<vortex::file::VortexFile>>],
     obs: (Option<&Count>, &CancellationToken),
 ) -> DataFusionResult<(Vec<TopKMorsel>, usize)> {
+    expand_split_or_zoned_morsels_for_config(
+        (&spec.file_scan_config, spec),
+        raw_morsels,
+        path_to_idx,
+        env,
+        sched_res,
+        opened_files,
+        obs,
+    )
+    .await
+}
+
+/// Builds fallback `MorselScheduler` splits for `file_scan_config` and
+/// attempts [`ZonedMorselExpander`] upgrade over `raw_morsels`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on reservation exhaustion, IO failure, or cancellation.
+async fn expand_split_or_zoned_morsels_for_config(
+    (file_scan_config, spec): (
+        &datafusion::datasource::physical_plan::FileScanConfig,
+        &TopKScanSpec,
+    ),
+    raw_morsels: &[TopKMorsel],
+    path_to_idx: &HashMap<String, u32>,
+    env: (&Arc<dyn object_store::ObjectStore>, usize, usize),
+    sched_res: &mut FusedReservation,
+    opened_files: &mut [Option<Arc<vortex::file::VortexFile>>],
+    obs: (Option<&Count>, &CancellationToken),
+) -> DataFusionResult<(Vec<TopKMorsel>, usize)> {
     let (object_store, target_partitions, raw_sched_bytes) = env;
-    let (granules_pruned_metric, worker_cancel) = obs;
+    let all_prepared = spec.leading_field_id.is_some()
+        && !raw_morsels.is_empty()
+        && raw_morsels.iter().all(|m| {
+            m.file.range.is_none()
+                && m.file.extensions.get::<VortexAccessPlan>().is_none()
+                && m.file
+                    .extensions
+                    .get::<PartSortEvidence>()
+                    .is_some_and(|ev| ev.prepared_index.is_some())
+        });
+    if all_prepared
+        && let Some(expanded) = try_expand_zoned_morsels(
+            spec,
+            raw_morsels,
+            object_store,
+            raw_sched_bytes,
+            sched_res,
+            opened_files,
+            obs,
+        )
+        .await?
+    {
+        return Ok(expanded);
+    }
+
     let scheduler =
-        MorselScheduler::try_new_reserved(&spec.file_scan_config, target_partitions, 0, sched_res)?;
+        MorselScheduler::try_new_reserved(file_scan_config, target_partitions, 0, sched_res)?;
     let scheduler_bytes =
-        MorselScheduler::estimated_bytes(&spec.file_scan_config, target_partitions);
+        MorselScheduler::estimated_bytes(file_scan_config, target_partitions);
     let live_base_bytes = raw_sched_bytes.saturating_add(scheduler_bytes);
     let max_morsel_owned_bytes = raw_morsels
         .iter()
@@ -673,6 +935,9 @@ async fn expand_split_or_zoned_morsels(
         sched_res,
     )?;
     drop(scheduler);
+    if all_prepared {
+        return Ok((split_morsels, split_owned_bytes));
+    }
     let caller_live_bytes = raw_sched_bytes
         .saturating_add(
             split_morsels
@@ -680,33 +945,19 @@ async fn expand_split_or_zoned_morsels(
                 .saturating_mul(size_of::<TopKMorsel>()),
         )
         .saturating_add(split_owned_bytes);
-    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
-    let primary_opts = spec.sort_options[0];
-    let has_predicate = spec.phase1_source.predicate().is_some();
-    let mut expander = ZonedMorselExpander {
-        session: spec.phase1_source.vortex_session(),
+    if let Some(expanded) = try_expand_zoned_morsels(
+        spec,
+        raw_morsels,
         object_store,
-        leading_col_name: &spec.leading_col_name,
-        primary_dt,
-        primary_opts,
-        heap_limit: spec.heap_limit(),
-        has_predicate,
         caller_live_bytes,
         sched_res,
-        opened_files: Some(opened_files),
-        cancel: worker_cancel,
-        granule_morsels: false,
-    };
-    if let Some((zoned_morsels, zoned_owned_bytes, pre_pruned_granules)) =
-        expander.expand(raw_morsels).await?
+        opened_files,
+        obs,
+    )
+    .await?
     {
-        if pre_pruned_granules > 0
-            && let Some(counter) = granules_pruned_metric
-        {
-            counter.add(pre_pruned_granules);
-        }
         drop(split_morsels);
-        Ok((zoned_morsels, zoned_owned_bytes))
+        Ok(expanded)
     } else {
         Ok((split_morsels, split_owned_bytes))
     }
@@ -1191,6 +1442,9 @@ fn record_phase1_completion_metrics(
 ) {
     if let Some(counter) = &run_metrics.granules_claimed {
         counter.add(total_granules_claimed);
+    }
+    if let Some(v2) = &run_metrics.v2 {
+        v2.ordered_claims.add(total_granules_claimed);
     }
     let opened_rows: usize = schedule
         .opened_files
@@ -1707,11 +1961,13 @@ impl Phase2GatherAccumulator {
             opener: Arc::clone(&parallel_ctx.opener),
             object_store: Arc::clone(&parallel_ctx.object_store),
             vortex_session: parallel_ctx.vortex_session.clone(),
+            pool: Arc::clone(pool),
             handles: Arc::clone(&parallel_ctx.handles),
             output_schema: Arc::clone(&parallel_ctx.output_schema),
             phase2_col_remap: parallel_ctx.phase2_col_remap.clone(),
             phase2_varlen_col_names: Arc::clone(&parallel_ctx.phase2_varlen_col_names),
             phase2_selected_rows_metric: parallel_ctx.phase2_selected_rows_metric.clone(),
+            direct_index_gather: parallel_ctx.direct_index_gather,
             substrate: parallel_ctx.substrate.clone(),
             cancel: serial_cancel,
         };
@@ -1934,7 +2190,7 @@ async fn prepare_q23_vortex_files(
                 )));
             };
             let file_bytes = usize::try_from(base_file.object_meta.size).unwrap_or(usize::MAX);
-            admitted_est = admitted_est.saturating_add(estimate_phase2_payload_bytes(
+            admitted_est = admitted_est.max(estimate_phase2_payload_bytes(
                 &spec.output_schema,
                 None,
                 task.row_ranks.len(),
@@ -2170,11 +2426,13 @@ async fn execute_phase2_payload_gather(
         opener,
         object_store: Arc::clone(object_store),
         vortex_session: spec.phase2_source.vortex_session().clone(),
+        pool: Arc::clone(pool),
         handles: phase2_handles,
         output_schema: Arc::clone(&spec.output_schema),
         phase2_col_remap: spec.phase2_col_remap.clone(),
         phase2_varlen_col_names: Arc::clone(&spec.phase2_varlen_col_names),
         phase2_selected_rows_metric: run_metrics.phase2_selected_rows.clone(),
+        direct_index_gather: true,
         substrate: run_metrics.substrate.clone(),
         cancel: phase2_cancel,
     });

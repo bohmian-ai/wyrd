@@ -39,21 +39,6 @@ pub enum EventTimeBoundsDefect {
     Contradictory,
 }
 
-impl EventTimeBoundsDefect {
-    /// Returns the closed telemetry outcome label for this defect.
-    ///
-    /// The values are the fail-open members of the Oracle file-pruning outcome
-    /// inventory and must stay byte-identical to the emitted metric labels.
-    #[must_use]
-    pub const fn outcome_label(self) -> &'static str {
-        match self {
-            Self::Missing => "fail_open_missing_bounds",
-            Self::Invalid => "fail_open_invalid_bounds",
-            Self::Contradictory => "fail_open_contradictory_bounds",
-        }
-    }
-}
-
 /// One persisted file's normalized event-time statistics.
 ///
 /// Making the usable and unusable cases separate variants means a caller can
@@ -173,23 +158,6 @@ impl EventTimeStatistics {
             Self::Unusable(defect) => Some(defect),
         }
     }
-
-    /// Projects the interval into the optional microsecond pair carried by a
-    /// signed follower descriptor.
-    ///
-    /// Unusable statistics project to the absent pair, which is the descriptor's
-    /// only representation of "retain this file"; a half-present pair is
-    /// rejected by descriptor validation and therefore never produced here.
-    #[must_use]
-    pub const fn descriptor_pair(self) -> (Option<i64>, Option<i64>) {
-        match self {
-            Self::Bounded {
-                min_micros,
-                max_micros,
-            } => (Some(min_micros), Some(max_micros)),
-            Self::Unusable(_) => (None, None),
-        }
-    }
 }
 
 /// Converts one optional timestamp into epoch microseconds, rejecting a value
@@ -249,42 +217,26 @@ mod tests {
         );
     }
 
-    /// A durable timestamp pair projects to the same normalized value, and an
-    /// unusable interval always projects to the absent descriptor pair.
+    /// A durable timestamp pair normalizes to the same value, and a reversed
+    /// one is unusable.
     #[test]
-    fn catalog_timestamps_project_into_the_descriptor_pair() {
+    fn catalog_timestamps_normalize_to_bounds_or_a_defect() {
         let lower = DateTime::from_timestamp_micros(1_787_493_600_000_000).expect("representable");
         let upper = DateTime::from_timestamp_micros(1_787_497_200_000_000).expect("representable");
         let bounded = EventTimeStatistics::from_catalog_timestamps(Some(lower), Some(upper));
         assert_eq!(
-            bounded.descriptor_pair(),
-            (Some(1_787_493_600_000_000), Some(1_787_497_200_000_000))
+            bounded,
+            EventTimeStatistics::normalize(
+                Some(1_787_493_600_000_000),
+                Some(1_787_497_200_000_000)
+            )
         );
         assert_eq!(bounded.defect(), None);
 
         let reversed = EventTimeStatistics::from_catalog_timestamps(Some(upper), Some(lower));
-        assert_eq!(reversed.descriptor_pair(), (None, None));
         assert_eq!(
             reversed.defect(),
             Some(EventTimeBoundsDefect::Contradictory)
-        );
-    }
-
-    /// The three defects keep distinct closed labels so an operator can tell a
-    /// writer that records nothing from one that records something unusable.
-    #[test]
-    fn defect_labels_are_distinct_and_closed() {
-        assert_eq!(
-            EventTimeBoundsDefect::Missing.outcome_label(),
-            "fail_open_missing_bounds"
-        );
-        assert_eq!(
-            EventTimeBoundsDefect::Invalid.outcome_label(),
-            "fail_open_invalid_bounds"
-        );
-        assert_eq!(
-            EventTimeBoundsDefect::Contradictory.outcome_label(),
-            "fail_open_contradictory_bounds"
         );
     }
 }

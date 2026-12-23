@@ -590,7 +590,7 @@ fn nullable_dict_assert_warm_hit(
         hot_after_warm.flat_dict_builds, 1,
         "warm hit must not re-decode nullable dictionary"
     );
-    assert_eq!(hot_after_warm.legacy_dict_fallbacks, 0);
+    assert_eq!(hot_after_warm.dict_fallbacks, 0);
     assert!(
         hot_after_warm.flat_dict_hits >= 1,
         "warm hit must increment flat_dict_hits"
@@ -654,8 +654,8 @@ fn nullable_dict_verify_direct_cache_reuse() {
         "cold nullable dict must build exactly 1 cached NullableFlatDict"
     );
     assert_eq!(
-        hot_after_cold.legacy_dict_fallbacks, 0,
-        "nullable front-coded dict must not fall back to uncached legacy decode"
+        hot_after_cold.dict_fallbacks, 0,
+        "nullable front-coded dict must not fall back to uncached decode"
     );
     assert!(
         extract_retained_flat_dict(&decoded_cold).is_none(),
@@ -783,6 +783,7 @@ async fn nullable_dict_write_composite_vortex_file(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(8_192),
             sort_values: true,
+            ..Default::default()
         })
         .with_btrblocks_builder(
             BtrBlocksCompressorBuilder::from_session(&vx_session)
@@ -811,14 +812,12 @@ async fn nullable_dict_write_composite_vortex_file(
     for arr in v_batches {
         writer.push(arr).await.expect("push batch");
     }
-    let seal = crate::vortex::VortexSeal::new(
-        schema,
-        "test-nullable-dict-composite-gb".to_owned(),
-        *FIXTURE_TENANT,
-        None,
-    );
     let _ = writer
-        .finish_with_metadata(seal.segments().expect("seal segments"))
+        .finish_with_metadata(crate::test_fixtures::seal_segments(
+            schema,
+            "test-nullable-dict-composite-gb",
+            *FIXTURE_TENANT,
+        ))
         .await
         .expect("finish");
     Bytes::from(sink)
@@ -826,12 +825,12 @@ async fn nullable_dict_write_composite_vortex_file(
 
 /// Runs cold and warm passes of one composite GROUP BY `sql` query against
 /// `warehouse`, verifying exact parity with `ref_ctx`, zero pool leakage, zero
-/// legacy fallbacks, and returning `(cold_builds, warm_builds)`.
+/// dictionary fallbacks, and returning `(cold_builds, warm_builds)`.
 ///
 /// # Panics
 ///
 /// Panics if reference or Vortex query execution, result parity, pool
-/// settlement, or legacy-fallback assertions fail.
+/// settlement, or fallback assertions fail.
 async fn nullable_dict_assert_composite_query(
     warehouse: &Arc<BifrostIcebergStorage>,
     schema: &Arc<Schema>,
@@ -881,8 +880,8 @@ async fn nullable_dict_assert_composite_query(
         );
         let stats = wh_file_cache.dict_hot_path_stats();
         assert_eq!(
-            stats.legacy_dict_fallbacks, 0,
-            "query `{sql}` pass {pass} must have 0 legacy dictionary fallbacks"
+            stats.dict_fallbacks, 0,
+            "query `{sql}` pass {pass} must have 0 dictionary fallbacks"
         );
         *build_slot = stats.flat_dict_builds;
     }
@@ -948,7 +947,7 @@ async fn nullable_dict_verify_composite_group_by_parity() {
 
 /// Verifies that:
 /// 1. A front-coded dictionary containing SQL `NULL` entries is admitted to
-///    `ImmutableFileCache` as a [`NullableFlatDict`] (0 legacy fallbacks)
+///    `ImmutableFileCache` as a [`NullableFlatDict`] (0 fallbacks)
 ///    and reused on warm runs (0 re-decodes, exact NULL and `""`
 ///    preservation, and shared cached per-code `entry_hashes` with
 ///    `STR_NULL_HASH` for NULL slots).
@@ -960,4 +959,1303 @@ async fn nullable_dict_verify_composite_group_by_parity() {
 async fn nullable_dict_cache_reuses_decoded_dict_and_hashes() {
     nullable_dict_verify_direct_cache_reuse();
     nullable_dict_verify_composite_group_by_parity().await;
+}
+
+/// Two queries evaluating one cached `OnPair` dictionary share its unpacked
+/// form, charge only their own index beside the shared cache's bytes, and read
+/// the exact strings from it.
+#[tokio::test]
+async fn decoded_onpair_cache_shared_across_borrowed_and_eval_registries() {
+    use crate::vortex_scan::dict_eval::SharedDictEvalRegistry;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::array::VortexSessionExecute as _;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut ctx = session.create_execution_ctx();
+    let (urls, onpair) = crate::aggregate_exec::tests::dictionary::build_nullable_onpair_url_dict(
+        256, 13, 12, &mut ctx,
+    );
+    let oracle = crate::resources::OracleResources::for_test();
+    let cache = Arc::new(crate::storage::DecodedOnPairCache::new(
+        16 << 20,
+        Some(oracle.metadata()),
+    ));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let registry = || SharedDictEvalRegistry::with_onpair_cache(&pool, Some(Arc::clone(&cache)));
+    let (first, second) = (registry(), registry());
+    let mut view = |r: &SharedDictEvalRegistry| {
+        r.get_or_build_onpair_view(&onpair, &mut ctx)
+            .expect("build")
+            .expect("OnPair")
+    };
+    let (a, b) = (view(&first), view(&second));
+    assert!(
+        Arc::ptr_eq(&a, &b),
+        "one unpacked dictionary for both queries"
+    );
+    assert!(a.is_cache_charged(), "the shared cache owns the charge");
+    assert_eq!(cache.entry_count(), 1);
+    let source = usize::try_from(onpair.nbytes()).expect("bytes");
+    for registry in [&first, &second] {
+        assert_eq!(registry.reserved_bytes(), source + registry.index_bytes());
+    }
+    let mut scratch = Vec::new();
+    for (i, url) in urls.iter().enumerate().take(40).skip(1) {
+        if let Some(x) = url {
+            scratch.clear();
+            a.decode_row_into(i, &mut scratch);
+            assert_eq!(scratch, x.as_bytes(), "row {i}");
+        }
+    }
+    drop((first, second));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Recursively collects all `Dict` / `IndexedDict` values segment IDs from `layout`.
+fn collect_dict_values_segments(layout: &vortex::layout::LayoutRef, out: &mut Vec<u32>) {
+    use vortex::layout::layouts::dict::{Dict, IndexedDict};
+    if let Ok(children) = layout.children() {
+        if (layout.is::<Dict>() || layout.is::<IndexedDict>())
+            && let Some(values_child) = children.first()
+        {
+            out.extend(values_child.segment_ids().into_iter().map(|s| *s));
+        }
+        for child in &children {
+            collect_dict_values_segments(child, out);
+        }
+    }
+}
+
+/// Extracts all UTF-8 strings from column 0 across `batches`.
+fn collect_first_utf8_col(batches: Vec<RecordBatch>, expected_len: usize) -> Vec<String> {
+    use arrow::array::{Array as _, StringArray};
+    let mut out = Vec::with_capacity(expected_len);
+    for rb in batches {
+        if let Some(sv) = rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+        {
+            out.extend((0..sv.len()).map(|i| sv.value(i).to_owned()));
+        } else if let Some(sa) = rb.column(0).as_any().downcast_ref::<StringArray>() {
+            out.extend((0..sa.len()).map(|i| sa.value(i).to_owned()));
+        } else {
+            panic!("unexpected column type: {:?}", rb.column(0).data_type());
+        }
+    }
+    out
+}
+
+/// Runs one V2 scan of `obj_path` against `warehouse` and returns all UTF-8
+/// values from column 0.
+async fn scan_first_utf8_col(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    schema: &SchemaRef,
+    obj_path: &Path,
+    file_len: usize,
+    expected_len: usize,
+) -> Vec<String> {
+    let src = build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, true, *FIXTURE_TENANT);
+    let batches = execute_r3_scan(
+        warehouse,
+        src,
+        obj_path,
+        file_len,
+        schema,
+        RecordingMemoryPool::new(64 * 1024 * 1024),
+    )
+    .await
+    .expect("v2 dict scan");
+    collect_first_utf8_col(batches, expected_len)
+}
+
+/// Extracts every dictionary values `(segment_id, byte_range)` extent from a
+/// sealed Vortex file buffer.
+fn values_segment_extents(raw_vortex: &Bytes) -> Vec<(u32, std::ops::Range<u64>)> {
+    use vortex::file::OpenOptionsSessionExt as _;
+
+    let opened_local = oracle_vortex_session()
+        .open_options()
+        .open_buffer(raw_vortex.clone())
+        .expect("open local vortex buffer");
+    let mut values_seg_ids = Vec::new();
+    collect_dict_values_segments(opened_local.footer().layout(), &mut values_seg_ids);
+    assert!(
+        !values_seg_ids.is_empty(),
+        "expected front-coded dictionary values segment"
+    );
+    let seg_map = opened_local.footer().segment_map();
+    values_seg_ids
+        .into_iter()
+        .map(|seg_id| {
+            let spec = seg_map[usize::try_from(seg_id).expect("seg idx")];
+            (
+                seg_id,
+                spec.offset..spec.offset.saturating_add(u64::from(spec.length)),
+            )
+        })
+        .collect()
+}
+
+/// Verifies that admitting a front-coded [`FlatDict`] into
+/// [`ImmutableFileCache`] evicts its superseded Layer-1 [`UnwrappedSegment`],
+/// and that a subsequent scan through Vortex's real `DictReader` serves the
+/// warm `FlatDict` without reading or re-caching the raw dictionary values
+/// segment from storage.
+///
+/// # Panics
+///
+/// Panics if writing/scanning fails, the values `UnwrappedSegment` remains
+/// resident after `FlatDict` admission, or the warm scan re-reads the values
+/// segment.
+#[tokio::test]
+async fn flat_dict_admission_evicts_unwrapped_segment_and_warm_dict_reader_skips_storage() {
+    use arrow::array::StringArray;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use object_store::ObjectStoreExt as _;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, false)]));
+    let urls: Vec<String> = (0..65_536_usize)
+        .map(|i| {
+            format!(
+                "https://www.example.com/category/{:03}/article/page-with-long-prefix-{:04}-payload-padding-segment",
+                i % 16,
+                i % 1_024
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(StringArray::from(urls.clone()))],
+    )
+    .expect("batch");
+    let raw_vortex = write_r3_two_layer_sealed(&batch, "front_coded_evict");
+    let file_len = raw_vortex.len();
+    let values_extents = values_segment_extents(&raw_vortex);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ReadLog::default());
+    let oracle = crate::resources::OracleResources::for_test();
+    let warehouse = build_r3_logged_warehouse(dir.path(), &log, &oracle);
+    let rel_path = "warehouse/t/front_coded_evict.vortex";
+    let obj_path = Path::from(rel_path);
+    warehouse
+        .storage()
+        .objects()
+        .put(&obj_path, raw_vortex.into())
+        .await
+        .expect("put vortex object");
+
+    let file_cache = warehouse
+        .storage()
+        .immutable_file_cache()
+        .expect("immutable_file_cache")
+        .clone();
+    let object = ObjectIdentity::from_path(rel_path, None);
+    let expected_dict_key =
+        crate::storage::file_cache::FlatDictKey::logical(*FIXTURE_TENANT, object, 0, 0);
+
+    // 1. Cold scan admits the exact FlatDict and evicts every values UnwrappedSegment.
+    warehouse.storage().clear_data_cache_for_test();
+    opened_vortex_file_cache().invalidate_and_sync(&obj_path, *FIXTURE_TENANT);
+    assert_eq!(
+        scan_first_utf8_col(&warehouse, &schema, &obj_path, file_len, urls.len()).await,
+        urls
+    );
+    assert!(
+        file_cache.get_flat_dict_any(&expected_dict_key).is_some(),
+        "expected exact FlatDictKey {expected_dict_key:?} to be resident"
+    );
+    for (seg_id, _) in &values_extents {
+        assert!(!file_cache.contains_unwrapped_segment(&UnwrappedSegmentKey {
+            tenant_id: *FIXTURE_TENANT,
+            object,
+            segment_id: *seg_id,
+        }));
+    }
+
+    // 2. Evict ONLY raw RangeCache entries (keeping the exact FlatDict warm!);
+    //    warm scan must short-circuit with zero reads overlapping any values segment.
+    warehouse
+        .storage()
+        .data_cache()
+        .expect("range_cache")
+        .clear();
+    assert!(
+        file_cache.get_flat_dict_any(&expected_dict_key).is_some(),
+        "exact FlatDict must remain resident before warm scan"
+    );
+    let reads_before = log.ranges(file_len as u64).len();
+    assert_eq!(
+        scan_first_utf8_col(&warehouse, &schema, &obj_path, file_len, urls.len()).await,
+        urls
+    );
+    let all_ranges = log.ranges(file_len as u64);
+    let new_ranges = &all_ranges[reads_before..];
+    for (seg_id, values_range) in &values_extents {
+        assert!(
+            !new_ranges
+                .iter()
+                .any(|r| r.start < values_range.end && r.end > values_range.start),
+            "warm scan must skip reading dictionary values seg {seg_id} range {values_range:?}; got {new_ranges:?}"
+        );
+        assert!(!file_cache.contains_unwrapped_segment(&UnwrappedSegmentKey {
+            tenant_id: *FIXTURE_TENANT,
+            object,
+            segment_id: *seg_id,
+        }));
+    }
+}
+
+/// Fixture output for [`build_filtered_dict_v2_bytes`].
+struct FilteredDictV2Fixture {
+    /// Two-column `(id, url)` schema.
+    schema: SchemaRef,
+    /// Row `id` values.
+    ids: Vec<i64>,
+    /// Row `url` values.
+    urls: Vec<String>,
+    /// Sealed two-layer Vortex file bytes.
+    raw: Bytes,
+    /// Dictionary values `(segment_id, byte_range)` extents in `raw`.
+    values_ranges: Vec<(u32, std::ops::Range<u64>)>,
+}
+
+/// Builds a two-column `(id: Int64, url: Utf8)` sealed two-layer Vortex file
+/// across multiple row chunks so filtered V2 scans exercise repeated conjuncts,
+/// partial masks, split reuse, and dictionary value prefetching.
+fn build_filtered_dict_v2_bytes() -> FilteredDictV2Fixture {
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use vortex::file::OpenOptionsSessionExt as _;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+    ]));
+    // 163,840 rows across 5 × 32,768 chunks exceeds Vortex's 131,072-row
+    // filtered execution chunk size so filtered V2 scans genuinely span
+    // multiple splits and reuse dictionary values across chunks.
+    let ids: Vec<i64> = (0..163_840_i64).collect();
+    let urls: Vec<String> = (0..163_840_usize)
+        .map(|i| {
+            format!(
+                "https://www.example.com/category/{:03}/article/page-with-long-prefix-{:04}-payload-padding-segment",
+                i % 16,
+                i % 1_024
+            )
+        })
+        .collect();
+    let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        &schema,
+        "filtered_dict_v2",
+        crate::vortex::VortexWriterOptions {
+            two_layer_compact: true,
+            ..crate::vortex::VortexWriterOptions::default()
+        },
+    )
+    .expect("open writer");
+    for chunk in 0..5 {
+        let start = chunk * 32_768;
+        let end = start + 32_768;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids[start..end].to_vec())),
+                Arc::new(StringArray::from(urls[start..end].to_vec())),
+            ],
+        )
+        .expect("chunk batch");
+        writer.write(&batch).expect("write chunk");
+    }
+    let raw = Bytes::from(writer.finish(*FIXTURE_TENANT, None).expect("finish").2);
+    let opened = oracle_vortex_session()
+        .open_options()
+        .open_buffer(raw.clone())
+        .expect("open local");
+    let mut seg_ids = Vec::new();
+    collect_dict_values_segments(opened.footer().layout(), &mut seg_ids);
+    assert!(!seg_ids.is_empty(), "expected dict values segments");
+    let seg_map = opened.footer().segment_map();
+    let ranges = seg_ids
+        .into_iter()
+        .map(|id| {
+            let spec = seg_map[usize::try_from(id).expect("idx")];
+            (id, spec.offset..spec.offset.saturating_add(u64::from(spec.length)))
+        })
+        .collect();
+    FilteredDictV2Fixture {
+        schema,
+        ids,
+        urls,
+        raw,
+        values_ranges: ranges,
+    }
+}
+
+/// Executes one filtered V2 scan over `(id, url)` with repeated conjuncts on
+/// `id` plus a dictionary equality predicate on `url` and returns the exact
+/// sorted `(id, url)` matched rows.
+async fn run_filtered_dict_v2_scan(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    schema: &SchemaRef,
+    obj_path: &Path,
+    file_len: usize,
+    target_url: &str,
+) -> Vec<(i64, String)> {
+    use arrow::array::{Array as _, Int64Array, StringArray, StringViewArray};
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::scalar::ScalarValue;
+
+    let id_ge = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("id", 0)),
+        Operator::GtEq,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(1_000)))),
+    )) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+    let id_lt = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("id", 0)),
+        Operator::Lt,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(150_000)))),
+    )) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+    let url_eq = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("url", 1)),
+        Operator::Eq,
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(target_url.to_owned())))),
+    )) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
+
+    let options = datafusion::config::ConfigOptions::new();
+    let base = build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, true, *FIXTURE_TENANT);
+    let pushed = base
+        .try_pushdown_filters(vec![id_ge, id_lt, url_eq], &options)
+        .expect("pushdown filters");
+    let source = pushed.updated_node.expect("updated source");
+    let batches = execute_r3_scan(
+        warehouse,
+        source,
+        obj_path,
+        file_len,
+        schema,
+        RecordingMemoryPool::new(64 * 1024 * 1024),
+    )
+    .await
+    .expect("filtered v2 scan");
+    let mut rows = Vec::new();
+    for rb in batches {
+        let id_col = rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64 id");
+        for i in 0..rb.num_rows() {
+            let url = if let Some(sv) = rb.column(1).as_any().downcast_ref::<StringViewArray>() {
+                sv.value(i).to_owned()
+            } else {
+                rb.column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("utf8 url")
+                    .value(i)
+                    .to_owned()
+            };
+            rows.push((id_col.value(i), url));
+        }
+    }
+    rows.sort_unstable();
+    rows
+}
+
+/// Verifies multi-split filtered V2 scans (>131,072 rows) with multiple
+/// conjuncts, partial masks, and split reuse return exact row sets while
+/// skipping storage reads for warm front-coded dictionary values segments.
+///
+/// # Panics
+///
+/// Panics if filtered rows diverge, `FlatDict` is evicted, or warm filtered
+/// execution reads any byte overlapping the dictionary values segments.
+#[tokio::test]
+async fn filtered_v2_warm_scan_skips_dict_values_prefetch_and_storage_reads() {
+    use object_store::ObjectStoreExt as _;
+
+    let FilteredDictV2Fixture {
+        schema,
+        ids,
+        urls,
+        raw,
+        values_ranges,
+    } = build_filtered_dict_v2_bytes();
+    let file_len = raw.len();
+    let target_url = urls[42].clone();
+    let expected_rows: Vec<(i64, String)> = ids
+        .iter()
+        .zip(urls.iter())
+        .filter(|(id, u)| **id >= 1_000 && **id < 150_000 && **u == target_url)
+        .map(|(&id, u)| (id, u.clone()))
+        .collect();
+    assert!(expected_rows.len() > 100);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ReadLog::default());
+    let oracle = crate::resources::OracleResources::for_test();
+    let warehouse = build_r3_logged_warehouse(dir.path(), &log, &oracle);
+    let rel_path = "warehouse/t/filtered_dict_v2.vortex";
+    let obj_path = Path::from(rel_path);
+    warehouse
+        .storage()
+        .objects()
+        .put(&obj_path, raw.into())
+        .await
+        .expect("put object");
+
+    let file_cache = warehouse
+        .storage()
+        .immutable_file_cache()
+        .expect("immutable_file_cache")
+        .clone();
+    let object = ObjectIdentity::from_path(rel_path, None);
+    let expected_dict_key =
+        crate::storage::file_cache::FlatDictKey::logical(*FIXTURE_TENANT, object, 1, 0);
+
+    // 1. Cold filtered scan admits FlatDict and evicts values UnwrappedSegments.
+    warehouse.storage().clear_data_cache_for_test();
+    opened_vortex_file_cache().invalidate_and_sync(&obj_path, *FIXTURE_TENANT);
+    assert_eq!(
+        run_filtered_dict_v2_scan(&warehouse, &schema, &obj_path, file_len, &target_url).await,
+        expected_rows
+    );
+    assert!(file_cache.get_flat_dict_any(&expected_dict_key).is_some());
+    for (seg_id, _) in &values_ranges {
+        assert!(!file_cache.contains_unwrapped_segment(&UnwrappedSegmentKey {
+            tenant_id: *FIXTURE_TENANT,
+            object,
+            segment_id: *seg_id,
+        }));
+    }
+
+    // 2. Evict ONLY RangeCache; repeated warm filtered scans across multiple
+    //    splits must return exact rows and never read any values segment.
+    warehouse
+        .storage()
+        .data_cache()
+        .expect("range_cache")
+        .clear();
+    assert!(file_cache.get_flat_dict_any(&expected_dict_key).is_some());
+    let reads_before = log.ranges(file_len as u64).len();
+    for _ in 0..2 {
+        assert_eq!(
+            run_filtered_dict_v2_scan(&warehouse, &schema, &obj_path, file_len, &target_url).await,
+            expected_rows
+        );
+    }
+    let all_ranges = log.ranges(file_len as u64);
+    let new_ranges = &all_ranges[reads_before..];
+    for (seg_id, range) in &values_ranges {
+        assert!(
+            !new_ranges
+                .iter()
+                .any(|r| r.start < range.end && r.end > range.start),
+            "warm filtered scan must skip reading dict values seg {seg_id} range {range:?}; got {new_ranges:?}"
+        );
+        assert!(!file_cache.contains_unwrapped_segment(&UnwrappedSegmentKey {
+            tenant_id: *FIXTURE_TENANT,
+            object,
+            segment_id: *seg_id,
+        }));
+    }
+}
+
+/// Encodes non-null `entries` as a front-coded UTF-8 `VarBinViewArray` whose
+/// views and data buffers are tagged with `seg_identity`.
+fn tagged_front_coded_utf8(
+    entries: &[&str],
+    seg_identity: SegmentIdentity,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> vortex::array::ArrayRef {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+
+    let refs: Vec<Option<&str>> = entries.iter().copied().map(Some).collect();
+    let encoded_vbv = encode_front_coded_test_utf8(&refs)
+        .execute::<VarBinViewArray>(exec_ctx)
+        .expect("encoded vbv");
+    let path_hash = path_hash_of("front-coded-step2-test.vortex");
+    let tagged_views = SegmentExternalOwner::tag_buffer(
+        encoded_vbv.views_handle().to_host_sync(),
+        seg_identity,
+        path_hash,
+    );
+    let tagged_data: Arc<[BufferHandle]> = encoded_vbv
+        .data_buffers()
+        .iter()
+        .map(|h| {
+            BufferHandle::new_host(SegmentExternalOwner::tag_buffer(
+                h.to_host_sync(),
+                seg_identity,
+                path_hash,
+            ))
+        })
+        .collect();
+    VarBinViewArray::new_handle(
+        BufferHandle::new_host(tagged_views),
+        tagged_data,
+        vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::NonNullable),
+        vortex::array::validity::Validity::NonNullable,
+    )
+    .into_array()
+}
+
+/// Verifies that clearing `dict_slices` (simulating > 65,536-entry eviction)
+/// can never alias an unmapped physical segment `seg_id` onto a legitimately
+/// mapped dictionary whose `(col_id, dict_slice_id)` equals `(seg_id, seg_id)`.
+///
+/// # Panics
+///
+/// Panics if pre-read or post-read lookup returns another dictionary's strings.
+#[tokio::test]
+async fn dict_slices_eviction_cannot_alias_unmapped_segment_to_mapped_flat_dict() {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::dtype::{DType, Nullability};
+    use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+
+    let session = oracle_vortex_session();
+    let mut exec_ctx = session.create_execution_ctx();
+    let file_cache = Arc::new(ImmutableFileCache::new(16 << 20, None));
+    let attempt = VortexAttemptContext::new();
+    let dict_slices = Arc::new(RwLock::new(HashMap::new()));
+    let tenant = DataTenantId::new_v7();
+    let object = ObjectIdentity::from_path("warehouse/t/collide.vortex", None);
+
+    // Map seg 2 -> logical (col_id=5, slice_id=5), deliberately colliding with
+    // unmapped fallback (seg_id=5, seg_id=5) for seg 5!
+    dict_slices.write().expect("w").insert((object, 2), (5, 5));
+    dict_slices.write().expect("w").insert((object, 5), (1, 0));
+
+    let seg2_vals = tagged_front_coded_utf8(
+        &["alpha-entry-0", "alpha-entry-1"],
+        SegmentIdentity {
+            tenant_id: tenant,
+            object,
+            segment_id: 2,
+        },
+        &mut exec_ctx,
+    );
+    let seg5_vals = tagged_front_coded_utf8(
+        &["omega-entry-0", "omega-entry-1"],
+        SegmentIdentity {
+            tenant_id: tenant,
+            object,
+            segment_id: 5,
+        },
+        &mut exec_ctx,
+    );
+
+    let fc = FrontCodedDictCache::new(Arc::clone(&file_cache), attempt, Arc::clone(&dict_slices));
+    let out2 = fc
+        .decode_front_coded(seg2_vals, &mut exec_ctx)
+        .expect("admit seg 2")
+        .execute::<VarBinViewArray>(&mut exec_ctx)
+        .expect("vbv2");
+    assert_eq!(out2.bytes_at(0).as_slice(), b"alpha-entry-0");
+
+    // Simulate > 65,536-entry map eviction.
+    dict_slices.write().expect("w").clear();
+
+    // 1. Pre-read lookup for unmapped seg 5 must decline (None), never returning seg 2.
+    assert!(
+        fc.try_get_cached_front_coded(
+            *tenant.as_uuid().as_bytes(),
+            object.to_bytes(),
+            5,
+            &DType::Utf8(Nullability::NonNullable),
+            2,
+        )
+        .is_none(),
+        "unmapped pre-read lookup must never alias logical (5, 5)"
+    );
+
+    // 2. Post-read sync & async decode for unmapped seg 5 must return seg 5's own values.
+    let out5_sync = fc
+        .decode_front_coded(seg5_vals.clone(), &mut exec_ctx)
+        .expect("decode seg 5 sync")
+        .execute::<VarBinViewArray>(&mut exec_ctx)
+        .expect("vbv5 sync");
+    assert_eq!(out5_sync.bytes_at(0).as_slice(), b"omega-entry-0");
+    assert_eq!(out5_sync.bytes_at(1).as_slice(), b"omega-entry-1");
+
+    let out5_async = fc
+        .decode_front_coded_async(seg5_vals, &session)
+        .await
+        .expect("decode seg 5 async")
+        .execute::<VarBinViewArray>(&mut exec_ctx)
+        .expect("vbv5 async");
+    assert_eq!(out5_async.bytes_at(0).as_slice(), b"omega-entry-0");
+    assert_eq!(out5_async.bytes_at(1).as_slice(), b"omega-entry-1");
+}
+
+/// Verifies that clearing `dict_slices` between hash-only dictionary deferral
+/// and downstream predicate/Arrow consumption preserves deferred front-coded
+/// provenance so raw encoded bytes are never exposed as decoded strings.
+///
+/// # Panics
+///
+/// Panics if `DeferredFrontCoded::detect` fails or Arrow expansion exposes
+/// raw front-coded prefix bytes after `dict_slices` eviction.
+#[test]
+fn deferred_hash_only_front_coded_survives_dict_slices_eviction() {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+
+    let file_cache = Arc::new(ImmutableFileCache::new(16 << 20, None));
+    let attempt = VortexAttemptContext::new();
+    attempt.bind_hash_only_cols([9_u32]);
+    let tenant = DataTenantId::new_v7();
+    let object = ObjectIdentity::from_path("warehouse/t/deferred_evict.vortex", None);
+    let identity = SegmentIdentity {
+        tenant_id: tenant,
+        object,
+        segment_id: 4,
+    };
+    let dict_slices = Arc::new(RwLock::new(HashMap::from([((object, 4), (9_u32, 0_u32))])));
+    let fc = Arc::new(FrontCodedDictCache::new(
+        Arc::clone(&file_cache),
+        Arc::clone(&attempt),
+        Arc::clone(&dict_slices),
+    ));
+    let session = oracle_vortex_session().with_some(VortexFrontCodedCacheSession(Arc::clone(&fc)));
+    let mut exec_ctx = session.create_execution_ctx();
+    let raw_fc = tagged_front_coded_utf8(
+        &["shared-prefix-alpha", "shared-prefix-beta"],
+        identity,
+        &mut exec_ctx,
+    );
+
+    // 1. Hash-only decode defers raw front-coded values and records provenance.
+    let deferred = fc
+        .decode_front_coded(raw_fc, &mut exec_ctx)
+        .expect("defer hash-only");
+
+    // 2. Evict `dict_slices` before downstream consumption.
+    dict_slices.write().expect("w").clear();
+
+    // 3. Deferred detection and Arrow fallback must still identify and decode
+    //    the original strings rather than exposing raw front-coded bytes.
+    assert!(
+        DeferredFrontCoded::detect(&deferred, &exec_ctx).is_some(),
+        "DeferredFrontCoded::detect must survive dict_slices eviction"
+    );
+    let expanded = expand_front_coded_values_for_arrow(deferred, &mut exec_ctx)
+        .expect("expand deferred")
+        .execute::<VarBinViewArray>(&mut exec_ctx)
+        .expect("vbv");
+    assert_eq!(expanded.bytes_at(0).as_slice(), b"shared-prefix-alpha");
+    assert_eq!(expanded.bytes_at(1).as_slice(), b"shared-prefix-beta");
+}
+
+/// Evaluates `url = needle` through Top-K's [`Phase1RowFilter`] path on `values`.
+fn eval_top_k_url_eq(
+    needle: &str,
+    values: &vortex::array::ArrayRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> Vec<bool> {
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, false)]));
+    let expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("url", 0)),
+        Operator::Eq,
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(needle.to_owned())))),
+    ));
+    crate::fused::top_k_scan::evaluate_dict_values_with_top_k_filter_for_test(
+        expr, schema, values, exec_ctx,
+    )
+    .expect("top-k predicate evaluates")
+}
+
+/// Verifies that filling the hash-only deferred provenance table to
+/// [`MAX_FINGERPRINT_CACHE_ENTRIES`] retains every earlier deferred
+/// dictionary's provenance for Top-K predicate evaluation and expands
+/// overflow dictionaries instead of silently clearing the map or leaking raw
+/// front-coded bytes.
+///
+/// # Panics
+///
+/// Panics if earlier deferred provenance is lost, Top-K predicate evaluation
+/// returns wrong verdicts, or the overflow dictionary is not expanded.
+#[test]
+fn deferred_hash_only_front_coded_retains_provenance_at_capacity_and_evaluates_top_k_predicate() {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+
+    let file_cache = Arc::new(ImmutableFileCache::new(32 << 20, None));
+    let attempt = VortexAttemptContext::new();
+    attempt.bind_hash_only_cols([9_u32]);
+    let tenant = DataTenantId::new_v7();
+    let object = ObjectIdentity::from_path("warehouse/t/deferred_cap.vortex", None);
+
+    let cap = u32::try_from(MAX_FINGERPRINT_CACHE_ENTRIES).expect("u32 cap");
+    let slices_map: HashMap<_, _> = (0..=cap).map(|seg| ((object, seg), (9_u32, seg))).collect();
+    let dict_slices = Arc::new(RwLock::new(slices_map));
+    let fc = Arc::new(FrontCodedDictCache::new(
+        Arc::clone(&file_cache),
+        Arc::clone(&attempt),
+        Arc::clone(&dict_slices),
+    ));
+    let session = oracle_vortex_session().with_some(VortexFrontCodedCacheSession(Arc::clone(&fc)));
+    let mut exec_ctx = session.create_execution_ctx();
+
+    let first_id = SegmentIdentity {
+        tenant_id: tenant,
+        object,
+        segment_id: 0,
+    };
+    let first_raw = tagged_front_coded_utf8(
+        &["shared-prefix-alpha", "shared-prefix-beta"],
+        first_id,
+        &mut exec_ctx,
+    );
+    let first_deferred = fc
+        .decode_front_coded(first_raw, &mut exec_ctx)
+        .expect("defer first");
+
+    for seg in 1..cap {
+        let id = SegmentIdentity {
+            tenant_id: tenant,
+            object,
+            segment_id: seg,
+        };
+        assert!(
+            fc.record_hash_only_front_coded_key(
+                id,
+                crate::storage::file_cache::FlatDictKey::logical(tenant, object, 9, seg),
+            )
+            .expect("record within capacity"),
+            "entry {seg} within capacity must be admitted"
+        );
+    }
+
+    let overflow_raw = tagged_front_coded_utf8(
+        &["overflow-prefix-alpha", "overflow-prefix-beta"],
+        SegmentIdentity {
+            tenant_id: tenant,
+            object,
+            segment_id: cap,
+        },
+        &mut exec_ctx,
+    );
+    let overflow_decoded = fc
+        .decode_front_coded(overflow_raw, &mut exec_ctx)
+        .expect("overflow expands");
+    assert!(
+        DeferredFrontCoded::detect(&overflow_decoded, &exec_ctx).is_none(),
+        "overflow dictionary must be expanded rather than deferred untracked"
+    );
+    let overflow_vbv = overflow_decoded
+        .clone()
+        .execute::<VarBinViewArray>(&mut exec_ctx)
+        .expect("overflow vbv");
+    assert_eq!(overflow_vbv.bytes_at(0).as_slice(), b"overflow-prefix-alpha");
+    assert_eq!(overflow_vbv.bytes_at(1).as_slice(), b"overflow-prefix-beta");
+
+    assert!(
+        DeferredFrontCoded::detect(&first_deferred, &exec_ctx).is_some(),
+        "earlier deferred dictionary provenance must survive capacity overflow"
+    );
+    assert_eq!(
+        eval_top_k_url_eq("shared-prefix-beta", &first_deferred, &mut exec_ctx),
+        vec![false, true]
+    );
+    assert_eq!(
+        eval_top_k_url_eq("overflow-prefix-beta", &overflow_decoded, &mut exec_ctx),
+        vec![false, true]
+    );
+}
+
+/// Re-admits a raw Layer-1 [`UnwrappedSegment`] for `unwrapped_key` into
+/// `cache` and verifies residency.
+fn re_admit_test_unwrapped(cache: &ImmutableFileCache, unwrapped_key: UnwrappedSegmentKey) {
+    use vortex::buffer::ByteBuffer;
+    cache
+        .get_or_insert_unwrapped_segment(unwrapped_key, 64, || -> Result<_, ()> {
+            Ok(crate::storage::file_cache::UnwrappedSegment {
+                bytes: ByteBuffer::from(vec![0x77_u8; 64]),
+            })
+        })
+        .expect("admit unwrapped");
+    assert!(cache.contains_unwrapped_segment(&unwrapped_key));
+}
+
+/// Verifies both sync and async post-read `FlatDict` hits evict a re-admitted
+/// `UnwrappedSegment` for `fc`.
+async fn assert_sync_and_async_hit_evicts_unwrapped(
+    file_cache: &ImmutableFileCache,
+    unwrapped_key: UnwrappedSegmentKey,
+    fc: &FrontCodedDictCache,
+    raw_fc: &vortex::array::ArrayRef,
+    session: &vortex::session::VortexSession,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+    label: &str,
+) {
+    use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+
+    re_admit_test_unwrapped(file_cache, unwrapped_key);
+    let _ = fc
+        .decode_front_coded(raw_fc.clone(), exec_ctx)
+        .unwrap_or_else(|err| panic!("{label} sync: {err}"));
+    assert!(
+        !file_cache.contains_unwrapped_segment(&unwrapped_key),
+        "{label} sync must evict raced UnwrappedSegment"
+    );
+
+    re_admit_test_unwrapped(file_cache, unwrapped_key);
+    let _ = fc
+        .decode_front_coded_async(raw_fc.clone(), session)
+        .await
+        .unwrap_or_else(|err| panic!("{label} async: {err}"));
+    assert!(
+        !file_cache.contains_unwrapped_segment(&unwrapped_key),
+        "{label} async must evict raced UnwrappedSegment"
+    );
+}
+
+/// [`ObjectStore`] wrapper coordinating two concurrent production scans across
+/// their cold dictionary values segment fetch: both readers miss pre-read
+/// lookup and arrive at `both_past_pre_read`; reader 0 completes and admits
+/// `FlatDict`, then `release_second` lets reader 1 finish its storage read and
+/// re-admit the raced Layer-1 [`UnwrappedSegment`] through production
+/// `CachedSegments` before entering post-read reconciliation.
+#[derive(Debug)]
+struct RaceCoordinatingStore {
+    /// Underlying local object store.
+    inner: Arc<dyn object_store::ObjectStore>,
+    /// Byte range of the dictionary values segment to coordinate.
+    values_range: std::ops::Range<u64>,
+    /// Number of cold values segment reads observed.
+    values_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Two-party barrier proving both scans missed pre-read lookup concurrently.
+    both_past_pre_read: Arc<tokio::sync::Barrier>,
+    /// Signal fired after reader 0 admits `FlatDict` and evicts its `UnwrappedSegment`.
+    release_second: Arc<tokio::sync::Notify>,
+}
+
+impl RaceCoordinatingStore {
+    /// Returns whether `range` is an exact read of the tracked dictionary
+    /// values segment (excluding any footer tail `initial_read`).
+    fn is_values_segment_read(&self, range: &std::ops::Range<u64>) -> bool {
+        *range == self.values_range
+    }
+
+    /// Synchronizes the two racing values reads before issuing storage I/O.
+    async fn gate_values_read(&self) {
+        let seq = self
+            .values_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if seq < 2 {
+            self.both_past_pre_read.wait().await;
+            if seq == 1 {
+                self.release_second.notified().await;
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for RaceCoordinatingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LoggedStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for RaceCoordinatingStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if let Some(object_store::GetRange::Bounded(ref range)) = options.range
+            && self.is_values_segment_read(range)
+        {
+            self.gate_values_read().await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        if ranges.iter().any(|r| self.is_values_segment_read(r)) {
+            self.gate_values_read().await;
+        }
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+/// Builds a local warehouse wrapped in [`RaceCoordinatingStore`] for
+/// deterministic concurrent pre-read miss coordination.
+fn build_race_warehouse(
+    root: &std::path::Path,
+    oracle: &crate::resources::OracleResources,
+    values_range: std::ops::Range<u64>,
+    values_reads: Arc<std::sync::atomic::AtomicUsize>,
+    both_past_pre_read: Arc<tokio::sync::Barrier>,
+    release_second: Arc<tokio::sync::Notify>,
+) -> Arc<BifrostIcebergStorage> {
+    let managed_bytes = oracle
+        .snapshot()
+        .expect("snapshot")
+        .plan
+        .managed_memory_bytes as u64;
+    let policy = crate::storage::BifrostStoragePolicy::resolve(
+        crate::storage::BifrostStorageConfig::default(),
+        managed_bytes,
+        true,
+    )
+    .expect("policy");
+    let storage = BifrostStorage::new(
+        &wyrd_storage::BackendConfig::Local {
+            root: root.to_path_buf(),
+        },
+        policy,
+    )
+    .expect("storage")
+    .with_oracle_caches(&oracle.metadata())
+    .expect("oracle caches")
+    .with_objects_for_test(move |inner| {
+        Arc::new(RaceCoordinatingStore {
+            inner,
+            values_range,
+            values_reads,
+            both_past_pre_read,
+            release_second,
+        })
+    });
+    Arc::new(BifrostIcebergStorage::new(
+        Arc::new(storage),
+        &format!("file://{}", root.display()),
+    ))
+}
+
+/// Builds the 2-column `(url, pad)` race fixture batch and returns `(schema, urls, raw_vortex, url_values_seg_id, url_values_range)`.
+fn build_front_coded_race_fixture() -> (SchemaRef, Vec<String>, Bytes, u32, std::ops::Range<u64>) {
+    use arrow::array::StringArray;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use std::fmt::Write as _;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("url", DataType::Utf8, false),
+        Field::new("pad", DataType::Utf8, false),
+    ]));
+    let urls: Vec<String> = (0..65_536_usize)
+        .map(|i| {
+            format!(
+                "https://www.example.com/race/{:03}/entry-with-shared-prefix-{:04}",
+                i % 16,
+                i % 1_024
+            )
+        })
+        .collect();
+    // Trailing high-entropy dictionary column flushes after `url`'s dictionary
+    // values so `url`'s values segment lies > 64 KiB before EOF (strictly
+    // outside Vortex's footer tail `initial_read`).
+    let pad_dict: Vec<String> = (0..4_096_u64)
+        .map(|k| {
+            let mut s = String::with_capacity(64);
+            for w in 0..4_u64 {
+                let mut z = k
+                    .wrapping_mul(4)
+                    .wrapping_add(w)
+                    .wrapping_add(0x9E37_79B9_7F4A_7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let _ = write!(s, "{z:016x}");
+            }
+            s
+        })
+        .collect();
+    let pad: Vec<&str> = (0..65_536_usize)
+        .map(|i| pad_dict[i % pad_dict.len()].as_str())
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(urls.clone())),
+            Arc::new(StringArray::from(pad)),
+        ],
+    )
+    .expect("batch");
+    let raw_vortex = write_r3_two_layer_sealed(&batch, "front_coded_race");
+    let file_len = raw_vortex.len();
+    let values_extents = values_segment_extents(&raw_vortex);
+    assert!(
+        values_extents.len() >= 2,
+        "expected url and pad values segments"
+    );
+    let (values_seg_id, values_range) = values_extents[0].clone();
+    assert!(
+        (file_len as u64).saturating_sub(values_range.end) > 65_536,
+        "url values segment must lie outside Vortex's 64 KiB footer initial_read"
+    );
+    (schema, urls, raw_vortex, values_seg_id, values_range)
+}
+
+/// Verifies through real concurrent production Vortex scans coordinated at the
+/// storage/segment boundary that when two readers miss pre-read lookup
+/// simultaneously, reader A admits `FlatDict` (evicting its `UnwrappedSegment`)
+/// and reader B then finishes reading and re-admits the raw `UnwrappedSegment`,
+/// reader B's post-read hit reconciles and evicts the raced `UnwrappedSegment`.
+///
+/// # Panics
+///
+/// Panics if both readers do not race through cold segment fetch, results
+/// differ, or any raced `UnwrappedSegment` remains resident.
+#[tokio::test]
+async fn concurrent_post_read_flat_dict_hit_evicts_raced_unwrapped_segment() {
+    use object_store::ObjectStoreExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (schema, urls, raw_vortex, values_seg_id, values_range) = build_front_coded_race_fixture();
+    let file_len = raw_vortex.len();
+
+    let values_reads = Arc::new(AtomicUsize::new(0));
+    let both_past_pre_read = Arc::new(tokio::sync::Barrier::new(2));
+    let release_second = Arc::new(tokio::sync::Notify::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let oracle = crate::resources::OracleResources::for_test();
+    let warehouse = build_race_warehouse(
+        dir.path(),
+        &oracle,
+        values_range,
+        Arc::clone(&values_reads),
+        Arc::clone(&both_past_pre_read),
+        Arc::clone(&release_second),
+    );
+
+    let rel_path = "warehouse/t/front_coded_race.vortex";
+    let obj_path = Path::from(rel_path);
+    warehouse
+        .storage()
+        .objects()
+        .put(&obj_path, raw_vortex.into())
+        .await
+        .expect("put vortex object");
+    warehouse.storage().clear_data_cache_for_test();
+    opened_vortex_file_cache().invalidate_and_sync(&obj_path, *FIXTURE_TENANT);
+
+    let file_cache = warehouse
+        .storage()
+        .immutable_file_cache()
+        .expect("immutable_file_cache")
+        .clone();
+    let object = ObjectIdentity::from_path(rel_path, None);
+    let expected_dict_key =
+        crate::storage::file_cache::FlatDictKey::logical(*FIXTURE_TENANT, object, 0, 0);
+    let unwrapped_key = UnwrappedSegmentKey {
+        tenant_id: *FIXTURE_TENANT,
+        object,
+        segment_id: values_seg_id,
+    };
+
+    let mut task_a = tokio::spawn({
+        let (wh, sch, p, n) = (
+            Arc::clone(&warehouse),
+            Arc::clone(&schema),
+            obj_path.clone(),
+            urls.len(),
+        );
+        async move { scan_first_utf8_col(&wh, &sch, &p, file_len, n).await }
+    });
+    let mut task_b = tokio::spawn({
+        let (wh, sch, p, n) = (warehouse, schema, obj_path, urls.len());
+        async move { scan_first_utf8_col(&wh, &sch, &p, file_len, n).await }
+    });
+
+    let url_evictions = || {
+        file_cache
+            .removed_unwrapped_keys_for_test()
+            .into_iter()
+            .filter(|k| *k == unwrapped_key)
+            .count()
+    };
+
+    let assert_first_done = || {
+        assert!(file_cache.get_flat_dict_any(&expected_dict_key).is_some());
+        assert!(!file_cache.contains_unwrapped_segment(&unwrapped_key));
+        assert_eq!(
+            url_evictions(),
+            1,
+            "first scan must positively admit and evict exact url values UnwrappedSegment"
+        );
+        release_second.notify_one();
+    };
+
+    let (out_first, out_second) = tokio::select! {
+        res = &mut task_a => {
+            assert_first_done();
+            (res.expect("scan a"), task_b.await.expect("scan b"))
+        }
+        res = &mut task_b => {
+            assert_first_done();
+            (res.expect("scan b"), task_a.await.expect("scan a"))
+        }
+    };
+    assert_eq!(out_first, urls);
+    assert_eq!(out_second, urls);
+    assert_eq!(
+        values_reads.load(Ordering::SeqCst),
+        2,
+        "both concurrent scans must miss pre-read lookup and enter storage read"
+    );
+    assert!(file_cache.get_flat_dict_any(&expected_dict_key).is_some());
+    assert!(
+        !file_cache.contains_unwrapped_segment(&unwrapped_key),
+        "raced UnwrappedSegment must be evicted by post-read reconciliation"
+    );
+    assert_eq!(
+        url_evictions(),
+        2,
+        "second racing scan must positively re-admit and evict exact url values UnwrappedSegment"
+    );
+}
+
+/// Verifies post-read `FlatDict` hit reconciliation evicts any raced
+/// `UnwrappedSegment` across all eight sync/async decode modes (expanded,
+/// length-only, hash-only, and emptiness-only).
+///
+/// # Panics
+///
+/// Panics if any decode mode leaves a raced `UnwrappedSegment` resident.
+#[tokio::test]
+async fn post_read_flat_dict_hit_reconciles_all_decode_modes() {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+
+    let session = oracle_vortex_session();
+    let mut exec_ctx = session.create_execution_ctx();
+    let file_cache = Arc::new(ImmutableFileCache::new(16 << 20, None));
+    let tenant = DataTenantId::new_v7();
+    let object = ObjectIdentity::from_path("warehouse/t/race_modes.vortex", None);
+    let identity = SegmentIdentity {
+        tenant_id: tenant,
+        object,
+        segment_id: 7,
+    };
+    let unwrapped_key = UnwrappedSegmentKey {
+        tenant_id: tenant,
+        object,
+        segment_id: 7,
+    };
+    let dict_slices = Arc::new(RwLock::new(HashMap::from([((object, 7), (3_u32, 0_u32))])));
+    let raw_fc = tagged_front_coded_utf8(&["race-a", "race-b"], identity, &mut exec_ctx);
+
+    let fc_seed = FrontCodedDictCache::new(
+        Arc::clone(&file_cache),
+        VortexAttemptContext::new(),
+        Arc::clone(&dict_slices),
+    );
+    let _ = fc_seed
+        .decode_front_coded(raw_fc.clone(), &mut exec_ctx)
+        .expect("seed flat dict");
+
+    let len_attempt = VortexAttemptContext::new();
+    len_attempt.bind_length_only_cols([(3_u32, FrontCodedLengthDemand::ByteLengthsAndEmptiness)]);
+    let hash_attempt = VortexAttemptContext::new();
+    hash_attempt.bind_hash_only_cols([3_u32]);
+    let emp_attempt = VortexAttemptContext::new();
+    emp_attempt.bind_hash_only_emptiness_cols([3_u32]);
+
+    for (label, attempt) in [
+        ("expanded", VortexAttemptContext::new()),
+        ("length-only", len_attempt),
+        ("hash-only", hash_attempt),
+        ("emptiness-only", emp_attempt),
+    ] {
+        let fc =
+            FrontCodedDictCache::new(Arc::clone(&file_cache), attempt, Arc::clone(&dict_slices));
+        assert_sync_and_async_hit_evicts_unwrapped(
+            &file_cache,
+            unwrapped_key,
+            &fc,
+            &raw_fc,
+            &session,
+            &mut exec_ctx,
+            label,
+        )
+        .await;
+    }
 }

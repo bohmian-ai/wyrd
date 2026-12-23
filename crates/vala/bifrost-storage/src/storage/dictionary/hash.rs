@@ -14,9 +14,6 @@ pub const BYTE_HASHER_SEED: u64 = 0x517c_c1b7_2722_0a95;
 /// 64 bits of the keyed `Fp128` SQL `NULL` sentinel).
 pub const STR_NULL_HASH: u64 = 0x243f_6a88_85a3_08d3;
 
-/// Fixed high 64 bits of the keyed `Fp128` SQL `NULL` sentinel.
-pub const STR_NULL_FP_HI: u64 = 0x1319_8a2e_0370_7344;
-
 /// Mixes a 64-bit integer key hash into a well-distributed 64-bit hash.
 #[inline]
 #[must_use]

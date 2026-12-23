@@ -28,11 +28,13 @@ use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::{LayoutChildType, LayoutRef};
 
 use super::VortexFormatError;
-use super::bloom::{WyrdBloom, WyrdBloomV1};
-use super::col_stats::{
-    ColumnSketchSummary, KEY_COL_STATS, MergedColumnSketch, decode_column_stats,
-    merge_column_sketches,
+use super::bloom::{WyrdAutoBloom, WyrdBloom};
+use super::col_stats::{ColumnSketchSummary, MergedColumnSketch, merge_column_sketches};
+use super::hll::{
+    ColumnStatsDirEntry, FieldHllDecodeOutcome, KEY_COL_STATS_DIR, decode_stats_dir_v2,
+    merge_decoded_field_hlls, try_decode_field_hll_segment,
 };
+pub use super::hll::{OptionalSegmentUnavailable, is_optional_segment_unavailable};
 use super::variant::{VariantBytes, WyrdVariant};
 
 /// Value of `stat` the footer records at `path`, if any, and whether it is
@@ -283,7 +285,7 @@ pub fn field_names(path: &FieldPath) -> Vec<&str> {
 /// without an exact uncompressed size is left out. File statistics hold
 /// nothing for a Variant, at any depth, so its column total comes from the
 /// [`VariantBytes`] its `wyrd.variant.v1` layout records instead.
-fn leaf_sizes(footer: &Footer) -> Vec<(Vec<&str>, u64)> {
+pub(crate) fn leaf_sizes(footer: &Footer) -> Vec<(Vec<&str>, u64)> {
     let mut sizes: Vec<(Vec<&str>, u64)> = variant_bytes(footer)
         .into_iter()
         .map(|(column, bytes)| (vec![column], bytes.total))
@@ -380,13 +382,12 @@ pub fn variant_column_bytes(footer: &Footer, column: &str) -> Option<u64> {
     (bytes != VariantBytes::default()).then_some(bytes.total)
 }
 
-/// The top-level columns whose layout carries a `wyrd.bloom.v2` or `wyrd.bloom.v1` layout, the
+/// The top-level columns whose layout carries a `wyrd.bloom.v2` layout, the
 /// physical trace of the Bloom policy the object was written under.
 #[must_use]
 pub fn bloom_columns(footer: &Footer) -> std::collections::BTreeSet<String> {
     fn carries_bloom(layout: &LayoutRef) -> bool {
         layout.as_opt::<WyrdBloom>().is_some()
-            || layout.as_opt::<WyrdBloomV1>().is_some()
             || layout
                 .children()
                 .into_iter()
@@ -408,26 +409,44 @@ pub fn bloom_columns(footer: &Footer) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// Total Bloom filter bytes the footer's `wyrd.bloom.v2` and `wyrd.bloom.v1` layouts record.
+/// The top-level columns whose layout carries an automatic
+/// `wyrd.auto_bloom.v1` layout (kept strictly distinct from declared
+/// [`bloom_columns`] policy coverage).
+#[must_use]
+pub fn auto_bloom_columns(footer: &Footer) -> std::collections::BTreeSet<String> {
+    fn carries_auto_bloom(layout: &LayoutRef) -> bool {
+        layout.as_opt::<WyrdAutoBloom>().is_some()
+            || layout
+                .children()
+                .into_iter()
+                .flatten()
+                .any(|child| carries_auto_bloom(&child))
+    }
+    let Ok(children) = footer.layout().children() else {
+        return std::collections::BTreeSet::new();
+    };
+    footer
+        .dtype()
+        .as_struct_fields_opt()
+        .map(|fields| fields.names().iter().collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .zip(children)
+        .filter(|(_, child)| carries_auto_bloom(child))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// Total Bloom filter bytes the footer's `wyrd.bloom.v2` layouts record.
 #[must_use]
 pub fn bloom_bytes(footer: &Footer) -> u64 {
     fn sum(layout: &LayoutRef) -> u64 {
-        let own_v2: u64 = layout
+        let own: u64 = layout
             .as_opt::<WyrdBloom>()
             .and_then(|bloom| Option::as_ref(bloom))
             .map_or(0, |data| {
                 u64::try_from(data.packed_segment_length()).unwrap_or(u64::MAX)
             });
-        let own_v1: u64 = layout
-            .as_opt::<WyrdBloomV1>()
-            .and_then(|bloom| Option::as_ref(bloom))
-            .map_or(0, |data| {
-                data.zones()
-                    .iter()
-                    .map(|zone| u64::try_from(zone.bitset_length).unwrap_or(u64::MAX))
-                    .sum()
-            });
-        let own = own_v2.saturating_add(own_v1);
         let children: u64 = layout
             .children()
             .into_iter()
@@ -559,8 +578,7 @@ pub struct VortexFileSizingSummary {
     /// Whether `columns` carries per-column compressed sizes from the root
     /// struct layout (`false` falls back to `total_segment_bytes`).
     has_per_column_compressed: bool,
-    /// Top-level column names carrying a `wyrd.bloom.v2` or `wyrd.bloom.v1`
-    /// layout.
+    /// Top-level column names carrying a `wyrd.bloom.v2` layout.
     bloom_columns: Box<[Arc<str>]>,
     /// Top-level column names carrying a `wyrd.variant.v1` layout.
     variant_columns: Box<[Arc<str>]>,
@@ -617,7 +635,7 @@ impl VortexFileSizingSummary {
                         break;
                     };
                     if node.as_opt::<WyrdBloom>().is_some()
-                        || node.as_opt::<WyrdBloomV1>().is_some()
+                        || node.as_opt::<WyrdAutoBloom>().is_some()
                     {
                         has_bloom = true;
                     }
@@ -1024,49 +1042,195 @@ fn exact_column_statistics(field: &Field, files: &[(&Footer, &Schema)]) -> Colum
     col_stats
 }
 
-/// Reads and decodes the `wyrd.col_stats.v1` per-column NDV and heavy-hitter
-/// distribution summary from `file`'s metadata segments, if present and valid.
+/// Reads and validates the eagerly-loaded [`KEY_COL_STATS_DIR`] (`WCD2`)
+/// directory entries from `file`, distinguishing an absent/unloaded metadata
+/// segment (`Ok(None)`) from corrupt `WCD2` bytes or footer row-count
+/// mismatches (`Err`).
 ///
-/// Validates that every decoded entry's `total_rows` matches
-/// `file.footer().row_count()`, returning `None` on older files written without
-/// `KEY_COL_STATS`, when metadata was not loaded on open, or when validation
-/// fails.
-#[must_use]
-pub fn read_column_distribution_stats(file: &VortexFile) -> Option<Vec<ColumnSketchSummary>> {
-    let segment = file.metadata_segment(KEY_COL_STATS)?;
-    let expected_rows = file.footer().row_count();
-    let summaries = decode_column_stats(segment.as_slice())?;
-    summaries
-        .iter()
-        .all(|col| col.total_rows == expected_rows)
-        .then_some(summaries)
-}
-
-/// Decodes a file's sealed `KEY_SCHEMA` segment if present, returning `Err(())`
-/// when a `KEY_SCHEMA` segment exists but fails flatbuffer decoding.
-fn optional_sealed_schema(file: &VortexFile) -> Result<Option<Schema>, ()> {
-    let Some(segment) = file.metadata_segment(super::seal::KEY_SCHEMA) else {
+/// # Errors
+///
+/// Returns [`super::VortexFormatError::Vortex`] when `KEY_COL_STATS_DIR` is
+/// present on `file` but fails `WCD2` decoding or carries an entry whose
+/// `total_rows` disagrees with `file.footer().row_count()`.
+pub fn try_read_column_stats_dir(
+    file: &VortexFile,
+) -> Result<Option<Vec<ColumnStatsDirEntry>>, super::VortexFormatError> {
+    let Some(segment) = file.metadata_segment(KEY_COL_STATS_DIR) else {
         return Ok(None);
     };
-    arrow::ipc::convert::try_schema_from_flatbuffer_bytes(segment.as_slice())
+    let expected_rows = file.footer().row_count();
+    let entries = decode_stats_dir_v2(segment.as_slice()).ok_or_else(|| {
+        super::VortexFormatError::Vortex(vortex::error::vortex_err!(
+            "malformed wyrd.col_stats_dir.v2 metadata segment"
+        ))
+    })?;
+    if !entries
+        .iter()
+        .all(|entry| entry.summary.total_rows == expected_rows)
+    {
+        return Err(super::VortexFormatError::Vortex(
+            vortex::error::vortex_err!(
+                "wyrd.col_stats_dir.v2 total_rows mismatch against footer row_count ({expected_rows})"
+            ),
+        ));
+    }
+    Ok(Some(entries))
+}
+
+/// Reads the eagerly-loaded [`KEY_COL_STATS_DIR`] (`WCD2`) directory entries
+/// from `file`, validating that every entry's `total_rows` matches the footer.
+#[must_use]
+pub fn read_column_stats_dir(file: &VortexFile) -> Option<Vec<ColumnStatsDirEntry>> {
+    try_read_column_stats_dir(file).ok().flatten()
+}
+
+#[must_use]
+pub fn read_column_distribution_stats(file: &VortexFile) -> Option<Vec<ColumnSketchSummary>> {
+    read_column_stats_dir(file).map(|entries| entries.into_iter().map(|e| e.summary).collect())
+}
+
+/// Demanded per-column NDV merge across `files` that fetches ONLY `column_name`'s
+/// independent `wyrd.ndv.v1` HLL-10 register segment from each non-empty file
+/// (issuing zero reads for unrelated columns) and unions compatible dense HLL-10
+/// registers by register-wise maximum.
+///
+/// Propagates underlying storage read errors instead of silently suppressing
+/// them. Falls back to [`merge_column_sketches`] only when an optional `WHL2`
+/// register segment is absent, corrupt, or has an incompatible identity across
+/// files. Returns `Ok(None)` if `column_name` is missing from any non-empty
+/// file or fails schema compatibility.
+///
+/// # Errors
+///
+/// Returns [`VortexFormatError::Vortex`] if a storage read for `column_name`'s
+/// `wyrd.ndv.v1` segment fails.
+/// Decodes the sealed Arrow schema metadata segment from `file`, returning
+/// `Ok(None)` if unloaded and `Err` if present but malformed.
+fn try_read_sealed_schema(file: &VortexFile) -> Result<Option<Schema>, super::VortexFormatError> {
+    let Some(schema_seg) = file.metadata_segment(super::seal::KEY_SCHEMA) else {
+        return Ok(None);
+    };
+    arrow::ipc::convert::try_schema_from_flatbuffer_bytes(schema_seg.as_slice())
         .map(Some)
-        .map_err(|_| ())
+        .map_err(|err| {
+            super::VortexFormatError::Vortex(vortex::error::vortex_err!(
+                "malformed wyrd.schema.v1 metadata segment: {err}"
+            ))
+        })
+}
+
+pub async fn merged_column_ndv_from_hll(
+    files: &[&VortexFile],
+    column_name: &str,
+) -> Result<Option<MergedColumnSketch>, super::VortexFormatError> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut summaries = Vec::new();
+    let mut decoded_hlls = Vec::new();
+    let mut complete_hll = true;
+    let mut reference: HashMap<String, (Field, Option<vortex::dtype::DType>)> = HashMap::new();
+
+    for file in files {
+        if file.footer().row_count() == 0 {
+            continue;
+        }
+        let Some(sealed_schema) = try_read_sealed_schema(file)? else {
+            return Ok(None);
+        };
+        let footer_dtype = file.footer().dtype();
+
+        let Some(dir_entries) = try_read_column_stats_dir(file)? else {
+            return Ok(None);
+        };
+        let Some(entry) = dir_entries
+            .into_iter()
+            .find(|e| e.summary.name == column_name)
+        else {
+            return Ok(None);
+        };
+        if !column_matches_reference(&entry.summary, &sealed_schema, footer_dtype, &mut reference) {
+            return Ok(None);
+        }
+        if entry.summary.non_null_rows > 0 {
+            match super::ndv::try_find_column_ndv_data(file.footer(), column_name)
+                .map_err(super::VortexFormatError::Vortex)?
+            {
+                None | Some(super::ndv::WyrdNdvLayoutState::Incompatible) => {
+                    complete_hll = false;
+                }
+                Some(super::ndv::WyrdNdvLayoutState::Malformed(reason)) => {
+                    return Err(super::VortexFormatError::Vortex(
+                        vortex::error::vortex_err!(
+                            "malformed wyrd.ndv.v1 layout metadata for column {column_name}: {reason}"
+                        ),
+                    ));
+                }
+                Some(super::ndv::WyrdNdvLayoutState::Valid(ndv_data)) => {
+                    if ndv_data.identity() != &entry.identity
+                        || ndv_data.non_null_rows() != entry.summary.non_null_rows
+                        || ndv_data.total_rows() != entry.summary.total_rows
+                    {
+                        return Err(super::VortexFormatError::Vortex(
+                            vortex::error::vortex_err!(
+                                "wyrd.ndv.v1 directory metadata mismatch for column {column_name}"
+                            ),
+                        ));
+                    }
+                    match file.segment_source().request(ndv_data.segment()).await {
+                        Ok(raw) => match try_decode_field_hll_segment(
+                            raw.to_host_sync().as_slice(),
+                            ndv_data.zstd_uncompressed_len(),
+                        )? {
+                            FieldHllDecodeOutcome::Decoded(decoded)
+                                if decoded.identity == entry.identity
+                                    && decoded.non_null_rows == entry.summary.non_null_rows
+                                    && decoded.total_rows == entry.summary.total_rows =>
+                            {
+                                decoded_hlls.push(*decoded);
+                            }
+                            FieldHllDecodeOutcome::Decoded(_) => {
+                                return Err(super::VortexFormatError::Vortex(
+                                    vortex::error::vortex_err!(
+                                        "WHL2 HLL payload metadata mismatch for column {column_name}"
+                                    ),
+                                ));
+                            }
+                            FieldHllDecodeOutcome::Incompatible => complete_hll = false,
+                        },
+                        Err(err) if is_optional_segment_unavailable(&err) => complete_hll = false,
+                        Err(err) => return Err(super::VortexFormatError::Vortex(err)),
+                    }
+                }
+            }
+        }
+        summaries.push(entry.summary);
+    }
+
+    let Some(mut merged) = merge_column_sketches(&summaries) else {
+        return Ok(None);
+    };
+    if complete_hll
+        && !decoded_hlls.is_empty()
+        && let Some(union_hll) = merge_decoded_field_hlls(&decoded_hlls)
+    {
+        // Use the exact compatible HLL-10 register union estimate directly,
+        // bounded solely by the mathematical non-null population domain.
+        merged.summary.ndv = union_hll.estimate().clamp(1, merged.summary.non_null_rows);
+    }
+    Ok(Some(merged))
 }
 
 /// Checks whether `summary` matches the reference schema field and Vortex dtype
 /// established by earlier non-empty files in [`merged_column_distribution_stats`].
 fn column_matches_reference(
     summary: &ColumnSketchSummary,
-    sealed_schema: Option<&Schema>,
+    sealed_schema: &Schema,
     footer_dtype: &vortex::dtype::DType,
-    reference: &mut HashMap<String, (Option<Field>, Option<vortex::dtype::DType>)>,
+    reference: &mut HashMap<String, (Field, Option<vortex::dtype::DType>)>,
 ) -> bool {
-    let cur_field = match sealed_schema {
-        Some(schema) => match schema.field_with_name(&summary.name) {
-            Ok(field) => Some(field.clone()),
-            Err(_) => return false,
-        },
-        None => None,
+    let Ok(cur_field) = sealed_schema.field_with_name(&summary.name) else {
+        return false;
     };
     let cur_dtype = footer_dtype
         .as_struct_fields_opt()
@@ -1074,26 +1238,23 @@ fn column_matches_reference(
 
     match reference.get(&summary.name) {
         None => {
-            reference.insert(summary.name.clone(), (cur_field, cur_dtype));
+            reference.insert(summary.name.clone(), (cur_field.clone(), cur_dtype));
             true
         }
         Some((ref_field, ref_dtype)) => {
-            let schema_ok = matches!(
-                (ref_field, &cur_field),
-                (Some(a), Some(b)) if storage_field_matches_exact(a, b)
-            );
-            let dtype_ok = matches!((ref_dtype, &cur_dtype), (Some(a), Some(b)) if a == b);
-            schema_ok && dtype_ok
+            ref_dtype.is_some()
+                && *ref_dtype == cur_dtype
+                && storage_field_matches_exact(ref_field, cur_field)
         }
     }
 }
 
-/// Reads and merges `wyrd.col_stats.v1` distribution summaries across `files`
+/// Reads and merges `wyrd.col_stats_dir.v2` distribution summaries across `files`
 /// for every schema-compatible column present across all non-empty files.
 ///
 /// Empty files (`row_count() == 0`) are skipped. Returns `None` if `files` is
-/// empty or any non-empty file lacks valid `KEY_COL_STATS` or carries a
-/// malformed `KEY_SCHEMA`. Columns whose `PARQUET:field_id` or type diverge
+/// empty or any non-empty file's `KEY_COL_STATS_DIR` or `KEY_SCHEMA` is unloaded
+/// or malformed. Columns whose `PARQUET:field_id` or type diverge
 /// across files are excluded from the merged map.
 #[must_use]
 pub fn merged_column_distribution_stats(
@@ -1104,8 +1265,7 @@ pub fn merged_column_distribution_stats(
     }
     let mut non_empty_files = 0_usize;
     let mut per_column: HashMap<String, Vec<ColumnSketchSummary>> = HashMap::new();
-    let mut reference: HashMap<String, (Option<Field>, Option<vortex::dtype::DType>)> =
-        HashMap::new();
+    let mut reference: HashMap<String, (Field, Option<vortex::dtype::DType>)> = HashMap::new();
     let mut incompatible: HashSet<String> = HashSet::new();
 
     for file in files {
@@ -1114,18 +1274,16 @@ pub fn merged_column_distribution_stats(
         }
         non_empty_files += 1;
         let summaries = read_column_distribution_stats(file)?;
-        let sealed_schema = optional_sealed_schema(file).ok()?;
+        let sealed_schema = arrow::ipc::convert::try_schema_from_flatbuffer_bytes(
+            file.metadata_segment(super::seal::KEY_SCHEMA)?.as_slice(),
+        )
+        .ok()?;
         let footer_dtype = file.footer().dtype();
         for summary in summaries {
             if incompatible.contains(&summary.name) {
                 continue;
             }
-            if !column_matches_reference(
-                &summary,
-                sealed_schema.as_ref(),
-                footer_dtype,
-                &mut reference,
-            ) {
+            if !column_matches_reference(&summary, &sealed_schema, footer_dtype, &mut reference) {
                 incompatible.insert(summary.name.clone());
                 per_column.remove(&summary.name);
                 continue;
@@ -1148,15 +1306,16 @@ pub fn merged_column_distribution_stats(
 }
 
 /// Populates `col_stats.distinct_count = DfPrecision::Inexact(ndv)` on `stats`
-/// when every non-empty file in `files` carries a schema-compatible field and
-/// valid `KEY_COL_STATS` for that column.
-pub fn populate_distinct_counts(
+/// and collects `(column_name, top_q16)` heavy-hitter shares in a single pass
+/// over `KEY_COL_STATS_DIR` (`wyrd.col_stats_dir.v2`) for every column in `schema`
+/// whose non-empty files carry a schema-compatible field and valid sketch.
+fn populate_distinct_counts_and_top_q16(
     stats: &mut DfStatistics,
     schema: &Schema,
     files: &[(&VortexFile, &Schema)],
-) {
+) -> Vec<(String, u16)> {
     if files.is_empty() || stats.column_statistics.len() != schema.fields().len() {
-        return;
+        return Vec::new();
     }
     let decoded: Vec<(u64, &Schema, Option<Vec<ColumnSketchSummary>>)> = files
         .iter()
@@ -1168,20 +1327,25 @@ pub fn populate_distinct_counts(
             )
         })
         .collect();
+    let mut top_q16 = Vec::new();
     for (field, col_stats) in schema.fields().iter().zip(&mut stats.column_statistics) {
-        if let Some(ndv) = merged_field_ndv(field, &decoded) {
+        if let Some((ndv, maybe_top_q16)) = merged_field_ndv_and_top_q16(field, &decoded) {
             col_stats.distinct_count = DfPrecision::Inexact(ndv);
+            if let Some(share) = maybe_top_q16 {
+                top_q16.push((field.name().clone(), share));
+            }
         }
     }
+    top_q16
 }
 
-/// Computes the merged `ndv` for `field` across `decoded` files, skipping empty
-/// files and returning `None` if any non-empty file fails schema matching or
-/// lacks `KEY_COL_STATS`.
-fn merged_field_ndv(
+/// Computes `(merged_ndv, merged_top_q16)` for `field` across `decoded` files
+/// in one pass, skipping empty files and returning `None` if any non-empty file
+/// fails schema matching or lacks usable `KEY_COL_STATS_DIR`.
+fn merged_field_ndv_and_top_q16(
     field: &Field,
     decoded: &[(u64, &Schema, Option<Vec<ColumnSketchSummary>>)],
-) -> Option<usize> {
+) -> Option<(usize, Option<u16>)> {
     let mut col_sketches = Vec::new();
     let mut all_empty = true;
     for (rows, storage_schema, maybe_sketches) in decoded {
@@ -1207,28 +1371,121 @@ fn merged_field_ndv(
                         .as_ref()
                         .is_some_and(|s| s.iter().any(|c| c.name == *field.name()))
             });
-        return every_empty_has_field.then_some(0);
+        return every_empty_has_field.then_some((0, None));
     }
     let merged = merge_column_sketches(&col_sketches)?;
-    Some(usize::try_from(merged.summary.ndv).unwrap_or(usize::MAX))
+    Some((
+        usize::try_from(merged.summary.ndv).unwrap_or(usize::MAX),
+        Some(merged.summary.top_q16),
+    ))
 }
 
-/// Aggregates verified `DataFusion` [`DfStatistics`] across already
-/// tenant-validated immutable Vortex `(VortexFile, storage_schema)` pairs for
-/// `schema`, including `DfPrecision::Inexact(ndv)` in `distinct_count` when
-/// `KEY_COL_STATS` (`wyrd.col_stats.v1`) is present on every file.
+/// Aggregates verified `DataFusion` [`DfStatistics`] and per-column heavy-hitter
+/// `top_q16` shares across already tenant-validated immutable Vortex
+/// `(VortexFile, storage_schema)` pairs for `schema` in a single
+/// `KEY_COL_STATS_DIR` (`WCD2`) decode pass.
 #[must_use]
-pub fn exact_vortex_statistics_from_files(
+pub fn exact_vortex_statistics_and_top_q16_from_files(
     schema: &Schema,
     files: &[(&VortexFile, &Schema)],
-) -> Option<DfStatistics> {
+) -> Option<(DfStatistics, Vec<(String, u16)>)> {
     let footers: Vec<(&Footer, &Schema)> = files
         .iter()
         .map(|(file, storage)| (file.footer(), *storage))
         .collect();
     let mut stats = exact_vortex_statistics(schema, &footers)?;
-    populate_distinct_counts(&mut stats, schema, files);
-    Some(stats)
+    let top_q16 = populate_distinct_counts_and_top_q16(&mut stats, schema, files);
+    Some((stats, top_q16))
+}
+
+/// Controls which projected columns request multi-file `wyrd.ndv.v1` HLL-10
+/// register unions during [`exact_vortex_statistics_and_top_q16_from_files_with_demand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HllUnionDemand<'a> {
+    /// Extrema-only / footer-only planning: issue zero HLL segment lookups and
+    /// rely solely on in-footer exact min/max/null counts and WCD2 summaries.
+    None,
+    /// Request HLL register unions for all projected fields on multi-file scans.
+    AllProjected,
+    /// Request HLL register unions only for the explicitly named columns.
+    Columns(&'a [&'a str]),
+}
+
+/// Demand-scoped counterpart of [`exact_vortex_statistics_and_top_q16_from_files`]
+/// that unions compatible per-field dense HLL-10 (`wyrd.ndv.v1`) register
+/// segments only for columns matched by `demand` on multi-file scans
+/// (`files.len() > 1`), issuing zero HLL reads when `demand` is
+/// [`HllUnionDemand::None`] or for single-file scans.
+///
+/// # Errors
+///
+/// Returns [`VortexFormatError::Vortex`] if a demanded column carries malformed
+/// `wyrd.ndv.v1` metadata, a WCD2/NDV metadata mismatch, corrupt `WHL2` bytes,
+/// or a non-optional segment read failure.
+pub async fn exact_vortex_statistics_and_top_q16_from_files_with_demand(
+    schema: &Schema,
+    files: &[(&VortexFile, &Schema)],
+    demand: HllUnionDemand<'_>,
+) -> Result<Option<(DfStatistics, Vec<(String, u16)>)>, super::VortexFormatError> {
+    // Distinguish absent metadata (`Ok(None)`) from corrupt/mismatched loaded
+    // `WCD2` metadata (`Err`) before folding footer statistics.
+    for (file, _) in files {
+        let _ = try_read_column_stats_dir(file)?;
+    }
+    let Some((mut stats, top_q16)) = exact_vortex_statistics_and_top_q16_from_files(schema, files)
+    else {
+        return Ok(None);
+    };
+    if files.len() > 1 && !schema.fields().is_empty() && !matches!(demand, HllUnionDemand::None) {
+        let vfiles: Vec<&VortexFile> = files.iter().map(|(f, _)| *f).collect();
+        for (field, col_stats) in schema.fields().iter().zip(&mut stats.column_statistics) {
+            let wants_hll = match demand {
+                HllUnionDemand::None => false,
+                HllUnionDemand::AllProjected => true,
+                HllUnionDemand::Columns(names) => names.contains(&field.name().as_str()),
+            };
+            if !wants_hll {
+                continue;
+            }
+            if let Some(merged) = merged_column_ndv_from_hll(&vfiles, field.name()).await? {
+                col_stats.distinct_count =
+                    DfPrecision::Inexact(usize::try_from(merged.summary.ndv).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    Ok(Some((stats, top_q16)))
+}
+
+/// Async counterpart of [`exact_vortex_statistics_and_top_q16_from_files`] that
+/// additionally unions compatible per-field dense HLL-10 (`wyrd.ndv.v1`)
+/// register segments for projected fields across multi-file scans (`files.len() > 1`),
+/// issuing zero HLL reads for unprojected columns or single-file scans.
+///
+/// # Errors
+///
+/// Returns [`VortexFormatError::Vortex`] if a demanded HLL segment read fails.
+pub async fn exact_vortex_statistics_and_top_q16_from_files_async(
+    schema: &Schema,
+    files: &[(&VortexFile, &Schema)],
+) -> Result<Option<(DfStatistics, Vec<(String, u16)>)>, super::VortexFormatError> {
+    exact_vortex_statistics_and_top_q16_from_files_with_demand(
+        schema,
+        files,
+        HllUnionDemand::AllProjected,
+    )
+    .await
+}
+
+/// Aggregates verified `DataFusion` [`DfStatistics`] across already
+/// tenant-validated immutable Vortex `(VortexFile, storage_schema)` pairs for
+/// `schema`, including `DfPrecision::Inexact(ndv)` in `distinct_count` when
+/// `KEY_COL_STATS_DIR` (`wyrd.col_stats_dir.v2`) is loaded and valid on every file.
+#[must_use]
+pub fn exact_vortex_statistics_from_files(
+    schema: &Schema,
+    files: &[(&VortexFile, &Schema)],
+) -> Option<DfStatistics> {
+    exact_vortex_statistics_and_top_q16_from_files(schema, files).map(|(stats, _)| stats)
 }
 
 /// One contiguous `Zoned` leaf span discovered during canonical layout
@@ -2234,127 +2491,5 @@ mod tests {
         .into_layout();
         assert_eq!(super::count_zoned_spans(&mixed_chunked), None);
         assert!(!super::visit_zoned_spans(&mixed_chunked, |_| true));
-    }
-
-    #[test]
-    fn col_stats_round_trip_populates_ndv_and_skew_in_evidence() {
-        use arrow::array::Int64Array;
-        use datafusion::common::stats::Precision as DfPrecision;
-
-        let schema = Arc::new(Schema::new(vec![
-            field_with_id("id", DataType::Int64, false, 1),
-            field_with_id("phrase", DataType::Utf8, true, 2),
-        ]));
-        let n = 50_000_i64;
-        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..n));
-        let phrases: ArrayRef = Arc::new(StringArray::from_iter_values((0..n).map(|i| {
-            if i < 42_500 {
-                String::new()
-            } else {
-                format!("q-{i}")
-            }
-        })));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, phrases]).expect("batch");
-        let file = open(write_sealed(&batch, &[], DataTenantId::new_v7()));
-
-        let sketches = super::read_column_distribution_stats(&file).expect("col_stats present");
-        assert_eq!(sketches.len(), 2);
-        let id_err = (sketches[0].ndv as f64 - 50_000.0).abs() / 50_000.0;
-        assert!(id_err <= 0.05, "id ndv {} outside 5%", sketches[0].ndv);
-        assert!(sketches[0].top_q16 <= 16);
-        assert!((55_000..=56_000).contains(&sketches[1].top_q16));
-
-        let stats = super::exact_vortex_statistics_from_files(&schema, &[(&file, &schema)])
-            .expect("exact_vortex_statistics_from_files");
-        assert_eq!(
-            stats.column_statistics[0].distinct_count,
-            DfPrecision::Inexact(usize::try_from(sketches[0].ndv).expect("usize"))
-        );
-        assert_eq!(
-            stats.column_statistics[1].distinct_count,
-            DfPrecision::Inexact(usize::try_from(sketches[1].ndv).expect("usize"))
-        );
-    }
-
-    #[test]
-    fn missing_col_stats_segment_preserves_backward_compatibility() {
-        use arrow::array::Int64Array;
-        use datafusion::common::stats::Precision as DfPrecision;
-
-        let tenant = DataTenantId::new_v7();
-        let schema = Arc::new(Schema::new(vec![field_with_id(
-            "id",
-            DataType::Int64,
-            false,
-            1,
-        )]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef],
-        )
-        .expect("batch");
-        let legacy_segments = crate::vortex::VortexSeal::new(
-            &schema,
-            crate::vortex::tests::FIXTURE_OBJECT.to_owned(),
-            tenant,
-            None,
-        )
-        .segments()
-        .expect("legacy segments");
-        let file = open(crate::vortex::tests::write_with_segments(
-            &batch,
-            legacy_segments,
-        ));
-        let seal = crate::vortex::VortexSeal::read(&file, tenant).expect("legacy seal reads");
-        assert!(seal.col_stats_segment().is_none());
-        assert!(super::read_column_distribution_stats(&file).is_none());
-
-        let stats = super::exact_vortex_statistics_from_files(&schema, &[(&file, &schema)])
-            .expect("exact stats");
-        assert_eq!(stats.num_rows, DfPrecision::Exact(3));
-        assert_eq!(
-            stats.column_statistics[0].distinct_count,
-            DfPrecision::Absent
-        );
-    }
-
-    #[test]
-    fn multi_file_col_stats_merge_and_partial_legacy_fallback() {
-        use arrow::array::Int64Array;
-        use datafusion::common::stats::Precision as DfPrecision;
-
-        let tenant = DataTenantId::new_v7();
-        let schema = Arc::new(Schema::new(vec![
-            field_with_id("id", DataType::Int64, false, 1),
-            field_with_id("tag", DataType::Utf8, false, 2),
-        ]));
-        let make_file = |start: i64, count: i64| {
-            let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(start..(start + count)));
-            let cutoff = (count * 85) / 100;
-            let tags: ArrayRef = Arc::new(StringArray::from_iter_values((0..count).map(|i| {
-                if i < cutoff {
-                    String::new()
-                } else {
-                    format!("t-{start}-{i}")
-                }
-            })));
-            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, tags]).expect("batch");
-            open(write_sealed(&batch, &[], tenant))
-        };
-        let f1 = make_file(0, 10_000);
-        let f2 = make_file(10_000, 10_000);
-
-        let merged = super::merged_column_distribution_stats(&[&f1, &f2]).expect("merged");
-        let id_merged = &merged["id"];
-        assert!((19_000..=21_000).contains(&id_merged.summary.ndv));
-        assert!((55_000..=56_000).contains(&merged["tag"].summary.top_q16));
-
-        let stats =
-            super::exact_vortex_statistics_from_files(&schema, &[(&f1, &schema), (&f2, &schema)])
-                .expect("merged stats");
-        assert!(matches!(
-            stats.column_statistics[0].distinct_count,
-            DfPrecision::Inexact(n) if (19_000..=21_000).contains(&n)
-        ));
     }
 }

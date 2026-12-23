@@ -175,10 +175,10 @@ pub(crate) fn measure_varbinview_retained_bytes(
 
 /// Internal dictionary representation stored in [`CachedDecodedVarBinView`].
 pub(super) enum DecodedDictBacking {
-    /// Legacy canonical `VarBinViewArray` decoded from `OnPair`/`FSST` or test data.
+    /// Canonical `VarBinViewArray` decoded from a source without a [`FlatDict`] form.
     VarBinView(VarBinViewArray),
     /// Direct contiguous [`FlatDict`] (cache-resident or query-charged),
-    /// lazily viewed as `VarBinViewArray` only for fallback/legacy callers.
+    /// lazily viewed as `VarBinViewArray` only for callers that need views.
     Flat {
         flat: RetainedFlatDict,
         lazy_vbv: OnceLock<VarBinViewArray>,
@@ -206,19 +206,6 @@ impl CachedDecodedVarBinView {
     #[must_use]
     pub fn new_uncached(array: VarBinViewArray) -> Self {
         let (array, retained_bytes) = measure_varbinview_retained_bytes(array);
-        Self {
-            backing: DecodedDictBacking::VarBinView(array),
-            retained_bytes,
-            cache_reservation: None,
-            cache_key: None,
-        }
-    }
-
-    /// Wraps an uncached [`VarBinViewArray`] with an explicit byte estimate
-    /// (used only by unit tests exercising custom decode closures).
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn new_uncached_with_bytes(array: VarBinViewArray, retained_bytes: usize) -> Self {
         Self {
             backing: DecodedDictBacking::VarBinView(array),
             retained_bytes,

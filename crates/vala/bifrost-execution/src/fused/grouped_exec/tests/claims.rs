@@ -92,7 +92,7 @@ async fn seeded_parallel_cursor_carries_scheduled_claim_rows() {
 /// Panics if a resolved row count differs from the expectation.
 #[tokio::test]
 async fn planned_rows_sum_ranges_and_ignore_whole_file_statistics() {
-    use crate::vortex_engine::morsel::planned_file_rows;
+    use crate::vortex_scan::morsel::planned_file_rows;
     use vortex_datafusion::VortexAccessPlan;
 
     let ranges = VortexAccessPlan::default().with_row_ranges(vec![0..10, 40..70, 5..20]);
@@ -104,7 +104,7 @@ async fn planned_rows_sum_ranges_and_ignore_whole_file_statistics() {
     let mut byte_range = file(None);
     byte_range.range = Some(datafusion::datasource::listing::FileRange { start: 0, end: 8 });
     assert_eq!(planned_file_rows(&byte_range), None);
-    let morsel = crate::vortex_engine::morsel::Morsel::new(0, byte_range, 1);
+    let morsel = crate::vortex_scan::morsel::Morsel::new(0, byte_range, 1);
     assert_eq!(morsel.scheduled_rows(), 0);
 }
 

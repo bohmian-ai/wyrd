@@ -6,6 +6,7 @@
 //! shared phase-1 producer ([`t1`]), and bounded partition reduction ([`owner`]).
 
 pub(crate) mod block_store;
+pub(crate) mod byte_extrema;
 pub(crate) mod countwalk;
 pub(crate) mod dense;
 pub(crate) mod distinct;
@@ -15,6 +16,7 @@ pub(crate) mod owner;
 pub(crate) mod probe;
 pub(crate) mod region;
 pub(crate) mod resident;
+pub(crate) mod spill;
 pub(crate) mod t1;
 pub(crate) mod t1_batch;
 pub(crate) mod topk;
@@ -40,9 +42,6 @@ pub(crate) enum SlotKind {
     SumI64,
     /// Unsigned 64-bit integer sum (`1` word).
     SumU64,
-    /// Signed 128-bit integer sum (`2` words, little-endian).
-    #[cfg(test)]
-    SumI128,
     /// Single-precision floating sum stored as `f64` bits (`1` word).
     SumF32,
     /// Double-precision floating sum (`1` word).
@@ -63,11 +62,14 @@ pub(crate) enum SlotKind {
     MinCode,
     /// Maximum packed dictionary representative `(part << 32) | code` (`1` word).
     MaxCode,
+    /// Lexical byte minimum ([`byte_extrema::BYTES_SLOT_WORDS`] words folded and resolved via
+    /// [`byte_extrema::ByteExtremaRegistry`]).
+    MinBytes,
+    /// Lexical byte maximum ([`byte_extrema::BYTES_SLOT_WORDS`] words folded and resolved via
+    /// [`byte_extrema::ByteExtremaRegistry`]).
+    MaxBytes,
     /// Floating-point average `(sum_f64_bits, count_u64)` (`2` words).
     AvgF64,
-    /// Bitwise AND accumulator (`1` word).
-    #[cfg(test)]
-    BitAnd,
 }
 
 impl SlotKind {
@@ -89,11 +91,8 @@ impl SlotKind {
             | Self::MaxF64
             | Self::MinCode
             | Self::MaxCode => 1,
-            #[cfg(test)]
-            Self::BitAnd => 1,
+            Self::MinBytes | Self::MaxBytes => byte_extrema::BYTES_SLOT_WORDS,
             Self::AvgF64 => 2,
-            #[cfg(test)]
-            Self::SumI128 => 2,
         }
     }
 
@@ -102,18 +101,18 @@ impl SlotKind {
     #[inline]
     #[must_use]
     pub(crate) const fn requires_validity(self) -> bool {
-        match self {
+        matches!(
+            self,
             Self::MinI64
-            | Self::MaxI64
-            | Self::MinU64
-            | Self::MaxU64
-            | Self::MinF64
-            | Self::MaxF64
-            | Self::MaxCode => true,
-            #[cfg(test)]
-            Self::BitAnd => true,
-            _ => false,
-        }
+                | Self::MaxI64
+                | Self::MinU64
+                | Self::MaxU64
+                | Self::MinF64
+                | Self::MaxF64
+                | Self::MaxCode
+                | Self::MinBytes
+                | Self::MaxBytes
+        )
     }
 
     /// Returns whether an owner must fold a partition's partials of this
@@ -138,9 +137,9 @@ impl SlotKind {
             | Self::MinF64
             | Self::MaxF64
             | Self::MinCode
-            | Self::MaxCode => false,
-            #[cfg(test)]
-            Self::SumI128 | Self::BitAnd => false,
+            | Self::MaxCode
+            | Self::MinBytes
+            | Self::MaxBytes => false,
         }
     }
 
@@ -149,21 +148,19 @@ impl SlotKind {
     #[inline]
     #[must_use]
     pub(crate) const fn is_dense_rider_compatible(self) -> bool {
-        match self {
+        matches!(
+            self,
             Self::Count
-            | Self::SumI64
-            | Self::SumU64
-            | Self::MinI64
-            | Self::MaxI64
-            | Self::MinU64
-            | Self::MaxU64
-            | Self::MinCode
-            | Self::MaxCode
-            | Self::AvgF64 => true,
-            #[cfg(test)]
-            Self::SumI128 | Self::BitAnd => true,
-            _ => false,
-        }
+                | Self::SumI64
+                | Self::SumU64
+                | Self::MinI64
+                | Self::MaxI64
+                | Self::MinU64
+                | Self::MaxU64
+                | Self::MinCode
+                | Self::MaxCode
+                | Self::AvgF64
+        )
     }
 }
 
@@ -199,6 +196,9 @@ pub(crate) struct RecordDesc {
     /// Whether slot `0` is a per-group occupancy sentinel (initialized once to
     /// `1` per group rather than summed across records).
     pub(crate) group_sentinel: bool,
+    /// Optional query-scoped registry resolving and comparing [`SlotKind::MinBytes`]
+    /// and [`SlotKind::MaxBytes`] representatives.
+    pub(crate) byte_extrema: Option<byte_extrema::ByteExtremaHandle>,
 }
 
 impl RecordDesc {
@@ -303,7 +303,19 @@ impl RecordDesc {
             words: offset,
             implicit_count,
             group_sentinel: false,
+            byte_extrema: None,
         })
+    }
+
+    /// Attaches a [`byte_extrema::ByteExtremaRegistry`] to this descriptor for
+    /// lexical [`SlotKind::MinBytes`] / [`SlotKind::MaxBytes`] folding.
+    #[must_use]
+    pub(crate) fn with_byte_extrema(
+        mut self,
+        registry: Arc<byte_extrema::ByteExtremaRegistry>,
+    ) -> Self {
+        self.byte_extrema = Some(byte_extrema::ByteExtremaHandle(registry));
+        self
     }
 
     /// Returns the total stride of one record in `u64` words.
@@ -647,25 +659,6 @@ pub(crate) fn float4_pl(a: f32, b: f32) -> DataFusionResult<f32> {
     Ok(r)
 }
 
-/// Reads a little-endian `i128` from two consecutive `u64` words.
-#[cfg(test)]
-#[inline]
-#[must_use]
-pub(crate) fn read_i128(words: &[u64], offset: usize) -> i128 {
-    let bits = (u128::from(words[offset + 1]) << 64) | u128::from(words[offset]);
-    i128::from_ne_bytes(bits.to_ne_bytes())
-}
-
-/// Writes a little-endian `i128` into two consecutive `u64` words.
-#[cfg(test)]
-#[inline]
-pub(crate) fn write_i128(words: &mut [u64], offset: usize, val: i128) {
-    let bs = val.to_le_bytes();
-    words[offset] = u64::from_le_bytes([bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]]);
-    words[offset + 1] =
-        u64::from_le_bytes([bs[8], bs[9], bs[10], bs[11], bs[12], bs[13], bs[14], bs[15]]);
-}
-
 /// Folds `src` slot `src_idx` into `dst` slot `dst_idx` (which may belong to
 /// different [`RecordDesc`] descriptors sharing the same [`SlotKind`]).
 ///
@@ -704,18 +697,6 @@ pub(crate) fn fold_slot_between(
                 has_validity && !d_valid,
             );
         }
-        #[cfg(test)]
-        SlotKind::SumI128 | SlotKind::BitAnd => {
-            fold_integer_slot(
-                d.kind,
-                dst,
-                d_off,
-                src,
-                s_off,
-                src_desc.implicit_count && s_off == src_desc.sentinel,
-                has_validity && !d_valid,
-            );
-        }
         SlotKind::MinI64
         | SlotKind::MaxI64
         | SlotKind::MinU64
@@ -731,6 +712,20 @@ pub(crate) fn fold_slot_between(
                 return Ok(());
             }
             fold_extreme_slot(d.kind, dst, d_off, src[s_off], d_valid);
+        }
+        SlotKind::MinBytes | SlotKind::MaxBytes => {
+            let words = byte_extrema::BYTES_SLOT_WORDS;
+            let (dst, src) = (&mut dst[d_off..d_off + words], &src[s_off..s_off + words]);
+            if d_valid {
+                let reg = dst_desc.byte_extrema.as_ref().ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "MinBytes/MaxBytes slot folded without ByteExtremaRegistry".to_owned(),
+                    )
+                })?;
+                reg.fold(dst, src, d.kind == SlotKind::MinBytes)?;
+            } else {
+                dst.copy_from_slice(src);
+            }
         }
         SlotKind::SumF64 | SlotKind::SumF32 => {
             fold_float_slot(d.kind, dst, d_off, src, s_off, has_validity && !d_valid)?;
@@ -771,19 +766,6 @@ fn fold_integer_slot(
             dst[d_off] = u64::from_ne_bytes(cur.wrapping_add(inc).to_ne_bytes());
         }
         SlotKind::SumU64 => dst[d_off] = dst[d_off].wrapping_add(src[s_off]),
-        #[cfg(test)]
-        SlotKind::SumI128 => {
-            let v = read_i128(dst, d_off).wrapping_add(read_i128(src, s_off));
-            write_i128(dst, d_off, v);
-        }
-        #[cfg(test)]
-        SlotKind::BitAnd => {
-            dst[d_off] = if init_empty {
-                src[s_off]
-            } else {
-                dst[d_off] & src[s_off]
-            }
-        }
         _ => {
             let _ = init_empty;
         }

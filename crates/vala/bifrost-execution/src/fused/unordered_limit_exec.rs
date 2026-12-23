@@ -66,21 +66,23 @@ use super::top_k_scan::{
 };
 use super::two_pass_exec::{CompositeKeyVal, TwoPassOutputCol, extract_composite_key_val};
 use crate::storage::file_cache::{GranuleStats, StatScalar};
-use crate::vortex_engine::dict_eval::cache::hash_map_backing_bytes;
-use crate::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
-use crate::vortex_engine::unordered_limit::scan::VortexBatchStream;
-use crate::vortex_engine::vector::{
+use crate::vortex_scan::dict_eval::cache::hash_map_backing_bytes;
+use crate::vortex_scan::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
+use crate::vortex_scan::vector::{
     DecodedSegment, VortexColumn, peel_scan_batch, peel_scan_batch_admitted, read_arrow_bytes,
 };
-use crate::vortex_engine::vector::{
+use crate::vortex_scan::vector::{
     peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
     unwrap_shared,
 };
 
 mod execution;
+pub(crate) mod scan;
 #[cfg(test)]
 mod tests;
 mod workers;
+
+use scan::VortexBatchStream;
 
 use execution::execute_unordered_limit;
 use workers::{EscapeWorkerShared, PhaseBShared, run_parallel_escape_worker, run_phase_b_worker};

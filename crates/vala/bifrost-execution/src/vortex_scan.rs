@@ -78,7 +78,7 @@ use crate::storage::file_cache::{
 };
 use crate::storage::{
     DecodedOnPairCache, RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin,
-    buffer_segment_identity, buffer_storage_origin,
+    buffer_segment_identity, buffer_segment_path, buffer_storage_origin, origin_in_larger_read,
 };
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
@@ -267,7 +267,7 @@ impl vortex::session::SessionVar for VortexStoreSession {
     }
 }
 
-/// Per-scan session variable carrying merged `wyrd.col_stats.v1` heavy-hitter
+/// Per-scan session variable carrying merged `wyrd.col_stats_dir.v2` heavy-hitter
 /// `top_q16` shares computed from validated cached footers at planning time.
 #[derive(Debug, Clone, Default)]
 struct ColumnTopQ16Session(Arc<std::sync::OnceLock<std::collections::HashMap<String, u16>>>);
@@ -301,7 +301,7 @@ pub fn set_source_column_top_q16(
     }
 }
 
-/// Returns the persisted `wyrd.col_stats.v1` heavy-hitter `top_q16` share for
+/// Returns the persisted `wyrd.col_stats_dir.v2` heavy-hitter `top_q16` share for
 /// `col_name` from `session`, or `0` when absent.
 #[must_use]
 pub(crate) fn session_column_top_q16(session: &VortexSession, col_name: &str) -> u32 {
@@ -315,7 +315,7 @@ pub(crate) fn session_column_top_q16(session: &VortexSession, col_name: &str) ->
 /// Session variable attaching the node's [`DecodedOnPairCache`] onto a
 /// [`VortexSource`]'s [`VortexSession`] so fused dictionary operators reuse
 /// cached decoded dictionaries (and [`ImmutableFileCache`] [`FlatDict`]s)
-/// across queries instead of re-decompressing `OnPair`/`FSST` values per scan.
+/// across queries instead of re-decompressing `OnPair` values per scan.
 #[derive(Debug, Clone)]
 struct VortexDecodedOnPairCacheSession(Arc<DecodedOnPairCache>);
 
@@ -583,7 +583,7 @@ pub(crate) fn partitionable_file_rows(
         _ => lookup_cached_opened_vortex_file(source.vortex_session(), store, file)
             .map(|cached| cached.file().row_count()),
     };
-    rows.filter(|&rows| rows > crate::vortex::bloom::MAX_ZONE_ROWS as u64)
+    rows.filter(|&rows| rows > crate::vortex::DEFAULT_ROW_BLOCK_SIZE as u64)
 }
 
 /// Opens a [`vortex::file::VortexFile`] using the warehouse [`ObjectStore`]
@@ -618,22 +618,62 @@ pub(crate) async fn open_session_vortex_file(
     let store = session
         .get_opt::<VortexStoreSession>()
         .map_or_else(|| Arc::clone(fallback_store), |var| Arc::clone(&var.0));
-    let unproven_tenant = session
-        .get_opt::<VortexScanLifecycleSession>()
-        .map(|lifecycle| lifecycle.tenant)
-        .filter(|_| lookup_cached_opened_vortex_file(session, fallback_store, file).is_none());
+    let lifecycle = session.get_opt::<VortexScanLifecycleSession>();
+    let cached = lifecycle.as_ref().and_then(|lifecycle| {
+        let meta_cache = lifecycle.metadata_cache.as_ref()?.upgrade()?;
+        opened_vortex_file_cache().get_validated(
+            &meta_cache,
+            &store,
+            &file.object_meta,
+            lifecycle.tenant,
+        )
+    });
     let mut options = session.open_options().with_file_size(file.object_meta.size);
-    if unproven_tenant.is_some() {
-        options = options.include_metadata();
+
+    if let Some(lifecycle) = lifecycle {
+        let reads = Arc::new(StaleMarkingReads::for_store(
+            Arc::clone(&store),
+            &file.object_meta.location,
+            session.handle(),
+            lifecycle.ranges.clone(),
+            lifecycle.cache_writes,
+            #[cfg(any(test, feature = "test-support"))]
+            Some(Arc::clone(&lifecycle.counters)),
+        ));
+        if lifecycle.ranges.is_some() || lifecycle.immutable_file_cache.is_some() {
+            let path_str = file.object_meta.location.as_ref();
+            options = options.with_segment_cache(Arc::new(CachedSegments {
+                cache: lifecycle.ranges.clone(),
+                immutable_file_cache: lifecycle.immutable_file_cache.clone(),
+                tenant: Some(lifecycle.tenant),
+                object: ObjectIdentity::from_path(path_str, None),
+                path: Arc::from(path_str),
+                cache_writes: lifecycle.cache_writes,
+            }));
+        }
+        if let Some(cached) = cached {
+            options = options.with_footer(cached.file().footer().clone());
+            if let Some(meta) = cached.file().loaded_metadata() {
+                options = options.with_metadata(meta.clone());
+            }
+            return options
+                .open_read(reads)
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
+        let opened = options
+            .include_metadata()
+            .open_read(reads)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        read_cached_vortex_schema(&opened, lifecycle.tenant, &file.object_meta.location)?;
+        return Ok(opened);
     }
-    let opened = options
+
+    options
         .open_object_store(&store, file.object_meta.location.clone())
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    if let Some(tenant) = unproven_tenant {
-        read_cached_vortex_schema(&opened, tenant, &file.object_meta.location)?;
-    }
-    Ok(opened)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
 /// Opens a [`vortex::file::VortexFile`] with user-defined metadata segments
@@ -670,6 +710,7 @@ pub(crate) async fn open_session_vortex_file_with_metadata(
 ///
 /// Returns [`DataFusionError::External`] if opening or decoding the Vortex
 /// footer fails.
+#[cfg(test)]
 pub(crate) async fn open_session_footer(
     session: &VortexSession,
     fallback_store: &Arc<dyn ObjectStore>,
@@ -761,12 +802,12 @@ pub fn bind_plan_attempt_context(
         );
     }
     if let Some(agg) =
-        (plan as &dyn std::any::Any).downcast_ref::<crate::vortex_engine::VortexAggregateExec>()
+        (plan as &dyn std::any::Any).downcast_ref::<crate::aggregate_exec::VortexAggregateExec>()
     {
         bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
-        let len_only_cols = crate::vortex_engine::dict_eval::length_and_emptiness_only_col_ids(agg);
+        let len_only_cols = crate::vortex_scan::dict_eval::length_and_emptiness_only_col_ids(agg);
         let (hash_only_cols, hash_only_emptiness_cols) =
-            crate::vortex_engine::ingest::hash_only_col_ids_for_vortex_agg(agg);
+            crate::aggregate_exec::scan_requirements::hash_only_col_ids_for_vortex_agg(agg);
         let session = agg.vortex_source().vortex_session();
         {
             use vortex::session::SessionExt as _;
@@ -787,9 +828,14 @@ pub fn bind_plan_attempt_context(
     }
 }
 
+pub(crate) mod column_dict;
 pub(crate) mod derived_dict;
+pub mod dict_eval;
+pub mod morsel;
 pub(crate) mod prepared_lanes;
+pub(crate) mod vector;
 pub(crate) mod worker_cursor;
+pub(crate) mod worker_session;
 
 pub(crate) use worker_cursor::WorkerScanCursor;
 
@@ -1029,6 +1075,7 @@ pub fn scan_lifecycle_counters(source: &VortexSource) -> Option<Arc<ScanLifecycl
 fn attach_immutable_file_caches(
     session: VortexSession,
     file_cache: Arc<ImmutableFileCache>,
+    range_cache: Option<Arc<RangeCache>>,
     attempt: Arc<VortexAttemptContext>,
     dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
     metadata_resources: Option<OracleMetadataResources>,
@@ -1041,6 +1088,7 @@ fn attach_immutable_file_caches(
         .with_some(vortex::layout::layouts::flat::SegmentUnwrapSession::new(
             Arc::new(ImmutableSegmentUnwrapCache {
                 immutable_file_cache: file_cache,
+                range_cache,
                 attempt,
             }),
         ))
@@ -1050,14 +1098,26 @@ fn attach_immutable_file_caches(
         ))
 }
 
+/// Cache handles attached to [`VortexScanLifecycleSession`] for tenant scans.
+struct TenantSessionCaches {
+    /// Weak handle to the node's footer cache scoping [`OpenedVortexFileCache`].
+    metadata_cache: Option<Weak<FileMetadataCache>>,
+    /// Node byte-range/segment cache for warehouse reads.
+    ranges: Option<Arc<RangeCache>>,
+    /// Unified tenant-isolated Layer-1 unwrapped segment cache.
+    immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Whether cold segment misses should admit raw bytes into `ranges`.
+    cache_writes: bool,
+}
+
 /// Builds the forked scan [`VortexSession`] for `tenant` over `store`,
-/// attaching the attempt context, lifecycle counters, and decode buffer depot.
+/// attaching the attempt context, lifecycle counters, caches, and decode depot.
 fn build_tenant_vortex_session(
     store: Arc<dyn ObjectStore>,
     tenant: DataTenantId,
     attempt: Arc<VortexAttemptContext>,
     #[cfg(any(test, feature = "test-support"))] counters: Arc<ScanLifecycleCounters>,
-    metadata_cache: Option<Weak<FileMetadataCache>>,
+    caches: TenantSessionCaches,
     decode_depot: Option<DecodeBufferDepot>,
 ) -> VortexSession {
     let mut session = oracle_vortex_session()
@@ -1068,7 +1128,10 @@ fn build_tenant_vortex_session(
             tenant,
             #[cfg(any(test, feature = "test-support"))]
             counters,
-            metadata_cache,
+            metadata_cache: caches.metadata_cache,
+            ranges: caches.ranges,
+            immutable_file_cache: caches.immutable_file_cache,
+            cache_writes: caches.cache_writes,
         })
         .with_some(crate::fused::top_k_scan::Phase2AdaptiveLaneSession::new())
         .with_some(ColumnTopQ16Session::default());
@@ -1138,12 +1201,18 @@ fn tenant_reads(
         Arc::clone(&attempt),
         #[cfg(any(test, feature = "test-support"))]
         Arc::clone(&counters),
-        cache.as_ref().map(Arc::downgrade),
+        TenantSessionCaches {
+            metadata_cache: cache.as_ref().map(Arc::downgrade),
+            ranges: ranges.clone(),
+            immutable_file_cache: immutable_file_cache.clone(),
+            cache_writes,
+        },
         decode_depot,
     );
     if let Some(onpair_cache) = decoded_onpair_cache.clone() {
         session = session.with_some(VortexDecodedOnPairCacheSession(onpair_cache));
     }
+    let ranges_for_unwrap = ranges.clone();
     let factory = TenantVortexReaderFactory {
         store,
         metadata_cache: cache.clone(),
@@ -1162,6 +1231,7 @@ fn tenant_reads(
         session = attach_immutable_file_caches(
             session,
             file_cache,
+            ranges_for_unwrap,
             attempt,
             dict_slices,
             metadata_resources,
@@ -1244,14 +1314,25 @@ fn read_cached_vortex_schema(
     })
 }
 
+/// Borrowed segment-cache handles attached to cache-only sizing handles
+/// opened via [`open_cached_vortex_file`].
+#[derive(Clone, Copy, Default)]
+pub struct VortexSegmentCaches<'a> {
+    /// Node byte-range/segment cache checked on cache-only sizing probes.
+    pub ranges: Option<&'a Arc<RangeCache>>,
+    /// Unified tenant-isolated Layer-1 cache checked ahead of `ranges` so
+    /// post-Zstd-unwrap segments remain visible after raw Zstd eviction.
+    pub immutable_file_cache: Option<&'a Arc<ImmutableFileCache>>,
+}
+
 /// On a cache hit for `(path, tenant)`, returns the already-validated
 /// `Arc<CachedOpenedVortexFile>` (including its pre-built cache-only sizing
 /// `LayoutReader`) without touching `FileMetadataCache`, re-opening the file,
 /// or re-verifying the seal. On a miss, opens through [`cache_footer`],
 /// validates the tenant seal via [`VortexSeal::read_schema`], builds the
-/// cache-only sizing `LayoutReader` (backed strictly by
-/// [`RangeCache::peek_segment_arc`] so sizing never triggers remote IO), charges
-/// [`OracleMetadataResources`], and caches the validated entry.
+/// cache-only sizing `LayoutReader` (backed strictly by `ImmutableFileCache`
+/// and [`RangeCache::peek_segment_arc`] so sizing never triggers remote IO),
+/// charges [`OracleMetadataResources`], and caches the validated entry.
 ///
 /// # Errors
 ///
@@ -1261,7 +1342,7 @@ fn read_cached_vortex_schema(
 pub async fn open_cached_vortex_file(
     store: &Arc<dyn ObjectStore>,
     cache: &Arc<FileMetadataCache>,
-    ranges: Option<&Arc<RangeCache>>,
+    segment_caches: VortexSegmentCaches<'_>,
     metadata_resources: Option<&OracleMetadataResources>,
     tenant: DataTenantId,
     path: String,
@@ -1272,26 +1353,26 @@ pub async fn open_cached_vortex_file(
         return Ok(hit);
     }
     metrics::counter!("bifrost_vortex_file_cache_misses_total").increment(1);
-    let vortex_file = cache_footer(store, cache, ranges, path, size).await?;
+    let vortex_file = cache_footer(store, cache, segment_caches.ranges, path, size).await?;
     let schema = read_cached_vortex_schema(&vortex_file, tenant, &meta.location)?;
     let storage_schema = storage_schema(&schema);
-    let sizing_file = match ranges {
-        Some(ranges) => {
+    let sizing_file =
+        if segment_caches.ranges.is_some() || segment_caches.immutable_file_cache.is_some() {
             let path_str = meta.location.as_ref();
             vortex_file
                 .clone()
                 .with_segment_source(Arc::new(CacheOnlySegments {
-                    cache: Arc::clone(ranges),
-                    immutable_file_cache: None,
+                    cache: segment_caches.ranges.cloned(),
+                    immutable_file_cache: segment_caches.immutable_file_cache.cloned(),
                     tenant: Some(tenant),
                     object: ObjectIdentity::from_path(path_str, None),
                     path: Arc::from(path_str),
                 }))
-        }
-        None => vortex_file
-            .clone()
-            .with_segment_source(Arc::new(MetadataOnlySegments)),
-    };
+        } else {
+            vortex_file
+                .clone()
+                .with_segment_source(Arc::new(MetadataOnlySegments))
+        };
     let cached_metadata = Arc::new(CachedVortexMetadata::new(&vortex_file));
     let sizing_summary =
         crate::vortex::evidence::VortexFileSizingSummary::from_footer(vortex_file.footer());

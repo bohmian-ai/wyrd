@@ -8,7 +8,7 @@
 //!
 //! # Memory and Concurrency Guarantees
 //!
-//! - **Single unified CLOCK cache:** All five immutable-file entry classes
+//! - **Single unified CLOCK cache:** All immutable-file entry classes
 //!   share one byte budget (`managed_memory_bytes / 2` by default) with zero
 //!   static percentage splits and zero per-shard byte walls, so large `68 MiB`
 //!   dictionaries, `30 MiB` prepared indexes, and `100 KiB` unwrapped segments
@@ -52,8 +52,8 @@ use charged_entry::{FlatDictVarBinViews, SecondaryCacheOwner};
 #[cfg(any(test, feature = "test-support"))]
 pub use clock_state::TestFlightPause;
 use clock_state::{
-    CACHE_KIND_COUNT, CacheEntryValue, CacheKind, DictHotPathStats, InFlightGuard, InFlightSlot,
-    MAX_POOL_EVICTION_ROUNDS, ReserveOutcome, UnifiedCacheKey, UnifiedCacheState,
+    AsyncFlight, CACHE_KIND_COUNT, CacheEntryValue, CacheKind, DictHotPathStats, InFlightGuard,
+    InFlightSlot, MAX_POOL_EVICTION_ROUNDS, ReserveOutcome, UnifiedCacheKey, UnifiedCacheState,
     UnifiedCacheValue,
 };
 pub use clock_state::{
@@ -61,35 +61,33 @@ pub use clock_state::{
     DictHotPathStatsSnapshot,
 };
 pub use entries::{
-    ConditionEntry, ConditionKey, DictEvalEntry, DictFilterKey, ExprFallibility, GranuleMatch,
     GranuleStats, ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey,
     StatScalar, UnwrappedSegment, UnwrappedSegmentKey,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use flat_dict::flat_dict_fp128_builds;
 pub use flat_dict::{
-    DictFingerprintTable, DictSliceCoordEntry, DictSliceCoords, DictSliceSegmentKey, FlatDict,
-    FlatDictBytesOwner, FlatDictFp128Table, FlatDictKey, NullableFlatDict, RetainedFlatDict,
-    UncachedFlatDictReservation, UncachedNullableFlatDictReservation, extract_retained_flat_dict,
+    ColumnDict, ColumnDictKey, DictFingerprintTable, DictSliceCoordEntry, DictSliceCoords,
+    DictSliceSegmentKey, FlatDict, FlatDictBytesOwner, FlatDictFp128Table, FlatDictKey,
+    FlatDictKeyKind, NullableFlatDict, RetainedFlatDict, UncachedFlatDictReservation,
+    UncachedNullableFlatDictReservation, extract_retained_flat_dict,
     extract_retained_flat_dict_any, path_hash_of, varbin_array_from_retained_flat_dict,
 };
 
 /// Unified tenant-isolated, `MemoryPool`-bounded cache owner for immutable
 /// warehouse files.
 ///
-/// Stores all five immutable-file entry classes inside one shared CLOCK table
+/// Stores all immutable-file entry classes inside one shared CLOCK table
 /// governed by one unified byte ceiling (`budget_bytes`) and one optional
 /// [`OracleMetadataResources`] pool issuer — with zero static percentage splits
 /// and zero per-shard byte caps:
 /// 1. Layer-1 unwrapped Vortex segments ([`UnwrappedSegment`])
 /// 2. Prepared footer & `8,192`-row granule stats ([`PreparedFileIndex`])
 /// 3. Contiguous flat string/binary dictionaries ([`FlatDict`])
-/// 4. Infallible dictionary predicate bitsets/transforms ([`DictEvalEntry`])
-/// 5. Per-file granule condition masks ([`ConditionEntry`])
 pub struct ImmutableFileCache {
     /// Unified CLOCK cache state (`RwLock` allows concurrent lock-free warm hits).
     state: Arc<RwLock<UnifiedCacheState>>,
-    /// Single shared byte budget across all five entry classes.
+    /// Single shared byte budget across all entry classes.
     budget_bytes: usize,
     /// Shared Oracle memory pool issuer (strictly fallible `try_reserve_metadata`).
     resources: Option<OracleMetadataResources>,
@@ -112,6 +110,10 @@ pub struct ImmutableFileCache {
     /// Optional test-only per-class capacity overrides (`usize::MAX` means inactive).
     #[cfg(any(test, feature = "test-support"))]
     kind_cap_override_bytes: Arc<[std::sync::atomic::AtomicUsize; CACHE_KIND_COUNT]>,
+    /// Test-only ordered log of Layer-1 [`UnwrappedSegmentKey`]s actually
+    /// present and evicted via [`Self::remove_unwrapped_segment`].
+    #[cfg(any(test, feature = "test-support"))]
+    removed_unwrapped_keys: Mutex<Vec<UnwrappedSegmentKey>>,
 }
 
 impl std::fmt::Debug for ImmutableFileCache {
@@ -160,6 +162,8 @@ impl ImmutableFileCache {
             flight_pause: std::array::from_fn(|_| Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             kind_cap_override_bytes,
+            #[cfg(any(test, feature = "test-support"))]
+            removed_unwrapped_keys: Mutex::new(Vec::new()),
         }
     }
 
@@ -170,15 +174,14 @@ impl ImmutableFileCache {
     }
 
     /// Captures a cumulative v2 profile snapshot for one of the classes owned
-    /// by this unified cache (`PreparedIndex`, `FlatDictionary`,
-    /// `DictionaryExpression`, or `Condition`).
+    /// by this unified cache (`UnwrappedSegment`, `PreparedIndex`, or
+    /// `FlatDictionary`).
     #[must_use]
     pub fn owner_profile_snapshot(&self, owner: CacheOwner) -> Option<CacheOwnerCounterSnapshot> {
         let kind = match owner {
+            CacheOwner::UnwrappedSegment => CacheKind::UnwrappedSegment,
             CacheOwner::PreparedIndex => CacheKind::PreparedIndex,
             CacheOwner::FlatDictionary => CacheKind::FlatDict,
-            CacheOwner::DictionaryExpression => CacheKind::DictFilter,
-            CacheOwner::Condition => CacheKind::Condition,
             _ => return None,
         };
         let retained = self
@@ -729,6 +732,90 @@ impl ImmutableFileCache {
         }
     }
 
+    /// Returns the resident entry under `key`, or this caller's leadership of
+    /// its build once no other leader is running. Followers wait on the leader,
+    /// share the entry it admits, and re-elect when it settles without one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SingleFlightCancelled`] when `cancel` fires before the entry
+    /// or the leadership is obtained.
+    async fn hit_or_lead_async<V: CacheEntryValue>(
+        &self,
+        key: V::Key,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<AsyncFlight<'_, V>, SingleFlightCancelled> {
+        let unified_key = V::into_unified_key(key);
+        let kind = V::KIND;
+        let kind_idx = kind.index();
+        loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(SingleFlightCancelled);
+            }
+            if let Some(hit) = self.get_typed::<V>(key) {
+                return Ok(AsyncFlight::Hit(hit));
+            }
+            let slot = {
+                let mut state = self
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(resident) = state.entries.get(&unified_key)
+                    && let Some(typed) = V::from_unified_value(resident.value.clone())
+                {
+                    if !resident.referenced.load(Ordering::Relaxed) {
+                        resident.referenced.store(true, Ordering::Relaxed);
+                    }
+                    self.stats[kind_idx].hits.fetch_add(1, Ordering::Relaxed);
+                    self.owner_profile[kind_idx].record_hit();
+                    return Ok(AsyncFlight::Hit(typed));
+                }
+                if let Some(slot) = state.in_flight.get(&unified_key) {
+                    Arc::clone(slot)
+                } else {
+                    let slot = Arc::new(InFlightSlot::new());
+                    state.in_flight.insert(unified_key, Arc::clone(&slot));
+                    return Ok(AsyncFlight::Lead(InFlightGuard {
+                        state: &self.state,
+                        key: unified_key,
+                        slot,
+                        reserved_in_flight_bytes: 0,
+                        settled: false,
+                    }));
+                }
+            };
+            self.stats[kind_idx]
+                .coalesced
+                .fetch_add(1, Ordering::Relaxed);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(hook) = self.flight_pause(kind) {
+                hook.record_waiter();
+            }
+            if let Some(val) = slot.wait_async(cancel).await?
+                && let Some(typed) = V::from_unified_value(val)
+            {
+                return Ok(AsyncFlight::Hit(typed));
+            }
+        }
+    }
+
+    /// Reserves `charge` for the leader holding `guard` before it allocates,
+    /// counting its miss and any refusal.
+    fn reserve_led_build(&self, charge: usize, guard: &mut InFlightGuard<'_>) -> ReserveOutcome {
+        let kind = guard.key.kind();
+        let kind_idx = kind.index();
+        self.stats[kind_idx].misses.fetch_add(1, Ordering::Relaxed);
+        self.owner_profile[kind_idx].record_miss();
+        let outcome = self.try_reserve_before_alloc(kind, charge, guard);
+        if matches!(outcome, ReserveOutcome::Refused) {
+            self.stats[kind_idx]
+                .refusals
+                .fetch_add(1, Ordering::Relaxed);
+            self.owner_profile[kind_idx].record_refusal();
+        }
+        outcome
+    }
+
     /// Async counterpart to [`Self::try_get_or_insert_cancellable`] using
     /// [`tokio::sync::Notify`] + `tokio::select!`.
     ///
@@ -748,128 +835,25 @@ impl ImmutableFileCache {
         Fut: Future<Output = Result<V, E>>,
     {
         let unified_key = V::into_unified_key(key);
-        let kind = V::KIND;
-        let kind_idx = kind.index();
-
-        let mut guard = loop {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(CacheAdmissionError::Cancelled);
-            }
-            if let Some(hit) = self.get_typed::<V>(key) {
-                return Ok(CacheAdmissionOutcome::Cached(hit));
-            }
-            let wait_slot = {
-                let mut state = self
-                    .state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(resident) = state.entries.get(&unified_key)
-                    && let Some(typed) = V::from_unified_value(resident.value.clone())
-                {
-                    if !resident.referenced.load(Ordering::Relaxed) {
-                        resident.referenced.store(true, Ordering::Relaxed);
-                    }
-                    self.stats[kind_idx].hits.fetch_add(1, Ordering::Relaxed);
-                    self.owner_profile[kind_idx].record_hit();
-                    return Ok(CacheAdmissionOutcome::Cached(typed));
-                }
-                if let Some(slot) = state.in_flight.get(&unified_key) {
-                    Some(Arc::clone(slot))
-                } else {
-                    let slot = Arc::new(InFlightSlot::new());
-                    state.in_flight.insert(unified_key, Arc::clone(&slot));
-                    break InFlightGuard {
-                        state: &self.state,
-                        key: unified_key,
-                        slot,
-                        reserved_in_flight_bytes: 0,
-                        settled: false,
-                    };
-                }
-            };
-            if let Some(slot) = wait_slot {
-                self.stats[kind_idx]
-                    .coalesced
-                    .fetch_add(1, Ordering::Relaxed);
-                #[cfg(any(test, feature = "test-support"))]
-                if let Some(hook) = self.flight_pause(kind) {
-                    hook.record_waiter();
-                }
-                match slot.wait_async(cancel).await {
-                    Ok(Some(val)) => {
-                        if let Some(typed) = V::from_unified_value(val) {
-                            return Ok(CacheAdmissionOutcome::Cached(typed));
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(SingleFlightCancelled) => {
-                        return Err(CacheAdmissionError::Cancelled);
-                    }
-                }
-            }
+        let mut guard = match self.hit_or_lead_async::<V>(key, cancel).await {
+            Ok(AsyncFlight::Hit(entry)) => return Ok(CacheAdmissionOutcome::Cached(entry)),
+            Ok(AsyncFlight::Lead(guard)) => guard,
+            Err(SingleFlightCancelled) => return Err(CacheAdmissionError::Cancelled),
         };
-
-        self.stats[kind_idx].misses.fetch_add(1, Ordering::Relaxed);
-        self.owner_profile[kind_idx].record_miss();
         let charge = estimated_bytes.max(1);
-        let ReserveOutcome::Admitted(reservation) =
-            self.try_reserve_before_alloc(kind, charge, &mut guard)
+        let ReserveOutcome::Admitted(reservation) = self.reserve_led_build(charge, &mut guard)
         else {
-            self.stats[kind_idx]
-                .refusals
-                .fetch_add(1, Ordering::Relaxed);
-            self.owner_profile[kind_idx].record_refusal();
-            drop(guard);
             return Ok(CacheAdmissionOutcome::Refused);
         };
 
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(hook) = self.flight_pause(kind) {
+        if let Some(hook) = self.flight_pause(V::KIND) {
             hook.pause_leader_async().await;
         }
         let value = build().await.map_err(CacheAdmissionError::Build)?;
         match self.commit_entry(unified_key, charge, reservation, value, guard) {
             CacheOutcome::Cached(entry) => Ok(CacheAdmissionOutcome::Cached(entry)),
             CacheOutcome::Uncached(val) => Ok(CacheAdmissionOutcome::Uncached(val)),
-        }
-    }
-
-    /// Async counterpart to [`Self::get_or_try_insert_cancellable`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
-    /// waiting on a leader or before running `build`, or
-    /// [`CacheAdmissionError::Build`] if `build` fails.
-    async fn get_or_try_insert_async<V: CacheEntryValue, E, Fut>(
-        &self,
-        key: V::Key,
-        estimated_bytes: usize,
-        cancel: Option<&CancellationToken>,
-        build: impl FnOnce() -> Fut,
-    ) -> Result<CacheOutcome<V>, CacheAdmissionError<E>>
-    where
-        Fut: Future<Output = Result<V, E>>,
-    {
-        let mut build_opt = Some(build);
-        match self
-            .try_get_or_insert_async(key, estimated_bytes, cancel, || {
-                let f = build_opt
-                    .take()
-                    .expect("build closure invoked at most once");
-                f()
-            })
-            .await?
-        {
-            CacheAdmissionOutcome::Cached(entry) => Ok(CacheOutcome::Cached(entry)),
-            CacheAdmissionOutcome::Uncached(val) => Ok(CacheOutcome::Uncached(val)),
-            CacheAdmissionOutcome::Refused => {
-                let f = build_opt
-                    .take()
-                    .expect("build closure unused on pre-allocation refusal");
-                let value = f().await.map_err(CacheAdmissionError::Build)?;
-                Ok(CacheOutcome::Uncached(value))
-            }
         }
     }
 
@@ -902,6 +886,57 @@ impl ImmutableFileCache {
         self.get_typed::<UnwrappedSegment>(*key)
     }
 
+    /// Reports whether `key` is currently resident in the Layer-1 unwrapped
+    /// segment cache without mutating hit/miss telemetry or clock recency.
+    #[must_use]
+    pub fn contains_unwrapped_segment(&self, key: &UnwrappedSegmentKey) -> bool {
+        let unified_key = UnwrappedSegment::into_unified_key(*key);
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.contains_key(&unified_key)
+    }
+
+    /// Removes a superseded Layer-1 unwrapped segment (for example, a raw
+    /// front-coded dictionary segment once its expanded [`FlatDict`] is
+    /// resident), dropping the removed handle outside the write lock.
+    ///
+    /// Active borrowers retain their zero-copy backing and metadata reservation
+    /// until their last reference drops. Returns `true` when an entry was
+    /// removed.
+    pub fn remove_unwrapped_segment(&self, key: &UnwrappedSegmentKey) -> bool {
+        let unified_key = UnwrappedSegment::into_unified_key(*key);
+        let removed = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.remove_key(&unified_key)
+        };
+        let existed = removed.is_some();
+        drop(removed);
+        #[cfg(any(test, feature = "test-support"))]
+        if existed {
+            self.removed_unwrapped_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(*key);
+        }
+        existed
+    }
+
+    /// Returns every [`UnwrappedSegmentKey`] that was positively resident and
+    /// removed by [`Self::remove_unwrapped_segment`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn removed_unwrapped_keys_for_test(&self) -> Vec<UnwrappedSegmentKey> {
+        self.removed_unwrapped_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Looks up or admits a Layer-1 unwrapped segment, reserving
     /// `estimated_bytes` before calling `build` and coalescing concurrent
     /// misses for `key`.
@@ -916,23 +951,6 @@ impl ImmutableFileCache {
         build: impl FnOnce() -> Result<UnwrappedSegment, E>,
     ) -> Result<CacheOutcome<UnwrappedSegment>, E> {
         self.get_or_try_insert(key, estimated_bytes, build)
-    }
-
-    /// Cancellation-aware synchronous lookup/admission for a Layer-1 unwrapped
-    /// segment.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
-    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
-    pub fn get_or_insert_unwrapped_segment_cancellable<E>(
-        &self,
-        key: UnwrappedSegmentKey,
-        estimated_bytes: usize,
-        cancel: &CancellationToken,
-        build: impl FnOnce() -> Result<UnwrappedSegment, E>,
-    ) -> Result<CacheOutcome<UnwrappedSegment>, CacheAdmissionError<E>> {
-        self.get_or_try_insert_cancellable(key, estimated_bytes, Some(cancel), build)
     }
 
     /// Cancellation-aware synchronous lookup/admission for a Layer-1 unwrapped
@@ -975,27 +993,6 @@ impl ImmutableFileCache {
             .await
     }
 
-    /// Cancellation-aware async lookup/admission for a Layer-1 unwrapped
-    /// segment.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
-    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
-    pub async fn get_or_insert_unwrapped_segment_async<E, Fut>(
-        &self,
-        key: UnwrappedSegmentKey,
-        estimated_bytes: usize,
-        cancel: Option<&CancellationToken>,
-        build: impl FnOnce() -> Fut,
-    ) -> Result<CacheOutcome<UnwrappedSegment>, CacheAdmissionError<E>>
-    where
-        Fut: Future<Output = Result<UnwrappedSegment, E>>,
-    {
-        self.get_or_try_insert_async(key, estimated_bytes, cancel, build)
-            .await
-    }
-
     /// Looks up a prepared file/granule stats index if resident.
     #[must_use]
     pub fn get_prepared_index(
@@ -1017,44 +1014,6 @@ impl ImmutableFileCache {
         build: impl FnOnce() -> Result<PreparedFileIndex, E>,
     ) -> Result<CacheOutcome<PreparedFileIndex>, E> {
         self.get_or_try_insert(key, estimated_bytes, build)
-    }
-
-    /// Looks up or admits a prepared file/granule stats index, cancelling a
-    /// waiting follower promptly if `cancel` fires while a leader is computing.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error returned by `build`.
-    pub fn get_or_insert_prepared_index_cancellable<E>(
-        &self,
-        key: PreparedIndexKey,
-        estimated_bytes: usize,
-        cancel: Option<&CancellationToken>,
-        build: impl FnOnce() -> Result<PreparedFileIndex, E>,
-    ) -> Result<CacheOutcome<PreparedFileIndex>, CacheAdmissionError<E>> {
-        self.get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
-    }
-
-    /// Async single-flight lookup or admission for a prepared file/granule
-    /// stats index, awaiting leader completion without blocking a Tokio worker
-    /// thread and honouring `cancel`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error returned by `build` or returns
-    /// [`CacheAdmissionError::Cancelled`] when `cancel` fires.
-    pub async fn get_or_insert_prepared_index_async<E, Fut>(
-        &self,
-        key: PreparedIndexKey,
-        estimated_bytes: usize,
-        cancel: Option<&CancellationToken>,
-        build: impl FnOnce() -> Fut,
-    ) -> Result<CacheOutcome<PreparedFileIndex>, CacheAdmissionError<E>>
-    where
-        Fut: Future<Output = Result<PreparedFileIndex, E>>,
-    {
-        self.get_or_try_insert_async(key, estimated_bytes, cancel, build)
-            .await
     }
 
     /// Cancellation-aware async lookup/admission for a prepared file/granule
@@ -1116,12 +1075,69 @@ impl ImmutableFileCache {
             let id = match &retained {
                 RetainedFlatDict::Cached(e) => Arc::as_ptr(e).addr(),
                 RetainedFlatDict::CachedNullable(e) => Arc::as_ptr(e).addr(),
+                RetainedFlatDict::Column(e) => Arc::as_ptr(e).addr(),
                 RetainedFlatDict::Uncached(e) => Arc::as_ptr(e).addr(),
                 RetainedFlatDict::UncachedNullable(e) => Arc::as_ptr(e).addr(),
             };
             crate::storage::dictionary::diagnostics::record_warm_resident_reuse(id);
         }
         Some(retained)
+    }
+
+    /// Looks up the whole-column [`ColumnDict`] resident under `key`.
+    #[must_use]
+    pub fn get_column_dict(&self, key: &ColumnDictKey) -> Option<Arc<ChargedEntry<ColumnDict>>> {
+        self.get_typed::<ColumnDict>(*key)
+    }
+
+    /// Looks up the whole-column [`ColumnDict`] under `key`, or builds it on
+    /// one leader while concurrent callers wait.
+    ///
+    /// The retained size is unknown until the column is decoded, so `prepare`
+    /// runs first on memory the caller charges and yields the exact
+    /// [`ColumnDict::bytes_for`] with the closure that fills the table. The
+    /// cache reserves those bytes before the closure runs. A leader that
+    /// fails, is refused, or is dropped releases every reservation and wakes
+    /// its waiters, and one of them leads the next build.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// or while waiting on a leader, or [`CacheAdmissionError::Build`] with
+    /// the error of `prepare` or its closure.
+    pub async fn try_get_or_build_column_dict_async<E, Fut, Fill>(
+        &self,
+        key: ColumnDictKey,
+        cancel: Option<&CancellationToken>,
+        prepare: impl FnOnce() -> Fut,
+    ) -> Result<CacheAdmissionOutcome<ColumnDict>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<(usize, Fill), E>>,
+        Fill: FnOnce() -> Result<ColumnDict, E>,
+    {
+        let mut guard = match self.hit_or_lead_async::<ColumnDict>(key, cancel).await {
+            Ok(AsyncFlight::Hit(entry)) => return Ok(CacheAdmissionOutcome::Cached(entry)),
+            Ok(AsyncFlight::Lead(guard)) => guard,
+            Err(SingleFlightCancelled) => return Err(CacheAdmissionError::Cancelled),
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = self.flight_pause(ColumnDict::KIND) {
+            hook.pause_leader_async().await;
+        }
+        let (bytes, fill) = prepare().await.map_err(CacheAdmissionError::Build)?;
+        let charge = bytes.max(1);
+        let ReserveOutcome::Admitted(reservation) = self.reserve_led_build(charge, &mut guard)
+        else {
+            return Ok(CacheAdmissionOutcome::Refused);
+        };
+        let value = fill().map_err(CacheAdmissionError::Build)?;
+        let key = ColumnDict::into_unified_key(key);
+        Ok(
+            match self.commit_entry(key, charge, reservation, value, guard) {
+                CacheOutcome::Cached(entry) => CacheAdmissionOutcome::Cached(entry),
+                CacheOutcome::Uncached(value) => CacheAdmissionOutcome::Uncached(value),
+            },
+        )
     }
 
     /// Looks up or admits a contiguous [`NullableFlatDict`], cancelling a
@@ -1251,79 +1267,7 @@ impl ImmutableFileCache {
             .await
     }
 
-    /// Async single-flight lookup or admission for a contiguous [`FlatDict`],
-    /// awaiting leader completion without blocking a Tokio worker thread and
-    /// honouring `cancel`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error returned by `build` or returns
-    /// [`CacheAdmissionError::Cancelled`] when `cancel` fires.
-    pub async fn get_or_insert_flat_dict_async<E, Fut>(
-        &self,
-        key: FlatDictKey,
-        estimated_bytes: usize,
-        cancel: Option<&CancellationToken>,
-        build: impl FnOnce() -> Fut,
-    ) -> Result<CacheOutcome<FlatDict>, CacheAdmissionError<E>>
-    where
-        Fut: Future<Output = Result<FlatDict, E>>,
-    {
-        self.get_or_try_insert_async(key, estimated_bytes, cancel, build)
-            .await
-    }
-
-    /// Looks up a cached dictionary filter/transform entry if resident.
-    #[must_use]
-    pub fn get_dict_filter(&self, key: &DictFilterKey) -> Option<Arc<ChargedEntry<DictEvalEntry>>> {
-        self.get_typed::<DictEvalEntry>(*key)
-    }
-
-    /// Looks up or admits a dictionary filter/transform entry.
-    ///
-    /// Fallible expressions ([`ExprFallibility::Fallible`]) are rejected
-    /// without invoking `build` or touching the cache, returning `Ok(None)` so
-    /// callers evaluate them row-by-row with exact SQL error semantics.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error returned by `build`.
-    pub fn get_or_insert_dict_filter<E>(
-        &self,
-        key: DictFilterKey,
-        fallibility: ExprFallibility,
-        estimated_bytes: usize,
-        build: impl FnOnce() -> Result<DictEvalEntry, E>,
-    ) -> Result<Option<CacheOutcome<DictEvalEntry>>, E> {
-        if fallibility == ExprFallibility::Fallible {
-            return Ok(None);
-        }
-        self.get_or_try_insert(key, estimated_bytes, build)
-            .map(Some)
-    }
-
-    /// Looks up a cached per-file condition entry if resident.
-    #[must_use]
-    pub fn get_condition(&self, key: &ConditionKey) -> Option<Arc<ChargedEntry<ConditionEntry>>> {
-        self.get_typed::<ConditionEntry>(*key)
-    }
-
-    /// Looks up or admits a per-file condition entry (including all-zero
-    /// entries populated on Bloom misses).
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error returned by `build`.
-    pub fn get_or_insert_condition<E>(
-        &self,
-        key: ConditionKey,
-        estimated_bytes: usize,
-        build: impl FnOnce() -> Result<ConditionEntry, E>,
-    ) -> Result<CacheOutcome<ConditionEntry>, E> {
-        self.get_or_try_insert(key, estimated_bytes, build)
-    }
-
-    /// Returns telemetry snapshots for `(segments, indexes, flat_dicts, dict_filters, conditions)`.
+    /// Returns telemetry snapshots for `(segments, indexes, flat_dicts)`.
     #[must_use]
     pub fn stats(&self) -> [CacheStatsSnapshot; CACHE_KIND_COUNT] {
         std::array::from_fn(|idx| self.stats[idx].snapshot())
@@ -1404,9 +1348,9 @@ impl ImmutableFileCache {
 
     /// Records one fallback from [`FlatDict`] caching to legacy `VarBinView`
     /// decoding.
-    pub fn record_legacy_dict_fallback(&self) {
+    pub fn record_dict_fallback(&self) {
         self.dict_hot_path_stats
-            .legacy_dict_fallbacks
+            .dict_fallbacks
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1451,9 +1395,9 @@ impl ImmutableFileCache {
                 .fingerprint_only_builds
                 .load(Ordering::Relaxed),
             flat_dict_hits: self.stats[CacheKind::FlatDict.index()].snapshot().hits,
-            legacy_dict_fallbacks: self
+            dict_fallbacks: self
                 .dict_hot_path_stats
-                .legacy_dict_fallbacks
+                .dict_fallbacks
                 .load(Ordering::Relaxed),
             prefix_scans: self
                 .dict_hot_path_stats
@@ -1524,52 +1468,11 @@ impl ImmutableFileCache {
         &self.front_coded_fingerprints
     }
 
-    /// Returns `(table_identity, active_external_borrowers)` for every resident
-    /// front-coded fingerprint entry currently cached.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn resident_fingerprint_identities(&self) -> Vec<(usize, usize)> {
-        self.front_coded_fingerprints.resident_identities()
-    }
-
     /// Returns the number of resident front-coded fingerprint entries cached.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn resident_fingerprint_count(&self) -> usize {
         self.front_coded_fingerprints.resident_count()
-    }
-
-    /// Returns the total charged bytes held by resident front-coded fingerprint entries.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn resident_fingerprint_bytes(&self) -> usize {
-        self.front_coded_fingerprints.resident_bytes()
-    }
-
-    /// Returns `(entry_identity, active_external_borrowers)` for every resident
-    /// `FlatDict` or `NullableFlatDict` currently cached.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn resident_flat_dict_identities(&self) -> Vec<(usize, usize)> {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .entries
-            .values()
-            .filter_map(|resident| match &resident.value {
-                UnifiedCacheValue::FlatDict(entry) => Some((
-                    Arc::as_ptr(entry).addr(),
-                    Arc::strong_count(entry).saturating_sub(1),
-                )),
-                UnifiedCacheValue::NullableFlatDict(entry) => Some((
-                    Arc::as_ptr(entry).addr(),
-                    Arc::strong_count(entry).saturating_sub(1),
-                )),
-                _ => None,
-            })
-            .collect()
     }
 
     /// Installs a test-only [`TestFlightPause`] hook for `UnwrappedSegment`.

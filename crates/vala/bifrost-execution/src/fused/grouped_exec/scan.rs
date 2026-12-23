@@ -338,38 +338,15 @@ enum MultiKeyPartSource {
     Arrow(Vec<arrow::array::ArrayRef>),
 }
 
-impl MultiKeyPartSource {
-    /// Resolves key `key_idx`'s bytes for `code` without decoding unrelated blocks.
-    fn resolve_key_bytes_into<'a>(
-        &'a self,
-        key_idx: usize,
-        code: u32,
-        scratch: &mut Vec<u8>,
-        fc_scratch: &mut Option<crate::vortex_scan::FrontCodedResolveScratch>,
-    ) -> DataFusionResult<Option<ResolvedPartBytes<'a>>> {
-        match self {
-            Self::Dict(slices) => {
-                let s = slices.get(key_idx).ok_or_else(|| {
-                    DataFusionError::Internal(format!("multi-key index {key_idx} out of bounds"))
-                })?;
-                resolve_dict_slice_bytes_into(
-                    s,
-                    code,
-                    scratch,
-                    fc_scratch,
-                    #[cfg(test)]
-                    None,
-                    &mut |_| Ok(()),
-                )
-            }
-            Self::Arrow(cols) => {
-                let c = cols.get(key_idx).ok_or_else(|| {
-                    DataFusionError::Internal(format!("multi-key index {key_idx} out of bounds"))
-                })?;
-                Ok(arrow_bytes_at(c, code as usize)?.map(ResolvedPartBytes::Borrowed))
-            }
-        }
-    }
+/// Returns key column `key_idx` of one multi-key part.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if the part has no such column.
+fn part_key_column<T>(cols: &[T], key_idx: usize) -> DataFusionResult<&T> {
+    cols.get(key_idx).ok_or_else(|| {
+        DataFusionError::Internal(format!("multi-key index {key_idx} out of bounds"))
+    })
 }
 
 /// Retained dictionary and Arrow fallback part table exported to multi-key callers.
@@ -389,6 +366,15 @@ impl FrontLightPartTable {
         }
     }
 
+    /// Wraps one dictionary per key column as part `0`, uncharged.
+    #[cfg(test)]
+    pub(crate) fn from_dictionaries(key_columns: Vec<DictValuesSlice>) -> Self {
+        Self {
+            parts_by_id: vec![Some(MultiKeyPartSource::Dict(key_columns))],
+            _charges: Vec::new(),
+        }
+    }
+
     /// Streams decoded bytes for `records`' key column `slots.2` into `push`,
     /// polling cancellation every `<= 1,024` records.
     ///
@@ -399,81 +385,96 @@ impl FrontLightPartTable {
         &self,
         records: &[&[u64]],
         slots: (usize, usize, usize),
-        _exec_ctx: &mut vortex::array::ExecutionCtx,
         cancel: &CancellationToken,
         mut push: impl FnMut(Option<&[u8]>) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
         let (rep_off, null_word, key_idx) = slots;
         let null_bit = 1_u64 << key_idx;
-        let (mut scratch, mut fc_scratch) = (Vec::new(), None);
+        let mut scratch = None;
         for (idx, &rec) in records.iter().enumerate() {
             if idx.trailing_zeros() >= 10 {
                 crate::engine::topk::check_cancel(cancel)?;
             }
-            if (rec[null_word] & null_bit) != 0
-                || self
-                    .resolve_key_bytes_with_scratch(
-                        rec[rep_off],
-                        key_idx,
-                        &mut scratch,
-                        &mut fc_scratch,
-                    )?
-                    .is_none()
-            {
+            if (rec[null_word] & null_bit) != 0 {
                 push(None)?;
             } else {
-                push(Some(scratch.as_slice()))?;
+                self.with_key_bytes(rec[rep_off], key_idx, &mut scratch, &mut push)?;
             }
         }
         Ok(())
     }
 
-    /// Resolves key `key_idx`'s payload for encoded `rep_word` into `scratch`.
+    /// Returns the part `rep` names.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if `part_id` is missing or decoding fails.
-    pub(crate) fn resolve_key_bytes_at(
-        &self,
-        rep_word: u64,
-        key_idx: usize,
-        scratch: &mut Vec<u8>,
-        _exec_ctx: &mut vortex::array::ExecutionCtx,
-    ) -> DataFusionResult<Option<()>> {
-        let mut fc_scratch = None;
-        self.resolve_key_bytes_with_scratch(rep_word, key_idx, scratch, &mut fc_scratch)
+    /// Returns [`DataFusionError::Internal`] if the part is missing.
+    fn part(&self, rep: crate::engine::key::CodeRepresentative) -> DataFusionResult<&MultiKeyPartSource> {
+        self.parts_by_id
+            .get(rep.part() as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!("missing FrontLight part_id {}", rep.part()))
+            })
     }
 
-    /// Resolves key `key_idx`'s payload reusing `fc_scratch` across calls.
-    fn resolve_key_bytes_with_scratch(
+    /// Passes key `key_idx`'s bytes for encoded `rep_word`, or `None` for
+    /// `NULL`, to `f`. Decoded parts are borrowed; a front-coded entry is
+    /// decoded into `scratch`, which charges the query pool before it grows
+    /// and is reusable across calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses a
+    /// decode, another [`DataFusionError`] if the part is missing or decoding
+    /// fails, and any error of `f`.
+    pub(crate) fn with_key_bytes<R>(
         &self,
         rep_word: u64,
         key_idx: usize,
-        scratch: &mut Vec<u8>,
-        fc_scratch: &mut Option<crate::vortex_scan::FrontCodedResolveScratch>,
-    ) -> DataFusionResult<Option<()>> {
+        scratch: &mut Option<crate::vortex_scan::FrontCodedResolveScratch>,
+        f: impl FnOnce(Option<&[u8]>) -> DataFusionResult<R>,
+    ) -> DataFusionResult<R> {
+        if rep_word == crate::engine::MINCODE_NONE {
+            return f(None);
+        }
+        let rep = crate::engine::key::CodeRepresentative::from_word(rep_word);
+        match self.part(rep)? {
+            MultiKeyPartSource::Dict(slices) => match part_key_column(slices, key_idx)? {
+                DictValuesSlice::FrontCodedFingerprints(entry) => scratch
+                    .get_or_insert_with(|| {
+                        crate::vortex_scan::FrontCodedResolveScratch::for_entry(entry)
+                    })
+                    .with_entry(entry, rep.code(), f)?,
+                slice => f(slice.get_opt_bytes(rep.code())?),
+            },
+            MultiKeyPartSource::Arrow(cols) => {
+                f(arrow_bytes_at(part_key_column(cols, key_idx)?, rep.code() as usize)?)
+            }
+        }
+    }
+
+    /// Returns the byte length of key `key_idx` for encoded `rep_word`, or
+    /// `None` for `NULL`, without decoding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if the part is missing or the code is out of
+    /// bounds.
+    pub(crate) fn key_byte_len(&self, rep_word: u64, key_idx: usize) -> DataFusionResult<Option<usize>> {
         if rep_word == crate::engine::MINCODE_NONE {
             return Ok(None);
         }
         let rep = crate::engine::key::CodeRepresentative::from_word(rep_word);
-        let src = self
-            .parts_by_id
-            .get(rep.part() as usize)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "missing FrontLight part_id {} for key {key_idx}",
-                    rep.part()
-                ))
-            })?;
-        match src.resolve_key_bytes_into(key_idx, rep.code(), scratch, fc_scratch)? {
-            Some(ResolvedPartBytes::Borrowed(bytes)) => {
-                scratch.clear();
-                scratch.extend_from_slice(bytes);
-                Ok(Some(()))
+        match self.part(rep)? {
+            MultiKeyPartSource::Dict(slices) => {
+                let len = part_key_column(slices, key_idx)?.byte_len(rep.code())?;
+                Ok(len.map(|len| usize::try_from(len).unwrap_or(usize::MAX)))
             }
-            Some(ResolvedPartBytes::Scratch) => Ok(Some(())),
-            None => Ok(None),
+            MultiKeyPartSource::Arrow(cols) => {
+                let bytes = arrow_bytes_at(part_key_column(cols, key_idx)?, rep.code() as usize)?;
+                Ok(bytes.map(<[u8]>::len))
+            }
         }
     }
 }
@@ -1609,7 +1610,7 @@ include!("direct_count.rs");
 /// dictionary `values` array so zero-copy [`RetainedFlatDict`] and cached
 /// front-coded handles remain directly recognizable.
 fn unwrap_dict_values_shell(mut values: vortex::array::ArrayRef) -> vortex::array::ArrayRef {
-    use crate::vortex_engine::vector::unwrap_shared;
+    use crate::vortex_scan::vector::unwrap_shared;
     use vortex::array::arrays::Slice;
     use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 
@@ -1684,7 +1685,7 @@ fn slice_ancestors(
     off: usize,
     len: usize,
 ) -> DataFusionResult<Vec<vortex::array::validity::Validity>> {
-    use crate::vortex_engine::vector::slice_validity;
+    use crate::vortex_scan::vector::slice_validity;
     ancestors
         .iter()
         .map(|v| slice_validity(v, off, len))
@@ -1735,7 +1736,7 @@ pub(crate) fn unwrap_dict_leaves(
     ancestors: Vec<vortex::array::validity::Validity>,
     out: &mut Vec<UnwrappedDictLeaf>,
 ) -> DataFusionResult<()> {
-    use crate::vortex_engine::vector::{slice_validity, unwrap_shared};
+    use crate::vortex_scan::vector::{slice_validity, unwrap_shared};
     use vortex::array::arrays::dict::DictArraySlotsExt as _;
     use vortex::array::arrays::filter::FilterArraySlotsExt as _;
     use vortex::array::arrays::masked::{MaskedArrayExt as _, MaskedArraySlotsExt as _};
@@ -1841,7 +1842,7 @@ fn unwrap_filtered_dict_leaves(
     mut ancestors: Vec<vortex::array::validity::Validity>,
     out: &mut Vec<UnwrappedDictLeaf>,
 ) -> DataFusionResult<()> {
-    use crate::vortex_engine::vector::unwrap_shared;
+    use crate::vortex_scan::vector::unwrap_shared;
     use vortex::array::arrays::dict::DictArraySlotsExt as _;
     use vortex::array::arrays::filter::FilterArraySlotsExt as _;
     use vortex::array::arrays::masked::{MaskedArrayExt as _, MaskedArraySlotsExt as _};
@@ -1908,7 +1909,7 @@ fn unwrap_filtered_dict_leaves(
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
             }
             let sliced_mv =
-                crate::vortex_engine::vector::slice_validity(&filtered_mv, range.start, range.len())?;
+                crate::vortex_scan::vector::slice_validity(&filtered_mv, range.start, range.len())?;
             if matches!(sliced_mv, Validity::AllInvalid) {
                 out.push(UnwrappedDictLeaf::AllNull(range.len()));
                 return Ok(());
@@ -2201,7 +2202,7 @@ mod scan_track2_tests {
         lay.native_prefix_pattern = Some(crate::storage::dictionary::derive::PrefixDelimPattern { strip_www: true });
         let cw_words = crate::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
         Arc::new(CountWalkScanShared {
-            scheduler: Arc::new(crate::vortex_engine::morsel::MorselScheduler::new(&spec.file_scan_config, 1)),
+            scheduler: Arc::new(crate::vortex_scan::morsel::MorselScheduler::new(&spec.file_scan_config, 1)),
             scan_pool: Arc::new(SharedFileScanPool::empty()),
             parallel_row_range: false,
             spec,

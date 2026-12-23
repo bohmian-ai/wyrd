@@ -57,6 +57,7 @@ async fn fc_consumers_write_vortex_file(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(slice_rows),
             sort_values: true,
+            ..Default::default()
         })
         .with_btrblocks_builder(
             BtrBlocksCompressorBuilder::from_session(session)
@@ -86,9 +87,12 @@ async fn fc_consumers_write_vortex_file(
     for arr in v_batches {
         writer.push(arr).await.expect("push slice");
     }
-    let seal = crate::vortex::VortexSeal::new(schema, seal_name.to_owned(), *FIXTURE_TENANT, None);
     let _ = writer
-        .finish_with_metadata(seal.segments().expect("seal segments"))
+        .finish_with_metadata(crate::test_fixtures::seal_segments(
+            schema,
+            seal_name,
+            *FIXTURE_TENANT,
+        ))
         .await
         .expect("finish vortex file");
     Bytes::from(sink)
@@ -224,7 +228,8 @@ impl FcConsumerSqlHarness {
                 .optimize(filtered, &opts)
                 .expect("projection pushdown");
         let fused = super::super::fused::fuse_vortex_plans(projected);
-        let grant = crate::attempt::ExecutionAttempt::new(tokio_util::sync::CancellationToken::new());
+        let grant =
+            crate::attempt::ExecutionAttempt::new(tokio_util::sync::CancellationToken::new());
         bind_plan_attempt_context(
             fused.as_ref(),
             Some(grant.cancellation().clone()),
@@ -1532,7 +1537,8 @@ fn fc_consumers_verify_representative_eviction_lifetime(
     assert!(!pinned_borrower.table().is_empty());
     let evicted_cached_entry = fc_consumers_build_evicted_entry(pinned_borrower, sql_pool);
     let mut scratch = FrontCodedResolveScratch::for_entry(&evicted_cached_entry);
-    let decoded_after_evict = scratch.with_entry(&evicted_cached_entry, 1, |opt| opt.map(<[u8]>::to_vec))
+    let decoded_after_evict = scratch
+        .with_entry(&evicted_cached_entry, 1, |opt| opt.map(<[u8]>::to_vec))
         .expect("pinned borrower must decode exact entry bytes after cache eviction");
     drop(scratch);
     assert_eq!(
@@ -1604,138 +1610,83 @@ fn fc_consumers_make_collision_array() -> vortex::array::ArrayRef {
     .into_array()
 }
 
-/// Decodes flushed `CompactFixed64StrKey` count groups using `decoder` into an
-/// ordered `(fixed_key, decoded_bytes) -> count` map.
-///
-/// # Panics
-///
-/// Panics if lazy front-coded survivor decoding fails.
-fn fc_consumers_collect_collision_groups(
-    flushed_parts: &[Vec<
-        crate::vortex_engine::partitions::FlushedPart<
-            crate::vortex_engine::key_layout::CompactFixed64StrKey,
-        >,
-    >],
-    store: &crate::vortex_engine::german_str::StrStore<'_>,
-    decoder: &mut crate::vortex_engine::german_str::StrOutputDecoder,
-) -> std::collections::BTreeMap<(u64, Option<Vec<u8>>), u64> {
-    let mut coll_groups: std::collections::BTreeMap<(u64, Option<Vec<u8>>), u64> =
-        std::collections::BTreeMap::new();
-    for part_vec in flushed_parts {
-        for flushed in part_vec {
-            for (i, &k) in flushed.keys.iter().enumerate() {
-                let s = decoder
-                    .with_decoded_bytes(store, k.str, |opt| opt.map(<[u8]>::to_vec))
-                    .expect("decode colliding survivor");
-                *coll_groups.entry((k.fixed, s)).or_insert(0) += flushed.accs[i].lo;
-            }
-        }
-    }
-    coll_groups
-}
-
-/// Verifies end-to-end `FixedPlusStr` forced 64-bit hash collision grouping on
-/// `BorrowedDict::FrontCodedFingerprints`, lazy survivor decoding, and live
-/// decoder scratch pool settlement.
+/// Two dictionary entries whose fingerprints share the routing word stay
+/// separate `FixedPlusStr` groups through `T1` and the owner, and each group's
+/// representative decodes to its own string under a live charge.
 ///
 /// # Panics
 ///
 /// Panics if colliding keys coalesce, group counts diverge, or pool
 /// accounting fails.
-fn fc_consumers_verify_forced_hash_collision_grouping(build_session: &VortexSession) {
-    use crate::vortex_engine::agg_state::{AggKind, ScatterSpec};
-    use crate::vortex_engine::german_str::{
-        GermanStr, SharedBorrowedDictRegistry, StrArena, StrComparisonScratch, StrOutputDecoder,
-        StrStore,
-    };
-    use crate::vortex_engine::ingest::WorkerKeyState;
-    use crate::vortex_engine::key_layout::{CompactFixed64StrKey, GroupKey};
+fn fc_consumers_verify_forced_hash_collision_grouping() {
+    use crate::engine::{RecordDesc, SlotKind};
+    use crate::fused::test_support::fold_records_through_t1_and_owner;
 
-    let fc_arr = fc_consumers_make_collision_array();
+    const ROUTE: u64 = 0xCAFE_BABE;
     let coll_pool: Arc<dyn MemoryPool> = Arc::new(
         datafusion::execution::memory_pool::GreedyMemoryPool::new(1 << 20),
     );
     let coll_entry = Arc::new(
         CachedFrontCodedFingerprintsEntry::new_for_test(
             crate::storage::file_cache::DictFingerprintTable {
-                fingerprints: vec![[0xCAFE_BABE_u64, 1], [0xCAFE_BABE_u64, 2]].into_boxed_slice(),
+                fingerprints: vec![[ROUTE, 1], [ROUTE, 2]].into_boxed_slice(),
                 validity: None,
             },
-            fc_arr.clone(),
+            fc_consumers_make_collision_array(),
         )
         .with_pool_for_test(Arc::clone(&coll_pool)),
     );
-    let reg = SharedBorrowedDictRegistry::new(&coll_pool, false);
-    let slot = reg
-        .register_front_coded_fingerprints(&fc_arr, Arc::clone(&coll_entry), build_session)
-        .expect("register front-coded fingerprints");
-    let shared = reg.snapshot();
-    let arena = StrArena::new();
-    let store = StrStore::single(&shared, arena.as_slice());
-    let k0 = CompactFixed64StrKey::new(
-        42,
-        GermanStr::from_fp128_dict_entry(slot, 0, 1),
-        0xCAFE_BABE_u64,
-    );
-    let k1 = CompactFixed64StrKey::new(
-        42,
-        GermanStr::from_fp128_dict_entry(slot, 1, 2),
-        0xCAFE_BABE_u64,
-    );
-    let mut cmp_scratch = StrComparisonScratch::default();
-    assert!(
-        !<CompactFixed64StrKey as GroupKey>::try_eq_key(k0, k1, &store, &mut cmp_scratch)
-            .expect("eq"),
-        "FixedPlusStr keys sharing fp_lo with distinct fp_hi must not coalesce"
-    );
+    let desc = RecordDesc::try_new(3, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("fixed plus string record");
+    let records: Vec<_> = [(0_u32, 3), (1, 2), (0, 4)]
+        .iter()
+        .map(|&(code, count)| {
+            let fp = coll_entry.table.fp128(code).expect("valid code");
+            let mut rec = vec![0_u64; desc.words()];
+            rec[..3].copy_from_slice(&[42, fp[0], fp[1]]);
+            rec[desc.slots[0].offset] = count;
+            rec[desc.slots[1].offset] = u64::from(code);
+            rec
+        })
+        .collect();
+    let (_, owned) = fold_records_through_t1_and_owner(&desc, &records, &coll_pool);
 
-    let coll_aggs = [AggKind::CountStar];
-    let coll_scatter = ScatterSpec::build(&coll_aggs);
-    let mut coll_state = WorkerKeyState::<CompactFixed64StrKey>::new_with_pool(
-        &coll_aggs,
-        &coll_scatter,
-        Some(&coll_pool),
-    );
-    coll_state.ingest_count_only_run(k0, 0xCAFE_BABE_u64, 3, &coll_aggs, &shared, &arena);
-    coll_state.ingest_count_only_run(k1, 0xCAFE_BABE_u64, 2, &coll_aggs, &shared, &arena);
-    coll_state.ingest_count_only_run(k0, 0xCAFE_BABE_u64, 4, &coll_aggs, &shared, &arena);
-    let finished = coll_state.finish(0, &coll_aggs).expect("finish");
-    let mut decoder = StrOutputDecoder::new();
-    let coll_groups =
-        fc_consumers_collect_collision_groups(&finished.flushed, &store, &mut decoder);
+    let mut scratch = FrontCodedResolveScratch::for_entry(&coll_entry);
+    let groups: std::collections::BTreeMap<_, _> = owned
+        .values()
+        .map(|rec| {
+            let code = u32::try_from(rec[desc.slots[1].offset]).expect("dictionary code");
+            let bytes = scratch
+                .with_entry(&coll_entry, code, |bytes| bytes.map(<[u8]>::to_vec))
+                .expect("decode colliding survivor");
+            ((rec[0], bytes), rec[desc.slots[0].offset])
+        })
+        .collect();
     assert_eq!(
-        coll_groups.len(),
-        2,
-        "forced 64-bit collision must aggregate into 2 distinct FixedPlusStr groups"
+        groups,
+        std::collections::BTreeMap::from([
+            ((42, Some(b"collision-left-payload".to_vec())), 7),
+            ((42, Some(b"collision-right-payload".to_vec())), 2),
+        ]),
+        "keys sharing the routing word must not coalesce"
     );
-    assert_eq!(
-        coll_groups.get(&(42, Some(b"collision-left-payload".to_vec()))),
-        Some(&7)
-    );
-    assert_eq!(
-        coll_groups.get(&(42, Some(b"collision-right-payload".to_vec()))),
-        Some(&2)
-    );
-    drop(finished);
-    drop(shared);
-    drop(reg);
     drop(coll_entry);
     assert!(
         coll_pool.reserved() > 0,
-        "live decoder front-coded scratch must stay charged until dropped"
+        "live front-coded scratch must stay charged until dropped"
     );
-    drop(decoder);
+    drop(scratch);
     assert_eq!(coll_pool.reserved(), 0);
 }
 
 /// Verifies governed memory refusal before allocation on an 8-byte pool for
-/// both lazy front-coded resolution and borrowed-dict registry slot growth.
+/// both lazy front-coded resolution and winner representative decoding.
 ///
 /// # Panics
 ///
 /// Panics if either operation succeeds instead of refusing or leaks pool
 /// reservations.
-fn fc_consumers_verify_tight_pool_refusal(build_session: &VortexSession) {
+fn fc_consumers_verify_tight_pool_refusal() {
     let fc_arr = fc_consumers_make_collision_array();
     let zero_pool: Arc<dyn MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(8));
@@ -1751,23 +1702,20 @@ fn fc_consumers_verify_tight_pool_refusal(build_session: &VortexSession) {
     );
     let mut tight_scratch = FrontCodedResolveScratch::for_entry(&tight_entry);
     assert!(
-        tight_scratch.with_entry(&tight_entry, 0, |_| ())
-            .is_err(),
+        tight_scratch.with_entry(&tight_entry, 0, |_| ()).is_err(),
         "8-byte pool must refuse lazy front-coded resolve before growing scratch"
     );
     drop(tight_scratch);
     assert_eq!(zero_pool.reserved(), 0);
-    let tight_reg = crate::vortex_engine::german_str::SharedBorrowedDictRegistry::new(
-        &zero_pool, false,
-    );
-    let reg_err = tight_reg
-        .register_front_coded_fingerprints(&fc_arr, Arc::clone(&tight_entry), build_session)
-        .expect_err("8-byte pool must refuse slot vector growth before allocation");
+    let part = crate::fused::distinct_exec::plan::TextPart::FrontCoded(tight_entry);
+    let err = part
+        .with_resolved_bytes(0, |bytes| Ok(bytes.len()))
+        .expect_err("8-byte pool must refuse a winner decode before allocation");
     assert!(
-        matches!(reg_err, DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted, got {reg_err:?}"
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got {err:?}"
     );
-    drop(tight_reg);
+    drop(part);
     assert_eq!(zero_pool.reserved(), 0);
 }
 
@@ -1823,8 +1771,8 @@ async fn front_coded_consumers_materialize_only_required_dictionary_state() {
 
     fc_consumers_verify_representative_eviction_lifetime(&harness, &sql_pool);
     fc_consumers_verify_like_predicate_expansion(&harness, &sql_pool, expected.like_counts).await;
-    fc_consumers_verify_forced_hash_collision_grouping(&build_session);
-    fc_consumers_verify_tight_pool_refusal(&build_session);
+    fc_consumers_verify_forced_hash_collision_grouping();
+    fc_consumers_verify_tight_pool_refusal();
 }
 
 /// Persists a 1-column `Struct(phrase: Dict(VarBinView))` Vortex file of

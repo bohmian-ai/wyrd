@@ -66,7 +66,7 @@ use crate::diagnostics::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC,
     SEGMENTS_SCANNED_METRIC,
 };
-use crate::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
+use crate::vortex_scan::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
 use crate::vortex_scan::prepared_lanes::df_vortex_err;
 use crate::vortex_scan::{WorkerScanCursor, partitionable_file_rows};
 
@@ -829,7 +829,7 @@ pub(crate) fn prove_compact_front_coded_binding(
         }
         if !expr_proven_independent_of_col(pred, table_col_idx, field.name(), file_schema) {
             if allow_derived_and_same_col_aggs
-                && crate::vortex_engine::dict_eval::expr_uses_col_only_for_emptiness_or_nullability(
+                && crate::vortex_scan::dict_eval::expr_uses_col_only_for_emptiness_or_nullability(
                     pred,
                     table_col_idx,
                     field.name(),
@@ -1426,7 +1426,7 @@ impl SharedFileScanPool {
 }
 
 /// Estimates the rows `file` schedules for worker sizing and row-range
-/// eligibility, without IO: [`crate::vortex_engine::morsel::planned_file_rows`]
+/// eligibility, without IO: [`crate::vortex_scan::morsel::planned_file_rows`]
 /// (which may be an inexact statistic), else (only for an unplanned whole
 /// file) already-cached opened Vortex file metadata. Never a physical scan
 /// bound: row partitioning uses [`partitionable_file_rows`].
@@ -1435,14 +1435,14 @@ fn resolve_known_file_rows(
     vortex_source: &VortexSource,
     object_store: &Arc<dyn ObjectStore>,
 ) -> Option<u64> {
-    if let Some(rows) = crate::vortex_engine::morsel::planned_file_rows(file) {
+    if let Some(rows) = crate::vortex_scan::morsel::planned_file_rows(file) {
         return Some(rows);
     }
     let planned = file
         .extensions
         .get::<VortexAccessPlan>()
         .is_some_and(|p| p.selection().is_some());
-    if planned || file.range.is_some() {
+    if planned {
         return None;
     }
     crate::vortex_scan::lookup_cached_opened_vortex_file(
@@ -1455,6 +1455,10 @@ fn resolve_known_file_rows(
 
 /// Returns `true` when `filtered_config` benefits from independent intra-file
 /// row-range parallel scans instead of coalesced [`SharedFileScanPool`] streams.
+///
+/// `MorselScheduler::try_new_row_partitioned_reserved` coalesces DataFusion's
+/// contiguous full-file byte splits before partitioning by row range, so
+/// byte-split large files and skewed multi-file layouts remain eligible.
 fn is_parallel_row_range_eligible(
     filtered_config: &FileScanConfig,
     vortex_source: &VortexSource,
@@ -1464,34 +1468,46 @@ fn is_parallel_row_range_eligible(
     if target_partitions <= 1 {
         return false;
     }
-    let mut total_files = 0_usize;
+    let mut seen_paths: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut unique_files = 0_usize;
     let mut total_bytes = 0_u64;
+    let mut max_file_bytes = 0_u64;
     let mut max_file_rows = 0_u64;
     let mut any_rows_known = false;
     for fg in &filtered_config.file_groups {
         for file in fg.files() {
-            if file.range.is_some() {
-                return false;
-            }
             if let Some(plan) = file.extensions.get::<VortexAccessPlan>()
                 && plan.selection().is_some()
                 && plan.row_ranges().is_none()
             {
                 return false;
             }
-            total_files = total_files.saturating_add(1);
-            total_bytes = total_bytes.saturating_add(file.object_meta.size);
+            if seen_paths.insert(file.object_meta.location.as_ref()) {
+                unique_files = unique_files.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(file.object_meta.size);
+                max_file_bytes = max_file_bytes.max(file.object_meta.size);
+            }
             if let Some(rows) = resolve_known_file_rows(file, vortex_source, object_store) {
                 any_rows_known = true;
                 max_file_rows = max_file_rows.max(rows);
             }
         }
     }
-    if total_files == 0 || total_files >= target_partitions {
+    if unique_files == 0 {
+        return false;
+    }
+    let per_worker_bytes = total_bytes.div_ceil(target_partitions as u64).max(1);
+    let avg_bytes = total_bytes / (unique_files as u64).max(1);
+    let skew_threshold = per_worker_bytes
+        .saturating_mul(3)
+        .div_ceil(2)
+        .max(avg_bytes);
+    let has_skewed_oversized = max_file_bytes > skew_threshold;
+    if unique_files >= target_partitions && !has_skewed_oversized {
         return false;
     }
     max_file_rows >= MIN_PARALLEL_INTRA_FILE_ROWS
-        || (total_files == 1 && !any_rows_known && total_bytes >= 1024 * 1024)
+        || (unique_files == 1 && !any_rows_known && total_bytes >= 1024 * 1024)
 }
 
 /// Computes an adaptive worker budget bounded by `target_partitions`, input
@@ -1716,6 +1732,9 @@ impl GroupedMorselCursor {
                     }
                     return Some(m);
                 }
+                // Explicitly drop the exhausted active claim before installing
+                // a new claim on `self.worker_idx`'s slot.
+                self.active_claim = None;
                 self.active_claim = self.seed_claim.take().or_else(|| {
                     MorselScheduler::claim_for_worker(&self.scheduler, self.worker_idx)
                 });

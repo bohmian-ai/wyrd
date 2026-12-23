@@ -81,6 +81,7 @@ async fn write_front_coded_test_file_bytes(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(8_192),
             sort_values: true,
+            ..Default::default()
         })
         .with_btrblocks_builder(
             BtrBlocksCompressorBuilder::from_session(&session)
@@ -109,14 +110,12 @@ async fn write_front_coded_test_file_bytes(
     for arr in v_batches {
         writer.push(arr).await.expect("push batch");
     }
-    let seal = crate::vortex::VortexSeal::new(
-        schema,
-        "test-r3-front-coded".to_owned(),
-        *FIXTURE_TENANT,
-        None,
-    );
     let _ = writer
-        .finish_with_metadata(seal.segments().expect("seal segments"))
+        .finish_with_metadata(crate::test_fixtures::seal_segments(
+            schema,
+            "test-r3-front-coded",
+            *FIXTURE_TENANT,
+        ))
         .await
         .expect("finish");
     Bytes::from(sink)
@@ -227,18 +226,15 @@ async fn run_front_coded_test_sql_result(
     let projected = datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
         .optimize(filtered, &opts)
         .expect("projection pushdown");
-    let fused = super::super::vortex_engine::planner::fuse_vortex_plans(projected);
+    let fused = crate::aggregate_exec::planner::fuse_vortex_plans(projected);
     let grant = crate::attempt::ExecutionAttempt::new(tokio_util::sync::CancellationToken::new());
     bind_plan_attempt_context(
         fused.as_ref(),
         Some(grant.cancellation().clone()),
         Some(Arc::clone(&pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
     );
-    let task_ctx = crate::attempt::bind_test_attempt(
-        datafusion::prelude::SessionConfig::new(),
-        pool,
-        grant,
-    );
+    let task_ctx =
+        crate::attempt::bind_test_attempt(datafusion::prelude::SessionConfig::new(), pool, grant);
     datafusion::physical_plan::collect(fused, task_ctx).await
 }
 
@@ -382,7 +378,7 @@ fn make_tagged_front_coded_values(
 }
 
 /// Verifies cold front-coded SQL admission into `ImmutableFileCache::flat_dicts`
-/// without populating the legacy `DecodedOnPairCache`, returning post-query
+/// without populating the `DecodedOnPairCache`, returning post-query
 /// `flat_dicts` cache statistics.
 ///
 /// # Panics
@@ -430,7 +426,7 @@ async fn verify_flat_dict_cold_query(
             .expect("onpair cache")
             .total_bytes(),
         0,
-        "front-coded FlatDict scans must not populate duplicate legacy VarBinView cache"
+        "front-coded FlatDict scans must not populate duplicate VarBinView cache"
     );
     let dict_stats_after_q1 = file_cache.stats()[2];
     assert!(
@@ -497,7 +493,7 @@ async fn verify_flat_dict_warm_reuse(
             .expect("onpair cache")
             .total_bytes(),
         0,
-        "repeat front-coded FlatDict query must keep legacy DecodedOnPairCache empty"
+        "repeat front-coded FlatDict query must keep DecodedOnPairCache empty"
     );
     let dict_stats_after_q2 = file_cache.stats()[2];
     assert!(
@@ -564,12 +560,12 @@ fn verify_flat_dict_two_tenant_isolation(file_cache: &Arc<ImmutableFileCache>, p
     let other_tenant = DataTenantId::new_v7();
     assert!(
         file_cache
-            .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
-                tenant_id: other_tenant,
-                object: ObjectIdentity::from_path(path.as_ref(), None),
-                col_id: 501,
-                dict_slice_id: 0,
-            })
+            .get_flat_dict(&crate::storage::file_cache::FlatDictKey::logical(
+                other_tenant,
+                ObjectIdentity::from_path(path.as_ref(), None),
+                501,
+                0,
+            ))
             .is_none()
     );
     let slice_map = Arc::new(RwLock::new(HashMap::from([(
@@ -588,20 +584,20 @@ fn verify_flat_dict_two_tenant_isolation(file_cache: &Arc<ImmutableFileCache>, p
         .decode_front_coded(tenant_b_vals, &mut exec_ctx)
         .expect("decode tenant B same object key");
     let entry_a = file_cache
-        .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
-            tenant_id: *FIXTURE_TENANT,
-            object: ObjectIdentity::from_path(path.as_ref(), None),
-            col_id: 501,
-            dict_slice_id: 0,
-        })
+        .get_flat_dict(&crate::storage::file_cache::FlatDictKey::logical(
+            *FIXTURE_TENANT,
+            ObjectIdentity::from_path(path.as_ref(), None),
+            501,
+            0,
+        ))
         .expect("tenant A FlatDict still resident");
     let entry_b = file_cache
-        .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
-            tenant_id: other_tenant,
-            object: ObjectIdentity::from_path(path.as_ref(), None),
-            col_id: 501,
-            dict_slice_id: 0,
-        })
+        .get_flat_dict(&crate::storage::file_cache::FlatDictKey::logical(
+            other_tenant,
+            ObjectIdentity::from_path(path.as_ref(), None),
+            501,
+            0,
+        ))
         .expect("tenant B FlatDict admitted under same object key");
     assert!(
         !Arc::ptr_eq(&entry_a, &entry_b),
@@ -644,7 +640,7 @@ async fn verify_flat_dict_sql_refusal(
     warehouse.storage().clear_data_cache_for_test();
     opened_vortex_file_cache().invalidate_and_sync(path, *FIXTURE_TENANT);
     let builds_before = file_cache.dict_hot_path_stats().flat_dict_builds;
-    let fallbacks_before = file_cache.dict_hot_path_stats().legacy_dict_fallbacks;
+    let fallbacks_before = file_cache.dict_hot_path_stats().dict_fallbacks;
     let tight_sql_pool = RecordingMemoryPool::new(128);
     let refused_sql_err = run_front_coded_test_sql_result(
         Arc::clone(warehouse),
@@ -671,7 +667,7 @@ async fn verify_flat_dict_sql_refusal(
         "refused front-coded SQL must NOT start FlatDict expansion before execution admission"
     );
     assert_eq!(
-        file_cache.dict_hot_path_stats().legacy_dict_fallbacks,
+        file_cache.dict_hot_path_stats().dict_fallbacks,
         fallbacks_before,
         "refused front-coded SQL must NOT fall back to uncharged default decode"
     );
@@ -1065,14 +1061,14 @@ async fn verify_flat_dict_utf8_view_sql(
     );
 }
 
-/// Builds a single-input `Utf8View` scalar [`super::super::vortex_engine::dict_eval::ComputedColSpec`]
+/// Builds a single-input `Utf8View` scalar [`crate::vortex_scan::dict_eval::ComputedColSpec`]
 /// targeting column 0 of `input_schema`.
 fn make_utf8_view_computed_spec(
     fn_name: &str,
     udf: Arc<datafusion::logical_expr::ScalarUDF>,
     input_schema: &Arc<Schema>,
     out_name: &str,
-) -> super::super::vortex_engine::dict_eval::ComputedColSpec {
+) -> crate::vortex_scan::dict_eval::ComputedColSpec {
     let col_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
         datafusion::physical_expr::expressions::Column::new("cat_a", 0),
     );
@@ -1085,7 +1081,7 @@ fn make_utf8_view_computed_spec(
             Arc::clone(&out_field),
             Arc::new(datafusion::config::ConfigOptions::default()),
         ));
-    super::super::vortex_engine::dict_eval::ComputedColSpec::new(
+    crate::vortex_scan::dict_eval::ComputedColSpec::new(
         expr,
         vec![0],
         Arc::clone(input_schema),
@@ -1093,16 +1089,16 @@ fn make_utf8_view_computed_spec(
     )
 }
 
-/// Wraps a 128-row dictionary column into a [`super::super::vortex_engine::vector::DecodedSegment`]
+/// Wraps a 128-row dictionary column into a [`crate::vortex_scan::vector::DecodedSegment`]
 /// for direct `materialize_computed_cols` tests.
 fn make_single_dict_test_segment(
     codes: vortex::array::arrays::PrimitiveArray,
     values: vortex::array::ArrayRef,
-) -> super::super::vortex_engine::vector::DecodedSegment {
-    super::super::vortex_engine::vector::DecodedSegment {
+) -> crate::vortex_scan::vector::DecodedSegment {
+    crate::vortex_scan::vector::DecodedSegment {
         len: 128,
-        columns: vec![super::super::vortex_engine::vector::VortexColumn::Dict {
-            codes: super::super::vortex_engine::vector::DictCodes::Primitive(codes),
+        columns: vec![crate::vortex_scan::vector::VortexColumn::Dict {
+            codes: crate::vortex_scan::vector::DictCodes::Primitive(codes),
             codes_validity: vortex::mask::Mask::new_true(128),
             values,
             compacted: None,
@@ -1114,22 +1110,22 @@ fn make_single_dict_test_segment(
 
 /// Directly observes `DictEvalCache` + `SharedDictEvalRegistry` view-descriptor
 /// charging for `Utf8View` over a retained `FlatDict` through
-/// `materialize_computed_cols`, verifying shared single charge and clear release.
+/// `materialize_computed_cols`, verifying shared single charge and release on drop.
 ///
 /// # Panics
 ///
-/// Panics if descriptor bytes are mischarged, duplicated, or leaked on clear.
+/// Panics if descriptor bytes are mischarged, duplicated, or leaked on drop.
 fn verify_flat_dict_utf8_view_descriptor_charging(
     file_cache: &Arc<ImmutableFileCache>,
     path: &Path,
 ) {
     let retained_entry = file_cache
-        .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
-            tenant_id: *FIXTURE_TENANT,
-            object: ObjectIdentity::from_path(path.as_ref(), None),
-            col_id: 501,
-            dict_slice_id: 0,
-        })
+        .get_flat_dict(&crate::storage::file_cache::FlatDictKey::logical(
+            *FIXTURE_TENANT,
+            ObjectIdentity::from_path(path.as_ref(), None),
+            501,
+            0,
+        ))
         .expect("cached FlatDict entry");
     let dict_len = retained_entry.value().len();
     let expected_descriptor_bytes = dict_len * std::mem::size_of::<u128>();
@@ -1158,47 +1154,37 @@ fn verify_flat_dict_utf8_view_descriptor_charging(
     let dict_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
     let dict_pool_dyn: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
         Arc::clone(&dict_pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
-    let shared_eval =
-        super::super::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&dict_pool_dyn);
-    let mut eval_cache = super::super::vortex_engine::dict_eval::DictEvalCache::default();
+    let shared_eval = crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(&dict_pool_dyn);
+    let mut eval_cache = crate::vortex_scan::dict_eval::DictEvalCache::default();
     let session = oracle_vortex_session();
     let mut exec_ctx = session.create_execution_ctx();
     let codes_arr = vortex::array::arrays::PrimitiveArray::from_iter(
         (0..128_u32).map(|i| i % u32::try_from(dict_len).expect("u32")),
     );
-    let mut dctx = super::super::vortex_engine::dict_eval::DictEvalCtx {
+    let mut dctx = crate::vortex_scan::dict_eval::DictEvalCtx {
         cache: &mut eval_cache,
         shared_eval: &shared_eval,
-        shared_dicts: None,
         session: &session,
         ctx: &mut exec_ctx,
     };
     let mut seg1 = make_single_dict_test_segment(codes_arr.clone(), source_values.clone());
-    super::super::vortex_engine::dict_eval::materialize_computed_cols(
-        &mut seg1,
-        &[spec1],
-        &mut dctx,
-    )
-    .expect("materialize first generic dict expr under Utf8View");
+    crate::vortex_scan::dict_eval::materialize_computed_cols(&mut seg1, &[spec1], &mut dctx)
+        .expect("materialize first generic dict expr under Utf8View");
     let charged_first = dctx.cache.allocated_bytes();
     assert!(
         charged_first >= expected_descriptor_bytes && charged_first < flat_dict_retained,
         "Utf8View descriptor backing ({expected_descriptor_bytes}B) must be charged separately from FlatDict payload+offsets ({flat_dict_retained}B), got {charged_first}"
     );
     let mut seg2 = make_single_dict_test_segment(codes_arr, source_values);
-    super::super::vortex_engine::dict_eval::materialize_computed_cols(
-        &mut seg2,
-        &[spec2],
-        &mut dctx,
-    )
-    .expect("materialize second generic dict expr sharing Utf8View descriptors");
+    crate::vortex_scan::dict_eval::materialize_computed_cols(&mut seg2, &[spec2], &mut dctx)
+        .expect("materialize second generic dict expr sharing Utf8View descriptors");
     assert_eq!(
         dctx.cache.allocated_bytes(),
         charged_first,
         "repeated use of cached Utf8View descriptors must share the single charge"
     );
-    dctx.cache.clear();
-    assert_eq!(dctx.cache.allocated_bytes(), 0);
+    drop((seg1, seg2, eval_cache, shared_eval));
+    assert_eq!(dict_pool.reserved(), 0);
 }
 
 /// R3 proof for FIND-R12-03: real current-edition front-coded dictionary
@@ -1320,12 +1306,12 @@ async fn r3_real_front_coded_dictionary_nullable_utf8_reuses_flat_dict() {
     );
 
     let retained = file_cache
-        .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
-            tenant_id: *FIXTURE_TENANT,
-            object: ObjectIdentity::from_path(path.as_ref(), None),
-            col_id: 501,
-            dict_slice_id: 0,
-        })
+        .get_flat_dict(&crate::storage::file_cache::FlatDictKey::logical(
+            *FIXTURE_TENANT,
+            ObjectIdentity::from_path(path.as_ref(), None),
+            501,
+            0,
+        ))
         .expect("nullable front-coded column must admit FlatDict");
     let dict = crate::storage::CachedDecodedVarBinView::from_retained_flat_dict(
         crate::storage::file_cache::RetainedFlatDict::Cached(retained),

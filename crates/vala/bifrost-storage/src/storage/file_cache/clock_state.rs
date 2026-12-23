@@ -12,10 +12,9 @@ use tokio::sync::Notify;
 
 use super::charged_entry::ChargedEntry;
 use super::entries::{
-    ConditionEntry, ConditionKey, DictEvalEntry, DictFilterKey, PreparedFileIndex,
-    PreparedIndexKey, RetainedBytes, UnwrappedSegment, UnwrappedSegmentKey,
+    PreparedFileIndex, PreparedIndexKey, RetainedBytes, UnwrappedSegment, UnwrappedSegmentKey,
 };
-use super::flat_dict::{FlatDict, FlatDictKey, NullableFlatDict};
+use super::flat_dict::{ColumnDict, ColumnDictKey, FlatDict, FlatDictKey, NullableFlatDict};
 use crate::resources::MetadataReservation;
 use crate::storage::single_flight::SingleFlightGate;
 
@@ -24,7 +23,7 @@ use crate::storage::single_flight::SingleFlightGate;
 pub(super) const MAX_POOL_EVICTION_ROUNDS: usize = 4;
 
 /// Number of logical entry classes tracked in [`ImmutableFileCache`].
-pub(super) const CACHE_KIND_COUNT: usize = 5;
+pub(super) const CACHE_KIND_COUNT: usize = 3;
 
 /// Outcome of a single-flight cache lookup/admission.
 #[derive(Debug)]
@@ -141,7 +140,7 @@ pub(super) struct DictHotPathStats {
     /// front-coded bytes without expanding full string payloads.
     pub(super) fingerprint_only_builds: AtomicU64,
     /// Total fallbacks to legacy `VarBinView` decoding.
-    pub(super) legacy_dict_fallbacks: AtomicU64,
+    pub(super) dict_fallbacks: AtomicU64,
     /// Total front-coded dictionary prefix scans performed for payload estimation.
     pub(super) prefix_scans: AtomicU64,
     /// Distinct [`FlatDictKey`] identities previously built in this cache
@@ -176,7 +175,7 @@ pub struct DictHotPathStatsSnapshot {
     pub flat_dict_hits: u64,
     /// Total fallbacks to legacy `VarBinView` decoding (NULLs, `>4 GiB`, or
     /// missing `SegmentIdentity`).
-    pub legacy_dict_fallbacks: u64,
+    pub dict_fallbacks: u64,
     /// Total O(N) front-coded dictionary prefix scans performed for payload
     /// estimation.
     pub prefix_scans: u64,
@@ -201,22 +200,19 @@ pub(super) enum CacheKind {
     UnwrappedSegment = 0,
     /// Decoded per-file footer and `8,192`-row granule statistics index.
     PreparedIndex = 1,
-    /// Contiguous decoded string/binary dictionary slice.
+    /// Contiguous decoded string/binary dictionary slice, or the whole-column
+    /// table of a column stored without one.
     FlatDict = 2,
-    /// Infallible dictionary predicate bitset or code transform table.
-    DictFilter = 3,
-    /// Per-file granule predicate match mask.
-    Condition = 4,
 }
 
 impl CacheKind {
-    /// Returns the `[0..5)` stats/accounting array index for this entry class.
+    /// Returns the `[0..CACHE_KIND_COUNT)` stats/accounting array index for this entry class.
     pub(super) const fn index(self) -> usize {
         self as usize
     }
 }
 
-/// Unified tenant-scoped key across all five immutable-file entry classes.
+/// Unified tenant-scoped key across all immutable-file entry classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum UnifiedCacheKey {
     /// Layer-1 unwrapped segment key.
@@ -225,10 +221,8 @@ pub(super) enum UnifiedCacheKey {
     PreparedIndex(PreparedIndexKey),
     /// Contiguous flat dictionary key.
     FlatDict(FlatDictKey),
-    /// Dictionary filter/transform key.
-    DictFilter(DictFilterKey),
-    /// Per-file granule condition key.
-    Condition(ConditionKey),
+    /// Whole-column code table key.
+    ColumnDict(ColumnDictKey),
 }
 
 impl UnifiedCacheKey {
@@ -237,9 +231,7 @@ impl UnifiedCacheKey {
         match self {
             Self::UnwrappedSegment(_) => CacheKind::UnwrappedSegment,
             Self::PreparedIndex(_) => CacheKind::PreparedIndex,
-            Self::FlatDict(_) => CacheKind::FlatDict,
-            Self::DictFilter(_) => CacheKind::DictFilter,
-            Self::Condition(_) => CacheKind::Condition,
+            Self::FlatDict(_) | Self::ColumnDict(_) => CacheKind::FlatDict,
         }
     }
 }
@@ -255,10 +247,8 @@ pub(super) enum UnifiedCacheValue {
     FlatDict(Arc<ChargedEntry<FlatDict>>),
     /// Contiguous nullable flat dictionary entry with validity bitmask.
     NullableFlatDict(Arc<ChargedEntry<NullableFlatDict>>),
-    /// Dictionary filter/transform entry.
-    DictFilter(Arc<ChargedEntry<DictEvalEntry>>),
-    /// Per-file granule condition entry.
-    Condition(Arc<ChargedEntry<ConditionEntry>>),
+    /// Whole-column code table entry.
+    ColumnDict(Arc<ChargedEntry<ColumnDict>>),
 }
 
 /// Internal trait mapping each strongly-typed cached value to its
@@ -359,41 +349,21 @@ impl CacheEntryValue for NullableFlatDict {
     }
 }
 
-impl CacheEntryValue for DictEvalEntry {
-    type Key = DictFilterKey;
-    const KIND: CacheKind = CacheKind::DictFilter;
+impl CacheEntryValue for ColumnDict {
+    type Key = ColumnDictKey;
+    const KIND: CacheKind = CacheKind::FlatDict;
 
     fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
-        UnifiedCacheKey::DictFilter(key)
+        UnifiedCacheKey::ColumnDict(key)
     }
 
     fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
-        UnifiedCacheValue::DictFilter(entry)
+        UnifiedCacheValue::ColumnDict(entry)
     }
 
     fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
         match value {
-            UnifiedCacheValue::DictFilter(entry) => Some(entry),
-            _ => None,
-        }
-    }
-}
-
-impl CacheEntryValue for ConditionEntry {
-    type Key = ConditionKey;
-    const KIND: CacheKind = CacheKind::Condition;
-
-    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
-        UnifiedCacheKey::Condition(key)
-    }
-
-    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
-        UnifiedCacheValue::Condition(entry)
-    }
-
-    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
-        match value {
-            UnifiedCacheValue::Condition(entry) => Some(entry),
+            UnifiedCacheValue::ColumnDict(entry) => Some(entry),
             _ => None,
         }
     }
@@ -504,7 +474,7 @@ pub(super) struct UnifiedResidentEntry {
 /// Mutable state of the unified single-budget CLOCK cache.
 #[derive(Default)]
 pub(super) struct UnifiedCacheState {
-    /// Resident entries across all five classes, keyed by tenant-scoped key.
+    /// Resident entries across all classes, keyed by tenant-scoped key.
     pub(super) entries: HashMap<UnifiedCacheKey, UnifiedResidentEntry>,
     /// Compact CLOCK ring of resident keys (`ring.len() == entries.len()`).
     pub(super) ring: Vec<UnifiedCacheKey>,
@@ -552,6 +522,17 @@ impl UnifiedCacheState {
         self.kind_resident_bytes[kind_idx] =
             self.kind_resident_bytes[kind_idx].saturating_sub(removed.retained_bytes);
         Some((kind, removed.retained_bytes, removed.value))
+    }
+
+    /// Removes `key` from the resident map and CLOCK ring in O(1), returning
+    /// `(kind, retained_bytes, value)` so the caller can drop the entry outside
+    /// the write lock.
+    pub(super) fn remove_key(
+        &mut self,
+        key: &UnifiedCacheKey,
+    ) -> Option<(CacheKind, usize, UnifiedCacheValue)> {
+        let ring_idx = self.entries.get(key)?.ring_index;
+        self.remove_at_ring_index(ring_idx)
     }
 
     /// Evicts one cold entry via the CLOCK second-chance sweep, returning its
@@ -876,6 +857,14 @@ impl TestFlightPause {
         self.release_sync.notify_all();
         self.release_async.notify_waiters();
     }
+}
+
+/// What an async caller holds after a lookup: the entry, or its build.
+pub(super) enum AsyncFlight<'a, V> {
+    /// The entry was resident or a leader admitted it while this caller waited.
+    Hit(Arc<ChargedEntry<V>>),
+    /// This caller builds the entry; dropping the guard passes the build on.
+    Lead(InFlightGuard<'a>),
 }
 
 /// Result of reserving cache + pool headroom before allocating a cached value.

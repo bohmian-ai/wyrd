@@ -187,6 +187,7 @@ async fn physical_plan_cache_never_executes_template_and_releases_join_reservati
 fn physical_plan_cache_preserves_narrow_projection_cache_writes_on_hit() {
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder};
+    use datafusion::datasource::physical_plan::FileSource as _;
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
 
@@ -206,6 +207,7 @@ fn physical_plan_cache_preserves_narrow_projection_cache_writes_on_hit() {
             cache_writes,
             Some(1),
         );
+        exec::record_pre_pruned_metrics(source.as_ref(), 2, 1, 36_808);
         let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
             .with_file(PartitionedFile::new("warehouse/huge.vortex", file_size))
             .build();
@@ -222,6 +224,10 @@ fn physical_plan_cache_preserves_narrow_projection_cache_writes_on_hit() {
         template.vortex_leaves[0].cache_writes,
         "narrow projection must preserve cache_writes == true despite huge total file size"
     );
+    assert_eq!(
+        template.vortex_leaves[0].pruned_page_index_rows, 36_808,
+        "cached vortex leaf must preserve pre-pruned page_index_rows_pruned"
+    );
     let restored =
         restore_cached_physical_plan(&template, &objects, tenant).expect("restore vortex scan");
     let restored_exec = (restored.as_ref() as &dyn std::any::Any)
@@ -233,6 +239,11 @@ fn physical_plan_cache_preserves_narrow_projection_cache_writes_on_hit() {
     let restored_vortex = (restored_config.file_source().as_ref() as &dyn std::any::Any)
         .downcast_ref::<vortex_datafusion::VortexSource>()
         .expect("VortexSource");
+    assert_eq!(
+        extract_pre_pruned_metrics(restored_vortex.metrics()),
+        (2, 1, 36_808),
+        "restored VortexSource must preserve stats, bloom, and page_index_rows_pruned counts"
+    );
     assert_eq!(
         vortex_scan::source_cache_writes(restored_vortex),
         Some(true),

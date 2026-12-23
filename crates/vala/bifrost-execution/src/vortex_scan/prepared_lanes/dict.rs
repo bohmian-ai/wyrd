@@ -22,7 +22,7 @@ use vortex::encodings::fastlanes::{PreparedPrimitive, PrimitiveTileScratch, Tile
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 use vortex::mask::Mask;
-use vortex::session::{SessionExt as _, VortexSession};
+use vortex::session::SessionExt as _;
 use vortex_onpair::OnPair;
 
 use super::super::{
@@ -402,7 +402,9 @@ impl PreparedDictBinding {
         let validity = match retained {
             RetainedFlatDict::CachedNullable(entry) => entry.value().validity.clone(),
             RetainedFlatDict::UncachedNullable(entry) => entry.dict.validity.clone(),
-            RetainedFlatDict::Cached(_) | RetainedFlatDict::Uncached(_) => None,
+            RetainedFlatDict::Cached(_)
+            | RetainedFlatDict::Column(_)
+            | RetainedFlatDict::Uncached(_) => None,
         };
         let fingerprints =
             Self::bind_flat_dict_fingerprints(retained, validity.as_ref(), dict_len, opts)?;
@@ -462,6 +464,7 @@ impl PreparedDictBinding {
             let table = match retained {
                 RetainedFlatDict::Cached(entry) => Some(entry.entry_fp128(opts.cancel)?),
                 RetainedFlatDict::CachedNullable(entry) => Some(entry.entry_fp128(opts.cancel)?),
+                RetainedFlatDict::Column(entry) => Some(entry.entry_fp128(opts.cancel)?),
                 RetainedFlatDict::Uncached(_) | RetainedFlatDict::UncachedNullable(_) => opts
                     .pool
                     .map(|pool| retained.entry_fp128(pool, opts.cancel))
@@ -526,7 +529,7 @@ impl PreparedDictBinding {
         let mut cur = values.clone();
         let mut slice_bounds: Option<Range<usize>> = None;
         loop {
-            cur = crate::vortex_engine::vector::unwrap_shared(cur);
+            cur = crate::vortex_scan::vector::unwrap_shared(cur);
             if let Some(sliced) = cur.as_opt::<Slice>() {
                 let r = sliced.slice_range().clone();
                 slice_bounds = Some(match slice_bounds {
@@ -1407,45 +1410,31 @@ fn mask_to_bit_buffer(mask: &Mask, len: usize) -> (Option<BitBuffer>, bool) {
     }
 }
 
-/// Reads `(start, end)` byte offsets for `idx` from a `PrimitiveArray`.
+/// Reads `(start, end)` byte offsets for `idx` from a `PrimitiveArray` of any
+/// integer width.
 ///
 /// # Errors
 ///
-/// Returns a Vortex error if `offsets` uses an unsupported integer type or if
-/// an offset is negative or overflows `usize`.
+/// Returns a Vortex error if an offset is negative or overflows `usize`.
+///
+/// # Panics
+///
+/// Panics if `offsets` has no entry `idx + 1` or does not hold integers.
 pub(super) fn varbin_offset_pair(
     offsets: &PrimitiveArray,
     idx: usize,
 ) -> VortexResult<(usize, usize)> {
-    let pair = match offsets.ptype() {
-        PType::U32 => {
-            let s = offsets.as_slice::<u32>();
-            (s[idx] as usize, s[idx + 1] as usize)
-        }
-        PType::U64 => {
-            let s = offsets.as_slice::<u64>();
-            (
-                usize::try_from(s[idx]).map_err(|_| vortex_err!("offset overflow"))?,
-                usize::try_from(s[idx + 1]).map_err(|_| vortex_err!("offset overflow"))?,
-            )
-        }
-        PType::I32 => {
-            let s = offsets.as_slice::<i32>();
-            (
-                usize::try_from(s[idx]).map_err(|_| vortex_err!("negative offset"))?,
-                usize::try_from(s[idx + 1]).map_err(|_| vortex_err!("negative offset"))?,
-            )
-        }
-        PType::I64 => {
-            let s = offsets.as_slice::<i64>();
-            (
-                usize::try_from(s[idx]).map_err(|_| vortex_err!("negative offset"))?,
-                usize::try_from(s[idx + 1]).map_err(|_| vortex_err!("negative offset"))?,
-            )
-        }
-        other => return Err(vortex_err!("unsupported VarBin offset type {other}")),
-    };
-    Ok(pair)
+    use num_traits::ToPrimitive as _;
+
+    vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
+        let offsets = offsets.as_slice::<P>();
+        let at = |i: usize| {
+            offsets[i]
+                .to_usize()
+                .ok_or_else(|| vortex_err!("offset is negative or overflows"))
+        };
+        Ok((at(idx)?, at(idx + 1)?))
+    })
 }
 
 /// Prepared integer dictionary codes preserving `BitPacked`, `BitPackedV2`,
@@ -1720,7 +1709,7 @@ impl PreparedDictLane {
         let mut cur = array.clone();
         let mut slice_bounds: Option<Range<usize>> = None;
         loop {
-            cur = crate::vortex_engine::vector::unwrap_shared(cur);
+            cur = crate::vortex_scan::vector::unwrap_shared(cur);
             if let Some(sliced) = cur.as_opt::<Slice>() {
                 let r = sliced.slice_range().clone();
                 slice_bounds = Some(match slice_bounds {
@@ -1735,7 +1724,7 @@ impl PreparedDictLane {
         let Some(dict) = cur.as_opt::<Dict>() else {
             return Ok(None);
         };
-        let codes_unwrapped = crate::vortex_engine::vector::unwrap_shared(dict.codes().clone());
+        let codes_unwrapped = crate::vortex_scan::vector::unwrap_shared(dict.codes().clone());
         let codes_raw = match slice_bounds {
             Some(range) => codes_unwrapped.slice(range).map_err(df_vortex_err)?,
             None => codes_unwrapped,
@@ -1745,7 +1734,7 @@ impl PreparedDictLane {
         else {
             return Ok(None);
         };
-        let values_unwrapped = crate::vortex_engine::vector::unwrap_shared(dict.values().clone());
+        let values_unwrapped = crate::vortex_scan::vector::unwrap_shared(dict.values().clone());
         let binding = PreparedDictBinding::from_values_array(&values_unwrapped, opts, ctx)?;
         Ok(Some(Self {
             codes,
@@ -2174,7 +2163,6 @@ fn resolve_lane_values_and_part(
     values_unwrapped: &ArrayRef,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
-    session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<(ArrayRef, TextPart, bool)> {
     if let Some(entry) = try_resolve_front_coded_fingerprints(values_unwrapped, ctx)? {
@@ -2226,15 +2214,19 @@ fn resolve_lane_values_and_part(
             false,
         ));
     }
-    let part = if let Some(vbv) = values_unwrapped.as_opt::<VarBinView>() {
-        TextPart::DirectVarBinView(vbv.into_owned())
-    } else {
-        TextPart::LazyVortexDict {
-            values: values_unwrapped.clone(),
-            session: session.clone(),
-        }
-    };
-    Ok((values_unwrapped.clone(), part, false))
+    if let Some(vbv) = values_unwrapped.as_opt::<VarBinView>() {
+        let part = TextPart::DirectVarBinView(vbv.into_owned());
+        return Ok((values_unwrapped.clone(), part, false));
+    }
+    // Hashing reads every entry, so decode once here instead of once more for
+    // each comparison and output row that later resolves a code.
+    let (vbv, charge) = decode_plain_admitted(values_unwrapped, Some(pool), Some(cancel), ctx)?;
+    let vbv = pin_views_charge(&vbv, charge)?;
+    Ok((
+        vbv.clone().into_array(),
+        TextPart::DirectVarBinView(vbv),
+        false,
+    ))
 }
 
 /// Opens a Vortex dictionary column via [`PreparedDictLane`] and produces its
@@ -2251,13 +2243,12 @@ pub(crate) fn open_prepared_dict_lane_and_part(
     fp_keys: FingerprintKeys,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
-    session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<(PreparedDictLane, TextPart, bool)>> {
     let mut cur = field_arr.clone();
     let mut sliced_ranges = Vec::new();
     loop {
-        cur = crate::vortex_engine::vector::unwrap_shared(cur);
+        cur = crate::vortex_scan::vector::unwrap_shared(cur);
         if let Some(sliced) = cur.as_opt::<Slice>() {
             sliced_ranges.push(sliced.slice_range().clone());
             cur = sliced.child().clone();
@@ -2268,10 +2259,10 @@ pub(crate) fn open_prepared_dict_lane_and_part(
     let Some(dict) = cur.as_opt::<Dict>() else {
         return Ok(None);
     };
-    let codes_unwrapped = crate::vortex_engine::vector::unwrap_shared(dict.codes().clone());
-    let values_unwrapped = crate::vortex_engine::vector::unwrap_shared(dict.values().clone());
+    let codes_unwrapped = crate::vortex_scan::vector::unwrap_shared(dict.codes().clone());
+    let values_unwrapped = crate::vortex_scan::vector::unwrap_shared(dict.values().clone());
     let (lane_values, text_part, is_front_coded) =
-        resolve_lane_values_and_part(&values_unwrapped, pool, cancel, session, ctx)?;
+        resolve_lane_values_and_part(&values_unwrapped, pool, cancel, ctx)?;
     let mut dict_for_lane =
         vortex::array::arrays::DictArray::try_new(codes_unwrapped.clone(), lane_values.clone())
             .map_err(df_vortex_err)?

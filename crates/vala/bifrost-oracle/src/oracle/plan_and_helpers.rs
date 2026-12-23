@@ -170,7 +170,7 @@ fn extract_vortex_leaf_source(
             topk.file_scan_config().file_source().metrics(),
         ));
     }
-    if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
+    if let Some(agg) = any.downcast_ref::<aggregate_exec::VortexAggregateExec>() {
         return Some((
             agg.vortex_source(),
             agg.file_scan_config().file_source().metrics(),
@@ -223,11 +223,13 @@ fn collect_cacheable_vortex_leaves(
         let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
             return false;
         };
-        let (pruned_stats, pruned_bloom) = extract_pre_pruned_metrics(metrics);
+        let (pruned_stats, pruned_bloom, pruned_page_index_rows) =
+            extract_pre_pruned_metrics(metrics);
         leaves.push(planner::CachedVortexLeaf {
             cache_writes,
             pruned_stats,
             pruned_bloom,
+            pruned_page_index_rows,
         });
     }
     true
@@ -283,7 +285,12 @@ fn bind_restored_vortex_source(
 ) -> Arc<vortex_datafusion::VortexSource> {
     let bound =
         vortex_scan::bind_warehouse_vortex_source_fresh(source, storage, tenant, leaf.cache_writes);
-    restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+    exec::record_pre_pruned_metrics(
+        bound.as_ref(),
+        leaf.pruned_stats,
+        leaf.pruned_bloom,
+        leaf.pruned_page_index_rows,
+    );
     bound
 }
 
@@ -332,7 +339,7 @@ fn restore_cached_vortex_node(
             .rebind_vortex_sources(|src| bind_restored_vortex_source(src, storage, tenant, leaf));
         return Ok(Some(rebound));
     }
-    if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
+    if let Some(agg) = any.downcast_ref::<aggregate_exec::VortexAggregateExec>() {
         let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
         let bound = bind_restored_vortex_source(agg.vortex_source(), storage, tenant, leaf);
         return Ok(Some(agg.rebind_vortex_source(bound)));
@@ -1974,7 +1981,7 @@ fn is_single_batch_plan(plan: &dyn ExecutionPlan) -> bool {
     if let Some(agg) = any.downcast_ref::<fused::FusedDistinctRidersExec>() {
         return agg.is_scalar_aggregate();
     }
-    if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
+    if let Some(agg) = any.downcast_ref::<aggregate_exec::VortexAggregateExec>() {
         return agg.is_scalar_aggregate();
     }
     if let Some(dist) = any.downcast_ref::<datafusion_distributed::DistributedExec>() {

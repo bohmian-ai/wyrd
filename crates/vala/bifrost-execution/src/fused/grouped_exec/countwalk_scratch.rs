@@ -2014,7 +2014,7 @@ impl BorrowedCodeWalk<'_> {
     /// dictionary decode errors, or [`DataFusionError::ResourcesExhausted`] on refused admission.
     fn fold_unprepared(&mut self, mut cache: Option<&mut ActiveDictCacheHandle<'_>>, code: u32, count: u64) -> DataFusionResult<()> {
         use crate::storage::dictionary::key::fp128_bytes;
-        use crate::vortex_engine::dict_eval::compact::matches_prev_prefix;
+        use crate::vortex_scan::dict_eval::compact::matches_prev_prefix;
         use crate::storage::dictionary::derive::extract_prefix_delim_bytes;
 
         #[cfg(test)]

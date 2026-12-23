@@ -8,7 +8,7 @@ use crate::diagnostics::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC,
     SEGMENTS_SCANNED_METRIC,
 };
-use crate::vortex_engine::unordered_limit::scan::{AdaptivePilot, VortexBatchStream};
+use crate::fused::unordered_limit_exec::scan::{AdaptivePilot, VortexBatchStream};
 use arrow::array::{
     ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanBuilder, Int64Array, LargeBinaryBuilder,
     LargeStringBuilder, PrimitiveBuilder, RecordBatch, StringBuilder, StringViewBuilder,

@@ -686,3 +686,53 @@ async fn reset_1d_two_pass_admission() -> datafusion::error::Result<()> {
     }
     Ok(())
 }
+
+/// Duplicate-heavy global integer `COUNT(DISTINCT)` input collapses adjacent
+/// duplicates before `T1` push so physical records pushed (`pushed_pairs`) and
+/// stored (`emitted_pairs`) are strictly fewer than `input_rows`, never
+/// inflated to `tile_len`.
+///
+/// # Panics
+///
+/// Panics if `pushed_pairs` or `emitted_pairs` equals `input_rows` instead of
+/// the actual post-collapse record count.
+#[test]
+fn global_int_distinct_duplicate_heavy_reports_physical_emitted_pairs_not_tile_len() {
+    use crate::fused::distinct_exec::ingest::EngineIngestWorker;
+    use crate::fused::distinct_exec::plan::DistinctEngineLayout;
+    use crate::fused::distinct_exec::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+    use crate::fused::spec::AggregateOutputMode;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let spec = FusedDistinctSpec {
+        group_cols: Vec::new(),
+        distincts: vec![DistinctColSpec {
+            col_idx: 0,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut worker =
+        EngineIngestWorker::try_new(layout, 0, 16, 16, 1, &pool, cancel).expect("worker");
+    let schema = Arc::new(Schema::new(vec![Field::new("uid", DataType::Int64, true)]));
+    // 500 consecutive 42s + 500 consecutive NULLs + 24 consecutive 99s = 1024 input rows,
+    // which must collapse to exactly 3 physical records pushed (42, NULL, 99).
+    let mut vals: Vec<Option<i64>> = Vec::with_capacity(1024);
+    vals.extend(std::iter::repeat_n(Some(42), 500));
+    vals.extend(std::iter::repeat_n(None, 500));
+    vals.extend(std::iter::repeat_n(Some(99), 24));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vals))])
+        .expect("build batch");
+    worker.consume_arrow_batch(&batch).expect("ingest");
+    let res = worker.finish().expect("finish");
+    assert_eq!(res.input_rows, 1024);
+    assert_eq!(res.qualifying_rows, 1024);
+    assert_eq!(res.pushed_pairs, 3, "pushed_pairs must reflect post-collapse records, not tile_len");
+    assert_eq!(res.emitted_pairs, 3, "physical stored records must be fewer than input rows");
+    assert_eq!(res.local_duplicate_hits, 1021);
+}

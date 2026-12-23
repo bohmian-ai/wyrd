@@ -143,6 +143,54 @@ async fn assert_q25_nullable_ancestor(fx: &Q25Fix) {
     );
 }
 
+/// Memory pool wrapper cancelling `token` on the first `whole_dict_emit` grow.
+#[derive(Debug)]
+struct CancelOnEmitPool {
+    inner: Arc<dyn MemoryPool>,
+    token: CancellationToken,
+    fired: AtomicBool,
+}
+
+impl std::fmt::Display for CancelOnEmitPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CancelOnEmitPool")
+    }
+}
+
+impl MemoryPool for CancelOnEmitPool {
+    fn name(&self) -> &'static str {
+        "CancelOnEmitPool"
+    }
+    fn grow(&self, r: &datafusion::execution::memory_pool::MemoryReservation, n: usize) {
+        self.cancel_on_emit(r);
+        self.inner.grow(r, n);
+    }
+    fn shrink(&self, r: &datafusion::execution::memory_pool::MemoryReservation, n: usize) {
+        self.inner.shrink(r, n);
+    }
+    fn try_grow(
+        &self,
+        r: &datafusion::execution::memory_pool::MemoryReservation,
+        n: usize,
+    ) -> DataFusionResult<()> {
+        self.cancel_on_emit(r);
+        self.inner.try_grow(r, n)
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+}
+
+impl CancelOnEmitPool {
+    fn cancel_on_emit(&self, r: &datafusion::execution::memory_pool::MemoryReservation) {
+        if r.consumer().name() == "VortexTopKScanExec[whole_dict_emit]"
+            && !self.fired.swap(true, AtomicOrdering::AcqRel)
+        {
+            self.token.cancel();
+        }
+    }
+}
+
 /// Cancels during `whole_dict_emit` growth and asserts prompt error plus `0 B` release.
 ///
 /// # Panics
@@ -150,7 +198,7 @@ async fn assert_q25_nullable_ancestor(fx: &Q25Fix) {
 /// Panics if emission is not cancelled, does not fail, or leaves bytes reserved.
 async fn assert_q25_emit_cancel(fx: &Q25Fix, spec: &Arc<TopKScanSpec>, rm: &TopKRunMetrics) {
     let pc = CancellationToken::new();
-    let cp = Arc::new(whole_dict_heads::CancelOnEmitPool {
+    let cp = Arc::new(CancelOnEmitPool {
         inner: Arc::clone(&fx.pool),
         token: pc.clone(),
         fired: AtomicBool::new(false),
@@ -769,7 +817,7 @@ async fn assert_coalesced_range_admission(
     pool: &Arc<dyn MemoryPool>,
     want_winners: &[&str],
 ) {
-    use datafusion::datasource::{listing::FileRange, physical_plan::FileGroup};
+    use datafusion::datasource::physical_plan::FileGroup;
     let ctx = register_zoned_vortex_table_ctx(
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current()),
         Arc::clone(&fx.store),
@@ -798,7 +846,11 @@ async fn assert_coalesced_range_admission(
     let mut ranged_spec = (*exec.spec).clone();
     ranged_spec.file_scan_config.file_groups = orig_files
         .iter()
-        .flat_map(|pf| split_contiguous_pair(pf).into_iter().map(|p| FileGroup::new(vec![p])))
+        .flat_map(|pf| {
+            split_contiguous_pair(pf)
+                .into_iter()
+                .map(|p| FileGroup::new(vec![p]))
+        })
         .collect();
     let ranged_spec = Arc::new(ranged_spec);
     let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
@@ -833,9 +885,28 @@ async fn assert_coalesced_range_admission(
     assert!(ranged_spec.head_work.whole_snapshot().admitted);
     let saved_handles = sc.opened_files.clone();
     drop((batch, sc));
+    assert_overlapping_ranges_refuse(fx, exec.spec.as_ref(), &orig_files, saved_handles, pool)
+        .await;
+    assert_eq!(pool.reserved(), 0);
+}
 
-    // 2. Overlapping byte ranges must NOT prove whole-file coverage even with handles.
-    let mut overlap_spec = (*exec.spec).clone();
+/// Verifies overlapping byte ranges do not prove whole-file coverage, even
+/// with the `handles` of an earlier covered run present.
+///
+/// # Panics
+///
+/// Panics if the overlapping schedule is admitted or cannot be built.
+async fn assert_overlapping_ranges_refuse(
+    fx: &Q25Fix,
+    spec: &TopKScanSpec,
+    orig_files: &[datafusion::datasource::listing::PartitionedFile],
+    handles: Vec<Option<Arc<vortex::file::VortexFile>>>,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    use datafusion::datasource::{listing::FileRange, physical_plan::FileGroup};
+    let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
+    let rm = TopKRunMetrics::new(&metrics);
+    let mut overlap_spec = spec.clone();
     let size0 = i64::try_from(orig_files[0].object_meta.size).expect("fits i64");
     let mid0 = size0 / 2;
     let mut o0 = orig_files[0].clone();
@@ -848,15 +919,20 @@ async fn assert_coalesced_range_admission(
         start: mid0,
         end: size0,
     });
-    overlap_spec.file_scan_config.file_groups =
-        vec![FileGroup::new(vec![o0, o1]), FileGroup::new(vec![orig_files[1].clone()])];
+    overlap_spec.file_scan_config.file_groups = vec![
+        FileGroup::new(vec![o0, o1]),
+        FileGroup::new(vec![orig_files[1].clone()]),
+    ];
     let overlap_spec = Arc::new(overlap_spec);
     let mut sc_ov = build_top_k_schedule(&overlap_spec, &fx.store, pool, 2, &rm, &cancel)
         .await
         .expect("overlap schedule")
         .expect("nonempty overlap schedule");
-    assert!(!sc_ov.coalesced_whole_files, "overlapping ranges must refuse");
-    sc_ov.opened_files = saved_handles;
+    assert!(
+        !sc_ov.coalesced_whole_files,
+        "overlapping ranges must refuse"
+    );
+    sc_ov.opened_files = handles;
     assert!(
         whole_dict_heads::try_execute_whole_dict_heads(
             &overlap_spec,
@@ -868,8 +944,6 @@ async fn assert_coalesced_range_admission(
         .expect("ok")
         .is_none()
     );
-    drop(sc_ov);
-    assert_eq!(pool.reserved(), 0);
 }
 
 /// Writes one sealed `Zoned(DictLayout)` warehouse file with exact Iceberg
@@ -943,9 +1017,10 @@ async fn write_sealed_zoned_dict_to_warehouse(
         .with_strategy(strategy)
         .writer(&mut sink, dtype);
     writer.push(vx_arr).await.expect("push");
-    let seal = crate::vortex::VortexSeal::new(&schema, rel_path.to_owned(), tenant, None);
     let _ = writer
-        .finish_with_metadata(seal.segments().expect("seal"))
+        .finish_with_metadata(crate::test_fixtures::seal_segments(
+            &schema, rel_path, tenant,
+        ))
         .await
         .expect("finish");
     let size = u64::try_from(sink.len()).expect("fits u64");
@@ -1056,21 +1131,23 @@ async fn warm_prepared_index_spec(
         .expect("warm scan");
     assert_eq!(warmed.iter().map(RecordBatch::num_rows).sum::<usize>(), 16);
     let meta_cache = warehouse.storage().metadata_cache().expect("meta cache");
-    let prepared =
-        crate::vortex_scan::try_get_cached_vortex_file(meta_cache, "q25/part0.vortex", tenant, size)
-            .expect("opened file cache warmed")
-            .prepared_index()
-            .expect("prepared index published")
-            .clone();
+    let prepared = crate::vortex_scan::try_get_cached_vortex_file(
+        meta_cache,
+        "q25/part0.vortex",
+        tenant,
+        size,
+    )
+    .expect("opened file cache warmed")
+    .prepared_index()
+    .expect("prepared index published")
+    .clone();
     let ev = PartSortEvidence {
-        sort_columns: vec![crate::fused::top_k_scan::PartSortColumn {
+        sort_columns: vec![PartSortColumn {
             field_id: 7,
             descending: false,
             nulls_first: true,
         }],
-        prepared_index: Some(
-            crate::fused::top_k_scan::SharedPreparedFileIndex::from_charged(prepared),
-        ),
+        prepared_index: Some(SharedPreparedFileIndex::from_charged(prepared)),
     };
     let mut fsc = warm_fsc;
     let mut pf = fsc.file_groups[0].files()[0].clone();
@@ -1091,17 +1168,18 @@ async fn warm_prepared_index_spec(
         .predicate()
         .expect("template Q25 predicate")
         .clone();
-    let predicated_source = datafusion::datasource::physical_plan::FileSource::try_pushdown_filters(
-        &real_source,
-        vec![pred],
-        &datafusion::config::ConfigOptions::default(),
-    )
-    .expect("push predicate")
-    .updated_node
-    .expect("updated VortexSource")
-    .downcast_ref::<VortexSource>()
-    .expect("VortexSource")
-    .clone();
+    let predicated_source =
+        datafusion::datasource::physical_plan::FileSource::try_pushdown_filters(
+            &real_source,
+            vec![pred],
+            &datafusion::config::ConfigOptions::default(),
+        )
+        .expect("push predicate")
+        .updated_node
+        .expect("updated VortexSource")
+        .downcast_ref::<VortexSource>()
+        .expect("VortexSource")
+        .clone();
     assert!(
         predicated_source.predicate().is_some(),
         "prepared-index test must preserve Q25 SearchPhrase <> '' predicate"
@@ -1174,14 +1252,10 @@ async fn assert_selective_code_eviction_fallback(
         !cancel.is_cancelled(),
         "tally cache-miss abort must not cancel the caller's worker_cancel token"
     );
-    let (winners, global_res) = execute_phase1_scan(
-        spec,
-        &mut sc,
-        (store, pool, 1, None, cancel.clone()),
-        &rm,
-    )
-    .await
-    .expect("Phase 1 fallback must succeed after selective code eviction");
+    let (winners, global_res) =
+        execute_phase1_scan(spec, &mut sc, (store, pool, 1, None, cancel.clone()), &rm)
+            .await
+            .expect("Phase 1 fallback must succeed after selective code eviction");
     let direct_map = spec.direct_emit_map.as_ref().expect("direct_emit_map");
     let retained = emit_direct_winners_in_batches(&winners, direct_map, schema, pool)
         .expect("emit fallback winners");
@@ -1217,7 +1291,10 @@ async fn assert_prepared_index_cached_handle_admission(
     let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
     let rm = TopKRunMetrics::new(&metrics);
     let cold_reads = log.ranges(size).len();
-    assert!(cold_reads > 0, "positive control: warming must log real object-store reads");
+    assert!(
+        cold_reads > 0,
+        "positive control: warming must log real object-store reads"
+    );
     let heads_before = log.head_count();
     let mut sc = build_top_k_schedule(&spec, store, pool, 1, &rm, &cancel)
         .await
@@ -1239,8 +1316,16 @@ async fn assert_prepared_index_cached_handle_admission(
             .await
             .expect("warm whole_dict ok")
             .expect("warm prepared-index schedule must admit whole_dict_heads");
-    assert_eq!(log.ranges(size).len(), cold_reads, "zero object-store reads on warm hit");
-    assert_eq!(log.head_count(), heads_before, "zero object-store HEADs on warm hit");
+    assert_eq!(
+        log.ranges(size).len(),
+        cold_reads,
+        "zero object-store reads on warm hit"
+    );
+    assert_eq!(
+        log.head_count(),
+        heads_before,
+        "zero object-store HEADs on warm hit"
+    );
     let batch = concat_batches(&schema, &retained.into_batches()).expect("concat");
     let got: Vec<&str> = batch
         .column(0)
@@ -1277,7 +1362,11 @@ async fn assert_prepared_index_cached_handle_admission(
     .expect("cold cache miss must decline cleanly, not error");
     assert!(declined.is_none());
     assert!(!cancel.is_cancelled());
-    assert_eq!(log.ranges(size).len(), reads_before_cold, "zero object-store reads on cold decline");
+    assert_eq!(
+        log.ranges(size).len(),
+        reads_before_cold,
+        "zero object-store reads on cold decline"
+    );
     drop(sc_cold);
     assert_eq!(pool.reserved(), 0);
 }
@@ -1429,8 +1518,9 @@ async fn q25_whole_dict_two_worker_genuine_error_beats_cache_miss() {
     )
     .await;
     whole_dict_heads::set_cache_miss_recorded_ack(None);
-    let err = res
-        .expect_err("genuine decode error must propagate instead of falling back on sibling cache miss");
+    let err = res.expect_err(
+        "genuine decode error must propagate instead of falling back on sibling cache miss",
+    );
     assert!(
         err.to_string().contains("genuine decode failure on part A"),
         "expected genuine error from part A, got: {err}"
@@ -1462,7 +1552,13 @@ async fn q25_whole_dict_admits_coalesced_ranges_and_prepared_index_schedule() {
     let pad = "p".repeat(16_384);
     let vals_owned: Vec<String> = ["", "aaa", "aab", "aba", "bbb"]
         .into_iter()
-        .map(|p| if p.is_empty() { String::new() } else { format!("{p}-{pad}") })
+        .map(|p| {
+            if p.is_empty() {
+                String::new()
+            } else {
+                format!("{p}-{pad}")
+            }
+        })
         .collect();
     let vals: Vec<&str> = vals_owned.iter().map(String::as_str).collect();
     let mut codes = vec![0_u32, 1, 2, 3];
@@ -1595,11 +1691,7 @@ async fn q25_whole_dict_skips_fully_pruned_files_without_cold_value_reads() {
 /// # Panics
 ///
 /// Panics if opening, slice collection, or any expected flag differs.
-async fn assert_part_dict_flags(
-    fx: &Q25Fix,
-    path: &str,
-    want: (bool, bool, usize),
-) {
+async fn assert_part_dict_flags(fx: &Q25Fix, path: &str, want: (bool, bool, usize)) {
     use object_store::ObjectStoreExt as _;
     let meta = fx
         .store
@@ -1621,7 +1713,11 @@ async fn assert_part_dict_flags(
         None,
     )
     .expect("collect slices");
-    assert!(admitted && slices.len() == 1, "{path}: admitted={admitted}, len={}", slices.len());
+    assert!(
+        admitted && slices.len() == 1,
+        "{path}: admitted={admitted}, len={}",
+        slices.len()
+    );
     let s = &slices[0];
     assert_eq!(
         (s.is_sorted, s.is_front_coded, s.values_len),
@@ -1726,10 +1822,7 @@ fn values_segment_ids(
 /// # Panics
 ///
 /// Panics on timeout, worker count `< 2`, wrong winners, or leaked memory.
-async fn assert_parallel_ranking_barrier_proof(
-    fx: &Q25Fix,
-    pool: &Arc<dyn MemoryPool>,
-) {
+async fn assert_parallel_ranking_barrier_proof(fx: &Q25Fix, pool: &Arc<dyn MemoryPool>) {
     let ctx = fx.ctx("prbar", "srank", Arc::clone(pool));
     let plan = Q25Fix::fuse(
         &ctx,
@@ -1761,7 +1854,12 @@ async fn assert_parallel_ranking_barrier_proof(
     }
     let retained = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        whole_dict_heads::try_execute_whole_dict_heads(&exec.spec, &mut sc, (pool, 2, &cancel), &rm),
+        whole_dict_heads::try_execute_whole_dict_heads(
+            &exec.spec,
+            &mut sc,
+            (pool, 2, &cancel),
+            &rm,
+        ),
     )
     .await
     .expect("parallel ranking barrier timed out (ranking must not be sequential)")
@@ -1769,7 +1867,10 @@ async fn assert_parallel_ranking_barrier_proof(
     .expect("whole_dict admitted");
     let (_values_decoded, workers_used, _max_slice_ranked) =
         whole_dict_heads::last_rank_test_stats();
-    assert!(workers_used >= 2, "expected >= 2 ranking workers, got {workers_used}");
+    assert!(
+        workers_used >= 2,
+        "expected >= 2 ranking workers, got {workers_used}"
+    );
     drop((retained, sc));
     assert_eq!(pool.reserved(), 0);
 }
@@ -1810,7 +1911,11 @@ impl vortex::layout::LayoutStrategy for TrailingNullFrontCodedDictStrategy {
             arrays::{PrimitiveArray, VarBinViewArray},
             validity::Validity,
         };
-        use vortex::dtype::{DType, Nullability::{NonNullable, Nullable}, PType};
+        use vortex::dtype::{
+            DType,
+            Nullability::{NonNullable, Nullable},
+            PType,
+        };
         use vortex::layout::{
             LayoutDeserializeArgs, LayoutParts, VTable as _,
             layouts::{
@@ -1838,11 +1943,9 @@ impl vortex::layout::LayoutStrategy for TrailingNullFrontCodedDictStrategy {
                 })
             })
             .collect();
-        let va = VarBinViewArray::from_iter(
-            encoded.iter().map(|o| o.as_deref()),
-            DType::Utf8(Nullable),
-        )
-        .into_array();
+        let va =
+            VarBinViewArray::from_iter(encoded.iter().map(|o| o.as_deref()), DType::Utf8(Nullable))
+                .into_array();
         let flat = FlatLayoutStrategy::default();
         let mut ve = eof.split_off();
         let vs = ve.advance();
@@ -1868,7 +1971,18 @@ impl vortex::layout::LayoutStrategy for TrailingNullFrontCodedDictStrategy {
         let kids: Arc<dyn vortex::layout::LayoutChildren> =
             Arc::new(whole_dict_heads::TwoLayoutChildren([vl, cl]));
         let rctx = vortex::session::registry::ReadContext::new(Vec::new());
-        let mb = [0x08_u8, PType::U32 as u8, 0x10, 0x00, 0x18, 0x01, 0x20, 0x01, 0x28, 0x01];
+        let mb = [
+            0x08_u8,
+            PType::U32 as u8,
+            0x10,
+            0x00,
+            0x18,
+            0x01,
+            0x20,
+            0x01,
+            0x28,
+            0x01,
+        ];
         let meta = ProstMetadata::<DictLayoutMetadata>::deserialize(&mb)?;
         let args = LayoutDeserializeArgs {
             session,
@@ -1908,7 +2022,8 @@ async fn assert_trailing_null_sorted_dict_parity(
         true,
     )]));
     let nfx = Q25Fix::new(s, &null_schema, pool);
-    let mut values: Vec<Option<String>> = (0..NON_NULLS).map(|i| Some(format!("a-{i:03}"))).collect();
+    let mut values: Vec<Option<String>> =
+        (0..NON_NULLS).map(|i| Some(format!("a-{i:03}"))).collect();
     values.push(None);
     let codes: Vec<u32> = (0..=u32::try_from(NON_NULLS).expect("fits u32")).collect();
     let len = codes.len();
@@ -1949,11 +2064,26 @@ async fn assert_trailing_null_sorted_dict_parity(
     assert_part_dict_flags(&nfx, "nnull/p00.vortex", (true, true, NON_NULLS + 1)).await;
     let nctx = nfx.ctx("nnull", "nnull", Arc::clone(pool));
     for (sql, want_first_null) in [
-        (r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" ASC NULLS FIRST LIMIT 5"#, true),
-        (r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" DESC NULLS LAST LIMIT 5"#, false),
-        (r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" DESC NULLS FIRST LIMIT 5"#, true),
-        (r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC NULLS FIRST LIMIT 5"#, false),
-        (r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" DESC NULLS LAST LIMIT 5"#, false),
+        (
+            r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" ASC NULLS FIRST LIMIT 5"#,
+            true,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" DESC NULLS LAST LIMIT 5"#,
+            false,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" DESC NULLS FIRST LIMIT 5"#,
+            true,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC NULLS FIRST LIMIT 5"#,
+            false,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" DESC NULLS LAST LIMIT 5"#,
+            false,
+        ),
     ] {
         let (nw, _decoded, _workers, _max_slice) = run_parallel_rank_parity(&nctx, pool, sql).await;
         assert_eq!(nw.emitted_rows, 5, "{sql}");
@@ -1998,7 +2128,8 @@ async fn assert_unsorted_and_nullable_controls(
             rows.push(v.as_str());
         }
         let path = format!("urank/p{p:02}.vortex");
-        fx.put_rows(&path, rows, Some(Arc::clone(&unsorted_strat))).await;
+        fx.put_rows(&path, rows, Some(Arc::clone(&unsorted_strat)))
+            .await;
         assert_part_dict_flags(fx, &path, (false, false, entries_per_part)).await;
     }
     let uctx = fx.ctx("urank", "urank", Arc::clone(pool));
@@ -2054,7 +2185,8 @@ async fn q25_whole_dict_parallel_ranking_and_sorted_early_stop() {
             rows.push(v.as_str());
         }
         let path = format!("srank/p{p:02}.vortex");
-        fx.put_rows(&path, rows, Some(Arc::clone(&sorted_strat))).await;
+        fx.put_rows(&path, rows, Some(Arc::clone(&sorted_strat)))
+            .await;
         assert_part_dict_flags(&fx, &path, (true, true, ENTRIES_PER_PART)).await;
     }
 

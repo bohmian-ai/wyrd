@@ -1,6 +1,6 @@
 //! Clean-room production cost-contract and invariant tests for fused DISTINCT,
 //! dictionary countwalk, scalar aggregation, streaming Top-K, and in-memory
-//! worker compaction with bounded scatter cancellation polling.
+//! worker folding with cancellable draining.
 
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use vortex::encodings::fastlanes::TileValidity;
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
 use super::spec::ScalarAggKind;
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
+use crate::aggregate_exec::state::{AccSlot, AggKind};
 use crate::engine::FrontDecision;
 use crate::engine::block_store::BlockStore;
 use crate::engine::distinct::{DistinctArg, RiderInput, emit_distinct_pairs};
@@ -20,17 +21,11 @@ use crate::engine::front_light::{
     FrontPlan,
 };
 use crate::engine::key::CodeRepresentative;
-use crate::engine::owner::OwnerFold;
+use crate::engine::owner::{OwnerFold, PartitionInput as _};
 use crate::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
-use crate::engine::t1::{T1, T1Plan};
+use crate::engine::t1::{T1, T1CancelRegistration, T1Plan};
 use crate::engine::{DistinctDesc, FoldDesc, RecordDesc, SlotKind};
-use crate::hash_partition::PartitionPlan;
 use crate::resources::memory::TrackedReservation;
-use crate::storage::dictionary::hash::mix_u64;
-use crate::vortex_engine::agg_state::{AccSlot, AggKind};
-use crate::vortex_engine::german_str::{StrArena, StrStore};
-use crate::vortex_engine::ingest::WorkerKeyState;
-use crate::vortex_engine::partitions::ScatterSpec;
 
 /// Verifies the integrated cost contract covering:
 /// 1. Bounded [`T1`] pair ingestion, [`BlockStore`] partition handoff, and
@@ -40,8 +35,7 @@ use crate::vortex_engine::partitions::ScatterSpec;
 ///    and deterministic multi-worker merge.
 /// 4. Flat SoA [`StreamingTopK`] heap with inline sort-column metadata, inline
 ///    null mask, byte-arena compaction, and reusable `reset_with_cols`/`sort_in_place`.
-/// 5. In-memory L2 compaction in [`WorkerKeyState::with_compact_in_memory_budget`]
-///    and bounded scatter cancellation polling on block rollover.
+/// 5. In-memory [`T1`] folding of repeated keys and cancellable draining.
 fn verify_engine_distinct_t1_and_owner_contract(pool: &Arc<dyn MemoryPool>) {
     let pair_desc = RecordDesc::try_new(2, 1, &[], None, false).expect("pair");
     let acc_desc = RecordDesc::try_new(1, 1, &[SlotKind::Count, SlotKind::Count], Some(0), false)
@@ -220,7 +214,6 @@ fn verify_countwalk_and_scalar_agg_contract(pool: &Arc<dyn MemoryPool>) {
 }
 
 fn verify_streaming_topk_contract(pool: &Arc<dyn MemoryPool>) {
-    let store = StrStore::new(&[], &[]);
     let mut topk_res = TrackedReservation::new("contract_topk", pool);
     let sort_cols = [TopKSortCol {
         output_col: 0,
@@ -231,35 +224,11 @@ fn verify_streaming_topk_contract(pool: &Arc<dyn MemoryPool>) {
         StreamingTopK::<Option<i64>>::try_new_with_cols(16, &sort_cols, 1, &[], &mut topk_res, 0)
             .expect("create topk");
     for v in [Some(30), None, Some(10), Some(20)] {
-        topk.push_candidate(
-            v,
-            &[],
-            |_| BorrowedSortVal::I64(v),
-            &store,
-            &mut topk_res,
-            0,
-        )
-        .expect("push candidate");
+        topk.push_candidate(v, &[], |_| BorrowedSortVal::I64(v), &mut topk_res, 0)
+            .expect("push candidate");
     }
     let sorted = topk.sort_in_place(None).expect("sort in place");
     assert_eq!(sorted, &[None, Some(10), Some(20), Some(30)]);
-    topk.reset_with_cols(2, &sort_cols, &mut topk_res, 0)
-        .expect("reset topk");
-    for v in [Some(50), Some(5), Some(15), Some(1)] {
-        topk.push_candidate(
-            v,
-            &[],
-            |_| BorrowedSortVal::I64(v),
-            &store,
-            &mut topk_res,
-            0,
-        )
-        .expect("push reused");
-    }
-    assert_eq!(
-        topk.sort_in_place(None).expect("sort reused"),
-        &[Some(1), Some(5)]
-    );
     drop(topk);
 
     let str_spec = TopKSpec {
@@ -280,7 +249,6 @@ fn verify_streaming_topk_contract(pool: &Arc<dyn MemoryPool>) {
                 i,
                 &[AccSlot { lo: 1, hi: 0 }],
                 |_| BorrowedSortVal::Slice(Some(s.as_bytes())),
-                &store,
                 &mut topk_res,
                 0,
             )
@@ -297,61 +265,58 @@ fn verify_streaming_topk_contract(pool: &Arc<dyn MemoryPool>) {
     assert_eq!(str_keys, vec![0, 1, 2, 3]);
 }
 
-fn verify_worker_compaction_and_cancel_contract(pool: &Arc<dyn MemoryPool>) {
-    let aggs = [AggKind::CountStar];
-    let scatter = ScatterSpec::build(&aggs);
-    let mut worker = WorkerKeyState::<u64>::new_with_plan_and_depot(
-        &aggs,
-        &scatter,
-        Some(pool),
-        None,
-        PartitionPlan::with_bits(3),
-    )
-    .expect("create worker")
-    .with_l2_max_entries(64)
-    .with_compact_in_memory_budget(65_536);
-    worker.reserve_l2(64);
-    let str_arena = StrArena::default();
-    for i in 0..4096u64 {
-        let k = i % 2048;
-        worker.ingest_count_only_row(k, mix_u64(k), &aggs, &[], &str_arena);
+fn verify_worker_fold_and_cancel_contract(pool: &Arc<dyn MemoryPool>) {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+    let plan = T1Plan {
+        pinned_partition_bits: Some(3),
+        groups: 2_048,
+        ..T1Plan::default()
+    };
+    let open_store = || {
+        let reservation = TrackedReservation::new("contract_worker_bs", pool);
+        BlockStore::new(8, desc.words(), reservation).expect("block store")
+    };
+    let mut buf = vec![0_u64; 64 * 1024];
+    let mut store = open_store();
+    let mut t1 = T1::try_open(&mut buf, &desc, plan).expect("open T1");
+    for i in 0..4096_u64 {
+        t1.push(&[i % 2048, 1], &mut store).expect("push");
     }
-    let finished = worker.finish(0, &aggs).expect("finish compacted worker");
-    assert!(
-        finished.scattered.iter().all(Vec::is_empty),
-        "in-memory compaction must keep scattered chunks empty when unique groups fit budget"
+    assert_eq!(
+        store.total_records(),
+        0,
+        "groups that fit T1 must not reach the block store"
     );
-    let total_rows: u64 = finished
-        .flushed
-        .iter()
-        .flatten()
-        .flat_map(|fp| fp.accs.iter())
-        .map(|acc| acc.lo)
-        .sum();
+    t1.finish(&mut store).expect("finish");
+    assert_eq!(store.total_records(), 2048, "one record per group");
+    let mut total_rows = 0;
+    for part in 0..8 {
+        store
+            .visit_partition(part, &mut |words| {
+                total_rows += words
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|rec| rec[1])
+                    .sum::<u64>();
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .expect("visit");
+    }
     assert_eq!(total_rows, 4096);
-    drop(finished);
 
     let cancel = CancellationToken::new();
-    let mut cancel_worker = WorkerKeyState::<u64>::new_with_plan_and_depot(
-        &aggs,
-        &scatter,
-        Some(pool),
-        None,
-        PartitionPlan::with_bits(3),
-    )
-    .expect("create cancel worker")
-    .with_l2_max_entries(16)
-    .with_cancel(cancel.clone());
-    cancel_worker.reserve_l2(16);
-    for i in 0..512u64 {
-        if i == 128 {
-            cancel.cancel();
-        }
-        cancel_worker.ingest_count_only_row(i, mix_u64(i), &aggs, &[], &str_arena);
+    let registration = T1CancelRegistration::new(cancel.clone());
+    let mut store = open_store();
+    let mut t1 = T1::try_open(&mut buf, &desc, plan).expect("open cancelled T1");
+    for i in 0..512_u64 {
+        t1.push(&[i, 1], &mut store).expect("push");
     }
+    cancel.cancel();
     assert!(
-        cancel_worker.finish(0, &aggs).is_err(),
-        "cancelled scatter worker must return cancellation error"
+        t1.flush_and_drain_with_cancel(&mut store, Some(registration.flag()))
+            .is_err(),
+        "a cancelled drain must return an error"
     );
 }
 
@@ -362,7 +327,7 @@ fn distinct_countwalk_topk_and_scalar_agg_contract() {
     verify_engine_distinct_t1_and_owner_contract(&pool);
     verify_countwalk_and_scalar_agg_contract(&pool);
     verify_streaming_topk_contract(&pool);
-    verify_worker_compaction_and_cancel_contract(&pool);
+    verify_worker_fold_and_cancel_contract(&pool);
 
     assert_eq!(pool.reserved(), 0, "all reservations must settle to zero");
 }

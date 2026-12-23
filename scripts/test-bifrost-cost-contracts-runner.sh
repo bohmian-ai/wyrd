@@ -141,6 +141,8 @@ if [[ "$release_builds" -ne 2 ]]; then
 fi
 
 exec_sel='test(=vortex_scan::tests::compressed_restart_resolution_physical_work_budget)'
+owner_sel='test(=engine::owner::retirement_tests::partition_merge_folds_source_runs_without_destination_slabs)'
+t1_sel='test(=engine::t1::retirement_tests::record_ingest_cancellation_polls_only_at_block_boundaries)'
 storage_sel='test(=storage::range_cache::tests::segment_cache_adoption_copy_budget)'
 
 FAKE_EMPTY_EXPR="$exec_sel" run_case empty-exec-selector 1 --profile release-fast
@@ -148,6 +150,11 @@ if grep -q 'bifrost-execution.binaries.json' "$work/empty-exec-selector.log" && 
   printf 'FAIL empty-exec-selector: executed bifrost-execution tests after empty selector\n' >&2
   failures=$((failures + 1))
 fi
+
+FAKE_EMPTY_EXPR="$owner_sel" run_case empty-owner-retirement-selector 1 --profile release-fast
+FAKE_IGNORED_ONLY_EXPR="$owner_sel" run_case ignored-owner-retirement-selector 1 --profile release-fast
+FAKE_EMPTY_EXPR="$t1_sel" run_case empty-t1-retirement-selector 1 --profile release-fast
+FAKE_IGNORED_ONLY_EXPR="$t1_sel" run_case ignored-t1-retirement-selector 1 --profile release-fast
 
 FAKE_EMPTY_EXPR="$storage_sel" run_case empty-storage-selector 1 --profile release-fast
 if grep '^nextest run ' "$work/empty-storage-selector.log" | grep -q 'bifrost-storage'; then

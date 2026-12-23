@@ -200,6 +200,10 @@ impl vortex::layout::segments::SegmentSource for CacheOnlyGuardSource {
         }
         .boxed()
     }
+
+    fn cache_object_key(&self) -> Option<([u8; 16], [u8; 32])> {
+        self.inner.cache_object_key()
+    }
 }
 
 /// Returns `true` when `err`'s source chain carries [`CacheOnlySegmentMiss`]
@@ -259,7 +263,7 @@ fn classify_predicate(
         .field_with_name(&spec.leading_col_name)
         .map_err(|_| "missing_leading_field")?;
     let (expr, schema) = rebind_single_col_filter(pred, field).ok_or("filter_rebind_failed")?;
-    let verdicts = crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(pool)
+    let verdicts = crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(pool)
         .with_cancellation(cancel.clone());
     Ok(WholeDictPredicate::Filter(Box::new(Phase1RowFilter {
         expr,
@@ -317,45 +321,93 @@ enum FileScheduleState {
 /// full-file coverage checks.
 type ScheduledRowSpan = (u32, u64, u64);
 
+/// Collects sorted `(file_idx, start, end)` spans for [`FileScheduleState::RowRanges`]
+/// files, pre-reserving scratch storage in `ranges_res`.
+fn collect_row_range_spans(
+    schedule: &TopKSchedule,
+    file_states: &[FileScheduleState],
+    ranges_res: &mut FusedReservation,
+) -> DataFusionResult<Vec<ScheduledRowSpan>> {
+    fn row_ranges_of<'a>(
+        states: &[FileScheduleState],
+        idx: usize,
+        file: &'a PartitionedFile,
+    ) -> Option<&'a [std::ops::Range<u64>]> {
+        (states.get(idx) == Some(&FileScheduleState::RowRanges))
+            .then(|| file.extensions.get::<VortexAccessPlan>()?.row_ranges())
+            .flatten()
+    }
+    let total: usize = schedule
+        .scheduled_morsels
+        .iter()
+        .filter_map(|m| row_ranges_of(file_states, m.file_idx as usize, &m.file))
+        .map(<[std::ops::Range<u64>]>::len)
+        .sum();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let elem = size_of::<ScheduledRowSpan>();
+    let mut spans = Vec::new();
+    ranges_res.try_grow_to(total.saturating_mul(elem))?;
+    spans.reserve_exact(total);
+    ranges_res.sync_exact(spans.capacity().saturating_mul(elem))?;
+    for m in &schedule.scheduled_morsels {
+        if let Some(ranges) = row_ranges_of(file_states, m.file_idx as usize, &m.file) {
+            spans.extend(
+                ranges
+                    .iter()
+                    .filter(|r| r.start < r.end)
+                    .map(|r| (m.file_idx, r.start, r.end)),
+            );
+        }
+    }
+    spans.sort_unstable();
+    Ok(spans)
+}
+
 /// Classifies each original file in `schedule.unique_files` by its surviving
-/// morsels in `schedule.scheduled_morsels` and collects sorted
-/// [`ScheduledRowSpan`] entries only for files needing a multi-morsel row-range
-/// union check.
+/// morsels and collects sorted [`ScheduledRowSpan`] entries for files needing
+/// a multi-morsel row-range union check.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::ResourcesExhausted`] if reserving schedule-state
-/// or span-check scratch memory fails.
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving scratch fails.
 fn classify_scheduled_files(
     schedule: &TopKSchedule,
     state_res: &mut FusedReservation,
     ranges_res: &mut FusedReservation,
 ) -> DataFusionResult<(Vec<FileScheduleState>, Vec<ScheduledRowSpan>)> {
-    let file_count = schedule.unique_files.len();
+    let (file_count, elem) = (schedule.unique_files.len(), size_of::<FileScheduleState>());
     let mut file_states = Vec::new();
-    state_res.try_grow_to(file_count.saturating_mul(size_of::<FileScheduleState>()))?;
+    state_res.try_grow_to(file_count.saturating_mul(elem))?;
     file_states.reserve_exact(file_count);
     file_states.resize(file_count, FileScheduleState::Pruned);
-    state_res.sync_exact(
-        file_states
-            .capacity()
-            .saturating_mul(size_of::<FileScheduleState>()),
-    )?;
+    state_res.sync_exact(file_states.capacity().saturating_mul(elem))?;
     let mut need_range_union = false;
     for morsel in &schedule.scheduled_morsels {
         let idx = morsel.file_idx as usize;
-        let Some(state) = file_states.get_mut(idx) else {
+        let Some(state) = file_states
+            .get_mut(idx)
+            .filter(|s| **s != FileScheduleState::Full)
+        else {
             continue;
         };
-        if *state == FileScheduleState::Full {
-            continue;
-        }
-        let Some(plan) = morsel.file.extensions.get::<VortexAccessPlan>() else {
+        let is_superset = morsel
+            .file
+            .extensions
+            .get::<crate::hot_files::PredicateSupersetRowRanges>()
+            .is_some();
+        let Some(plan) = morsel
+            .file
+            .extensions
+            .get::<VortexAccessPlan>()
+            .filter(|_| !is_superset)
+        else {
             *state = FileScheduleState::Full;
             continue;
         };
-        if let Some(row_ranges) = plan.row_ranges() {
-            let covers_file = schedule
+        if let Some(rr) = plan.row_ranges() {
+            let vxf = schedule
                 .opened_files
                 .get(idx)
                 .and_then(Option::as_ref)
@@ -364,13 +416,9 @@ fn classify_scheduled_files(
                         .cached_opened_files
                         .get(idx)
                         .and_then(Option::as_ref)
-                })
-                .is_some_and(|vxf| {
-                    row_ranges.len() == 1
-                        && row_ranges[0].start == 0
-                        && row_ranges[0].end >= vxf.row_count()
                 });
-            if covers_file {
+            if vxf.is_some_and(|f| rr.len() == 1 && rr[0].start == 0 && rr[0].end >= f.row_count())
+            {
                 *state = FileScheduleState::Full;
             } else if *state == FileScheduleState::Pruned {
                 *state = FileScheduleState::RowRanges;
@@ -385,52 +433,12 @@ fn classify_scheduled_files(
             *state = FileScheduleState::Partial;
         }
     }
-    let mut range_spans: Vec<(u32, u64, u64)> = Vec::new();
-    if need_range_union {
-        let mut total_ranges = 0_usize;
-        for morsel in &schedule.scheduled_morsels {
-            if file_states.get(morsel.file_idx as usize) != Some(&FileScheduleState::RowRanges) {
-                continue;
-            }
-            if let Some(row_ranges) = morsel
-                .file
-                .extensions
-                .get::<VortexAccessPlan>()
-                .and_then(VortexAccessPlan::row_ranges)
-            {
-                total_ranges = total_ranges.saturating_add(row_ranges.len());
-            }
-        }
-        if total_ranges > 0 {
-            ranges_res.try_grow_to(total_ranges.saturating_mul(size_of::<(u32, u64, u64)>()))?;
-            range_spans.reserve_exact(total_ranges);
-            ranges_res.sync_exact(range_spans.capacity().saturating_mul(size_of::<(
-                u32,
-                u64,
-                u64,
-            )>()))?;
-            for morsel in &schedule.scheduled_morsels {
-                if file_states.get(morsel.file_idx as usize) != Some(&FileScheduleState::RowRanges)
-                {
-                    continue;
-                }
-                if let Some(row_ranges) = morsel
-                    .file
-                    .extensions
-                    .get::<VortexAccessPlan>()
-                    .and_then(VortexAccessPlan::row_ranges)
-                {
-                    for r in row_ranges {
-                        if r.start < r.end {
-                            range_spans.push((morsel.file_idx, r.start, r.end));
-                        }
-                    }
-                }
-            }
-            range_spans.sort_unstable();
-        }
-    }
-    Ok((file_states, range_spans))
+    let spans = if need_range_union {
+        collect_row_range_spans(schedule, &file_states, ranges_res)?
+    } else {
+        Vec::new()
+    };
+    Ok((file_states, spans))
 }
 
 /// Verifies that sorted `range_spans` for `file_idx_u32` cover `0..file_rows`
@@ -654,7 +662,7 @@ fn visit_codes_chunk(
     let all_valid = valid.all_true();
     #[cfg(test)]
     let mut visited = 0_usize;
-    crate::vortex_engine::vector::visit_dict_codes(
+    crate::vortex_scan::vector::visit_dict_codes(
         &DictCodes::Packed(codes),
         0,
         len,
@@ -2445,54 +2453,5 @@ impl vortex::layout::LayoutStrategy for ExplicitDictStrategy {
         };
         let data = Dict.deserialize(&args, &meta)?;
         Ok(LayoutParts::new(Dict, dtype, rc, Vec::new(), kids, data).into_layout())
-    }
-}
-
-#[cfg(test)]
-/// Memory pool wrapper cancelling `token` on the first `whole_dict_emit` grow.
-#[derive(Debug)]
-pub(super) struct CancelOnEmitPool {
-    pub(super) inner: Arc<dyn MemoryPool>,
-    pub(super) token: CancellationToken,
-    pub(super) fired: AtomicBool,
-}
-
-#[cfg(test)]
-impl std::fmt::Display for CancelOnEmitPool {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CancelOnEmitPool")
-    }
-}
-
-#[cfg(test)]
-impl MemoryPool for CancelOnEmitPool {
-    fn name(&self) -> &'static str {
-        "CancelOnEmitPool"
-    }
-    fn grow(&self, r: &datafusion::execution::memory_pool::MemoryReservation, n: usize) {
-        if r.consumer().name() == "VortexTopKScanExec[whole_dict_emit]"
-            && !self.fired.swap(true, AtomicOrdering::AcqRel)
-        {
-            self.token.cancel();
-        }
-        self.inner.grow(r, n);
-    }
-    fn shrink(&self, r: &datafusion::execution::memory_pool::MemoryReservation, n: usize) {
-        self.inner.shrink(r, n);
-    }
-    fn try_grow(
-        &self,
-        r: &datafusion::execution::memory_pool::MemoryReservation,
-        n: usize,
-    ) -> DataFusionResult<()> {
-        if r.consumer().name() == "VortexTopKScanExec[whole_dict_emit]"
-            && !self.fired.swap(true, AtomicOrdering::AcqRel)
-        {
-            self.token.cancel();
-        }
-        self.inner.try_grow(r, n)
-    }
-    fn reserved(&self) -> usize {
-        self.inner.reserved()
     }
 }

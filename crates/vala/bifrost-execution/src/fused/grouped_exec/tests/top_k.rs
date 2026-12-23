@@ -592,7 +592,6 @@ fn assert_fc_budget_fp_entry_parity(
             Some(expected_fp),
             "128-bit fingerprint mismatch at dict={dict_idx} code={code}"
         );
-        assert_eq!(fp.table.hash64(code_u32), Some(expected_fp[0]));
     }
     for sample_code in [0_u32, 31, 32, 1_023, 2_047] {
         let resolved = fp
@@ -1691,7 +1690,7 @@ fn make_q28_cw_worker_parts(
     let cw_words = crate::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
     let count = datafusion::physical_plan::metrics::Count::new;
     let shared = Arc::new(super::CountWalkScanShared {
-        scheduler: Arc::new(crate::vortex_engine::morsel::MorselScheduler::new(&spec.file_scan_config, 1)),
+        scheduler: Arc::new(crate::vortex_scan::morsel::MorselScheduler::new(&spec.file_scan_config, 1)),
         scan_pool: Arc::new(super::SharedFileScanPool::empty()),
         parallel_row_range: false,
         spec,

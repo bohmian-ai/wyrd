@@ -10,6 +10,7 @@ use crate::boot::{BootedServer, StartInputs, production_guards};
 use crate::config::{ServeMode, WyrdServerConfig};
 use crate::state::AppState;
 
+pub mod allocator;
 pub mod metrics;
 pub mod peer_plane;
 /// Plain HTTP serving of an assembled router with graceful shutdown.
@@ -45,12 +46,16 @@ pub async fn run(mode: Option<ServeMode>, parent_committed: fn() -> u64) -> Resu
             .map_err(|error| BootExit::Other(Box::new(error)))?;
     let telemetry: Arc<TelemetryGuard> = telemetry_runtime.guard();
     let metrics = config.metrics.enabled.then(|| telemetry_runtime.metrics());
+    let (allocator_purge_delay_ms, allocator_arena_purge_mult) = allocator::active_purge_options();
     info!(
         service.name = config
             .telemetry
             .service_name
             .as_deref()
             .unwrap_or("wyrd-server"),
+        allocator.purge_delay_ms = allocator_purge_delay_ms,
+        allocator.arena_purge_mult = allocator_arena_purge_mult,
+        allocator.purge_hook_installed = server::has_registered_allocator_purge_hook(),
         "wyrd-server starting"
     );
 

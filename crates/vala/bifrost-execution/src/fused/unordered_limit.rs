@@ -25,22 +25,12 @@ pub(crate) fn record_unordered_limit_locked_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vortex_engine::{
-        dict_eval::SharedDictEvalRegistry,
-        german_str::SharedBorrowedDictRegistry,
-        key_layout::KeyLayout,
-        morsel::MorselScheduler,
-        unordered_limit::{LockedKeys, PilotContext, run_unordered_limit_pilot},
-    };
     use arrow::array::StringArray;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion::datasource::listing::{
         ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
     };
-    use datafusion::datasource::memory::DataSourceExec;
-    use datafusion::datasource::physical_plan::FileScanConfig;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::object_store::ObjectStore;
     use datafusion::physical_plan::collect;
@@ -54,20 +44,9 @@ mod tests {
     use vortex::file::WriteOptionsSessionExt as _;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex_datafusion::VortexFormat;
-    use vortex_datafusion::VortexSource;
-
-    use crate::vortex_engine::key_layout::StrKeySchema;
 
     /// Writes each input partition as one independently schedulable Vortex file.
-    async fn build_multi_part_string_fixture(
-        parts: &[Vec<&str>],
-    ) -> (
-        SessionContext,
-        Arc<dyn ObjectStore>,
-        FileScanConfig,
-        VortexSource,
-        vortex::session::VortexSession,
-    ) {
+    async fn build_multi_part_string_fixture(parts: &[Vec<&str>]) -> SessionContext {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let session =
             crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
@@ -117,27 +96,7 @@ mod tests {
             .expect("table"),
         );
         ctx.register_table("t", table).expect("register");
-        let plan = ctx
-            .sql("SELECT key FROM t")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let dse = plan
-            .downcast_ref::<DataSourceExec>()
-            .expect("DataSourceExec");
-        let fsc = dse
-            .data_source()
-            .downcast_ref::<FileScanConfig>()
-            .expect("FileScanConfig")
-            .clone();
-        let vs = fsc
-            .file_source()
-            .downcast_ref::<VortexSource>()
-            .expect("VortexSource")
-            .clone();
-        (ctx, store, fsc, vs, session)
+        ctx
     }
 
     /// Required Acceptance 3.6 (unordered grouped LIMIT):
@@ -148,7 +107,7 @@ mod tests {
     /// fails). Also verifies `unordered_limit_locked_groups` metric gating.
     #[tokio::test]
     async fn unordered_limit_pilot_completes_all_contributing_rows_across_spans_and_files() {
-        let (ctx, ..) = build_multi_part_string_fixture(&[
+        let ctx = build_multi_part_string_fixture(&[
             vec!["alpha", "beta"],
             vec!["alpha", "beta", "gamma"],
             vec!["alpha", "beta", "delta"],
@@ -218,42 +177,24 @@ mod tests {
         assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 
-    /// Verifies `LIMIT 0` short-circuits without opening any morsels.
+    /// `LIMIT 0` returns no groups and plans no scan.
     #[tokio::test]
     async fn unordered_limit_zero_short_circuits_without_scanning() {
-        let (_, object_store, fsc, vs, session) =
-            build_multi_part_string_fixture(&[vec!["alpha", "beta"]]).await;
-        let layout = KeyLayout::GermanStr(StrKeySchema {
-            proj_col: 0,
-            data_type: DataType::Utf8,
-            nullable: false,
-        });
-        let scheduler = MorselScheduler::new(&fsc, 1);
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
-        let shared_eval = SharedDictEvalRegistry::new(&pool);
-
-        let pilot = run_unordered_limit_pilot(PilotContext {
-            limit: 0,
-            layout: &layout,
-            needed_cols: &[0],
-            computed_cols: &[],
-            scheduler: &scheduler,
-            vortex_source: &vs,
-            file_scan_config: &fsc,
-            object_store: &object_store,
-            shared_dicts: &shared_dicts,
-            shared_eval: &shared_eval,
-            session: &session,
-            memory_pool: &pool,
-        })
-        .await
-        .expect("limit 0");
-        assert!(matches!(pilot.locked.as_deref(), Some(LockedKeys::Empty)));
-        assert!(pilot.replayed_batches.is_empty());
-        assert_eq!(pilot.files_opened, 0);
-        assert!(scheduler.pop_pilot().is_some());
-        drop(pilot);
-        assert_eq!(pool.reserved(), 0);
+        let ctx = build_multi_part_string_fixture(&[vec!["alpha", "beta"]]).await;
+        let plan = ctx
+            .sql("SELECT key, COUNT(*) FROM t GROUP BY key LIMIT 0")
+            .await
+            .expect("SQL")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let fused = super::super::fuse_vortex_plans(plan);
+        let shape = datafusion::physical_plan::displayable(fused.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(!shape.contains("DataSourceExec"), "{shape}");
+        let batches = collect(fused, ctx.task_ctx()).await.expect("execute");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 }

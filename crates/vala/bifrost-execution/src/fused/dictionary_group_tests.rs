@@ -5,7 +5,7 @@
 //! These tests exercise the real production Vortex writer
 //! (`BifrostVortexWriter`), persisted `DictLayout`/`FlatDict` inspection, the
 //! unified `ImmutableFileCache` reader path (`vortex_source_with_options`),
-//! `fuse_vortex_plans`, and `MergeTable<GermanStr>`.
+//! and `fuse_vortex_plans`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +16,6 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::physical_plan::metrics::MetricValue;
@@ -45,12 +44,9 @@ use crate::diagnostics::{
 };
 use crate::fused::fuse_vortex_plans;
 use crate::resources::OracleResources;
-use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use crate::test_fixtures::HotVortexFilesTable;
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
-use crate::vortex_engine::german_str::{GermanStr, HashedGermanStr, StrArena, StrStore};
-use crate::vortex_engine::key_layout::GroupKey;
 use crate::vortex_scan::{bind_plan_attempt_context, oracle_vortex_session};
 
 /// Local warehouse fixture pairing an `OracleResources` governor, a local
@@ -107,7 +103,7 @@ impl RealFileFixture {
 ///
 /// Returns a `VortexError` if reading layout children from the footer fails.
 fn find_dict_layout(layout: &LayoutRef) -> VortexResult<Option<LayoutRef>> {
-    if layout.is::<Dict>() {
+    if layout.is::<Dict>() || layout.is::<vortex::layout::layouts::dict::IndexedDict>() {
         return Ok(Some(layout.clone()));
     }
     for child in layout.children()? {
@@ -208,12 +204,15 @@ async fn inspect_real_dict_values(
                 "{label}: expected real DictLayout on col {col_idx}, but writer emitted flat layout"
             )
         });
-    let dict = dict_layout.as_::<Dict>();
-    assert!(dict.is_sorted(), "{label}: DictLayout must be sorted");
-    assert!(
-        dict.is_front_coded(),
-        "{label}: DictLayout must be front-coded"
-    );
+    let (is_sorted, is_front_coded) = if let Some(d) = dict_layout.as_opt::<Dict>() {
+        (d.is_sorted(), d.is_front_coded())
+    } else if let Some(d) = dict_layout.as_opt::<vortex::layout::layouts::dict::IndexedDict>() {
+        (d.is_sorted(), d.is_front_coded())
+    } else {
+        panic!("{label}: expected Dict or IndexedDict layout on col {col_idx}");
+    };
+    assert!(is_sorted, "{label}: DictLayout must be sorted");
+    assert!(is_front_coded, "{label}: DictLayout must be front-coded");
 
     let dict_children = dict_layout.children().expect("dict layout children");
     let codes_dtype = dict_children[1].dtype();
@@ -690,8 +689,8 @@ async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
 
 /// Real-file seam proof for REQ-011 full-string fallback accounting:
 ///
-/// Writes a high-NDV string column (`NDV/rows = 1.0 > 0.65`) that the real
-/// writer persists as flat strings (no `DictLayout`), executes the same
+/// Writes an all-distinct string column, whose dictionary saves nothing, that
+/// the real writer persists as flat strings (no `DictLayout`), executes the same
 /// `LOWER(val)` + `COUNT(*)` + `MIN(val)` query, asserts exact parity with
 /// DataFusion baseline, and asserts `full_string_fallback_rows > 0` with
 /// `code_domain_rows == 0`.
@@ -961,128 +960,48 @@ async fn dictionary_group_fallible_expression_unselected_succeeds_selected_error
     assert_selected_fallible_errors(&fixture, tenant, sql).await;
 }
 
-/// Probes `buckets` for an exact byte-equal `HashedGermanStr` slot, inserting
-/// `key` into a new slot when no existing entry matches.
+/// Distinct strings whose fingerprints share the 64-bit routing word stay in
+/// separate groups: identity is the complete 128-bit fingerprint.
 ///
 /// # Panics
 ///
-/// Panics if `GroupKey::try_eq_key` returns an error.
-fn probe_or_insert_forced_hash_key(
-    key: HashedGermanStr,
-    store: &StrStore<'_>,
-    hasher: &LocalByteHasher,
-    cmp_scratch: &mut crate::vortex_engine::german_str::StrComparisonScratch,
-    keys: &mut Vec<HashedGermanStr>,
-    buckets: &mut HashMap<u64, Vec<usize>>,
-) -> (usize, bool) {
-    let h = key.hash_key(store, hasher);
-    let entry = buckets.entry(h).or_default();
-    if let Some(&slot) = entry
-        .iter()
-        .find(|&&slot| keys[slot].try_eq_key(key, store, cmp_scratch).expect("eq"))
-    {
-        return (slot, false);
-    }
-    let slot = keys.len();
-    keys.push(key);
-    entry.push(slot);
-    (slot, true)
-}
-
-/// Unit proof for Acceptance 3.3 value-identity collision safety:
-///
-/// Constructs distinct inline (`<= 12 B`) and out-of-line arena (`> 12 B`,
-/// identical 4-byte prefix and identical byte length) `HashedGermanStr` keys
-/// with an identical forced 64-bit hash and verifies that `GroupKey::hash_key`,
-/// `GroupKey::eq_key`, and a hash-bucketed `HashTable`-style lookup keep every
-/// distinct byte string in its own slot under exact byte comparison.
-///
-/// # Panics
-///
-/// Panics if a forced 64-bit hash collision treats distinct byte strings as
-/// equal or merges them into the same slot.
+/// Panics if a forced routing collision merges two strings or splits one.
 #[test]
 fn dictionary_group_value_identity_forced_hash_collision_stays_distinct() {
+    use super::test_support::fold_records_through_t1_and_owner;
+    use crate::engine::{RecordDesc, SlotKind};
+
     const FORCED_HASH: u64 = 0xdead_beef_cafe_babe;
-
-    let mut arena = StrArena::default();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-
-    let inline_a = HashedGermanStr::new(
-        GermanStr::from_bytes_in_arena(b"alpha", &mut arena),
-        FORCED_HASH,
-    );
-    let inline_b = HashedGermanStr::new(
-        GermanStr::from_bytes_in_arena(b"beta", &mut arena),
-        FORCED_HASH,
-    );
-    let long_a = HashedGermanStr::new(
-        GermanStr::from_bytes_in_arena(b"same_prefix_collision_A", &mut arena),
-        FORCED_HASH,
-    );
-    let long_b = HashedGermanStr::new(
-        GermanStr::from_bytes_in_arena(b"same_prefix_collision_B", &mut arena),
-        FORCED_HASH,
-    );
-
-    let store = StrStore::single(&[], arena.as_slice());
-    let mut cmp_scratch = crate::vortex_engine::german_str::StrComparisonScratch::default();
-    for key in [inline_a, inline_b, long_a, long_b] {
-        assert_eq!(key.hash_key(&store, &hasher), FORCED_HASH);
-        assert!(
-            key.try_eq_key(key, &store, &mut cmp_scratch).expect("eq"),
-            "key must equal itself"
-        );
-    }
-
-    for (lhs, rhs) in [
-        (inline_a, inline_b),
-        (long_a, long_b),
-        (inline_a, long_a),
-        (inline_b, long_b),
-    ] {
-        assert!(!lhs.try_eq_key(rhs, &store, &mut cmp_scratch).expect("eq"));
-    }
-
-    let mut keys: Vec<HashedGermanStr> = Vec::new();
-    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    let probe =
-        |k: HashedGermanStr,
-         keys: &mut Vec<HashedGermanStr>,
-         buckets: &mut HashMap<u64, Vec<usize>>,
-         scratch: &mut crate::vortex_engine::german_str::StrComparisonScratch| {
-            probe_or_insert_forced_hash_key(k, &store, &hasher, scratch, keys, buckets)
-        };
-
-    let (slot_ia, ins_ia) = probe(inline_a, &mut keys, &mut buckets, &mut cmp_scratch);
-    let (slot_ib, ins_ib) = probe(inline_b, &mut keys, &mut buckets, &mut cmp_scratch);
-    let (slot_la, ins_la) = probe(long_a, &mut keys, &mut buckets, &mut cmp_scratch);
-    let (slot_lb, ins_lb) = probe(long_b, &mut keys, &mut buckets, &mut cmp_scratch);
-    assert!(ins_ia && ins_ib && ins_la && ins_lb);
-
-    assert_eq!(
-        probe(inline_a, &mut keys, &mut buckets, &mut cmp_scratch),
-        (slot_ia, false)
-    );
-    assert_eq!(
-        probe(inline_b, &mut keys, &mut buckets, &mut cmp_scratch),
-        (slot_ib, false)
-    );
-    assert_eq!(
-        probe(long_a, &mut keys, &mut buckets, &mut cmp_scratch),
-        (slot_la, false)
-    );
-    assert_eq!(
-        probe(long_b, &mut keys, &mut buckets, &mut cmp_scratch),
-        (slot_lb, false)
-    );
-
-    assert_eq!(
-        keys.len(),
-        4,
-        "all four distinct strings must remain distinct despite identical 64-bit hash"
-    );
-    assert_eq!(buckets[&FORCED_HASH].len(), 4);
+    let strings = [
+        "alpha",
+        "beta",
+        "same_prefix_collision_A",
+        "same_prefix_collision_B",
+    ];
+    let desc = RecordDesc::try_new(2, 1, &[SlotKind::Count], Some(0), false).expect("record");
+    let image = |s: &str| {
+        let fp = crate::storage::dictionary::key::fp128_bytes(s.as_bytes());
+        vec![FORCED_HASH, fp[1]]
+    };
+    let records: Vec<_> = strings
+        .iter()
+        .chain(&strings)
+        .map(|s| {
+            let mut rec = image(s);
+            rec.push(1);
+            rec
+        })
+        .collect();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let (stored, owned) = fold_records_through_t1_and_owner(&desc, &records, &pool);
+    let expected: std::collections::BTreeMap<_, _> =
+        strings.iter().map(|s| (image(s), 2)).collect();
+    assert_eq!(expected.len(), 4);
+    assert_eq!(stored, expected);
+    let owned: std::collections::BTreeMap<_, _> =
+        owned.into_iter().map(|(key, rec)| (key, rec[2])).collect();
+    assert_eq!(owned, expected);
+    assert_eq!(pool.reserved(), 0);
 }
 
 /// Executes `sql` against [`HotVortexFilesTable`] with `fuse_vortex_plans`

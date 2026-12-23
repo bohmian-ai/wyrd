@@ -25,42 +25,16 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::MergePhaseGrant;
-
-/// Backing authority for a [`TrackedReservation`]: either a direct DataFusion
-/// [`MemoryReservation`] against the query pool or a slice charged against a
-/// live phase-owned [`MergePhaseGrant`] without double-charging the pool.
-enum ReservationBacking {
-    /// Direct DataFusion pool reservation released automatically on drop.
-    Pool(MemoryReservation),
-    /// Live phase-owned merge grant charged via
-    /// [`MergePhaseGrant::try_charge_within_grant`] and released on drop via
-    /// [`MergePhaseGrant::release_within_grant`].
-    Grant(Arc<MergePhaseGrant>),
-}
-
 /// Query-owned DataFusion memory-pool reservation tracking scratch, hash-table,
 /// accumulator, and retained output bytes for one Oracle operator execution.
 ///
 /// Positive growth above [`Self::reserved`] is admitted immediately against the
-/// backing pool or live [`MergePhaseGrant`]; shrinking reconciles immediately
-/// at ownership boundaries. Dropping releases all governed bytes automatically.
+/// backing pool; shrinking reconciles immediately at ownership boundaries. Dropping releases all governed bytes automatically.
 pub struct TrackedReservation {
-    /// Underlying pool or phase-grant backing released automatically on drop.
-    backing: ReservationBacking,
+    /// Underlying pool reservation released automatically on drop.
+    backing: MemoryReservation,
     /// Bytes currently reserved against [`Self::backing`].
     reserved: usize,
-}
-
-impl Drop for TrackedReservation {
-    fn drop(&mut self) {
-        if let ReservationBacking::Grant(grant) = &self.backing
-            && self.reserved > 0
-        {
-            grant.release_within_grant(self.reserved);
-            self.reserved = 0;
-        }
-    }
 }
 
 impl TrackedReservation {
@@ -68,46 +42,27 @@ impl TrackedReservation {
     #[must_use]
     pub fn new(name: impl Into<String>, pool: &Arc<dyn MemoryPool>) -> Self {
         Self {
-            backing: ReservationBacking::Pool(MemoryConsumer::new(name.into()).register(pool)),
+            backing: MemoryConsumer::new(name.into()).register(pool),
             reserved: 0,
         }
     }
 
-    /// Creates a new zero-byte working-set reservation charged against a live
-    /// [`MergePhaseGrant`] without double-charging the underlying
-    /// [`MemoryPool`].
-    ///
-    /// Dropping this reservation returns its charged bytes to `grant` so
-    /// sibling or subsequent owners in the same merge phase can reuse them.
-    #[must_use]
-    pub fn within_grant(grant: Arc<MergePhaseGrant>) -> Self {
-        Self {
-            backing: ReservationBacking::Grant(grant),
-            reserved: 0,
-        }
-    }
-
-    /// Creates a new zero-byte child reservation backed by the same pool or
-    /// merge phase grant as `self`.
+    /// Creates a new zero-byte child reservation backed by the same pool
+    /// as `self`.
     #[must_use]
     pub fn new_empty(&self) -> Self {
-        let backing = match &self.backing {
-            ReservationBacking::Pool(res) => ReservationBacking::Pool(res.new_empty()),
-            ReservationBacking::Grant(grant) => ReservationBacking::Grant(Arc::clone(grant)),
-        };
         Self {
-            backing,
+            backing: self.backing.new_empty(),
             reserved: 0,
         }
     }
 
-    /// Grows [`Self::reserved`] by `additional` bytes against the backing pool
-    /// or phase grant.
+    /// Grows [`Self::reserved`] by `additional` bytes against the backing pool.
     ///
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the backing pool or phase grant cannot admit `additional`.
+    /// the backing pool cannot admit `additional`.
     pub fn try_grow(&mut self, additional: usize) -> DataFusionResult<()> {
         if additional == 0 {
             return Ok(());
@@ -121,7 +76,7 @@ impl TrackedReservation {
     }
 
     /// Transfers an admitted allocation to a new owner without returning any
-    /// credits to the pool or phase grant between owners.
+    /// credits to the pool between owners.
     ///
     /// # Panics
     /// Panics if the allocation exceeds the source reservation.
@@ -131,19 +86,14 @@ impl TrackedReservation {
             bytes <= self.reserved,
             "leaf backing must already be admitted"
         );
-        let backing = match &self.backing {
-            ReservationBacking::Pool(res) => ReservationBacking::Pool(res.split(bytes)),
-            ReservationBacking::Grant(grant) => ReservationBacking::Grant(Arc::clone(grant)),
-        };
         self.reserved -= bytes;
         Self {
-            backing,
+            backing: self.backing.split(bytes),
             reserved: bytes,
         }
     }
 
-    /// Returns the number of bytes currently reserved against the backing pool
-    /// or phase grant.
+    /// Returns the number of bytes currently reserved against the backing pool.
     #[inline]
     #[must_use]
     pub const fn reserved(&self) -> usize {
@@ -151,7 +101,7 @@ impl TrackedReservation {
     }
 
     /// Alias for [`Self::reserved`] returning the number of bytes currently
-    /// reserved against the backing pool or phase grant.
+    /// reserved against the backing pool.
     #[inline]
     #[must_use]
     pub const fn reserved_bytes(&self) -> usize {
@@ -159,7 +109,7 @@ impl TrackedReservation {
     }
 
     /// Reconciles [`Self::reserved`] immediately to `current_bytes` against
-    /// the backing pool or phase grant.
+    /// the backing pool.
     ///
     /// Equal targets are zero-work no-ops; positive growth is admitted before
     /// updating [`Self::reserved`]; negative deltas release immediately at the
@@ -168,35 +118,21 @@ impl TrackedReservation {
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the backing pool or phase grant cannot admit the growth delta.
+    /// the backing pool cannot admit the growth delta.
     pub fn sync(&mut self, current_bytes: usize) -> DataFusionResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         reservation_counters::note_attempt();
         if current_bytes > self.reserved {
             let delta = current_bytes - self.reserved;
-            match &mut self.backing {
-                ReservationBacking::Pool(res) => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    reservation_counters::note_pool_call();
-                    res.try_grow(delta)?;
-                }
-                ReservationBacking::Grant(grant) => {
-                    grant.try_charge_within_grant(delta)?;
-                }
-            }
+            #[cfg(any(test, feature = "test-support"))]
+            reservation_counters::note_pool_call();
+            self.backing.try_grow(delta)?;
             self.reserved = current_bytes;
         } else if current_bytes < self.reserved {
             let delta = self.reserved - current_bytes;
-            match &mut self.backing {
-                ReservationBacking::Pool(res) => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    reservation_counters::note_pool_call();
-                    res.shrink(delta);
-                }
-                ReservationBacking::Grant(grant) => {
-                    grant.release_within_grant(delta);
-                }
-            }
+            #[cfg(any(test, feature = "test-support"))]
+            reservation_counters::note_pool_call();
+            self.backing.shrink(delta);
             self.reserved = current_bytes;
         }
         Ok(())
@@ -207,7 +143,7 @@ impl TrackedReservation {
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the backing pool or phase grant cannot admit `current_bytes`.
+    /// the backing pool cannot admit `current_bytes`.
     #[inline]
     pub fn sync_exact(&mut self, current_bytes: usize) -> DataFusionResult<()> {
         self.sync(current_bytes)
@@ -219,22 +155,15 @@ impl TrackedReservation {
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the backing pool or phase grant cannot admit the growth delta.
+    /// the backing pool cannot admit the growth delta.
     pub fn try_grow_to(&mut self, needed_bytes: usize) -> DataFusionResult<()> {
         #[cfg(any(test, feature = "test-support"))]
         reservation_counters::note_attempt();
         if needed_bytes > self.reserved {
             let delta = needed_bytes - self.reserved;
-            match &mut self.backing {
-                ReservationBacking::Pool(res) => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    reservation_counters::note_pool_call();
-                    res.try_grow(delta)?;
-                }
-                ReservationBacking::Grant(grant) => {
-                    grant.try_charge_within_grant(delta)?;
-                }
-            }
+            #[cfg(any(test, feature = "test-support"))]
+            reservation_counters::note_pool_call();
+            self.backing.try_grow(delta)?;
             self.reserved = needed_bytes;
         }
         Ok(())
@@ -261,18 +190,6 @@ impl TrackedReservation {
         Ok(())
     }
 
-    /// Wraps an existing [`MemoryReservation`] in a [`TrackedReservation`]
-    /// without altering its pool accounting.
-    #[inline]
-    #[must_use]
-    pub fn from_reservation(reservation: MemoryReservation) -> Self {
-        let reserved = reservation.size();
-        Self {
-            backing: ReservationBacking::Pool(reservation),
-            reserved,
-        }
-    }
-
     /// Shrinks up to `bytes` from this reservation, returning the actual number
     /// of bytes shrunk.
     pub fn shrink_up_to(&mut self, bytes: usize) -> usize {
@@ -280,16 +197,9 @@ impl TrackedReservation {
         reservation_counters::note_attempt();
         let delta = self.reserved.min(bytes);
         if delta > 0 {
-            match &mut self.backing {
-                ReservationBacking::Pool(res) => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    reservation_counters::note_pool_call();
-                    res.shrink(delta);
-                }
-                ReservationBacking::Grant(grant) => {
-                    grant.release_within_grant(delta);
-                }
-            }
+            #[cfg(any(test, feature = "test-support"))]
+            reservation_counters::note_pool_call();
+            self.backing.shrink(delta);
             self.reserved -= delta;
         }
         delta
@@ -713,15 +623,6 @@ impl IngestReservationPool {
         entries.push(worker);
     }
 
-    /// Dirty dictionary replay needs one credit per worker, including empty workers.
-    pub fn workers_mut(&mut self) -> &mut [TrackedReservation] {
-        &mut self
-            .reservations
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-    }
-
     /// Reports retained slots independently of the payload for emission checks.
     #[cfg(any(test, feature = "test-support"))]
     pub fn capacity(&self) -> usize {
@@ -980,49 +881,6 @@ impl GovernedMemoryPool {
             reserved: AtomicUsize::new(0),
         }
     }
-
-    /// Updates the pool's active byte ceiling atomically (`0` = unbounded).
-    #[inline]
-    pub fn set_limit(&self, limit: usize) {
-        self.limit.store(limit, AtomicOrdering::Release);
-    }
-
-    /// Directly reserves `bytes` against this pool without allocating a
-    /// [`MemoryReservation`] registration handle.
-    #[inline]
-    pub fn try_reserve_raw(&self, bytes: usize) -> bool {
-        if bytes == 0 {
-            return true;
-        }
-        let limit = self.limit.load(AtomicOrdering::Acquire);
-        if limit == 0 {
-            self.reserved.fetch_add(bytes, AtomicOrdering::AcqRel);
-            return true;
-        }
-        let mut cur = self.reserved.load(AtomicOrdering::Acquire);
-        loop {
-            let Some(next) = cur.checked_add(bytes).filter(|&n| n <= limit) else {
-                return false;
-            };
-            match self.reserved.compare_exchange_weak(
-                cur,
-                next,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => cur = observed,
-            }
-        }
-    }
-
-    /// Releases `bytes` previously reserved via [`Self::try_reserve_raw`].
-    #[inline]
-    pub fn release_raw(&self, bytes: usize) {
-        if bytes > 0 {
-            self.reserved.fetch_sub(bytes, AtomicOrdering::AcqRel);
-        }
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1133,17 +991,17 @@ pub(super) enum ParkedAlignedBuf {
     U32(Vec<u32>),
     /// 8-byte aligned storage, 8-byte elements (`u64`, `i64`, `f64`).
     U64(Vec<u64>),
-    /// 8-byte aligned storage, 16-byte elements (`AccSlot`, `Int64GroupKey`, `ArenaStr`).
+    /// 8-byte aligned storage, 16-byte elements.
     U64x2(Vec<[u64; 2]>),
-    /// 8-byte aligned storage, 24-byte elements (`HashedGermanStr`, `DistinctPair<Int64GroupKey, i64>`).
+    /// 8-byte aligned storage, 24-byte elements.
     U64x3(Vec<[u64; 3]>),
-    /// 8-byte aligned storage, 32-byte elements (`CompactFixed64StrKey`).
+    /// 8-byte aligned storage, 32-byte elements.
     U64x4(Vec<[u64; 4]>),
     /// 16-byte aligned storage, 16-byte elements (`u128`, `i128`).
     U128(Vec<u128>),
     /// 16-byte aligned storage, 32-byte elements.
     U128x2(Vec<[u128; 2]>),
-    /// 16-byte aligned storage, 48-byte elements (`(u128, HashedGermanStr)`).
+    /// 16-byte aligned storage, 48-byte elements.
     U128x3(Vec<[u128; 3]>),
     /// 16-byte aligned storage, 64-byte elements.
     U128x4(Vec<[u128; 4]>),

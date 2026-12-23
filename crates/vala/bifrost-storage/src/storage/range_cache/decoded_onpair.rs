@@ -48,7 +48,7 @@ pub(super) enum DecodedDictRepr {
     /// evaluation such as `Q28` `Referer` prefix extraction, `LIKE`, and
     /// `SingleCompressed`).
     Compressed = 1,
-    /// Canonical decoded [`VarBinViewArray`] (for heterogeneous `OnPair`/`FSST`
+    /// Canonical decoded [`VarBinViewArray`] (for `OnPair` and other compressed
     /// dictionaries in `GROUP BY`, `COUNT(DISTINCT)`, and `MIN`/`MAX`).
     Decoded = 2,
 }
@@ -126,7 +126,7 @@ pub struct DecodedOnPairCacheStats {
 /// in both unpacked compressed ([`CompressedOnPairDict`]) and canonical decoded
 /// ([`VarBinViewArray`]) representations.
 ///
-/// Eliminates repeated FastLanes BitPacked unpacks and `OnPair`/`FSST`
+/// Eliminates repeated FastLanes BitPacked unpacks and compressed string
 /// dictionary decompressions across cold and hot queries by keying each source
 /// array on its tenant-isolated warehouse [`StorageOrigin`] (falling back to
 /// BLAKE3 content hashing for synthetic buffers) paired with an explicit
@@ -362,10 +362,7 @@ impl DecodedOnPairCache {
 
     /// Fast O(1) non-mutating check for whether a canonical decoded
     /// [`VarBinViewArray`] entry for `source` is already resident in the cache.
-    ///
-    /// Allows the execution `SharedBorrowedDictRegistry`
-    /// to skip speculative compressed registration and avoid retroactive
-    /// `redecode_dirty_workers` passes on hot heterogeneous queries.
+    #[cfg(test)]
     #[must_use]
     pub fn peek_decoded(&self, source: &VortexArrayRef) -> bool {
         if self.shard_limit == 0 {
@@ -668,7 +665,7 @@ impl DecodedOnPairCache {
     /// Looks up or decodes `source` into a [`CachedDecodedVarBinView`].
     ///
     /// Already-decoded [`VarBinView`] arrays are returned directly without
-    /// occupying cache space. Compressed `OnPair` and `FSST` dictionaries are
+    /// occupying cache space. Compressed dictionaries are
     /// cached under [`DecodedDictRepr::Decoded`] ONLY when every non-empty
     /// payload buffer carries tenant-isolated warehouse [`StorageOrigin`]
     /// provenance; origin-free dictionaries bypass caching so distinct tenants
@@ -795,13 +792,18 @@ impl DecodedOnPairCache {
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> DataFusionResult<Arc<CachedDecodedVarBinView>> {
         let mapped = self.lookup_dict_slice(identity.object, identity.segment_id);
-        let flat_key = FlatDictKey {
-            tenant_id: identity.tenant_id,
-            object: identity.object,
-            col_id: col_id
-                .or_else(|| mapped.map(|(c, _)| c))
-                .unwrap_or(identity.segment_id),
-            dict_slice_id: mapped.map_or(identity.segment_id, |(_, s)| s),
+        let flat_key = match mapped {
+            Some((mapped_col, slice_id)) => FlatDictKey::logical(
+                identity.tenant_id,
+                identity.object,
+                col_id.unwrap_or(mapped_col),
+                slice_id,
+            ),
+            None => FlatDictKey::unmapped_segment(
+                identity.tenant_id,
+                identity.object,
+                identity.segment_id,
+            ),
         };
         if let Some(retained) = file_cache.get_flat_dict_any(&flat_key) {
             self.decoded_hits.fetch_add(1, AtomicOrdering::Relaxed);
@@ -852,7 +854,7 @@ impl DecodedOnPairCache {
                 return self.admit_nullable_flat_dict(file_cache, flat_key, nullable, cancel);
             }
             Err(CacheAdmissionError::Build(FlatDictBuildErr::Fallback(decoded))) => {
-                file_cache.record_legacy_dict_fallback();
+                file_cache.record_dict_fallback();
                 self.decoded_misses.fetch_add(1, AtomicOrdering::Relaxed);
                 metrics::counter!("bifrost_decoded_dict_cache_misses_total", "repr" => "decoded")
                     .increment(1);
@@ -902,7 +904,7 @@ impl DecodedOnPairCache {
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<Arc<CachedDecodedVarBinView>> {
         if let Some(file_cache) = &self.immutable_file_cache {
-            file_cache.record_legacy_dict_fallback();
+            file_cache.record_dict_fallback();
         }
         let key_opt = if self.shard_limit > 0 {
             extract_decoded_dict_key(source)

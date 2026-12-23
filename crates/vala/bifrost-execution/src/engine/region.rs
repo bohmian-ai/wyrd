@@ -10,20 +10,10 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
-use arrow::array::{ArrayRef, Int64Array, RecordBatch, UInt64Array};
-#[cfg(test)]
-use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
-#[cfg(test)]
-use arrow::datatypes::{DataType, SchemaRef};
-#[cfg(test)]
-use arrow_buffer::Buffer;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 #[cfg(test)]
 use datafusion::execution::memory_pool::MemoryPool;
 
-#[cfg(test)]
-use crate::resources::memory::RetainedBatches;
 use crate::resources::memory::{RegionDepot, TrackedReservation};
 
 use super::owner::{DENSE_SPAN_MAX, dense_pays, owner_share};
@@ -202,7 +192,7 @@ pub(crate) enum GroupKeyKind {
 /// Output structure produced by an [`OwnerRegion`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResultForm {
-    /// Unordered or key-ordered run directory and contiguous run records.
+    /// Unordered run directory and contiguous run records.
     Runs,
     /// Count-ordered Top-K keeping `k` accumulator/record slots ordered by
     /// `count_slot`.
@@ -211,12 +201,6 @@ pub(crate) enum ResultForm {
         k: usize,
         /// Output slot index (`SlotKind::Count`) used for descending order.
         count_slot: usize,
-    },
-    /// Key-ordered Top-K keeping `k` records plus a `4 * k`-byte index heap.
-    #[cfg(test)]
-    KeyTopK {
-        /// Number of retained Top-K records.
-        k: usize,
     },
 }
 
@@ -245,7 +229,7 @@ pub(crate) struct OwnerPlan {
     pub(crate) rows: Option<u64>,
     /// Partition fanout exponent (`1 << pbits` partitions).
     pub(crate) pbits: u8,
-    /// Output form (`Runs`, `CountTopK`, or `KeyTopK`).
+    /// Output form (`Runs` or `CountTopK`).
     pub(crate) result: ResultForm,
     /// Optional dense round-1 domain (distinct two-round plans only).
     pub(crate) dense: Option<DensePlan>,
@@ -396,8 +380,7 @@ impl OwnerPlan {
     /// # Errors
     ///
     /// Returns [`DataFusionError::Plan`] if `CountTopK::count_slot` is out of
-    /// bounds or not [`SlotKind::Count`], if `KeyTopK` is requested on a
-    /// two-round plan or zero-key record, or if `key_cmp` bounds are invalid.
+    /// bounds or not [`SlotKind::Count`], or if `key_cmp` bounds are invalid.
     pub(crate) fn validate(&self) -> DataFusionResult<()> {
         let out_desc = if self.is_two_round() {
             &self.fold.accumulator
@@ -419,20 +402,6 @@ impl OwnerPlan {
                         "CountTopK count_slot {count_slot} must be Count, got {:?}",
                         slot.kind
                     )));
-                }
-                Ok(())
-            }
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => {
-                if self.is_two_round() {
-                    return Err(DataFusionError::Plan(
-                        "key-ordered top-k is unsupported for two-round distinct".to_owned(),
-                    ));
-                }
-                if self.fold.record.key_words == 0 {
-                    return Err(DataFusionError::Plan(
-                        "key-ordered top-k requires at least one key word".to_owned(),
-                    ));
                 }
                 Ok(())
             }
@@ -560,8 +529,6 @@ impl OwnerPlan {
                     .ok_or_else(overflow_err)?;
                 Ok(total.max(min_bytes))
             }
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => Ok(min_bytes),
         }
     }
 
@@ -616,8 +583,6 @@ impl OwnerPlan {
                     .ok_or_else(overflow_err)?,
             )
             .ok_or_else(overflow_err)?,
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => min_bytes,
         };
         let scaled = checked_up8(res_need.saturating_add(part_table.saturating_mul(2)))
             .ok_or_else(overflow_err)?;
@@ -711,19 +676,6 @@ impl OwnerPlan {
                 .ok_or_else(overflow_err)?;
                 res_end.checked_add(table_floor).ok_or_else(overflow_err)
             }
-            #[cfg(test)]
-            ResultForm::KeyTopK { k } => {
-                let recs = k.checked_mul(rec_bytes).ok_or_else(overflow_err)?;
-                let heap = k.checked_mul(4).ok_or_else(overflow_err)?;
-                let res_end = checked_up8(
-                    OWNER_HDR_BYTES
-                        .checked_add(recs)
-                        .and_then(|v| v.checked_add(heap))
-                        .ok_or_else(overflow_err)?,
-                )
-                .ok_or_else(overflow_err)?;
-                res_end.checked_add(table_floor).ok_or_else(overflow_err)
-            }
             ResultForm::Runs => {
                 let raw_runs = if self.groups > 0 {
                     self.groups
@@ -769,8 +721,6 @@ impl OwnerPlan {
             )
             .ok_or_else(overflow_err)?,
             ResultForm::Runs => runs,
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => runs,
         };
         let table_floor = TABLE_HDR_BYTES
             .checked_add(64_usize.checked_mul(rec_bytes).ok_or_else(overflow_err)?)
@@ -884,18 +834,6 @@ impl RegionLayout {
                     .ok_or_else(overflow_err)?,
             )
             .ok_or_else(overflow_err)?,
-            #[cfg(test)]
-            ResultForm::KeyTopK { k } => {
-                let recs = k.checked_mul(rec_bytes).ok_or_else(overflow_err)?;
-                let heap = k.checked_mul(4).ok_or_else(overflow_err)?;
-                checked_up8(
-                    OWNER_HDR_BYTES
-                        .checked_add(recs)
-                        .and_then(|v| v.checked_add(heap))
-                        .ok_or_else(overflow_err)?,
-                )
-                .ok_or_else(overflow_err)?
-            }
             ResultForm::Runs => {
                 if bytes < RUN_OFF {
                     return Err(insufficient_err("owner region smaller than run directory"));
@@ -932,9 +870,8 @@ impl RegionLayout {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Plan`] for unsupported `KeyTopK`, or
-    /// [`DataFusionError::ResourcesExhausted`] if `bytes` cannot accommodate the
-    /// required slices.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `bytes` cannot
+    /// accommodate the required slices.
     fn compute_two_round(bytes: usize, plan: &OwnerPlan) -> DataFusionResult<Self> {
         let rec_bytes = plan.fold.record.bytes();
         let acc_bytes = plan.fold.accumulator.bytes();
@@ -954,12 +891,6 @@ impl RegionLayout {
                 RUN_OFF
                     .checked_add(down8((bytes - RUN_OFF) / 4))
                     .ok_or_else(overflow_err)?
-            }
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => {
-                return Err(DataFusionError::Plan(
-                    "key-ordered top-k is unsupported for two-round distinct".to_owned(),
-                ));
             }
         };
         let r2_off = checked_up8(res_end).ok_or_else(overflow_err)?;
@@ -1733,393 +1664,6 @@ impl Drop for OwnedOutput {
     }
 }
 
-/// Zero-copy owner pairing a sliced Arrow [`Buffer`] with its unshrunk
-/// [`TrackedReservation`] so accounting stays attached through the last clone.
-#[cfg(test)]
-struct ChargedOutputBuffer {
-    buffer: Buffer,
-    _reservation: TrackedReservation,
-}
-
-#[cfg(test)]
-impl AsRef<[u8]> for ChargedOutputBuffer {
-    fn as_ref(&self) -> &[u8] {
-        self.buffer.as_slice()
-    }
-}
-
-/// Column representation governed by [`PreparedOutputLayout`].
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CopiedColumnKind {
-    /// 64-bit unsigned integer column (`DataType::UInt64`).
-    UInt64 {
-        /// Whether this column carries a per-row null validity bitmap.
-        nullable: bool,
-    },
-    /// 64-bit signed integer column (`DataType::Int64`).
-    Int64 {
-        /// Whether this column carries a per-row null validity bitmap.
-        nullable: bool,
-    },
-}
-
-#[cfg(test)]
-impl CopiedColumnKind {
-    /// Returns the per-row element byte width of this column.
-    #[inline]
-    #[must_use]
-    const fn elem_bytes(self) -> usize {
-        match self {
-            Self::UInt64 { .. } | Self::Int64 { .. } => 8,
-        }
-    }
-
-    /// Returns whether this column reserves a per-row null validity bitmap.
-    #[inline]
-    #[must_use]
-    const fn nullable(self) -> bool {
-        match self {
-            Self::UInt64 { nullable } | Self::Int64 { nullable } => nullable,
-        }
-    }
-
-    /// Returns whether `dt` matches this column's Arrow physical type.
-    #[inline]
-    #[must_use]
-    fn matches_data_type(self, dt: &DataType) -> bool {
-        matches!(
-            (self, dt),
-            (Self::UInt64 { .. }, DataType::UInt64) | (Self::Int64 { .. }, DataType::Int64)
-        )
-    }
-}
-
-/// Validated copied-output schema and column descriptors used to compute
-/// checked output admission bytes before constructing any Arrow columns.
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreparedOutputLayout {
-    schema: SchemaRef,
-    columns: Box<[CopiedColumnKind]>,
-}
-
-#[cfg(test)]
-impl PreparedOutputLayout {
-    /// Validates `columns` against `schema` fields and constructs a
-    /// [`PreparedOutputLayout`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Plan`] if column counts, Arrow [`DataType`]s,
-    /// or nullability flags disagree with `schema`.
-    pub(crate) fn try_new(
-        schema: SchemaRef,
-        columns: &[CopiedColumnKind],
-    ) -> DataFusionResult<Self> {
-        if columns.len() != schema.fields().len() {
-            return Err(DataFusionError::Plan(format!(
-                "prepared output column count ({}) does not match schema fields ({})",
-                columns.len(),
-                schema.fields().len()
-            )));
-        }
-        for (idx, (&col, field)) in columns.iter().zip(schema.fields()).enumerate() {
-            if !col.matches_data_type(field.data_type()) {
-                return Err(DataFusionError::Plan(format!(
-                    "prepared output column {idx} ({col:?}) does not match schema type {:?}",
-                    field.data_type()
-                )));
-            }
-            if col.nullable() != field.is_nullable() {
-                return Err(DataFusionError::Plan(format!(
-                    "prepared output column {idx} nullability ({}) does not match schema ({})",
-                    col.nullable(),
-                    field.is_nullable()
-                )));
-            }
-        }
-        Ok(Self {
-            schema,
-            columns: Box::from(columns),
-        })
-    }
-
-    /// Returns the validated Arrow schema.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    /// Computes total checked buffer bytes required to materialize `num_rows`
-    /// across all columns and nullable validity bitmaps.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if byte arithmetic
-    /// overflows `usize`.
-    pub(crate) fn checked_batch_bytes(&self, num_rows: usize) -> DataFusionResult<usize> {
-        if num_rows == 0 {
-            return Ok(0);
-        }
-        let null_bytes = num_rows.div_ceil(8);
-        let mut total = 0_usize;
-        for &col in &self.columns {
-            let val_bytes = num_rows
-                .checked_mul(col.elem_bytes())
-                .ok_or_else(overflow_err)?;
-            total = total.checked_add(val_bytes).ok_or_else(overflow_err)?;
-            if col.nullable() {
-                total = total.checked_add(null_bytes).ok_or_else(overflow_err)?;
-            }
-        }
-        Ok(total)
-    }
-}
-
-/// Typed backing storage allocated from the admitted output reservation.
-#[cfg(test)]
-enum AdmittedValues {
-    UInt64(Vec<u64>),
-    Int64(Vec<i64>),
-}
-
-/// One pre-admitted column buffer pair inside [`AdmittedBatchBuilder`].
-#[cfg(test)]
-struct AdmittedColumnSlot {
-    values: AdmittedValues,
-    values_res: TrackedReservation,
-    nulls: Option<(Vec<u8>, TrackedReservation)>,
-    written: bool,
-}
-
-/// Opaque pre-admitted copied-output builder governing Arrow column buffers
-/// inside [`OwnedOutput::into_retained_batches`].
-#[cfg(test)]
-pub(crate) struct AdmittedBatchBuilder<'a> {
-    num_rows: usize,
-    slots: Vec<AdmittedColumnSlot>,
-    _phantom: std::marker::PhantomData<&'a mut ()>,
-}
-
-#[cfg(test)]
-impl AdmittedBatchBuilder<'_> {
-    /// Allocates and reserves exact backing buffers for `num_rows` across
-    /// `layout` from `res`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if allocation or
-    /// capacity-slack admission fails.
-    fn try_open(
-        res: &mut TrackedReservation,
-        layout: &PreparedOutputLayout,
-        num_rows: usize,
-    ) -> DataFusionResult<Self> {
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(layout.columns.len()).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("output builder slot alloc failed: {e}"))
-        })?;
-        let null_bytes = num_rows.div_ceil(8);
-        for &col in &layout.columns {
-            let (values, values_res) = match col {
-                CopiedColumnKind::UInt64 { .. } => {
-                    let (v, r) = alloc_admitted_vec::<u64>(res, num_rows, 0)?;
-                    (AdmittedValues::UInt64(v), r)
-                }
-                CopiedColumnKind::Int64 { .. } => {
-                    let (v, r) = alloc_admitted_vec::<i64>(res, num_rows, 0)?;
-                    (AdmittedValues::Int64(v), r)
-                }
-            };
-            let nulls = if col.nullable() {
-                Some(alloc_admitted_vec::<u8>(res, null_bytes, 0xff)?)
-            } else {
-                None
-            };
-            slots.push(AdmittedColumnSlot {
-                values,
-                values_res,
-                nulls,
-                written: false,
-            });
-        }
-        Ok(Self {
-            num_rows,
-            slots,
-            _phantom: std::marker::PhantomData,
-        })
-    }
-
-    /// Populates `UInt64` column `col_idx` in place.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Plan`] if `col_idx` is out of range or not a
-    /// `UInt64` column.
-    pub(crate) fn write_u64_column(
-        &mut self,
-        col_idx: usize,
-        fill: impl FnOnce(&mut [u64]),
-    ) -> DataFusionResult<()> {
-        let slot = self.slot_mut(col_idx)?;
-        let AdmittedValues::UInt64(vec) = &mut slot.values else {
-            return Err(DataFusionError::Plan(format!(
-                "column {col_idx} is not UInt64"
-            )));
-        };
-        fill(vec);
-        slot.written = true;
-        Ok(())
-    }
-
-    /// Populates `Int64` column `col_idx` in place.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Plan`] if `col_idx` is out of range or not an
-    /// `Int64` column.
-    pub(crate) fn write_i64_column(
-        &mut self,
-        col_idx: usize,
-        fill: impl FnOnce(&mut [i64]),
-    ) -> DataFusionResult<()> {
-        let slot = self.slot_mut(col_idx)?;
-        let AdmittedValues::Int64(vec) = &mut slot.values else {
-            return Err(DataFusionError::Plan(format!(
-                "column {col_idx} is not Int64"
-            )));
-        };
-        fill(vec);
-        slot.written = true;
-        Ok(())
-    }
-
-    /// Updates the packed little-endian validity bitmap (`1` = valid, `0` =
-    /// null) for nullable column `col_idx`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Plan`] if `col_idx` is out of range or
-    /// non-nullable.
-    pub(crate) fn write_null_bitmap(
-        &mut self,
-        col_idx: usize,
-        fill: impl FnOnce(&mut [u8]),
-    ) -> DataFusionResult<()> {
-        let slot = self.slot_mut(col_idx)?;
-        let Some((mask, _)) = &mut slot.nulls else {
-            return Err(DataFusionError::Plan(format!(
-                "column {col_idx} is not nullable"
-            )));
-        };
-        fill(mask);
-        Ok(())
-    }
-
-    /// Returns a mutable slot reference for `col_idx`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Plan`] if `col_idx >= self.slots.len()`.
-    fn slot_mut(&mut self, col_idx: usize) -> DataFusionResult<&mut AdmittedColumnSlot> {
-        let len = self.slots.len();
-        self.slots.get_mut(col_idx).ok_or_else(|| {
-            DataFusionError::Plan(format!(
-                "column index {col_idx} out of range for {len} columns"
-            ))
-        })
-    }
-
-    /// Verifies every column was populated and materializes the Arrow
-    /// [`RecordBatch`] directly from admitted buffers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Plan`] if any column was left unpopulated or
-    /// Arrow batch construction fails.
-    fn finish_batch(self, schema: SchemaRef) -> DataFusionResult<RecordBatch> {
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if !slot.written {
-                return Err(DataFusionError::Plan(format!(
-                    "copied output column {idx} was not populated"
-                )));
-            }
-        }
-        let num_rows = self.num_rows;
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.slots.len());
-        for slot in self.slots {
-            let nulls = slot.nulls.map(|(buf, res)| {
-                let b = wrap_charged_vec(buf, res);
-                NullBuffer::new(BooleanBuffer::new(b, 0, num_rows))
-            });
-            let arr: ArrayRef = match slot.values {
-                AdmittedValues::UInt64(v) => {
-                    let b = wrap_charged_vec(v, slot.values_res);
-                    Arc::new(UInt64Array::new(ScalarBuffer::new(b, 0, num_rows), nulls))
-                }
-                AdmittedValues::Int64(v) => {
-                    let b = wrap_charged_vec(v, slot.values_res);
-                    Arc::new(Int64Array::new(ScalarBuffer::new(b, 0, num_rows), nulls))
-                }
-            };
-            arrays.push(arr);
-        }
-        RecordBatch::try_new(schema, arrays).map_err(DataFusionError::from)
-    }
-}
-
-/// Fallibly reserves and initializes an exact `Vec<T>`, admitting any allocator
-/// capacity slack against `res`, and splits out the exact capacity reservation.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if arithmetic overflows,
-/// allocation fails, or `res` refuses capacity admission.
-#[cfg(test)]
-fn alloc_admitted_vec<T: arrow_buffer::ArrowNativeType + Copy>(
-    res: &mut TrackedReservation,
-    len: usize,
-    init: T,
-) -> DataFusionResult<(Vec<T>, TrackedReservation)> {
-    let req_bytes = len.checked_mul(size_of::<T>()).ok_or_else(overflow_err)?;
-    if req_bytes > res.reserved() {
-        return Err(insufficient_err(
-            "copied output buffer request exceeds admitted capacity",
-        ));
-    }
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(len).map_err(|e| {
-        DataFusionError::ResourcesExhausted(format!("copied output alloc failed: {e}"))
-    })?;
-    let cap_bytes = vec
-        .capacity()
-        .checked_mul(size_of::<T>())
-        .ok_or_else(overflow_err)?;
-    if cap_bytes > res.reserved() {
-        res.try_grow(cap_bytes - res.reserved())?;
-    }
-    vec.resize(len, init);
-    let buf_res = res.split(cap_bytes);
-    Ok((vec, buf_res))
-}
-
-/// Transfers a `Vec<T>` zero-copy into an Arrow [`Buffer`] bound to `res`.
-#[cfg(test)]
-fn wrap_charged_vec<T: arrow_buffer::ArrowNativeType>(
-    vec: Vec<T>,
-    reservation: TrackedReservation,
-) -> Buffer {
-    let len_bytes = vec.len() * size_of::<T>();
-    let sliced = Buffer::from_vec(vec).slice_with_length(0, len_bytes);
-    let owner = ChargedOutputBuffer {
-        buffer: sliced,
-        _reservation: reservation,
-    };
-    Buffer::from(bytes::Bytes::from_owner(owner))
-}
-
 impl OwnedOutput {
     /// Borrows the valid result slice `&words[..used_words]`.
     #[inline]
@@ -2133,57 +1677,6 @@ impl OwnedOutput {
     #[must_use]
     pub(crate) const fn reserved_bytes(&self) -> usize {
         self.reservation.reserved()
-    }
-
-    /// Transfers [`Self::words`] zero-copy into an Arrow [`Buffer`] exposing
-    /// only `used_words * 8` bytes while keeping the unshrunk
-    /// [`TrackedReservation`] attached to the backing allocation until its last
-    /// consumer drops.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn into_arrow_buffer(mut self) -> Buffer {
-        let used_bytes = self.used_words * 8;
-        self.depot = None;
-        let words = core::mem::take(&mut self.words);
-        let sliced = Buffer::from_vec(words).slice_with_length(0, used_bytes);
-        let empty = self.reservation.new_empty();
-        let owner = ChargedOutputBuffer {
-            buffer: sliced,
-            _reservation: core::mem::replace(&mut self.reservation, empty),
-        };
-        Buffer::from(bytes::Bytes::from_owner(owner))
-    }
-
-    /// Computes checked byte demand from `layout` and `num_rows`, admits it
-    /// before constructing any column storage, populates columns through an
-    /// opaque [`AdmittedBatchBuilder`], constructs Arrow columns internally from
-    /// [`ChargedOutputBuffer`]-backed allocations, drops the working region, and
-    /// returns [`RetainedBatches`].
-    #[cfg(test)]
-    pub(crate) fn into_retained_batches(
-        self,
-        pool: Option<&Arc<dyn MemoryPool>>,
-        layout: &PreparedOutputLayout,
-        num_rows: usize,
-        fill: impl FnOnce(&[u64], &mut AdmittedBatchBuilder<'_>) -> DataFusionResult<()>,
-    ) -> DataFusionResult<RetainedBatches> {
-        let admit_bytes = layout.checked_batch_bytes(num_rows)?;
-        if num_rows == 0 {
-            let schema = Arc::clone(layout.schema());
-            drop(self);
-            return Ok(RetainedBatches::empty(schema));
-        }
-        let mut out_res = match pool {
-            Some(p) => TrackedReservation::new("owner_retained_output", p),
-            None => self.reservation.new_empty(),
-        };
-        out_res.try_grow_to(admit_bytes)?;
-        let mut builder = AdmittedBatchBuilder::try_open(&mut out_res, layout, num_rows)?;
-        fill(self.words(), &mut builder)?;
-        let batch = builder.finish_batch(Arc::clone(layout.schema()))?;
-        drop(out_res);
-        drop(self);
-        Ok(RetainedBatches::from_parts(vec![batch], Vec::new()))
     }
 }
 
@@ -2252,8 +1745,13 @@ mod execution_sizing_tests {
             key_cmp: Some(KeyTieCmp::uniform(KeyWordOrder::Fingerprint128, Some(2))),
         };
         let held = 10_000 * rec_bytes;
-        let exec_bytes = plan.execution_bytes(held, held).expect("exec bytes");
-        let layout = RegionLayout::try_new(exec_bytes, &plan).expect("layout");
+        let ((exec_bytes, layout), allocations) =
+            crate::fused::test_support::count_thread_allocations(|| {
+                let bytes = plan.execution_bytes(held, held).expect("exec bytes");
+                (bytes, RegionLayout::try_new(bytes, &plan).expect("layout"))
+            });
+        assert_eq!(allocations, 0, "sizing allocates nothing");
+        assert!(exec_bytes >= layout.result_bytes() + layout.table_bytes());
         assert!(layout.result_bytes() >= RUN_OFF + held);
         assert!(layout.table_bytes() >= TABLE_HDR_BYTES + 4 * held);
 

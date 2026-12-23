@@ -14,7 +14,6 @@ use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::DType;
-use vortex::session::VortexSession;
 
 use crate::engine::FoldDesc;
 use crate::engine::block_store::BlockStore;
@@ -29,13 +28,13 @@ use crate::engine::t1::{
 use crate::fused::memory::FusedReservation;
 use crate::resources::memory::{RegionDepot, TrackedReservation};
 use crate::storage::dictionary::key::FingerprintKeys;
-use crate::vortex_engine::vector::peel_chunked_and_slice;
 use crate::vortex_scan::prepared_lanes::dict::{
     PreparedDictLane, open_prepared_dict_lane_and_part,
 };
 use crate::vortex_scan::prepared_lanes::{
     PreparedLaneStorage, PreparedPrimitiveAny, TILE_ROWS, df_vortex_err,
 };
+use crate::vortex_scan::vector::peel_chunked_and_slice;
 
 #[cfg(test)]
 use self::grouped_int::PairEmitCounters;
@@ -89,8 +88,11 @@ pub(crate) struct WorkerIngestResult {
     /// Duplicate pairs absorbed locally by `T1`.
     #[cfg(test)]
     pub(crate) local_duplicate_hits: usize,
-    /// Pairs emitted by `emit_distinct_pairs`.
+    /// Pairs emitted by `emit_distinct_pairs` (physical records retained/spilled).
     pub(crate) emitted_pairs: usize,
+    /// Physical records pushed into `T1` after pre-`T1` duplicate collapse.
+    #[cfg(test)]
+    pub(crate) pushed_pairs: usize,
     /// Rider contributions (1 per qualifying row * non-rep riders).
     #[cfg(test)]
     pub(crate) rider_contributions: usize,
@@ -284,6 +286,7 @@ struct TileIngestSink<'a> {
     pub(super) input_rows: &'a mut usize,
     pub(super) qualifying_rows: &'a mut usize,
     pub(super) emitted_pairs: &'a mut usize,
+    pub(super) collapsed_duplicates: &'a mut usize,
     pub(super) rider_contributions: &'a mut usize,
     pub(super) full_string_fallback_rows: &'a mut usize,
     tile_work: &'a mut Option<DistinctTileWork>,
@@ -368,6 +371,7 @@ macro_rules! tile_ingest_sink {
             input_rows: &mut $w.input_rows,
             qualifying_rows: &mut $w.qualifying_rows,
             emitted_pairs: &mut $w.emitted_pairs,
+            collapsed_duplicates: &mut $w.collapsed_duplicates,
             rider_contributions: &mut $w.rider_contributions,
             full_string_fallback_rows: &mut $w.full_string_fallback_rows,
             tile_work: &mut $w.tile_work,
@@ -498,6 +502,7 @@ pub(crate) struct EngineIngestWorker {
     input_rows: usize,
     qualifying_rows: usize,
     emitted_pairs: usize,
+    collapsed_duplicates: usize,
     rider_contributions: usize,
     pub(crate) prepared_tiles_consumed: usize,
     pub(crate) hashes_computed: usize,
@@ -706,6 +711,7 @@ impl EngineIngestWorker {
             input_rows: 0,
             qualifying_rows: 0,
             emitted_pairs: 0,
+            collapsed_duplicates: 0,
             rider_contributions: 0,
             prepared_tiles_consumed: 0,
             hashes_computed: 0,
@@ -837,6 +843,29 @@ impl EngineIngestWorker {
         )
     }
 
+    /// Pins `dictionary`'s already-resident [`FingerprintRuns`] directly when
+    /// this worker runs in identity-domain mode with process fingerprint keys,
+    /// returning `Ok(true)` so the caller skips reading the dictionary values
+    /// segment completely.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if pinning the resident runs is refused.
+    pub(crate) fn try_pin_resident_domain_runs(
+        &mut self,
+        dictionary: &crate::vortex_scan::FullDomainDictionary,
+        row_count: usize,
+    ) -> DataFusionResult<bool> {
+        if !self.identity_domains || self.layout.fp_keys != FingerprintKeys::process() {
+            return Ok(false);
+        }
+        let Some(runs) = dictionary.resident_runs() else {
+            return Ok(false);
+        };
+        self.pin_domain_runs(runs, row_count)?;
+        Ok(true)
+    }
+
     /// Consumes a full-domain slice of `row_count` rows as its dictionary's
     /// resident `runs`, pinning them for the owner phase instead of touching
     /// `T1` or the entries.
@@ -958,7 +987,6 @@ impl EngineIngestWorker {
     pub(crate) fn consume_vortex_chunk(
         &mut self,
         chunk: VortexArrayRef,
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
         if chunk.is_empty() {
@@ -973,7 +1001,7 @@ impl EngineIngestWorker {
             if self.cancel.is_cancelled() {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            self.consume_leaf_span(leaf, base_off, base_len, session, ctx)?;
+            self.consume_leaf_span(leaf, base_off, base_len, ctx)?;
         }
         Ok(())
     }
@@ -1044,7 +1072,6 @@ impl EngineIngestWorker {
         leaf: VortexArrayRef,
         base_off: usize,
         base_len: usize,
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
         let leaf_sliced = if base_off == 0 && base_len == leaf.len() {
@@ -1066,7 +1093,7 @@ impl EngineIngestWorker {
             let sub_ancestor_val = if sub_off == 0 && sub_len == base_len {
                 parent_val.clone()
             } else {
-                crate::vortex_engine::vector::slice_validity(&parent_val, sub_off, sub_len)?
+                crate::vortex_scan::vector::slice_validity(&parent_val, sub_off, sub_len)?
             };
             let ancestors =
                 if matches!(sub_ancestor_val, Validity::NonNullable | Validity::AllValid) {
@@ -1084,14 +1111,8 @@ impl EngineIngestWorker {
                 )
             };
 
-            let (prepared_cols, const_col_mask) = self.prepare_sub_span_cols(
-                &struct_arr,
-                sub_off,
-                sub_len,
-                &ancestors,
-                session,
-                ctx,
-            )?;
+            let (prepared_cols, const_col_mask) =
+                self.prepare_sub_span_cols(&struct_arr, sub_off, sub_len, &ancestors, ctx)?;
             self.ingest_prepared_sub_span(
                 &prepared_cols,
                 sub_len,
@@ -1116,7 +1137,6 @@ impl EngineIngestWorker {
         sub_off: usize,
         sub_len: usize,
         ancestors: &[Validity],
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<(Vec<SpanCol>, u64)> {
         let mut prepared_cols = Vec::with_capacity(self.needed_cols.len());
@@ -1128,13 +1148,7 @@ impl EngineIngestWorker {
             if idx < 64 && grouped_int::span_col_is_constant(&peeled_field, ancestors) {
                 const_col_mask |= 1_u64 << idx;
             }
-            prepared_cols.push(self.prepare_span_col(
-                col_idx,
-                &peeled_field,
-                ancestors,
-                session,
-                ctx,
-            )?);
+            prepared_cols.push(self.prepare_span_col(col_idx, &peeled_field, ancestors, ctx)?);
         }
         Ok((prepared_cols, const_col_mask))
     }
@@ -1153,7 +1167,6 @@ impl EngineIngestWorker {
         col_idx: usize,
         field_arr: &VortexArrayRef,
         ancestors: &[Validity],
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<SpanCol> {
         let is_bytes_group_key =
@@ -1170,13 +1183,13 @@ impl EngineIngestWorker {
 
         if needs_bytes
             && let Some(dict_col) =
-                self.try_open_dict_col(field_arr, ancestors, is_bytes_group_key, session, ctx)?
+                self.try_open_dict_col(field_arr, ancestors, is_bytes_group_key, ctx)?
         {
             return Ok(dict_col);
         }
 
-        let unwrapped = crate::vortex_engine::vector::unwrap_prim_extension(
-            crate::vortex_engine::vector::unwrap_shared(field_arr.clone()),
+        let unwrapped = crate::vortex_scan::vector::unwrap_prim_extension(
+            crate::vortex_scan::vector::unwrap_shared(field_arr.clone()),
         );
         if let DType::Primitive(ptype, _) = unwrapped.dtype() {
             if let Some(prim) = PreparedPrimitiveAny::try_open(unwrapped.clone(), ancestors, ctx)
@@ -1234,7 +1247,6 @@ impl EngineIngestWorker {
         field_arr: &VortexArrayRef,
         ancestors: &[Validity],
         is_group_key: bool,
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<Option<SpanCol>> {
         let Some((lane, text_part, is_front_coded)) = open_prepared_dict_lane_and_part(
@@ -1243,7 +1255,6 @@ impl EngineIngestWorker {
             self.layout.fp_keys,
             &self.pool,
             &self.cancel,
-            session,
             ctx,
         )?
         else {
@@ -1504,7 +1515,10 @@ impl EngineIngestWorker {
         let resident = usize::try_from(partitions.resident_records()).unwrap_or(usize::MAX);
         let emitted_pairs = spilled.saturating_add(resident);
         #[cfg(test)]
-        let local_duplicate_hits = self.emitted_pairs.saturating_sub(emitted_pairs);
+        let local_duplicate_hits = self
+            .emitted_pairs
+            .saturating_add(self.collapsed_duplicates)
+            .saturating_sub(emitted_pairs);
         #[cfg(test)]
         let partition_bytes = spilled_bytes + if resident > 0 { resident_bytes } else { 0 };
         if let Some(work) = self.tile_work.take() {
@@ -1527,6 +1541,8 @@ impl EngineIngestWorker {
             #[cfg(test)]
             local_duplicate_hits,
             emitted_pairs,
+            #[cfg(test)]
+            pushed_pairs: self.emitted_pairs,
             #[cfg(test)]
             rider_contributions: self.rider_contributions,
             prepared_tiles_consumed: self.prepared_tiles_consumed,
@@ -1715,6 +1731,8 @@ fn recycle_vec<T, U>(mut buf: Vec<T>) -> Vec<U> {
 /// collapsing adjacent duplicates into [`T1Writer::push_args3`] batches; a
 /// `None` row is SQL `NULL` and emits `[0, 1, 1]` once.
 ///
+/// Returns the exact number of physical records emitted into `t1`.
+///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] if `t1` insertion fails.
@@ -1723,32 +1741,34 @@ fn push_collapsed_args(
     value_at: impl Fn(usize) -> Option<u64>,
     t1: &mut T1Writer<'_, '_>,
     bs: &mut BlockStore,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
     let mut buf = [0_u64; TILE_ROWS];
-    let (mut n, mut prev, mut null_emitted) = (0, None, false);
+    let (mut n, mut emitted, mut prev, mut null_emitted) = (0, 0_usize, None, false);
     for row in 0..tile_len {
         match value_at(row) {
             Some(v) if prev != Some(v) => {
                 if n == buf.len() {
                     t1.push_args3(&buf, bs)?;
+                    emitted += n;
                     n = 0;
                 }
                 (prev, buf[n], n) = (Some(v), v, n + 1);
             }
             None if !null_emitted => {
                 t1.push(&[0, 1, 1], bs)?;
+                emitted += 1;
                 null_emitted = true;
             }
             _ => {}
         }
     }
-    t1.push_args3(&buf[..n], bs)
+    t1.push_args3(&buf[..n], bs)?;
+    Ok(emitted + n)
 }
 
 /// Pushes an all-valid numeric slice of global integer distinct values into `t1`
-/// with typed adjacent duplicate collapse; signed `PrimU64` words above
-/// `i64::MAX` are SQL `NULL`. Returns `Ok(false)` for float or out-of-domain
-/// slices so the caller falls back to general ingestion.
+/// with adjacent duplicate collapse, returning `Ok(Some(emitted))` or `Ok(None)`
+/// to fall back. Signed `PrimU64` values above `i64::MAX` are SQL `NULL`.
 ///
 /// # Errors
 ///
@@ -1759,9 +1779,9 @@ fn push_global_int_all_valid(
     signed: bool,
     t1: &mut T1Writer<'_, '_>,
     bs: &mut BlockStore,
-) -> DataFusionResult<bool> {
+) -> DataFusionResult<Option<usize>> {
     let s = i64::cast_unsigned;
-    match values {
+    let emitted = match values {
         ResolvedNumSlice::I8(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
         ResolvedNumSlice::I16(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
         ResolvedNumSlice::I32(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
@@ -1777,14 +1797,15 @@ fn push_global_int_all_valid(
             push_collapsed_args(tile_len, |r| Some(v[r]), t1, bs)
         }
         ResolvedNumSlice::ArrowU64(_) | ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => {
-            return Ok(false);
+            return Ok(None);
         }
     }?;
-    Ok(true)
+    Ok(Some(emitted))
 }
 
-/// Pushes a partially-valid numeric slice of global integer distinct values into
-/// `t1` with adjacent duplicate collapse and at-most-once null emission.
+/// Pushes a partially-valid numeric slice of global integer distinct values
+/// with adjacent duplicate collapse and at-most-once null emission, returning
+/// `Ok(Some(emitted))` or `Ok(None)` to fall back.
 ///
 /// # Errors
 ///
@@ -1796,10 +1817,10 @@ fn push_global_int_masked(
     signed: bool,
     t1: &mut T1Writer<'_, '_>,
     block_store: &mut BlockStore,
-) -> DataFusionResult<bool> {
+) -> DataFusionResult<Option<usize>> {
     let signed_prim_u64 = match values {
-        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => return Ok(false),
-        ResolvedNumSlice::ArrowU64(_) if signed => return Ok(false),
+        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => return Ok(None),
+        ResolvedNumSlice::ArrowU64(_) if signed => return Ok(None),
         ResolvedNumSlice::PrimU64(_) if signed => true,
         _ => false,
     };
@@ -1807,8 +1828,8 @@ fn push_global_int_masked(
         let u = read_int_slice_word(values, row);
         (validity.is_valid(row) && !(signed_prim_u64 && i64::try_from(u).is_err())).then_some(u)
     };
-    push_collapsed_args(tile_len, value_at, t1, block_store)?;
-    Ok(true)
+    let emitted = push_collapsed_args(tile_len, value_at, t1, block_store)?;
+    Ok(Some(emitted))
 }
 
 /// Direct fixed-width tile loop for global single integer `COUNT(DISTINCT)` (no
@@ -1855,24 +1876,28 @@ fn try_ingest_global_int_distinct_tile(
     if signed && matches!(values, ResolvedNumSlice::ArrowU64(_)) {
         return Ok(false);
     }
-    let handled = match validity {
+    let emitted = match validity {
         ResolvedValidity::AllValid => {
             push_global_int_all_valid(values, tile_len, signed, t1, sink.block_store)?
         }
         ResolvedValidity::AllNull => {
             if tile_len > 0 {
                 t1.push(&[0, 1, 1], sink.block_store)?;
+                Some(1)
+            } else {
+                Some(0)
             }
-            true
         }
         other => push_global_int_masked(values, other, tile_len, signed, t1, sink.block_store)?,
     };
-    if handled {
+    if let Some(emitted_records) = emitted {
         *sink.input_rows += tile_len;
         *sink.qualifying_rows += tile_len;
-        *sink.emitted_pairs += tile_len;
+        *sink.emitted_pairs += emitted_records;
+        *sink.collapsed_duplicates += tile_len.saturating_sub(emitted_records);
+        return Ok(true);
     }
-    Ok(handled)
+    Ok(false)
 }
 
 /// Returns `true` when every grouping and distinct column in `resolved` matches

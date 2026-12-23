@@ -541,35 +541,6 @@ impl BifrostCatalog {
         Ok(cut)
     }
 
-    /// Returns one query's cut from the node's cut cache, or reads it with
-    /// [`Self::read_cut`] and caches it.
-    ///
-    /// Only cuts read at or after `not_before` are served (any when `None`);
-    /// Oracle passes its deadline minus the maximum query deadline, so every
-    /// served pointer outlives the query (see the `cut_cache` module). The cache serves
-    /// nothing until [`Self::watch_cuts`] is listening, so without it every
-    /// call reads Postgres.
-    ///
-    /// # Errors
-    /// Returns the errors of [`Self::read_cut`]; a cache hit cannot fail.
-    pub async fn read_cut_cached(
-        &self,
-        tenant: DataTenantId,
-        tables: &[TableRef],
-        not_before: Option<std::time::Instant>,
-    ) -> Result<Vec<TableCut>, BifrostCatalogError> {
-        let bindings = tables
-            .iter()
-            .map(|table| {
-                TenantTableBinding::resolve((tenant, table.clone()))
-                    .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.read_cut_cached_for_bindings(tenant, tables, &bindings, not_before)
-            .await
-            .map(|cuts| cuts.into_iter().map(Arc::unwrap_or_clone).collect())
-    }
-
     /// Like [`Self::read_cut_cached`], reusing already-resolved
     /// [`TenantTableBinding`]s and returning shared `Arc<TableCut>` handles so
     /// cache hits avoid deep-cloning `TableCut`.
@@ -1806,29 +1777,6 @@ impl BifrostCatalog {
             entries.definitions.remove(&key);
             entries.registrations.remove(&key);
         });
-    }
-
-    /// Return the registered user-schema fingerprint for one tenant/logical table.
-    ///
-    /// # Errors
-    /// Returns [`BifrostCatalogError::TableNotFound`] when the tenant does not own
-    /// the registration, or a metadata error for a malformed fingerprint.
-    pub async fn table_schema_fingerprint(
-        &self,
-        table: &TableRef,
-        tenant: DataTenantId,
-    ) -> Result<SchemaFingerprint, BifrostCatalogError> {
-        let fqn = table.fqn();
-        let row = self
-            .lookup_table_row(&fqn, tenant)
-            .await?
-            .ok_or_else(|| BifrostCatalogError::TableNotFound(fqn.clone()))?;
-        let fingerprint = row.fingerprint.as_slice().try_into().map_err(|_| {
-            BifrostCatalogError::MetadataMismatch(format!(
-                "schema fingerprint length mismatch for {fqn}"
-            ))
-        })?;
-        Ok(SchemaFingerprint(fingerprint))
     }
 
     /// Return the physical Arrow schema a follower scan assignment must be

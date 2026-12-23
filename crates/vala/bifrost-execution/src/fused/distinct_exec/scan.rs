@@ -278,7 +278,7 @@ fn max_vortex_offset_diff(offsets: &VortexArrayRef) -> Option<usize> {
 /// 65,536 rows selecting mostly one 4 KiB entry out of 256) never under-admit
 /// before `execute_arrow`.
 ///
-/// For `VarBinView`, `VarBin`, `FSST`, `OnPair`, `Constant`, `Slice`,
+/// For `VarBinView`, `VarBin`, `OnPair`, `Constant`, `Slice`,
 /// `Extension`, nested `Dict`, and `Chunked` value arrays this inspects
 /// per-entry lengths directly without decoding or allocating. For truly opaque
 /// value encodings where per-entry lengths cannot be read without decoding, it
@@ -315,11 +315,6 @@ fn max_vortex_value_bytes(
             .map(|v| usize::try_from(v.len()).unwrap_or(usize::MAX))
             .max()
             .unwrap_or(0);
-    }
-    if let Some(fsst) = unwrapped.as_opt::<FSST>()
-        && let Some(max_len) = max_vortex_uint_value(fsst.uncompressed_lengths())
-    {
-        return max_len;
     }
     if let Some(onpair) = unwrapped.as_opt::<OnPair>()
         && let Some(max_len) = max_vortex_uint_value(onpair.uncompressed_lengths())
@@ -451,7 +446,7 @@ fn estimate_dict_decoded_bytes(
 ///
 /// Accounts for compressed encodings whose encoded `nbytes()` is far smaller
 /// than their decoded Arrow representation (`Constant`, `Dict`, `BitPacked`,
-/// `RLE`, `FoR`, `FSST`, `Chunked`, `Struct`), returning at least
+/// `RLE`, `FoR`, `Chunked`, `Struct`), returning at least
 /// `array.nbytes()`.
 pub(super) fn estimate_vortex_decoded_array_bytes(
     array: &VortexArrayRef,
@@ -589,6 +584,10 @@ pub(super) fn scan_batch_to_record_batch(
 #[derive(Clone)]
 struct DistinctDiagCounters {
     emitted_pairs: datafusion::physical_plan::metrics::Count,
+    v2_emitted_pairs: datafusion::physical_plan::metrics::Count,
+    v2_emitted_pair_bytes: datafusion::physical_plan::metrics::Count,
+    v2_owner_splits: datafusion::physical_plan::metrics::Count,
+    v2_pool_growths: datafusion::physical_plan::metrics::Count,
     max_partition_records: datafusion::physical_plan::metrics::Count,
     group_routed: datafusion::physical_plan::metrics::Count,
     resplit_triggered: datafusion::physical_plan::metrics::Count,
@@ -599,8 +598,17 @@ struct DistinctDiagCounters {
 
 impl DistinctDiagCounters {
     fn register(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        use crate::diagnostics::v2_metrics;
         Self {
             emitted_pairs: MetricBuilder::new(metrics).counter("distinct_emitted_pairs", partition),
+            v2_emitted_pairs: MetricBuilder::new(metrics)
+                .counter(v2_metrics::EXEC_EMITTED_PAIRS, partition),
+            v2_emitted_pair_bytes: MetricBuilder::new(metrics)
+                .counter(v2_metrics::EXEC_EMITTED_PAIR_BYTES, partition),
+            v2_owner_splits: MetricBuilder::new(metrics)
+                .counter(v2_metrics::EXEC_OWNER_SPLITS, partition),
+            v2_pool_growths: MetricBuilder::new(metrics)
+                .counter(v2_metrics::EXEC_POOL_GROWTHS, partition),
             max_partition_records: MetricBuilder::new(metrics)
                 .counter("distinct_max_partition_records", partition),
             group_routed: MetricBuilder::new(metrics).counter("distinct_group_routed", partition),
@@ -615,11 +623,16 @@ impl DistinctDiagCounters {
         }
     }
 
-    fn flush_from(&self, exec_metrics: &DistinctExecutionMetrics) {
+    fn flush_from(&self, exec_metrics: &DistinctExecutionMetrics, pair_record_bytes: usize) {
         let (emitted, max_part, group_routed, resplit, fail, sub, growth) =
             exec_metrics.work_diag_counts();
         let sat = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
         self.emitted_pairs.add(sat(emitted));
+        self.v2_emitted_pairs.add(sat(emitted));
+        self.v2_emitted_pair_bytes
+            .add(sat(emitted.saturating_mul(pair_record_bytes as u64)));
+        self.v2_owner_splits.add(sat(resplit));
+        self.v2_pool_growths.add(sat(growth));
         self.max_partition_records.add(sat(max_part));
         self.group_routed.add(sat(group_routed));
         self.resplit_triggered.add(sat(resplit));
@@ -835,7 +848,7 @@ struct PreparedDistinctScan {
     /// Reservation tracking scheduler queue memory.
     scheduler_res: FusedReservation,
     /// Initial per-worker running claims pre-drawn from `scheduler`.
-    seeded_claims: Vec<crate::vortex_engine::morsel::RunningClaim>,
+    seeded_claims: Vec<crate::vortex_scan::morsel::RunningClaim>,
 }
 
 /// Shared queue of independently readable full-dictionary-domain slices
@@ -854,7 +867,7 @@ struct DistinctScanWorker {
     /// Pre-planned common fitted `T1` phase shared across all workers.
     t1_budget: crate::engine::t1::T1PhasePlan,
     /// Optional initial running claim seeded before spawning.
-    first_claim: Option<crate::vortex_engine::morsel::RunningClaim>,
+    first_claim: Option<crate::vortex_scan::morsel::RunningClaim>,
     /// Optional morsel scheduler for subsequent claim steals.
     scheduler: Option<Arc<MorselScheduler>>,
     /// Shared queue of proven full-dictionary slices.
@@ -938,9 +951,9 @@ fn build_distinct_morsel_scheduler(
     scheduler_res: &mut FusedReservation,
 ) -> DataFusionResult<(
     Option<Arc<MorselScheduler>>,
-    Vec<crate::vortex_engine::morsel::RunningClaim>,
+    Vec<crate::vortex_scan::morsel::RunningClaim>,
 )> {
-    use crate::vortex_engine::morsel::RunningClaim;
+    use crate::vortex_scan::morsel::RunningClaim;
 
     if morsel_file_count == 0 {
         return Ok((None, Vec::new()));
@@ -1495,6 +1508,7 @@ async fn merge_worker_results(
     let collect_stats = scan_probe.is_some();
     #[cfg(not(any(test, feature = "test-support")))]
     let collect_stats = false;
+    let pair_record_bytes = layout.fold.record.words() * size_of::<u64>();
     let (batch, out_res, merge_stats) = merge::execute_engine_merge_with_stats(
         layout,
         workers,
@@ -1516,7 +1530,7 @@ async fn merge_worker_results(
         substrate.diag_counters.as_ref(),
         substrate.exec_metrics.as_ref(),
     ) {
-        diag.flush_from(exec_metrics);
+        diag.flush_from(exec_metrics, pair_record_bytes);
     }
     Ok((batch, out_res))
 }
@@ -1582,7 +1596,7 @@ impl DistinctScanWorker {
             worker.set_forced_composite_hash(probe.forced_composite_hash);
         }
         let (pco_scratch_res, worker_session) =
-            crate::vortex_engine::create_worker_execution_session(
+            crate::vortex_scan::worker_session::create_worker_execution_session(
                 &self.vx_session,
                 &self.pool,
                 &format!("FusedDistinctRidersExec::pco_scratch[{}]", self.worker_idx),
@@ -1652,6 +1666,13 @@ impl DistinctScanWorker {
                 counts.segments_scanned = counts.segments_scanned.saturating_add(1);
                 continue;
             }
+            if task.slice.is_front_coded
+                && let Some(dictionary) = task.slice.dictionary.as_ref()
+                && worker.try_pin_resident_domain_runs(dictionary, task.slice.row_count)?
+            {
+                counts.segments_scanned = counts.segments_scanned.saturating_add(1);
+                continue;
+            }
             let raw_values = read_full_dict_slice_values(
                 &task.slice,
                 &task.col_name,
@@ -1686,7 +1707,7 @@ impl DistinctScanWorker {
     /// Returns a [`DataFusionError`] on cancellation, OOM, or Vortex I/O error.
     async fn scan_morsels(
         &self,
-        first_claim: Option<crate::vortex_engine::morsel::RunningClaim>,
+        first_claim: Option<crate::vortex_scan::morsel::RunningClaim>,
         cursor: &mut crate::vortex_scan::WorkerScanCursor<'_>,
         worker: &mut ingest::EngineIngestWorker,
         ctx: &mut ExecutionCtx,
@@ -1749,7 +1770,7 @@ impl DistinctScanWorker {
             counts.segments_scanned = counts.segments_scanned.saturating_add(1);
             match scan_batch {
                 VortexScanBatch::Vortex(chunk) => {
-                    worker.consume_vortex_chunk(chunk, &self.vx_session, ctx)?;
+                    worker.consume_vortex_chunk(chunk, ctx)?;
                 }
                 VortexScanBatch::Arrow(rb) => {
                     worker.consume_arrow_batch(&rb)?;
@@ -2041,7 +2062,7 @@ fn estimate_group_shape_for_spec(
             group_cols[0].1,
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
         )
-        && let Some((lo, hi)) = crate::vortex_engine::planner::scan_col_exact_i64_bounds(
+        && let Some((lo, hi)) = crate::fused::planner::leaf::scan_col_exact_i64_bounds(
             &spec.file_scan_config,
             &spec.raw_schema,
             Some(&stats),
@@ -2221,7 +2242,7 @@ fn key_nullability_for_spec(spec: &FusedDistinctRidersSpec) -> plan::KeyNullabil
         .all(|idx| {
             spec.raw_schema.fields().get(idx).is_some_and(|f| {
                 !f.is_nullable()
-                    || crate::vortex_engine::planner::scan_col_has_exact_zero_nulls(
+                    || crate::fused::planner::leaf::scan_col_has_exact_zero_nulls(
                         &spec.file_scan_config,
                         &spec.raw_schema,
                         Some(&stats),

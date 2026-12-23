@@ -547,7 +547,6 @@ impl DecodedStrCol {
 /// releases, and the pool never reports bytes free that are still resident.
 struct EnginePass2WorkerState<'a> {
     cfg: &'a EnginePass2ScanShared,
-    vortex_session: vortex::session::VortexSession,
     vx_ctx: ExecutionCtx,
     scratch: ScalarTileScratch,
     admitted_rows: Vec<u32>,
@@ -608,7 +607,6 @@ impl<'a> EnginePass2WorkerState<'a> {
             .collect();
         Ok(Self {
             cfg,
-            vortex_session: cfg.spec.vortex_source.vortex_session().clone(),
             vx_ctx: cfg
                 .spec
                 .vortex_source
@@ -1077,7 +1075,6 @@ fn decode_engine_vortex_str_col(
             FingerprintKeys::process(),
             &w.cfg.pool,
             lane_tok,
-            &w.vortex_session,
             &mut w.vx_ctx,
         )? {
             let binding = lane.binding().clone();

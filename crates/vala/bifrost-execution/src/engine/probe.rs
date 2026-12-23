@@ -15,8 +15,6 @@ use super::region::{MAX_RUNS, OwnerPlan, RUN_DIR_OFF, RUN_OFF, ResultForm};
 use super::topk::{
     CancelFlag, CancelPoll, CountTopConfig, KeyTieCmp, OwnerHeader, offer_count_topk, pack_u32_pair,
 };
-#[cfg(test)]
-use super::topk::{KeyTopConfig, offer_key_topk};
 use super::{DistinctDesc, FoldDesc, MOVING_BIT, RecordDesc, SlotKind, copy_words, fold_record};
 use crate::storage::dictionary::key::{KeyHash, KeyHashStream};
 
@@ -1308,20 +1306,6 @@ pub(super) fn reduce_src_into_result(
                 }
             }
             sink.header.groups += groups;
-        }
-        #[cfg(test)]
-        ResultForm::KeyTopK { k } => {
-            let cfg = KeyTopConfig { desc, key_cmp };
-            for (i, rec) in src.chunks_exact(rw).enumerate() {
-                if i.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    cancel.check_hot(i)?;
-                }
-                if rec[sentinel] == 0 {
-                    continue;
-                }
-                sink.header.groups += 1;
-                offer_key_topk(sink.result, sink.header, k, cfg, rec, &mut poll)?;
-            }
         }
     }
     sink.header.write_to(sink.result);

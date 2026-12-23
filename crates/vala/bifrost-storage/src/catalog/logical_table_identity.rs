@@ -76,25 +76,6 @@ impl<'a> LogicalTableIdentity<'a> {
         self.table
     }
 
-    /// Rejects persisted identity drift without materializing physical strings.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LogicalTableIdentityError::PersistedIdentityMismatch`] when
-    /// either the persisted tenant or logical table differs from this operation.
-    #[cfg(test)]
-    pub(crate) fn validate_persisted(
-        &self,
-        persisted_tenant: &DataTenantId,
-        persisted_table: &TableRef,
-    ) -> Result<(), LogicalTableIdentityError<()>> {
-        if self.tenant == persisted_tenant && self.table == persisted_table {
-            Ok(())
-        } else {
-            Err(LogicalTableIdentityError::PersistedIdentityMismatch)
-        }
-    }
-
     /// Computes exact projection facts without allocating physical strings.
     ///
     /// # Errors
@@ -274,10 +255,6 @@ pub enum LogicalTableIdentityError<E> {
     /// The logical namespace cannot map to one physical namespace segment.
     #[error("logical namespace cannot map to one physical segment")]
     InvalidLogicalNamespace,
-    /// Persisted tenant or logical table identity differs from the operation.
-    #[cfg(any(test, feature = "test-support"))]
-    #[error("persisted tenant/table identity does not match the operation")]
-    PersistedIdentityMismatch,
     /// Checked physical component arithmetic overflowed.
     #[error("physical table projection bound overflowed")]
     Overflow,
@@ -306,7 +283,7 @@ fn checked_sum<E>(parts: &[usize]) -> Result<usize, LogicalTableIdentityError<E>
 #[cfg(test)]
 mod tests {
     //! Focused borrowed-identity, checked-refusal, role transfer/release,
-    //! tenant validation, unsafe-name, persisted-identity, and containment proof.
+    //! tenant validation, unsafe-name, and containment proof.
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -415,16 +392,12 @@ mod tests {
         ));
     }
 
-    /// Persisted mismatch and sibling or traversal paths fail closed.
+    /// Sibling and traversal paths fail closed.
     #[test]
-    fn logical_table_identity_validates_persisted_identity_and_path_containment() {
+    fn logical_table_identity_contains_object_paths() {
         let tenant = DataTenantId::new_v7();
         let table = table();
         let logical = LogicalTableIdentity::try_new(&tenant, &tenant, &table).expect("valid");
-        assert!(matches!(
-            logical.validate_persisted(&DataTenantId::new_v7(), &table),
-            Err(LogicalTableIdentityError::PersistedIdentityMismatch)
-        ));
         let projection = logical.try_project(|_| Ok::<_, ()>(())).expect("projected");
         let valid = format!("{}/data/part.parquet", projection.object_prefix());
         assert_eq!(projection.validate_object_path(&valid), Ok(valid.as_str()));

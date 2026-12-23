@@ -396,6 +396,7 @@ fn front_coded_hits_write_strategy(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(rows_per_slice),
             sort_values: true,
+            ..Default::default()
         })
         .with_btrblocks_builder(
             BtrBlocksCompressorBuilder::from_session(build_session)
@@ -448,14 +449,12 @@ async fn write_persisted_front_coded_hits_fixture() -> PersistedFrontCodedHitsFi
         for arr in v_batches {
             writer.push(arr).await.expect("push slice");
         }
-        let seal = crate::vortex::VortexSeal::new(
-            &schema,
-            format!("p1-04-front-coded-{file_idx}"),
-            tenant,
-            None,
-        );
         let _ = writer
-            .finish_with_metadata(seal.segments().expect("seal segments"))
+            .finish_with_metadata(crate::test_fixtures::seal_segments(
+                &schema,
+                &format!("p1-04-front-coded-{file_idx}"),
+                tenant,
+            ))
             .await
             .expect("finish vortex");
         let file_bytes = Bytes::from(sink);
@@ -785,7 +784,7 @@ async fn run_mixed_engine(
     for (st, rb) in chunks {
         if vortex_path {
             let mut ctx = session.create_execution_ctx();
-            w.consume_vortex_chunk(st.clone(), &session, &mut ctx)?;
+            w.consume_vortex_chunk(st.clone(), &mut ctx)?;
         } else {
             w.consume_arrow_batch(rb)?;
         }
@@ -1376,7 +1375,7 @@ fn run_tile_work_fixture(worker_idx: usize) -> (usize, bool) {
     let tok = tokio_util::sync::CancellationToken::new();
     let mut w = super::EngineIngestWorker::try_new(layout, worker_idx, 16, 1_500, 1, &pool, tok)
         .expect("w");
-    w.consume_vortex_chunk(arr.into_array(), &vx, &mut ctx)
+    w.consume_vortex_chunk(arr.into_array(), &mut ctx)
         .expect("chunk");
     let res = w.finish().expect("finish");
     let out = (res.input_rows, res.group_riders.is_some());

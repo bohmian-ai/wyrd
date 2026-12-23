@@ -831,7 +831,7 @@ async fn dict_lane_ingest_shares_cached_onpair_fingerprints_across_workers() {
     let (hashes, count) = fx
         .count_distinct_on_two_workers(async |worker, ctx| {
             worker
-                .consume_vortex_chunk(chunk.clone(), &fx.session, ctx)
+                .consume_vortex_chunk(chunk.clone(), ctx)
                 .expect("dict ingest");
         })
         .await;
@@ -1182,15 +1182,15 @@ impl RunsFixture {
         };
         let entry = CachedFrontCodedFingerprintsEntry::new_for_test(table, raw);
         let entry = if resident {
-            let key = crate::storage::file_cache::FlatDictKey {
-                tenant_id: wyrd_spec::DataTenantId::new_v7(),
-                object: crate::storage::file_cache::ObjectIdentity::from_path(
+            let key = crate::storage::file_cache::FlatDictKey::logical(
+                wyrd_spec::DataTenantId::new_v7(),
+                crate::storage::file_cache::ObjectIdentity::from_path(
                     "tenant/fingerprint_runs.vortex",
                     None,
                 ),
-                col_id: 0,
-                dict_slice_id: 0,
-            };
+                0,
+                0,
+            );
             entry
                 .resident_for_test(key, &self.store, &self.resources)
                 .unwrap_or_else(|| panic!("resident admission refused"))
@@ -1298,7 +1298,7 @@ async fn q05_count(
                         .await?;
                 }
                 Feed::Rows(b) => worker.consume_arrow_batch(b)?,
-                Feed::Chunk(c) => worker.consume_vortex_chunk((*c).clone(), &session, &mut ctx)?,
+                Feed::Chunk(c) => worker.consume_vortex_chunk((*c).clone(), &mut ctx)?,
             }
         }
         let done = worker.finish()?;
@@ -1887,7 +1887,8 @@ impl datafusion::datasource::TableProvider for PersistedTextTable {
 /// Panics if the pool still holds a reservation after execution.
 async fn persisted_count_distinct(
     table: &Arc<PersistedTextTable>,
-) -> Result<(i64, DistinctMetricsSnapshot), Box<dyn std::error::Error>> {
+) -> Result<(i64, DistinctMetricsSnapshot, usize), Box<dyn std::error::Error>> {
+    use datafusion::physical_plan::ExecutionPlan as _;
     let ctx = SessionContext::new();
     ctx.register_table(
         "t",
@@ -1905,18 +1906,22 @@ async fn persisted_count_distinct(
         grant,
     );
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), task_ctx).await?;
-    let metrics = find_fused_distinct(&plan)
-        .ok_or("fused distinct node")?
-        .distinct_metrics();
+    let node = find_fused_distinct(&plan).ok_or("fused distinct node")?;
+    let metrics = node.distinct_metrics();
+    let dict_slices_materialized = node
+        .metrics()
+        .and_then(|ms| ms.sum_by_name(crate::diagnostics::DICT_SLICES_MATERIALIZED_METRIC))
+        .map_or(0, |v| v.as_usize());
     assert_eq!(pool.reserved(), 0);
-    Ok((i64_col(&batches, 0)[0], metrics))
+    Ok((i64_col(&batches, 0)[0], metrics, dict_slices_materialized))
 }
 
 /// A persisted global `COUNT(DISTINCT text)` over a fully referenced
 /// front-coded dictionary reaches resident fingerprint runs on the ordinary
 /// path: the cold query builds the runs once, every warm query hits them
-/// without a T1 append, and they keep serving after the dictionary's
-/// fingerprint table is evicted, with the exact count throughout.
+/// without a T1 append or value-segment materialization, and they keep serving
+/// after the dictionary's fingerprint table is evicted, with the exact count
+/// throughout.
 ///
 /// # Errors
 ///
@@ -1939,7 +1944,7 @@ async fn persisted_count_distinct_text_reuses_resident_runs()
                 "a table was resident"
             );
         }
-        let (count, metrics) = persisted_count_distinct(&table).await?;
+        let (count, metrics, dict_slices_materialized) = persisted_count_distinct(&table).await?;
         let (builds, runs, tables) = fingerprint_store_census(table.file_cache());
         assert_eq!(count, 300, "run {run}");
         assert_eq!(
@@ -1954,6 +1959,94 @@ async fn persisted_count_distinct_text_reuses_resident_runs()
         );
         assert_eq!(metrics.emitted_pairs, 0, "run {run}: no T1 append");
         assert_eq!(metrics.qualifying_rows, 300, "run {run}");
+        assert_eq!(
+            dict_slices_materialized,
+            usize::from(run == 0),
+            "run {run}: warm resident runs must skip reading/materializing dictionary value segments"
+        );
     }
     Ok(())
+}
+
+/// P0.2 Q09 witness: non-nullable ClickBench-shaped Q09 SQL execution over a
+/// 100k-span `RegionID` domain fuses with separated group-local riders and
+/// emits exact 3-word (24-byte) compact identity pairs (`v2_emitted_pair_bytes
+/// == v2_emitted_pairs * 24`) while settling `pool.reserved() == 0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q09_non_null_100k_span_uses_24_byte_separated_rider_pairs() {
+    use super::owner_reuse_and_riders::{
+        collect_q11_or_text_rows, find_distinct_exec, make_sql_ctx, peak_pool, write_vortex_file,
+    };
+    use crate::diagnostics::{enable_work_diagnostics_for_test, v2_metrics as vm};
+    use arrow::array::{Int32Array, Int64Array};
+    use bifrost_storage::vortex::bifrost_session;
+    use datafusion::execution::memory_pool::MemoryPool;
+    use datafusion::physical_plan::collect;
+    use vortex::io::runtime::tokio::TokioRuntime;
+
+    let _diag = enable_work_diagnostics_for_test().await;
+    let session = bifrost_session(TokioRuntime::current());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("reg", DataType::Int32, false),
+        Field::new("uid", DataType::Int64, false),
+        Field::new("adv", DataType::Int32, false),
+        Field::new("res_w", DataType::Int16, false),
+    ]));
+    for f in 0..2_i32 {
+        let reg = Int32Array::from_iter_values((0..4_096).map(|i| (i * 25) % 100_000));
+        let uid = Int64Array::from_iter_values(
+            (0..4_096_i32).map(|i| i64::from(f) * 500 + i64::from(i % 250)),
+        );
+        let adv = Int32Array::from_iter_values((0..4_096).map(|i| i % 11));
+        let res_w = arrow::array::Int16Array::from_iter_values(
+            (0..4_096_i32).map(|i| 800 + i16::try_from(i % 9).expect("mod 9")),
+        );
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(reg), Arc::new(uid), Arc::new(adv), Arc::new(res_w)],
+        )
+        .expect("q09 rb");
+        write_vortex_file(&store, &session, &format!("q09_nn/p-{f}.vortex"), &rb).await;
+    }
+    let pool = peak_pool(64 << 20);
+    let ctx = make_sql_ctx(
+        store,
+        &session,
+        &schema,
+        "q09_nn",
+        Arc::clone(&pool) as _,
+        4,
+    );
+    let sql = "SELECT reg, SUM(adv), COUNT(*) AS c, COUNT(adv), AVG(res_w), COUNT(DISTINCT uid) \
+               FROM t GROUP BY reg ORDER BY c DESC, reg ASC LIMIT 12";
+    let base = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let fused = fuse_vortex_plans(Arc::clone(&base));
+    let distinct_node = find_distinct_exec(&fused).expect("Q09 must fuse");
+    let exp = collect_q11_or_text_rows(collect(base, ctx.task_ctx()).await.expect("base"));
+    let got = collect_q11_or_text_rows(collect(fused, ctx.task_ctx()).await.expect("fused"));
+    assert_eq!(got, exp);
+
+    let metrics = distinct_node.metrics().expect("distinct metrics");
+    let pairs = metrics
+        .sum_by_name(vm::EXEC_EMITTED_PAIRS)
+        .expect("v2 emitted pairs")
+        .as_usize();
+    let bytes = metrics
+        .sum_by_name(vm::EXEC_EMITTED_PAIR_BYTES)
+        .expect("v2 emitted pair bytes")
+        .as_usize();
+    assert!(pairs > 0, "Q09 must emit distinct pairs");
+    assert_eq!(
+        bytes,
+        pairs * 24,
+        "non-null ClickBench Q09 SQL execution must use 3-word (24-byte) compact pairs"
+    );
+    assert_eq!(pool.reserved(), 0);
 }

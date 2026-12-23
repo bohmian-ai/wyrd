@@ -1608,48 +1608,25 @@ impl vortex::array::kernel::ExecuteParentKernel<vortex::array::arrays::Dict>
 #[derive(Default, Debug)]
 struct VarBinByteLengthKernel;
 
-/// Pushes adjacent offset differences `w[1] - w[0]` into `out`, returning
-/// `false` on any negative or non-monotonic offset pair.
-fn push_varbin_offset_diffs<T: Copy>(
-    slice: &[T],
-    out: &mut Vec<u64>,
-    diff: impl Fn(T, T) -> Option<u64>,
-) -> bool {
-    slice.windows(2).all(|w| {
-        let Some(d) = diff(w[1], w[0]) else {
-            return false;
-        };
-        out.push(d);
-        true
-    })
-}
-
-/// Computes `len` byte lengths from adjacent `VarBin` offsets in `offsets_prim`,
-/// returning `None` if `offsets_prim` has an unsupported type or non-monotonic
-/// offsets.
+/// Computes `len` byte lengths from adjacent `VarBin` offsets of any integer
+/// width, returning `None` if an offset is smaller than the one before it.
+///
+/// # Panics
+///
+/// Panics if `offsets` does not hold integers.
 fn compute_varbin_byte_lengths(
-    offsets_prim: &vortex::array::arrays::PrimitiveArray,
+    offsets: &vortex::array::arrays::PrimitiveArray,
     len: usize,
 ) -> Option<Vec<u64>> {
-    use vortex::array::dtype::PType;
+    use num_traits::ToPrimitive as _;
 
     let mut out = Vec::<u64>::with_capacity(len);
-    let ok = match offsets_prim.ptype() {
-        PType::U32 => push_varbin_offset_diffs(offsets_prim.as_slice::<u32>(), &mut out, |b, a| {
-            b.checked_sub(a).map(u64::from)
-        }),
-        PType::U64 => {
-            push_varbin_offset_diffs(offsets_prim.as_slice::<u64>(), &mut out, u64::checked_sub)
+    vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
+        for pair in offsets.as_slice::<P>().windows(2) {
+            out.push(pair[1].checked_sub(pair[0])?.to_u64()?);
         }
-        PType::I32 => push_varbin_offset_diffs(offsets_prim.as_slice::<i32>(), &mut out, |b, a| {
-            b.checked_sub(a).and_then(|v| u64::try_from(v).ok())
-        }),
-        PType::I64 => push_varbin_offset_diffs(offsets_prim.as_slice::<i64>(), &mut out, |b, a| {
-            b.checked_sub(a).and_then(|v| u64::try_from(v).ok())
-        }),
-        _ => false,
-    };
-    ok.then_some(out)
+    });
+    Some(out)
 }
 
 impl vortex::array::kernel::ExecuteParentKernel<vortex::array::arrays::VarBin>

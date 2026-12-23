@@ -1446,24 +1446,18 @@ pub(super) fn stable_segment_identity_caches_decoded_dict_and_populates_flat_dic
     assert!(Arc::ptr_eq(flat_first, flat_second));
 
     let flat = file_cache
-        .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
-            tenant_id: tenant_a,
-            object,
-            col_id: 7,
-            dict_slice_id: 7,
-        })
+        .get_flat_dict(&crate::storage::file_cache::FlatDictKey::logical(
+            tenant_a, object, 7, 7,
+        ))
         .expect("ImmutableFileCache flat_dicts must be populated");
     assert!(Arc::ptr_eq(flat_first, &flat));
     assert_eq!(flat.value().get_bytes(0), Some(b"alpha".as_slice()));
     assert_eq!(flat.value().get_bytes(1), Some(b"beta".as_slice()));
     assert!(
         file_cache
-            .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
-                tenant_id: tenant_b,
-                object,
-                col_id: 7,
-                dict_slice_id: 7,
-            })
+            .get_flat_dict(&crate::storage::file_cache::FlatDictKey::logical(
+                tenant_b, object, 7, 7
+            ))
             .is_none(),
         "tenant B must never see tenant A's FlatDict"
     );

@@ -2,13 +2,17 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use chrono::Utc;
-use datafusion::prelude::SessionContext;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use wyrd_capacity::profile::ProfileNote;
-use wyrd_capacity::release_server::{Host, SERVER_MEMORY_BYTES, SERVER_VCPUS};
+use wyrd_capacity::release_server::{Host, effective_pod_budget};
 use wyrd_client::bifrost::{Bifrost, CollectedQueryLimits};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 
@@ -20,13 +24,13 @@ use super::work_reports::{
     build_work_and_memory_report, render_work_and_memory_markdown,
 };
 use super::{
-    ClickBenchConfig, ClickBenchResultJson, HITS_TABLE, LoadMetrics, QUERY_DEADLINE_MS,
-    QueryRssMetrics, QueryTiming, RESULT_FILENAME, TOTAL_PARTITIONS, TOTAL_QUERIES, WyrdMetadata,
+    ClickBenchConfig, ClickBenchResultJson, ColdRunIsolation, HITS_TABLE, LoadMetrics,
+    QUERY_DEADLINE_MS, QueryRssMetrics, QueryTiming, RESULT_FILENAME, TOTAL_PARTITIONS,
+    TOTAL_QUERIES, WyrdMetadata,
 };
 
-/// All 43 official DataFusion ClickBench queries, one per line.
-const QUERIES_SQL: &str =
-    include_str!("../../../../../../benchmarks/fixtures/bifrost/clickbench/queries.sql");
+/// All 43 official ClickBench SQL queries, one per line (single canonical source).
+const QUERIES_SQL: &str = include_str!("../../../../../../benchmarks/clickbench/queries.sql");
 
 /// Returns the 43 bundled ClickBench queries (`Q0..=Q42`).
 ///
@@ -199,6 +203,98 @@ pub(super) async fn fetch_q17_reference_groups(
     Ok(map)
 }
 
+/// Queries local `DataFusion` for the exact `(WatchID, ClientIP)` group
+/// aggregates (`COUNT(*)`, `SUM("IsRefresh")`, `AVG("ResolutionWidth")`) for
+/// the exact distinct `(WatchID, ClientIP)` pairs returned by Bifrost on Q31
+/// (`SearchPhrase <> ''`) or Q32 (unfiltered).
+///
+/// Filtering on exact `(WatchID, ClientIP)` pairs (after checking each captured
+/// run matches `expected_row_count`) guarantees bounded reference cardinality
+/// (`<= captured_runs.len() * expected_row_count` groups, e.g. `<= 30` for
+/// three `LIMIT 10` repetitions) even on datasets with 100M tied `c = 1`
+/// groups or one `WatchID` paired with millions of distinct `ClientIP`s.
+///
+/// # Errors
+///
+/// Returns an error if any captured run has a mismatched row count or column
+/// count, if any `WatchID`/`ClientIP` fails integer parsing, or if the local
+/// `DataFusion` reference query fails.
+pub(super) async fn fetch_watch_id_group_reference(
+    ctx: &SessionContext,
+    query_id: usize,
+    captured_runs: &[(usize, &[Vec<String>])],
+    expected_row_count: usize,
+) -> Result<std::collections::HashMap<(String, String), [String; 3]>, String> {
+    let mut pairs = std::collections::BTreeSet::new();
+    for &(run_idx, rows) in captured_runs {
+        if rows.len() != expected_row_count {
+            return Err(format!(
+                "verification mismatch on Q{query_id} run {}: Bifrost returned {} rows, DataFusion returned {expected_row_count} rows",
+                run_idx + 1,
+                rows.len(),
+            ));
+        }
+        for (row_idx, row) in rows.iter().enumerate() {
+            if row.len() != 5 {
+                return Err(format!(
+                    "verification mismatch on Q{query_id} run {} row {row_idx}: expected 5 columns, got {}",
+                    run_idx + 1,
+                    row.len(),
+                ));
+            }
+            let wid: i64 = row[0].parse().map_err(|error| {
+                format!(
+                    "invalid Q{query_id} run {} WatchID {:?}: {error}",
+                    run_idx + 1,
+                    row[0]
+                )
+            })?;
+            let cip: i64 = row[1].parse().map_err(|error| {
+                format!(
+                    "invalid Q{query_id} run {} ClientIP {:?}: {error}",
+                    run_idx + 1,
+                    row[1]
+                )
+            })?;
+            pairs.insert((wid, cip));
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let pair_predicates = pairs
+        .iter()
+        .map(|(wid, cip)| format!(r#"("WatchID" = {wid} AND "ClientIP" = {cip})"#))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let where_clause = if query_id == 31 {
+        format!(r#"WHERE "SearchPhrase" <> '' AND ({pair_predicates})"#)
+    } else {
+        format!("WHERE ({pair_predicates})")
+    };
+    let ref_sql = format!(
+        r#"SELECT "WatchID", "ClientIP", COUNT(*) AS c, SUM("IsRefresh"), AVG("ResolutionWidth") FROM hits {where_clause} GROUP BY "WatchID", "ClientIP""#
+    );
+    let batches = ctx
+        .sql(&ref_sql)
+        .await
+        .map_err(|error| format!("DataFusion plan Q{query_id} reference: {error}"))?
+        .collect()
+        .await
+        .map_err(|error| format!("DataFusion exec Q{query_id} reference: {error}"))?;
+    let rows = canonical_rows(&batches)?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        if row.len() >= 5 {
+            map.insert(
+                (row[0].clone(), row[1].clone()),
+                [row[2].clone(), row[3].clone(), row[4].clone()],
+            );
+        }
+    }
+    Ok(map)
+}
+
 /// Queries local DataFusion for all `(EventTime, SearchPhrase)` rows up to and
 /// including the `expected_len`-th `EventTime` boundary for Q24.
 ///
@@ -327,10 +423,13 @@ pub(super) async fn fetch_ordered_boundary_pool(
 /// DataFusion's reference rows (and an optional boundary tie pool for ordered
 /// `LIMIT`/`OFFSET` queries).
 ///
+/// Every slot in `run_rows` must be present (`Some`); missing repetitions fail
+/// qualification rather than being silently skipped.
+///
 /// # Errors
 ///
-/// Returns an error naming the failing run index when any cold or warm run
-/// disagrees with `df_rows`.
+/// Returns an error naming the failing query and 1-based run index when any
+/// repetition is missing or disagrees with `df_rows`.
 pub(super) fn verify_all_runs(
     query_id: usize,
     bf_col_names: &[String],
@@ -339,15 +438,334 @@ pub(super) fn verify_all_runs(
     df_rows: &[Vec<String>],
     boundary_pool: Option<&[Vec<String>]>,
 ) -> Result<(), String> {
+    if run_rows.is_empty() {
+        return Err(format!(
+            "verification incomplete on Q{query_id}: zero captured runs"
+        ));
+    }
     for (run_idx, maybe_rows) in run_rows.iter().enumerate() {
         let Some(bifrost_rows) = maybe_rows else {
-            continue;
+            return Err(format!(
+                "verification incomplete on Q{query_id} run {}: missing captured rows",
+                run_idx + 1
+            ));
         };
         let aligned = align_rows_by_column_name(query_id, bf_col_names, bifrost_rows, df_col_names);
         verify_query_rows(query_id, df_col_names, &aligned, df_rows, boundary_pool)
-            .map_err(|err| format!("run {}: {err}", run_idx + 1))?;
+            .map_err(|err| format!("Q{query_id} run {}: {err}", run_idx + 1))?;
     }
     Ok(())
+}
+
+/// Builds a bounded, spill-capable local DataFusion [`SessionContext`] for
+/// ClickBench reference verification so wide aggregations and sorts spill to
+/// disk instead of exceeding the host or cgroup memory envelope.
+///
+/// # Errors
+///
+/// Returns an error if the DataFusion [`RuntimeEnv`](datafusion::execution::runtime_env::RuntimeEnv)
+/// cannot be constructed.
+pub(super) fn build_bounded_verifier_context(
+    memory_limit_bytes: usize,
+    target_partitions: usize,
+    spill_dir: Option<&Path>,
+) -> Result<SessionContext, String> {
+    let mut disk_builder = DiskManagerBuilder::default();
+    if let Some(dir) = spill_dir {
+        disk_builder =
+            disk_builder.with_mode(DiskManagerMode::Directories(vec![dir.to_path_buf()]));
+    }
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(memory_limit_bytes.max(1))))
+        .with_disk_manager_builder(disk_builder)
+        .build_arc()
+        .map_err(|error| format!("build bounded DataFusion verifier runtime: {error}"))?;
+    let mut session_config = SessionConfig::new().with_target_partitions(target_partitions.max(1));
+    let sort_res = (memory_limit_bytes / 16).clamp(64 * 1024, 10 * 1024 * 1024);
+    session_config
+        .options_mut()
+        .execution
+        .sort_spill_reservation_bytes = sort_res;
+    session_config
+        .options_mut()
+        .execution
+        .parquet
+        .binary_as_string = true;
+    Ok(SessionContext::new_with_config_rt(session_config, runtime))
+}
+
+/// Derives conservative verifier memory (`25%` of pod memory, clamped to
+/// `512 MiB..=6 GiB`) and parallelism (`1..=4` partitions) leaving headroom for
+/// Parquet decoding, Arrow materialization, allocator overhead, and the driver.
+#[must_use]
+pub(super) fn verifier_resource_budget(pod_vcpus: usize, pod_mem_bytes: u64) -> (usize, usize) {
+    /// Minimum local verifier memory pool budget (`512 MiB`).
+    const MIN_BYTES: u64 = 512 * 1024 * 1024;
+    /// Maximum local verifier memory pool budget (`6 GiB`).
+    const MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+    let mem = (pod_mem_bytes / 4).clamp(MIN_BYTES, MAX_BYTES);
+    let mem_usize = usize::try_from(mem).unwrap_or(usize::MAX);
+    let partitions = pod_vcpus.clamp(1, 4);
+    (mem_usize, partitions)
+}
+
+/// Verifies every executed query in `expected_query_ids` and every expected
+/// repetition against a bounded, spill-capable local DataFusion
+/// [`SessionContext`] reading `files`, returning the exact number of verified
+/// `(query, repetition)` comparisons (`expected_query_ids.len() * expected_runs`).
+///
+/// Validates query-set completeness and uniqueness (requiring all 43 queries ×
+/// 3 repetitions = 129 comparisons for full qualification while preserving
+/// explicit subset runs), logs each query ID and repetition during comparison,
+/// preserves the Q17 membership and Q24 ordered-boundary rules, and fails
+/// qualification if any query is missing, duplicated, errored, missing a
+/// repetition, or disagrees with DataFusion.
+///
+/// # Errors
+///
+/// Returns an error naming the failing query and repetition on incomplete or
+/// duplicate captures, DataFusion execution failure, or value mismatch.
+pub(super) async fn verify_timings_against_datafusion(
+    ctx: &SessionContext,
+    files: &[PathBuf],
+    timings: &[QueryTiming],
+    expected_query_ids: &[usize],
+    expected_runs: usize,
+) -> Result<usize, String> {
+    if expected_runs == 0 {
+        return Err("verification invalid: expected_runs must be >= 1".to_owned());
+    }
+    if expected_query_ids.is_empty() {
+        return Err("verification invalid: expected_query_ids must be non-empty".to_owned());
+    }
+    let all_queries = bundled_queries()?;
+    let mut expected_set = std::collections::HashSet::with_capacity(expected_query_ids.len());
+    for &qid in expected_query_ids {
+        if qid >= all_queries.len() {
+            return Err(format!(
+                "verification invalid: expected query ID Q{qid} out of range (0..{})",
+                all_queries.len()
+            ));
+        }
+        if !expected_set.insert(qid) {
+            return Err(format!(
+                "verification invalid: duplicate expected query ID Q{qid}"
+            ));
+        }
+    }
+    let mut seen_ids = std::collections::HashSet::with_capacity(timings.len());
+    for timing in timings {
+        if !seen_ids.insert(timing.query_id) {
+            return Err(format!(
+                "verification failed: duplicate timing entry for Q{}",
+                timing.query_id
+            ));
+        }
+        if !expected_set.contains(&timing.query_id) {
+            return Err(format!(
+                "verification failed: unexpected timing entry for Q{}",
+                timing.query_id
+            ));
+        }
+    }
+    let missing_ids: Vec<usize> = expected_query_ids
+        .iter()
+        .copied()
+        .filter(|qid| !seen_ids.contains(qid))
+        .collect();
+    if !missing_ids.is_empty() {
+        return Err(format!(
+            "verification incomplete: missing {} expected quer(ies): {:?}",
+            missing_ids.len(),
+            missing_ids
+        ));
+    }
+    let mut union_parts = Vec::with_capacity(files.len());
+    for (idx, path) in files.iter().enumerate() {
+        let table_name = format!("hits_raw_{idx}");
+        let path_str = path.to_string_lossy();
+        ctx.register_parquet(
+            &table_name,
+            path_str.as_ref(),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .map_err(|error| format!("register {table_name} in DataFusion: {error}"))?;
+        union_parts.push(format!(
+            r#"SELECT * EXCEPT ("EventDate"), CAST(CAST("EventDate" AS INTEGER) AS DATE) AS "EventDate" FROM {table_name}"#
+        ));
+    }
+    let view_ddl = format!("CREATE VIEW hits AS {}", union_parts.join(" UNION ALL "));
+    ctx.sql(&view_ddl)
+        .await
+        .map_err(|error| format!("create hits view in DataFusion: {error}"))?
+        .collect()
+        .await
+        .map_err(|error| format!("materialize hits view: {error}"))?;
+
+    let mut verified_comparisons = 0usize;
+    for timing in timings {
+        if let Some(err) = &timing.error {
+            return Err(format!(
+                "verification failed on Q{}: query execution failed ({err})",
+                timing.query_id
+            ));
+        }
+        if timing.run_rows.len() != expected_runs {
+            return Err(format!(
+                "verification incomplete on Q{}: expected {expected_runs} captured run(s), got {}",
+                timing.query_id,
+                timing.run_rows.len()
+            ));
+        }
+        let mut captured_runs: Vec<(usize, &[Vec<String>])> =
+            Vec::with_capacity(timing.run_rows.len());
+        for (idx, maybe_rows) in timing.run_rows.iter().enumerate() {
+            let Some(rows) = maybe_rows.as_deref() else {
+                return Err(format!(
+                    "verification incomplete on Q{} run {}: missing captured rows",
+                    timing.query_id,
+                    idx + 1
+                ));
+            };
+            captured_runs.push((idx, rows));
+        }
+
+        eprintln!(
+            "[clickbench] verify Q{:02} [plan+exec]: running local DataFusion reference ({} run(s))...",
+            timing.query_id,
+            captured_runs.len()
+        );
+        let df_sql = &all_queries[timing.query_id];
+        let df_batches = ctx
+            .sql(df_sql)
+            .await
+            .map_err(|error| format!("DataFusion plan Q{}: {error}", timing.query_id))?
+            .collect()
+            .await
+            .map_err(|error| format!("DataFusion exec Q{}: {error}", timing.query_id))?;
+
+        let df_row_count: usize = df_batches.iter().map(RecordBatch::num_rows).sum();
+        let bifrost_row_count = timing.rows.unwrap_or(0);
+        if df_row_count != bifrost_row_count {
+            return Err(format!(
+                "verification mismatch on Q{}: Bifrost returned {bifrost_row_count} rows, DataFusion returned {df_row_count} rows",
+                timing.query_id
+            ));
+        }
+        let df_rows = canonical_rows(&df_batches)?;
+        let df_col_names: Vec<String> = df_batches
+            .first()
+            .map(|b| {
+                b.schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let run_labels: Vec<String> = captured_runs
+            .iter()
+            .map(|(idx, _)| format!("{}/{expected_runs}", idx + 1))
+            .collect();
+        eprintln!(
+            "[clickbench] verify Q{:02} [compare]: checking runs [{}] ({df_row_count} rows)...",
+            timing.query_id,
+            run_labels.join(", ")
+        );
+        if timing.query_id == 17 {
+            let reference_groups = fetch_q17_reference_groups(ctx, &captured_runs).await?;
+            for (run_idx, run_rows) in &captured_runs {
+                eprintln!(
+                    "[clickbench] verify Q17 [compare run {}/{expected_runs}]...",
+                    run_idx + 1
+                );
+                verify_q17_membership(run_rows, &reference_groups, df_row_count)
+                    .map_err(|err| format!("Q17 run {}: {err}", run_idx + 1))?;
+            }
+        } else if timing.query_id == 24 {
+            let reference_timed = fetch_q24_reference_boundary(ctx, df_row_count).await?;
+            for (run_idx, run_rows) in &captured_runs {
+                eprintln!(
+                    "[clickbench] verify Q24 [compare run {}/{expected_runs}]...",
+                    run_idx + 1
+                );
+                verify_q24_ordered_boundary(run_rows, &reference_timed, df_row_count)
+                    .map_err(|err| format!("Q24 run {}: {err}", run_idx + 1))?;
+            }
+        } else if timing.query_id == 31 || timing.query_id == 32 {
+            let reference_groups =
+                fetch_watch_id_group_reference(ctx, timing.query_id, &captured_runs, df_row_count)
+                    .await?;
+            for (run_idx, run_rows) in &captured_runs {
+                eprintln!(
+                    "[clickbench] verify Q{} [compare run {}/{expected_runs}]...",
+                    timing.query_id,
+                    run_idx + 1
+                );
+                verify_watch_id_group_membership(
+                    timing.query_id,
+                    run_rows,
+                    &df_rows,
+                    &reference_groups,
+                )
+                .map_err(|err| format!("Q{} run {}: {err}", timing.query_id, run_idx + 1))?;
+            }
+        } else if let Err(initial_err) = verify_all_runs(
+            timing.query_id,
+            timing.sample_col_names.as_deref().unwrap_or(&[]),
+            &df_col_names,
+            &timing.run_rows,
+            &df_rows,
+            None,
+        ) {
+            if let Some((key_col, has_limit, has_offset)) =
+                ordered_sort_key_column(timing.query_id, &df_col_names)
+                && (has_limit || has_offset)
+                && !df_rows.is_empty()
+            {
+                let mut boundary_keys = Vec::new();
+                if has_offset && let Some(k) = df_rows.first().and_then(|r| r.get(key_col)) {
+                    boundary_keys.push(k.clone());
+                }
+                if has_limit
+                    && let Some(k) = df_rows.last().and_then(|r| r.get(key_col))
+                    && !boundary_keys
+                        .iter()
+                        .any(|existing| cells_match(existing, k))
+                {
+                    boundary_keys.push(k.clone());
+                }
+                let pool =
+                    fetch_ordered_boundary_pool(ctx, df_sql, key_col, &df_batches, &boundary_keys)
+                        .await?;
+                verify_all_runs(
+                    timing.query_id,
+                    timing.sample_col_names.as_deref().unwrap_or(&[]),
+                    &df_col_names,
+                    &timing.run_rows,
+                    &df_rows,
+                    Some(&pool),
+                )?;
+            } else {
+                return Err(initial_err);
+            }
+        }
+        verified_comparisons = verified_comparisons.saturating_add(captured_runs.len());
+        eprintln!(
+            "[clickbench] verify Q{:02} [done]: passed ({df_row_count} rows, {} run(s))",
+            timing.query_id,
+            captured_runs.len()
+        );
+    }
+    let required_comparisons = expected_query_ids.len().saturating_mul(expected_runs);
+    if verified_comparisons != required_comparisons {
+        return Err(format!(
+            "verification incomplete: verified {verified_comparisons} comparisons, expected {required_comparisons}"
+        ));
+    }
+    Ok(verified_comparisons)
 }
 
 /// Validates Q17 (`GROUP BY "UserID", "SearchPhrase" LIMIT 10`) by verifying
@@ -398,6 +816,98 @@ pub(super) fn verify_q17_membership(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// Validates Q31/Q32 (`GROUP BY "WatchID", "ClientIP" ORDER BY c DESC LIMIT 10`)
+/// using bounded key-filtered reference groups without materializing all ~100M
+/// tied `c = 1` groups.
+///
+/// Requires exact row count, exact `c` sort-key sequence matching `df_rows`,
+/// exact multiset equality on every non-boundary `c` group (`c > last_c`),
+/// unique `(WatchID, ClientIP)` keys, and exact `cells_match` on `(c, sum, avg)`
+/// against `reference_groups`.
+///
+/// # Errors
+///
+/// Returns an error if row count, sort-key order, non-boundary groups, key
+/// uniqueness, or aggregate values disagree with `DataFusion`.
+pub(super) fn verify_watch_id_group_membership(
+    query_id: usize,
+    bifrost_rows: &[Vec<String>],
+    df_rows: &[Vec<String>],
+    reference_groups: &std::collections::HashMap<(String, String), [String; 3]>,
+) -> Result<(), String> {
+    if bifrost_rows.len() != df_rows.len() {
+        return Err(format!(
+            "verification mismatch on Q{query_id}: Bifrost returned {} rows, DataFusion returned {} rows",
+            bifrost_rows.len(),
+            df_rows.len()
+        ));
+    }
+    if bifrost_rows.is_empty() {
+        return Ok(());
+    }
+    let last_c = df_rows
+        .last()
+        .and_then(|r| r.get(2))
+        .map_or("", String::as_str);
+    let mut seen = std::collections::HashSet::with_capacity(bifrost_rows.len());
+    for (idx, (bf, df)) in bifrost_rows.iter().zip(df_rows.iter()).enumerate() {
+        if bf.len() != 5 {
+            return Err(format!(
+                "verification mismatch on Q{query_id} row {idx}: expected 5 columns, got {}",
+                bf.len()
+            ));
+        }
+        if !cells_match(&bf[2], df.get(2).map_or("", String::as_str)) {
+            return Err(format!(
+                "verification mismatch on Q{query_id} row {idx} sort key c: Bifrost={:?}, DataFusion={:?}",
+                bf[2],
+                df.get(2)
+            ));
+        }
+        let key = (bf[0].clone(), bf[1].clone());
+        if !seen.insert(key.clone()) {
+            return Err(format!(
+                "verification mismatch on Q{query_id} row {idx}: duplicate group key {key:?}"
+            ));
+        }
+        let Some(expected) = reference_groups.get(&key) else {
+            return Err(format!(
+                "verification mismatch on Q{query_id} row {idx}: group {key:?} absent from DataFusion reference"
+            ));
+        };
+        for (col_idx, exp_val) in expected.iter().enumerate() {
+            let got_val = &bf[col_idx + 2];
+            if !cells_match(got_val, exp_val) {
+                return Err(format!(
+                    "verification mismatch on Q{query_id} row {idx} key {key:?} col {}: Bifrost={got_val:?}, DataFusion={exp_val:?}",
+                    col_idx + 2
+                ));
+            }
+        }
+    }
+    let mut start = 0_usize;
+    while start < df_rows.len() {
+        let group_c = df_rows[start].get(2).map_or("", String::as_str);
+        let mut end = start + 1;
+        while end < df_rows.len()
+            && cells_match(df_rows[end].get(2).map_or("", String::as_str), group_c)
+        {
+            end += 1;
+        }
+        if !cells_match(group_c, last_c)
+            && !sorted_rows_match(&bifrost_rows[start..end], &df_rows[start..end])
+        {
+            return Err(format!(
+                "verification mismatch on Q{query_id} non-boundary c={group_c} group: Bifrost={:?}, DataFusion={:?}",
+                &bifrost_rows[start..end],
+                &df_rows[start..end]
+            ));
+        }
+        start = end;
     }
     Ok(())
 }
@@ -772,12 +1282,26 @@ pub(crate) fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson
     let server_current_rss_bytes = server_rss.current_rss_bytes;
     let server_peak_rss_bytes = server_rss.peak_rss_bytes;
 
-    let (pod_vcpus, pod_mem_bytes) = effective_server_pod_budget(ctx.host);
+    let (pod_vcpus, pod_mem_bytes) = effective_pod_budget(ctx.host);
+    let mut tags = vec![
+        "rust".to_owned(),
+        "iceberg".to_owned(),
+        ctx.load.storage_format.clone(),
+        "datafusion".to_owned(),
+    ];
+    if ctx.config.cold_isolation == ColdRunIsolation::SharedServer {
+        tags.push("no-cold".to_owned());
+    }
     ClickBenchResultJson {
         system: "Bifrost".to_owned(),
         date: Utc::now().format("%Y-%m-%d").to_string(),
         machine: ctx.host.describe(),
         cluster_size: 1,
+        tuned: if ctx.config.tuned {
+            "yes".to_owned()
+        } else {
+            "no".to_owned()
+        },
         comment: format!(
             "Wyrd Bifrost ({} vCPU / {} GiB pod, {}, {}/{} partitions, {}, commit {}{})",
             pod_vcpus,
@@ -788,18 +1312,14 @@ pub(crate) fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson
             if ctx.config.tuned {
                 "tuned: sorted + Bloom"
             } else {
-                "default: unsorted"
+                "default: sorted (CounterID, EventDate, UserID, EventTime, WatchID)"
             },
             ctx.commit,
             if ctx.dirty { "-dirty" } else { "" }
         ),
-        tags: vec![
-            "rust".to_owned(),
-            "iceberg".to_owned(),
-            ctx.load.storage_format.clone(),
-            "datafusion".to_owned(),
-        ],
+        tags,
         load_time: ctx.load.load_time_secs,
+        startup_time: ctx.load.startup_time_secs,
         data_size: ctx.load.total_disk_bytes,
         result: matrix,
         wyrd: WyrdMetadata {
@@ -830,30 +1350,6 @@ pub(crate) fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson
             failures: ctx.failures.to_vec(),
         },
     }
-}
-
-/// Resolves the effective server `(vcpus, memory_bytes)` pod budget from the
-/// same environment contract [`LocalServer`] applies on boot:
-/// `WYRD_USE_NATIVE_RESOURCES=1` reports the host's native CPU and RAM;
-/// otherwise explicit `WYRD_CPU_LIMIT` / `WYRD_MEMORY_LIMIT_BYTES` overrides
-/// take precedence over the default `SERVER_VCPUS` / `SERVER_MEMORY_BYTES` pod.
-pub(super) fn effective_server_pod_budget(host: &Host) -> (usize, u64) {
-    let use_native = std::env::var("WYRD_USE_NATIVE_RESOURCES")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if use_native {
-        return (host.cpus, host.memory_bytes);
-    }
-    let vcpus = std::env::var("WYRD_CPU_LIMIT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(SERVER_VCPUS);
-    let mem_bytes = std::env::var("WYRD_MEMORY_LIMIT_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(SERVER_MEMORY_BYTES);
-    (vcpus, mem_bytes)
 }
 
 /// Renders the human-readable Markdown summary table (`summary.md`).
@@ -931,7 +1427,7 @@ pub(super) fn render_summary_markdown_with_reports(
         ctx.commit,
         if ctx.dirty { " (dirty)" } else { "" }
     );
-    let (pod_vcpus, pod_mem_bytes) = effective_server_pod_budget(ctx.host);
+    let (pod_vcpus, pod_mem_bytes) = effective_pod_budget(ctx.host);
     let _ = writeln!(out, "- **Host:** {}", ctx.host.describe());
     let _ = writeln!(
         out,
@@ -1341,6 +1837,7 @@ mod tests {
             total_vortex_bytes: 22 * (1 << 30),
             total_vortex_objects: 235,
             storage_format: "vortex".to_owned(),
+            startup_time_secs: None,
         };
         let config = ClickBenchConfig {
             files: 100,
@@ -1352,6 +1849,7 @@ mod tests {
             run_mode: ClickBenchRunMode::Full,
             verify: true,
             tuned: true,
+            cold_isolation: crate::clickbench::ColdRunIsolation::SharedServer,
             allow_dirty: false,
             mode: ClickBenchMode::Default,
             run_id: None,

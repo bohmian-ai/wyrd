@@ -516,7 +516,7 @@ pub mod derived_dict_tests {
     pub fn resident_over(values: &[Option<&[u8]>], raw: vortex::array::ArrayRef, store: &FrontCodedFingerprintsStore, resources: &OracleMetadataResources) -> DataFusionResult<Arc<CachedFrontCodedFingerprintsEntry>> {
         let validity = values.iter().any(Option::is_none).then(|| vortex::buffer::BitBuffer::from_iter(values.iter().map(Option::is_some)));
         let table = DictFingerprintTable { fingerprints: vec![[0, 0]; values.len()].into_boxed_slice(), validity };
-        let key = FlatDictKey { tenant_id: DataTenantId::new_v7(), object: ObjectIdentity::from_path("tenant/derived.vortex", None), col_id: 0, dict_slice_id: 0 };
+        let key = FlatDictKey::logical(DataTenantId::new_v7(), ObjectIdentity::from_path("tenant/derived.vortex", None), 0, 0);
         CachedFrontCodedFingerprintsEntry::new_for_test(table, raw).resident_for_test(key, store, resources).ok_or_else(refused)
     }
 

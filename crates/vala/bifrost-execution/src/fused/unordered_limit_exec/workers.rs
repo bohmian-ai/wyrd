@@ -1098,11 +1098,12 @@ pub(super) async fn run_phase_b_worker(
     let mut tile_scratch = PrimaryTileScratch::for_filter(shared.matcher.primary_fixed.as_ref());
 
     let vx_session = shared.phase_b_source.vortex_session().clone();
-    let (pco_scratch_res, worker_session) = crate::vortex_engine::create_worker_execution_session(
-        &vx_session,
-        &shared.pool,
-        &format!("FusedUnorderedLimitExec[pco:{worker_idx}]"),
-    );
+    let (pco_scratch_res, worker_session) =
+        crate::vortex_scan::worker_session::create_worker_execution_session(
+            &vx_session,
+            &shared.pool,
+            &format!("FusedUnorderedLimitExec[pco:{worker_idx}]"),
+        );
     let ctx = worker_session.create_execution_ctx();
     drop(worker_session);
     let resolver = SpanProbeDictResolver::new(
@@ -1356,11 +1357,12 @@ pub(super) async fn run_parallel_escape_worker(
         init_cap,
     ))?;
     let vx_session = shared.spec.vortex_source.vortex_session().clone();
-    let (pco_scratch_res, worker_session) = crate::vortex_engine::create_worker_execution_session(
-        &vx_session,
-        &shared.pool,
-        &format!("FusedUnorderedLimitExec[escape_pco:{worker_idx}]"),
-    );
+    let (pco_scratch_res, worker_session) =
+        crate::vortex_scan::worker_session::create_worker_execution_session(
+            &vx_session,
+            &shared.pool,
+            &format!("FusedUnorderedLimitExec[escape_pco:{worker_idx}]"),
+        );
     let ctx = worker_session.create_execution_ctx();
     drop(worker_session);
     let mut state = EscapeWorkerState {

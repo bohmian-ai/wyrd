@@ -1673,8 +1673,7 @@ fn fold_rider_words_in_place(
                 dst[0] = src[0];
             }
         }
-        #[cfg(test)]
-        SlotKind::SumI128 | SlotKind::BitAnd => {
+        SlotKind::MinBytes | SlotKind::MaxBytes => {
             return Err(DataFusionError::Plan(format!(
                 "unsupported distinct rider slot kind {slot_kind:?}"
             )));

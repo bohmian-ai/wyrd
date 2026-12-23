@@ -282,7 +282,9 @@ fn walk_dict_slice_col(
     if layout.nchildren() == 0 {
         return;
     }
-    if layout.is::<DictLayoutTag>() {
+    if layout.is::<DictLayoutTag>()
+        || layout.is::<vortex::layout::layouts::dict::IndexedDict>()
+    {
         let current_slice = *slice_idx;
         *slice_idx = slice_idx.saturating_add(1);
         if let Ok(Some(values_layout)) = layout.slot(0) {
@@ -597,8 +599,8 @@ impl ScanLifecycleCounters {
 }
 
 /// Session variable carrying [`ScanLifecycleCounters`], owning tenant, and
-/// optional weak [`FileMetadataCache`] handle on a forked scan
-/// [`VortexSession`].
+/// optional weak [`FileMetadataCache`] handle and segment caches on a forked
+/// scan [`VortexSession`].
 #[derive(Clone, Debug)]
 struct VortexScanLifecycleSession {
     /// Owning authenticated tenant for this scan source.
@@ -609,6 +611,12 @@ struct VortexScanLifecycleSession {
     /// Weak handle to the owning [`FileMetadataCache`] for zero-allocation
     /// lookup in [`OpenedVortexFileCache`].
     metadata_cache: Option<Weak<FileMetadataCache>>,
+    /// Node byte-range/segment cache for warehouse reads.
+    ranges: Option<Arc<RangeCache>>,
+    /// Unified tenant-isolated Layer-1 unwrapped segment cache.
+    immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Whether cold segment misses should admit raw bytes into `ranges`.
+    cache_writes: bool,
 }
 
 impl vortex::session::SessionVar for VortexScanLifecycleSession {
@@ -1030,7 +1038,7 @@ struct TenantVortexReaderFactory {
     /// Unified tenant-isolated [`ImmutableFileCache`] for Layer-1 unwrapped
     /// segments and prepared footer/granule statistics indexes.
     immutable_file_cache: Option<Arc<ImmutableFileCache>>,
-    /// Optional legacy dictionary cache also indexing dictionary slice coordinates.
+    /// Optional decoded dictionary cache also indexing dictionary slice coordinates.
     decoded_onpair_cache: Option<Arc<DecodedOnPairCache>>,
     /// Shared dictionary value segment -> `(col_id, dict_slice_id)` map.
     dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
@@ -1162,15 +1170,18 @@ impl TenantVortexReaderFactory {
         // cache-only `SegmentSource` so `opened_vortex_file_cache()` never
         // pins a query's forked `VortexSession`, live segment source, or
         // per-query `RecyclingBufferAllocator` / `VortexAttemptContext`.
-        let sizing_segment_source: Arc<dyn SegmentSource> = match &self.ranges {
-            Some(ranges) => Arc::new(CacheOnlySegments {
-                cache: Arc::clone(ranges),
+        let sizing_segment_source: Arc<dyn SegmentSource> = if self.ranges.is_some()
+            || self.immutable_file_cache.is_some()
+        {
+            Arc::new(CacheOnlySegments {
+                cache: self.ranges.clone(),
                 immutable_file_cache: self.immutable_file_cache.clone(),
                 tenant: Some(self.tenant),
                 object,
                 path: cache_key,
-            }),
-            None => Arc::new(MetadataOnlySegments),
+            })
+        } else {
+            Arc::new(MetadataOnlySegments)
         };
         let sizing_file = VortexFile::new(
             vortex_file.footer().clone(),

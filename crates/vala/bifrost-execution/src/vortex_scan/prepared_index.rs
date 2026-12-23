@@ -505,7 +505,7 @@ fn collect_dict_slices(
     out: &mut Vec<DictSliceSpan>,
 ) {
     use vortex::layout::layouts::chunked::Chunked;
-    use vortex::layout::layouts::dict::Dict;
+    use vortex::layout::layouts::dict::{Dict, IndexedDict};
     use vortex::layout::layouts::zoned::Zoned;
 
     let len = layout.row_count();
@@ -515,7 +515,7 @@ fn collect_dict_slices(
     if layout.nchildren() == 0 {
         return;
     }
-    if layout.is::<Dict>() {
+    if layout.is::<Dict>() || layout.is::<IndexedDict>() {
         if let Ok(Some(codes)) = layout.slot(1) {
             out.push(DictSliceSpan {
                 row_start: row_cursor,
@@ -1497,14 +1497,26 @@ async fn build_column_granules(
             _
         )
     );
-    // Locate the top-level `Zoned` layout for this column (skipping Bloom
-    // wrappers when present).
-    let zoned_layout = if col_layout.is::<Zoned>() {
-        Some(col_layout.clone())
-    } else {
-        (0..col_layout.nslots())
-            .filter_map(|s| col_layout.slot(s).ok().flatten())
-            .find(|c| c.is::<Zoned>())
+    // Locate the top-level `Zoned` layout for this column, unwrapping any
+    // stack of transparent single-data-child wrappers (`WyrdNdv`,
+    // `WyrdBloom`, `WyrdAutoBloom`).
+    let mut cur = col_layout.clone();
+    let zoned_layout = loop {
+        if cur.is::<Zoned>() {
+            break Some(cur);
+        }
+        let next = (0..cur.nslots())
+            .filter_map(|s| cur.slot(s).ok().flatten())
+            .find(|c| c.row_count() == cur.row_count());
+        let Some(child) = next else {
+            break None;
+        };
+        if child.is::<vortex::layout::layouts::dict::Dict>()
+            || child.is::<vortex::layout::layouts::dict::IndexedDict>()
+        {
+            break None;
+        }
+        cur = child;
     };
     let Some(zoned_layout) = zoned_layout else {
         let dict_range = if row_count > 0 {
@@ -1540,7 +1552,7 @@ async fn build_column_granules(
 /// both footer totals and real per-granule (`8,192`-parent-row) auxiliary
 /// statistics (including partial final granules, `null_count`, `nan_count`,
 /// `sum_i128`/`sum_overflow`, parent-row-mapped `dict_code_range`, unknown/inexact
-/// legacy markers, and stable Iceberg field IDs).
+/// markers, and stable Iceberg field IDs).
 ///
 /// Fetches per-column zoned statistics with bounded concurrency
 /// ([`PREPARED_INDEX_COLUMN_CONCURRENCY`]) and canonicalizes each stats column

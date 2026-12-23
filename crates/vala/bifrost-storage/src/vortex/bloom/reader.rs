@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Readers for the `wyrd.bloom.v2` (packed single-segment) and `wyrd.bloom.v1` (per-zone) layouts.
+//! Reader for the `wyrd.bloom.v2` layout.
 
 use std::any::Any;
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures_util::future::join_all;
 use parquet::bloom_filter::Sbbf;
 use tokio::sync::OnceCell;
 use vortex::array::MaskFuture;
@@ -46,11 +45,9 @@ use crate::vortex::bloom::BloomBlock;
 use crate::vortex::bloom::BloomData;
 use crate::vortex::bloom::BloomType;
 use crate::vortex::bloom::BloomValue;
-use crate::vortex::bloom::BloomZone;
 use crate::vortex::bloom::PACKED_HEADER_BYTES;
 use crate::vortex::bloom::PACKED_MAGIC;
 use crate::vortex::bloom::WyrdBloomLayout;
-use crate::vortex::bloom::WyrdBloomV1Layout;
 
 /// A predicate over the column's root, reduced to what Bloom filters can disprove.
 #[derive(Clone, Debug)]
@@ -113,8 +110,8 @@ impl Probe {
         }
     }
 
-    /// Whether a row of a block/zone whose values are in `filter` (`None` when the block/zone has
-    /// no non-null values) may satisfy the predicate.
+    /// Whether a row of a block whose values are in `filter` (`None` when the block has no
+    /// non-null values) may satisfy the predicate.
     pub(super) fn may_match(&self, filter: Option<&Sbbf>) -> bool {
         match self {
             Self::Unknown => true,
@@ -143,7 +140,10 @@ pub(super) struct BloomV2Reader {
     data: LayoutReaderRef,
     /// Validated packed segment bytes cached on first successful fetch, so multiple splits (and
     /// cross-query reused `LayoutReader`s) never re-fetch or re-validate the segment.
-    packed_cache: Arc<OnceCell<ByteBuffer>>,
+    /// `Some(bytes)` holds a validated segment; `None` records a malformed optional payload so
+    /// subsequent splits fail open without re-reading. Segment-source I/O and cache-miss errors
+    /// are NOT cached and propagate to callers (such as `ScanSizer`'s `CacheOnlySegments`).
+    packed_cache: Arc<OnceCell<Option<ByteBuffer>>>,
 }
 
 impl BloomV2Reader {
@@ -172,28 +172,42 @@ impl BloomV2Reader {
     /// Fetches and validates the single packed segment for `directory`, caching the validated
     /// buffer in `packed_cache` on success.
     ///
+    /// Returns `Ok(None)` when the fetched payload fails header/length validation so callers fail
+    /// open on malformed optional Bloom payloads, while propagating segment-source I/O and
+    /// cache-miss errors (mirroring V2's `BloomV2PruningSource`).
+    ///
     /// # Errors
     ///
-    /// Returns the segment read error or a validation error if the packed header or length
-    /// disagrees with `directory`.
+    /// Returns the segment read error when `source.request(segment)` or host materialization
+    /// fails.
     async fn read_packed(
         source: &dyn SegmentSource,
-        packed_cache: &OnceCell<ByteBuffer>,
+        packed_cache: &OnceCell<Option<ByteBuffer>>,
+        name: &str,
         segment: SegmentId,
         expected_len: usize,
         expected_summary_len: usize,
         expected_blocks: usize,
-    ) -> VortexResult<ByteBuffer> {
+    ) -> VortexResult<Option<ByteBuffer>> {
         let bytes = packed_cache
             .get_or_try_init(|| async {
                 let raw = source.request(segment).await?.try_into_host()?.await?;
-                validate_packed_segment(
+                match validate_packed_segment(
                     raw.as_slice(),
                     expected_len,
                     expected_summary_len,
                     expected_blocks,
-                )?;
-                Ok::<ByteBuffer, vortex::error::VortexError>(raw)
+                ) {
+                    Ok(()) => Ok::<Option<ByteBuffer>, vortex::error::VortexError>(Some(raw)),
+                    Err(error) => {
+                        tracing::debug!(
+                            column = %name,
+                            %error,
+                            "skipping malformed Bloom v2 packed segment"
+                        );
+                        Ok(None)
+                    }
+                }
             })
             .await?;
         Ok(bytes.clone())
@@ -204,7 +218,7 @@ impl BloomV2Reader {
     /// # Errors
     ///
     /// Returns an error when the column has no readable Bloom directory or the packed segment
-    /// cannot be read.
+    /// cannot be read or fails validation.
     #[cfg(feature = "test-support")]
     pub(super) async fn may_contain(&self, value: &[u8]) -> VortexResult<bool> {
         let Some(directory) = Option::as_ref(&self.layout) else {
@@ -213,15 +227,19 @@ impl BloomV2Reader {
         let Some(segment) = directory.segment() else {
             return Ok(false);
         };
-        let bytes = Self::read_packed(
+        let Some(bytes) = Self::read_packed(
             self.segment_source.as_ref(),
             &self.packed_cache,
+            self.name.as_ref(),
             segment,
             directory.packed_segment_length(),
             directory.summary_bitset_length(),
             directory.blocks().len(),
         )
-        .await?;
+        .await?
+        else {
+            vortex::error::vortex_bail!("column {} has a malformed Bloom v2 segment", self.name);
+        };
         let summary_slice = &bytes.as_slice()
             [PACKED_HEADER_BYTES..PACKED_HEADER_BYTES + directory.summary_bitset_length()];
         let summary = Sbbf::new(summary_slice);
@@ -414,25 +432,18 @@ impl BloomV2Reader {
                 return Ok(kept);
             };
 
-            let packed = match Self::read_packed(
+            let Some(packed) = Self::read_packed(
                 source.as_ref(),
                 &packed_cache,
+                name.as_ref(),
                 segment,
                 directory.packed_segment_length(),
                 directory.summary_bitset_length(),
                 directory.blocks().len(),
             )
-            .await
-            {
-                Ok(packed) => packed,
-                Err(error) => {
-                    tracing::debug!(
-                        column = %name,
-                        %error,
-                        "skipping unreadable Bloom v2 packed segment"
-                    );
-                    return Ok(kept);
-                }
+            .await?
+            else {
+                return Ok(kept);
             };
 
             let slice = packed.as_slice();
@@ -474,212 +485,6 @@ impl BloomV2Reader {
                 builder.append_n(keep, span.len());
             }
 
-            let pruned = kept.bitand(&Mask::from(builder.freeze()));
-            if let Some(usage) = usage
-                && pruned.all_false()
-            {
-                usage.prune_bloom_split(u64::try_from(kept_rows)?);
-            }
-            Ok(pruned)
-        })
-    }
-}
-
-// ============================================================================
-// wyrd.bloom.v1 Reader — Backwards-compatible per-zone Bloom reader
-// ============================================================================
-
-/// Reader for [`WyrdBloomV1Layout`] (`wyrd.bloom.v1`): prunes equality and `IN` predicates with
-/// per-zone filters and delegates everything else to the data child.
-pub(super) struct BloomV1Reader {
-    layout: WyrdBloomV1Layout,
-    name: Arc<str>,
-    segment_source: Arc<dyn SegmentSource>,
-    data: LayoutReaderRef,
-}
-
-impl BloomV1Reader {
-    pub(super) fn try_new(
-        layout: WyrdBloomV1Layout,
-        name: Arc<str>,
-        segment_source: Arc<dyn SegmentSource>,
-        session: &VortexSession,
-        ctx: &LayoutReaderContext,
-    ) -> VortexResult<Self> {
-        let data = layout.children().child(0, layout.dtype())?.new_reader(
-            Arc::clone(&name),
-            Arc::clone(&segment_source),
-            session,
-            ctx,
-        )?;
-        Ok(Self {
-            layout,
-            name,
-            segment_source,
-            data,
-        })
-    }
-
-    fn read_filter(
-        source: &dyn SegmentSource,
-        zone: &BloomZone,
-    ) -> impl Future<Output = VortexResult<Option<Sbbf>>> + use<> {
-        let request = zone.segment.map(|id| source.request(id));
-        let expected = zone.bitset_length;
-        async move {
-            let Some(request) = request else {
-                return Ok(None);
-            };
-            let bytes = request.await?.try_into_host()?.await?;
-            vortex_ensure_eq!(
-                bytes.len(),
-                expected,
-                "Bloom filter segment length does not match its directory entry"
-            );
-            Ok(Some(Sbbf::new(bytes.as_slice())))
-        }
-    }
-}
-
-impl LayoutReader for BloomV1Reader {
-    fn name(&self) -> &Arc<str> {
-        &self.name
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn dtype(&self) -> &DType {
-        self.layout.dtype()
-    }
-
-    fn row_count(&self) -> u64 {
-        self.layout.row_count()
-    }
-
-    fn register_splits(
-        &self,
-        field_mask: &[FieldMask],
-        split_range: &SplitRange,
-        splits: &mut RowSplits,
-    ) -> VortexResult<()> {
-        self.data.register_splits(field_mask, split_range, splits)
-    }
-
-    fn split_pruning_evaluation(
-        &self,
-        row_range: &Range<u64>,
-        expr: &BoundExpression,
-        mask: Mask,
-        usage: Option<&Arc<ScanUsage>>,
-    ) -> VortexResult<MaskFuture> {
-        let data_eval = self
-            .data
-            .split_pruning_evaluation(row_range, expr, mask.clone(), usage)?;
-        Ok(self.bloom_evaluation(row_range, expr, mask, data_eval, usage))
-    }
-
-    fn pruning_evaluation(
-        &self,
-        row_range: &Range<u64>,
-        expr: &BoundExpression,
-        mask: Mask,
-    ) -> VortexResult<MaskFuture> {
-        let data_eval = self
-            .data
-            .pruning_evaluation(row_range, expr, mask.clone())?;
-        Ok(self.bloom_evaluation(row_range, expr, mask, data_eval, None))
-    }
-
-    fn filter_evaluation(
-        &self,
-        row_range: &Range<u64>,
-        expr: &BoundExpression,
-        mask: MaskFuture,
-    ) -> VortexResult<MaskFuture> {
-        self.data.filter_evaluation(row_range, expr, mask)
-    }
-
-    fn projection_evaluation(
-        &self,
-        row_range: &Range<u64>,
-        expr: &BoundExpression,
-        mask: MaskFuture,
-    ) -> VortexResult<ArrayFuture> {
-        self.data.projection_evaluation(row_range, expr, mask)
-    }
-}
-
-impl BloomV1Reader {
-    fn bloom_evaluation(
-        &self,
-        row_range: &Range<u64>,
-        expr: &BoundExpression,
-        mask: Mask,
-        data_eval: MaskFuture,
-        usage: Option<&Arc<ScanUsage>>,
-    ) -> MaskFuture {
-        let Some(directory) = Option::as_ref(&self.layout) else {
-            return data_eval;
-        };
-        let probe = Probe::parse(expr, self.layout.dtype(), directory.kind());
-        if probe.is_unknown() {
-            return data_eval;
-        }
-
-        let overlapping = |zone: &&BloomZone| {
-            zone.start < row_range.end && zone.start + zone.count > row_range.start
-        };
-        let zones: Vec<BloomZone> = directory
-            .zones()
-            .iter()
-            .filter(overlapping)
-            .cloned()
-            .collect();
-        let source = Arc::clone(&self.segment_source);
-        let name = Arc::clone(&self.name);
-        let row_range = row_range.clone();
-        let usage = usage.cloned();
-
-        MaskFuture::new(mask.len(), async move {
-            let kept = data_eval.await?;
-            if kept.all_false() {
-                return Ok(kept);
-            }
-            let spans: Vec<(Range<usize>, bool)> = zones
-                .iter()
-                .map(|zone| {
-                    let start = zone.start.max(row_range.start) - row_range.start;
-                    let end = (zone.start + zone.count).min(row_range.end) - row_range.start;
-                    let span = usize::try_from(start)?..usize::try_from(end)?;
-                    let live = !kept.slice(span.clone()).all_false();
-                    Ok((span, live))
-                })
-                .collect::<VortexResult<_>>()?;
-            let filters = join_all(zones.iter().zip(&spans).map(|(zone, (_, live))| {
-                let read = live.then(|| Self::read_filter(source.as_ref(), zone));
-                let name = &name;
-                async move {
-                    match read?.await {
-                        Ok(filter) => Some(filter),
-                        Err(error) => {
-                            tracing::debug!(column = %name, %error, "skipping unreadable Bloom filter");
-                            None
-                        }
-                    }
-                }
-            }))
-            .await;
-            let mut builder = BitBufferMut::with_capacity(kept.len());
-            for ((span, live), filter) in spans.iter().zip(&filters) {
-                let keep = *live
-                    && filter
-                        .as_ref()
-                        .is_none_or(|filter| probe.may_match(filter.as_ref()));
-                builder.append_n(keep, span.len());
-            }
-            let kept_rows = kept.true_count();
             let pruned = kept.bitand(&Mask::from(builder.freeze()));
             if let Some(usage) = usage
                 && pruned.all_false()

@@ -35,7 +35,7 @@ use vortex_datafusion::{RetainedVortexCursor, VortexAccessPlan, VortexScanBatch,
 #[cfg(any(test, feature = "test-support"))]
 use super::VortexScanLifecycleSession;
 use super::{LiveFileIdentity, LiveScanBatchStream, LiveScanRangeOpener};
-use crate::vortex_engine::morsel::Morsel;
+use crate::vortex_scan::morsel::Morsel;
 
 /// Lifecycle counts of one [`WorkerScanCursor`], each counted where the
 /// event actually happens.
@@ -419,6 +419,14 @@ impl<'scan> WorkerScanCursor<'scan> {
             }
             Some(Ok(Some(batch))) => Ok(Some(batch)),
         }
+    }
+
+    /// Returns whether the current window's batches arrive in file row order,
+    /// which the retained reader guarantees and the range-stream fallback does
+    /// not.
+    #[must_use]
+    pub(crate) const fn reads_in_row_order(&self) -> bool {
+        self.fallback.is_none() && self.reader.is_some()
     }
 
     /// Drops the reader, any fallback stream, and the anchored source,

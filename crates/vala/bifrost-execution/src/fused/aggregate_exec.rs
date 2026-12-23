@@ -53,7 +53,7 @@ use vortex::array::arrays::{
 use vortex::array::dtype::{DType, FieldPath, PType};
 use vortex::array::scalar::{DecimalValue, Scalar};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
-use vortex::encodings::fastlanes::{BitPacked, FoR, RLE};
+use vortex::encodings::fastlanes::is_preparable_packed_primitive;
 use vortex::expr::stats::{Precision as VortexPrecision, Stat};
 use vortex::layout::{LayoutReaderContext, LayoutRef};
 use vortex::mask::Mask;
@@ -63,8 +63,8 @@ use vortex_datafusion::{VortexAccessPlan, VortexScanBatch, VortexSource};
 use crate::diagnostics::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
 };
-use crate::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
-use crate::vortex_engine::vector::unwrap_shared;
+use crate::vortex_scan::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
+use crate::vortex_scan::vector::unwrap_shared;
 use crate::vortex_scan::{WorkerScanCursor, partitionable_file_rows};
 
 use super::aggregate::output::emit_scalar_batch;
@@ -144,6 +144,15 @@ impl FusedScalarAggregateExec {
     #[must_use]
     pub fn file_scan_config(&self) -> &FileScanConfig {
         &self.spec.file_scan_config
+    }
+
+    /// Returns the pushed predicate retained on the fused `VortexSource`, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn vortex_source_predicate(
+        &self,
+    ) -> Option<&Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+        self.spec.vortex_source.predicate()
     }
 
     /// Returns the underlying [`VortexSource`] for physical-plan cache
@@ -535,9 +544,7 @@ fn is_native_scalar_prim_encoding(array: &VortexArrayRef) -> bool {
     }
     cur.as_opt::<Primitive>().is_some()
         || cur.as_opt::<Constant>().is_some()
-        || cur.as_opt::<BitPacked>().is_some()
-        || cur.as_opt::<FoR>().is_some()
-        || cur.as_opt::<RLE>().is_some()
+        || is_preparable_packed_primitive(&cur)
 }
 
 /// Returns the integer [`PType`] if `dtype` is an integer primitive or
@@ -1167,6 +1174,16 @@ fn apply_file_stat_agg(
     Some(())
 }
 
+/// Logs a file-stats fast-path decline reason and returns `None`.
+fn decline_file_stats(reason: &'static str, col: Option<&str>) -> Option<ScalarAggAccumulator> {
+    tracing::debug!(
+        reason,
+        col = col.unwrap_or(""),
+        "FusedScalarAggregateExec file-stats fast path declined"
+    );
+    None
+}
+
 /// Attempts to answer all unfiltered aggregates in `spec.aggs` for one opened
 /// Vortex file purely from its footer `file_stats()` (zero segment I/O).
 ///
@@ -1186,8 +1203,12 @@ fn try_answer_unfiltered_from_file_stats(
     if row_count == 0 {
         return Some(acc);
     }
-    let file_stats = opened.file_stats()?;
-    let struct_fields = opened.footer().dtype().as_struct_fields_opt()?;
+    let Some(file_stats) = opened.file_stats() else {
+        return decline_file_stats("missing_file_stats", None);
+    };
+    let Some(struct_fields) = opened.footer().dtype().as_struct_fields_opt() else {
+        return decline_file_stats("non_struct_dtype", None);
+    };
     let sum_i128_fn = SumI128.bind(EmptyOptions);
 
     for (agg_idx, kind) in spec.aggs.iter().enumerate() {
@@ -1196,17 +1217,26 @@ fn try_answer_unfiltered_from_file_stats(
             acc.states_mut()[agg_idx] = ScalarAggState::Count(n);
             continue;
         }
-        let col_idx = kind.col_idx()?;
-        let col_name = col_names.get(col_idx)?;
-        let col_dtype = struct_fields.field(col_name)?;
-        let (col_stats, _) = file_stats.get_by_path(&FieldPath::from_name(col_name.as_str()))?;
+        let col_name = col_names.get(kind.col_idx()?)?;
+        let Some(col_dtype) = struct_fields.field(col_name) else {
+            return decline_file_stats("missing_col_dtype", Some(col_name));
+        };
+        let Some((col_stats, _)) = file_stats.get_by_path(&FieldPath::from_name(col_name.as_str()))
+        else {
+            return decline_file_stats("missing_col_stats", Some(col_name));
+        };
         let null_count: u64 = if col_dtype.is_nullable() {
-            scalar_to_u64(&exact_file_stat(col_stats, Stat::NullCount)?)?
+            let Some(nc) =
+                exact_file_stat(col_stats, Stat::NullCount).and_then(|s| scalar_to_u64(&s))
+            else {
+                return decline_file_stats("inexact_null_count", Some(col_name));
+            };
+            nc
         } else {
             0
         };
         let non_null = row_count.checked_sub(null_count)?;
-        apply_file_stat_agg(
+        if apply_file_stat_agg(
             kind,
             col_stats,
             non_null,
@@ -1214,7 +1244,11 @@ fn try_answer_unfiltered_from_file_stats(
             &mut acc,
             agg_idx,
             file_res,
-        )?;
+        )
+        .is_none()
+        {
+            return decline_file_stats("inexact_agg_stat", Some(col_name));
+        }
     }
     Some(acc)
 }
@@ -1470,6 +1504,12 @@ impl ZonedScalarSummarizer<'_> {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
         if file.range.is_some() || file.extensions.get::<VortexAccessPlan>().is_some() {
+            tracing::debug!(
+                path = %file.object_meta.location,
+                has_range = file.range.is_some(),
+                has_access_plan = file.extensions.get::<VortexAccessPlan>().is_some(),
+                "FusedScalarAggregateExec zoned summary declined: partial file range or access plan"
+            );
             return Ok(FileZonedOutcome::Fallback(group_idx, file));
         }
 

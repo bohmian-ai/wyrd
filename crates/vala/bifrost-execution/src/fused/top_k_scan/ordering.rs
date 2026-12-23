@@ -434,7 +434,7 @@ static ZONE_WALK_PLAN_DECISIONS: std::sync::LazyLock<std::sync::Mutex<Vec<ZoneWa
 /// Records one production scheduler [`plan_option_a_granule_order`] decision
 /// batch for test assertions.
 #[cfg(test)]
-fn record_zone_walk_plan_decision(
+pub(crate) fn record_zone_walk_plan_decision(
     leading_field_id: u32,
     leading_opts: SortOptions,
     decisions: Vec<ZoneWalkEligibility>,

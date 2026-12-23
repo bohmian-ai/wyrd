@@ -841,14 +841,14 @@ async fn assert_warm_worker_repeat_probes(
         EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 4, 1, pool, cancel.clone())
             .expect("worker");
     worker
-        .consume_vortex_chunk(struct_arr.clone(), warm_session, &mut ctx)
+        .consume_vortex_chunk(struct_arr.clone(), &mut ctx)
         .expect("cold");
 
     // Positive allocation control on the actual production worker hot-loop closure.
     let pos_scope = WorkerAllocScope::enter().await;
     pos_scope.arm_injected_worker_allocations(1);
     worker
-        .consume_vortex_chunk(struct_arr.clone(), warm_session, &mut ctx)
+        .consume_vortex_chunk(struct_arr.clone(), &mut ctx)
         .expect("positive alloc control");
     assert!(pos_scope.observed_spans() > 0);
     assert_eq!(pos_scope.observed_kernel_injections(), 1);
@@ -863,7 +863,7 @@ async fn assert_warm_worker_repeat_probes(
     let scope = WorkerAllocScope::enter().await;
     for _ in 0..4 {
         worker
-            .consume_vortex_chunk(struct_arr.clone(), warm_session, &mut ctx)
+            .consume_vortex_chunk(struct_arr.clone(), &mut ctx)
             .expect("warm");
     }
     assert!(

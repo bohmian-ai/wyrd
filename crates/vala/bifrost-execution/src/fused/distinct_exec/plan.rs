@@ -8,7 +8,6 @@ use arrow::datatypes::DataType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 use vortex::array::arrays::VarBinViewArray;
-use vortex::array::{ArrayRef as VortexArrayRef, VortexSessionExecute as _};
 
 use crate::engine::key::CodeRepresentative;
 use crate::engine::owner::{dense_pays, fill_threshold};
@@ -799,6 +798,7 @@ impl DistinctEngineLayout {
 
 /// Backing storage for one registered dictionary or raw byte part referenced
 /// by [`CodeRepresentative`] during output emission.
+#[derive(Clone)]
 pub(crate) enum TextPart {
     /// Retained flat dictionary values (zero ingest-time string decoding).
     FlatDict(RetainedFlatDict),
@@ -806,12 +806,6 @@ pub(crate) enum TextPart {
     DirectVarBinView(VarBinViewArray),
     /// Backed by cached hash-only front-coded restart-block entry decoding.
     FrontCoded(Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>),
-    /// Unexpanded front-coded or general Vortex dictionary `values` array;
-    /// decoded lazily ONLY for winning output codes.
-    LazyVortexDict {
-        values: VortexArrayRef,
-        session: vortex::session::VortexSession,
-    },
     /// Worker-local append-only byte arena for non-dictionary string/binary
     /// columns, tracking `(start, len)` offsets per entry.
     RawBytes {
@@ -825,8 +819,9 @@ impl TextPart {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Execution`] if `code` is out of bounds or
-    /// lazy dictionary decoding fails.
+    /// Returns [`DataFusionError::Execution`] if `code` is out of bounds and
+    /// [`DataFusionError::Internal`] for a front-coded part, which has no
+    /// decoded bytes to borrow.
     pub(crate) fn resolve_bytes(&self, code: u32) -> DataFusionResult<&[u8]> {
         let idx = usize::try_from(code)
             .map_err(|_| DataFusionError::Execution(format!("code {code} exceeds usize")))?;
@@ -853,9 +848,26 @@ impl TextPart {
                     DataFusionError::Execution("raw bytes slice out of bounds".to_owned())
                 })
             }
-            Self::FrontCoded(_) | Self::LazyVortexDict { .. } => Err(DataFusionError::Internal(
-                "lazy or front-coded Vortex dict requires owned resolution".to_owned(),
+            Self::FrontCoded(_) => Err(DataFusionError::Internal(
+                "front-coded dictionary requires owned resolution".to_owned(),
             )),
+        }
+    }
+
+    /// Returns the byte length of `code` without decoding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `code` is out of bounds, or
+    /// `NULL` in a front-coded part.
+    pub(crate) fn byte_len(&self, code: u32) -> DataFusionResult<usize> {
+        match self {
+            Self::FrontCoded(entry) => entry.byte_len(code as usize).ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "front-coded dictionary code {code} is null or out of bounds"
+                ))
+            }),
+            other => other.resolve_bytes(code).map(<[u8]>::len),
         }
     }
 
@@ -887,22 +899,6 @@ impl TextPart {
                         "front-coded dictionary code {code} is null or out of bounds"
                     )))
                 })
-            }
-            Self::LazyVortexDict { values, session } => {
-                let idx = usize::try_from(code).unwrap_or(usize::MAX);
-                if idx >= values.len() {
-                    return Err(DataFusionError::Execution(format!(
-                        "lazy dictionary code {code} out of bounds"
-                    )));
-                }
-                let mut ctx = session.create_execution_ctx();
-                let sliced = values
-                    .slice(idx..idx + 1)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let vbv = sliced
-                    .execute::<VarBinViewArray>(&mut ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                f(varbinview_bytes_at(&vbv, 0))
             }
             other => {
                 let bytes = other.resolve_bytes(code)?;
@@ -1037,17 +1033,13 @@ impl WorkerTextRegistry {
     }
 }
 
-/// Resolves a [`CodeRepresentative`] word across all workers' part tables.
+/// Finds the part and code `rep_word` names across all workers' part tables.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::Execution`] if `word == MINCODE_NONE` or the
-/// referenced worker/part/code is out of bounds.
-pub(crate) fn with_resolved_rep_bytes<R>(
-    worker_parts: &[Vec<TextPart>],
-    rep_word: u64,
-    f: impl FnOnce(&[u8]) -> DataFusionResult<R>,
-) -> DataFusionResult<R> {
+/// Returns [`DataFusionError::Execution`] if `rep_word == MINCODE_NONE` or the
+/// referenced worker or part is out of bounds.
+fn rep_part(worker_parts: &[Vec<TextPart>], rep_word: u64) -> DataFusionResult<(&TextPart, u32)> {
     if rep_word == MINCODE_NONE {
         return Err(DataFusionError::Execution(
             "cannot resolve MINCODE_NONE representative".to_owned(),
@@ -1064,7 +1056,36 @@ pub(crate) fn with_resolved_rep_bytes<R>(
                 "representative part ({worker_idx}, {local_idx}) out of bounds"
             ))
         })?;
-    part.with_resolved_bytes(rep.code(), f)
+    Ok((part, rep.code()))
+}
+
+/// Resolves a [`CodeRepresentative`] word across all workers' part tables.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `rep_word == MINCODE_NONE` or the
+/// referenced worker/part/code is out of bounds.
+pub(crate) fn with_resolved_rep_bytes<R>(
+    worker_parts: &[Vec<TextPart>],
+    rep_word: u64,
+    f: impl FnOnce(&[u8]) -> DataFusionResult<R>,
+) -> DataFusionResult<R> {
+    let (part, code) = rep_part(worker_parts, rep_word)?;
+    part.with_resolved_bytes(code, f)
+}
+
+/// Returns the byte length `rep_word` resolves to without decoding it, so
+/// output can be sized and charged before anything is read.
+///
+/// # Errors
+///
+/// As [`with_resolved_rep_bytes`].
+pub(crate) fn resolved_rep_byte_len(
+    worker_parts: &[Vec<TextPart>],
+    rep_word: u64,
+) -> DataFusionResult<usize> {
+    let (part, code) = rep_part(worker_parts, rep_word)?;
+    part.byte_len(code)
 }
 
 /// Builds the canonical [`PreparedDictOptions`] using process-seeded

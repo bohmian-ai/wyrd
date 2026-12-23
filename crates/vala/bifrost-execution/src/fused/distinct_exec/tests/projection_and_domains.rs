@@ -210,7 +210,6 @@ async fn run_arrow_fallback_once(
     ]));
     let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
     let cancel = CancellationToken::new();
-    let session = ctx.session().clone();
     let res = (|| async {
         let mut worker = EngineIngestWorker::try_new(
             Arc::clone(&layout),
@@ -221,7 +220,7 @@ async fn run_arrow_fallback_once(
             &pool,
             cancel.clone(),
         )?;
-        worker.consume_vortex_chunk(struct_arr, &session, ctx)?;
+        worker.consume_vortex_chunk(struct_arr, ctx)?;
         let span_count = worker.generic_decode_spans;
         let wres = worker.finish()?;
         let (out, out_res) =
@@ -444,7 +443,7 @@ async fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with
         .await
         .expect("ingest slice1 full dict");
     worker
-        .consume_vortex_chunk(build_q05_unreferenced_slice(), &vx_session, &mut ctx)
+        .consume_vortex_chunk(build_q05_unreferenced_slice(), &mut ctx)
         .expect("consume slice2");
     worker
         .ingest_full_dict_domain_values(&arr1, 400, false, &mut ctx)
@@ -529,6 +528,7 @@ fn flat_layout_strategy(session: &VortexSession) -> Arc<dyn vortex::layout::Layo
             max_ndv_ratio: Some(0.0),
             max_rows: Some(0),
             sort_values: false,
+            ..Default::default()
         })
         .build()
 }
@@ -558,6 +558,7 @@ fn dict_layout_strategy(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(max_rows),
             sort_values,
+            ..Default::default()
         })
         .build()
 }

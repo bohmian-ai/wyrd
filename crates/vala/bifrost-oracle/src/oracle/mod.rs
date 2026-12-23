@@ -68,6 +68,7 @@ pub mod dispatcher;
 #[cfg(test)]
 mod distinct_riders_tests;
 pub(crate) mod exec;
+pub use bifrost_execution::aggregate_exec;
 #[cfg(feature = "test-support")]
 pub use bifrost_execution::fused;
 #[cfg(not(feature = "test-support"))]
@@ -115,7 +116,9 @@ pub use profile::{
 fn find_vortex_dict_layout(
     layout: &vortex::layout::LayoutRef,
 ) -> Result<Option<vortex::layout::LayoutRef>, String> {
-    if layout.is::<vortex::layout::layouts::dict::Dict>() {
+    if layout.is::<vortex::layout::layouts::dict::Dict>()
+        || layout.is::<vortex::layout::layouts::dict::IndexedDict>()
+    {
         return Ok(Some(layout.clone()));
     }
     for child in layout.children().map_err(|e| e.to_string())? {
@@ -242,7 +245,7 @@ pub async fn inspect_persisted_vortex_dict_values(
     use vortex::buffer::ByteBuffer;
     use vortex::dtype::{DType, PType};
     use vortex::file::OpenOptionsSessionExt as _;
-    use vortex::layout::layouts::dict::Dict;
+    use vortex::layout::layouts::dict::{Dict, IndexedDict};
 
     let opened = vortex_scan::oracle_vortex_session()
         .open_options()
@@ -267,12 +270,18 @@ pub async fn inspect_persisted_vortex_dict_values(
         .map_err(|e| format!("read root layout children: {e}"))?;
     let dict_layout = find_vortex_dict_layout(&root_children[col_idx])?
         .ok_or_else(|| format!("column {col_name:?} was not persisted as a DictLayout"))?;
-    let dict = dict_layout.as_::<Dict>();
-    if !dict.is_sorted() || !dict.is_front_coded() {
+    let (is_sorted, is_front_coded) = if let Some(d) = dict_layout.as_opt::<Dict>() {
+        (d.is_sorted(), d.is_front_coded())
+    } else if let Some(d) = dict_layout.as_opt::<IndexedDict>() {
+        (d.is_sorted(), d.is_front_coded())
+    } else {
         return Err(format!(
-            "column {col_name:?} DictLayout must be sorted and front-coded (sorted={}, front_coded={})",
-            dict.is_sorted(),
-            dict.is_front_coded()
+            "column {col_name:?} DictLayout must be Dict or IndexedDict"
+        ));
+    };
+    if !is_sorted || !is_front_coded {
+        return Err(format!(
+            "column {col_name:?} DictLayout must be sorted and front-coded (sorted={is_sorted}, front_coded={is_front_coded})"
         ));
     }
     let dict_children = dict_layout
@@ -328,19 +337,9 @@ pub mod telemetry;
 #[cfg(test)]
 mod two_pass_topk_tests;
 #[cfg(feature = "test-support")]
-pub use bifrost_execution::vortex_engine;
-#[cfg(not(feature = "test-support"))]
-pub(crate) use bifrost_execution::vortex_engine;
-#[cfg(feature = "test-support")]
 pub use bifrost_execution::vortex_scan;
 #[cfg(not(feature = "test-support"))]
 pub(crate) use bifrost_execution::vortex_scan;
-pub use vortex_scan::{
-    ADAPTIVE_FRAME_ROWS, ADAPTIVE_GRANULE_ROWS, AdaptiveGranuleMode, AdaptiveGranuleSnapshot,
-    AdaptiveLaneReport, CrossPartGatherResult, CrossPartGatherStats, CrossPartPositionalGatherer,
-    GatherPartColumn, LiveScanBatchStream, LiveScanRangeOpener, PositionalGatherError,
-    PreparedDecodeLane, ScanLifecycleCounters,
-};
 
 use telemetry::{
     OracleAdmissionOutcome, OracleAdmissionReason, OracleCancellationReason, query_class_label,

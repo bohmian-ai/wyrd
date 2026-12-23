@@ -387,17 +387,17 @@ stop effects and use reserved space for a bounded failure. Charge decoder,
 directory, live and duplicate buffers to the shared memory governor.
 Temporary pressure defers work. These limits do not expire retained evidence.
 
-A physical overflow from duplicate frames or siblings defers recovery.
-Pause affected claims and writers, drain outstanding IO and pin a complete
-cut. Validate the selected chain backwards in bounded pages. Recheck its
-identity, version and pair before publishing any repair. Use the published
-terminal anchor after retirement. Keep cancellation available and abort on
-a changed or missing anchor. Remove only proven duplicates or unreachable
-siblings in the validated prefix. Preserve independent facts, later writes
-and referenced inputs. Retry under the original deadline.
+Recover from the committed revision and digest. Read the selected history
+backwards, retaining one copy of each selected frame. Discard other
+branches from working memory. Charge actual buffers while held. Verify
+the complete chain through the original input before resuming. A partial
+or resource-limited read defers recovery under the original deadline.
+Keep cancellation available. Never skip a selected fact to make a read fit.
 
-Normally reconcile unreachable branches only after terminal proof and safe
-handoff. Sweep settled queue rows in bounded tenant pages after publication.
+Recovery requires no storage rewrite. Duplicate and abandoned records
+may remain indefinitely. [Bifrost retention](../bifrost-design.md#durability-and-visibility)
+still protects evidence, receipts and WAL handoff. Sweep settled queue
+rows in bounded tenant pages only after terminal publication.
 Recheck lease, dispatch, schedule, group selection and previous verdict,
 latest binding, approval, PR and retry dependencies transactionally. Pin
 indefinite keyed admissions while they are the sole proof. Measure pins and

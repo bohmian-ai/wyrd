@@ -1,0 +1,33 @@
+# Domain review · acceptance mode
+
+**ACCEPTANCE_FIX_REQUIRED** for the planned steps below, pending independent validation. These are planning and evidence gaps under approved revision 4. They do not assert defects in an implemented candidate.
+
+Reviewed Wyrd WORKING_TREE at `d7d81b501930508cdf38680e3ef962417d508d2a`, binary diff SHA-256 `3eba8286de8b29fcc62e4a685169a3a9f54d0a3ffa6646c8bfd709faff198a29`, untracked manifest `7a90a130dcd262c1a7d3079f65dbcd18bb2357df5cda69e6954cc11b359036af` excluding this review directory. Both matched locally. Paths starting with TASK refer to this packet's tasks. Rust paths below use the owning crate root.
+
+## D1 · EVIDENCE_GAP · Logical grant identity and parent checks
+
+VE-17, VE-24, architecture/bifrost-design.md:519–528,2568–2604 and architecture/wyrd-security-posture.md:320–331 require separate projection rights plus current parent visibility. TASK-007:112–157,171–181 gives each principal one source grant and requests positive rows. TASK-008:137–141 removes the four registrations. TASK-010:43–47,69–80 requires equivalent grants after migration. None specifies how those four independently grantable identities survive registration removal or how a fresh tenant obtains them.
+
+In vala-bifrost-redux/src/oracle/planner.rs:947–978 the catalog cut supplies registered table UIDs before admission. oracle/mod.rs:4679–4717 accepts any verification source for an execution reader, while restrict_verification_rows at 4770 checks the parent separately. The current control at 6940–6997 expressly admits a family reader with no source grant. A table grant alone has no visible Card rows. Adding the parent grant to obtain positives also activates the namespace-wide shortcut. Mapping source identities directly to the two physical UIDs loses the requested separation. The old binary cannot establish four distinct positive/negative visibility baselines using the proposed actors.
+
+Settle the tenant-scoped logical UID binding for fresh and upgraded tenants, where it is resolved before materializing the physical cut, and how it reaches peer permission checks. Distinguish fixed SYSTEM reads from public projections and preserve unrelated managed sources. Explicitly supersede the old verification admission assertion. Give each positive actor the same exact or family parent grant plus one distinct source right. Test parent alone, source alone, wrong parent, uncovered join, and raw access even with broad grants. Check the four logical identities independently before and after removal and on fresh installation. Compare legacy stored grants and authorized content separately from newly required denials.
+
+## D2 · EVIDENCE_GAP · Retained query profiles
+
+VE-17 and architecture/bifrost-design.md:1882–1905 plus architecture/wyrd-security-posture.md:1120–1125 require retaining the permissions a profiled execution relied on and checking them on reopen. TASK-007:139–157,171–181 stops at the query and peer plan. The adjacent call in oracle/planner.rs:974 records sources. oracle/profile.rs:280–316 records only execution scopes for a managed parent reader and skips the source grant. wyrd-server/src/query/service.rs:342–371 checks exactly that recorded list.
+
+A creator with output and parent rights can profile the query, lose only output rights, and retain the parent. The proposed result and denial checks can all pass while reopening still succeeds. Recording physical source UIDs instead would deny even the entitled projection reader. Carry both logical and parent requirements to record_sources. Extend wyrd-testing/tests/bifrost/oracle/profile.rs:208–352 with the projected query, assert the recorded scopes and successful reopen without raw grants, then revoke each required permission separately and expect WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN.
+
+## D3 · EVIDENCE_GAP · Refused input from selection through evaluation and cleanup
+
+VE-18, VE-23, architecture/wyrd-design.md:2558–2579 and architecture/operations/reliability-and-recovery.md:379–384 preserve cumulative sources even before a group first selects them. TASK-008:26–39,61–75 checks refused membership and public absence. TASK-009:72–77 permits considering refusal and no retained selection, and 120–137 measures retained reads after sweeps. No case takes a refused, still eligible input through a sweep before the first selector exists, then resolves its actual value.
+
+wyrd-server/src/verification/groups.rs:502–529 reads identities only. runner.rs:1130–1146 separately resolves evidence through inputs.rs:534–546,563–609,769–777, which still reads execution_inputs for selected IDs, including nested groups. Using the public activation-filtered projection there loses a refused source even when membership is right. Treating absence of a past selector as proof of disposability also loses the next cumulative selection.
+
+Carry the fixed authorized source read through InputResolver::slots and its recursive evidence resolution. Explicitly exclude cumulatively eligible inputs from orphan reclamation even when no selector yet references them. In the planned group and sweep cases stage a unique supplied value, refuse activation, sweep after handoff before first selection, then make the group due and claim it. Use pg_verification_groups.rs:419–459,684–707 to assert the ordered value and null outcome. Repeat on later activity, check public absence and no refused execution, and preserve that source in the offline conversion fixture.
+
+## Other scoped coverage and limits
+
+- TASK-002/003 and VE-02/03/13/14 cover receipt binding, no-input reservation races, tenant-scoped admission, the rename, forced RLS, ACLs and routine preservation. B1 checks registry names only. Q1 checks length and pointer continuity, with the named-row correction and actual digest comparison assigned in TASK-003:75–82,95–106. Neither probe proves grant isolation.
+- TASK-007:26–93 covers live versus retained anchors, revocation, sensitive rights and two same-content File identities through inspection.rs:959–1012 and hosted/publications.rs:387 onward. TASK-008:87–132 distinguishes recorded and invisible GitHub delivery, cancellation and reservation identity against components/github/delivery.rs:299–363,496–557. TASK-009:153–174 carries relevant retry, PR and tenant pins through deletion. TASK-010 separates expansion and enforcement with a direct-only population and interruption controls.
+- Reviewed the supplied diff and planned harnesses under changes/spec-driven-development.md:386–420,506–532 and TESTING.md:102–111. The coordinating reviewer runs the supplied controls. No future journey, production result or historical TDD sequence is claimed here.

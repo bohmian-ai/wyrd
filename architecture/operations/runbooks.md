@@ -162,8 +162,11 @@ are not keeping up with admission.
    returns toward zero. Scribe's batch-id fence absorbs retries after a
    lost acknowledgement while the receipt is retained. After receipt
    removal a retry can leave physical duplicates. Verification readers
-   count the same logical fact once. If duplicates exceed the read limit,
-   follow [bounded repair](reliability-and-recovery.md#verification-execution-state-and-recovery).
+   count each selected fact once. If a read hits a resource limit, check
+   Oracle scan volume, sort pressure and available memory. Preserve the
+   selected pointer and retry the [complete read](reliability-and-recovery.md#verification-execution-state-and-recovery)
+   within existing limits. Escalate persistent pressure. Do not delete
+   history, reset progress or force compaction to resume a run.
 3. A terminal rejection is logged, counted in
    `outbox_events_lost_total{outbox="scribe",reason="rejected"}`, and consumed.
    Writes shed at the outbox's `scribe.outbox_capacity` or

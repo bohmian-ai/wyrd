@@ -605,10 +605,10 @@ typed columns:
     to its root before dispatch. Missing selected data means unavailable.
     Never infer a current writer, fresh execution or complete history from
     SQL success, receipt presence, expiry or physical recency. Unselected
-    branches remain private even across WAL replay. Retain selected records,
-    delivery facts, evidence and referenced inputs during compaction. Follow
-    [recovery and retirement](operations/reliability-and-recovery.md#verification-execution-state-and-recovery)
-    when reconciling duplicates or unreachable branches.
+    branches remain private even across WAL replay. Readers follow the selected
+    chain and collapse exact repeats without waiting for compaction. Duplicates
+    and abandoned records may remain indefinitely. Preserve selected history,
+    delivery facts, evidence and referenced inputs across compaction and [queue retirement](operations/reliability-and-recovery.md#verification-execution-state-and-recovery).
   - External File completion, exact path/digest/length validation, inventory
     acknowledgement and existing storage/session retention remain unchanged.
     Server-produced publication files keep validation and exact descriptors; their

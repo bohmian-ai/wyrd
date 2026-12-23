@@ -2,7 +2,7 @@
 
 Status: finalized
 
-**PR 1 establishes the delivery baseline.** Land the carried-over Wyrd skills, including `wyrd-deliver`, repository instructions, contributor and testing guidance, development workflow, initiative records, retired plan and CI recovery design together. Review them as one coherent process against [merged main](design.md#recovery-baseline). No CI implementation belongs in this PR. The [one-time recovery exception](design.md#temporary-ci-recovery-policy) allows demonstrated pre-existing CI failures after independent review. It does not extend to later skills or process changes.
+**[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification. The one-time CI exception for this PR expired at merge.
 
 **[CI recovery](../../active/ci-recovery/design/notes.md) is the next change.** Its design is exploring. PR 2 restores [locked startup](../../active/ci-recovery/design/notes.md#locked-startup) from the merged baseline. Subsequent recovery PRs use the same packet until normal PR and nightly verification are trustworthy.
 

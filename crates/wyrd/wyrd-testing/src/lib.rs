@@ -2,22 +2,24 @@
 
 pub mod bifrost;
 pub mod gateway_capture;
+pub mod gateway_harness;
 /// A loopback GitHub for GitHub App connection journeys.
 pub mod github;
 pub mod human_login;
 pub mod interleaving;
 pub mod keys;
-pub mod kms;
 pub mod listener_stall;
-pub mod logs;
 pub mod oidc_fixture;
 pub mod principal;
+pub mod request_gate;
 pub mod server;
-pub mod statements;
+pub mod server_journeys;
 pub mod time;
 pub mod verification;
 
+#[cfg(feature = "bench")]
 pub use wyrd_capacity::{capacity, experiment, profile, release_server};
+pub use wyrd_dev_fixtures::{kms, logs, metrics, statements};
 
 pub use oidc_fixture::{
     DiscoveryFixture, KeycloakAdmin, LoginResult, OidcIssuerFixture, provider_sign_in,
@@ -25,7 +27,7 @@ pub use oidc_fixture::{
 pub use principal::Bootstrap;
 pub use server::{
     OracleRuntimeInspection, WyrdTestServer, WyrdTestServerBuilder, WyrdTestServerError,
-    reserve_loopback_addr, server_postgres_from_fixture,
+    built_wyrd_server_bin, reserve_loopback_addr, server_postgres_from_fixture,
 };
 pub use statements::StatementCapture;
 pub use time::ClockHandle;

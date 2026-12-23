@@ -20,25 +20,24 @@ ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
 allocator-api2 = { version = "0.2" }
 arrayvec = { version = "0.7" }
-arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "prettyprint"] }
-arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi"] }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
+arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["pool"] }
 arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["prettyprint"] }
-arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi"] }
+arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi", "pool"] }
 arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["lz4", "zstd"] }
 arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["canonical_extension_types", "ffi"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "0.45", default-features = false, features = ["prebuilt-nasm"] }
-axum = { version = "0.8" }
+axum = { version = "0.8", features = ["multipart"] }
 axum-core = { version = "0.5", default-features = false, features = ["tracing"] }
-base64-2b5c6dc72f624058 = { package = "base64", version = "0.23" }
-base64-3c51e837cfc5589a = { package = "base64", version = "0.22" }
+base64 = { version = "0.23" }
 bigdecimal = { version = "0.4", features = ["serde"] }
 bit-set = { version = "0.8" }
 bit-vec = { version = "0.8" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bohmian-code-review-pipeline = { git = "https://github.com/bohmian-ai/bohmian-code-review", rev = "9046d1035538df8dfb661f826b102316ee6d0b4e", default-features = false, features = ["testing"] }
 bytemuck = { version = "1", default-features = false, features = ["derive", "extern_crate_alloc", "min_const_generics"] }
-byteorder = { version = "1" }
 bytes = { version = "1" }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -49,23 +48,22 @@ crossbeam-epoch = { version = "0.9" }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
 dashmap = { version = "6", default-features = false, features = ["raw-api"] }
-datafusion = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", features = ["variant"] }
-datafusion-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
-datafusion-datasource = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", features = ["proto"] }
-datafusion-datasource-arrow = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["compression", "proto"] }
-datafusion-datasource-csv = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
-datafusion-datasource-json = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
-datafusion-datasource-parquet = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
-datafusion-execution = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4" }
-datafusion-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", features = ["proto", "recursive_protection"] }
-datafusion-functions-nested = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4" }
-datafusion-functions-table = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
-datafusion-physical-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto", "recursive_protection"] }
-datafusion-physical-expr-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", features = ["proto"] }
-datafusion-physical-plan = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
+datafusion = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["variant"] }
+datafusion-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
+datafusion-datasource = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
+datafusion-datasource-arrow = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["compression", "proto"] }
+datafusion-datasource-csv = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-datasource-json = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-datasource-parquet = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-execution = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto", "recursive_protection"] }
+datafusion-functions-nested = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-table = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-physical-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto", "recursive_protection"] }
+datafusion-physical-expr-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
+datafusion-physical-plan = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
-either = { version = "1", features = ["serde", "use_std"] }
 fastrand = { version = "2" }
 flatbuffers = { version = "25" }
 flate2 = { version = "1", features = ["zlib-rs"] }
@@ -143,8 +141,7 @@ semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "float_roundtrip", "preserve_order", "raw_value"] }
-sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
-sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11" }
+sha2 = { version = "0.10", features = ["oid"] }
 signature = { version = "2", default-features = false, features = ["digest", "rand_core", "std"] }
 simd-adler32 = { version = "0.3" }
 simdutf8 = { version = "0.1" }
@@ -152,20 +149,17 @@ sketches-ddsketch = { version = "0.3", default-features = false, features = ["us
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-sqlx = { version = "0.9", default-features = false, features = ["any", "chrono", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid"] }
-sqlx-core = { version = "0.9", features = ["_rt-tokio", "_tls-rustls-aws-lc-rs", "any", "chrono", "json", "migrate", "offline", "uuid"] }
-sqlx-postgres = { version = "0.9", default-features = false, features = ["any", "chrono", "migrate", "offline", "uuid"] }
+spin = { version = "0.9", default-features = false, features = ["once", "spin_mutex"] }
 stable_deref_trait = { version = "1", default-features = false, features = ["alloc"] }
 strum = { version = "0.27", features = ["derive", "phf"] }
 subtle = { version = "2" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 sysinfo = { version = "0.39", default-features = false, features = ["network", "system"] }
 temp-env = { version = "0.3", features = ["async_closure"] }
-thiserror = { version = "2" }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
-tokio-stream = { version = "0.1", features = ["fs", "net", "sync"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 toml_edit = { version = "0.22", features = ["serde"] }
 tonic = { version = "0.14", features = ["tls-aws-lc", "tls-native-roots"] }
@@ -191,25 +185,24 @@ ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
 allocator-api2 = { version = "0.2" }
 arrayvec = { version = "0.7" }
-arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "prettyprint"] }
-arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi"] }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
+arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["pool"] }
 arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["prettyprint"] }
-arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi"] }
+arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi", "pool"] }
 arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["lz4", "zstd"] }
 arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["canonical_extension_types", "ffi"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "0.45", default-features = false, features = ["prebuilt-nasm"] }
-axum = { version = "0.8" }
+axum = { version = "0.8", features = ["multipart"] }
 axum-core = { version = "0.5", default-features = false, features = ["tracing"] }
-base64-2b5c6dc72f624058 = { package = "base64", version = "0.23" }
-base64-3c51e837cfc5589a = { package = "base64", version = "0.22" }
+base64 = { version = "0.23" }
 bigdecimal = { version = "0.4", features = ["serde"] }
 bit-set = { version = "0.8" }
 bit-vec = { version = "0.8" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bohmian-code-review-pipeline = { git = "https://github.com/bohmian-ai/bohmian-code-review", rev = "9046d1035538df8dfb661f826b102316ee6d0b4e", default-features = false, features = ["testing"] }
 bytemuck = { version = "1", default-features = false, features = ["derive", "extern_crate_alloc", "min_const_generics"] }
-byteorder = { version = "1" }
 bytes = { version = "1" }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -221,23 +214,22 @@ crossbeam-epoch = { version = "0.9" }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
 dashmap = { version = "6", default-features = false, features = ["raw-api"] }
-datafusion = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", features = ["variant"] }
-datafusion-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
-datafusion-datasource = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", features = ["proto"] }
-datafusion-datasource-arrow = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["compression", "proto"] }
-datafusion-datasource-csv = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
-datafusion-datasource-json = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
-datafusion-datasource-parquet = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
-datafusion-execution = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4" }
-datafusion-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", features = ["proto", "recursive_protection"] }
-datafusion-functions-nested = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4" }
-datafusion-functions-table = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
-datafusion-physical-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto", "recursive_protection"] }
-datafusion-physical-expr-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", features = ["proto"] }
-datafusion-physical-plan = { git = "https://github.com/bohmian-ai/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4", default-features = false, features = ["proto"] }
+datafusion = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["variant"] }
+datafusion-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
+datafusion-datasource = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
+datafusion-datasource-arrow = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["compression", "proto"] }
+datafusion-datasource-csv = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-datasource-json = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-datasource-parquet = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-execution = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto", "recursive_protection"] }
+datafusion-functions-nested = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-table = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-physical-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto", "recursive_protection"] }
+datafusion-physical-expr-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
+datafusion-physical-plan = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
-either = { version = "1", features = ["serde", "use_std"] }
 fastrand = { version = "2" }
 flatbuffers = { version = "25" }
 flate2 = { version = "1", features = ["zlib-rs"] }
@@ -316,8 +308,7 @@ semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "float_roundtrip", "preserve_order", "raw_value"] }
-sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", features = ["oid"] }
-sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11" }
+sha2 = { version = "0.10", features = ["oid"] }
 signature = { version = "2", default-features = false, features = ["digest", "rand_core", "std"] }
 simd-adler32 = { version = "0.3" }
 simdutf8 = { version = "0.1" }
@@ -325,9 +316,7 @@ sketches-ddsketch = { version = "0.3", default-features = false, features = ["us
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-sqlx = { version = "0.9", default-features = false, features = ["any", "chrono", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid"] }
-sqlx-core = { version = "0.9", features = ["_rt-tokio", "_tls-rustls-aws-lc-rs", "any", "chrono", "json", "migrate", "offline", "uuid"] }
-sqlx-postgres = { version = "0.9", default-features = false, features = ["any", "chrono", "migrate", "offline", "uuid"] }
+spin = { version = "0.9", default-features = false, features = ["once", "spin_mutex"] }
 stable_deref_trait = { version = "1", default-features = false, features = ["alloc"] }
 strum = { version = "0.27", features = ["derive", "phf"] }
 subtle = { version = "2" }
@@ -336,11 +325,10 @@ syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-trai
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 sysinfo = { version = "0.39", default-features = false, features = ["network", "system"] }
 temp-env = { version = "0.3", features = ["async_closure"] }
-thiserror = { version = "2" }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
-tokio-stream = { version = "0.1", features = ["fs", "net", "sync"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 toml_edit = { version = "0.22", features = ["serde"] }
 tonic = { version = "0.14", features = ["tls-aws-lc", "tls-native-roots"] }

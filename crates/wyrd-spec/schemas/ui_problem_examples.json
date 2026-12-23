@@ -126,7 +126,7 @@
       },
       "variant": "expiration_not_supported"
     },
-    "remediation": "List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy.",
+    "remediation": "List expirable tables with GET /v1/tenants/{tenantKey}/bifrost/expiration; this table is retained and accepts no policy.",
     "status": 400,
     "title": "Table does not support expiration",
     "type": "https://wyrd.dev/problems/WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED"

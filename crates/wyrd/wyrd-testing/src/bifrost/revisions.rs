@@ -11,8 +11,8 @@ use std::sync::Arc;
 use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use vala_bifrost_redux::catalog::{TableAlteration, TableRef, TenantTableBinding};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::catalog::{TableAlteration, TableRef, TenantTableBinding};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     BifrostTableDescription, ColumnRename, PartitionFieldWire, PartitionTransformWire,
@@ -55,7 +55,7 @@ pub async fn register_composite_table(
     name: &str,
 ) -> String {
     server
-        .create_bifrost_table_for_test(vala_bifrost_redux::catalog::CreateTableRequest {
+        .create_bifrost_table_for_test(bifrost_oracle::catalog::CreateTableRequest {
             table: TableRef::new(BifrostNamespace::Datasets, name),
             user_fields: composite_schema()
                 .fields()

@@ -1,0 +1,27 @@
+.rHero,.rTitle,.rMeta,.rMeta span,.rHead,.rChartTitle,.rCard,.rAxis,.rBlank,.rHero .eState{display:flex;align-items:center;gap:10px}
+.rTrail .toCards:hover{text-decoration:underline}.rHero{padding:15px var(--inset);justify-content:space-between;flex-wrap:wrap;border-bottom:1px solid var(--edge)}.rTitle{gap:15px}
+.rTitle select{font:600 19px Inter,sans-serif;letter-spacing:-.55px;background:var(--bg);color:var(--fg);border:0;cursor:pointer;max-width:100%;padding-right:4px;field-sizing:content}
+.rHero .eState{gap:5px;font-size:13px}.rMeta{gap:18px;flex-wrap:wrap;color:var(--muted);font-size:12px}.rMeta span{gap:6px}.rMeta b{color:var(--fg);font-weight:500}.rMeta .btn{height:28px;font-size:12px}
+.rPage{padding:18px var(--inset) 25px;container-type:inline-size;font-size:13px}
+.rPage section{min-width:0}.rHead{height:32px;margin-bottom:8px}.rHead h2{font-weight:600;font-size:15px;letter-spacing:-.025em}.rLink{color:var(--accent);gap:2px;font-size:12px;font-weight:500;padding:4px}
+.rCharts,.rTables,.rInfo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
+.rInfo{grid-template-columns:.9fr 1fr 1.1fr;gap:24px;margin-top:18px}.rTables{gap:24px;margin-bottom:18px}.rTables section+section{margin-top:18px}
+.rChart{border:1px solid var(--edge);border-radius:8px;padding:12px 15px 13px;--series:var(--accent)}
+.rChart.tone-1{--series:#268471}.rChart.tone-2{--series:#546bbc}.rChart.tone-3{--series:#c06a27}.dark .tone-1{--series:#62c5af}.dark .tone-2{--series:#92aafa}.dark .tone-3{--series:#ef9e58}
+.rChartTitle{gap:8px}.rChartTitle i{height:9px;width:9px;background:var(--series);border-radius:3px}.rChartTitle strong{font-size:17px;font-weight:600;font-variant-numeric:tabular-nums}.rChartTitle small{color:var(--muted);font-size:11px}
+.rPlot{position:relative;margin:15px 6px 21px 33px;color:var(--series)}
+.rPlot svg{display:block;position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.rGrid{position:absolute;width:100%;border-top:1px solid var(--edge)}.rGrid span,.rAxis{font:11px var(--font-mono);color:var(--muted)}.rGrid span{position:absolute;right:calc(100% + 7px);top:-8px}.rAxis{position:absolute;top:calc(100% + 8px);justify-content:space-between;width:100%}
+.rPoint{position:absolute;width:9px;height:9px;border-radius:50%;transform:translate(-50%,-50%)}.rPoint.end,.rPoint:hover{background:currentColor;border:1.5px solid var(--bg)}
+.rPage dl,.rPage table{margin:0;width:100%;border-spacing:0;border-top:1px solid var(--edge)}
+.rPage dl>div,.rCard,.rPage tr{min-height:36px;border-bottom:1px solid var(--edge);font-size:12px}
+.rPage dl>div{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:7px 0}.rPage dt,.rCard span,.rCard svg,.rCard code{color:var(--muted)}.rPage dd{margin:0;font:12px var(--font-mono)}
+.rCard{gap:8px}.rCard span{width:40px}.rCard strong{font-weight:500;font-size:13px}
+.rPage :is(td,th){text-align:right;font-size:12px;height:34px;border-bottom:1px solid var(--edge);padding:0 9px}.rPage th{background:var(--sub);font-weight:500;color:var(--muted)}.rPage td{font-family:var(--font-mono)}.rPage :is(td,th):first-child{text-align:left}
+.rBlank{padding:22px 16px;border:1px solid var(--edge);border-radius:8px;background:var(--sub);gap:13px}.rBlank p,.rBlank svg{color:var(--muted)}.rBlank p{margin-top:4px}
+@container(max-width:900px){.rInfo{grid-template-columns:1fr 1fr}.rInfo section:last-child{grid-column:1/-1}}
+@container(max-width:675px){.rCharts,.rInfo,.rTables{grid-template-columns:1fr;gap:12px}}
+@media(max-width:800px){.rTrail .toCards:first-of-type,.rTrail .toCards:first-of-type+svg{display:none}.rHero{padding:10px 14px}.rMeta{gap:5px 12px}.rMeta span:first-child{display:none}.rMeta span{font-size:11px}.detailStudy .tabBar{overflow-x:auto;flex-wrap:nowrap;height:39px}.detailStudy .cardTabs{flex-wrap:nowrap;gap:16px;min-width:max-content}.rPage{padding:10px 14px}.rTrail .btn{font-size:0;gap:0}.rHero .rTitle{gap:9px}.rTitle select{font-size:16px}}
+@media(max-width:610px){#study .choice{font-size:11px;padding:4px;letter-spacing:-.04em}#study{gap:2px;padding-inline:4px}#study .choice:last-child{font-size:0;gap:0}}
+.detailStudy .reading>.rPage{padding-inline:var(--inset)}
+@media(max-width:800px){.detailStudy .reading>.rPage{padding-inline:14px}}

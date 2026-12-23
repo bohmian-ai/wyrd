@@ -857,7 +857,7 @@ async fn insert_dispatches(
 pub enum ExecutionOrigin {
     /// A due cron occurrence of a scheduled binding.
     Schedule,
-    /// A caller's `POST /v1/verification/enqueue` submission.
+    /// A caller's `POST /v1/tenants/{tenantKey}/verification/enqueue` submission.
     Manual,
     /// A `group_end` binding's judgment of one pinned group snapshot.
     Group,
@@ -3405,9 +3405,12 @@ impl VerifierExecutionQueue {
                 .bind(execution_id.as_uuid())
                 .fetch_all(&mut **conn.transaction())
                 .await?;
+            let verifier_uid = stored(CardUid::from_uuid(row.verifier_card_uid))?;
             Ok(Some(ExecutionStatus {
                 state: VerificationExecutionState {
                     execution_id: stored(ExecutionId::new(row.execution_id))?,
+                    result_id: None,
+                    verifier_card_uid: Some(verifier_uid.clone()),
                     status: stored(row.status.parse())?,
                     error: row.error.map(|Json(error)| error),
                     result: None,
@@ -3434,7 +3437,7 @@ impl VerifierExecutionQueue {
                     PrincipalId::new(row.sub_principal_id),
                     PrincipalId::new(row.act_principal_id),
                 ),
-                verifier_card_uid: stored(CardUid::from_uuid(row.verifier_card_uid))?,
+                verifier_card_uid: verifier_uid,
                 card_uid: stored(CardUid::from_uuid(row.card_uid))?,
                 verifier_scope: row.verifier_scope.map(|Json(scope)| scope),
                 card_scope: row.card_scope.map(|Json(scope)| scope),

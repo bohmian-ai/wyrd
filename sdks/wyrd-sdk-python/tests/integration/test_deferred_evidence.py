@@ -57,10 +57,14 @@ def server(mock: GithubAppMock, receiver: Receiver) -> Iterator[WyrdTestServer]:
 @pytest.fixture
 def admin(server: WyrdTestServer) -> WyrdClient:
     """A tenant administrator who connected installation ``101``."""
-    key = server.bootstrap_service(["admin"], name="evidence-admin")
+    _, password, key = server.bootstrap_password_user_key(
+        ["admin"], name="evidence-admin", ceiling=["wildcard:wildcard"]
+    )
     admin = WyrdClient(server_url=server.base_url, credential=key, grpc_url=server.grpc_url)
     receipt = GithubConnection(admin).begin()
-    browser = GithubBrowser.sign_in(server.base_url, server.tenant_slug, key)
+    browser = GithubBrowser.sign_in_password(
+        server.base_url, server.tenant_slug, "evidence-admin", password
+    )
     status, view, _ = browser.open(receipt["authorization_url"])
     assert status == 200, view
     return admin
@@ -305,7 +309,9 @@ def test_a_published_ci_plot_reaches_the_waiting_reviewer(
     assert opened["sha256"] == hashlib.sha256(plot).hexdigest()
     assert opened["original"]["path"] == "plots/roc.png"
     assert opened["original"]["card"]["name"] == "ci-outputs"
-    assert opened["content"] == {"image": {"width": 4, "height": 2, "mime_type": "image/png"}}
+    image = opened["content"]["image"]
+    assert (image["width"], image["height"], image["mime_type"]) == (4, 2, "image/png")
+    assert isinstance(image.get("reference"), str) and image["reference"]
 
     with pytest.raises(WyrdError) as conflict:
         evidence.publish(

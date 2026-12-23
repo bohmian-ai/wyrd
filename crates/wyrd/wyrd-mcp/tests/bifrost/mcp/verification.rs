@@ -1936,6 +1936,7 @@ mod pg_tests {
     ///
     /// Panics when the transfer or completion answers a non-success status.
     async fn upload_planned(
+        tenant: &str,
         http: &wyrd_client::WyrdClient,
         base_url: &str,
         planned: &JsonValue,
@@ -1964,7 +1965,9 @@ mod pg_tests {
             );
             let upload_id = text(upload, "/upload_id")?;
             let status = reqwest::Client::new()
-                .post(absolute(&format!("/v1/cards/upload/{upload_id}/complete")))
+                .post(absolute(&format!(
+                    "/v1/tenants/{tenant}/cards/upload/{upload_id}/complete"
+                )))
                 .header("x-wyrd-access-token", &token)
                 .json(&serde_json::json!({ "protocol": "single_put", "data": {} }))
                 .send()
@@ -2046,7 +2049,14 @@ mod pg_tests {
                 .await?,
         )?;
         text(&planned, "/uploads/0/upload_id")?;
-        upload_planned(&http, base_url, &planned, DOCUMENT).await?;
+        upload_planned(
+            server.pg_fixture().tenant_slug(),
+            &http,
+            base_url,
+            &planned,
+            DOCUMENT,
+        )
+        .await?;
         let held = structured(agent_client.call_tool(call(EVIDENCE, files)?).await?)?;
         assert_eq!(
             held["uploads"],
@@ -2133,7 +2143,14 @@ mod pg_tests {
         let files =
             serde_json::json!({ "files": [{ "sha256": sha256, "size_bytes": DOCUMENT.len() }] });
         let planned = structured(agent_client.call_tool(call(EVIDENCE, files)?).await?)?;
-        upload_planned(&http, base_url, &planned, DOCUMENT).await?;
+        upload_planned(
+            server.pg_fixture().tenant_slug(),
+            &http,
+            base_url,
+            &planned,
+            DOCUMENT,
+        )
+        .await?;
         let declaration = serde_json::json!({ "kind": "file", "sha256": sha256,
                                               "size_bytes": DOCUMENT.len(), "format": "json" });
         let accepted = structured(
@@ -3819,6 +3836,16 @@ mod pg_tests {
                 } else if body.contains("search-0") {
                     return wiremock::ResponseTemplate::new(200)
                         .set_body_json(serde_json::json!({ "garbled": true }));
+                } else if results == 2 && body.contains("search-2") {
+                    let search = asked.fetch_add(1, Ordering::SeqCst);
+                    serde_json::json!({
+                        "role": "assistant", "content": null,
+                        "tool_calls": [browse(), routed(
+                            "search",
+                            "mlflow.search_runs",
+                            &serde_json::json!({"experiment": format!("search-{search}")}),
+                        )],
+                    })
                 } else {
                     serde_json::json!({"role": "assistant", "content": AGREES})
                 };
@@ -3984,6 +4011,17 @@ mod pg_tests {
             .await?;
         let replica = Box::pin(server.start_bound_replica(builder())).await?;
         let reader = connect(&replica, &admin).await?;
+        // Wait until the replica has claimed attempt 2 (fencing attempt 1 out)
+        // and reached the held upstream before releasing `"search-2"`.
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        while turns(4).await?.len() < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the recovered attempt never reached the judge"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        held.release(&["search-2"]);
         let state = settle(&reader, &id).await?;
         assert_eq!(state["status"], "completed", "{state}");
         let described = details(&reader, &id).await?;
@@ -3994,7 +4032,11 @@ mod pg_tests {
             "{step}"
         );
         let asked = turns(4).await?;
-        assert_eq!(asked.len(), 4, "two turns in each attempt");
+        assert_eq!(
+            asked.len(),
+            4,
+            "two turns in attempt 1 and two in resumed attempt 2"
+        );
         assert_eq!(
             bound(step),
             [format!("{third_uid}@1.2.0")],
@@ -4300,6 +4342,8 @@ mod pg_tests {
     /// One agent's MCP session for the frames Service and the HTTP access
     /// it uploads frame bytes with.
     struct FrameAgent {
+        /// Workspace for completing the planned upload.
+        tenant: String,
         /// The agent's MCP connection.
         client: RunningService<RoleClient, ()>,
         /// The agent's HTTP client, minting the bearer for planned uploads.
@@ -4337,7 +4381,7 @@ mod pg_tests {
                     )?)
                     .await?,
             )?;
-            upload_planned(&self.http, &self.base_url, &planned, &bytes).await?;
+            upload_planned(&self.tenant, &self.http, &self.base_url, &planned, &bytes).await?;
             let queued = structured(
                 self.client
                     .call_tool(call(
@@ -4440,6 +4484,7 @@ mod pg_tests {
                 .await?;
             agents.push((
                 FrameAgent {
+                    tenant: server.pg_fixture().tenant_slug().to_owned(),
                     client: connect_rooted(&server, &principal).await?,
                     http: rooted_client(&server, &principal)?,
                     base_url: server
@@ -5305,14 +5350,21 @@ mod pg_tests {
         server
             .seed_role("mcp_pages_executions", &[Permission::executions_read_any()])
             .await?;
-        // An execution's parent is its subject: the same read on its Verifier,
-        // or Card reads on another Card, disclose nothing.
-        for (name, role, scope) in [
-            ("mcp_pages_cards", "mcp_pages_cards", &other_scope),
+        // An execution's parent is its subject: Card reads alone grant no
+        // execution authority, and execution reads on its Verifier disclose
+        // nothing.
+        for (name, role, scope, expected) in [
+            (
+                "mcp_pages_cards",
+                "mcp_pages_cards",
+                &other_scope,
+                "WYRD_PERMISSION_403_DENIED_RBAC",
+            ),
             (
                 "mcp_pages_elsewhere",
                 "mcp_pages_executions",
                 &verifier_scope,
+                "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
             ),
         ] {
             let caller = server.bootstrap_service(name, &[]).await?;
@@ -5323,11 +5375,7 @@ mod pg_tests {
                     .call_tool(call(LIST_PUBLICATIONS, listing.clone())?)
                     .await,
             )?;
-            // Without the parent the execution reads as unknown.
-            assert!(
-                refused.contains("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"),
-                "{name}: {refused}"
-            );
+            assert!(refused.contains(expected), "{name}: {refused}");
             caller.cancel().await?;
         }
         let exact = server.bootstrap_service("mcp_pages_exact", &[]).await?;
@@ -6735,6 +6783,7 @@ mod pg_tests {
                 .await?,
         )?;
         upload_planned(
+            desk.server.pg_fixture().tenant_slug(),
             &rooted_client(&desk.server, &desk.principal)?,
             desk.server.base_url().ok_or("a bound server has a URL")?,
             &planned,

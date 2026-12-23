@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Wyrd · Invitation acceptance</title>
+  <link rel="stylesheet" href="../brand/tokens.css" /><link rel="stylesheet" href="../entry.css" />
+  <script src="../icons.js"></script>
+  <link rel="stylesheet" href="../auth.css" />
+  <script src="../auth.js"></script>
+  <style>
+    nav {
+      position: relative;
+      justify-content: center;
+    }
+    main {
+      min-height: calc(100dvh - 52px);
+      padding: 36px 22px;
+    }
+    nav[hidden] + main {
+      min-height: 100dvh;
+    }
+    article {
+      gap: 16px;
+    }
+    .intro p {
+      margin-top: 6px;
+      line-height: 1.5;
+    }
+    h1 {
+      font-size: 18px;
+    }
+    form {
+      gap: 13px;
+    }
+    .field > button {
+      bottom: 1px;
+    }
+    form small {
+      font-size: 12px;
+      line-height: 1.45;
+      margin: 0;
+    }
+    label {
+      gap: 6px;
+    }
+    .field input {
+      width: 100%;
+    }
+    .group {
+      display: grid;
+      gap: 9px;
+    }
+    footer {
+      border-top: 1px solid var(--line);
+      padding-top: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    footer span {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    footer button {
+      font-weight: 600;
+    }
+    .method {
+      width: 100%;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 710px) {
+      nav {
+        justify-content: flex-start;
+      }
+      main {
+        min-height: 80dvh;
+      }
+    }
+  </style>
+  <nav></nav>
+  <main><article></article></main>
+  <script>
+    const q = new URLSearchParams(location.search)
+    let state = q.get('s') || 'Invitation link'
+    const states = [
+      'Invitation link',
+      'Enter code',
+      'Password only',
+      'Social only',
+      'No enrollment method',
+      'Unusable link',
+      'Existing account',
+      'Joining',
+      'Workspace Home',
+    ]
+    const nav = document.querySelector('nav'),
+      panel = document.querySelector('article')
+    nav.hidden = q.has('clean')
+    document.body.classList.toggle('dark', q.has('dark'))
+    function go(next) {
+      if (next === 'Workspace Home' || next === 'Sign in') {
+        const path = next === 'Workspace Home' ? 'home' : 'workspace-login'
+        location.href =
+          '../' +
+          path +
+          '/index.html?clean' +
+          (document.body.classList.contains('dark') ? '&dark' : '')
+        return
+      }
+      state = next
+      render()
+    }
+    function provider(name, short) {
+      const n = name === 'Google' ? 18 : 16
+      return (
+        '<button type="button" class="method" onclick="finish()"><svg viewBox="0 0 ' +
+        n +
+        ' ' +
+        n +
+        '" fill="currentColor"><path d="' +
+        marks[name] +
+        '"/></svg>' +
+        (short ? name : 'Join with ' + name) +
+        '</button>'
+      )
+    }
+    function reveal(button) {
+      const el = document.querySelector('#pw')
+      el.type = el.type === 'password' ? 'text' : 'password'
+      button.setAttribute('aria-label', el.type === 'password' ? 'Show password' : 'Hide password')
+    }
+    function finish() {
+      const code = document.querySelector('#code')
+      if (code && !code.reportValidity()) return
+      go('Workspace Home')
+    }
+    function render() {
+      nav.innerHTML =
+        '<b>Invitation</b>' +
+        '<select aria-label="Journey" onchange="go(this.value)">' +
+        states
+          .map((s) => '<option ' + (s === state ? 'selected' : '') + '>' + s + '</option>')
+          .join('') +
+        '</select><button onclick="document.body.classList.toggle(\'dark\');render()">Light / dark</button><button onclick="go(\'Invitation link\')">Restart</button><b>Local simulation · Use sample data only</b>'
+      panel.innerHTML = ''
+      const manual = state === 'Enter code',
+        busy = state === 'Joining',
+        pw = state !== 'Social only',
+        social = state !== 'Password only'
+      const intro = (txt) =>
+        brand +
+        '<div class="intro"><h1>Join <strong>northstar</strong></h1><p>' +
+        txt +
+        '</p></div>'
+      const back =
+        '<footer><span>Already have an account here?</span><button onclick="go(\'Sign in\')">Sign in ' +
+        icon('arrow-right') +
+        '</button></footer>'
+      if (state === 'Unusable link') {
+        panel.innerHTML =
+          brand +
+          '<h1>Invitation unavailable</h1>' +
+          notice(
+            'This invitation can’t be used. Ask your workspace administrator for a new link.',
+            'bad',
+          ) +
+          back
+        return
+      }
+      if (state === 'Existing account') {
+        panel.innerHTML =
+          brand +
+          '<h1>Account already exists</h1><p>This sign-in already belongs to an account in northstar. Sign in and ask your administrator for any additional access.</p><button class="primary" onclick="go(\'Sign in\')">Sign in to northstar</button>'
+        return
+      }
+      if (state === 'No enrollment method') {
+        panel.innerHTML =
+          brand +
+          '<h1>Join <strong>northstar</strong></h1>' +
+          notice('No account setup method is available. Contact your workspace administrator.') +
+          back
+        return
+      }
+      const code = manual
+        ? '<label>Invitation code<input id="code" type="password" required autocomplete="off" placeholder="Paste your code"></label>'
+        : ''
+      const form =
+        '<form onsubmit="event.preventDefault();finish()"><label>Username<input required autocomplete="off" placeholder="alex" minlength="3" maxlength="64" pattern="[a-zA-Z0-9][a-zA-Z0-9._\\-]{2,63}" value="' +
+        (busy ? 'alex' : '') +
+        '"></label><label>Password<div class="field"><input id="pw" aria-label="Password" type="password" autocomplete="off" required minlength="15" maxlength="128" value="' +
+        (busy ? 'local sample only' : '') +
+        '"><button type="button" aria-label="Show password" onclick="reveal(this)">' +
+        icon('eye') +
+        '</button></div><small>Use 15–128 characters. A passphrase works well.</small></label><button class="primary">' +
+        (busy ? 'Joining…' : 'Create account and join') +
+        '</button></form>'
+      const rule = '<div class="rule">or</div>'
+      const pair =
+        '<div class="pair">' + provider('Google', true) + provider('GitHub', true) + '</div>'
+      const stack =
+        '<div class="group">' + provider('Google', false) + provider('GitHub', false) + '</div>'
+      let body = ''
+      if (!pw) body = stack
+      else if (!social) body = form
+      else body = form + rule + pair
+      panel.innerHTML =
+        intro(
+          manual
+            ? 'Enter your invitation code to join this workspace.'
+            : !pw
+              ? 'Choose a sign-in method to accept your invitation.'
+              : 'Create an account to accept your invitation.',
+        ) +
+        code +
+        body +
+        back
+      if (busy) panel.querySelectorAll('button,input').forEach((el) => (el.disabled = true))
+    }
+    render()
+  </script>
+</html>

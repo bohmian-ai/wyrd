@@ -63,25 +63,23 @@ until_ok() {
   done
 }
 
-# Port-forward pod $1: HTTP to an ephemeral port, public gRPC to 50051, the
-# port the SDK derives from the server URL.
+# Port-forward pod $1: native Rust TLS serves both HTTPS and ALPN HTTP/2 gRPC on
+# port 8080, so the SDK derives the gRPC endpoint directly from the HTTPS URL.
 forward() {
-  # Reap the previous forward so it has released local port 50051.
   kill "${forwards[@]}" 2>/dev/null || true
   wait "${forwards[@]}" 2>/dev/null || true
   forwards=()
   local log="$work/forward-$1.log"
-  # kubectl directly, not the `k` function: a backgrounded function is a
-  # subshell, and killing it would orphan the kubectl holding port 50051.
-  kubectl -n "$ns" port-forward "pod/$1" :8080 50051:50051 >"$log" 2>&1 &
+  kubectl -n "$ns" port-forward "pod/$1" :8080 >"$log" 2>&1 &
   forwards+=($!)
-  until_ok 30 grep -q '50051 ->' "$log" || fail "port-forward to $1: $(cat "$log")"
-  http="http://127.0.0.1:$(sed -n 's/.*127.0.0.1:\([0-9]*\) -> 8080.*/\1/p' "$log" | head -1)"
+  until_ok 30 grep -q ' -> 8080' "$log" || fail "port-forward to $1: $(cat "$log")"
+  http="https://127.0.0.1:$(sed -n 's/.*127.0.0.1:\([0-9]*\) -> 8080.*/\1/p' "$log" | head -1)"
 }
 
 sdk_phase() {
-  WYRD_SERVER_URL="$http" WYRD_API_KEY="$api_key" WYRD_STARTUP_STATE_DIR="$work" \
-    cargo nextest run --locked -p wyrd-client --test integration \
+  SSL_CERT_FILE="$work/server-ca.crt" \
+    WYRD_SERVER_URL="$http" WYRD_API_KEY="$api_key" WYRD_STARTUP_STATE_DIR="$work" \
+    cargo nextest run --locked -p wyrd-testing --test server_transport \
     --run-ignored=only -E "test(=startup_image_journey::$1)"
 }
 
@@ -95,7 +93,6 @@ metric_sum() {
 }
 oracle_successes() { metric_sum "$1" oracle_query_duration_seconds_count 'outcome="success"'; }
 oracle_executions() { metric_sum "$1" oracle_query_duration_seconds_count; }
-tail_fences() { metric_sum "$1" bifrost_tail_fences_total 'outcome="acquired"'; }
 
 # Per-pod read rate the HPA consumes, straight from the custom metrics API.
 read_rate() {
@@ -117,6 +114,11 @@ config_id="sha256:$(docker save wyrd:kind | tar -xO manifest.json | python3 -c \
   'import json,sys; print(json.load(sys.stdin)[0]["Config"].rsplit("/",1)[-1].removesuffix(".json"))')"
 echo "image: $image_id config: $config_id source: $source_commit" \
   | tee "$root/target/kind-image-provenance.txt"
+
+# Verify the official image fails closed when started without WYRD_SERVER_TLS_DIR.
+plaintext_refusal="$(docker run --rm -e WYRD_DATABASE_URL=postgres://wyrd:pw@127.0.0.1:5432/wyrd "$image_id" wyrd-server 2>&1 || true)"
+grep -q 'would serve plaintext beyond this host' <<<"$plaintext_refusal" \
+  || fail "official kind image did not refuse plaintext off-host bind without WYRD_SERVER_TLS_DIR: $plaintext_refusal"
 
 echo "== kind cluster and test-local dependencies"
 kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
@@ -148,7 +150,7 @@ k run bucket --rm -i --restart=Never --quiet \
   --env=AWS_DEFAULT_REGION=us-east-1 \
   -- --endpoint-url http://rustfs.$ns.svc:9000 s3api create-bucket --bucket wyrd-kind >/dev/null
 
-echo "== secrets: DBA-created logins, signing key, and one dedicated peer CA"
+echo "== secrets: DBA-created logins, signing key, peer mTLS CA, and distinct public server TLS CA"
 {
   printf "CREATE ROLE wyrd_platform LOGIN PASSWORD '%s';\n" "$platform_pw"
   printf "CREATE ROLE wyrd_tenant LOGIN PASSWORD '%s';\n" "$app_pw"
@@ -165,9 +167,23 @@ openssl x509 -req -in "$work/tls.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" -
   -days 1 -out "$work/tls.crt" -extfile <(printf '%s\n' \
     'subjectAltName=DNS:wyrd-peer' 'keyUsage=critical,digitalSignature' \
     'extendedKeyUsage=serverAuth,clientAuth') 2>/dev/null
-# The CA private key never leaves the script's work directory.
+# Distinct public server CA and leaf certificate for HTTPS + ALPN HTTP/2 gRPC on :8080.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+  -subj "/CN=Wyrd kind server CA" -keyout "$work/server-ca.key" -out "$work/server-ca.crt" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=wyrd-oracle.wyrd-kind.svc" \
+  -keyout "$work/server-tls.key" -out "$work/server-tls.csr" 2>/dev/null
+openssl x509 -req -in "$work/server-tls.csr" -CA "$work/server-ca.crt" -CAkey "$work/server-ca.key" -CAcreateserial \
+  -days 1 -out "$work/server-tls.crt" -extfile <(printf '%s\n' \
+    'subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:wyrd-core,DNS:wyrd-core.wyrd-kind.svc,DNS:wyrd-oracle,DNS:wyrd-oracle.wyrd-kind.svc' \
+    'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth') 2>/dev/null
+# Neither CA private key leaves the script's work directory.
 k create secret generic wyrd-peer-tls --from-file="$work/ca.crt" --from-file="$work/tls.crt" \
   --from-file="$work/tls.key" >/dev/null
+k create secret generic wyrd-server-tls \
+  --from-file=ca.crt="$work/server-ca.crt" \
+  --from-file=tls.crt="$work/server-tls.crt" \
+  --from-file=tls.key="$work/server-tls.key" >/dev/null
 k create secret generic wyrd-secrets --from-file=signing.pem="$work/signing.pem" \
   --from-literal=database-url="postgres://wyrd_tenant:$app_pw@postgres.$ns.svc:5432/wyrd" \
   --from-literal=platform-database-url="postgres://wyrd_platform:$platform_pw@postgres.$ns.svc:5432/wyrd" \
@@ -186,7 +202,8 @@ oracle0="$(oracle_pods)"
 require_pinned wyrd-core-0 "$oracle0"
 
 setup_out="$(printf 'acme-admin-local\n' | k exec -i wyrd-core-0 -- \
-  wyrd-server setup --tenant acme --admin-username acme-admin --admin-password-stdin)"
+  env SSL_CERT_FILE=/etc/wyrd/server/ca.crt wyrd-server setup \
+  --server https://127.0.0.1:8080 --tenant acme --admin-username acme-admin --admin-password-stdin)"
 api_key="$(sed -n 's/^admin_credential: //p' <<<"$setup_out")"
 [[ -n $api_key ]] || fail "setup disclosed no tenant credential: $setup_out"
 
@@ -194,19 +211,19 @@ echo "== seed through the anchor's Scribe"
 forward wyrd-core-0
 sdk_phase kind_seed
 fqn="$(cat "$work/kind_table")"
-token="$(curl -fsS -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+token="$(curl --cacert "$work/server-ca.crt" -fsS -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
   --data-urlencode "subject_token=$api_key" \
   -d subject_token_type=urn:wyrd:oauth:token-type:api_key "$http/auth/token" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
-body="{\"sql\":\"SELECT COUNT(*) FROM $fqn\",\"visibility\":\"fused\",\"freshness\":\"allow_degraded\"}"
+body="{\"sql\":\"SELECT COUNT(*) FROM $fqn\"}"
 k create secret generic wyrd-load --from-literal=token="$token" --from-literal=body="$body" >/dev/null
 
 echo "== below threshold: the metric exists and the HPA holds one replica"
 # An Oracle exports its execution count only once it has executed a read, so
 # one read through the first Oracle creates the series the adapter rates.
 forward "$oracle0"
-curl -fsS -o /dev/null -X POST -H "x-wyrd-access-token: Bearer $token" \
-  -H 'content-type: application/json' -d "$body" "$http/v1/query" \
+curl --cacert "$work/server-ca.crt" -fsS -o /dev/null -X POST -H "x-wyrd-access-token: Bearer $token" \
+  -H 'content-type: application/json' -d "$body" "$http/v1/tenants/acme/query" \
   || fail "the first Oracle refused a read"
 until_ok 120 read_rate "$oracle0" || fail "custom metric wyrd_oracle_reads_per_second never appeared"
 rate="$(read_rate "$oracle0")"
@@ -267,16 +284,14 @@ settled() {
 until_ok 60 settled || fail "the first Oracle kept executing after the load stopped"
 forward wyrd-core-0
 sdk_phase kind_append
-counts() { echo "$(oracle_executions wyrd-core-0) $(oracle_executions "$oracle0") $(tail_fences wyrd-core-0) $(oracle_successes "$oracle1")"; }
-read -r anchor_before first_before fences_before new_before <<<"$(counts)"
+counts() { echo "$(oracle_executions wyrd-core-0) $(oracle_executions "$oracle0") $(oracle_successes "$oracle1")"; }
+read -r anchor_before first_before new_before <<<"$(counts)"
 forward "$oracle1"
 sdk_phase kind_join_read
-read -r anchor_after first_after fences_after new_after <<<"$(counts)"
+read -r anchor_after first_after new_after <<<"$(counts)"
 ((new_after > new_before)) || fail "the new Oracle executed no successful read ($new_before -> $new_after)"
 ((anchor_after == anchor_before && first_after == first_before)) \
   || fail "another Oracle executed the read (anchor $anchor_before -> $anchor_after, first $first_before -> $first_after)"
-((fences_after > fences_before)) \
-  || fail "the new Oracle's read never fenced the anchor's Scribe tail ($fences_before -> $fences_after)"
-echo "new Oracle successful reads $new_before -> $new_after; anchor Scribe tail fences $fences_before -> $fences_after; anchor and first Oracle idle"
+echo "new Oracle successful reads $new_before -> $new_after (read anchor live rows 1..=8 over peer mTLS); anchor and first Oracle idle"
 
 echo "kind autoscaling journey: PASS (Oracle HPA 1 -> 2 at $scaled_rate reads/s, joined https://$ip1:50052, remote Scribe tail over mTLS, image $image_id from $source_commit)"

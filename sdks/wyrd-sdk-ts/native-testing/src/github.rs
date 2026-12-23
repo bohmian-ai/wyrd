@@ -266,8 +266,8 @@ impl NativeGithubBrowser {
     }
 }
 
-/// Sign a browser in to tenant `tenant` at `server_base` with `api_key`
-/// through the production browser API-key sign-in.
+/// Sign a browser in to tenant `tenant` at `server_base` as a local human
+/// password User through `POST /auth/browser/password/login`.
 ///
 /// # Errors
 ///
@@ -277,10 +277,16 @@ impl NativeGithubBrowser {
 pub fn sign_in_github_browser(
     server_base: String,
     tenant: String,
-    api_key: String,
+    username: String,
+    password: String,
 ) -> Result<NativeGithubBrowser> {
     wyrd_runtime::runtime()
-        .block_on(GithubBrowser::sign_in(&server_base, &tenant, &api_key))
+        .block_on(GithubBrowser::sign_in_password(
+            &server_base,
+            &tenant,
+            &username,
+            &password,
+        ))
         .map(|browser| NativeGithubBrowser { browser })
         .map_err(reason)
 }

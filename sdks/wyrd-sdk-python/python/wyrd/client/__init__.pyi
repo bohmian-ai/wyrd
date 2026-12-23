@@ -36,9 +36,11 @@ class WyrdClient:
                 ``WYRD_API_KEY`` → this server's saved ``wyrd auth login`` →
                 ``~/.config/wyrd/credentials.toml``
                 ``[default].api_key`` if omitted.
-            grpc_url: the gRPC endpoint. Resolved from ``WYRD_GRPC_URL`` and
-                then the effective server URL's scheme and host on port
-                ``50051`` if omitted.
+            grpc_url: the gRPC endpoint. Resolved from the saved
+                ``[client].grpc_url``, then ``WYRD_GRPC_URL`` if omitted;
+                without either, an ``https`` server URL's own origin (443
+                unless it names a port) or an ``http`` server URL's host on
+                port ``50051``.
             workload_uid: the exact Service Card UID the client runs
                 as, as ``for_workload`` selects it. Resolved from
                 ``WYRD_WORKLOAD_UID`` if omitted; without either, work is

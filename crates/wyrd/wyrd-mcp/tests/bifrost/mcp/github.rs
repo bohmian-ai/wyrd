@@ -109,12 +109,16 @@ mod pg_tests {
             .with_github_app_for_test(&mock)
             .start_bound()
             .await?;
-        let admin = server.bootstrap_service("mcp-gh-admin", &["admin"]).await?;
-        let key = admin
-            .api_key()
-            .ok_or("a service bootstraps with a machine key")?
-            .expose_secret()
-            .to_owned();
+        let (_, password, admin_key) = server
+            .bootstrap_password_user_key_in_tenant(
+                server.data_tenant_id(),
+                server.pg_fixture().tenant_slug(),
+                "mcp-gh-admin",
+                &["admin"],
+                &["wildcard:wildcard"],
+            )
+            .await?;
+        let key = admin_key.expose_secret().to_owned();
         let admin_client = ()
             .serve_with_lifecycle(
                 transport(
@@ -147,10 +151,11 @@ mod pg_tests {
         let url = receipt["authorization_url"]
             .as_str()
             .ok_or("connect returns the install URL")?;
-        let mut browser = GithubBrowser::sign_in(
+        let mut browser = GithubBrowser::sign_in_password(
             server.base_url().ok_or("bound")?,
             server.pg_fixture().tenant_slug(),
-            &key,
+            "mcp-gh-admin",
+            password.expose_secret(),
         )
         .await?;
         let answer = browser.open(url).await?;
@@ -257,23 +262,26 @@ mod pg_tests {
             .with_github_app_for_test(&mock)
             .start_bound()
             .await?;
-        let admin = server
-            .bootstrap_service("mcp-repo-admin", &["admin"])
+        let (_, password, admin_key) = server
+            .bootstrap_password_user_key_in_tenant(
+                server.data_tenant_id(),
+                server.pg_fixture().tenant_slug(),
+                "mcp-repo-admin",
+                &["admin"],
+                &["wildcard:wildcard"],
+            )
             .await?;
-        let key = admin
-            .api_key()
-            .ok_or("a service bootstraps with a machine key")?
-            .expose_secret()
-            .to_owned();
+        let key = admin_key.expose_secret().to_owned();
         let credential = || ResolvedCredential::ApiKey(key.clone().into());
         let agent =
             ().serve_with_lifecycle(transport(&server, credential(), None)?, discover())
                 .await?;
         let receipt = structured(agent.call_tool(call("github_connection.connect")).await?)?;
-        let mut browser = GithubBrowser::sign_in(
+        let mut browser = GithubBrowser::sign_in_password(
             server.base_url().ok_or("bound")?,
             server.pg_fixture().tenant_slug(),
-            &key,
+            "mcp-repo-admin",
+            password.expose_secret(),
         )
         .await?;
         let url = receipt["authorization_url"]
@@ -628,16 +636,26 @@ mod pg_tests {
                 .with_verification_runtime_for_test()
                 .start_bound()
                 .await?;
-            let key = Self::key(&server, "mcp-github-admin", "admin").await?;
+            let (_, password, admin_key) = server
+                .bootstrap_password_user_key_in_tenant(
+                    server.data_tenant_id(),
+                    server.pg_fixture().tenant_slug(),
+                    "mcp-github-admin",
+                    &["admin"],
+                    &["wildcard:wildcard"],
+                )
+                .await?;
+            let key = admin_key.expose_secret().to_owned();
             let credential = || ResolvedCredential::ApiKey(key.clone().into());
             let agent =
                 ().serve_with_lifecycle(transport(&server, credential(), None)?, discover())
                     .await?;
             let receipt = structured(agent.call_tool(call("github_connection.connect")).await?)?;
-            let mut browser = GithubBrowser::sign_in(
+            let mut browser = GithubBrowser::sign_in_password(
                 server.base_url().ok_or("bound")?,
                 server.pg_fixture().tenant_slug(),
-                &key,
+                "mcp-github-admin",
+                password.expose_secret(),
             )
             .await?;
             let url = receipt["authorization_url"]

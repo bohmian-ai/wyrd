@@ -101,7 +101,7 @@ pub struct CredentialListResponse {
     pub next_cursor: Option<String>,
 }
 
-/// Largest page of `GET /v1/principals/{principal_id}/credentials`.
+/// Largest page of `GET /v1/tenants/{tenantKey}/principals/{principal_id}/credentials`.
 pub const CREDENTIAL_PAGE_MAX: u32 = 100;
 
 /// Page size a paged credential listing uses when it names none.
@@ -110,7 +110,7 @@ pub const CREDENTIAL_PAGE_DEFAULT: u32 = 50;
 /// Longest credential continuation cursor accepted, in bytes.
 pub const CREDENTIAL_CURSOR_MAX_BYTES: usize = 2048;
 
-/// Query of `GET /v1/principals/{principal_id}/credentials`.
+/// Query of `GET /v1/tenants/{tenantKey}/principals/{principal_id}/credentials`.
 ///
 /// Supplying `limit` or `cursor` selects one bounded page, newest first with
 /// the credential id as a stable tie-break; supplying neither keeps the
@@ -146,7 +146,7 @@ pub const USER_CREDENTIAL_NAME_MAX_CHARS: usize = 64;
 /// Longest User credential lifetime: 365 days, in seconds.
 pub const USER_CREDENTIAL_MAX_LIFETIME_SECONDS: u64 = 31_536_000;
 
-/// Body of `POST /v1/principals/{principal_id}/credentials` for a User target.
+/// Body of `POST /v1/tenants/{tenantKey}/principals/{principal_id}/credentials` for a User target.
 ///
 /// A User key always carries a name, a nonempty explicit permission ceiling
 /// and a bounded lifetime; there is no unrestricted User key. Service and
@@ -184,7 +184,7 @@ pub enum AccountAuthentication {
     Sso,
 }
 
-/// Response of `GET /v1/principals/me`: the calling User's safe profile.
+/// Response of `GET /v1/tenants/{tenantKey}/principals/me`: the calling User's safe profile.
 ///
 /// Derived from the verified caller and current User state. It carries the
 /// caller's own email and display name, never another principal's email,
@@ -249,7 +249,7 @@ pub struct CurrentUserArgs {}
 
 /// Arguments replacing one Service account's workload restriction.
 ///
-/// The MCP projection of `PUT /v1/principals/{principal_id}/workload-restriction`,
+/// The MCP projection of `PUT /v1/tenants/{tenantKey}/principals/{principal_id}/workload-restriction`,
 /// whose HTTP body is the bare [`WorkloadRestriction`].
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -287,10 +287,10 @@ pub struct CredentialRevoked {
     pub credential_id: Uuid,
 }
 
-/// Most recipients one `POST /v1/principals/users/invitations` accepts.
+/// Most recipients one `POST /v1/tenants/{tenantKey}/principals/users/invitations` accepts.
 pub const INVITATION_RECIPIENTS_MAX: usize = 100;
 
-/// Body of `POST /v1/principals/users/invitations`.
+/// Body of `POST /v1/tenants/{tenantKey}/principals/users/invitations`.
 ///
 /// Each recipient receives a separate invitation with the same assignments.
 /// The issuer's tenant is the invitation's tenant, and its lifetime is a fixed
@@ -310,7 +310,7 @@ pub struct CreateUserInvitationRequest {
     pub assignments: Vec<crate::auth::ScopedRoleAssignment>,
 }
 
-/// Body of `POST /v1/principals/users`: an administrator creates a local
+/// Body of `POST /v1/tenants/{tenantKey}/principals/users`: an administrator creates a local
 /// password User directly, without an invitation.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -325,7 +325,7 @@ pub struct CreateUserRequest {
     pub assignments: Vec<crate::auth::ScopedRoleAssignment>,
 }
 
-/// The local User created by `POST /v1/principals/users`.
+/// The local User created by `POST /v1/tenants/{tenantKey}/principals/users`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -409,7 +409,7 @@ pub struct IssuedUserInvitation {
     pub invitation_link: SecretBearer,
 }
 
-/// Response of `POST /v1/principals/users/invitations`: one entry per
+/// Response of `POST /v1/tenants/{tenantKey}/principals/users/invitations`: one entry per
 /// recipient, in request order.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -419,7 +419,7 @@ pub struct IssuedUserInvitations {
     pub invitations: Vec<IssuedUserInvitation>,
 }
 
-/// Response of `GET /v1/principals/users/invitations`: the tenant's pending
+/// Response of `GET /v1/tenants/{tenantKey}/principals/users/invitations`: the tenant's pending
 /// invitations, oldest first, never their codes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -512,7 +512,7 @@ pub enum PrincipalStatus {
     Suspended,
 }
 
-/// One assignable principal in a `GET /v1/principals` page.
+/// One assignable principal in a `GET /v1/tenants/{tenantKey}/principals` page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -546,7 +546,7 @@ pub struct PrincipalSummary {
     pub workload_restriction: Option<WorkloadRestriction>,
 }
 
-/// How many principals matching a `GET /v1/principals` query are in each
+/// How many principals matching a `GET /v1/tenants/{tenantKey}/principals` query are in each
 /// status, across every page.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
@@ -560,7 +560,7 @@ pub struct PrincipalStatusCounts {
     pub suspended: u64,
 }
 
-/// Response of `GET /v1/principals`.
+/// Response of `GET /v1/tenants/{tenantKey}/principals`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -586,7 +586,7 @@ pub struct PrincipalChoice {
     pub label: String,
 }
 
-/// Response of `GET /v1/principals/choices`.
+/// Response of `GET /v1/tenants/{tenantKey}/principals/choices`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -598,7 +598,7 @@ pub struct PrincipalChoicePage {
     pub next: Option<PrincipalId>,
 }
 
-/// Query of `GET /v1/principals/choices`: keyset paging, or exactly the
+/// Query of `GET /v1/tenants/{tenantKey}/principals/choices`: keyset paging, or exactly the
 /// listed ids.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
@@ -620,7 +620,7 @@ pub struct PrincipalChoiceQuery {
     pub after: Option<PrincipalId>,
 }
 
-/// Query of `GET /v1/principals`: exact-match filters and keyset paging.
+/// Query of `GET /v1/tenants/{tenantKey}/principals`: exact-match filters and keyset paging.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "server", into_params(parameter_in = Query))]

@@ -10,8 +10,10 @@
 use std::time::Duration;
 
 use arrow::array::AsArray as _;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{TimeDelta, Utc};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -20,6 +22,7 @@ use wyrd_client::platform::{
     MetricPanel, MetricsQueryRequest, PanelOutcome, PanelRead, Platform, ServerTraceDetail,
     TraceSearchRequest,
 };
+use wyrd_server_platform::platform::telemetry::trace_search_under;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::platform_telemetry::{
@@ -55,7 +58,7 @@ fn stored_system_rows(
     let root = server
         .scribe_wal_root_for_test()
         .ok_or("the server composes no Scribe WAL")?;
-    let replayed = vala_bifrost_redux::scribe::replay::replay_wal_directory(root)?;
+    let replayed = bifrost_oracle::scribe::replay::replay_wal_directory(root)?;
     let mut rows = Vec::new();
     for stream in replayed.values().filter(|stream| {
         stream.seal_key.tenant == DataTenantId::SYSTEM_OWNER && stream.seal_key.table.name == table
@@ -216,7 +219,9 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
     let base = server.base_url().ok_or("bound HTTP URL")?;
     let http = reqwest::Client::new();
     let injected = http
-        .get(format!("{base}/v1/cards/{TENANT_SECRET}?q={TENANT_SECRET}"))
+        .get(format!(
+            "{base}/v1/tenants/test-tenant-1/cards/{TENANT_SECRET}?q={TENANT_SECRET}"
+        ))
         .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
         .header(
             "traceparent",
@@ -234,7 +239,7 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
     // One distributed client trace makes two separate Wyrd requests.
     let distributed = TraceId::from_hex("5c0a3f6e8d214b7c9e1f2a3b4c5d6e7f")?;
     for parent in ["1111111111111111", "2222222222222222"] {
-        http.get(format!("{base}/v1/cards"))
+        http.get(format!("{base}/v1/tenants/test-tenant-1/cards"))
             .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
             .header(
                 "traceparent",
@@ -244,7 +249,8 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             .await?;
     }
 
-    let platform = platform_admin(&server).await?;
+    let root = server.initialize_platform_root().await?;
+    let platform = Platform::connect_with(&client_for(&server, &root)?).await?;
     let status = platform.telemetry_status().await?;
     assert_eq!(status.traces.state, SourceState::Available);
     assert_eq!(status.metrics, SourceState::Unconfigured);
@@ -476,6 +482,52 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             assert!(!span.replica.is_empty() && !span.version.is_empty());
         }
     }
+    // Inspect the unprojected bodies too. SDK decoding may discard extra fields.
+    let grant: Value = http
+        .post(format!("{base}/auth/platform/token"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", root.expose_secret()),
+            ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let token = grant["access_token"].as_str().ok_or("platform session")?;
+    let trace = caller.trace_id.to_hex();
+    for request in [
+        http.post(format!("{base}/platform/telemetry/traces/search"))
+            .json(&window),
+        http.get(format!("{base}/platform/telemetry/traces/{trace}")),
+    ] {
+        let raw = request
+            .header("x-wyrd-access-token", format!("Bearer {token}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        assert!(
+            raw.contains(&trace),
+            "operational trace missing from raw response"
+        );
+        for private in [
+            TENANT_SECRET,
+            "customer-app",
+            tenant_token.as_str(),
+            key.expose_secret(),
+        ] {
+            assert!(
+                !raw.contains(private),
+                "platform response contains customer data"
+            );
+        }
+    }
     let responses = serde_json::to_string(&(&status, &recent, &caller, &gate_query))?;
     assert!(
         !responses.contains(TENANT_SECRET) && !responses.contains("customer-app"),
@@ -495,6 +547,46 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             "every stored diagnostic names wyrd-server: {row:?}"
         );
     }
+
+    // The production search holds only the span table's grant: under an
+    // authority without it Oracle refuses, the platform answers its one
+    // unavailable error, and one denied decision is retained.
+    let owner = DataTenantId::SYSTEM_OWNER;
+    let window = TraceSearchRequest::default();
+    let platform_state = server.state().platform_state();
+    let (ungranted, authority) = server
+        .system_read_authority_for_test(
+            owner,
+            &[TableRef::new(BifrostNamespace::Audit, "audit_log")],
+        )
+        .await?;
+    let refused = trace_search_under(platform_state, authority, &window)
+        .await
+        .expect_err("an ungranted trace search is refused");
+    assert_eq!(
+        refused.code(),
+        "WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE"
+    );
+    server.settle_bifrost_outbox().await?;
+    let decisions = stored_system_rows(&server, "audit_log")?
+        .into_iter()
+        .filter(|row| row.contains(&ungranted.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(decisions.len(), 1, "one decision: {decisions:?}");
+    for cell in ["vala.query.sync", "bifrost_query:read", "denied"] {
+        assert!(
+            decisions[0].iter().any(|text| text == cell),
+            "the decision records {cell}: {decisions:?}"
+        );
+    }
+    let (_, authority) = server
+        .system_read_authority_for_test(owner, &[TableRef::new(BifrostNamespace::Traces, "spans")])
+        .await?;
+    let found = trace_search_under(platform_state, authority, &window).await?;
+    assert!(
+        found.iter().any(|batch| batch.num_rows() > 0),
+        "a granted trace search finds the stored traces"
+    );
 
     // Reading diagnostics stores nothing of the reads, their HTTP request
     // edges included, while unrelated tenant work is still collected.
@@ -598,8 +690,8 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         .into_iter()
         .next()
         .ok_or("the deployment has its root administrator")?;
-    let plans = wyrd_server::components::platform::telemetry::explain_trace_search(
-        server.state(),
+    let plans = wyrd_server_platform::platform::telemetry::explain_trace_search(
+        server.state().platform_state(),
         root.principal_id,
         &TraceSearchRequest {
             subsystem: Some(Subsystem::Bifrost),
@@ -743,7 +835,7 @@ async fn every_replica_delivers_its_own_diagnostics_through_the_scribe_peer()
         let token = server.exchange_api_key(&key).await?;
         let trace = TraceId::from_hex(&format!("{:032x}", 0x5eed_0000 + index))?;
         http.get(format!(
-            "{}/v1/cards",
+            "{}/v1/tenants/test-tenant-1/cards",
             server.base_url().ok_or("bound HTTP URL")?
         ))
         .header("x-wyrd-access-token", format!("Bearer {token}"))

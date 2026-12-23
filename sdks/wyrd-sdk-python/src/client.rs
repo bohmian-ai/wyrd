@@ -280,8 +280,9 @@ impl PyWyrdClient {
     }
 
     /// The effective gRPC endpoint: the explicit `grpc_url` when one was given,
-    /// else `WYRD_GRPC_URL`, else the server URL's scheme and host on the
-    /// public gRPC port `50051`.
+    /// then the saved `[client].grpc_url`, then `WYRD_GRPC_URL`; else an
+    /// `https` server URL's own origin (443 unless it names a port) or an
+    /// `http` server URL's host on port `50051`.
     #[getter]
     fn grpc_url(&self) -> &str {
         self.inner.grpc_url()

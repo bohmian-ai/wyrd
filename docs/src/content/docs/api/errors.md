@@ -65,7 +65,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_400_BAD_TOKEN_FORMAT` | 400 | Access token header malformed | Use `X-Wyrd-Access-Token: Bearer &lt;token&gt;` with a single Bearer credential. |
 | `WYRD_AUTH_400_DELEGATION_DEPTH_EXCEEDED` | 400 | Delegation chain exceeds maximum depth | Reduce the delegation chain; the caller's existing `act` chain plus the requested hop must be at most 5 layers. |
 | `WYRD_AUTH_400_DEVICE_AUTHORIZATION` | 400 | Device authorization did not issue a credential | Keep polling on `authorization_pending`, poll five seconds slower on `slow_down`, and start a new login on any other `details.error`. |
-| `WYRD_AUTH_400_HUMAN_CONNECTION_REQUIRED` | 400 | Human login uses the tenant OIDC connection | Trusted issuers and `[[trusted_issuers]]` accept only `principal_kind = workload`. Configure human sign-in through the tenant OIDC connection API: PUT /v1/identity/oidc/candidate, POST /v1/identity/oidc/candidate/test, then POST /v1/identity/oidc/candidate/activate. |
+| `WYRD_AUTH_400_HUMAN_CONNECTION_REQUIRED` | 400 | Human login uses the tenant OIDC connection | Trusted issuers and `[[trusted_issuers]]` accept only `principal_kind = workload`. Configure human sign-in through the tenant OIDC connection API: PUT /v1/tenants/`{tenantKey}`/identity/oidc/candidate, POST /v1/tenants/`{tenantKey}`/identity/oidc/candidate/test, then POST /v1/tenants/`{tenantKey}`/identity/oidc/candidate/activate. |
 | `WYRD_AUTH_400_INVALID_CARD_REF_VERSION` | 400 | Non-human principal CardRef.version must be an exact Pin | Re-issue the request with `card_ref.version` set to an exact `Pin`, for example `1.2.3`; version requirements are rejected for card-bound principals. |
 | `WYRD_AUTH_400_INVALID_NONCE` | 400 | Invalid OIDC nonce | Restart the login flow. The ID token nonce must match the server-stored login nonce. |
 | `WYRD_AUTH_400_INVALID_STATE` | 400 | Invalid OIDC state | Restart the login flow. The callback state is single-use and must match the server-stored login state. |
@@ -96,8 +96,8 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_404_ADMIN_NOT_FOUND` | 404 | Admin resource not found in tenant | Confirm the issuer URL (and subject for bindings) and that the resource exists in the current tenant. |
 | `WYRD_AUTH_404_PRINCIPAL_NOT_FOUND` | 404 | Requested principal not found in tenant | The principal named by the `subject_token` or `actor_token` no longer exists in the current tenant. Re-authenticate both parties and retry the exchange. |
 | `WYRD_AUTH_409_ADMIN_CONFLICT` | 409 | Admin resource already exists or is still referenced | A trusted issuer or workload binding with this key already exists, or the issuer still has live bindings. Use a distinct key, or delete the bindings first (or with --cascade). |
-| `WYRD_AUTH_409_CONNECTION_CONFLICT` | 409 | Tenant OIDC connection conflict | Re-read GET /v1/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`. |
-| `WYRD_AUTH_409_CONNECTION_NOT_TESTED` | 409 | Tenant OIDC candidate is not freshly tested | Run POST /v1/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test. |
+| `WYRD_AUTH_409_CONNECTION_CONFLICT` | 409 | Tenant OIDC connection conflict | Re-read GET /v1/tenants/`{tenantKey}`/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`. |
+| `WYRD_AUTH_409_CONNECTION_NOT_TESTED` | 409 | Tenant OIDC candidate is not freshly tested | Run POST /v1/tenants/`{tenantKey}`/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test. |
 | `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` | 409 | Tenant member limit reached | Delete a member, or raise the tenant's member_limit through the tenant or platform policy route, then retry. |
 | `WYRD_AUTH_409_WORKLOAD_BINDING_CONFLICT` | 409 | Workload family already has a runtime account | Each Service family has at most one family-restricted runtime account. Issue another credential on that account for rotation or concurrent releases, or first set the existing account's restriction to `unrestricted`. |
 | `WYRD_AUTH_413_CARD_SCOPE_TOO_LARGE` | 413 | Card scope too large | Reduce or split the selected root's declared Card graph so its transitive observation-target scope fits the token size limit, or select a root with a smaller graph. |
@@ -209,9 +209,9 @@ This page is generated from the error definitions in the Wyrd source.
 | --- | ---: | --- | --- |
 | `WYRD_GITHUB_400_INVALID_REQUEST` | 400 | Invalid GitHub request | Send the documented query parameters or JSON body; details.field names the rejected part. |
 | `WYRD_GITHUB_401_WEBHOOK_REFUSED` | 401 | GitHub webhook refused | Configure the GitHub App's webhook secret to equal the deployment's WYRD_GITHUB_WEBHOOK_SECRET. |
-| `WYRD_GITHUB_403_CONNECTION_REFUSED` | 403 | GitHub connection refused | Begin a new connection with POST /v1/integrations/github/connect and finish it in a browser signed in to Wyrd as the same principal, authorizing a GitHub account that can access the installation; details.reason names the refused check. |
+| `WYRD_GITHUB_403_CONNECTION_REFUSED` | 403 | GitHub connection refused | Begin a new connection with POST /v1/tenants/`{tenantKey}`/integrations/github/connect and finish it in a browser signed in to Wyrd as the same principal, authorizing a GitHub account that can access the installation; details.reason names the refused check. |
 | `WYRD_GITHUB_403_REPOSITORY_INACCESSIBLE` | 403 | GitHub repository not accessible | Select the repository in the tenant's GitHub installation and reconnect, or restore the installation; Wyrd uses a repository only while the installation can reach it and the tenant selected it. |
-| `WYRD_GITHUB_404_NOT_CONNECTED` | 404 | GitHub not connected | Connect the tenant with POST /v1/integrations/github/connect and complete the GitHub installation and authorization in a signed-in browser. |
+| `WYRD_GITHUB_404_NOT_CONNECTED` | 404 | GitHub not connected | Connect the tenant with POST /v1/tenants/`{tenantKey}`/integrations/github/connect and complete the GitHub installation and authorization in a signed-in browser. |
 | `WYRD_GITHUB_409_CONNECTION_CONFLICT` | 409 | GitHub connection conflict | An installation belongs to at most one tenant and a tenant to one installation: disconnect the existing association first, or begin a new connection when details.reason is connection_changed. |
 | `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE` | 409 | Pull request not reviewable | Request a review only for an open, ready pull request of a repository whose selected Repository declares pull_request bindings; details.reason is not_found, closed, draft or no_bindings, and no work was accepted. |
 | `WYRD_GITHUB_503_NOT_CONFIGURED` | 503 | GitHub integration not configured | Ask the deployment operator to configure the GitHub App (WYRD_GITHUB_* settings) and restart the server; every other Wyrd operation is unaffected. |
@@ -247,7 +247,7 @@ This page is generated from the error definitions in the Wyrd source.
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_OPERATOR_400_INVALID_CONNECTION` | 400 | Invalid Operator connection | Send the provider-tagged shape matching the connection's provider with a non-empty secret and a normalized https origin. |
-| `WYRD_OPERATOR_404_CONNECTION_NOT_FOUND` | 404 | Operator connection not found | List GET /v1/operator-connections in the same tenant and retry with one of those connection IDs. |
+| `WYRD_OPERATOR_404_CONNECTION_NOT_FOUND` | 404 | Operator connection not found | List GET /v1/tenants/`{tenantKey}`/operator-connections in the same tenant and retry with one of those connection IDs. |
 | `WYRD_OPERATOR_409_CONNECTION_CONFLICT` | 409 | Operator connection conflict | For a create, choose another name or PATCH the existing connection to rotate its secret; for a concurrent update, read the connection again and retry. |
 | `WYRD_OPERATOR_503_KEY_UNAVAILABLE` | 503 | Operator connection key unavailable | Configure [kms] (WYRD_KMS_*) and restore its wrapping backend so it can serve the active and retained keys, then retry. |
 
@@ -451,7 +451,7 @@ This page is generated from the error definitions in the Wyrd source.
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_STORAGE_400_ARTIFACT_TOO_LARGE` | 400 | Artifact size exceeds backend capacity | Split the artifact into multiple cards or use a backend with higher per-object limits. |
-| `WYRD_STORAGE_400_INVALID_UPLOAD_ID` | 400 | Upload id not recognised | Use the upload_id returned by POST /v1/cards/upload/init. |
+| `WYRD_STORAGE_400_INVALID_UPLOAD_ID` | 400 | Upload id not recognised | Use the upload_id returned by POST /v1/tenants/`{tenantKey}`/cards/upload/init. |
 | `WYRD_STORAGE_400_INVALID_URI` | 400 | Source URI failed to parse | Pass an absolute URI with a scheme and authority recognised by the configured backend. |
 | `WYRD_STORAGE_400_SHA256_INVALID` | 400 | Invalid SHA-256 in upload init | Recompute SHA-256 of the artifact and base64-encode the 32-byte digest. |
 | `WYRD_STORAGE_400_SHA256_MISMATCH` | 400 | Stored object SHA-256 does not match expected_sha256 | Recompute the SHA-256 of the artifact bytes and retry. |
@@ -461,7 +461,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_STORAGE_400_TENANT_PREFIX_INVALID` | 400 | Source URI tenant prefix is not a UUIDv7 | Object URIs must start with the caller's data_tenant_id. |
 | `WYRD_STORAGE_403_UPLOAD_FOREIGN_TENANT` | 403 | Upload belongs to a different tenant | Authenticate with a token whose data_tenant_id matches the upload's tenant prefix. |
 | `WYRD_STORAGE_404_OBJECT_NOT_FOUND` | 404 | Object not found in backend | Verify card_uid and relative_path; re-upload if the object was deleted. |
-| `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` | 404 | Upload id not found | Use the upload_id returned by POST /v1/cards/upload/init. |
+| `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` | 404 | Upload id not found | Use the upload_id returned by POST /v1/tenants/`{tenantKey}`/cards/upload/init. |
 | `WYRD_STORAGE_409_ENCRYPTION_MISSING` | 409 | Server-side encryption verification failed | Configure backend server-side encryption and retry. |
 | `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` | 409 | Card files are deleted with their Card | Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id. |
 | `WYRD_STORAGE_409_UPLOAD_NOT_PENDING` | 409 | Cannot complete or abort a terminal upload | Inspect upload status; only pending uploads can be completed or aborted. |
@@ -510,7 +510,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE` | 400 | Unsupported Bifrost type | Use a supported Bifrost column type; store open data in a Variant field. |
 | `WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM` | 400 | Expiration horizon below minimum | Send a horizon at least as long as the minimum reported for this table. |
 | `WYRD_VALA_400_EXPIRATION_HORIZON_INVALID` | 400 | Expiration horizon out of range | Send an amount from 1 to 36500 days or 1 to 1200 months. |
-| `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED` | 400 | Table does not support expiration | List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy. |
+| `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED` | 400 | Table does not support expiration | List expirable tables with GET /v1/tenants/`{tenantKey}`/bifrost/expiration; this table is retained and accepts no policy. |
 | `WYRD_VALA_400_FILTER_INVALID` | 400 | Query filter invalid | Correct the filter value; see the error detail for the offending field. |
 | `WYRD_VALA_400_INGEST_PROTO` | 400 | Invalid ingest request | Fix the ingest request fields and retry with a valid Wyrd ingest payload. |
 | `WYRD_VALA_400_OTLP_REQUEST_MALFORMED` | 400 | OTLP request body malformed | The OTLP request body could not be decoded. Verify the Content-Type matches the encoding (application/x-protobuf or application/json) and that the payload is a valid OTLP ExportRequest. |
@@ -593,9 +593,9 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VERIFICATION_400_INVALID_WINDOW` | 400 | Invalid Drift window | Send a UTC half-open drift_window with start before end spanning at most 31 days. |
 | `WYRD_VERIFICATION_404_APPROVAL_NOT_FOUND` | 404 | Verification approval not found | Read the execution and decide an approval_id listed in its approvals. |
 | `WYRD_VERIFICATION_404_BINDING_NOT_FOUND` | 404 | Verification binding not found | Read the owner Card's card.status.verification.binding_ids and retry with one of those binding IDs. |
-| `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND` | 404 | Verification execution not found | Use the execution_id returned by POST /v1/verification/enqueue in the same tenant; a just-accepted execution may take a moment to become visible. |
+| `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND` | 404 | Verification execution not found | Use the execution_id returned by POST /v1/tenants/`{tenantKey}`/verification/enqueue in the same tenant; a just-accepted execution may take a moment to become visible. |
 | `WYRD_VERIFICATION_404_FINDING_NOT_FOUND` | 404 | Verification finding not found | Read the execution's details: feedback targets a finding of its one valid retained report, by that report's producer step, fanout item and finding ID. |
-| `WYRD_VERIFICATION_404_PUBLICATION_NOT_FOUND` | 404 | Verification publication not found | List GET /v1/verification/executions/`{execution_id}`/publications and select a listed name with its exact producer attempt, item_index, and iteration_index. |
+| `WYRD_VERIFICATION_404_PUBLICATION_NOT_FOUND` | 404 | Verification publication not found | List GET /v1/tenants/`{tenantKey}`/verification/executions/`{execution_id}`/publications and select a listed name with its exact producer attempt, item_index, and iteration_index. |
 | `WYRD_VERIFICATION_404_TARGET_NOT_FOUND` | 404 | Verification target not found | Use an active Verifier Card UID and an active subject Card UID declared in the caller's tenant. |
 | `WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING` | 409 | Verification approval not pending | An accepted decision is final and an ended execution takes none: read the execution for the occurrence's status, and decide a pending occurrence of a current execution instead. |
 | `WYRD_VERIFICATION_409_BASELINE_LEGACY` | 409 | Verification baseline legacy | Register a new Verifier version so its baseline is refitted under the current format. |

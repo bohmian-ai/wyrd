@@ -900,9 +900,15 @@ mod tests {
         ));
     }
 
+    /// Verifies that `wyrd-auth-issue` sources stay free of `sqlx` imports.
+    ///
+    /// # Panics
+    /// Panics when any `.rs` file under `src/` references `sqlx`.
     #[test]
     fn no_sqlx_in_crate() {
-        assert_no_sqlx_in_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+        wyrd_dev_fixtures::assert_no_sqlx_in_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        );
     }
 
     #[test]
@@ -1104,27 +1110,5 @@ mod tests {
         "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b01"
             .parse()
             .expect("static tenant id is valid")
-    }
-
-    fn assert_no_sqlx_in_dir(path: impl AsRef<std::path::Path>) {
-        for entry in std::fs::read_dir(path).expect("source directory is readable") {
-            let entry = entry.expect("source entry is readable");
-            let path = entry.path();
-            if path.is_dir() {
-                assert_no_sqlx_in_dir(path);
-                continue;
-            }
-            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("rs") {
-                continue;
-            }
-            let source = std::fs::read_to_string(&path).expect("source file is readable");
-            let module_path = ["sql", "x::"].concat();
-            let import_path = ["use sql", "x"].concat();
-            assert!(
-                !source.contains(&module_path) && !source.contains(&import_path),
-                "{} must stay sqlx-free",
-                path.display()
-            );
-        }
     }
 }

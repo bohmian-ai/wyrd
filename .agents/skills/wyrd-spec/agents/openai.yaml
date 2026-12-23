@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Spec"
-  short_description: "Define falsifiable Wyrd acceptance criteria"
-  default_prompt: "Use $wyrd-spec to record the finalized design for my approval with falsifiable behavior, runtime invariants, execution evidence and failure controls."
+  short_description: "Specify one selected Wyrd change for approval"
+  default_prompt: "Use $wyrd-spec to record the selected change and its observable acceptance conditions for my approval."

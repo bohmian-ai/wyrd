@@ -315,13 +315,7 @@ impl Assistant {
             .await
             .expect("access token mints");
         let response = reqwest::Client::new()
-            .post(format!(
-                "{}/v1/verification/execute",
-                self.deployment
-                    .server()
-                    .base_url()
-                    .expect("bound server has a URL")
-            ))
+            .post(self.deployment.tenant_url("/verification/execute"))
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .header("traceparent", traceparent)
             .json(&json!({
@@ -1450,7 +1444,7 @@ pub(crate) async fn enqueue_as(
         .expect("the response names its execution")
 }
 
-/// The status and JSON body `POST /v1/verification/enqueue` answers `body`
+/// The status and JSON body `POST /v1/tenants/{tenantKey}/verification/enqueue` answers `body`
 /// with as `client` under `idempotency_key`.
 ///
 /// # Errors
@@ -1466,13 +1460,7 @@ pub(crate) async fn enqueue_response(
 ) -> reqwest::Result<(u16, serde_json::Value)> {
     let token = client.access_token().await.expect("access token mints");
     let response = reqwest::Client::new()
-        .post(format!(
-            "{}/v1/verification/enqueue",
-            deployment
-                .server()
-                .base_url()
-                .expect("bound server has a URL")
-        ))
+        .post(deployment.tenant_url("/verification/enqueue"))
         .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
         .header("idempotency-key", idempotency_key)
         .timeout(Duration::from_secs(5))
@@ -1641,13 +1629,7 @@ async fn grouped_support_resumes() {
         .expect("access token mints");
     let register_raw = async |card: serde_json::Value| {
         let response = reqwest::Client::new()
-            .post(format!(
-                "{}/v1/cards",
-                deployment
-                    .server()
-                    .base_url()
-                    .expect("bound server has a URL")
-            ))
+            .post(deployment.tenant_url("/cards"))
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .header(
                 "idempotency-key",
@@ -2441,13 +2423,7 @@ async fn grouped_coding_uses_declared_sources() {
             "artifacts": [],
         });
         let response = reqwest::Client::new()
-            .post(format!(
-                "{}/v1/cards",
-                deployment
-                    .server()
-                    .base_url()
-                    .expect("bound server has a URL")
-            ))
+            .post(deployment.tenant_url("/cards"))
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .header("Idempotency-Key", relative)
             .json(&json!({ "submissions": [card] }))
@@ -3215,10 +3191,16 @@ async fn grouped_executions_include_late_evidence() {
     assistant.deployment.shutdown().await;
 }
 
-/// Scribe outbox capacity of the staging-pressure story: the smallest even
-/// reserved-share capacity a server boots with. Its reserved three quarters,
-/// 22 writes, is what verifier calls may hold.
-const STAGING_CAPACITY: usize = 30;
+/// Scribe outbox capacity of the staging-pressure story: the smallest
+/// boot-valid capacity whose reserved three-quarters share is even, so
+/// two-write verifier calls fill every reserved slot without remainder.
+const STAGING_CAPACITY: usize = {
+    let mut capacity = wyrd_testing::WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY;
+    while !(capacity * 3 / 4).is_multiple_of(2) {
+        capacity += 1;
+    }
+    capacity
+};
 
 /// Direct judgments that hold the whole reserved share, an inputs and a
 /// result write each. The server's own background writes, such as object

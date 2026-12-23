@@ -376,10 +376,11 @@ class Attribution(BaseModel):
 
 
 def grants(tool_scope: str | dict[str, object]) -> list[str | dict[str, object]]:
-    """Run and read Verifiers, invoke the gateway, read Cards and Bifrost, and call the tools ``tool_scope`` covers."""
+    """Run and read Verifiers, read Executions, invoke the gateway, read Cards and Bifrost, and call the tools ``tool_scope`` covers."""
     return [
         {"resource": "verifier", "action": "run", "scope": "all"},
         {"resource": "verifier", "action": "read", "scope": "all"},
+        {"resource": "executions", "action": "read", "scope": "all"},
         {"resource": "gateway", "action": "invoke", "scope": "all"},
         {"resource": "tool", "action": "invoke", "scope": tool_scope},
         {"resource": "cards", "action": "read", "scope": "all"},
@@ -825,7 +826,7 @@ def test_file_inputs_use_shared_uploads(desk: WyrdState, wyrd_server: WyrdTestSe
 
     for content in [path.read_bytes(), in_memory]:
         planned = httpx.post(
-            f"{wyrd_server.base_url}/v1/verification/evidence",
+            f"{wyrd_server.base_url}/v1/tenants/{wyrd_server.tenant_slug}/verification/evidence",
             headers={"x-wyrd-access-token": f"Bearer {wyrd_server.access_token()}"},
             json={
                 "files": [
@@ -963,7 +964,7 @@ def test_hosted_tools_need_the_tool_and_domain_grants(
             "no_domain_grant",
             ["tool:invoke", "cards:read"],
             (TOOLS[0], TOOLS[2]),
-            QUERY_FORBIDDEN,
+            DENIED,
         ),
     ):
         key = wyrd_server.scoped_api_key(name, [*VERIFIES, *extra])
@@ -1055,7 +1056,14 @@ def test_code_mode_reduces_evidence_and_preserves_citations(
 ) -> None:
     key = wyrd_server.scoped_api_key(
         "code_reducer",
-        [*VERIFIES, "verifier:read", "tool:invoke", "cards:read", "bifrost_query:read"],
+        [
+            *VERIFIES,
+            "verifier:read",
+            "executions:read",
+            "tool:invoke",
+            "cards:read",
+            "bifrost_query:read",
+        ],
     )
     observe = WyrdState.from_path(policy_desk_bundle, WyrdClient(credential=key)).run().observe
 
@@ -1077,7 +1085,7 @@ def test_code_mode_reduces_evidence_and_preserves_citations(
     kept = retained(wyrd_server, waited.execution_id)
     assert (kept["requirements"], kept["steps"]) == (described["requirements"], described["steps"])
 
-    denied = f"query {QUERY_FORBIDDEN} repaired True"
+    denied = f"query {DENIED} repaired True"
     for name, extra, children, printed in (
         (
             "NESTED no_domain_grant",
@@ -1104,7 +1112,7 @@ def test_code_mode_reduces_evidence_and_preserves_citations(
         ], name
         for call in calls:
             if "error" in call:
-                assert QUERY_FORBIDDEN in call["error"], (name, call)
+                assert DENIED in call["error"], (name, call)
                 assert (call.get("output_sha256"), call["returned_bytes"]) == (None, 0), name
         turn = next(
             body
@@ -2546,7 +2554,7 @@ def test_a_judge_cites_a_prior_run_output_it_opened(
             "arguments": {
                 "source": {
                     "artifact": {
-                        "card": {"from_result": 1, "at": ["items", 0, "card"]},
+                        "card": {"from_result": 1, "at": ["items", 0, "card_ref"]},
                         "path": "tables/predictions.csv",
                     }
                 },
@@ -2632,7 +2640,7 @@ def test_a_judge_cites_a_prior_run_output_it_opened(
     # A downloaded copy is cited as its original; once the copy is overwritten,
     # the reference issued for it still names the retained original.
     copy = "/work/predictions.csv"
-    card = {"from_result": 1, "at": ["items", 0, "card"]}
+    card = {"from_result": 1, "at": ["items", 0, "card_ref"]}
     custody: list[dict[str, object]] = [
         *discover[:2],
         {
@@ -2694,7 +2702,7 @@ def test_saved_citations_resolve_to_their_exact_originals(
 
     # The judge opens a crop of the discovered plot, a projection of its table,
     # and the mounted notes, then cites the crop, a row and a line.
-    card = {"from_result": 1, "at": ["items", 0, "card"]}
+    card = {"from_result": 1, "at": ["items", 0, "card_ref"]}
     calls: list[dict[str, object]] = [
         {"tool": "experiments.search_runs", "arguments": {**finished, "limit": 1}},
         {
@@ -2762,7 +2770,7 @@ def test_saved_citations_resolve_to_their_exact_originals(
     [recorded] = [each for each in saved["requirements"] if each["id"] == "supported"]
     assert recorded["citations"] == supported["citations"]
     evidence = saved["evidence"]
-    produced = listed["items"][0]["card"]
+    produced = listed["items"][0]["card_ref"]
 
     def resolved(slot: str) -> tuple[object, object]:
         original = cast("dict[str, object]", evidence[slot])
@@ -3156,10 +3164,14 @@ def test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output(
     assert latest["run_id"] == candidate
     assert latest["source"] == {"uri": "jobs/candidate.py"}, "the producing source is kept"
     assert unmatched["items"] == [], "no Run matches, so none is selected"
-    [output] = outputs["items"]
-    assert output["path"] == "outputs" and output["current"] is True
-    produced = output["card"]
+    assert [each["path"] for each in outputs["items"]] == [
+        "outputs/plots/roc.png",
+        "outputs/tables/predictions.csv",
+    ]
+    assert all(each["current"] is True for each in outputs["items"])
+    produced = outputs["items"][0]["card_ref"]
     assert produced["kind"] == "Artifact" and produced["uid"]
+    assert outputs["items"][1]["card_ref"] == produced
 
     # A Run finishing later never retargets the continuation; a new search selects it.
     late = produce("late", PREDICTIONS)

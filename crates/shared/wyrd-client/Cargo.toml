@@ -79,12 +79,12 @@ workspace-hack.workspace = true
 # The ambient OpenTelemetry span a gateway call propagates.
 opentelemetry_sdk = { workspace = true }
 secrecy = { workspace = true }
-vala-bifrost-redux = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
-wyrd-testing = { workspace = true }
-wyrd-tonic = { path = "../../wyrd/wyrd-tonic", features = ["client", "server"] }
+# Client HTTP timing observations are proved by this crate's own integration tests.
+wyrd-benchmark = { workspace = true, features = ["bench"] }
+wyrd-dev-fixtures = { workspace = true, features = ["peer-ca"] }
 
 [lints]
 workspace = true

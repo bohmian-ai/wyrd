@@ -10,12 +10,12 @@ use std::sync::Arc;
 use arrow::array::{Int64Array, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::oracle::codec::remote_scan_filter_for_test;
 use datafusion_proto::protobuf::PhysicalPlanNode;
 use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
 use serde::Deserialize;
-use vala_bifrost_redux::oracle::codec::remote_scan_filter_for_test;
 use wyrd_client::bifrost::BifrostClientError;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_tonic::prost::Message as _;
 
 use super::support::PeerJourneyError;

@@ -2052,8 +2052,10 @@ mod tests {
     };
     use wyrd_spec::reference::CardRef;
 
-    use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS, ResumeRun, ResumeState, UploadedArtifact};
+    use super::{ExperimentRun, FINAL_ATTEMPTS, ResumeRun, ResumeState, UploadedArtifact};
 
+    /// The tenant-scoped path the test client sends `super::RUNS` requests to.
+    const RUNS: &str = "/v1/tenants/acme/experiments/runs";
     /// Run id every test records into.
     const RUN: &str = "01a1fbca-1a7f-7903-b019-f43880cc4523";
     /// A delivery interval long enough that only `end` delivers.
@@ -2097,6 +2099,7 @@ mod tests {
     fn client(server: &MockServer) -> crate::WyrdClient {
         crate::WyrdClient::with_config(crate::config::ClientConfig {
             credential: Some(SecretString::from("test-api-key")),
+            tenant: Some("acme".to_owned()),
             http: crate::transport::HttpConfig {
                 base_url: server.uri(),
                 ..crate::transport::HttpConfig::default()

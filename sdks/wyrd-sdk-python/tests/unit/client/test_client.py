@@ -40,7 +40,7 @@ def test_grpc_url_derives_from_server_url_unless_overridden(monkeypatch: pytest.
 
     derived = WyrdClient(server_url="https://wyrd.example.com/", credential="wyrd_test_actor")
     assert derived.server_url == "https://wyrd.example.com"
-    assert derived.grpc_url == "https://wyrd.example.com:50051"
+    assert derived.grpc_url == "https://wyrd.example.com:443"
 
     overridden = WyrdClient(
         server_url="https://wyrd.example.com",
@@ -58,7 +58,7 @@ def test_wyrd_server_url_alone_sets_both_endpoints(monkeypatch: pytest.MonkeyPat
 
     client = WyrdClient(credential="wyrd_test_actor")
     assert client.server_url == "https://wyrd.internal:8080"
-    assert client.grpc_url == "https://wyrd.internal:50051"
+    assert client.grpc_url == "https://wyrd.internal:8080"
 
 
 def test_wyrd_tenant_is_refused_beside_a_self_naming_credential(monkeypatch):
@@ -75,8 +75,17 @@ def test_wyrd_tenant_is_refused_beside_a_self_naming_credential(monkeypatch):
 
     monkeypatch.setenv("WYRD_TENANT", "acme")
     monkeypatch.setenv("WYRD_SERVER_URL", "http://127.0.0.1:9")
-    monkeypatch.setenv("WYRD_ACCESS_TOKEN", "wyrd_test_actor")
-    for build in (lambda: WyrdClient(credential="wyrd_test_actor"), Cards.connect):
+    monkeypatch.delenv("WYRD_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("WYRD_API_KEY", "wyrd_sk_test_actor")
+    for build in (lambda: WyrdClient(credential="wyrd_sk_test_actor"), Cards.connect):
         with pytest.raises(WyrdError) as captured:
             build()
         assert captured.value.code == "WYRD_CLIENT_400_CONFIG_INVALID"
+
+
+def test_explicit_workspace_routes_a_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wyrd import WyrdClient
+
+    monkeypatch.setenv("WYRD_TENANT", "acme")
+    client = WyrdClient(server_url="https://wyrd.example.com", credential="test-bearer")
+    assert client.server_url == "https://wyrd.example.com"

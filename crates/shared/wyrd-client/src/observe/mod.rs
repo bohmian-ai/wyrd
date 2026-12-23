@@ -136,7 +136,7 @@ impl Run {
     /// The exact Card this view observes, which every observation carries as
     /// its correlation and a foreign runtime attaches to its trace spans.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn subject(&self) -> &CardRef {
         &self.subject
     }
@@ -270,7 +270,7 @@ impl Observe<'_> {
     /// Returns `WYRD_SPEC_400_VALIDATION` naming `group_id` when the text is
     /// empty, longer than 256 bytes, or holds whitespace or a control
     /// character.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn grouped(self, group_id: Option<&str>) -> Result<Self, WyrdError> {
         let Some(group_id) = group_id else {
             return Ok(self);
@@ -416,7 +416,7 @@ impl Observe<'_> {
     ///
     /// # Errors
     /// As [`Observe::submit`], before any execution request.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn stage(
         &self,
         verifier: &str,
@@ -468,7 +468,7 @@ impl Observe<'_> {
     ///
     /// # Cancellation
     /// As [`Observe::submit`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn enqueue_staged(&self, staged: Staged) -> Result<Submission, WyrdError> {
         self.finish(staged).await
     }
@@ -607,7 +607,7 @@ impl RunBifrost<'_> {
     ///
     /// # Cancellation
     /// As [`RunBifrost::write_to`], including its retry contract.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn write_json(&self, table: Option<&str>, json: &str) -> Result<(), WyrdError> {
         self.write_value(table, &parse_json(json, "write row")?)
             .await
@@ -720,7 +720,7 @@ fn to_value<T: Serialize>(value: &T, field: &str) -> Result<Value, WyrdError> {
 ///
 /// # Errors
 /// Returns `WYRD_SDK_400_INVALID_OBSERVATION` when the text is not valid JSON.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 fn parse_json(text: &str, field: &str) -> Result<Value, WyrdError> {
     serde_json::from_str(text).map_err(|error| {
         invalid_observation(

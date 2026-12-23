@@ -1249,7 +1249,7 @@ async fn native_ingress_preserves_named_deployments() {
 /// # Panics
 /// Panics when a setup step fails.
 async fn stable_account() -> (Inference, CardRef, CardRef, String, String) {
-    stable_account_with(WyrdTestServer::builder()).await
+    Box::pin(stable_account_with(WyrdTestServer::builder())).await
 }
 
 /// [`stable_account`] on a server `builder` configures further.

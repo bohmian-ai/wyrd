@@ -1,0 +1,131 @@
+.workflow{--p:22px;--mono:'IBM Plex Mono',monospace}
+.workflow a,.workflow a:hover,.workflow a:visited{text-decoration:none;color:inherit}
+.workflow .rTop{gap:9px}
+.workflow .rTitle{padding:15px var(--p)}
+.workflow h1{font-size:18px}
+.workflow h2{font-size:16px;margin:0 0 7px}
+.workflow .rScroll{display:block}
+.states,.topTabs,.wh,.metaR,.stepTitle,.graphBar,.subtabs,.traceR,.fileRow,.spanRow,.supports,.support,.memberR,.ovRow,.citation,.graphNode span,.legendR,.textLink,.next,.prev,.noGraph{display:flex;align-items:center;gap:9px}
+.states{gap:15px}
+.states .rv{white-space:nowrap}
+.workflow .pill{display:inline-flex;font:500 11px/1.55 Inter,sans-serif;letter-spacing:0;padding:2px 7px;border:1px solid var(--edge);color:var(--muted);background:var(--sub);border-radius:5px;white-space:nowrap}
+.workflow .pill.red{background:var(--errorbg);color:var(--bad);border-color:transparent}
+.workflow .pill.green{color:var(--good);background:var(--mint);border-color:transparent}
+.workflow .topTabs,.workflow .subtabs{border-bottom:1px solid var(--edge);padding:0 var(--p);gap:23px;min-height:39px;overflow:auto;white-space:nowrap}
+.workflow .topTabs{background:var(--sub)}
+.topTabs a,.subtabs button{display:flex;align-items:center;height:39px;font-weight:500;border-bottom:2px solid transparent;color:var(--muted);border-radius:0;padding:0}
+.workflow .current,.topTabs a:hover,.subtabs button:hover{color:var(--accent);border-color:var(--accent)}
+.workflow .textLink,.workflow .next,.workflow .prev,.workflow .citation{color:var(--accent);font-size:12px;font-weight:500}
+.workflow .textLink{display:inline-flex}
+.workflow .textLink:hover,.workflow .citation:hover,.workflow .next:hover,.workflow .prev:hover{text-decoration:underline}
+.workflow .btn.primary{color:#251830}
+.workflow .wh,.metaR,.stepTitle,.graphBar,.ovRow,.memberR{padding:0 var(--p);min-height:46px;border-bottom:1px solid var(--edge)}
+.workflow .wh>svg,.stepTitle>svg,.graphBar>svg,.ovRow>svg:first-child,.memberR>svg{color:var(--accent)}
+.stepTitle{min-height:54px}
+.stepTitle h2{margin:0}
+.stepTitle .rv{margin-left:6px}
+.metaR{color:var(--muted);font-size:12px;background:var(--sub);min-height:39px;flex-wrap:wrap;padding-block:7px}
+.wh b,.metaR b{color:var(--fg);font-size:13px}
+.workflow code,.raw pre,.workflow .lines code{font:12px/1.6 var(--mono)}
+.graphBar{min-height:40px;font-size:12px;gap:10px}
+.legendR{font-size:11px;color:var(--muted);margin-right:12px}
+.legendR i{width:24px;border-top:1.5px solid var(--bar)}
+.legendR .dashed{border-top-style:dashed}
+.graphBar .tool{padding:4px 6px;display:flex;align-items:center;justify-content:center;border:1px solid var(--edge);border-radius:5px;font-size:11px;min-width:26px;height:25px}
+.graphView{overflow:auto;background:radial-gradient(circle,color-mix(in srgb,var(--bar) 24%,transparent) .85px,transparent 1px) 0 0/14px 14px;border-bottom:1px solid var(--edge);cursor:grab}
+.graphStage{position:relative;height:204px}
+.graphStage>svg{width:100%;height:100%;position:absolute;inset:0}
+.edges path{stroke:var(--bar);stroke-width:1.3;fill:none}
+.dataEdge path{stroke-dasharray:5 4}
+.edges text{fill:var(--muted);text-anchor:middle;font:11px Inter}
+.workflow .graphNode{position:absolute;top:33%;height:34%;border-radius:8px;display:flex;flex-direction:column;justify-content:center;padding:0 11px;text-align:left;background:var(--bg);border:1px solid var(--edge);box-shadow:0 1px 2px #391c3009;gap:6px}
+.graphNode span{font-size:11px;gap:6px;width:100%;color:var(--muted)}
+.graphNode b{color:var(--fg);font-size:13px}
+.graphNode i,aside i{display:flex}
+.graphNode span>svg{color:var(--accent)}
+.workflow .graphNode.active,.workflow .graphNode:hover{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);background:var(--soft)}
+.graphNode.judge span>svg{color:var(--warning)}
+.splitR,.splitEven,.ovGrid,.ovMeta{display:grid;grid-template-columns:300px minmax(0,1fr);align-items:stretch}
+.splitEven,.ovGrid,.ovMeta{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.splitR>div,.splitEven>div,.ovGrid>div{min-width:0}
+.splitR>div:first-child,.splitEven>div:first-child,.ovGrid>div:first-child,.ovMeta>dl:first-child{border-right:1px solid var(--edge)}
+.splitR,.splitEven,.ovGrid,.ovMeta{border-bottom:1px solid var(--edge)}
+.workflow .fileRow,.workflow .spanRow{width:100%;border-bottom:1px solid var(--edge);min-height:44px;border-radius:0;padding:10px 17px;text-align:left;gap:7px;font-size:12px}
+.fileRow svg,.spanRow code{flex-shrink:0}
+.fileRow small,.ovRow small,.spanRow small{font-size:12px}
+.fileRow small:not(.pass,.fail),.ovRow small,.spanRow small,.spanRow code{color:var(--muted)}
+.spanRow small{display:block;margin-top:3px}
+.fileRow.on,.spanRow.on,.fileRow:hover,.spanRow:hover,.workflow .ovRow:hover{background:var(--soft);box-shadow:inset 3px 0 var(--accent)}
+.fileRow i{display:flex}
+.workflow .textPad{padding:18px var(--p);overflow-wrap:anywhere}
+.workflow p{max-width:78ch}
+.workflow .textPad>p:last-child{margin-bottom:0}
+.textPad .eyebrow{margin-bottom:13px}
+.traceR{padding:12px 14px;background:var(--sub);border-radius:6px;flex-wrap:wrap}
+.data{display:grid;grid-template-columns:minmax(100px,30%) minmax(0,1fr);gap:13px;margin:0;padding:18px var(--p);align-items:start}
+.data dt{font-size:12px;color:var(--muted)}
+.data dd{margin:0;overflow-wrap:anywhere}
+.workflow .raw{border-top:1px solid var(--edge);padding:14px var(--p)}
+.workflow summary{color:var(--accent);cursor:pointer;font-weight:500}
+.workflow summary svg{margin-right:7px;vertical-align:middle}
+.raw pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--codebg);padding:14px;margin:12px 0 0}
+.lines,.patch{background:var(--codebg);overflow:auto;padding:8px 0;max-height:480px}
+.lines>div,.patch code{min-height:21px;display:flex;white-space:pre;min-width:max-content;padding-right:15px}
+.lines>div>span{min-width:48px;text-align:right;font:11px/21px var(--mono);margin-right:16px;user-select:none;color:var(--muted)}
+.lines .marked,.hunk{background:var(--soft);color:var(--accent)}
+.patch code{padding:2px 16px}
+.added{background:var(--mint);color:var(--good)}
+.removed{background:var(--errorbg);color:var(--bad)}
+.workflow .wh .subtabs{padding:0;gap:15px;border:0}
+.wh .subtabs button{font-size:12px}
+.meterR{font-size:12px;color:var(--muted);padding:16px var(--p);border-bottom:1px solid var(--edge)}
+.meterR b{color:var(--fg)}
+.meterR div{background:var(--sub);height:6px;border-radius:4px;margin:10px 0}
+.meterR i{display:block;width:58.2%;background:var(--bar);height:100%;border-radius:4px}
+.supports{flex-wrap:wrap;margin:12px 0 18px}
+.workflow .support{padding:6px 10px;border-radius:5px;background:var(--soft);font-size:12px;color:var(--accent);gap:6px}
+.support:hover{box-shadow:0 0 0 1px var(--bar)}
+.workflow .citation{border-bottom:1px solid var(--edge);padding:12px 0}
+.memberR{background:var(--sub);min-height:58px;gap:15px}
+.workflow .ovRow{min-height:48px}
+.ovRow:last-child{border:0}
+.ovGrid .textPad+.wh{border-top:1px solid var(--edge)}
+.ovGrid .textPad h2{font-size:15px}
+.workflow .rBody{min-height:540px;grid-template-columns:235px minmax(0,1fr) 260px}
+.workflow .rBody .issue>span{flex-wrap:wrap}
+.noGraph{padding:15px;flex-wrap:wrap;border-bottom:1px solid var(--edge);color:var(--muted)}
+.noGraph a{color:var(--accent)}
+.workflow .noGraph a.current{font-weight:600}
+@container(max-width:1040px){.workflow .rBody{grid-template-columns:225px minmax(0,1fr)}.workflow .splitR{grid-template-columns:245px minmax(0,1fr)}.rTitle .states{flex-wrap:wrap}.workflow .fileRow{padding-inline:8px;overflow-wrap:anywhere}.workflow .rTitle{flex-wrap:wrap}.workflow .rTitle .subline{margin-left:0}.workflow .wh{flex-wrap:wrap;padding-block:5px}}
+@container(max-width:780px){.workflow .splitR,.workflow .splitEven,.ovMeta,.ovGrid,.workflow .rBody{display:block}.workflow .legendR,.workflow .rTop .pill,.workflow .rTop>.muted{display:none}.workflow .wh,.stepTitle,.memberR,.graphBar,.rTop{flex-wrap:wrap;padding-block:8px}.workflow .fileRow,.workflow .spanRow{min-height:34px}.workflow .data{gap:8px}.workflow .rTitle h1{font-size:15px}.workflow .ovRow{flex-wrap:wrap}.workflow .rTop{height:auto}.workflow .graphStage{height:185px}.workflow .topTabs{gap:14px}}
+.workflow .pill.high{color:#c2410c;border-color:currentColor;background:var(--bg)}
+.dark .workflow .pill.high{color:#fb923c}
+.summaryR{border-bottom:1px solid var(--edge);font-size:13px}
+.othersR{border-top:1px solid var(--edge);margin-top:20px;padding-top:16px;font-size:12px}
+.workflow .stepTitle .tool{padding:5px 9px;border:1px solid var(--edge);border-radius:5px;font-size:12px}
+.states .labelState{color:var(--muted);font-size:11px}
+.states{gap:8px}
+.workflow .states .rv+.labelState{margin-left:8px}
+.workflow .lines,.workflow .patch{overscroll-behavior:contain}
+.workflow .data dd{min-width:0}
+.workflow a.btn,.workflow button.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;line-height:1.2;padding-block:0;white-space:nowrap}
+.workflow a.btn svg{display:block;flex:none}
+.workflow .states{flex-direction:column;align-items:end;gap:5px}
+.workflow .states .rv{font-size:14px;font-weight:600}
+.workflow [data-role]{color:var(--syn-default,var(--fg))}
+.workflow [data-role=keyword]{color:#843785}
+.workflow [data-role=function],.workflow [data-role=type]{color:#2058a2}
+.workflow [data-role=string]{color:#116749}
+.workflow [data-role=constant],.workflow [data-role=number]{color:#95410b}
+.workflow [data-role=parameter]{color:#784190}
+.workflow [data-role=comment]{color:#666275;font-style:italic}
+.workflow [data-role=punctuation]{color:#62556c}
+.dark .workflow [data-role=keyword],.dark .workflow [data-role=parameter]{color:#e7a4f5}
+.dark .workflow [data-role=function],.dark .workflow [data-role=type]{color:#8fc1ff}
+.dark .workflow [data-role=string]{color:#8fdeb4}
+.dark .workflow [data-role=constant],.dark .workflow [data-role=number]{color:#ffc087}
+.dark .workflow [data-role=comment],.dark .workflow [data-role=punctuation]{color:#c4b8c9}
+.workflow .patch code{display:block;color:var(--fg);width:max-content;min-width:100%}
+.workflow code{font-variant-ligatures:none}
+
+.workflow .states strong{font-size:14px;white-space:nowrap}

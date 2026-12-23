@@ -33,7 +33,12 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when the deployment cannot start or the connection fails.
-    async fn connected() -> (GithubAppMock, Deployment, GithubConnection, String) {
+    async fn connected() -> (
+        GithubAppMock,
+        Deployment,
+        GithubConnection,
+        (String, String, String),
+    ) {
         let mock = GithubAppMock::start().expect("the GitHub mock starts");
         mock.add_installation(101, &[(1, "acme/api"), (2, "acme/web")]);
         mock.add_user("octo", &[101]);
@@ -41,9 +46,13 @@ mod pg_tests {
         mock.install_target(101);
         let deployment =
             Deployment::start_with(WyrdTestServer::builder().with_github_app_for_test(&mock)).await;
-        let key = deployment.key("github_admin", &["admin"]).await;
-        let connection = deployment.connect_github(&key).await;
-        (mock, deployment, connection, key)
+        let admin = deployment
+            .password_user_key("github_admin", &["admin"])
+            .await;
+        let connection = deployment
+            .connect_github(&admin.0, &admin.1, &admin.2)
+            .await;
+        (mock, deployment, connection, admin)
     }
 
     /// A checkout of the checked-in `repository_declaration` fixtures whose
@@ -471,7 +480,7 @@ mod pg_tests {
 
         mock.add_installation(101, &[(1, "acme/api-renamed"), (2, "acme/web")]);
         connection.disconnect().await.expect("connection releases");
-        deployment.connect_github(&key).await;
+        deployment.connect_github(&key.0, &key.1, &key.2).await;
         let renamed = declare_toml(&cards, &checkout(&mock, "acme/api-renamed"), "minimal")
             .await
             .expect("the renamed repository declares");

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::WyrdClient;
 use futures_util::StreamExt;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use reqwest::Method;
 use wyrd_loader::DeclarationInput;
 use wyrd_semver::VersionBlock;
@@ -13,14 +13,14 @@ use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::reference::CardRef;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use wyrd_spec::registry::GetCardResponse;
 use wyrd_spec::registry::{
     CardInventoryResponse, CardLookupRequest, CardLookupResponse, ListCardsRequest,
     ListCardsResponse, ListRepositoriesRequest, ListRepositoriesResponse, RelatedCardsRequest,
     RelatedCardsResponse,
 };
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use wyrd_spec::storage::{DownloadInitRequest, DownloadInitResponse};
 
 use crate::cards::download;
@@ -212,7 +212,7 @@ impl Cards {
     /// # Errors
     /// Returns a Wyrd error when inventory lookup, destination preparation,
     /// transfer, or integrity verification fails.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn download_artifacts_to(
         &self,
         card_uid: &CardUid,
@@ -246,7 +246,7 @@ impl Cards {
     /// The returned context shares this handle's transport, authentication
     /// cache, and storage client without exposing their implementation types.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn registry_context(&self) -> RegistryContext {
         RegistryContext::new(Arc::clone(&self.engine))
     }
@@ -519,7 +519,7 @@ impl Cards {
     /// # Errors
     /// Returns a Wyrd error when the selector is invalid, the Card is absent,
     /// or the server request fails.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn get_response(&self, selector: CardSelector) -> Result<GetCardResponse, WyrdError> {
         reads::get_response(&self.engine.client, &selector)
             .await
@@ -646,7 +646,7 @@ impl Cards {
     /// # Errors
     /// Returns a Wyrd error when the Card or artifact is absent, unauthorized,
     /// or the server cannot mint a download plan.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn download_init(
         &self,
         request: DownloadInitRequest,
@@ -888,6 +888,7 @@ mod tests {
     fn test_client(server: &MockServer) -> crate::WyrdClient {
         crate::WyrdClient::with_config(crate::config::ClientConfig {
             credential: Some(SecretString::from("test-api-key")),
+            tenant: Some("acme".to_owned()),
             http: crate::transport::HttpConfig {
                 base_url: server.uri(),
                 ..crate::transport::HttpConfig::default()
@@ -920,7 +921,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("/v1/cards/{card_uid}/artifacts")))
+            .and(path(format!("/v1/tenants/acme/cards/{card_uid}/artifacts")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "artifacts": [
                     {
@@ -940,7 +941,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/cards/download/init"))
+            .and(path("/v1/tenants/acme/cards/download/init"))
             .and(body_json(serde_json::json!({
                 "card_uid": card_uid.clone(),
                 "relative_path": "first.bin",
@@ -957,7 +958,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/cards/download/init"))
+            .and(path("/v1/tenants/acme/cards/download/init"))
             .and(body_json(serde_json::json!({
                 "card_uid": card_uid.clone(),
                 "relative_path": "nested/second.bin",
@@ -1153,7 +1154,7 @@ mod tests {
         let envelopes = supported_kind_envelopes();
         for (kind, card) in &envelopes {
             Mock::given(method("GET"))
-                .and(path("/v1/cards/by-ref"))
+                .and(path("/v1/tenants/acme/cards/by-ref"))
                 .and(query_param("kind", kind.wire_name()))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "card": card,
@@ -1220,7 +1221,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/v1/cards/by-ref"))
+            .and(path("/v1/tenants/acme/cards/by-ref"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "card": {
                     "apiVersion": "wyrd/v1",
@@ -1239,7 +1240,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("/v1/cards/{uid}/artifacts")))
+            .and(path(format!("/v1/tenants/acme/cards/{uid}/artifacts")))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"artifacts": []})),
             )

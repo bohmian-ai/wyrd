@@ -783,7 +783,7 @@ mod pg_tests {
         }
 
         // An abandoned read settles in Oracle before the tool returns.
-        let observer = vala_bifrost_redux::oracle::query_lifecycle_observer_for_test();
+        let observer = bifrost_oracle::oracle::query_lifecycle_observer_for_test();
         let settled_target = observer.completed().saturating_add(1);
         server.stall_next_query_after_schema();
         let handle = client

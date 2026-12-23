@@ -1,0 +1,19 @@
+{
+  "scope": "Packet authoring and focused source validation; no implementation acceptance verdict",
+  "repositories": [
+    {
+      "root": "/home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-vortex",
+      "head": "57448e8f80db17c5e0c61e89e9fab1d5166e1595",
+      "initial_tracked_diff_sha256": "201597a37413453de7bd53ac739566bde1be859bf47e5b92b7ea8a7541a11336",
+      "source_and_build_digest": "491f266b63202a2019c61b2aebab0e3293c7ff31949e966a182b0135d46bf988",
+      "source_and_build_files": 1594
+    },
+    {
+      "root": "/home/thorrester/Documents/GitHub/vortex",
+      "head": "06d8267928d3e5f179d555926ede2752cb470acd",
+      "initial_tracked_diff_sha256": "2988f67081187cc1abffd05fde830724086f1a5c62bfccb0c5fe3b7c24c9cacc",
+      "source_and_build_digest": "a67cc80946c1eb21b01c4da58bf66de22f17490458780186c796d48f05264cfd",
+      "source_and_build_files": 2610
+    }
+  ]
+}

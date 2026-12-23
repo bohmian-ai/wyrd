@@ -2,8 +2,9 @@
 //!
 //! A [`MockServer`] stands in for the GitHub releases API and its asset
 //! downloads, and a fixed test key stands in for the release signing key, so
-//! these prove release selection, signature and digest verification, and
-//! failure-safe replacement without live GitHub access.
+//! these prove release selection, signature and digest verification, embedded
+//! SPA payload verification (`wyrd-server check-spa`), and failure-safe
+//! replacement without live GitHub access.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -40,52 +41,29 @@ struct MockRelease {
     assets: Vec<(String, Vec<u8>)>,
 }
 
-/// Production React Router v7 UI files staged under the bundle root:
-/// the ES module package and installed production dependencies, the standalone
-/// Node listener, the server bundle, and client static assets.
-const UI_PAYLOAD: [(&str, &str); 6] = [
-    (
-        "ui/package.json",
-        r#"{"name":"wyrd-ui","private":true,"type":"module","dependencies":{"@fontsource/fragment-mono":"5.3.0","jose":"6.2.12"}}"#,
-    ),
-    (
-        "ui/node_modules/@fontsource/fragment-mono/package.json",
-        r#"{"name":"@fontsource/fragment-mono","version":"5.3.0"}"#,
-    ),
-    (
-        "ui/node_modules/jose/package.json",
-        r#"{"name":"jose","version":"6.2.12","type":"module"}"#,
-    ),
-    (
-        "ui/build/index.js",
-        "import * as build from './server/index.js';\n",
-    ),
-    ("ui/build/server/index.js", "export const routes = {};\n"),
-    ("ui/build/client/assets/entry-A.js", "export {};\n"),
-];
-
-/// Build a gzipped server bundle whose `wyrd-server` prints `version` and
-/// whose `ui/` holds the complete production payload [`UI_PAYLOAD`], after
-/// `edit` alters the staged content root.
+/// Build a gzipped single-executable server bundle whose `wyrd-server` prints
+/// `version` normally and handles `check-spa` according to `embedded_spa`,
+/// after `edit` alters the staged content root.
 ///
 /// # Panics
 /// Panics when the scratch directory or system `tar` fails.
-fn bundle_with(version: &str, edit: impl Fn(&Path)) -> Vec<u8> {
+fn bundle_with(version: &str, embedded_spa: bool, edit: impl Fn(&Path)) -> Vec<u8> {
     let work = tempfile::tempdir().expect("scratch directory");
     let content = work.path().join("content");
-    for (file, contents) in UI_PAYLOAD {
-        let file = content.join(file);
-        std::fs::create_dir_all(file.parent().expect("payload file parent")).expect("UI layout");
-        std::fs::write(file, contents).expect("UI payload file");
-    }
-    edit(&content);
+    std::fs::create_dir_all(&content).expect("content directory");
     let binary = content.join("wyrd-server");
-    std::fs::write(&binary, format!("#!/bin/sh\necho wyrd-server {version}\n")).expect("binary");
-    std::fs::set_permissions(
+    let check_branch = if embedded_spa {
+        "  check-spa)\n    echo 'Embedded SPA assets verified.'\n    exit 0\n    ;;\n"
+    } else {
+        "  check-spa)\n    echo 'wyrd-server: fatal error: embedded SPA root `/` returned 503 Service Unavailable (expected 200 OK)' >&2\n    exit 70\n    ;;\n"
+    };
+    std::fs::write(
         &binary,
-        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        format!("#!/bin/sh\ncase \"$1\" in\n{check_branch}esac\necho wyrd-server {version}\n"),
     )
-    .expect("binary mode");
+    .expect("binary");
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("binary mode");
+    edit(&content);
     let archive = work.path().join("bundle.tar.gz");
     let status = Command::new("tar")
         .arg("-czf")
@@ -99,12 +77,12 @@ fn bundle_with(version: &str, edit: impl Fn(&Path)) -> Vec<u8> {
     std::fs::read(archive).expect("bundle bytes")
 }
 
-/// A complete bundle of `version`.
+/// A complete embedded-SPA bundle of `version`.
 ///
 /// # Panics
 /// Panics when [`bundle_with`] does.
 fn bundle(version: &str) -> Vec<u8> {
-    bundle_with(version, |_| {})
+    bundle_with(version, true, |_| {})
 }
 
 /// Remove the bundle-relative file or directory `file` under `content`.
@@ -120,16 +98,16 @@ fn remove(content: &Path, file: &str) {
     }
 }
 
-/// Extract a complete bundle of `version` straight into `versions/<version>`
-/// under `root`, as an earlier install would have, after `edit` alters it.
+/// Extract a bundle of `version` straight into `versions/<version>` under
+/// `root`, as an earlier install would have, after `edit` alters it.
 ///
 /// # Panics
 /// Panics when the directory cannot be created or `tar` fails.
-fn cache(root: &Path, version: &str, edit: impl Fn(&Path)) {
+fn cache(root: &Path, version: &str, embedded_spa: bool, edit: impl Fn(&Path)) {
     let dir = root.join("versions").join(version);
     std::fs::create_dir_all(&dir).expect("cached version directory");
     let archive = root.join(format!(".cache-{version}.tar.gz"));
-    std::fs::write(&archive, bundle(version)).expect("cached bundle");
+    std::fs::write(&archive, bundle_with(version, embedded_spa, |_| {})).expect("cached bundle");
     let status = Command::new("tar")
         .arg("-xzf")
         .arg(&archive)
@@ -140,6 +118,20 @@ fn cache(root: &Path, version: &str, edit: impl Fn(&Path)) {
     assert!(status.success(), "tar extracts the cached bundle");
     std::fs::remove_file(archive).expect("remove cached bundle");
     edit(&dir);
+}
+
+/// Assert no leftover `.staging-*` directories remain under `root`.
+///
+/// # Panics
+/// Panics when any staging directory was left behind.
+fn assert_no_staging_dirs(root: &Path) {
+    let leftover: Vec<_> = std::fs::read_dir(root)
+        .expect("install root readable")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".staging-"))
+        .map(|entry| entry.path())
+        .collect();
+    assert!(leftover.is_empty(), "leftover staging dirs: {leftover:?}");
 }
 
 /// A correctly signed release of `version` for [`TARGET`].
@@ -262,6 +254,10 @@ async fn server_install_selects_latest_stable() {
         "`server install --format json` prints exactly the installed version and directory"
     );
     assert_eq!(run_installed(&compatible), "wyrd-server 0.2.3");
+    assert!(
+        !installed.dir.join("ui").exists(),
+        "no retired ui/ directory"
+    );
     let config_mode = std::fs::metadata(home.path().join("wyrd"))
         .expect("config directory created")
         .permissions()
@@ -285,7 +281,7 @@ async fn server_install_selects_latest_stable() {
     let mut listed = signed_release("v0.2.4");
     listed.assets.retain(|(name, _)| !name.ends_with(".tar.gz"));
     mount(&offline, &[listed]).await;
-    cache(&root, "0.2.4", |_| {});
+    cache(&root, "0.2.4", true, |_| {});
     let reuse = installer(&offline, &root, "0.2.1");
     let reused = reuse
         .install()
@@ -312,17 +308,18 @@ fn assert_incomplete(refused: &wyrd_cli::error::WyrdCliError, root: &Path, versi
     assert!(message.contains("remove"), "{message}");
 }
 
-/// Each failed update fails closed with a stable code and leaves the prior
-/// verified installation active and runnable, including correctly signed
-/// bundles whose production UI is absent, empty markers, or missing its
-/// server bundle, client assets, or a production dependency. Incomplete cached
-/// versions are refused before activation and kept, an incomplete active
-/// version is no installation, and each refusal's recovery (removing the
-/// named version, then installing) succeeds.
+/// Each failed update fails closed with a stable code, cleans staging, and
+/// leaves the prior verified installation active and runnable, including a
+/// correctly signed, checksum-valid executable built without embedded SPA
+/// assets (`check-spa` returning 503), missing or empty binaries, and
+/// non-executable payloads. Incomplete cached versions (including unembedded
+/// binaries) are refused before activation and kept, an incomplete active
+/// version is refused, and each refusal's recovery succeeds with a valid
+/// embedded control.
 ///
 /// # Panics
-/// Panics when a failure is accepted, its code differs, or the previous
-/// installation stops running.
+/// Panics when a failure is accepted, staging is leaked, its code differs,
+/// or the previous installation stops running.
 #[tokio::test]
 async fn server_install_preserves_previous_on_failure() {
     let root = tempfile::tempdir().expect("install root");
@@ -358,55 +355,45 @@ async fn server_install_preserves_previous_on_failure() {
         release.assets[1].1 = sums;
     };
     let not_runnable = |release: &mut MockRelease| resign(release, b"not a gzip archive".to_vec());
-    let signed_payload = |release: &mut MockRelease, edit: &dyn Fn(&Path)| {
-        resign(release, bundle_with("0.2.1", edit));
+    let unembedded_spa =
+        |release: &mut MockRelease| resign(release, bundle_with("0.2.1", false, |_| {}));
+    let missing_binary = |release: &mut MockRelease| {
+        resign(
+            release,
+            bundle_with("0.2.1", true, |content| remove(content, "wyrd-server")),
+        );
     };
-    let no_ui =
-        |release: &mut MockRelease| signed_payload(release, &|content| remove(content, "ui"));
-    let empty_markers = |release: &mut MockRelease| {
-        signed_payload(release, &|content| {
-            remove(content, "ui");
-            std::fs::create_dir_all(content.join("ui/build")).expect("marker layout");
-            std::fs::create_dir_all(content.join("ui/node_modules")).expect("marker layout");
-            std::fs::write(content.join("ui/package.json"), "{}").expect("marker package");
-            std::fs::write(content.join("ui/build/index.js"), "").expect("marker entry");
-        });
+    let empty_binary = |release: &mut MockRelease| {
+        resign(
+            release,
+            bundle_with("0.2.1", true, |content| {
+                std::fs::write(content.join("wyrd-server"), "").expect("empty binary");
+            }),
+        );
     };
-    let no_server_bundle = |release: &mut MockRelease| {
-        signed_payload(release, &|content| {
-            remove(content, "ui/build/server/index.js");
-        });
+    let non_executable = |release: &mut MockRelease| {
+        resign(
+            release,
+            bundle_with("0.2.1", true, |content| {
+                std::fs::set_permissions(
+                    content.join("wyrd-server"),
+                    std::fs::Permissions::from_mode(0o644),
+                )
+                .expect("non-exec mode");
+            }),
+        );
     };
-    let empty_server_bundle = |release: &mut MockRelease| {
-        signed_payload(release, &|content| {
-            std::fs::write(content.join("ui/build/server/index.js"), "")
-                .expect("empty server bundle");
-        });
-    };
-    let no_client_assets = |release: &mut MockRelease| {
-        signed_payload(release, &|content| {
-            remove(content, "ui/build/client/assets");
-        });
-    };
-    let no_dependency = |release: &mut MockRelease| {
-        signed_payload(release, &|content| remove(content, "ui/node_modules/jose"));
-    };
-    let cases: [(&str, &Corruption<'_>); 12] = [
+    let cases: [(&str, &Corruption<'_>); 10] = [
         ("WYRD_CLI_503_SERVER_RELEASE_UNAVAILABLE", &missing_target),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &unsigned),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &altered_sums),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &altered_bytes),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &truncated),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &not_runnable),
-        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_ui),
-        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &empty_markers),
-        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_server_bundle),
-        (
-            "WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED",
-            &empty_server_bundle,
-        ),
-        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_client_assets),
-        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_dependency),
+        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &unembedded_spa),
+        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &missing_binary),
+        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &empty_binary),
+        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &non_executable),
     ];
     for (code, corrupt) in cases {
         let server = MockServer::start().await;
@@ -421,6 +408,7 @@ async fn server_install_preserves_previous_on_failure() {
             !root.path().join("versions/0.2.1").exists(),
             "no partial installation"
         );
+        assert_no_staging_dirs(root.path());
     }
 
     let gone = MockServer::start().await;
@@ -429,31 +417,47 @@ async fn server_install_preserves_previous_on_failure() {
     assert_eq!(refused.code(), "WYRD_CLI_503_SERVER_RELEASE_UNAVAILABLE");
     assert_eq!(run_installed(&update), "wyrd-server 0.2.0");
 
+    // Incomplete cached versions (unembedded binary or empty binary) cannot be
+    // activated and leave current untouched until removed.
     let newer = MockServer::start().await;
     mount(&newer, &[signed_release("v0.2.1")]).await;
     let update = installer(&newer, root.path(), "0.2.0");
     let cached = root.path().join("versions/0.2.1");
-    let incomplete_caches: [&dyn Fn(&Path); 2] = [&|dir| remove(dir, "ui"), &|dir| {
-        remove(dir, "ui/node_modules");
-    }];
-    for edit in incomplete_caches {
-        cache(root.path(), "0.2.1", edit);
-        let refused = update
-            .install()
-            .await
-            .expect_err("an incomplete cached version is not activated");
-        assert_incomplete(&refused, root.path(), "0.2.1");
-        assert_eq!(run_installed(&update), "wyrd-server 0.2.0");
-        assert!(
-            cached.join("wyrd-server").is_file(),
-            "the refused cache is kept"
-        );
-        std::fs::remove_dir_all(&cached).expect("follow the recovery");
-    }
-    update.install().await.expect("recovered install");
-    assert_eq!(run_installed(&update), "wyrd-server 0.2.1");
 
-    remove(&cached, "ui/build/server");
+    cache(root.path(), "0.2.1", false, |_| {});
+    let refused = update
+        .install()
+        .await
+        .expect_err("an unembedded cached version is not activated");
+    assert_incomplete(&refused, root.path(), "0.2.1");
+    assert_eq!(run_installed(&update), "wyrd-server 0.2.0");
+    assert!(
+        cached.join("wyrd-server").is_file(),
+        "the refused cache is kept"
+    );
+    std::fs::remove_dir_all(&cached).expect("follow the recovery");
+
+    cache(root.path(), "0.2.1", true, |dir| {
+        std::fs::write(dir.join("wyrd-server"), "").expect("empty cached binary");
+    });
+    let refused = update
+        .install()
+        .await
+        .expect_err("an empty cached binary is not activated");
+    assert_incomplete(&refused, root.path(), "0.2.1");
+    assert_eq!(run_installed(&update), "wyrd-server 0.2.0");
+    std::fs::remove_dir_all(&cached).expect("follow the recovery");
+
+    // Valid embedded control installs and runs cleanly.
+    update
+        .install()
+        .await
+        .expect("recovered embedded control install");
+    assert_eq!(run_installed(&update), "wyrd-server 0.2.1");
+    assert_no_staging_dirs(root.path());
+
+    // Corrupting the active version turns `installed()` and reinstall red until removed.
+    remove(&cached, "wyrd-server");
     let refused = update
         .installed()
         .expect_err("an incomplete active version is not an installation");
@@ -489,4 +493,168 @@ async fn server_install_preserves_previous_on_failure() {
     assert_eq!(error["code"], "WYRD_CLI_503_SERVER_RELEASE_UNAVAILABLE");
     assert!(error["remediation"].is_string());
     assert!(!home.path().join("server/current").exists());
+}
+
+/// Pack a real compiled `wyrd-server` executable at `binary_path` into a
+/// gzipped server bundle tar archive.
+///
+/// # Panics
+/// Panics if the binary cannot be copied or `tar` fails.
+fn bundle_from_real_binary(binary_path: &Path) -> Vec<u8> {
+    let work = tempfile::tempdir().expect("real bundle scratch");
+    let content = work.path().join("content");
+    std::fs::create_dir_all(&content).expect("content dir");
+    let staged = content.join("wyrd-server");
+    std::fs::copy(binary_path, &staged).expect("copy real wyrd-server binary");
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).expect("exec mode");
+    let archive = work.path().join("bundle.tar.gz");
+    let status = Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive)
+        .args(["-C"])
+        .arg(&content)
+        .arg(".")
+        .status()
+        .expect("tar runs");
+    assert!(status.success(), "tar packs real binary bundle");
+    std::fs::read(archive).expect("archive bytes")
+}
+
+/// Install a real signed embedded `wyrd-server` binary through
+/// [`ServerInstaller`], then verify a real signed unembedded `wyrd-server`
+/// build is rejected both as a fresh download and as a cached version while
+/// cleaning staging and preserving the working embedded `current` version.
+///
+/// # Panics
+/// Panics if either real compiled binary is absent or any installer invariant fails.
+#[tokio::test]
+#[ignore = "run with real embedded and unembedded wyrd-server binaries"]
+async fn install_real_embedded_and_unembedded_server_binaries() {
+    let embedded_bin = assert_cmd::cargo::cargo_bin("wyrd").with_file_name("wyrd-server");
+    assert!(
+        embedded_bin.is_file(),
+        "embedded wyrd-server binary missing at {}",
+        embedded_bin.display()
+    );
+    let unembedded_bin =
+        std::path::PathBuf::from(std::env::var("WYRD_TEST_UNEMBEDDED_SERVER_BIN").expect(
+            "WYRD_TEST_UNEMBEDDED_SERVER_BIN must point to a real unembedded wyrd-server binary",
+        ));
+    assert!(
+        unembedded_bin.is_file(),
+        "unembedded wyrd-server binary missing at {}",
+        unembedded_bin.display()
+    );
+
+    // Confirm the two fixtures genuinely differ at the real `check-spa` boundary.
+    assert!(
+        Command::new(&embedded_bin)
+            .arg("check-spa")
+            .status()
+            .expect("embedded check-spa runs")
+            .success(),
+        "embedded binary must pass check-spa"
+    );
+    let unembedded_check = Command::new(&unembedded_bin)
+        .arg("check-spa")
+        .output()
+        .expect("unembedded check-spa runs");
+    assert!(
+        !unembedded_check.status.success(),
+        "unembedded binary must fail check-spa"
+    );
+    assert!(
+        String::from_utf8_lossy(&unembedded_check.stderr).contains("503"),
+        "expected 503 diagnostic from unembedded binary: {}",
+        String::from_utf8_lossy(&unembedded_check.stderr)
+    );
+
+    let root = tempfile::tempdir().expect("real install root");
+    let embedded_bytes = bundle_from_real_binary(&embedded_bin);
+    let unembedded_bytes = bundle_from_real_binary(&unembedded_bin);
+
+    let signed_from_bytes = |tag: &'static str, bytes: Vec<u8>| {
+        let name = format!("wyrd-server-{TARGET}.tar.gz");
+        let sums = format!("{:x}  {name}\n", Sha256::digest(&bytes)).into_bytes();
+        let sig = signing_key().sign(&sums).to_bytes().to_vec();
+        MockRelease {
+            tag,
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                (name, bytes),
+                ("checksums.txt".to_owned(), sums),
+                ("checksums.txt.sig".to_owned(), sig),
+            ],
+        }
+    };
+
+    // 1. Fresh install of real signed embedded wyrd-server succeeds and passes check-spa.
+    let initial_srv = MockServer::start().await;
+    mount(&initial_srv, &[signed_from_bytes("v0.2.0", embedded_bytes)]).await;
+    let initial = installer(&initial_srv, root.path(), "0.2.0");
+    let installed = initial
+        .install()
+        .await
+        .expect("real embedded binary installs");
+    assert_eq!(installed.version, Version::new(0, 2, 0));
+    assert_no_staging_dirs(root.path());
+    assert!(
+        Command::new(installed.binary())
+            .arg("check-spa")
+            .status()
+            .expect("installed binary check-spa")
+            .success()
+    );
+
+    // 2. Fresh signed upgrade carrying the real unembedded wyrd-server is rejected,
+    //    cleans staging, leaves no versions/0.2.1, and keeps current at 0.2.0.
+    let bad_srv = MockServer::start().await;
+    mount(&bad_srv, &[signed_from_bytes("v0.2.1", unembedded_bytes)]).await;
+    let upgrade = installer(&bad_srv, root.path(), "0.2.0");
+    let refused = upgrade
+        .install()
+        .await
+        .expect_err("real unembedded upgrade must fail closed");
+    assert_eq!(refused.code(), "WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED");
+    assert!(!root.path().join("versions/0.2.1").exists());
+    assert_no_staging_dirs(root.path());
+    assert_eq!(
+        std::fs::read_link(root.path().join("current")).expect("current link"),
+        std::path::PathBuf::from("versions/0.2.0")
+    );
+    assert!(
+        Command::new(root.path().join("current/wyrd-server"))
+            .arg("check-spa")
+            .status()
+            .expect("surviving binary check-spa")
+            .success()
+    );
+
+    // 3. Cached directory containing the real unembedded wyrd-server cannot be
+    //    activated and leaves current untouched at 0.2.0.
+    let cached_dir = root.path().join("versions/0.2.1");
+    std::fs::create_dir_all(&cached_dir).expect("cached dir");
+    std::fs::copy(&unembedded_bin, cached_dir.join("wyrd-server")).expect("copy unembedded");
+    std::fs::set_permissions(
+        cached_dir.join("wyrd-server"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("exec");
+    let cached_refused = upgrade
+        .install()
+        .await
+        .expect_err("cached real unembedded version must not activate");
+    assert_incomplete(&cached_refused, root.path(), "0.2.1");
+    assert_eq!(
+        std::fs::read_link(root.path().join("current")).expect("current link unchanged"),
+        std::path::PathBuf::from("versions/0.2.0")
+    );
+    assert!(
+        Command::new(root.path().join("current/wyrd-server"))
+            .arg("check-spa")
+            .status()
+            .expect("surviving binary check-spa after cached rejection")
+            .success()
+    );
 }

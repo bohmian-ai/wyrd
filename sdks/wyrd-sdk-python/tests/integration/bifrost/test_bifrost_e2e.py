@@ -255,7 +255,10 @@ def test_a_binding_replaced_during_its_describe_stays_replaced(
     described = TableConfig.describe(table)
     arrived, release = threading.Event(), threading.Event()
     with holding_describe(
-        wyrd_server.base_url, "/v1/bifrost/tables/bifrost.datasets/rebound", arrived, release
+        wyrd_server.base_url,
+        f"/v1/tenants/{wyrd_server.tenant_slug}/bifrost/tables/bifrost.datasets/rebound",
+        arrived,
+        release,
     ) as proxy:
         writer = Bifrost(
             TableConfig(Renamed, table),
@@ -534,7 +537,10 @@ def test_profiled_sql_reports_and_reopens_its_own_execution(
     assert profile is not None
     assert profile["outcome"] == "success"
     assert profile["coverage"]["metrics"] == "complete"
-    assert any(node["operator"] == "AggregateExec" for node in profile["nodes"])
+    assert any(
+        node["operator"] in {"AggregateExec", "VortexAggregateExec", "FusedDictGroupExec"}
+        for node in profile["nodes"]
+    )
     assert "secret_bind_value" not in json.dumps(profile)
     assert reopened(bifrost, profile["request_id"]) == profile
 

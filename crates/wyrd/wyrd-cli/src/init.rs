@@ -104,13 +104,10 @@ struct DevInputs {
     platform_database: Option<SecretString>,
     /// Tenant provisioned and served.
     tenant: TenantSlug,
-    /// Loopback HTTP listener.
+    /// Loopback HTTP listener (also the browser public origin).
     bind: SocketAddr,
     /// Loopback public gRPC listener.
     grpc: SocketAddr,
-    /// Loopback listener of the UI's Node BFF (`WYRD_UI_BIND`);
-    /// `http://{ui}` is the browser's public origin.
-    ui: SocketAddr,
     /// Effective `WYRD_STORAGE_URL`.
     storage_url: String,
     /// Effective absolute `WYRD_BIFROST_DATA_DIR`.
@@ -129,35 +126,22 @@ struct DevInputs {
     configured: bool,
 }
 
-/// The production UI's adapter-node entry inside an installed release.
-const UI_ENTRY: &str = "ui/build/index.js";
-
-/// Oldest system Node.js major version the bundled UI is built and tested on.
-const NODE_MAJOR: u32 = 26;
-
-/// Recovery for an absent, failing, or older system `node`.
-const NODE_REQUIRED: &str =
-    "install Node.js 26 or newer as `node` on PATH and rerun; no server step has run";
-
-/// The CLI's owned foreground server and production UI, also settled after a
-/// failed startup.
+/// The CLI's owned foreground server, also settled after a failed startup.
 struct DevServer {
     /// Verified installation selected without updating an existing release.
     installed: InstalledServer,
     /// Resolved inputs every child receives and restarts reuse.
     inputs: DevInputs,
-    /// HTTP endpoint shared by setup, readiness, clients, MCP hosts, and the UI.
+    /// HTTP endpoint shared by setup, readiness, clients, MCP hosts, and the embedded UI.
     endpoint: String,
     /// Directory holding the retained local `[kms]` key every child
     /// receives as its file backend, in place of any caller-supplied `[kms]`.
     kms_dir: PathBuf,
     /// Serving child retained across readiness, setup, and foreground waiting.
     child: Option<Child>,
-    /// UI child started after the server is ready and settled with it.
-    ui: Option<Child>,
-    /// Coding agent guided setup started, settled before the server and UI.
+    /// Coding agent guided setup started, settled before the server.
     agent: Option<Agent>,
-    /// Destination of progress notices and both children's output.
+    /// Destination of progress notices and the serving child's output.
     diagnostics: Diagnostics,
 }
 
@@ -613,11 +597,6 @@ impl InitArgs {
             "127.0.0.1:50051",
             "--grpc-bind / WYRD_GRPC_BIND must be a loopback socket address with a nonzero port",
         )?;
-        let ui = loopback(
-            first(None, "WYRD_UI_BIND", None),
-            "127.0.0.1:3000",
-            "WYRD_UI_BIND must be a loopback socket address with a nonzero port",
-        )?;
         if let Some(storage) = &self.storage_url
             && !url::Url::parse(storage).is_ok_and(|url| {
                 url.username().is_empty()
@@ -764,7 +743,6 @@ impl InitArgs {
             tenant,
             bind,
             grpc,
-            ui,
             storage_url,
             bifrost,
             gateway,
@@ -902,7 +880,6 @@ impl DevServer {
             inputs,
             kms_dir,
             child: None,
-            ui: None,
             agent: None,
             diagnostics,
         })
@@ -922,6 +899,7 @@ impl DevServer {
             .env("WYRD_DATABASE_URL", inputs.database.expose_secret())
             .env("WYRD_SERVER_BIND", inputs.bind.to_string())
             .env("WYRD_GRPC_BIND", inputs.grpc.to_string())
+            .env("WYRD_PUBLIC_URL", &self.endpoint)
             .env("WYRD_STORAGE_URL", &inputs.storage_url)
             .env("WYRD_BIFROST_DATA_DIR", &inputs.bifrost);
         if let Some(platform) = &inputs.platform_database {
@@ -937,51 +915,6 @@ impl DevServer {
             .env("WYRD_KMS_ACTIVE_KEY", LOCAL_KMS_KEY)
             .env("WYRD_KMS_KEY_DIR", &self.kms_dir);
         command
-    }
-
-    /// Construct the UI child: the installed adapter-node build on the system
-    /// Node, listening on the UI bind with that address as its trusted public
-    /// origin, so forwarded headers are never consulted, and calling the
-    /// server at its loopback endpoint.
-    fn ui_command(&self) -> Command {
-        let ui = self.inputs.ui;
-        let mut command = Command::new("node");
-        command
-            .arg(self.installed.dir.join(UI_ENTRY))
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .env("HOST", ui.ip().to_string())
-            .env("PORT", ui.port().to_string())
-            .env("ORIGIN", format!("http://{ui}"))
-            .env("WYRD_SERVER_URL", &self.endpoint);
-        command
-    }
-
-    /// Refuse an installed release without the production UI, or an absent,
-    /// failing, or pre-[`NODE_MAJOR`] system `node`, before any server step.
-    ///
-    /// # Errors
-    /// Returns the `ui` stage with install or Node.js guidance.
-    async fn check_ui(&self) -> Result<(), WyrdCliError> {
-        if !self.installed.dir.join(UI_ENTRY).is_file() {
-            return Err(dev_error(
-                "ui",
-                "the installed release has no production UI; run `wyrd server install` and rerun; no server step has run",
-            ));
-        }
-        let version = Command::new("node")
-            .arg("--version")
-            .output()
-            .await
-            .map_err(|_| dev_error("ui", NODE_REQUIRED))?;
-        let major = String::from_utf8_lossy(&version.stdout)
-            .trim()
-            .strip_prefix('v')
-            .and_then(|version| version.split('.').next()?.parse::<u32>().ok());
-        if !version.status.success() || major.is_none_or(|major| major < NODE_MAJOR) {
-            return Err(dev_error("ui", NODE_REQUIRED));
-        }
-        Ok(())
     }
 
     /// Migrate, serve, save settings, provision, persist, authenticate a new
@@ -1030,7 +963,6 @@ impl DevServer {
         let client = saved_client(&self.endpoint, &grpc).await?;
         let Self {
             child,
-            ui,
             agent: started,
             endpoint,
             inputs,
@@ -1040,10 +972,9 @@ impl DevServer {
         let child = child
             .as_mut()
             .expect("the server is retained after readiness");
-        let ui = ui.as_mut().expect("the UI is retained after readiness");
         let gateway = tokio::select! {
             configured = inputs.configure_gateway(client, diagnostics) => configured?,
-            exited = Self::exited(child, ui) => return exited,
+            exited = Self::exited(child) => return exited,
         };
         // Guided setup connects exactly its agent.
         let hosts = agent.as_ref().map_or(hosts, std::slice::from_ref);
@@ -1051,7 +982,7 @@ impl DevServer {
         let mcp = if offer {
             tokio::select! {
                 offered = mcp::offer_local(hosts, endpoint, inputs.interactive) => offered?,
-                exited = Self::exited(child, ui) => return exited,
+                exited = Self::exited(child) => return exited,
             }
         } else {
             None
@@ -1075,7 +1006,7 @@ impl DevServer {
             ready: true,
             endpoint: endpoint.clone(),
             grpc: format!("http://{}", inputs.grpc),
-            ui: format!("http://{}", inputs.ui),
+            ui: endpoint.clone(),
             tenant: inputs.tenant.to_string(),
             storage_url: redacted(&inputs.storage_url),
             bifrost_data_dir: inputs.bifrost.clone(),
@@ -1097,23 +1028,22 @@ impl DevServer {
         }
         drop(ready);
         if let Some(host) = agent {
-            Self::guide(host, started, child, ui).await?;
+            Self::guide(host, started, child).await?;
         }
-        Self::exited(child, ui).await
+        Self::exited(child).await
     }
 
     /// Start `host` on the setup prompt with the terminal and report how it
-    /// ended, while the server and UI stay observed. The agent's exit alone
+    /// ended, while the server stays observed. The agent's exit alone
     /// never claims setup succeeded; the server keeps serving afterwards.
     ///
     /// # Errors
     /// Returns the server-exit failure of [`DevServer::exited`] when the
-    /// server or UI exits first; `stop` then settles the agent before them.
+    /// server exits first; `stop` then settles the agent before it.
     async fn guide(
         host: McpHost,
         started: &mut Option<Agent>,
         server: &mut Child,
-        ui: &mut Child,
     ) -> Result<(), WyrdCliError> {
         let label = host.label();
         println!(
@@ -1138,7 +1068,7 @@ impl DevServer {
         });
         let status = tokio::select! {
             status = agent.child.wait() => status,
-            exited = Self::exited(server, ui) => return exited.map(drop),
+            exited = Self::exited(server) => return exited.map(drop),
         };
         agent.restore();
         let ended = match status {
@@ -1242,20 +1172,15 @@ impl DevServer {
         ))
     }
 
-    /// Check the UI prerequisites, reserve both HTTP listeners through
-    /// migration, then start and await the ordinary server and, once it is
-    /// ready, the UI.
+    /// Reserve the HTTP listener through migration, then start and await the
+    /// server (which serves the embedded SPA on the same origin).
     ///
     /// # Errors
-    /// Refuses a missing UI or Node.js, occupied listeners, migration, or
-    /// readiness. Cancellation leaves committed migrations intact and the
-    /// children owned here.
+    /// Refuses an occupied listener, migration failure, or readiness timeout.
+    /// Cancellation leaves committed migrations intact and the child owned here.
     async fn start(&mut self) -> Result<(), WyrdCliError> {
-        self.check_ui().await?;
         let reservation = std::net::TcpListener::bind(self.inputs.bind)
             .map_err(|_| dev_error("listener", "WYRD_SERVER_BIND is occupied or unavailable; stop the other listener or choose another loopback port"))?;
-        let ui_reservation = std::net::TcpListener::bind(self.inputs.ui)
-            .map_err(|_| dev_error("listener", "WYRD_UI_BIND is occupied or unavailable; stop the other listener or choose another loopback port"))?;
         self.migrate().await?;
         drop(reservation);
         let mut command = self.command();
@@ -1267,16 +1192,7 @@ impl DevServer {
             )
         })?);
         self.diagnostics.relay(child);
-        Self::ready(child, &format!("{}/readyz", self.endpoint)).await?;
-        drop(ui_reservation);
-        let mut command = self.ui_command();
-        self.diagnostics.attach(&mut command)?;
-        let ui =
-            self.ui.insert(command.spawn().map_err(|_| {
-                dev_error("startup", "check the installed UI and Node.js, then rerun")
-            })?);
-        self.diagnostics.relay(ui);
-        Self::ready(ui, &format!("http://{}/", self.inputs.ui)).await
+        Self::ready(child, &format!("{}/readyz", self.endpoint)).await
     }
 
     /// Invoke the installed server's durable migration owner without its output.
@@ -1364,9 +1280,9 @@ impl DevServer {
     /// Disclose the first-use administrator's generated initial password,
     /// once, only to the invoking terminal, with the UI page it signs in at.
     /// Without a terminal the password is never shown; the notice names the
-    /// recovery that the saved tenant key still allows.
+    /// offline CLI reset that the saved tenant administrator credential allows.
     fn disclose_admin(&self, tenant: &TenantSlug, password: &SecretString) {
-        let login = format!("http://{}/t/{}/login", self.inputs.ui, tenant.as_str());
+        let login = format!("{}/t/{}/login", self.endpoint, tenant.as_str());
         if to_terminal(&format!(
             "Tenant administrator (shown once; store securely):\n  username: {LOCAL_ADMIN_USERNAME}\n  password: {}\n  sign in: {login}",
             password.expose_secret()
@@ -1374,23 +1290,17 @@ impl DevServer {
         .is_err()
         {
             self.diagnostics.notice(&format!(
-                "Tenant administrator `{LOCAL_ADMIN_USERNAME}` was created, but no invoking terminal received its initial password; sign in at {login} with the saved API key and issue `{LOCAL_ADMIN_USERNAME}` a password reset."
+                "Tenant administrator `{LOCAL_ADMIN_USERNAME}` was created, but no invoking terminal received its initial password; with the saved administrator credential and `--server` / `WYRD_SERVER_URL`, run `wyrd principal list --kind user` to find `{LOCAL_ADMIN_USERNAME}`'s id, then `wyrd principal user password-reset <principal-id>` and enter the one-time code at the returned reset URL."
             ));
         }
     }
 
-    /// Observe the owned server and UI; every unsolicited exit of either is a
-    /// failure. Reaped statuses stay cached on the children, so `stop` still
-    /// settles both.
+    /// Observe the owned server; every unsolicited exit is a failure.
     ///
     /// # Errors
-    /// Returns redacted recovery guidance if waiting fails or a child exits.
-    async fn exited(server: &mut Child, ui: &mut Child) -> Result<ExitCode, WyrdCliError> {
-        tokio::select! {
-            waited = server.wait() => waited,
-            waited = ui.wait() => waited,
-        }
-        .map_err(|_| {
+    /// Returns redacted recovery guidance if waiting fails or the server exits.
+    async fn exited(server: &mut Child) -> Result<ExitCode, WyrdCliError> {
+        server.wait().await.map_err(|_| {
             dev_error(
                 "server exit",
                 "rerun; saved client configuration and committed server state remain",
@@ -1398,7 +1308,7 @@ impl DevServer {
         })?;
         Err(dev_error(
             "server exit",
-            "the foreground server or UI exited; rerun with the same tenant and configuration directory",
+            "the foreground server exited; rerun with the same tenant and configuration directory",
         ))
     }
 
@@ -1416,8 +1326,8 @@ impl DevServer {
         tokio::time::timeout(Duration::from_mins(2), async {
             loop {
                 if child.try_wait()
-                    .map_err(|_| dev_error("readiness", "the server or UI could not be observed; rerun"))?.is_some() {
-                    return Err(dev_error("readiness", "the server or UI exited before readiness; inspect its redacted diagnostics and rerun"));
+                    .map_err(|_| dev_error("readiness", "the server could not be observed; rerun"))?.is_some() {
+                    return Err(dev_error("readiness", "the server exited before readiness; inspect its redacted diagnostics and rerun"));
                 }
                 if http.get(url).send().await
                     .is_ok_and(|response| response.status().is_success()) {
@@ -1425,10 +1335,10 @@ impl DevServer {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        }).await.map_err(|_| dev_error("readiness", "the server or UI did not become ready within two minutes; inspect its diagnostics and rerun"))?
+        }).await.map_err(|_| dev_error("readiness", "the server did not become ready within two minutes; inspect its diagnostics and rerun"))?
     }
 
-    /// Settle the UI and the server together before returning to the caller.
+    /// Settle the agent (if started) and the server before returning.
     ///
     /// # Errors
     /// Returns the first shutdown failure; both children are still settled.
@@ -1443,8 +1353,8 @@ impl DevServer {
             }
             None => Ok(()),
         };
-        let (ui, server) = tokio::join!(settle(self.ui.take()), settle(self.child.take()));
-        agent.and(ui).and(server)
+        let server = settle(self.child.take()).await;
+        agent.and(server)
     }
 }
 

@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Plan"
-  short_description: "Write Wyrd tasks and executable acceptance tests"
-  default_prompt: "Use $wyrd-plan to write bounded tasks and test-only acceptance candidates from the approved spec and design. Record focused RED evidence for independent acceptance review."
+  short_description: "Plan small, independently verifiable Wyrd slices"
+  default_prompt: "Use $wyrd-plan to plan the first working path, dependencies and focused proof for each slice of the approved change."

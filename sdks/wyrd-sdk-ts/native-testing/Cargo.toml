@@ -20,7 +20,7 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
-vala-bifrost-redux = { workspace = true }
+bifrost-oracle = { workspace = true }
 wyrd-auth-verify = { workspace = true }
 wyrd-cli = { workspace = true }
 wyrd-client = { workspace = true, features = ["internal"] }

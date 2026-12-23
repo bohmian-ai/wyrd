@@ -14,8 +14,8 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::error::storage::WyrdStorageError;
-use wyrd_spec::ids::CardUid;
 use wyrd_spec::ids::IdempotencyKey;
+use wyrd_spec::ids::{CardUid, TenantSlug};
 use wyrd_spec::registry::StoredArtifactEntry;
 use wyrd_spec::storage::{
     AbortResponse, AzureBlockBlobComplete, DownloadInitRequest, DownloadInitResponse, DownloadPlan,
@@ -41,10 +41,34 @@ const INIT_TTL_SECS_I64: i64 = 24 * 60 * 60;
 pub struct StorageCaller {
     /// Tenant whose RLS-bound storage operation is executing.
     ///
-    /// This is the only caller attribute storage orchestration consumes: every
-    /// row it writes is isolated by this tenant. Principal identity belongs to
+    /// This is the only caller attribute storage authorization and isolation
+    /// consume: every row it writes is isolated by this tenant. Principal identity belongs to
     /// the route that already evaluated and audited the permission decision.
     pub data_tenant_id: DataTenantId,
+    /// Route key of the verified tenant, which the local backend's minted
+    /// upload and download URLs carry under `/v1/tenants/{route}`.
+    ///
+    /// `None` outside a tenant-routed request; only local URL minting reads
+    /// it, and refuses without one rather than minting a URL that cannot
+    /// route.
+    pub route: Option<TenantSlug>,
+}
+
+impl StorageCaller {
+    /// The tenant product mount, `/v1/tenants/{route}`, that every minted
+    /// local URL extends.
+    ///
+    /// # Errors
+    /// Returns an internal error when the caller carries no route key.
+    pub fn tenant_mount(&self) -> Result<String, WyrdError> {
+        let route = self.route.as_ref().ok_or_else(|| {
+            internal_error(
+                "a local storage URL needs the caller's tenant route key",
+                serde_json::json!({ "reason": "route_unbound" }),
+            )
+        })?;
+        Ok(format!("/v1/tenants/{route}"))
+    }
 }
 
 struct StorageServiceState<'a> {
@@ -319,7 +343,7 @@ async fn init_upload(
             .commit()
             .await
             .map_err(|error| map_sql_error(&error))?;
-        return remint_replayed_upload_init(state, response).await;
+        return remint_replayed_upload_init(state, caller, response).await;
     }
 
     let mut conn = state.storage_tenant_conn(caller.data_tenant_id).await?;
@@ -1040,25 +1064,37 @@ pub async fn download_init(
         )
     })?;
     let ttl_secs = compute_download_ttl(&body, storage.presign_ttl_secs());
-    download_plan(storage, &validated, ttl_secs, size_bytes, stored.sha256).await
+    download_plan(
+        storage,
+        caller,
+        &validated,
+        ttl_secs,
+        size_bytes,
+        stored.sha256,
+    )
+    .await
 }
 
 /// Plan a download of one validated, completed object of `size_bytes` whose
 /// base64 SHA-256 is `sha256`, presigned for `ttl_secs` on a cloud backend.
 ///
 /// Every download plan is built here, whichever owner authorized and
-/// resolved the object.
+/// resolved the object; a local plan's URL sits under `caller`'s tenant
+/// mount.
 ///
 /// # Errors
-/// Returns the mapped storage error when the backend cannot presign the GET.
+/// Returns the mapped storage error when the backend cannot presign the GET,
+/// and an internal error when a local URL is needed but `caller` carries no
+/// route key.
 pub async fn download_plan(
     storage: &StorageHandle,
+    caller: &StorageCaller,
     validated: &ValidatedPath,
     ttl_secs: u32,
     size_bytes: u64,
     sha256: String,
 ) -> Result<DownloadInitResponse, WyrdError> {
-    let get_url = download_url(storage, validated, ttl_secs).await?;
+    let get_url = download_url(storage, caller, validated, ttl_secs).await?;
     let ttl_secs = if storage.backend() == StorageBackendKind::Local {
         0
     } else {
@@ -1231,10 +1267,11 @@ async fn abort_prior_best_effort(state: &StorageServiceState<'_>, prior: PriorAb
 /// Returns the mapped storage error when a cloud backend cannot re-sign.
 async fn remint_replayed_upload_init(
     state: &StorageServiceState<'_>,
+    caller: &StorageCaller,
     response: InitReplay,
 ) -> Result<UploadInitResponse, WyrdError> {
     let plan = if response.backend == StorageBackendKind::Local {
-        local_single_put_plan(state.storage, &response.upload_id)
+        local_single_put_plan(state.storage, caller, &response.upload_id)?
     } else {
         state
             .storage
@@ -1285,17 +1322,21 @@ fn compute_download_ttl(body: &DownloadInitRequest, default_ttl_secs: u32) -> u3
 }
 
 /// Mint the download URL for one validated object: the local backend's
-/// root-relative route, or a backend-presigned GET valid for `ttl_secs`.
+/// root-relative route under `caller`'s tenant mount, or a backend-presigned
+/// GET valid for `ttl_secs`.
 ///
 /// # Errors
-/// Returns the mapped storage error when the backend cannot presign the GET.
+/// Returns the mapped storage error when the backend cannot presign the GET,
+/// and an internal error when a local URL is needed but `caller` carries no
+/// route key.
 async fn download_url(
     storage: &StorageHandle,
+    caller: &StorageCaller,
     validated: &ValidatedPath,
     ttl_secs: u32,
 ) -> Result<String, WyrdError> {
     if storage.backend() == StorageBackendKind::Local {
-        return Ok(local_download_url(validated));
+        return local_download_url(caller, validated);
     }
 
     storage
@@ -1308,15 +1349,26 @@ async fn download_url(
 /// Mint the local backend's download URL for one validated object.
 ///
 /// The stored path carries slashes, so it is carried as the percent-encoded
-/// `path` query value of the documented `GET /v1/cards/download/local`
-/// operation rather than as a path tail the `OpenAPI` document cannot express.
+/// `path` query value of the documented
+/// `GET /v1/tenants/{tenantKey}/cards/download/local` operation rather than
+/// as a path tail the `OpenAPI` document cannot express.
 ///
-/// The URL is root-relative: the client resolves it against the Wyrd endpoint
-/// it is already configured for, so no public base URL is configured here and
-/// credentials never leave that origin.
-fn local_download_url(validated: &ValidatedPath) -> String {
+/// The URL is root-relative under the caller's tenant mount: the client
+/// resolves it against the Wyrd endpoint it is already configured for, so no
+/// public base URL is configured here and credentials never leave that
+/// origin.
+///
+/// # Errors
+/// Returns an internal error when `caller` carries no route key.
+fn local_download_url(
+    caller: &StorageCaller,
+    validated: &ValidatedPath,
+) -> Result<String, WyrdError> {
     let path: String = byte_serialize(validated.full.as_bytes()).collect();
-    format!("/v1/cards/download/local?path={path}")
+    Ok(format!(
+        "{}/cards/download/local?path={path}",
+        caller.tenant_mount()?
+    ))
 }
 
 fn validate_sha256_b64(value: &str) -> Result<(), WyrdError> {
@@ -1440,6 +1492,7 @@ async fn insert_initiating_upload(
 
 async fn drive_backend_init(
     state: &StorageServiceState<'_>,
+    caller: &StorageCaller,
     validated: &ValidatedPath,
     upload_id: &UploadId,
     planned: PlannedUpload,
@@ -1448,7 +1501,7 @@ async fn drive_backend_init(
     match planned {
         PlannedUpload::SinglePut => {
             let plan = if state.storage.backend() == StorageBackendKind::Local {
-                local_single_put_plan(state.storage, upload_id)
+                local_single_put_plan(state.storage, caller, upload_id)?
             } else {
                 state
                     .storage
@@ -1488,7 +1541,16 @@ async fn drive_backend_init_or_mark_failed(
     planned: PlannedUpload,
     expected_size_bytes: u64,
 ) -> Result<MultipartInit, WyrdError> {
-    match drive_backend_init(state, validated, upload_id, planned, expected_size_bytes).await {
+    match drive_backend_init(
+        state,
+        caller,
+        validated,
+        upload_id,
+        planned,
+        expected_size_bytes,
+    )
+    .await
+    {
         Ok(init) => Ok(init),
         Err(error) => {
             let error_code = error.code().to_owned();
@@ -1514,12 +1576,20 @@ async fn drive_backend_init_or_mark_failed(
 /// Mint the local backend's single-PUT upload plan for one upload id.
 ///
 /// Like [`local_download_url`], the target is the root-relative authenticated
-/// upload route; the client resolves it against its configured Wyrd endpoint.
-fn local_single_put_plan(storage: &StorageHandle, upload_id: &UploadId) -> UploadPlan {
-    UploadPlan::LocalFs {
-        put_url: format!("/v1/cards/upload/local/{upload_id}"),
+/// upload route under the caller's tenant mount; the client resolves it
+/// against its configured Wyrd endpoint.
+///
+/// # Errors
+/// Returns an internal error when `caller` carries no route key.
+fn local_single_put_plan(
+    storage: &StorageHandle,
+    caller: &StorageCaller,
+    upload_id: &UploadId,
+) -> Result<UploadPlan, WyrdError> {
+    Ok(UploadPlan::LocalFs {
+        put_url: format!("{}/cards/upload/local/{upload_id}", caller.tenant_mount()?),
         ttl_secs: storage.presign_ttl_secs(),
-    }
+    })
 }
 
 /// Move one freshly initialized upload into `pending`, keeping the backend id.
@@ -2087,6 +2157,7 @@ mod tests {
             .bind(std::sync::Arc::new(captured.clone()));
         let caller = StorageCaller {
             data_tenant_id: DataTenantId::new_v7(),
+            route: None,
         };
         let bytes = b"verification output".to_vec();
         let sha256 = wyrd_spec::auth::Sha256Hex::digest(&bytes);
@@ -2120,7 +2191,8 @@ mod tests {
         assert_eq!(recorded, stored);
     }
 
-    /// A local upload plan targets the root-relative mounted blob route.
+    /// A local upload plan targets the root-relative blob route under the
+    /// caller's tenant mount.
     #[tokio::test]
     async fn local_single_put_plan_uses_mounted_http_blob_route() {
         let root = tempfile::tempdir().expect("temp dir");
@@ -2139,14 +2211,19 @@ mod tests {
             Uuid::parse_str("018f0000-0000-7000-8000-000000000001").expect("upload UUID"),
         );
 
-        let plan = local_single_put_plan(&storage, &upload_id);
+        let caller = StorageCaller {
+            data_tenant_id: DataTenantId::new_v7(),
+            route: Some(TenantSlug::new("acme".to_owned()).expect("route key")),
+        };
+
+        let plan = local_single_put_plan(&storage, &caller, &upload_id).expect("plan mints");
 
         let UploadPlan::LocalFs { put_url, ttl_secs } = plan else {
             panic!("expected local_fs plan");
         };
         assert_eq!(
             put_url,
-            "/v1/cards/upload/local/wyu_018f0000-0000-7000-8000-000000000001"
+            "/v1/tenants/acme/cards/upload/local/wyu_018f0000-0000-7000-8000-000000000001"
         );
         assert_eq!(ttl_secs, 600);
     }
@@ -2173,7 +2250,8 @@ mod tests {
         assert_eq!(compute_download_ttl(&body, 600), 3600);
     }
 
-    /// A local download URL is the root-relative mounted blob route.
+    /// A local download URL is the root-relative blob route under the
+    /// caller's tenant mount, and a caller without a route key gets none.
     #[test]
     fn local_download_url_uses_mounted_http_blob_route() {
         let tenant = DataTenantId::new_v7();
@@ -2184,15 +2262,22 @@ mod tests {
             relative_path: "model.bin".to_owned(),
         };
 
-        let url = local_download_url(&validated);
+        let mut caller = StorageCaller {
+            data_tenant_id: tenant,
+            route: Some(TenantSlug::new("acme".to_owned()).expect("route key")),
+        };
+
+        let url = local_download_url(&caller, &validated).expect("URL mints");
 
         assert_eq!(
             url,
             format!(
-                "/v1/cards/download/local?path={}",
+                "/v1/tenants/acme/cards/download/local?path={}",
                 validated.full.replace('/', "%2F")
             )
         );
+        caller.route = None;
+        assert!(local_download_url(&caller, &validated).is_err());
     }
 
     #[tokio::test]

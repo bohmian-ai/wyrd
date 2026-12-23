@@ -18,9 +18,8 @@ mod pg_tests {
     /// `vala.drift_alerts` still resolves after migrating.
     #[tokio::test]
     async fn vala_migrations_apply_and_are_idempotent() {
-        let Ok(dsns) = ResolvedDsns::from_env() else {
-            return;
-        };
+        let dsns = ResolvedDsns::from_env()
+            .expect("pg_tests require configured Wyrd database DSNs (fail closed)");
         let pool = wyrd_sql::pool::build_pool(
             dsns.platform().expose_secret(),
             wyrd_sql::PoolConfig::migrator_defaults(),
@@ -212,5 +211,438 @@ mod pg_tests {
         .await
         .expect("role count reads");
         assert_eq!(roles, 2);
+    }
+
+    /// Proves snapshot publication upgrades a database already migrated past
+    /// `20261029000000` (console A) and enforces the ordered maintenance-lock,
+    /// post-wait deadline expiry, version/pointer CAS, and per-tenant pointer
+    /// isolation contracts through `olap_catalog::publish_snapshot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the upgrade migration, schema check, or any publication fence
+    /// or cross-tenant isolation assertion fails.
+    #[tokio::test]
+    async fn snapshot_publication_upgrades_console_a_and_enforces_fences_per_tenant() {
+        use std::time::Duration;
+
+        use vala_sql::queries::olap_catalog::{
+            PublishSnapshotOutcome, PublishSnapshotParams, bulk_admission_window, publish_snapshot,
+            upsert_table,
+        };
+        use vala_sql::queries::oracle_reader_authority::BifrostTableMaintenanceAuthority;
+        use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
+        use wyrd_spec::DataTenantId;
+        use wyrd_spec::auth::Attribution;
+
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let pool = fixture.superuser_pool().expect("superuser pool");
+
+        // 1. Simulate a database migrated at console A (`f9eac4dfec`): later
+        //    migrations (`20261125..20261130`) are already applied, while
+        //    `20261029000000_bifrost_snapshot_publication.sql` has never run.
+        sqlx::raw_sql(
+            "DROP FUNCTION vala.bifrost_lock_table_snapshot_publication(text, text); \
+             DROP FUNCTION vala.bifrost_publish_table_snapshot(text, text, text, bigint, text, text, timestamptz); \
+             DELETE FROM vala._sqlx_migrations WHERE version = 20261029000000;",
+        )
+        .execute(&pool)
+        .await
+        .expect("simulate pre-merge console A database state");
+
+        let later_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM vala._sqlx_migrations WHERE version > 20261029000000",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("later console migrations present");
+        assert!(
+            later_count > 0,
+            "upgrade test must have later console migrations already applied"
+        );
+
+        let operator = OperatorPool::from(pool.clone());
+        let mut lease = operator
+            .migration_lease(MIGRATION_LEASE_WAIT)
+            .await
+            .expect("migration lease acquires");
+        vala_sql::migrate(&mut lease)
+            .await
+            .expect("upgrade migrator applies 20261029000000 cleanly");
+        lease.release().await.expect("migration lease releases");
+        vala_sql::verify_schema(&operator)
+            .await
+            .expect("schema verification passes after upgrade");
+
+        // 2. Seed two distinct tenants owning the same logical table name.
+        let tenant_a = fixture.data_tenant_id();
+        let tenant_b = fixture
+            .seed_additional_tenant("pub-tenant-b")
+            .await
+            .expect("seed tenant B");
+        let table_uid_a = *uuid::Uuid::now_v7().as_bytes();
+        let table_uid_b = *uuid::Uuid::now_v7().as_bytes();
+        let uuid_a = uuid::Uuid::now_v7().to_string();
+        let uuid_b = uuid::Uuid::now_v7().to_string();
+        let ns_logical = "bifrost.datasets";
+        let table_name = "shared_events";
+        let loc_a_0 = format!(
+            "file:///warehouse/{tenant_a}/datasets/shared_events/metadata/00000.metadata.json"
+        );
+        let loc_a_1 = format!(
+            "file:///warehouse/{tenant_a}/datasets/shared_events/metadata/00001.metadata.json"
+        );
+        let loc_a_2 = format!(
+            "file:///warehouse/{tenant_a}/datasets/shared_events/metadata/00002.metadata.json"
+        );
+        let loc_b_0 = format!(
+            "file:///warehouse/{tenant_b}/datasets/shared_events/metadata/00000.metadata.json"
+        );
+        let loc_b_1 = format!(
+            "file:///warehouse/{tenant_b}/datasets/shared_events/metadata/00001.metadata.json"
+        );
+
+        let vala = fixture.vala_postgres();
+        let catalog =
+            sqlx::PgPool::connect(secrecy::ExposeSecret::expose_secret(fixture.catalog_dsn()))
+                .await
+                .expect("catalog pool");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS iceberg_catalog.iceberg_tables (
+                catalog_name VARCHAR(255) NOT NULL,
+                table_namespace VARCHAR(255) NOT NULL,
+                table_name VARCHAR(255) NOT NULL,
+                metadata_location VARCHAR(1000),
+                previous_metadata_location VARCHAR(1000),
+                iceberg_type VARCHAR(5),
+                PRIMARY KEY (catalog_name, table_namespace, table_name))",
+        )
+        .execute(&catalog)
+        .await
+        .expect("runtime catalog relation exists");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS iceberg_catalog.iceberg_table_versions (
+                catalog_name VARCHAR(255) NOT NULL,
+                table_namespace VARCHAR(255) NOT NULL,
+                table_name VARCHAR(255) NOT NULL,
+                table_uuid VARCHAR(36) NOT NULL,
+                table_version BIGINT NOT NULL CHECK (table_version > 0),
+                metadata_location VARCHAR(1000) NOT NULL,
+                PRIMARY KEY (catalog_name, table_uuid, table_version))",
+        )
+        .execute(&catalog)
+        .await
+        .expect("runtime version relation exists");
+
+        let layout = serde_json::json!({
+            "partition_granularity": "hour",
+            "time_column": "wyrd_ingested_at",
+            "sort_keys": [],
+            "bloom_columns": []
+        });
+        let fqn = format!("{ns_logical}.{table_name}");
+
+        for (tenant, uid_bytes, table_uuid, loc) in [
+            (tenant_a, table_uid_a, &uuid_a, &loc_a_0),
+            (tenant_b, table_uid_b, &uuid_b, &loc_b_0),
+        ] {
+            let mut reg_conn = vala.tenant_conn(tenant).await.expect("tenant reg conn");
+            upsert_table(
+                &mut reg_conn,
+                &uid_bytes,
+                &fqn,
+                &[7_u8; 32],
+                &layout,
+                Attribution::unresolved(),
+            )
+            .await
+            .expect("register bifrost table");
+            reg_conn.commit().await.expect("commit bifrost table");
+
+            let phys_ns = format!("bifrost.tenants.{tenant}.datasets");
+            sqlx::query(
+                "INSERT INTO iceberg_catalog.iceberg_tables \
+                 (catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location, iceberg_type) \
+                 VALUES ('wyrd-redux', $1, $2, $3, NULL, 'TABLE')",
+            )
+            .bind(&phys_ns)
+            .bind(table_name)
+            .bind(loc)
+            .execute(&pool)
+            .await
+            .expect("seed iceberg_tables");
+            sqlx::query(
+                "INSERT INTO iceberg_catalog.iceberg_table_versions \
+                 (catalog_name, table_namespace, table_name, table_uuid, table_version, metadata_location) \
+                 VALUES ('wyrd-redux', $1, $2, $3, 1, $4)",
+            )
+            .bind(&phys_ns)
+            .bind(table_name)
+            .bind(table_uuid)
+            .bind(loc)
+            .execute(&pool)
+            .await
+            .expect("seed iceberg_table_versions");
+        }
+
+        let read_pointer = |tenant: DataTenantId| {
+            let pool = pool.clone();
+            let phys_ns = format!("bifrost.tenants.{tenant}.datasets");
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT metadata_location FROM iceberg_catalog.iceberg_tables \
+                     WHERE catalog_name = 'wyrd-redux' AND table_namespace = $1 AND table_name = $2",
+                )
+                .bind(phys_ns)
+                .bind(table_name)
+                .fetch_one(&pool)
+                .await
+                .expect("read persisted metadata_location")
+            }
+        };
+
+        // 3. Independently verify initial persisted pointers for both tenants
+        //    before any publication runs.
+        assert_eq!(read_pointer(tenant_a).await, loc_a_0);
+        assert_eq!(read_pointer(tenant_b).await, loc_b_0);
+
+        // 3a. Valid publish advances tenant A once; tenant B stays untouched.
+        let mut conn = vala.tenant_conn(tenant_a).await.expect("tenant A conn");
+        let (_, valid_deadline) = bulk_admission_window(&mut conn, Duration::from_secs(60))
+            .await
+            .expect("valid deadline");
+        let outcome = publish_snapshot(
+            &mut conn,
+            PublishSnapshotParams {
+                namespace_name: ns_logical,
+                table_name,
+                table_uuid: &uuid_a,
+                table_version: 1,
+                expected_location: &loc_a_0,
+                published_location: &loc_a_1,
+                publication_deadline: Some(valid_deadline),
+            },
+        )
+        .await
+        .expect("valid publish executes");
+        assert_eq!(outcome, PublishSnapshotOutcome::Published);
+        conn.commit().await.expect("commit valid publish");
+        assert_eq!(read_pointer(tenant_a).await, loc_a_1);
+        assert_eq!(read_pointer(tenant_b).await, loc_b_0);
+
+        // 3b. Stale expected pointer (at current version 1) returns Conflict;
+        //     neither pointer changes.
+        let mut conn = vala.tenant_conn(tenant_a).await.expect("tenant A conn");
+        let stale_ptr = publish_snapshot(
+            &mut conn,
+            PublishSnapshotParams {
+                namespace_name: ns_logical,
+                table_name,
+                table_uuid: &uuid_a,
+                table_version: 1,
+                expected_location: &loc_a_0,
+                published_location: &loc_a_2,
+                publication_deadline: Some(valid_deadline),
+            },
+        )
+        .await
+        .expect("stale pointer executes");
+        assert_eq!(stale_ptr, PublishSnapshotOutcome::Conflict);
+        conn.commit().await.expect("commit stale pointer");
+        assert_eq!(read_pointer(tenant_a).await, loc_a_1);
+        assert_eq!(read_pointer(tenant_b).await, loc_b_0);
+
+        // 3c. Obsolete pinned definition: advance tenant A's current definition
+        //     version to 2 while keeping `metadata_location` at `loc_a_1`, then
+        //     attempt publication using the obsolete version 1 pin with the
+        //     matching `loc_a_1` pointer. Must return Conflict and preserve
+        //     both pointers.
+        let phys_ns_a = format!("bifrost.tenants.{tenant_a}.datasets");
+        sqlx::query(
+            "INSERT INTO iceberg_catalog.iceberg_table_versions \
+             (catalog_name, table_namespace, table_name, table_uuid, table_version, metadata_location) \
+             VALUES ('wyrd-redux', $1, $2, $3, 2, $4)",
+        )
+        .bind(&phys_ns_a)
+        .bind(table_name)
+        .bind(&uuid_a)
+        .bind(&loc_a_1)
+        .execute(&pool)
+        .await
+        .expect("seed newer definition version 2 for tenant A");
+
+        let mut conn = vala.tenant_conn(tenant_a).await.expect("tenant A conn");
+        let obsolete_ver = publish_snapshot(
+            &mut conn,
+            PublishSnapshotParams {
+                namespace_name: ns_logical,
+                table_name,
+                table_uuid: &uuid_a,
+                table_version: 1,
+                expected_location: &loc_a_1,
+                published_location: &loc_a_2,
+                publication_deadline: Some(valid_deadline),
+            },
+        )
+        .await
+        .expect("obsolete version executes");
+        assert_eq!(obsolete_ver, PublishSnapshotOutcome::Conflict);
+        conn.commit().await.expect("commit obsolete version");
+        assert_eq!(read_pointer(tenant_a).await, loc_a_1);
+        assert_eq!(read_pointer(tenant_b).await, loc_b_0);
+
+        // 3d. Deadline crossed while blocked behind exclusive maintenance lock:
+        //     prove via `pg_locks` that publication entered the lock wait
+        //     BEFORE `short_deadline` expired on PostgreSQL's clock, prove the
+        //     maintenance-before-table lock ordering by taking an independent
+        //     `FOR UPDATE NOWAIT` lock on `iceberg_tables` during that wait,
+        //     wait for PostgreSQL's clock to cross `short_deadline`, release
+        //     maintenance, and observe `Expired` with unchanged pointers.
+        let mut lock_conn = vala.tenant_conn(tenant_a).await.expect("lock conn");
+        let (_, short_deadline) = bulk_admission_window(&mut lock_conn, Duration::from_millis(800))
+            .await
+            .expect("short deadline");
+        let exclusive = BifrostTableMaintenanceAuthority::new(&mut lock_conn)
+            .exclusive(TableAuthorityIdentity {
+                tenant: tenant_a,
+                table_uid: table_uid_a,
+                catalog_name: "wyrd-redux".to_owned(),
+                namespace_name: ns_logical.to_owned(),
+                table_name: table_name.to_owned(),
+            })
+            .await
+            .expect("acquire exclusive maintenance authority");
+
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<i32>();
+        let vala_waiter = vala.clone();
+        let uuid_a_wait = uuid_a.clone();
+        let loc_a_1_wait = loc_a_1.clone();
+        let loc_a_2_wait = loc_a_2.clone();
+        let waiter = tokio::spawn(async move {
+            let mut conn = vala_waiter
+                .tenant_conn(tenant_a)
+                .await
+                .expect("waiter tenant A conn");
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("read waiter pg_backend_pid");
+            let _ = pid_tx.send(pid);
+            let outcome = publish_snapshot(
+                &mut conn,
+                PublishSnapshotParams {
+                    namespace_name: ns_logical,
+                    table_name,
+                    table_uuid: &uuid_a_wait,
+                    table_version: 2,
+                    expected_location: &loc_a_1_wait,
+                    published_location: &loc_a_2_wait,
+                    publication_deadline: Some(short_deadline),
+                },
+            )
+            .await
+            .expect("post-wait publish executes");
+            conn.commit().await.expect("commit waiter");
+            outcome
+        });
+
+        let waiter_pid = pid_rx.await.expect("receive waiter pid");
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let blocked: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted")
+                    .bind(waiter_pid)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("query pg_locks for blocked publisher");
+            if blocked > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "publisher never entered SQL lock wait behind exclusive maintenance authority"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Positive pre-expiry control: deadline is still valid while blocked.
+        let still_valid: bool = sqlx::query_scalar("SELECT statement_timestamp() <= $1")
+            .bind(short_deadline)
+            .fetch_one(&pool)
+            .await
+            .expect("check PostgreSQL clock while blocked");
+        assert!(
+            still_valid,
+            "publisher must enter maintenance lock wait while PostgreSQL clock is still <= short_deadline"
+        );
+        // Positive lock-ordering control: while the publisher is blocked on
+        // maintenance authority, `iceberg_tables` must NOT be locked by it yet.
+        let mut order_tx = pool.begin().await.expect("lock ordering tx");
+        let unlocked_loc: String = sqlx::query_scalar(
+            "SELECT metadata_location FROM iceberg_catalog.iceberg_tables \
+             WHERE catalog_name = 'wyrd-redux' AND table_namespace = $1 AND table_name = $2 \
+             FOR UPDATE NOWAIT",
+        )
+        .bind(&phys_ns_a)
+        .bind(table_name)
+        .fetch_one(&mut *order_tx)
+        .await
+        .expect("maintenance lock must be acquired before iceberg_tables row lock");
+        assert_eq!(unlocked_loc, loc_a_1);
+        order_tx.rollback().await.expect("release lock ordering tx");
+
+        // Now wait until PostgreSQL's own clock crosses `short_deadline` while
+        // maintenance is still held.
+        let expiry_wait = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let crossed: bool = sqlx::query_scalar("SELECT statement_timestamp() > $1")
+                .bind(short_deadline)
+                .fetch_one(&pool)
+                .await
+                .expect("check PostgreSQL clock crossed short_deadline");
+            if crossed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < expiry_wait,
+                "PostgreSQL clock did not cross short_deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        drop(exclusive);
+        lock_conn.rollback().await.expect("release exclusive lock");
+
+        let expired = waiter.await.expect("waiter task joins");
+        assert_eq!(
+            expired,
+            PublishSnapshotOutcome::Expired,
+            "post-wait statement_timestamp() must reject deadline crossed under held lock"
+        );
+        assert_eq!(read_pointer(tenant_a).await, loc_a_1);
+        assert_eq!(read_pointer(tenant_b).await, loc_b_0);
+
+        // 3e. Second tenant advances only its own pointer.
+        let mut conn_b = vala.tenant_conn(tenant_b).await.expect("tenant B conn");
+        let (_, deadline_b) = bulk_admission_window(&mut conn_b, Duration::from_secs(60))
+            .await
+            .expect("tenant B deadline");
+        let outcome_b = publish_snapshot(
+            &mut conn_b,
+            PublishSnapshotParams {
+                namespace_name: ns_logical,
+                table_name,
+                table_uuid: &uuid_b,
+                table_version: 1,
+                expected_location: &loc_b_0,
+                published_location: &loc_b_1,
+                publication_deadline: Some(deadline_b),
+            },
+        )
+        .await
+        .expect("tenant B publish executes");
+        assert_eq!(outcome_b, PublishSnapshotOutcome::Published);
+        conn_b.commit().await.expect("commit tenant B");
+        assert_eq!(read_pointer(tenant_a).await, loc_a_1);
+        assert_eq!(read_pointer(tenant_b).await, loc_b_1);
     }
 }

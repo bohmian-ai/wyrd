@@ -585,5 +585,6 @@ module.exports.cliMcpInstall = nativeBinding.cliMcpInstall
 module.exports.cliPull = nativeBinding.cliPull
 module.exports.cliPutProviderCredential = nativeBinding.cliPutProviderCredential
 module.exports.cliRevokeProviderCredential = nativeBinding.cliRevokeProviderCredential
+module.exports.minScribeOutboxCapacity = nativeBinding.minScribeOutboxCapacity
 module.exports.signInGithubBrowser = nativeBinding.signInGithubBrowser
 module.exports.startTestServer = nativeBinding.startTestServer

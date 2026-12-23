@@ -1,0 +1,43 @@
+.notifyN h2,.notifyN h3{margin:0;font-size:15px;letter-spacing:-.025em;font-weight:600}
+.notifyN h3{margin:19px 0 9px;font-size:13px}
+.notifyN p{margin:11px 0 16px}
+.notifyN .btn{height:31px;justify-content:center;font-size:12px}
+.tabsN{display:flex;gap:23px;align-items:center;margin:13px 0 16px;border-bottom:1px solid var(--edge)}
+.tabsN button{height:38px;color:var(--muted);border-radius:0;font-weight:520;border-bottom:2px solid transparent}
+.tabsN .hereN{border-color:var(--accent);color:var(--fg)}
+.gridN{display:grid;gap:18px;align-items:start}
+.cN .gridN,.notifyN .editingN{grid-template-columns:minmax(0,1fr) 345px}
+.listN,.detailN{border-radius:8px;border:1px solid var(--edge);overflow:hidden}
+.notifyN .rowN{display:grid;grid-template-columns:32px minmax(150px,1fr) 1fr 145px 75px 16px;gap:8px;width:100%;align-items:center;padding:0 14px;text-align:left;min-height:63px;border-radius:0;border-bottom:1px solid var(--edge);font-size:13px}
+.notifyN .rowN:last-child{border:0}
+.notifyN .rowN:hover,.notifyN .selN{background:var(--soft)}
+.notifyN .selN{box-shadow:inset 3px 0 var(--accent)}
+.notifyN .headN{background:var(--sub);font-size:12px;min-height:36px;color:var(--muted)}
+.headN span:first-child{grid-column:span 2}
+.notifyN b{font-weight:550}
+.notifyN small{display:block}
+.logoN,.out,.otherN{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:510}
+.logoN{border-radius:8px;background:var(--soft);color:var(--accent);width:31px;height:31px;justify-content:center}
+.logoN.PagerDuty{color:var(--good);background:color-mix(in srgb,var(--good) 11%,transparent)}
+.ND,.NA{color:var(--good)}.NF,.notifyN .blockedN{color:var(--bad)}.NR{color:var(--warning)}
+.notifyN code,.msgN,.notifyN textarea{font:12px/1.6 var(--font-mono)}
+.rowN code,.extraN{color:var(--muted)}
+.notifyN .detailN{padding:18px}
+.propN{padding:6px 0;border-bottom:1px solid var(--edge);font-size:12px}
+.msgN,.notifyN .callN{background:var(--sub);padding:12px;border-radius:6px;overflow-wrap:anywhere;color:var(--fg)}
+.msgN code{color:var(--accent)}
+.bottomN{border-top:1px solid var(--edge);padding:15px 0 9px}
+.notifyN .otherN{width:100%;padding:11px;background:var(--sub)}
+.filtersN{margin-bottom:14px}
+.notifyN label{display:grid;gap:5px;margin:12px 0;font-size:12px;font-weight:520}
+.notifyN :is(select,input,textarea){border:1px solid var(--edge);background:var(--bg);color:inherit;border-radius:5px;padding:7px 10px;min-width:0;font-size:12px}
+.listN>p{padding-left:16px}
+@container(max-width:1120px){.cN .rowN,.notifyN .editingN .rowN{grid-template-columns:32px minmax(140px,1fr) 132px 68px 15px}.cN .extraN,.editingN .extraN{display:none}}
+@container(max-width:830px){.notifyN .gridN{grid-template-columns:1fr}.notifyN .detailN{grid-row:1}.notifyN .extraN{display:none}.notifyN .rowN{grid-template-columns:32px 1fr 135px 68px 14px}.notifyN .tabsN small{display:none}.notifyN .lineV{flex-wrap:wrap}.notifyN .listN .detailN{display:block;padding:15px}}
+@container(max-width:470px){.notifyN .rowN{grid-template-columns:27px 1fr 110px 10px;padding:0 7px}.rowN code,.headN span:last-child{display:none}.notifyN .rowN,.notifyN .out{font-size:11px}}
+#previewN{margin-top:10px;overflow-wrap:anywhere}
+.notifyN label>span{font-weight:400}
+#testN{background:var(--bg);color:var(--fg);border:1px solid var(--edge);border-radius:10px;width:420px;padding:22px;box-shadow:0 12px 55px #190c2926}
+#testN::backdrop{background:#170c234a}
+#testN p.NF{color:var(--bad)}#testN p.ND{color:var(--good)}
+#testN .lineV{margin-top:20px}

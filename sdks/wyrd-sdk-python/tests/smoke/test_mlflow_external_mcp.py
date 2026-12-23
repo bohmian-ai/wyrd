@@ -286,15 +286,15 @@ def _assert_gateway_calls_model(
 
 
 def _fetch_payload_object(
-    base_url: str,
+    tenant_url: str,
     access_token: str,
     digest: str,
     *,
     timeout_seconds: float = 30.0,
 ) -> bytes:
-    """Resolve captured binary bytes via ``GET /v1/gateway/payload-objects/{digest}``."""
+    """Resolve captured binary bytes via ``GET {tenant_url}/gateway/payload-objects/{digest}``."""
     response = httpx.get(
-        f"{base_url.rstrip('/')}/v1/gateway/payload-objects/{digest}",
+        f"{tenant_url}/gateway/payload-objects/{digest}",
         headers={"X-Wyrd-Access-Token": f"Bearer {access_token}"},
         timeout=timeout_seconds,
     )
@@ -356,7 +356,7 @@ def _matches_trial_plot_visual_signature(img: Image.Image) -> bool:
 def _assert_recorded_plot_delivered(
     call_rows: Sequence[Mapping[str, Any]],
     *,
-    base_url: str,
+    tenant_url: str,
     access_token: str,
     expected_plot_sha256: str,
 ) -> str:
@@ -394,7 +394,7 @@ def _assert_recorded_plot_delivered(
             if req_text and digest not in req_text:
                 continue
 
-            raw = _fetch_payload_object(base_url, access_token, digest)
+            raw = _fetch_payload_object(tenant_url, access_token, digest)
             if not raw:
                 continue
             declared_size = ref.get("size_bytes")
@@ -789,7 +789,7 @@ def test_plot_delivery_rejects_non_image_and_unrelated_images_and_accepts_trial_
                 self.send_response(401)
                 self.end_headers()
                 return
-            prefix = "/v1/gateway/payload-objects/"
+            prefix = "/v1/tenants/acme/gateway/payload-objects/"
             if not self.path.startswith(prefix):
                 self.send_response(404)
                 self.end_headers()
@@ -828,7 +828,7 @@ def test_plot_delivery_rejects_non_image_and_unrelated_images_and_accepts_trial_
         with pytest.raises(AssertionError, match="recorded trial plot image"):
             _assert_recorded_plot_delivered(
                 non_image_rows,
-                base_url=base_url,
+                tenant_url=f"{base_url}/v1/tenants/acme",
                 access_token=expected_token,
                 expected_plot_sha256=trial_sha256,
             )
@@ -849,7 +849,7 @@ def test_plot_delivery_rejects_non_image_and_unrelated_images_and_accepts_trial_
         with pytest.raises(AssertionError, match="recorded trial plot image"):
             _assert_recorded_plot_delivered(
                 unrelated_rows,
-                base_url=base_url,
+                tenant_url=f"{base_url}/v1/tenants/acme",
                 access_token=expected_token,
                 expected_plot_sha256=trial_sha256,
             )
@@ -870,7 +870,7 @@ def test_plot_delivery_rejects_non_image_and_unrelated_images_and_accepts_trial_
         assert (
             _assert_recorded_plot_delivered(
                 trial_rows,
-                base_url=base_url,
+                tenant_url=f"{base_url}/v1/tenants/acme",
                 access_token=expected_token,
                 expected_plot_sha256=trial_sha256,
             )
@@ -893,7 +893,7 @@ def test_plot_delivery_rejects_non_image_and_unrelated_images_and_accepts_trial_
         assert (
             _assert_recorded_plot_delivered(
                 reencoded_rows,
-                base_url=base_url,
+                tenant_url=f"{base_url}/v1/tenants/acme",
                 access_token=expected_token,
                 expected_plot_sha256=trial_sha256,
             )
@@ -1240,7 +1240,7 @@ def test_mlflow_external_mcp_review_live(tmp_path: Path) -> None:
                 _assert_gateway_calls_model(call_rows, config.openai_model)
                 _assert_recorded_plot_delivered(
                     call_rows,
-                    base_url=server.base_url,
+                    tenant_url=f"{server.base_url}/v1/tenants/{server.tenant_slug}",
                     access_token=admin.access_token(),
                     expected_plot_sha256=trial.plot_sha256,
                 )
@@ -1296,7 +1296,7 @@ def test_gateway_call_readback_uses_typed_pydantic_model_and_rejects_raw_variant
                     "payload_object_refs": [],
                 }
             ],
-            base_url="http://127.0.0.1:1",
+            tenant_url="http://127.0.0.1:1/v1/tenants/acme",
             access_token="tok",
             expected_plot_sha256="0" * 64,
         )

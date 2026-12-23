@@ -4,8 +4,8 @@ use wyrd_client::bifrost::BifrostOptions;
 
 use uuid::Uuid;
 
-use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::catalog::{TableRef, TenantTableBinding};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use vala_sql::row_types::forge_tasks::{ForgeClaimStrategy, ForgeTaskStrategy};
 use wyrd_client::WyrdClient;
 use wyrd_client::bifrost::CompactionTypeWire;
@@ -257,7 +257,7 @@ async fn pending_tasks(cluster: &WyrdTestCluster) -> i64 {
 /// Panics when the backlog is still owed after the pass budget.
 pub(crate) async fn drain_forge_backlog(
     cluster: &WyrdTestCluster,
-    observer: &vala_bifrost_redux::forge::ForgeWorkerCompletionObserver,
+    observer: &bifrost_oracle::forge::ForgeWorkerCompletionObserver,
     tenants: &[DataTenantId],
 ) {
     for _ in 0..DRAIN_PASS_BUDGET {
@@ -726,7 +726,7 @@ async fn durable_plan_hash(cluster: &WyrdTestCluster, task_id: Uuid) -> String {
 /// whatever a successor opened after the release, so a phase count would
 /// answer for more than one attempt.
 fn attempt_plan_count(
-    observer: &vala_bifrost_redux::forge::ForgeWorkerCompletionObserver,
+    observer: &bifrost_oracle::forge::ForgeWorkerCompletionObserver,
     attempt_id: Uuid,
 ) -> usize {
     observer
@@ -748,11 +748,11 @@ fn attempt_plan_count(
 ///
 /// Panics when no evidence, or more than one, was recorded for the identities.
 fn attempt_evidence(
-    observer: &vala_bifrost_redux::forge::ForgeWorkerCompletionObserver,
+    observer: &bifrost_oracle::forge::ForgeWorkerCompletionObserver,
     task_id: Uuid,
     attempt_id: Uuid,
     operation_id: Uuid,
-) -> vala_bifrost_redux::forge::ForgeRewriteEvidence {
+) -> bifrost_oracle::forge::ForgeRewriteEvidence {
     let recorded = observer.rewrite_evidence_for_test();
     let mine = recorded
         .iter()
@@ -2080,7 +2080,7 @@ async fn rewrite_targets(cluster: &WyrdTestCluster, binding: &TenantTableBinding
 /// Panics when a table still has no committed rewrite after the pass budget.
 pub(crate) async fn await_committed_rewrites(
     cluster: &WyrdTestCluster,
-    observer: &vala_bifrost_redux::forge::ForgeWorkerCompletionObserver,
+    observer: &bifrost_oracle::forge::ForgeWorkerCompletionObserver,
     bindings: &[&TenantTableBinding],
 ) {
     for _ in 0..DRAIN_PASS_BUDGET {
@@ -2160,7 +2160,7 @@ async fn compaction_target_registers_describes_and_steers_forge_rewrites() {
     let tenant = cluster.data_tenant_id();
     let client = tenant_client(server, tenant).await;
     let target = 256 * 1024 * 1024_u64;
-    let default = vala_bifrost_redux::forge::ForgeConfig::default().default_target_file_size_bytes;
+    let default = bifrost_oracle::forge::ForgeConfig::default().default_target_file_size_bytes;
     let schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
         arrow::datatypes::Field::new("value", arrow::datatypes::DataType::Int64, false),
     ]));
@@ -2169,8 +2169,8 @@ async fn compaction_target_registers_describes_and_steers_forge_rewrites() {
         name: name.to_owned(),
         binding: TenantTableBinding::resolve((
             tenant,
-            vala_bifrost_redux::catalog::TableRef::new(
-                vala_bifrost_redux::namespaces::BifrostNamespace::Datasets,
+            bifrost_oracle::catalog::TableRef::new(
+                bifrost_oracle::namespaces::BifrostNamespace::Datasets,
                 name,
             ),
         ))
@@ -2352,8 +2352,8 @@ async fn property_less_public_table_is_compacted_by_default() {
         name: name.clone(),
         binding: TenantTableBinding::resolve((
             tenant,
-            vala_bifrost_redux::catalog::TableRef::new(
-                vala_bifrost_redux::namespaces::BifrostNamespace::Datasets,
+            bifrost_oracle::catalog::TableRef::new(
+                bifrost_oracle::namespaces::BifrostNamespace::Datasets,
                 &name,
             ),
         ))
@@ -2732,8 +2732,8 @@ async fn compaction_type_registers_describes_and_steers_forge_dispatch() {
         name: name.to_owned(),
         binding: TenantTableBinding::resolve((
             tenant,
-            vala_bifrost_redux::catalog::TableRef::new(
-                vala_bifrost_redux::namespaces::BifrostNamespace::Datasets,
+            bifrost_oracle::catalog::TableRef::new(
+                bifrost_oracle::namespaces::BifrostNamespace::Datasets,
                 name,
             ),
         ))
@@ -2933,7 +2933,7 @@ async fn failed_memory_attempt_retries_without_partial_publication() {
     let occupant = server
         .state()
         .bifrost_resources()
-        .and_then(vala_bifrost_redux::resources::BifrostRoleResources::forge)
+        .and_then(bifrost_oracle::resources::BifrostRoleResources::forge)
         .expect("the embedded pod hosts Forge")
         .occupy_root_for_test();
     server

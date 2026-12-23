@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wyrd · Workspace password recovery</title>
+  <link rel="stylesheet" href="../brand/tokens.css" /><link
+    rel="stylesheet"
+    href="../entry.css"
+  /><link rel="stylesheet" href="../auth.css" />
+  <script src="../icons.js"></script>
+  <script src="../auth.js"></script>
+  <style>
+    nav {
+      position: static;
+    }
+    main {
+      min-height: calc(100dvh - 48px);
+      padding: 32px 24px;
+    }
+    nav[hidden] + main {
+      min-height: 100dvh;
+    }
+    article {
+      gap: 16px;
+    }
+    h1 {
+      line-height: 1.32;
+    }
+    .intro p {
+      margin-top: 6px;
+    }
+    p {
+      line-height: 1.5;
+    }
+    footer {
+      padding-top: 11px;
+    }
+    footer.split {
+      align-items: center;
+    }
+    input[type='password'] {
+      font-family: Inter, sans-serif;
+    }
+    .field input {
+      padding-right: 42px;
+    }
+    .field button {
+      bottom: 1px;
+      height: 34px;
+    }
+    .help {
+      margin-top: 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .help b {
+      font-weight: 600;
+    }
+    label small {
+      margin-top: 0;
+      font-weight: 400;
+    }
+    article button.primary,
+    article button.method {
+      width: 100%;
+    }
+    a {
+      color: var(--accent);
+    }
+    input[aria-invalid='true'] {
+      outline: 1px solid var(--red);
+    }
+    .dark input[aria-invalid='true'] {
+      outline-color: var(--red-light);
+    }
+    .invalid {
+      color: var(--red);
+    }
+    .dark .invalid {
+      color: var(--red-light);
+    }
+    .shortcut {
+      font-weight: 500;
+    }
+    .notice {
+      font-size: 12.5px;
+    }
+    .rule {
+      margin: 0;
+    }
+    @media (max-width: 710px) {
+      main {
+        min-height: calc(100svh - 100px);
+        padding: 28px 21px;
+      }
+      nav {
+        gap: 6px;
+      }
+      nav button,
+      select {
+        font-size: 12px;
+      }
+    }
+  </style>
+  <nav></nav>
+  <main><article></article></main>
+  <script>
+    const params = new URLSearchParams(location.search)
+    const states = {
+      start: 'Start',
+      requested: 'After email request',
+      code: 'Already have a code',
+      offline: 'No email delivery',
+      invalid: 'Invalid or expired code',
+      weak: 'Password rejected',
+      wait: 'Rate limited',
+      disabled: 'Password sign-in disabled',
+      success: 'Reset complete',
+      login: 'Workspace sign-in',
+    }
+    let stage = params.get('s') || 'start',
+      offline = stage === 'offline'
+    const panel = document.querySelector('article'),
+      toolbar = document.querySelector('nav')
+    toolbar.hidden = params.has('clean')
+    document.body.classList.toggle('dark', params.has('dark'))
+    function go(s) {
+      stage = s
+      if (s === 'offline') offline = true
+      if (['start', 'requested', 'code'].includes(s)) offline = false
+      render()
+    }
+    const button = (text, s, cls = '') =>
+      '<button type="button" class="' + cls + '" onclick="go(\'' + s + '\')">' + text + '</button>'
+    const heading = (name, sub = '') =>
+      '<div class="intro"><h1>' +
+      name +
+      ' <strong>northstar</strong></h1>' +
+      (sub ? '<p>' + sub + '</p>' : '') +
+      '</div>'
+    const back = button(icon('arrow-left') + 'Back to sign-in', 'login')
+    const shortcut = button('I already have a code', 'code', 'shortcut')
+    const ask = button('Request a new code', 'start')
+    const requestForm =
+      '<form onsubmit="event.preventDefault();go(\'requested\')"><label>Username<input required autocomplete="off" placeholder="Your workspace username"></label><button class="primary">Email me a reset code</button></form>'
+    function reveal(b) {
+      const el = document.querySelector('#newpw')
+      el.type = el.type === 'password' ? 'text' : 'password'
+      b.setAttribute('aria-label', el.type === 'password' ? 'Show password' : 'Hide password')
+    }
+    function redeem(e) {
+      e.preventDefault()
+      const pw = document.querySelector('#newpw')
+      const len = Array.from(pw.value.normalize('NFC')).length
+      if (len < 15 || len > 128) {
+        document.querySelector('#pwhelp').className = 'invalid'
+        pw.setAttribute('aria-invalid', 'true')
+        pw.focus()
+        return
+      }
+      go('success')
+    }
+    function resetForm() {
+      return (
+        '<form onsubmit="redeem(event)"><label>Reset code<input required type="password" autocomplete="off" spellcheck="false" placeholder="Paste your one-time code" ' +
+        (stage === 'invalid' ? 'aria-invalid="true"' : '') +
+        '></label><div><label for="newpw">New password</label><div class="field" style="margin:5px 0"><input required id="newpw" autocomplete="off" type="password" aria-describedby="pwhelp" ' +
+        (stage === 'weak' ? 'aria-invalid="true"' : '') +
+        '><button type="button" aria-label="Show password" onclick="reveal(this)">' +
+        icon('eye') +
+        '</button></div><small id="pwhelp">Use 15–128 characters.</small></div><button class="primary">Reset password</button></form><p class="help">After resetting, sign in again wherever you used this password, including the CLI. API keys keep working.</p>'
+      )
+    }
+    function signIn() {
+      const success = stage === 'success'
+      return (
+        heading('Sign in to') +
+        (success ? notice('Password set. Sign in with your new password.', 'ok') : '') +
+        '<form onsubmit="event.preventDefault()"><label>Username<input autocomplete="off"></label><div class="field"><div class="line"><label for="newpw">Password</label>' +
+        button('Forgot password?', offline ? 'offline' : 'start', 'forgot') +
+        '</div><input id="newpw" type="password" autocomplete="off"><button type="button" aria-label="Show password" onclick="reveal(this)">' +
+        icon('eye') +
+        '</button></div><button class="primary" type="button" onclick="this.textContent=\'Preview only · No session created\'">Sign in</button></form><footer class="split"><button disabled>Use an invitation</button></footer>'
+      )
+    }
+    function content() {
+      const intro = heading('Reset your password for')
+      const single = '<footer>' + back + '</footer>'
+      if (stage === 'login' || stage === 'success') return signIn()
+      if (stage === 'disabled')
+        return (
+          intro +
+          notice(
+            'Password sign-in is disabled for this workspace. Use your organization’s sign-in provider.',
+          ) +
+          button('Back to sign-in', 'sso', 'primary')
+        )
+      if (stage === 'sso')
+        return (
+          heading('Sign in to') +
+          '<button class="primary" disabled>' +
+          icon('building-2') +
+          'Sign in with SSO</button>'
+        )
+      if (stage === 'wait')
+        return (
+          intro +
+          notice('Too many requests. Try again in 2 minutes.', 'bad') +
+          '<button class="primary" disabled>Email me a reset code</button><footer class="split">' +
+          back +
+          shortcut +
+          '</footer>'
+        )
+      if (stage === 'start') {
+        return (
+          heading('Reset your password for', 'Enter your username to request a code by email.') +
+          requestForm +
+          '<footer class="split">' +
+          back +
+          shortcut +
+          '</footer>'
+        )
+      }
+      let sub = offline
+        ? 'Ask a workspace administrator for a reset code. It works once and expires after 15 minutes.'
+        : 'Paste the code from your email or workspace administrator. It expires in 15 minutes and works once.'
+      if (stage === 'requested')
+        sub =
+          'Check your verified recovery email. If the account is eligible, we’ll send a code that works once and expires in 15 minutes.'
+      let issue = ''
+      if (stage === 'invalid') {
+        issue = notice(
+          'Code not accepted. Use the newest code or ' +
+            (offline ? 'ask your administrator for another.' : 'request a new one.'),
+          'bad',
+        )
+        sub = ''
+      }
+      if (stage === 'weak') {
+        issue = notice('This password is too common. Try a different passphrase.', 'bad')
+        sub = ''
+      }
+      return (
+        heading('Set a new password for', sub) +
+        issue +
+        resetForm() +
+        '<footer class="split">' +
+        back +
+        (offline ? '' : ask) +
+        '</footer>'
+      )
+    }
+    function render() {
+      toolbar.innerHTML =
+        '<b>Password recovery</b>' +
+        '<select aria-label="Preview state" onchange="offline=false;go(this.value)">' +
+        Object.entries(states)
+          .map(
+            ([v, l]) =>
+              '<option value="' +
+              v +
+              '" ' +
+              (stage === v ? 'selected' : '') +
+              '>' +
+              l +
+              '</option>',
+          )
+          .join('') +
+        '</select><button onclick="document.body.classList.toggle(\'dark\')">Light / dark</button>' +
+        button('Restart', 'start') +
+        '<b>Local preview · Use sample values only</b>'
+      panel.innerHTML = brand + content()
+    }
+    render()
+  </script>
+</html>

@@ -1,0 +1,128 @@
+[package]
+name = "bifrost-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+autotests = false
+
+# `integration` is the crate's only test target. Every source under `tests/` is a
+# `#[path]` module of it, so a source is compiled and run exactly once.
+# `autotests = false` above is what makes that hold: without it Cargo would also
+# promote each `tests/*.rs` file to a target of its own and every module would
+# execute twice. Do not add a second `[[test]]` for a file this binary already
+# includes.
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["test-support"]
+
+[features]
+default = []
+bench-support = ["bifrost-ingest/bench-support"]
+test-support = [
+    "bifrost-execution/test-support",
+    "bifrost-storage/test-support",
+    "bifrost-forge/test-support",
+    "bifrost-ingest/test-support",
+]
+# Cloud object stores, enabled with `wyrd-storage/cloud` by the server.
+cloud = ["wyrd-storage/cloud", "bifrost-storage/cloud"]
+
+[dependencies]
+bifrost-execution = { workspace = true }
+bifrost-forge = { workspace = true }
+bifrost-ingest = { workspace = true }
+bifrost-storage = { workspace = true }
+wyrd-benchmark = { workspace = true }
+metrics.workspace = true
+mini-moka = { workspace = true }
+num-traits = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-queue = { workspace = true }
+wyrd-types = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-sql = { workspace = true }
+wyrd-telemetry = { workspace = true }
+wyrd-storage = { workspace = true }
+vala-sql = { workspace = true }
+
+async-trait = { workspace = true }
+async-stream = { workspace = true }
+futures-util = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+arrow = { workspace = true, features = ["pool"] }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+parquet = { workspace = true, features = ["async"] }
+parquet-variant-compute = { workspace = true }
+iceberg = { workspace = true }
+iceberg-datafusion = { workspace = true }
+iceberg-compaction-core = { workspace = true }
+typetag = { workspace = true }
+lru = { workspace = true }
+datafusion-distributed = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+tower = { workspace = true }
+url = { workspace = true }
+datafusion = { workspace = true, features = ["variant"] }
+datafusion-datasource = { workspace = true }
+datafusion-proto = { workspace = true }
+vortex = { workspace = true }
+vortex-datafusion = { workspace = true }
+vortex-onpair = { workspace = true }
+object_store = { workspace = true }
+crc32c = { workspace = true }
+sysinfo = { workspace = true }
+blake3 = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7"] }
+base64 = { workspace = true }
+secrecy = { workspace = true }
+wyrd-auth-verify = { workspace = true }
+wyrd-tonic = { workspace = true, features = ["server", "client"] }
+prost = { workspace = true }
+chrono = { workspace = true }
+# `any`: the Iceberg SQL catalog opens its Postgres pool through sqlx's Any
+# driver, on this same sqlx and its TLS backend.
+sqlx = { workspace = true, features = ["any"] }
+ulid = { workspace = true }
+bytes = "1"
+rayon = { workspace = true }
+rand = "0.8"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+pin-project = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+bifrost-execution = { workspace = true, features = ["test-support"] }
+bifrost-storage = { workspace = true, features = ["test-support"] }
+bifrost-ingest = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true, features = ["test-utils"] }
+wyrd-sql = { workspace = true, features = ["test-support"] }
+# The benchmark scan and timing tests install the recorder.
+wyrd-benchmark = { workspace = true, features = ["bench"] }
+# `time` and `test-util` are test-only: the publication retry schedule is proved
+# with paused time rather than a clock abstraction the production path would
+# then have to carry.
+tokio = { workspace = true, features = ["time", "test-util", "net"] }
+# Issues the throwaway mutual-TLS peer identity the dispatcher channel-reuse
+# proof dials; the same workspace pin the server and harness already use.
+rcgen = { workspace = true }
+wyrd-dev-fixtures = { workspace = true, features = ["pg"] }
+wyrd-bench = { workspace = true }
+wyrd-telemetry = { workspace = true, features = ["test-support"] }
+datafusion-distributed = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true

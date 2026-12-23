@@ -47,9 +47,9 @@ def handle(server: WyrdTestServer, key: str) -> GithubConnection:
     )
 
 
-def browser(server: WyrdTestServer, tenant: str, key: str) -> GithubBrowser:
-    """A browser signed in to ``tenant`` as ``key``."""
-    return GithubBrowser.sign_in(server.base_url, tenant, key)
+def browser(server: WyrdTestServer, tenant: str, username: str, password: str) -> GithubBrowser:
+    """A browser signed in to ``tenant`` as local User ``username``."""
+    return GithubBrowser.sign_in_password(server.base_url, tenant, username, password)
 
 
 def assert_refused(answer: tuple[int, object, list[str]], code: str, reason: str) -> None:
@@ -64,9 +64,11 @@ def assert_refused(answer: tuple[int, object, list[str]], code: str, reason: str
 
 
 def test_admin_connects_reads_and_disconnects(server: WyrdTestServer, mock: GithubAppMock) -> None:
-    key = server.bootstrap_service(["admin"], name="github-admin")
+    _, password, key = server.bootstrap_password_user_key(
+        ["admin"], name="github-admin", ceiling=["wildcard:wildcard"]
+    )
     github = handle(server, key)
-    admin = browser(server, server.tenant_slug, key)
+    admin = browser(server, server.tenant_slug, "github-admin", password)
     assert github.get()["state"] == "not_connected"
 
     receipt = github.begin()
@@ -102,17 +104,25 @@ def test_admin_connects_reads_and_disconnects(server: WyrdTestServer, mock: Gith
 def test_other_browsers_and_viewers_are_refused(
     server: WyrdTestServer, mock: GithubAppMock
 ) -> None:
-    key = server.bootstrap_service(["admin"], name="github-owner")
+    _, _, key = server.bootstrap_password_user_key(
+        ["admin"], name="github-owner", ceiling=["wildcard:wildcard"]
+    )
     github = handle(server, key)
-    other_principal = server.bootstrap_service(["admin"], name="github-other")
+    _, other_password, _ = server.bootstrap_password_user_key(
+        ["admin"], name="github-other", ceiling=["wildcard:wildcard"]
+    )
     other_tenant = "github-python-b"
-    other_tenant_key = server.bootstrap_service_in_tenant(
-        server.seed_tenant(other_tenant), ["admin"], name="github-b-admin"
+    _, other_tenant_password, _ = server.bootstrap_password_user_key_in_tenant(
+        server.seed_tenant(other_tenant),
+        other_tenant,
+        ["admin"],
+        name="github-b-admin",
+        ceiling=["wildcard:wildcard"],
     )
 
     for intruder in (
-        browser(server, server.tenant_slug, other_principal),
-        browser(server, other_tenant, other_tenant_key),
+        browser(server, server.tenant_slug, "github-other", other_password),
+        browser(server, other_tenant, "github-b-admin", other_tenant_password),
     ):
         receipt = github.begin()
         assert_refused(intruder.open(receipt["authorization_url"]), REFUSED, "transaction_invalid")

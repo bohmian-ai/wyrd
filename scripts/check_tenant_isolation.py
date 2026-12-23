@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 WYRD_QUERIES = ROOT / "crates/wyrd/wyrd-sql/src/queries"
 VALA_QUERIES = ROOT / "crates/vala/vala-sql/src/queries"
-WYRD_SERVER = ROOT / "crates/wyrd/wyrd-server/src"
+WYRD_SERVER_DIRS = sorted((ROOT / "crates/wyrd").glob("wyrd-server*/src"))
 SQL_CRATES = [
     ROOT / "crates/wyrd/wyrd-sql",
     ROOT / "crates/vala/vala-sql",
@@ -88,7 +88,7 @@ TENANT_QUERY_EXCEPTION_MARKER = "tenant-isolation: cross-tenant OperatorPool"
 
 # The server's Postgres composition owner; the only server file that may name
 # a raw pool (it wraps `WyrdPostgres`/`ValaPostgres` and closes their pools).
-SERVER_POOL_ALLOWLIST_PREFIXES = ("crates/wyrd/wyrd-server/src/postgres.rs",)
+SERVER_POOL_ALLOWLIST_PREFIXES = ("crates/wyrd/wyrd-server-foundation/src/postgres.rs",)
 
 # Production query and auth code whose SQL capabilities are restricted to
 # `TenantConn` and `OperatorPool` (agent-rules: raw `PgPool` is banned from
@@ -101,11 +101,12 @@ SQL_CAPABILITY_DIRS = (
     "crates/wyrd/wyrd-sql/src/queries/",
     "crates/vala/vala-sql/src/queries/",
     "crates/wyrd/wyrd-auth/src/",
-    "crates/wyrd/wyrd-server/src/auth/",
-    "crates/wyrd/wyrd-server/src/components/auth/",
+    "crates/wyrd/wyrd-server-auth/src/",
+    "crates/wyrd/wyrd-server-http/src/",
+    "crates/wyrd/wyrd-server-platform/src/auth/",
     "crates/wyrd/wyrd-server/src/boot/",
     # The canonical audit append: standalone forms acquire through `ValaPostgres`.
-    "crates/wyrd/wyrd-server/src/audit/",
+    "crates/wyrd/wyrd-server-outbox/src/",
 )
 RAW_POOL_PATTERN = r"\bPgPool\b|\.(app|vala)_pool\s*\(\s*\)"
 
@@ -301,15 +302,16 @@ def check_tenant_query_file(
 
 
 def check_server_pool_usage(failures: list[str]) -> None:
-    for path in rust_files(WYRD_SERVER):
-        relative = rel(path)
-        code = strip_line_comments(production_source(path.read_text()))
-        if is_server_pool_allowlisted(relative):
-            continue
-        if re.search(r"&\s*PgPool\b|\bPgPool\s*,", code) and references_tenant_schema(code):
-            failures.append(
-                f"{relative}: tenant-scoped server code must use TenantConn, not raw PgPool"
-            )
+    for server_dir in WYRD_SERVER_DIRS:
+        for path in rust_files(server_dir):
+            relative = rel(path)
+            code = strip_line_comments(production_source(path.read_text()))
+            if is_server_pool_allowlisted(relative):
+                continue
+            if re.search(r"&\s*PgPool\b|\bPgPool\s*,", code) and references_tenant_schema(code):
+                failures.append(
+                    f"{relative}: tenant-scoped server code must use TenantConn, not raw PgPool"
+                )
 
 
 def check_sql_capability_signatures(failures: list[str]) -> None:
@@ -563,7 +565,7 @@ RAW_TRANSACTION_PATTERN = r"\bTransaction\s*<\s*'"
 BROAD_POOL_PATTERN = r"\bWyrdPostgres\b|\bPgPool\b"
 
 PLATFORM_SERVER_DIRS = (
-    "crates/wyrd/wyrd-server/src/components/platform/",
+    "crates/wyrd/wyrd-server-platform/src/platform/",
     "crates/wyrd/wyrd-server/src/boot/init.rs",
 )
 
@@ -578,7 +580,12 @@ def check_platform_capability_boundary(failures: list[str]) -> None:
     """
     scanned = [
         *rust_files(WYRD_QUERIES / "platform"),
-        *(path for path in rust_files(WYRD_SERVER) if rel(path).startswith(PLATFORM_SERVER_DIRS)),
+        *(
+            path
+            for server_dir in WYRD_SERVER_DIRS
+            for path in rust_files(server_dir)
+            if rel(path).startswith(PLATFORM_SERVER_DIRS)
+        ),
     ]
     for path in scanned:
         code = strip_line_comments(production_source(path.read_text()))

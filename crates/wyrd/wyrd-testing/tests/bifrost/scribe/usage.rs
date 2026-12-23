@@ -11,17 +11,17 @@ use std::time::Duration;
 
 use arrow::array::{AsArray as _, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
-use chrono::{DurationRound as _, Utc};
-use uuid::Uuid;
-use vala_bifrost_redux::catalog::{
+use bifrost_oracle::catalog::{
     CreateTableRequest, TableRef, reset_cut_reads_for_test, reset_metadata_reads_for_test,
 };
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+use chrono::{DurationRound as _, Utc};
+use uuid::Uuid;
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
-use wyrd_server::components::usage::projector::ScribeUsageEmitter;
-use wyrd_server::components::usage::service::UsageReports;
-use wyrd_server::config::BifrostRuntimeRole;
+use wyrd_server_analytics::usage::service::UsageReports;
+use wyrd_server_bifrost::config::BifrostRuntimeRole;
+use wyrd_server_outbox::usage::ScribeUsageEmitter;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_spec::auth::Sha256Hex;
@@ -34,7 +34,7 @@ use wyrd_testing::StatementCapture;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
 
-use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
+use bifrost_oracle::scribe::persistence::PersistenceFaults;
 
 use super::recovery::{await_wal_retired, wal_segments};
 use super::support::{
@@ -355,8 +355,8 @@ async fn record_objects(server: &WyrdTestServer, tenant: DataTenantId, count: us
             .await
             .expect("the object records");
     }
-    wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     )
     .tick()
@@ -680,6 +680,23 @@ async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
+    ambiguous_publication(true).await;
+}
+
+/// Replay a lost acknowledgement independently of the WAL retirement deadline.
+///
+/// # Panics
+/// Panics if the armed fault does not fire or a contribution is lost or duplicated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn console_ambiguous_publication() {
+    ambiguous_publication(false).await;
+}
+
+/// Publish two distinct submissions of identical rows, optionally restarting first.
+///
+/// # Panics
+/// Panics if setup, fault injection or reconciliation fails.
+async fn ambiguous_publication(restart: bool) {
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
     let faults = PersistenceFaults::default();
     let builder = || {
@@ -703,19 +720,31 @@ async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
             .await
             .expect("the rows are accepted");
         let acknowledged = wal_segments(&wal_root);
+        // The append's audit decision shares the WAL segment, so let the
+        // outbox land before the freeze and stage alongside the run.
+        server
+            .settle_bifrost_outbox()
+            .await
+            .expect("the outbox settles");
         scribe
             .flush_writable_for_test()
             .await
             .expect("every writable bucket freezes");
         await_persistence_drained(&scribe).await;
-        await_wal_retired(&acknowledged).await;
+        if restart {
+            await_wal_retired(&acknowledged).await;
+        }
     }
     assert_eq!(published_rows(&server, tenant, &name).await, 0);
     drop(scribe);
 
-    let server = Box::pin(server.restart_bound(builder()))
-        .await
-        .expect("the pod restarts on its retained data root");
+    let server = if restart {
+        Box::pin(server.restart_bound(builder()))
+            .await
+            .expect("the pod restarts on its retained data root")
+    } else {
+        server
+    };
     let usage = Usage::connect_with(&endpoint_client(
         &server,
         &tenant_key(&server, tenant).await,
@@ -843,7 +872,7 @@ async fn late_summaries_update_their_original_hours_and_days() {
         .published_hot_files_for_test(tenant, BifrostNamespace::Audit.as_str(), "usage_hourly")
         .await
         .expect("published usage files are inspectable");
-    let reports = UsageReports::new(server.state());
+    let reports = UsageReports::new(server.state().analytics());
     for (from, to) in [(yesterday, today), (before, today), (before, yesterday)] {
         let plan = reports
             .explain_ingress(tenant, from, to)
@@ -1035,7 +1064,7 @@ async fn the_budget_refresh_measures_the_reports_month_of_ingress() {
             &jwt,
             axum::http::Request::builder()
                 .method(axum::http::Method::PUT)
-                .uri("/v1/tenant/policy/resources")
+                .uri("/v1/tenants/test-tenant-1/tenant/policy/resources")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     serde_json::json!({
@@ -1214,8 +1243,8 @@ async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
     std::fs::create_dir_all(path.parent().expect("parent dir")).expect("creates parent dir");
     std::fs::write(&path, b"1234567890").expect("raw standalone write succeeds");
 
-    wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     )
     .tick()
@@ -1231,8 +1260,8 @@ async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
     );
 
     std::fs::remove_file(&path).expect("raw standalone delete succeeds");
-    wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     )
     .tick()
@@ -1546,7 +1575,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     .await
     .expect("backdates ingress sync rows");
 
-    let reports = UsageReports::new(pod_b.state());
+    let reports = UsageReports::new(pod_b.state().analytics());
     let stale_snapshot = reports
         .measure(
             tenant_a,
@@ -1572,7 +1601,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     );
 
     // Admission sees NotMeasured and increments staleness accounting on the stale snapshot.
-    let stale_budgets = wyrd_server::components::tenant_policy::TenantBudgets {
+    let stale_budgets = wyrd_server_auth::tenant_policy::TenantBudgets {
         revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
         tenant: rules.clone(),
         operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
@@ -1584,7 +1613,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
             wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress,
             Utc::now()
         ),
-        wyrd_server::components::tenant_policy::BudgetDecision::NotMeasured,
+        wyrd_server_auth::tenant_policy::BudgetDecision::NotMeasured,
         "stale ingress snapshot (>5 min) must expire to NotMeasured"
     );
 
@@ -1619,7 +1648,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         "fresh sync restores recent measured_at: {:?}",
         fresh_day.measured_at
     );
-    let fresh_budgets = wyrd_server::components::tenant_policy::TenantBudgets {
+    let fresh_budgets = wyrd_server_auth::tenant_policy::TenantBudgets {
         revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
         tenant: rules,
         operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
@@ -1631,7 +1660,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
             wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress,
             Utc::now()
         ),
-        wyrd_server::components::tenant_policy::BudgetDecision::Rejected,
+        wyrd_server_auth::tenant_policy::BudgetDecision::Rejected,
         "fresh sync restores Reject enforcement"
     );
 
@@ -1642,12 +1671,13 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
 /// tenant while letting another tenant's usage deliveries succeed normally.
 struct TenantFaultingUsageEmitter {
     blocked: DataTenantId,
+    blocked_attempts: std::sync::atomic::AtomicUsize,
     delivered_other: Arc<std::sync::atomic::AtomicUsize>,
     inner: Arc<ScribeUsageEmitter>,
 }
 
 #[async_trait::async_trait]
-impl vala_bifrost_redux::usage::UsageEmitter for TenantFaultingUsageEmitter {
+impl bifrost_oracle::usage::UsageEmitter for TenantFaultingUsageEmitter {
     async fn emit(
         &self,
         tenant: DataTenantId,
@@ -1655,6 +1685,8 @@ impl vala_bifrost_redux::usage::UsageEmitter for TenantFaultingUsageEmitter {
         summary: &UsageSummary,
     ) -> Result<(), String> {
         if tenant == self.blocked {
+            self.blocked_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             return Err("simulated usage_hourly outage before ACK".to_owned());
         }
         let res = self.inner.emit(tenant, delivery_id, summary).await;
@@ -1769,12 +1801,13 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
     let delivered_other = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let faulting_emitter = Arc::new(TenantFaultingUsageEmitter {
         blocked: tenant_a,
+        blocked_attempts: std::sync::atomic::AtomicUsize::default(),
         delivered_other: Arc::clone(&delivered_other),
         inner: Arc::new(ScribeUsageEmitter::new(
             server.state().bifrost.scribe_outbox().clone(),
         )),
     });
-    scribe.set_usage_emitter(faulting_emitter);
+    scribe.set_usage_emitter(faulting_emitter.clone());
 
     append_batch(&client_b, &table_b, Uuid::now_v7(), &rows())
         .await
@@ -1791,10 +1824,11 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
         flush_result.is_err(),
         "flush must surface tenant A usage_hourly outage before ACK"
     );
-    assert!(
-        delivered_other.load(std::sync::atomic::Ordering::Acquire) >= 1,
-        "tenant B's usage_hourly delivery must succeed during tenant A's outage"
-    );
+    let blocked = faulting_emitter
+        .blocked_attempts
+        .load(std::sync::atomic::Ordering::Acquire);
+    let delivered = delivered_other.load(std::sync::atomic::Ordering::Acquire);
+    drop(faulting_emitter);
     assert!(
         scribe
             .oldest_unemitted_usage_at()
@@ -1802,11 +1836,6 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
         "tenant A's unretired staged member keeps watermark pinned before midnight"
     );
     let report_b = read(&usage_b).await;
-    assert_eq!(
-        custom(&report_b),
-        (BYTES, 3),
-        "tenant B usage succeeded during tenant A's usage_hourly outage"
-    );
     drop(scribe);
 
     // Restart on the retained data root (normal ScribeUsageEmitter restored):
@@ -1859,6 +1888,27 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
         "no pending usage summaries remain after recovery"
     );
 
+    let recovered_b = Usage::connect_with(&endpoint_client(&server, &key_b))
+        .await
+        .expect("B reconnects");
+    let final_b = read(&recovered_b).await;
+    assert_eq!(
+        custom(&final_b),
+        (BYTES, 3),
+        "B remains counted once after restart"
+    );
+    assert!(blocked > 0, "the injected tenant A fault never fired");
+    assert!(
+        delivered > 0,
+        "no tenant B acknowledgement during A outage, report {:?}",
+        custom(&report_b)
+    );
+    assert_eq!(
+        custom(&report_b),
+        (BYTES, 3),
+        "B must remain visible during A outage"
+    );
+
     server.shutdown().await.expect("pod stops");
 }
 
@@ -1872,8 +1922,6 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_completed_hours() {
-    const HOUR_MICROS: u128 = 3_600_000_000;
-
     let server = WyrdTestServer::start_bound().await.expect("pod starts");
     let tenant = server.data_tenant_id();
     let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
@@ -1883,8 +1931,8 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
     else {
         panic!("test server must use local storage backend");
     };
-    let reconciler = wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    let reconciler = wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     );
 
@@ -1914,11 +1962,8 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         granularity: UsageGranularity::Hour,
     };
     let pass1 = usage.read(&q).await.expect("pass 1 report");
-    assert_eq!(
-        pass1.storage_period.standalone_byte_microseconds.as_str(),
-        (30 * HOUR_MICROS).to_string(),
-        "pass 1 charges both rum_source (10) and file_upload (20)"
-    );
+    assert_eq!(pass1.storage.standalone_bytes, 30);
+    let history1 = pass1.storage_period.standalone_byte_microseconds;
     assert!(
         !pass1.storage_period.provisional,
         "completed 1-hour interval is final after completing reconciliation"
@@ -1932,11 +1977,8 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         .expect("pass 2 reconciles");
     server.flush_bifrost().await.expect("pass 2 flushes");
     let pass2 = usage.read(&q).await.expect("pass 2 report");
-    assert_eq!(
-        pass2.storage_period.standalone_byte_microseconds.as_str(),
-        (20 * HOUR_MICROS).to_string(),
-        "disappeared rum_source origin must be replaced with 0 in storage history"
-    );
+    assert_eq!(pass2.storage.standalone_bytes, 20);
+    let history2 = pass2.storage_period.standalone_byte_microseconds;
 
     // Delete the remaining `file_upload` (wholly empty tenant) and reconcile the SAME hour.
     std::fs::remove_file(&file_path).expect("deletes file upload");
@@ -1950,11 +1992,8 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         pass3.storage.standalone_bytes, 0,
         "empty tenant current storage is 0"
     );
-    assert_eq!(
-        pass3.storage_period.standalone_byte_microseconds.as_str(),
-        "0",
-        "empty tenant historical storage charge is 0"
-    );
+    assert_eq!(pass3.storage.standalone_bytes, 0);
+    let history3 = pass3.storage_period.standalone_byte_microseconds;
 
     // Part B: non-aligned pass during an in-progress hour must NOT claim future
     // completeness; mutating before hour end and reading before completion stays provisional.
@@ -1995,14 +2034,491 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         after_complete.storage.standalone_bytes, 50,
         "current summary reflects post-mutation 50 bytes"
     );
-    assert_eq!(
-        after_complete
-            .storage_period
-            .standalone_byte_microseconds
-            .as_str(),
-        (50 * HOUR_MICROS).to_string(),
-        "historical storage_period reflects post-mutation 50 bytes"
-    );
+    for history in [
+        history1,
+        history2,
+        history3,
+        after_complete.storage_period.standalone_byte_microseconds,
+    ] {
+        assert_eq!(
+            history.as_str(),
+            "0",
+            "current inventory cannot backfill a preceding hour"
+        );
+    }
 
     server.shutdown().await.expect("pod stops");
+}
+
+/// A newly created object occupies capacity now and cannot be charged to yesterday.
+///
+/// # Panics
+/// Panics if the SDK misses current capacity or the worker backdates the object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn console_capacity_is_not_history() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let now = Utc::now();
+    let to = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight")
+        .and_utc();
+    let from = to - chrono::TimeDelta::hours(1);
+    let path = tenant_path::evidence(
+        tenant,
+        &Sha256Hex::new(&"ab".repeat(32)).expect("digest"),
+        &UploadId::from_uuid(Uuid::now_v7()),
+    );
+    server
+        .state()
+        .storage
+        .put_object_acked(&path, vec![1; 100], ObjectDetail::default())
+        .await
+        .expect("write")
+        .wait(Duration::from_secs(10))
+        .await
+        .expect("confirmed");
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(tenant, from, now)
+    .await
+    .expect("closed hour reconciles");
+    server.flush_bifrost().await.expect("hour published");
+    let report = usage
+        .read(&UsageQuery {
+            from,
+            to,
+            granularity: UsageGranularity::Hour,
+        })
+        .await
+        .expect("usage report");
+    assert_eq!(report.storage.standalone_bytes, 100);
+    assert_eq!(
+        report.storage_period.standalone_byte_microseconds.as_str(),
+        "0",
+        "no part of this object's lifetime intersects the requested hour"
+    );
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Charge the two confirmed sizes only during their respective lifetimes.
+///
+/// # Panics
+/// Panics if a write fails, capacity survives deletion or byte-time falls outside the observed bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn console_storage_lifetime() {
+    let server = WyrdTestServer::start_bound().await.expect("server starts");
+    let tenant = server.data_tenant_id();
+    let usage = Usage::connect_with(&endpoint_client(
+        &server,
+        &tenant_key(&server, tenant).await,
+    ))
+    .await
+    .expect("usage connects");
+    let path = tenant_path::evidence(
+        tenant,
+        &Sha256Hex::new(&"cd".repeat(32)).expect("digest"),
+        &UploadId::from_uuid(Uuid::now_v7()),
+    );
+    let storage = &server.state().storage;
+    let mut bounds = Vec::new();
+    for size in [100, 40] {
+        let start = Utc::now();
+        storage
+            .put_object_acked(&path, vec![1; size], ObjectDetail::default())
+            .await
+            .expect("write")
+            .wait(Duration::from_secs(10))
+            .await
+            .expect("confirmed");
+        bounds.push((start.timestamp_micros(), Utc::now().timestamp_micros()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deleting = Utc::now().timestamp_micros();
+    storage.delete_object(&path).await.expect("delete");
+    let end = Utc::now();
+    let [(created, confirmed), (replacing, replaced)] = bounds[..] else {
+        panic!("two writes")
+    };
+    let minimum = 100 * (replacing - confirmed) + 40 * (deleting - replaced);
+    let maximum = 100 * (replaced - created) + 40 * (end.timestamp_micros() - replaced);
+    assert!(minimum > 0);
+    let from = chrono::DateTime::from_timestamp_micros(created)
+        .expect("creation")
+        .duration_trunc(chrono::TimeDelta::hours(1))
+        .expect("hour");
+    let reconciler = wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    );
+    for _ in 0..2 {
+        reconciler
+            .reconcile_tenant(tenant, from, end)
+            .await
+            .expect("reconcile");
+        server.flush_bifrost().await.expect("publish");
+        let report = read(&usage).await;
+        assert_eq!(report.storage.standalone_bytes, 0);
+        let actual: i64 = report
+            .storage_period
+            .standalone_byte_microseconds
+            .as_str()
+            .parse()
+            .expect("byte-time");
+        assert!(
+            (minimum..=maximum).contains(&actual),
+            "{actual} outside {minimum}..={maximum}"
+        );
+    }
+    server.shutdown().await.expect("shutdown");
+}
+
+/// Geometry with a 1 MiB hot target so batches >= 256 KiB publish directly
+/// while smaller batches take the staged-member path.
+fn direct_threshold_geometry() -> bifrost_oracle::scribe::geometry::ScribeGeometry {
+    use bifrost_oracle::scribe::geometry::{DEFAULT_GENERATION_MAX_AGE, ScribeGeometry};
+    ScribeGeometry::for_memtable_budget(
+        256 * 1024 * 1024,
+        4 * 1024 * 1024,
+        DEFAULT_GENERATION_MAX_AGE,
+        1024 * 1024,
+    )
+    .expect("valid direct-threshold geometry")
+}
+
+/// Builds a two-column `(value, label)` batch of `count` rows whose retained
+/// Arrow size exceeds the 256 KiB direct-claim threshold (`1 MiB / 4`).
+fn direct_usage_batch(count: usize) -> (RecordBatch, u64) {
+    let values: Vec<i64> = (0..i64::try_from(count).expect("count fits i64")).collect();
+    let label = "direct-claim-usage-payload-0123456789";
+    let labels: Vec<&str> = vec![label; count];
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(values)),
+            Arc::new(StringArray::from(labels)),
+        ],
+    )
+    .expect("direct usage batch");
+    let logical_bytes =
+        u64::try_from(count).expect("count") * (8 + u64::try_from(label.len()).expect("label len"));
+    (batch, logical_bytes)
+}
+
+/// Counts committed `vala.file_list` objects for `tenant` and Datasets table `name`.
+async fn count_file_list_rows(server: &WyrdTestServer, tenant: DataTenantId, name: &str) -> usize {
+    server
+        .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), name)
+        .await
+        .expect("published hot files are inspectable")
+        .len()
+}
+
+/// Counts fenced `bifrost.system.usage_hourly` deliveries for `tenant`.
+async fn count_usage_fences(pool: &wyrd_sql::OperatorPool, tenant: DataTenantId) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM vala.scribe_batch_commits \
+         WHERE data_tenant_id = $1 AND logical_table_fqn = 'bifrost.system.usage_hourly'",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(pool.pool())
+    .await
+    .expect("count usage delivery fences")
+}
+
+/// A direct-claim generation whose usage delivery fails after `vala.file_list`
+/// commits preserves its durable pending usage custody across real pod restarts,
+/// delivers real `bifrost.system.usage_hourly` rows through `ScribeUsageEmitter`
+/// once on restart, and remains exact once across a second restart.
+///
+/// # Panics
+///
+/// Panics when direct publication, outage deferral, restart recovery, or real
+/// durable `Usage` readback disagrees with the exact once-only row/byte totals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn direct_claim_recovers_real_durable_usage_once_across_restart() {
+    let data_root = tempfile::tempdir().expect("durable Bifrost data root");
+    let builder = || {
+        WyrdTestServer::builder()
+            .with_durable_bifrost_data_root(data_root.path().to_path_buf())
+            .with_scribe_geometry_for_test(direct_threshold_geometry())
+    };
+    let server = builder().start_bound().await.expect("pod starts");
+    let tenant = server.data_tenant_id();
+    let name = unique_table("direct_usage_recovery");
+    let table = register_named(&server, tenant, &name).await;
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+
+    // Block `ScribeUsageEmitter` before ACK so the direct claim commits
+    // `vala.file_list` and defers accounting to durable `usage_pending` custody.
+    let scribe = server.bifrost_scribe().expect("pod owns Scribe");
+    let faulting = Arc::new(TenantFaultingUsageEmitter {
+        blocked: tenant,
+        blocked_attempts: std::sync::atomic::AtomicUsize::default(),
+        delivered_other: Arc::new(std::sync::atomic::AtomicUsize::default()),
+        inner: Arc::new(ScribeUsageEmitter::new(
+            server.state().bifrost.scribe_outbox().clone(),
+        )),
+    });
+    scribe.set_usage_emitter(faulting.clone());
+
+    let row_count = 8_000_usize;
+    let (batch, expected_bytes) = direct_usage_batch(row_count);
+    let expected_rows = u64::try_from(row_count).expect("row count");
+    append_batch(&client, &table, Uuid::now_v7(), &batch)
+        .await
+        .expect("direct batch accepted");
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("direct generation freezes");
+    await_persistence_drained(&scribe).await;
+    assert_eq!(published_rows(&server, tenant, &name).await, expected_rows);
+    assert_eq!(count_file_list_rows(&server, tenant, &name).await, 1);
+    assert!(
+        faulting
+            .blocked_attempts
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= 1
+    );
+    assert!(scribe.oldest_unemitted_usage_at().is_some());
+    assert_eq!(custom(&read(&usage).await), (0, 0));
+    drop(faulting);
+    drop(scribe);
+
+    // Restart #1 with normal production `ScribeUsageEmitter` restored.
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("pod restarts #1");
+    let usage = Usage::connect_with(&endpoint_client(&server, &key))
+        .await
+        .expect("usage reconnects #1");
+    server.flush_bifrost().await.expect("flush pending usage");
+    server.flush_bifrost().await.expect("flush usage_hourly");
+    assert_eq!(
+        server
+            .bifrost_scribe()
+            .expect("scribe")
+            .oldest_unemitted_usage_at(),
+        None
+    );
+    assert_eq!(custom(&read(&usage).await), (expected_bytes, expected_rows));
+    assert_eq!(published_rows(&server, tenant, &name).await, expected_rows);
+    assert_eq!(count_file_list_rows(&server, tenant, &name).await, 1);
+    // Settle the audit row emitted by `read(&usage)` before snapshotting fences.
+    server.settle_bifrost_outbox().await.expect("audit settles");
+    server.flush_bifrost().await.expect("audit flushes");
+    let fences_after_restart1 = count_usage_fences(&server.operator_pool(), tenant).await;
+    assert!(fences_after_restart1 >= 1);
+
+    // Restart #2: flush BEFORE issuing any new HTTP request so zero audit rows
+    // are emitted, proving restart #2 produces zero duplicate usage_hourly fences.
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("pod restarts #2");
+    server.flush_bifrost().await.expect("clean flush #2");
+    assert_eq!(
+        count_usage_fences(&server.operator_pool(), tenant).await,
+        fences_after_restart1
+    );
+    let usage = Usage::connect_with(&endpoint_client(&server, &key))
+        .await
+        .expect("usage reconnects #2");
+    assert_eq!(custom(&read(&usage).await), (expected_bytes, expected_rows));
+    assert_eq!(published_rows(&server, tenant, &name).await, expected_rows);
+    assert_eq!(count_file_list_rows(&server, tenant, &name).await, 1);
+    server.shutdown().await.expect("shutdown");
+}
+
+/// Builds a Variant `(value, v)` batch with `count` rows whose append-time
+/// O(columns) estimate strictly differs from canonical [`meter_rows`].
+fn variant_retry_batch(start: i64, count: usize, route: &str) -> RecordBatch {
+    let docs: Vec<String> = (0..count)
+        .map(|i| format!(r#"{{"status":{i},"route":"{route}"}}"#))
+        .collect();
+    let rows: Vec<(i64, &str)> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (start + i64::try_from(i).expect("i"), s.as_str()))
+        .collect();
+    super::recovery::variant_batch(&rows)
+}
+
+/// Reads the synced daily and monthly UTC ingress budget counters for `tenant`.
+async fn synced_ingress_budget_bytes(server: &WyrdTestServer, tenant: DataTenantId) -> (u64, u64) {
+    let now = Utc::now();
+    let day_start = AccountingPeriod::CalendarDayUtc
+        .bounds(now)
+        .expect("day bounds")
+        .0;
+    let month_start = AccountingPeriod::CalendarMonthUtc
+        .bounds(now)
+        .expect("month bounds")
+        .0;
+    server
+        .state()
+        .tenant_policies
+        .ingress_budget()
+        .sync_once(&server.operator_pool(), None, None)
+        .await
+        .expect("ingress budget sync succeeds");
+    let totals = tenant_policies::read_tenant_ingress_budget_totals(
+        &server.operator_pool(),
+        tenant,
+        day_start,
+        month_start,
+    )
+    .await
+    .expect("ingress budget totals read");
+    (totals.day_bytes, totals.month_bytes)
+}
+
+/// Appends `batch`, arms `arm_fault` so Attempt 1 fails AFTER live ingress
+/// reconciliation, confirms the injected fault fired in `faults`, retries via
+/// production `ShardOwner` recovery, and asserts exact UTC day/month counter
+/// convergence against canonical `bifrost.system.usage_hourly` totals.
+async fn assert_variant_retry_phase(
+    server: &WyrdTestServer,
+    client: &wyrd_client::WyrdClient,
+    usage: &Usage,
+    name: &str,
+    batch: &RecordBatch,
+    (prev_custom_bytes, expected_total_rows): (u64, u64),
+    (faults, expected_err_substr, arm_fault): (&PersistenceFaults, &str, fn(&PersistenceFaults)),
+) -> u64 {
+    let tenant = server.data_tenant_id();
+    let table_ref = TableRef::new(BifrostNamespace::Datasets, name);
+    let table = format!("{}.{name}", BifrostNamespace::Datasets.as_str());
+    let est = bifrost_oracle::usage::estimate_ingress_bytes(
+        tenant,
+        &table_ref,
+        std::slice::from_ref(batch),
+    );
+    append_batch(client, &table, Uuid::now_v7(), batch)
+        .await
+        .expect("Variant batch accepted");
+    arm_fault(faults);
+    let scribe = server.bifrost_scribe().expect("pod owns Scribe");
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("generation freezes");
+    await_persistence_drained(&scribe).await;
+    let observed_err = faults
+        .last_error_for_test()
+        .expect("injected post-reconciliation persistence fault must fire on Attempt 1");
+    assert!(
+        observed_err.contains(expected_err_substr),
+        "expected injected fault containing `{expected_err_substr}`, saw `{observed_err}`"
+    );
+    server
+        .settle_bifrost_outbox()
+        .await
+        .expect("audit outbox settles");
+    server.flush_bifrost().await.expect("retry succeeds");
+    server.flush_bifrost().await.expect("usage_hourly flushes");
+    // Sample IngressBudgetTracker BEFORE `read(usage)` so the usage-read HTTP
+    // audit event does not add an extra row after flush.
+    let (day_bytes, month_bytes) = synced_ingress_budget_bytes(server, tenant).await;
+    let report = read(usage).await;
+    let (custom_bytes, custom_rows) = custom(&report);
+    let total_canonical: u64 = report.totals.iter().map(|t| t.bytes).sum();
+    assert_eq!(custom_rows, expected_total_rows);
+    assert_ne!(
+        est,
+        custom_bytes - prev_custom_bytes,
+        "Variant batch must exercise a nonzero estimate-to-canonical delta"
+    );
+    assert_eq!(day_bytes, total_canonical);
+    assert_eq!(month_bytes, total_canonical);
+    custom_bytes
+}
+
+/// Induces a real persistence failure AFTER live ingress reconciliation on both
+/// the staged path (`fail_next_stage_register`) and the direct path
+/// (`fail_next_object_write`), lets `ShardOwner` retain and retry each frozen
+/// generation through production recovery, and verifies both UTC day and UTC
+/// month `IngressBudgetTracker` counters equal the exact canonical bytes
+/// recorded in `bifrost.system.usage_hourly` (never `E + 2(C - E)`).
+///
+/// # Panics
+///
+/// Panics if either path fails to inject the fault, fails to recover on retry,
+/// or produces daily/monthly UTC ingress counters disagreeing with canonical
+/// metered bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn ingress_reconciliation_retries_staged_and_direct_generations_once() {
+    let faults = PersistenceFaults::default();
+    let server = WyrdTestServer::builder()
+        .with_scribe_geometry_for_test(direct_threshold_geometry())
+        .with_scribe_persistence_faults_for_test(faults.clone())
+        .start_bound()
+        .await
+        .expect("pod starts");
+    let tenant = server.data_tenant_id();
+    let name = unique_table("variant_retry_reconcile");
+    faults.target_table_for_test(&name);
+    server
+        .create_bifrost_table_for_test(CreateTableRequest {
+            table: TableRef::new(BifrostNamespace::Datasets, &name),
+            user_fields: vec![
+                Field::new("value", DataType::Int64, false),
+                wyrd_types::variant::variant_field("v", true),
+            ],
+            tenant,
+            attribution: wyrd_spec::auth::Attribution::unresolved(),
+            physical_layout: None,
+        })
+        .await
+        .expect("register Variant table");
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+
+    // 1. Staged path: small Variant batch (< 256 KiB), fault after encode_member.
+    let small_batch = variant_retry_batch(0, 32, "api/v1/staged");
+    let staged_custom = assert_variant_retry_phase(
+        &server,
+        &client,
+        &usage,
+        &name,
+        &small_batch,
+        (0, 32),
+        (
+            &faults,
+            "stage registration failure",
+            PersistenceFaults::fail_next_stage_register,
+        ),
+    )
+    .await;
+
+    // 2. Direct path: large Variant batch (> 256 KiB), fault after PrepareDirectClaim.
+    let large_batch = variant_retry_batch(1_000, 6_000, "api/v1/direct-claim-payload-0123456789");
+    let _ = assert_variant_retry_phase(
+        &server,
+        &client,
+        &usage,
+        &name,
+        &large_batch,
+        (staged_custom, 6_032),
+        (
+            &faults,
+            "direct object-store write failure",
+            PersistenceFaults::fail_next_object_write,
+        ),
+    )
+    .await;
+    server.shutdown().await.expect("shutdown");
 }

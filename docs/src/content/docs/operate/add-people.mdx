@@ -20,13 +20,14 @@ You connect the provider once per tenant. Wyrd only trusts a connection after a 
 
 ## 1. Get the callback URL
 
-Use the address people will open Wyrd at, not an internal one. Wyrd builds the callback URL from the address the request arrives at.
+Wyrd builds the callback URL from the server's `WYRD_PUBLIC_URL`, the address people open Wyrd at. Every tenant operation lives under the tenant's path, `/v1/tenants/<slug>`, where `<slug>` is the `slug` that `setup` printed, such as `acme`.
 
 ```bash
 export WYRD_SERVER_URL=https://wyrd.example.com
 export WYRD_API_KEY=<admin_credential>
+TENANT_API="$WYRD_SERVER_URL/v1/tenants/acme"
 TOKEN="$(wyrd auth access-token)"
-curl -s -H "Authorization: Bearer $TOKEN" "$WYRD_SERVER_URL/v1/identity/oidc/connections"
+curl -s -H "X-Wyrd-Access-Token: Bearer $TOKEN" "$TENANT_API/identity/oidc/connections"
 ```
 
 ```json
@@ -98,8 +99,8 @@ Save the connection as `connection.json`:
 Stage it:
 
 ```bash
-curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  --data @connection.json "$WYRD_SERVER_URL/v1/identity/oidc/candidate"
+curl -s -X PUT -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
+  --data @connection.json "$TENANT_API/identity/oidc/candidate"
 ```
 
 The response shows the connection with `"state":"Candidate"` and a `revision`, such as `1`. Wyrd encrypts the client secret and never returns it. Delete `connection.json` once it is staged if it holds a secret.
@@ -107,8 +108,8 @@ The response shows the connection with `"state":"Candidate"` and a `revision`, s
 ## 4. Test it with a real sign-in
 
 ```bash
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"expected_revision": 1}' "$WYRD_SERVER_URL/v1/identity/oidc/candidate/test"
+curl -s -X POST -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"expected_revision": 1}' "$TENANT_API/identity/oidc/candidate/test"
 ```
 
 ```json
@@ -122,12 +123,12 @@ Wyrd has already checked that the issuer answers and publishes signing keys. Ope
 Within 15 minutes of the test:
 
 ```bash
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -s -X POST -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d "{\"expected_revision\": 1, \"recovery_api_key\": \"$WYRD_API_KEY\"}" \
-  "$WYRD_SERVER_URL/v1/identity/oidc/candidate/activate"
+  "$TENANT_API/identity/oidc/candidate/activate"
 ```
 
-The response shows `"state":"Active"`. The recovery key proves an administrator can still get in with a key if the provider ever breaks; Wyrd checks it and does not store it. Keep the `admin_credential` in your secret manager for that reason.
+The response shows `"state":"Active"`. The recovery key proves an administrator still holds an API key for headless access if the provider ever breaks; Wyrd checks it and does not store it. Keep the `admin_credential` in your secret manager for that reason.
 
 ## 6. Sign in and grant access
 
@@ -205,7 +206,7 @@ wyrd principal user invite --recipient alice@example.com --recipient bob@example
   --grant viewer:Repository/payments
 ```
 
-Each recipient gets a separate `invitation_link`, printed only this once. Send each person their link. Until an operator configures a mail relay (see [Email invitations](#email-invitations)), Wyrd does not email links, and `delivery` reads `not_emailed`. The person opens the link and chooses a username and password. Each link works once, for 24 hours. Anyone holding a live link can use it, so revoke one that reached the wrong person. `GET /v1/principals/users/invitations` lists pending invitations without their links. `POST /v1/principals/users/invitations/{id}/resend` replaces a link, and the old one stops working. `DELETE /v1/principals/users/invitations/{id}` revokes it.
+Each recipient gets a separate `invitation_link`, printed only this once. Send each person their link. Until an operator configures a mail relay (see [Email invitations](#email-invitations)), Wyrd does not email links, and `delivery` reads `not_emailed`. The person opens the link and chooses a username and password. Each link works once, for 24 hours. Anyone holding a live link can use it, so revoke one that reached the wrong person. `GET /v1/tenants/{tenantKey}/principals/users/invitations` lists pending invitations without their links. `POST /v1/tenants/{tenantKey}/principals/users/invitations/{id}/resend` replaces a link, and the old one stops working. `DELETE /v1/tenants/{tenantKey}/principals/users/invitations/{id}` revokes it.
 
 You can also create the User yourself. The password is read from standard input, so it never enters the command line or your shell history:
 
@@ -221,7 +222,7 @@ Either way, the account holds exactly the grants you named, and each `--grant` n
 
 ## Recovery email and password reset
 
-A person with a password resets it on the sign-in page with **Reset your password**. With a mail relay, they enter their username and Wyrd emails a one-time code to the account's verified recovery email; the page answers every username the same, so it never says whether an account exists. Without a relay, or when the account has no verified recovery email, an administrator issues the code with `POST /v1/principals/users/{principal_id}/password-reset` and gives it to the person. A code works once, for fifteen minutes. Setting the new password signs the person out everywhere and ends their CLI sign-ins; API keys keep working.
+A person with a password resets it on the sign-in page with **Reset your password**. With a mail relay, they enter their username and Wyrd emails a one-time code to the account's verified recovery email; the page answers every username the same, so it never says whether an account exists. Without a relay, or when the account has no verified recovery email, an administrator finds the account with `wyrd principal list --kind user` and issues the code with `wyrd principal user password-reset <principal-id>` (or `POST /v1/tenants/{tenantKey}/principals/users/{principal_id}/password-reset`) and gives it to the person. A code works once, for fifteen minutes. Setting the new password signs the person out everywhere and ends their CLI sign-ins; API keys keep working.
 
 Each person verifies their own recovery email under **Settings**, then **Account**, then **Recovery email**. The section appears only when the deployment has a mail relay, needs a sign-in from the last five minutes, and never shows the current address. Wyrd emails a link to the new address; opening it in the same browser while signed in finishes the change, and the previous address is told. A verified recovery email is also what **Find my workspaces** uses to list the workspaces that address can sign in to; an unverified profile email is never used for either.
 
@@ -243,7 +244,7 @@ From then on, Wyrd emails each new or resent link separately to its recipient an
 
 | You see | Fix |
 | --- | --- |
-| The provider says the redirect URI is invalid | Register the exact `callback_url` from step 1. Call the API at the public address, not an internal one |
+| The provider says the redirect URI is invalid | Register the exact `callback_url` from step 1. If it names an internal address, set the server's `WYRD_PUBLIC_URL` to the public one and restart Wyrd |
 | `WYRD_AUTH_409_CONNECTION_NOT_TESTED` from activate | The test expired after 15 minutes, or you staged a new revision since. Rerun step 4 |
 | `WYRD_AUTH_409_CONNECTION_CONFLICT` | `expected_revision` is stale, or the recovery key is not an admin key of this tenant. Read the current revision with the step 1 call |
 | `WYRD_AUTH_403_RECENT_LOGIN_REQUIRED` when you enable or disable company sign-in | Sign in through your company again, return to **Settings**, and confirm again |

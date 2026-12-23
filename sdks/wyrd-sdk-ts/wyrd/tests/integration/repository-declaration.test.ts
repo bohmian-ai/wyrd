@@ -19,7 +19,7 @@ import {
 } from "wyrd-ai";
 import { cli, signInGithubBrowser } from "@wyrd/testing";
 
-import { fixture, serverTest } from "../support/server.js";
+import { fixture, serverTest, tenantUrl } from "../support/server.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -37,12 +37,13 @@ const test = serverTest({ githubApp: true, perTest: true }).extend<{
     github.addUser("octo", [101]);
     github.signIn("octo");
     github.installTarget(101);
-    const key = server.bootstrapService(["admin"], "repository_admin");
+    const username = "repository_admin";
+    const [, password, key] = server.bootstrapPasswordUserKey(["admin"], username, ["wildcard:wildcard"]);
     const admin = WyrdClient.connect({ credential: key });
     const receipt = await (await GithubConnection.connect({ client: admin })).begin();
-    expect(signInGithubBrowser(server.baseUrl, server.tenantSlug, key).open(receipt.authorization_url).status).toBe(
-      200,
-    );
+    expect(
+      signInGithubBrowser(server.baseUrl, server.tenantSlug, username, password).open(receipt.authorization_url).status,
+    ).toBe(200);
     await use(admin);
   },
   cards: async ({ admin }, use) => use(await Cards.connect({ client: admin })),
@@ -208,7 +209,7 @@ test("pull requests admit pinned executions and supersede them", async ({ server
   const token = await WyrdClient.connect().accessToken();
   const deliver = async (action: string) => {
     expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, action)).toBe(202);
-    const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${binding}`, {
+    const response = await fetch(`${tenantUrl(server)}/verification/bindings/${binding}`, {
       headers: { "x-wyrd-access-token": `Bearer ${token}` },
     });
     const { last_execution_id: latest } = (await response.json()) as { last_execution_id: string };

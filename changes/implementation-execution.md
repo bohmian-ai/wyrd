@@ -128,8 +128,8 @@ The execution record may append or correct:
 - progress, failures, and evidence.
 
 Update the existing acceptance entries with proof references and results.
-Include actual assertion locations, focused commands, observed RED failures,
-GREEN results, and material limitations. Record shared commands once.
+Include actual assertion locations, covering commands, results, any observed
+pre-fix failure, and material limitations. Record shared commands once.
 Add a short note for a material failure, bounded
 correction or deviation: affected criterion, repository evidence, action and
 verification result. Do not narrate routine implementation or repeat the
@@ -146,15 +146,16 @@ documents do not already decide it.
 Use this order:
 
 1. If the diff caused the failure, fix it and rerun.
-2. If the defect is small and in touched code, fix and report it.
+2. Fix defects in touched code when required by the approved scope.
 3. If the command or filter is defective, establish equivalent proof and
    rerun.
 4. If private plumbing or test support is missing, add the smallest in-owner
    support and continue.
 5. If local repository setup is missing, provision it and rerun.
-6. If the failure is outside the diff, diagnose and fix it at its owner. A
-   failure you did not cause is still yours; never spend effort proving it
-   predates the change.
+6. Diagnose required failures at their owner even outside the diff. If fixing
+   one requires unrelated work outside authorized scope, report the blocked
+   gate and the needed correction. Report unrelated optional failures
+   separately. Never reclassify a required check after it fails.
 7. If approved behavior needs clarification or a material change is required,
    finish unaffected work and return `SPEC_REVISION_REQUIRED`.
 8. If necessary access or external authority is unavailable, or contradictory
@@ -240,31 +241,13 @@ is a material blocker.
 
 ## Focused verification
 
-Run one final verification set for the smallest complete affected surface,
-with Cargo-backed commands sequential:
+Use [verification scope](../TESTING.md#which-lane-do-i-run) for selection,
+reuse and escalation and [test design](../TESTING.md#writing-a-test) for new
+coverage. Finish with `git diff --check` and the final diff audit. Prepare
+required native artifacts once and rebuild only when inputs or settings change.
 
-1. named narrow tests or reproductions through exact selections, batching
-   related tests
-   ([named tests](../TESTING.md#named-tests));
-2. an affected owner or package task only where it adds required proof;
-3. applicable integration, contract, codegen, typing, migration, docs, or
-   boundary checks;
-4. repository-required format and lint checks;
-5. `git diff --check`;
-6. final diff inspection.
-
-Lane selection, the `gate` aggregate rule, feature selection, and sequential
-Cargo use are in [`TESTING.md`](../TESTING.md#which-lane-do-i-run).
-Reuse passing results while their relevant inputs remain unchanged; do not
-repeat overlapping checks or run routine baseline suites. During iteration use
-focused affected tests. Prepare required native artifacts once and rebuild
-when relevant native inputs or build settings change, not for language-test-only
-edits.
-
-A red lane blocks completion whoever turned it red. If its fix needs a
-material change, return `SPEC_REVISION_REQUIRED` with the diagnosis after every
-unaffected item is complete. Use `BLOCKED` only for unavailable access or
-authority, or contradictory task mechanics under settled approved behavior.
+A failed required gate blocks completion. Resolve it in scope or follow
+[failure routing](#failure-routing). Preserve the approved boundary and evidence.
 
 ## Final diff audit
 
@@ -287,13 +270,10 @@ Durable execution notes must follow [Execution record](#execution-record).
 non-goal to remain excluded, no unrelated or prohibited change, sequential
 verification, a clean diff audit, and recorded bounded corrections.
 
-Implementation is not task completion. The task completes only after an
-independent `$wyrd-task-review` returns `PASS`.
-Return implementation evidence to the caller. Do not spawn reviewers or
-acceptance checkers, invoke task/change review, or automatically hand the
-candidate to a review workflow. The maintainer initiates reviews. External
-read-only diagnosticians may investigate concrete implementation failures;
-they return causes and fix sites, not acceptance verdicts.
+Return evidence to the caller. Independent task acceptance follows the
+[delivery sequence](spec-driven-development.md#delivery-sequence). The caller
+can run an authorized sequence in one session. The implementer never accepts
+its own work. A diagnostician reports causes and fix sites only.
 
 `SPEC_REVISION_REQUIRED` means approved behavior needs clarification or
 correctness requires a new material decision. Name the contract or boundary
@@ -301,8 +281,10 @@ affected and the exact decision needed.
 
 `BLOCKED` requires evidence that no in-scope solution remains because necessary
 access or external authority is unavailable, or contradictory task mechanics
-need correction under settled approved behavior. Difficulty, elapsed
-time, partial progress, context compaction, a recoverable command failure,
+need correction under settled approved behavior. A required decision at
+the [repair limit](spec-driven-development.md#review-and-remediation) counts
+as unavailable authority. Difficulty, elapsed time, partial progress,
+context compaction, a recoverable command failure,
 missing repository-managed setup, or a convenient handoff point do not qualify.
 
 Return the status, task path, implemented outcome, behavioral verification,

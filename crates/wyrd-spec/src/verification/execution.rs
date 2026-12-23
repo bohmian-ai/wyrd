@@ -1,14 +1,14 @@
 //! Generic Verifier execution wire contracts.
 //!
-//! One request shape serves `POST /v1/verification/execute` (inline, `200`
-//! with a [`VerificationResult`]) and `POST /v1/verification/enqueue` (`202`
+//! One request shape serves `POST /v1/tenants/{tenantKey}/verification/execute` (inline, `200`
+//! with a [`VerificationResult`]) and `POST /v1/tenants/{tenantKey}/verification/enqueue` (`202`
 //! with an [`EnqueueVerificationResponse`]). Files are declared by digest
-//! through `POST /v1/verification/evidence` before either call, and
-//! `GET /v1/verification/executions/{execution_id}` reports
+//! through `POST /v1/tenants/{tenantKey}/verification/evidence` before either call, and
+//! `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}` reports
 //! [`VerificationExecutionState`]. Execution status stays separate from the
 //! verdict: a failed requirement is a normal result, never a transport error.
 //! Every result read returns the compact [`VerificationResult`];
-//! `GET /v1/verification/executions/{execution_id}/details` alone returns
+//! `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/details` alone returns
 //! the descriptive [`VerificationDetails`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,7 +39,7 @@ use crate::vala::ids::{RunId, TraceId};
 use crate::verification::report::ReviewInspection;
 use crate::verification::{PublicationName, TaskId};
 
-/// `POST /v1/verification/execute` and `POST /v1/verification/enqueue`
+/// `POST /v1/tenants/{tenantKey}/verification/execute` and `POST /v1/tenants/{tenantKey}/verification/enqueue`
 /// request body: the exact Verifier and subject plus one declaration per
 /// named input slot. Tenant and principal come from authentication, never
 /// from the body.
@@ -125,7 +125,7 @@ pub struct EvidenceFile {
     pub size_bytes: u64,
 }
 
-/// `POST /v1/verification/evidence` request body.
+/// `POST /v1/tenants/{tenantKey}/verification/evidence` request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -134,7 +134,7 @@ pub struct EvidencePlanRequest {
     pub files: Vec<EvidenceFile>,
 }
 
-/// `POST /v1/verification/evidence` response: upload plans only for files
+/// `POST /v1/tenants/{tenantKey}/verification/evidence` response: upload plans only for files
 /// the server does not already hold as completed File uploads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -166,11 +166,11 @@ pub struct EvidenceTags {
     pub commit: CommitSha,
 }
 
-/// `POST /v1/verification/evidence/publish` request body.
+/// `POST /v1/tenants/{tenantKey}/verification/evidence/publish` request body.
 ///
 /// Supplies `value` for every Verifier subscribed to the deferred `input`
 /// of `repository` at `tags.commit`. A File must already be a completed
-/// upload from `POST /v1/verification/evidence`. The server resolves the
+/// upload from `POST /v1/tenants/{tenantKey}/verification/evidence`. The server resolves the
 /// `owner/name` slug among the tenant's connected repositories and answers
 /// with the stable identity it matched.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -200,7 +200,7 @@ pub enum EvidenceStatus {
     Replayed,
 }
 
-/// `POST /v1/verification/evidence/publish` response: the durable receipt.
+/// `POST /v1/tenants/{tenantKey}/verification/evidence/publish` response: the durable receipt.
 ///
 /// Returned only once every matched subscriber's acceptance is durable; it
 /// does not mean any execution ran.
@@ -263,7 +263,7 @@ impl From<ApprovalDecision> for ApprovalStatus {
     }
 }
 
-/// `POST /v1/verification/executions/{execution_id}/approvals/{approval_id}`
+/// `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/approvals/{approval_id}`
 /// request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -356,8 +356,8 @@ pub struct InputWait {
 /// How to upload one missing file through the shared storage lifecycle.
 ///
 /// Transfer the bytes by `plan`, then finish with
-/// `POST /v1/cards/upload/{upload_id}/complete`; multipart part URLs come
-/// from `POST /v1/cards/upload/{upload_id}/part-url`. Completion succeeds
+/// `POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/complete`; multipart part URLs come
+/// from `POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/part-url`. Completion succeeds
 /// once the File's inventory record is acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -371,7 +371,7 @@ pub struct EvidenceUpload {
     pub plan: UploadPlan,
 }
 
-/// `202 Accepted` body of `POST /v1/verification/enqueue`. It confirms
+/// `202 Accepted` body of `POST /v1/tenants/{tenantKey}/verification/enqueue`. It confirms
 /// durable admission; a replay under the same key names the original
 /// execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -381,7 +381,7 @@ pub struct EnqueueVerificationResponse {
     pub execution_id: ExecutionId,
 }
 
-/// `GET /v1/verification/executions/{execution_id}` response.
+/// `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}` response.
 ///
 /// A conflicting idempotent replay settles as `errored` with the
 /// idempotency-conflict code and never carries a result. `completed` may
@@ -393,6 +393,13 @@ pub struct EnqueueVerificationResponse {
 pub struct VerificationExecutionState<T = Map<String, Value>> {
     /// The execution.
     pub execution_id: ExecutionId,
+    /// Selected result identifier when a result has been recorded and verified
+    /// against Bifrost's retained selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    /// Trusted Verifier Card UID for this execution when authorized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_card_uid: Option<CardUid>,
     /// Lifecycle status, independent of the verdict.
     pub status: VerificationExecutionStatus,
     /// Terminal error of an `errored`, `cancelled`, or `timed_out` execution.
@@ -683,7 +690,7 @@ pub struct RequirementResult<T = Map<String, Value>> {
     pub detail: Option<RequirementDetail>,
 }
 
-/// `GET /v1/verification/executions/{execution_id}/details` response: what
+/// `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/details` response: what
 /// one execution ran and how it judged.
 ///
 /// The same identity and judgments as its [`VerificationResult`], plus each
@@ -1126,7 +1133,7 @@ pub const EXECUTION_PAGE_DEFAULT: u32 = 50;
 pub const EXECUTION_PAGE_MAX: u32 = 200;
 
 /// Query of the paginated execution listings,
-/// `GET /v1/verification/executions/{execution_id}/invocations` and
+/// `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` and
 /// `/publications`.
 ///
 /// The first page fixes the listing's cut: every page of one listing,
@@ -1203,7 +1210,7 @@ pub struct HistoryProjection {
     pub failed: u64,
 }
 
-/// `GET /v1/verification/executions/{execution_id}/invocations` response.
+/// `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct InvocationPage {
@@ -1233,7 +1240,7 @@ pub struct PublicationSummary {
     pub speculation: Speculation,
 }
 
-/// `GET /v1/verification/executions/{execution_id}/publications` response.
+/// `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct PublicationPage {
@@ -1246,7 +1253,7 @@ pub struct PublicationPage {
 }
 
 /// Producer selection of one publication read or download, the query of
-/// `GET` and `POST /v1/verification/executions/{execution_id}/publications/{step_id}/{name}[/download]`.
+/// `GET` and `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}[/download]`.
 ///
 /// It names the exact producer attempt a listing reports, never the latest
 /// attempt.
@@ -1270,7 +1277,7 @@ pub struct PublicationSelector {
     pub path: Option<String>,
 }
 
-/// `POST /v1/verification/executions/{execution_id}/cancel` response.
+/// `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/cancel` response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct CancelExecutionResponse {
@@ -1380,6 +1387,8 @@ impl VerificationExecutionState {
     ) -> Result<VerificationExecutionState<T>, WyrdError> {
         let Self {
             execution_id,
+            result_id,
+            verifier_card_uid,
             status,
             error,
             result,
@@ -1395,6 +1404,8 @@ impl VerificationExecutionState {
         } = self;
         Ok(VerificationExecutionState {
             execution_id,
+            result_id,
+            verifier_card_uid,
             status,
             error,
             result: result.map(VerificationResult::decode_data).transpose()?,

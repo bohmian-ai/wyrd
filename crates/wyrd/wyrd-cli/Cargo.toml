@@ -81,6 +81,8 @@ tokio-util = { workspace = true }
 uuid = { workspace = true }
 wiremock = { workspace = true }
 wyrd-server = { workspace = true }
+wyrd-server-outbox = { workspace = true }
+wyrd-server-registry = { workspace = true }
 wyrd-storage = { workspace = true }
 wyrd-dev-fixtures = { workspace = true, features = ["pg"] }
 wyrd-testing = { workspace = true }

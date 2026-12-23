@@ -1,4 +1,3 @@
 node_modules/
-build/
-.react-router/
+dist-spa/
 tsconfig.tsbuildinfo

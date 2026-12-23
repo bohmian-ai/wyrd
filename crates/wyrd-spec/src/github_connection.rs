@@ -1,7 +1,7 @@
 //! Tenant GitHub App connection contracts.
 //!
 //! The deployment operator configures one GitHub App; a tenant connects to it
-//! under `/v1/integrations/github`. [`GithubConnectResponse`] begins a one-use
+//! under `/v1/tenants/{tenantKey}/integrations/github`. [`GithubConnectResponse`] begins a one-use
 //! connection transaction, GitHub's setup and OAuth callback redirects
 //! ([`GithubSetupQuery`], [`GithubCallbackQuery`]) complete it, and
 //! [`GithubConnectionView`] is the only read shape. No connection request
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::AbsoluteUrl;
 use crate::ids::{ExecutionId, RepositoryId};
 
-/// `POST /v1/integrations/github/connect` body.
+/// `POST /v1/tenants/{tenantKey}/integrations/github/connect` body.
 ///
 /// Deliberately empty and closed: the authenticated tenant, the configured
 /// App and its configured host supply everything else, and the repositories
@@ -32,7 +32,7 @@ use crate::ids::{ExecutionId, RepositoryId};
 #[serde(deny_unknown_fields)]
 pub struct GithubConnectRequest {}
 
-/// `POST /v1/integrations/github/connect` response: a durable, bounded
+/// `POST /v1/tenants/{tenantKey}/integrations/github/connect` response: a durable, bounded
 /// connection transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -95,7 +95,7 @@ pub struct GithubRepositoryAccess {
     pub full_name: String,
 }
 
-/// `GET /v1/integrations/github` response, and the result of a completed
+/// `GET /v1/tenants/{tenantKey}/integrations/github` response, and the result of a completed
 /// callback or a disconnect: the redacted connection and access view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -118,7 +118,7 @@ pub struct GithubConnectionView {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-/// `POST /v1/integrations/github/pull-requests/reviews` body: request a
+/// `POST /v1/tenants/{tenantKey}/integrations/github/pull-requests/reviews` body: request a
 /// fresh review of one pull request by its selected Repository's whole
 /// `pull_request` binding set, under the `Idempotency-Key` header.
 ///
@@ -140,7 +140,7 @@ pub struct GithubPullRequestReviewRequest {
     pub number: u64,
 }
 
-/// `POST /v1/integrations/github/pull-requests/reviews` response: the
+/// `POST /v1/tenants/{tenantKey}/integrations/github/pull-requests/reviews` response: the
 /// accepted generation and every member execution, refused members
 /// included, once each member is durably admitted or settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

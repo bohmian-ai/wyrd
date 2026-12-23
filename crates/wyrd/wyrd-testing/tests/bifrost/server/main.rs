@@ -7,8 +7,10 @@
 mod audit_retention;
 mod experiment_tracking;
 mod expiration;
+mod native_tls;
 mod observe_ingest;
 mod owner_inspection;
+mod pg_bifrost_e2e;
 mod platform_telemetry;
 mod query;
 mod query_lifecycle;

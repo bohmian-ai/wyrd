@@ -1,0 +1,26 @@
+.dPage{font-size:13px;container-type:inline-size;--pad:22px}
+.dPage :is(.dStats,.dOrigin,.dLine,.dSplitTitle,.dKey,.dKey span,.dInfo>div,.dLine label){display:flex;align-items:center;gap:9px}
+.dPage small{font-size:12px;color:var(--muted);font-weight:400}.dPage strong,.dSplitTitle,.dOrigin{font-weight:600}.dPage code{font-size:12px}
+.dCount{font:12px var(--font-mono);padding:1px 6px;background:var(--sub);border-radius:4px;color:var(--muted)}
+.dIntro{display:grid;grid-template-columns:1.25fr 1fr;align-items:center;background:radial-gradient(circle,color-mix(in srgb,var(--muted) 14%,transparent) .8px,transparent 1px) 0 0/16px 16px,var(--bg);padding:18px var(--pad);gap:16px;border-bottom:1px solid var(--edge)}
+.dStats{justify-content:space-between;flex-wrap:wrap}.dIntro .dStats{padding-right:18px}.dStats strong{font-size:18px;letter-spacing:-.03em;font-variant-numeric:tabular-nums;display:block;margin-top:3px}.dStats .dOrigin{font-size:15px;letter-spacing:-.02em;gap:12px}.dOrigin svg{background:var(--night);color:var(--citrus);width:39px;height:39px;border-radius:8px;padding:9px}
+.dIntro .dStats:only-child{grid-column:1/-1;justify-content:flex-start;gap:20px 56px}
+.dSplits{border:1px solid var(--edge);border-radius:8px;padding:13px 16px;background:var(--bg)}.dStrip{display:flex;gap:2px;border-radius:3px;overflow:hidden;height:9px;margin:12px 0 9px}
+.dKey{justify-content:space-between;flex-wrap:wrap}.dPage .dKey span{gap:6px;color:var(--muted);font-size:12px}.dKey strong{color:var(--fg);font-weight:550}
+.dPage i[style]{display:inline-block;background:var(--tone);width:8px;height:8px;border-radius:2px;flex:none}
+.dLine{min-height:56px;padding:10px var(--pad);border-bottom:1px solid var(--edge);flex-wrap:wrap}.dLine strong{font-size:14px}
+.dLine :is(label,select,button){background:var(--bg);border:1px solid var(--edge);border-radius:6px;height:32px;padding:0 10px;font:inherit;font-size:12px;color:var(--fg)}
+.dLine button:is(:hover,[aria-pressed=true]){background:var(--soft);color:var(--accent);border-color:var(--bar)}
+.dLine input{font:inherit;background:transparent;color:var(--fg);outline:none;border:0;width:176px}.dLine label svg{color:var(--muted)}.dLine label:focus-within{border-color:var(--accent)}.dLine select{min-width:110px}
+.dScroll{overflow:auto;max-height:555px}.dPage table{border-spacing:0;width:100%;white-space:nowrap;text-align:left}.dPage :is(td,th){height:36px;border-bottom:1px solid var(--edge);padding:0 14px;font-size:12px}.dPage th{height:32px;position:sticky;top:0;z-index:1;background:var(--sub);color:var(--muted);font-weight:500}
+.dPage :is(td,th):first-child{width:56px;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}.dPage :is(td,th):nth-child(2){width:40%}.dPage :is(td,th):last-child{width:15%}
+.dPage td i{margin-right:8px}.dPage td:nth-child(4){color:var(--muted)}
+.dTarget{background:color-mix(in srgb,var(--soft) 50%,var(--bg));box-shadow:inset 3px 0 var(--bar)}.dTarget em{background:var(--soft);color:var(--accent);font:550 11px Inter,sans-serif;border-radius:4px;margin-left:12px;padding:3px 7px}
+.dPage tbody tr:hover{background:var(--sub)}
+.dPage summary,.dInfo>div{padding:14px var(--pad);border-bottom:1px solid var(--edge);cursor:pointer;font-weight:550}.dInfo>div{cursor:auto;font-weight:400;overflow-wrap:anywhere;flex-wrap:wrap}
+.dSql pre{margin:0;background:var(--sub);padding:14px var(--pad);font:12px/1.7 var(--font-mono);overflow:auto;border-bottom:1px solid var(--edge)}.dSql pre i{display:inline-block;width:32px;color:var(--muted);font-style:normal;user-select:none}.dSql pre b{color:var(--accent);font-weight:600}
+@container(max-width:950px){.dIntro{grid-template-columns:1fr}.dIntro .dStats{padding:0}.dPage .dKey{gap:8px}}
+@container(max-width:610px){.dPage :is(.dIntro,.dLine,.dSql pre,.dStats){padding-inline:12px}.dIntro .dStats{padding:0;gap:12px 18px}.dStats strong{font-size:14px}.dStats .dOrigin{width:100%}.dPage .dKey span{font-size:11px;gap:4px}.dSplits{padding:10px}.dPage .dLine label{flex:1}.dLine input{min-width:0;width:100%}.dPage :is(th,td){padding:0 7px}.dScroll{max-height:410px}.dLine .grow{flex-basis:12%}.dPage .dLine select{min-width:88px}.dPage .dSchema label{flex-basis:55%}}
+@media(max-width:600px){#study .choice{font-size:11px;padding:4px;letter-spacing:-.04em}#study{gap:2px;padding-inline:4px}#study .choice:last-child{font-size:0;gap:0}}
+.dPage .dScroll{max-height:536px}
+@container(max-width:610px){.dPage .dScroll{max-height:392px}}

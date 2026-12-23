@@ -12,7 +12,7 @@ The pieces, in the order a team sets them up:
 
 | Piece | Owner |
 | --- | --- |
-| RUM application: a name, a Service and its allowed environments | `PUT /v1/rum/applications/{name}` or `Rum.put_application` |
+| RUM application: a name, a Service and its allowed environments | `PUT /v1/tenants/{tenantKey}/rum/applications/{name}` or `Rum.put_application` |
 | Collector in the page | `initBrowserRum` from `wyrd-ai/browser` (`pnpm add wyrd-ai`) |
 | Relay: a same-origin route in the application's backend | `Rum.ingest` with a credential rooted at the application's Service |
 | Debug ids and private source maps from CI | `wyrd rum sourcemaps inject` and `wyrd rum sourcemaps upload` |
@@ -63,7 +63,7 @@ Drop reasons are `queue_full`, `oversize`, `filtered`, `filter_failed`, `rejecte
 
 ## Relay contract
 
-The relay posts the browser's JSON body unchanged to `POST /v1/rum/applications/{name}/batches` and returns the answer's status to the browser. Its credential must be rooted at the application's Service and hold `bifrost_record:write`. Wyrd takes the tenant, Service, environment and release check from that credential and the stored application, never from the batch. A retried batch, or an event already received in another batch, is stored once; the receipt counts `accepted` and `duplicates`. Apply the application's own session and abuse controls in the relay.
+The relay posts the browser's JSON body unchanged to `POST /v1/tenants/{tenantKey}/rum/applications/{name}/batches` and returns the answer's status to the browser. Its credential must be rooted at the application's Service and hold `bifrost_record:write`. Wyrd takes the tenant, Service, environment and release check from that credential and the stored application, never from the batch. A retried batch, or an event already received in another batch, is stored once; the receipt counts `accepted` and `duplicates`. Apply the application's own session and abuse controls in the relay.
 
 ## Source maps
 
@@ -76,7 +76,7 @@ An error resolves against an artifact with the matching debug id, or the same re
 
 ### Expiring source maps
 
-Wyrd sets no expiry on source maps. `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` removes one map, its index row and its usage. To expire maps by age, add a lifecycle rule to the `WYRD_STORAGE_URL` bucket. The rule must match only the tenant's RUM prefix, because the same tenant prefix also holds Cards and Bifrost tables. Each map is stored at `<data_tenant_id>/rum/<application_id>/<artifact_id>`.
+Wyrd sets no expiry on source maps. `DELETE /v1/tenants/{tenantKey}/rum/applications/{name}/sources/{artifact_id}` removes one map, its index row and its usage. To expire maps by age, add a lifecycle rule to the `WYRD_STORAGE_URL` bucket. The rule must match only the tenant's RUM prefix, because the same tenant prefix also holds Cards and Bifrost tables. Each map is stored at `<data_tenant_id>/rum/<application_id>/<artifact_id>`.
 
 | Store | Rule |
 | --- | --- |
@@ -90,14 +90,14 @@ Once a rule removes a map, its errors read with mapping `unavailable` and keep t
 
 | Route | Permission |
 | --- | --- |
-| `GET /v1/rum/applications` | `cards:read` on the Service family; lists only readable applications |
-| `GET`, `PUT`, `DELETE /v1/rum/applications/{name}` | `cards:read` or `cards:write` on the Service family |
-| `POST /v1/rum/applications/{name}/batches` | `bifrost_record:write`, rooted at the application's Service |
-| `POST /v1/rum/applications/{name}/sources` | `rum_source:write` |
-| `GET /v1/rum/applications/{name}/sources` | `rum_source:read` |
-| `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` | `rum_source:write` |
-| `GET /v1/rum/applications/{name}/sessions`, `/sessions/{session_id}`, `/errors`, `/errors/{event_id}`, `/performance` | `cards:read` on the Service family and `bifrost_query:read` |
-| `GET /v1/rum/explorer` | the same, per section: one application's view, an error group's occurrences, and an open session or error in one request |
+| `GET /v1/tenants/{tenantKey}/rum/applications` | `cards:read` on the Service family; lists only readable applications |
+| `GET`, `PUT`, `DELETE /v1/tenants/{tenantKey}/rum/applications/{name}` | `cards:read` or `cards:write` on the Service family |
+| `POST /v1/tenants/{tenantKey}/rum/applications/{name}/batches` | `bifrost_record:write`, rooted at the application's Service |
+| `POST /v1/tenants/{tenantKey}/rum/applications/{name}/sources` | `rum_source:write` |
+| `GET /v1/tenants/{tenantKey}/rum/applications/{name}/sources` | `rum_source:read` |
+| `DELETE /v1/tenants/{tenantKey}/rum/applications/{name}/sources/{artifact_id}` | `rum_source:write` |
+| `GET /v1/tenants/{tenantKey}/rum/applications/{name}/sessions`, `/sessions/{session_id}`, `/errors`, `/errors/{event_id}`, `/performance` | `cards:read` on the Service family and `bifrost_query:read` |
+| `GET /v1/tenants/{tenantKey}/rum/explorer` | the same, per section: one application's view, an error group's occurrences, and an open session or error in one request |
 
 Reads take `from` and `to` (ingestion time, `to` exclusive). Lists return 50 rows and a `next_cursor`; pass it back as `cursor` with the same application, window and filter to read the next 50, and a cursor from another read is refused with `WYRD_RUM_400_INVALID_REQUEST`. Sessions take `page` to keep only sessions that viewed that exact page, with all their events. Errors group by exact type and message, and their session counts are estimates. Performance reports each view's latest vital sample, ten slowest pages and requests, and the minimum and maximum sampling rate; a failed section is named in `problems` while the others still answer. An error's original frames appear only for a caller with `rum_source:read`; others see its mapping status alone. Events follow tenant table expiration, and source maps follow the bucket lifecycle rule above; RUM adds no default expiry.
 

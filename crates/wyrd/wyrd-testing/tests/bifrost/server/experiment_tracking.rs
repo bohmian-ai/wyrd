@@ -49,7 +49,7 @@ async fn call(
 ) -> Result<(StatusCode, Value), ServerJourneyError> {
     let request = Request::builder()
         .method(if body.is_some() { "POST" } else { "GET" })
-        .uri(format!("/v1/experiments/runs{path}"))
+        .uri(format!("/v1/tenants/test-tenant-1/experiments/runs{path}"))
         .header("content-type", "application/json")
         .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))?;
     let response = match token {

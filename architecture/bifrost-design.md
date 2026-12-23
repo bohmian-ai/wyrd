@@ -2,6 +2,18 @@
 
 **Version:** v1
 
+> [!IMPORTANT]
+> **Active Redesign Notice (`bifrost-vortex-nextgen-olap`):** Bifrost's
+> internal architecture — including `BulkIngest` layout/sorting/publication,
+> Oracle caching/execution, Forge compaction/retention, and resource sizing —
+> is **actively open for redesign** during the
+> `changes/active/bifrost-vortex-nextgen-olap/` work. Do **not** reject
+> architectural proposals, trade-offs, or implementations solely because they
+> contradict current prose in this document; revise this document to match the
+> chosen design once settled. Non-negotiable invariants that remain locked are
+> tenant isolation, durability/fenced publication, Vortex-only storage, and
+> Wyrd doctrine in `architecture/wyrd-design.md`.
+
 Bifrost is Wyrd's high-throughput distributed OLAP warehouse. It is both the
 public analytical surface and the storage substrate Vala uses for Wyrd
 observations. This document is the authority for Bifrost internals: physical
@@ -12,20 +24,19 @@ resource ownership, durability, recovery, and public analytical behavior.
 cross-service contracts. Bifrost is infrastructure, never a Card kind. Decision
 history lives in git; this document states one architecture.
 
-## Persisted-format experiment authorization
+## Persisted data format
 
-The approved `bifrost-vortex-comparison` experiment may replace staged/final
-Parquet encoding and corresponding Oracle scans with its specified Vortex
-candidate, including unchanged-object Iceberg promotion, on fresh experiment
-storage. This narrow exception applies to the format-specific provisions in
-System boundary, Table and row identity, Storage format and Variant,
-Assembly and publication, Oracle scans, and Scribe hot promotion.
+Vortex is Bifrost's only persisted data-file format. Scribe stages and
+publishes Vortex data, BulkIngest writes Vortex data, Forge promotes or
+rewrites Vortex data, and Oracle reads Vortex data under the pinned Iceberg
+cut. Iceberg v3 remains the metadata and publication authority. Supported
+older Vortex editions remain readable. A deployment must use a Vortex
+warehouse. Converting an existing Parquet warehouse requires a separate
+migration decision before deployment.
 
-The replacement preserves tenant/schema identity, logical/Variant semantics,
-declared pruning policies, resource bounds, durability and fenced authority
-transitions. It adds no production format option or data-rewriting compaction
-support and does not authorize production adoption. The Parquet contract below
-continues to govern outside this experiment.
+Tenant and schema identity, Variant semantics, declared pruning, resource
+bounds, durability and fenced publication apply to every edition. The caller
+has no storage-format selector.
 
 ## System boundary
 
@@ -52,7 +63,7 @@ the Bifrost engine and its three cohesive subsystems:
   resource and lease fencing, compaction publication, reconciliation,
   retention, and garbage collection.
 
-Apache Iceberg-managed Parquet in object storage is the analytical system of
+Apache Iceberg-managed Vortex in object storage is the analytical system of
 record. Each node reaches it through one `object_store` client for the
 configured backend behind one node-wide request limit; Scribe, Oracle, Forge,
 and the Iceberg catalog all use it, and timeouts and retries are the cloud
@@ -115,7 +126,7 @@ normal describe exposes the resolved immutable definition. Preserve existing
 encoding/FPP, tenant overrides, table_version and retained-file semantics.
 
 The column names, types, stable ids, and order are declared once, in
-`vala_bifrost_redux::tables::managed_columns::MANAGED_COLUMNS`; every physical
+`bifrost_storage::tables::managed_columns::MANAGED_COLUMNS`; every physical
 schema and every reserved-name check derives from that declaration.
 `wyrd_ingested_at` comes from the database clock, so it is comparable across
 replicas to within one anchor's monotonic drift, but it is the admission instant, not a commit order, and is not an
@@ -132,8 +143,8 @@ transform, the descending time key (after shared context on attributable built-i
 bounds, and `COUNT(*)`. Built-in tables declare their own: OTLP spans
 `start_time_unix_nano`, OTLP logs and metrics `time_unix_nano`, gateway and
 agent traces `started_at`, Drift observations and
-`bifrost.system.audit_log` `created_at`, and `bifrost.verification.results`
-`ended_at`. Every caller-supplied `wyrd_*` column is reserved and refused.
+`bifrost.system.audit_log` `created_at`, and verification history and discovery
+`admission_at`. Every caller-supplied `wyrd_*` column is reserved and refused.
 
 A physical layout is that required UTC hour or day time partition plus at most
 two declared extra dimensions, each an Iceberg `identity`, `bucket`, or
@@ -215,10 +226,27 @@ same version; Oracle pins and Forge resolve it through the existing native
 metadata cache and writer owners. Promotion records and file lineage retain
 the selected version beside exact native `DataFile` evidence. No hot-ingest
 PostgreSQL lookup is added.
-Scribe stamps its definition's field IDs (`PARQUET:field_id`); readers resolve
+Scribe carries its definition's Iceberg field IDs; readers resolve
 by field ID so renames retain values and a column a source predates reads null.
 The current definition and every rooted older definition remain resolvable
 under Forge's retention rules below, independently of metadata-log rollover.
+
+Synchronous bulk loads (`BulkIngest`) bind the same immutable table identity
+and `table_version` on admission, refusing a stale `expected_table_version`
+with `WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT`, and recheck both before
+every commit attempt so only unchanged-definition data commits may rebase.
+Bulk writes honor the pinned definition's field IDs, partition spec
+`(spec_id, time_partition, extra_dims)`, custom `time_column`, Bloom settings,
+and declared `sort_keys`. Each bulk load streams verified monotonic batches
+(splitting single-wraparound batches cleanly across part boundaries) or sorts
+unsorted chunks in memory within the shared `MemoryPool` budget to emit
+independently sorted immutable Vortex parts — with zero local `/tmp` spill and
+one Vortex encode pass — whose key ranges may overlap across sibling parts,
+atomically committed and stamped with the pinned Iceberg `sort_order_id`.
+Cross-part consolidation is independent Forge maintenance, never a synchronous
+bulk-ingest rewrite. New Vortex writes target immutable edition
+`WYRD_2026_12_0` (adding `vortex.sum_v2` granule/file stats and two-layer disk
+compression) while keeping `WYRD_2026_11_0` frozen for backward reads.
 
 This is an in-baseline persisted-contract replacement with no release
 migration, backfill, compatibility alias, automatic reset or dual authority.
@@ -227,7 +255,7 @@ version/definition evidence; otherwise refuse it, never infer from current
 schema, IDs or Bloom properties.
 
 The tenant is not a row column. It is a property of the physical table, of
-each Parquet file, and of each in-memory Scribe bucket, all bound from the
+each Vortex file, and of each in-memory Scribe bucket, all bound from the
 authenticated principal.
 
 Nullable `workload_card_uid`, `subject_card_uid` and `run_id` provide
@@ -304,14 +332,14 @@ These limits do not expire stored rows or permanent application decisions.
 
 One authenticated tenant and logical `TableRef` bind exactly one physical
 Iceberg table, namespace, and object-store prefix. Callers never choose another
-tenant's physical identity. Every staged and published Parquet file records
-its tenant once, in the `wyrd.bifrost.tenant` footer key-value, taken from the
+tenant's physical identity. Every staged and published Vortex file records
+its tenant once in its file seal, taken from the
 authenticated binding that wrote it; Forge rewrites carry the same value
 forward. In-memory Scribe rows are bound by their seal key's tenant. Postgres
 RLS, object prefixes, Scribe ownership, Oracle source binding, and the footer
-proof enforce the same tenant. Oracle compares a file's footer tenant with the
+proof enforce the same tenant. Oracle compares a file's sealed tenant with the
 authenticated binding once when it opens the file, before decoding any row; a
-missing, duplicated, or foreign footer tenant, or an encrypted file whose
+missing, duplicated, or foreign sealed tenant, or an encrypted file whose
 footer the reader cannot prove, fails the query closed with
 `WYRD_VALA_500_QUERY_TENANT_INVARIANT` and one leader security audit event.
 There is no per-row tenant column and no per-row tenant check.
@@ -340,7 +368,8 @@ result, and a Forge rewrite preserves both for every surviving row.
 Variant is a canonical column type (`DataTypeSpec::Variant`) for open,
 self-describing values. On the Arrow wire a Variant column is the
 `arrow.parquet.variant` extension over the unshredded `metadata`/`value`
-binary Struct; Iceberg and Parquet store it as the v3 Variant type. A field
+binary Struct. Iceberg declares the v3 Variant type and Vortex retains the
+logical Variant semantics. A field
 declared Variant must carry that extension at every nesting level: missing or
 foreign extension metadata is `WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE`, even
 when the storage Struct matches. Different file-specific shredding results
@@ -464,29 +493,27 @@ typed columns:
     only writes a row again. Rows therefore repeat across replicas and
     restarts, and readers aggregate by `series_id`, never counting rows as
     series.
-- The existing three result tables hold each result payload fact once. One reader assembles both
-  public projections from them: the verdict from `results`, `requirements`
-  and `steps` from `execution_outputs` by `result_id`, and `evidence` from
-  `execution_inputs` by `execution_id`. The compact `VerificationResult`
-  keeps the verdict and each requirement's judgment; `VerificationDetails`
-  adds checks, provenance, steps, and evidence. Projection never changes
-  what is stored. Detail is never copied between them, and no other table
-  projects drift detail.
-- `bifrost.verification.results` is the payload-free summary of one result:
-  result, execution, Run, Verifier, subject, binding, group, trigger, and
-  window identity, execution status, the verdict, and timing. It carries no
-  Variant. Published correlation columns are `execution_id`, nullable
-  `binding_id`, and nullable application `run_id`; result timing remains
-  `started_at` and `ended_at`. A verification execution is never relabelled
+- `bifrost.verification.executions` is the narrow lifecycle and discovery
+  table. Collapse identical source identities and select the greatest
+  committed lifecycle version per tenant and execution. Conflicting terminal
+  identities are integrity failures. Retain the trusted parent, origin,
+  admission bucket, input digest when activated, effective and recorded times,
+  exact Verifier, subject, trigger, group, window, `execution_id`, nullable
+  `binding_id` and nullable application `run_id`. Terminal records carry
+  the selected pair when present, original disposition and sanitized error.
+  Only the winning result carries result ID, verdict, `started_at` and
+  `ended_at`. No Variant or per-step row. A verification is never relabelled
   as an application Run.
-- `bifrost.verification.execution_outputs` holds one result's detailed
-  judgment, keyed by `result_id` with its `execution_id` and `ended_at`: the
-  sensitive `output` Variant holds exactly `requirements` and `steps`,
-  including scores, reasons, computed `actual` values, citations, check and
-  provenance detail, custom Verdict `data`, a drift requirement's per-feature
-  detail, and captured step outputs. It never holds the evidence map or a
-  second verdict. It is staged with its summary in one write, before it.
-- `bifrost.verification.execution_inputs` holds each execution's one input
+- `bifrost.verification.execution_history` holds immutable private input,
+  direct outcomes, queued candidates and independent GitHub delivery facts.
+  A direct call records input and final detail once, framed as needed.
+  Queued history records only changes, including final-only values.
+  Assemble the compact verdict and judgments or detailed steps, scores,
+  reasons, computed values, drift detail, custom data, checks, provenance,
+  captured outputs, citations and evidence from selected records. Preserve
+  engine-added evidence without repeating declared inputs. Never rerun
+  verdict rules to assemble a result.
+- The input projection retains the original input
   record and its closed `origin`: `direct` (`verify`), `submitted`
   (`submit`), `group`, `schedule`, or `pull_request`. The `inputs` Variant holds
   the named
@@ -500,37 +527,34 @@ typed columns:
   never copy their values, and are resolved on every execution, retry, and
   read. The server-owned `queue_execution` marker is true for every queued
   origin, `submitted`, `group`, `schedule`, and `pull_request`, and false for
-  `direct`; only a marked row's acknowledgement admits queued work. A refused
+  `direct`. Only the queue activation transaction after acknowledgement
+  of a marked input can admit work. A refused
   PR member's retained input never activates its terminal queue row. A `submitted` row's
   `activation` holds the accepted route overrides, idempotency key, request
   digest, and authority.
   Its published input timestamp is `recorded_at`, the server-recorded input
   time, distinct from execution timing or sample/window time. It uses the
   same execution/binding/application-Run correlation names where applicable.
-- `bifrost.verification.execution_events` retains typed execution lifecycle, invocation
-  and publication facts, including bounded authored JSON in its existing sensitive value
-  semantics. It preserves server-assigned event identity, execution sequence/cut and
-  producer indices/attempt. A `status` event records a queued execution's lifecycle
-  transition after its queue commit and is never a checkpoint; a cancellation's carries
-  the sanitized error the cancellation recorded, so work that never checkpointed keeps
-  its status and error once its queue row is gone. Extend its versioned metadata for authoritative terminal
-  selection: exact result ID or null, full sanitized error and recorded
-  tenant/Verifier/subject/repository/actor identity; inspectable invocation/disposition
-  records; complete file/directory manifests with private verified File associations,
-  original-call receipt identity and source lineage; and accepted request
-  scope/key/digest for replay. It references existing inputs/results/outputs rather than
-  copying their payload or inventing another verdict. Oversized metadata/bytes use
-  existing immutable File references, never SQL payload custody or a new archive table
-  family.
-  - Verification execution checkpoints extend the existing canonical verification
-    data with complete versioned logical state of queued executions only; direct
-    executions write no checkpoint or history. The engine owns the live object;
-    PostgreSQL queue rows coordinate work, not a duplicate checkpoint/result
-    payload store, owed-delivery record or general event projection backlog. A
-    queued claim settles only after Scribe acknowledges the revision holding its
-    terminal decision and its result rows; the runner retains that terminal state
-    in memory until then. There is no execution-head table, separate finalizer or
-    second writer. Existing inputs/results/outputs retain their meanings.
+- A queued candidate carries the versioned tenant and execution identity,
+  original admission bucket, sequence, predecessor digest, input digest and
+  ordered entries. Use domain-separated SHA-256 over canonical length-delimited
+  fields, including entry kinds, count and contents. Revision zero binds the
+  pinned input under its own domain. Derive transport identity from the scoped
+  candidate. Compare full digests and validate all frame ordinals. Duplicate
+  frames count once. Retain invocation and publication identities, insertion
+  sequence, producer and attempt, receipts, source lineage, bounded authored
+  JSON, exact File manifests and private associations. Large values reference
+  existing immutable Files. Never record the lease secret.
+  - The queue's conditional pointer commit after Scribe acknowledgement
+    selects a chain. A Scribe receipt alone cannot decide a winner. No generic
+    append change, verification callback or new database head is required.
+    The published terminal pointer preserves selection after queue retirement.
+    Dedicated live reads resolve the queue pointer. Public SQL reads only
+    authorized projections. Input, event, output and summary grants remain
+    separate. A direct record is readable on delivery. Queued input requires
+    published activation, queued progress requires a validated terminal
+    selection, and queued detail requires a winning result. No raw candidate
+    access. Current parent checks precede every caller expression.
   - Each Verifier execution admitted for a PR review generation, reserved or
     refused, is one immutable row of `bifrost.github.pull_request_reviews`.
     Every row of a generation repeats its frozen facts: host, provider
@@ -556,7 +580,7 @@ typed columns:
     custody of this history.
   - A pull request extraction's output, with its exact pinned source and
     selected context, is retained as ordinary step output in the queued
-    execution's checkpoint revisions and result rows. Recovery reuses it from
+    execution's selected history. Recovery reuses it from
     the accepted revision without reacquiring from GitHub; the code-review
     library's cache and context-record lifetime are acquisition aids, never
     evidence custody. The baseline eligibility it earns
@@ -565,12 +589,11 @@ typed columns:
   - A `pull_request` execution's GitHub delivery outcome is one
     `github_delivery` event row per accepted state revision, at that revision's
     sequence, holding the status (`delivered`, `skipped` or `failed`), safe
-    reason and refused finding anchors. It is a fenced Scribe write whose batch
-    id derives from event, execution and revision, so the first recorded
-    outcome is final and a replay records nothing. A cancelled execution's
-    outcome is a separate `github_delivery_cancelled` row at the same sequence,
-    with its own batch id, because cancellation settles only the queue row and
-    writes no revision. A revision without the outcome its status needs reads
+    reason and refused finding anchors. Keep the first recorded outcome
+    per tenant, execution, selected revision, digest and event kind. A
+    separate `github_delivery_cancelled` outcome may share the same revision.
+    Use the reservation identity for pre-activation cancellation with no
+    pointer. Neither kind advances progress. A missing required outcome reads
     as `pending`, and recovery redelivers it. No report, Check or review payload
     is copied; the report stays in the accepted step output.
   - The existing shared Scribe outbox provides bounded batching and stable retry
@@ -578,25 +601,14 @@ typed columns:
     for its acknowledgement.
     Exact completed File descriptors stay with accepted publications from the
     start; no terminal archive handoff or PostgreSQL descriptor transfer exists.
-  - Internal execution recovery reads obtain the accepted checkpoint position
-    and its exact compatible state, authoritative absence, or explicit
-    unavailability. Missing required source/record means wait/retry. Ordinary
-    analytical query success does not certify authoritative execution recovery;
-    its documented source-discovery semantics below remain unchanged. No public
-    freshness selector or execution-side source registry is added.
-  - Extend existing checkpoint acceptance/fence machinery for current-writer and
-    expected-revision acceptance. A replacement shuts out stale writes before
-    continuing. Expiry/cancellation/deadline protection remains required, and a
-    rejected WAL write must stay rejected during replay. Existing batch replay
-    deduplication alone does not implement this contract. These are required
-    owner extensions, not claims that the current implementation already does so.
-    Each revision's batch identity derives from its execution and revision, so
-    its Scribe batch fence arbitrates acceptance; recovery reads the contiguous
-    accepted revisions from their Bifrost records, using recent fences to bridge
-    accepted-but-not-yet-visible rows. Expired fences do not truncate that history.
-    No PostgreSQL execution-head table exists. A revision the old
-    owner froze just before takeover may still be accepted first and is then
-    inherited; that rare interval is accepted.
+  - A bounded recovery read validates the complete selected sequence back
+    to its root before dispatch. Missing selected data means unavailable.
+    Never infer a current writer, fresh execution or complete history from
+    SQL success, receipt presence, expiry or physical recency. Unselected
+    branches remain private even across WAL replay. Readers follow the selected
+    chain and collapse exact repeats without waiting for compaction. Duplicates
+    and abandoned records may remain indefinitely. Preserve selected history,
+    delivery facts, evidence and referenced inputs across compaction and [queue retirement](operations/reliability-and-recovery.md#verification-execution-state-and-recovery).
   - External File completion, exact path/digest/length validation, inventory
     acknowledgement and existing storage/session retention remain unchanged.
     Server-produced publication files keep validation and exact descriptors; their
@@ -627,23 +639,21 @@ typed columns:
   holds it; the queue only learns that the execution is due.
 
 - Every nullable built-in Struct — the `bifrost.metrics.points` bucket sets and
-  `bifrost.gateway.calls` `resolved_model` — has nullable children, because a
-  required Parquet leaf under a null parent reads back as another row's value
-  through a field query. The Struct is whole or absent: a present one sets every child its
+  `bifrost.gateway.calls` `resolved_model` — has nullable children so
+  that field reads preserve absent-parent null semantics. The Struct is whole or absent: a present one sets every child its
   shape requires and an absent one nulls every child, so `s['child']` reads
   SQL null for an absent Struct on hot and published data alike. Admission
   refuses a batch with a partial Struct before ACK with
   `WYRD_VALA_400_SCHEMA_PARSE` naming the row and child.
-- The `bifrost.verification.execution_outputs` output, the
-  `bifrost.verification.execution_inputs` inputs and activation, the
-  `bifrost.verification.execution_events` value,
+- The private input, activation, outcome and event values in
+  `bifrost.verification.execution_history`,
   `bifrost.gateway.calls` `request_payload` and `response_payload`, and
   `bifrost.system.audit_log` `detail` are Variant.
 
 ### Variant shredding
 
 Every Variant field — a table column, a Struct child, or a child of a List
-element's Struct — is stored in the standard Parquet shredded layout:
+element's Struct — uses the Variant shredded layout in Vortex:
 `metadata`, a residual `value`, and `typed_value` leaves for the keys the file
 chose. The footer records that file-specific shredding result; Wyrd keeps no
 parallel shredding recipe blob. Files with different adaptive results can
@@ -738,7 +748,7 @@ source shape; do not hash layout JSON or resolve current metadata per batch.
 A canonical signal table's physical Arrow schema carries no field-class
 label. The ledger owns each column's projection and permission class, and
 payload authorization reads table and column policy, never Arrow metadata.
-Without the label, sealed Parquet field metadata equals the registered Iceberg
+Without the label, sealed Vortex field metadata equals the registered Iceberg
 schema, so filters reach statistics and Bloom filters uncast. The version-3
 canonical physical fingerprint commits names, types, nullability, nested
 children and semantic metadata other than field ids and extension keys; it
@@ -787,10 +797,38 @@ accepted append
 
 An append acknowledgement means the WAL append and batch fence are durable and
 the exact rows and their recorded table version are authoritative in Scribe.
-It does not wait for local Parquet, object publication, Iceberg promotion, or compaction.
+It does not wait for local Vortex staging, object publication, Iceberg promotion, or compaction.
 Frozen keys of at least a quarter of the hot object target publish directly
 without a local run; their WAL remains recoverable until publication commits or
 is reconciled.
+
+Synchronous bulk loads (`POST /v1/bifrost/tables/{namespace}/{name}/bulk-load`,
+owned by `BulkIngest`) provide a single-pass alternative to the streaming WAL
+for large datasets. The HTTP connection stays open end-to-end: Arrow IPC
+batches are validated, stamped with `MANAGED_COLUMNS` and one
+PostgreSQL-anchored `wyrd_ingested_at`, and streamed directly to object storage
+with one writer per active physical partition rolling sequentially at
+`target_file_size_bytes * 7 / 8`. At stream EOF, `BulkIngest` seals the final
+file(s), commits one atomic Iceberg `fast_append()` snapshot, emits
+`NOTIFY bifrost_cut` so Oracle's `CutCache` sees the snapshot immediately, and
+returns HTTP 200 with `BulkLoadReceipt`.
+
+Bulk-load idempotency and uncertain-commit reconciliation use the caller's
+UUID `Idempotency-Key` (`bulk_op_id`) with zero new PostgreSQL tables:
+`bulk_op_id` is embedded in both object paths
+(`{table}/data/bulk/{table_version}/{bulk_op_id}/...`) and the Iceberg snapshot
+summary (`wyrd.bulk_op_id`). `BulkIngest` checks snapshot lineage for an
+existing committed `wyrd.bulk_op_id` on admission (replay), on every refreshed
+CAS head before retrying a definite conflict, and after any ambiguous commit
+error, returning the original committed receipt without re-appending or
+deleting live data. A definite CAS conflict retries `fast_append()` with the
+same `DataFile`s only after confirming `bulk_op_id` is absent and
+`table_version` is unchanged; an ambiguous commit leaves uploaded objects
+intact and returns `WYRD_VALA_503_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE` for
+same-key replay reconciliation. On stream error, client disconnect, or
+confirmed-uncommitted failure, `BulkIngest` deletes its tracked uploaded keys
+immediately; Forge `orphan_gc` remains strictly scoped to
+`ForgeOutputIdentity`.
 
 Deferred evidence publication and approval decisions are the verification
 producers whose caller waits. A publication's positive receipt is returned
@@ -958,7 +996,6 @@ The principal size boundaries are independent:
 | Active key | flushes at the hot object target, its own dwell, largest-first memory pressure, or WAL-cap pressure; a key selected by size or memory pressure freezes when a persistence worker can take it |
 | Ingest request | one `scribe.ingest_request_bytes` wire ceiling, 16 MiB default |
 | Ingest expanded data | derived 4x the wire ceiling (64 MiB default), enforced before WAL; no row cap |
-| Parquet row group | soft 128 MiB encoded target; a single large accepted row fits a group of its own |
 | Scribe hot object | `min(512 MiB, Forge target)`, independent of the WAL cap: a frozen key of at least a quarter of it uploads directly; smaller ready members drain once their summed raw (uncompressed Arrow) bytes reach it, or at dwell, with bounded residue; output objects roll at the same value in encoded bytes, except that a direct claim publishes exactly one object |
 | Forge rewrite output | the target the table's definition stores: its registered compaction target, else the deployment default of approximately 2 GiB (`WYRD_BIFROST_FORGE_TARGET_FILE_SIZE_BYTES`) resolved at creation |
 
@@ -1098,7 +1135,7 @@ A frozen key of at least a quarter of the hot object target is encoded and
 uploaded as its own claim without a local run or merge; Forge compaction later
 merges such smaller objects. Smaller members pass from immutable
 Arrow through local-run preparation to Ready. `ScribeHotStage` bounded-sorts
-each member into one immutable Parquet run: each bounded candidate's order is
+each member into one immutable Vortex run: each bounded candidate's order is
 computed from its sort-key columns alone, and each payload column is gathered
 once from the candidate's source batches into the sorted output, so the
 unsorted payload is never concatenated first.
@@ -1140,18 +1177,16 @@ join an existing claim. The same record is written and synced at commit;
 member lifecycle transitions do not rewrite durable per-member state. A direct
 claim encodes and uploads its key without a local run or merge.
 
-`ParquetBatchEncoder` performs a bounded external merge in canonical
+The Scribe persistence writer performs a bounded external merge in canonical
 `PhysicalLayout` order; rows that tie on every layout key keep claim-member
 order, then their position within the staged run, so the merged order is
-deterministic without a per-row tie-breaker column. It writes Parquet row groups toward a soft 128 MiB target and
-closes immutable hot objects around the 512 MiB whole-file target. The claim
+deterministic without a per-row tie-breaker column. It closes immutable Vortex hot objects around the 512 MiB whole-file target. The claim
 trigger counts raw bytes: each staged member records the uncompressed Arrow
 bytes its frozen bucket held, and a key is claimed once those sum to the target,
 matching how per-key flush measures size. Counting encoded bytes instead
-would hold a well-compressing table until dwell. A completed row group is
-indivisible, and a smaller object is valid for dwell, partition close,
+would hold a well-compressing table until dwell. A smaller object is valid for dwell, partition close,
 pressure, drain, or final residue. The 512 MiB target is independent of WAL,
-active-memory, row-group, and Forge output geometry.
+active-memory and Forge output geometry.
 
 `ScribePersistence` derives deterministic object identities and streams each
 final object from the encoder into a bounded multipart upload, hashing it as it
@@ -1308,7 +1343,7 @@ The persistence CPU lane meters each frozen generation before encoding: meter
 version 1 counts logical bytes of accepted values (declared widths, content
 lengths, expanded encodings, compact canonical Variant JSON of the
 reconstructed value, shredded or not) by UTC
-`wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
+`wyrd_ingested_at` hour and closed source. Preserve acceptance time per distinct delivery for intra-hour price and grant changes. Count replay once and identical new deliveries independently. Platform bookkeeping and the usage
 table itself are excluded, and so are `bifrost.storage.objects` and the
 standalone object content it records: object content is retained storage,
 never ingress. A retained Gateway capture object is a `gateway_capture`
@@ -1333,19 +1368,33 @@ publishes its `oldest_unemitted_usage_at` watermark on `vala.cluster_nodes`.
 Separately, for real-time `bifrost_ingress` budget enforcement, each pod
 increments an in-memory per-tenant `(day, month)` counter on Scribe's first
 durable commit and syncs its absolute `server_id` totals every 5–10s to
-`wyrd.tenant_ingress_budget_usage`.
+`wyrd.tenant_ingress_budget_usage`. Real-time ingress budgets use a provisional
+column-metadata estimate at first durable commit, reconciled per UTC period
+against canonical metering on the persistence CPU lane, without traversing
+accepted values on append.
 
 `bifrost.storage.objects` records confirmed standalone physical effects
 (`<tenant_uuid>/{cards,evidence,rum}/...`) for Card/File lookups and physical
-audit; Bifrost internal files (`bifrost_data`, `bifrost_metadata`) are not
-recorded there, and neither usage reports nor budgets scan
-`bifrost.storage.objects`. Instead, an hourly storage metering and
-reconciliation pass reconciles each tenant's standalone prefix directly against
-object storage (healing any crash-lost create or delete within one hour), sums
-operational Bifrost physical bytes from `vala.file_list` / Iceberg metadata,
-writes daily-partitioned `bifrost.system.storage_hourly` (13-calendar-month
-default and minimum retention), and is the sole writer of
-`wyrd.tenant_storage_summary`.
+audit. The same inventory records Bifrost data and metadata effects under
+separate origins excluded from standalone charges. Neither reports nor budgets scan
+`bifrost.storage.objects`. The background inventory pass verifies current
+capacity against physical listings and operational Bifrost bytes against
+file metadata. Only that owner updates `wyrd.tenant_storage_summary`.
+A later inventory proves current capacity, never a missing lifetime.
+
+For standalone storage, integrate confirmed sizes over half-open lifetimes
+by tenant, backend and physical key. Replacement ends the old size. Only
+physical deletion closes the last interval. Unfinished uploads and shared
+references add nothing. Intersect each lifetime with each UTC hour using
+checked integer byte-microseconds. Retain original acceptance times across
+intra-hour pricing changes. Bifrost files incur no separate storage charge.
+
+Register producer incarnations before effects. Prove ordered coverage through
+each closed hour, including idle time. A stale heartbeat proves no progress.
+Publish all origins including zero together in one tenant/hour revision of
+daily-partitioned `bifrost.system.storage_hourly`. Retry with the same delivery
+identity. Corrections supersede whole revisions. Never sum revisions or
+extrapolate an hour from an end snapshot. Do this work off the request path.
 
 `UsageReports::read` authorizes `usage:read`, reads `accounting_start`, the
 Scribe ingress watermark, `retained_from`, `wyrd.tenant_storage_summary`, and
@@ -1356,7 +1405,11 @@ aggregates in parallel over `[max(from, retained_from), to)`: grouped ingress
 sums from `usage_hourly` and reconciled standalone storage-time from
 `storage_hourly`. `storage` is read in O(1) from `wyrd.tenant_storage_summary`.
 A range `[from, to)` is final (`provisional: false`) only when `to <= now`, the
-ingress watermark `>= to`, and `reconciled_through >= to`. A range of exactly
+ingress watermark `>= to`, and `reconciled_through >= to` with continuous proven coverage.
+Ambiguous, conflicting or missing priced facts withhold that category and
+the total. Calendar estimates use actual calendar duration. Hosted
+[subscription settlement](wyrd-design.md#hosted-subscriptions) uses its own
+anniversary boundaries. A range of exactly
 one UTC calendar month with a pricing revision in effect at its start also
 carries `estimate`: the base fee, ingress overage above `included_bytes` at its
 `ByteRate`, and standalone storage-time overage in GiB-months of the full
@@ -1378,7 +1431,7 @@ admits resources, and streams one terminal-safe result. DataFusion providers
 receive the pinned files and selected Scribe live sources. Tenant authority is
 installed before plan decode or source IO. Every source is read under its own
 metadata and projected onto the table's current schema by field id: the
-Iceberg scan binds the current schema rather than the snapshot's, Parquet
+Iceberg scan binds the current schema rather than the snapshot's, Vortex
 columns resolve by field id, file pruning is re-planned against each file's own
 schema, and the live tail carries the required fields so memtable rows admitted
 under an earlier table version project by id. A column a source predates reads
@@ -1463,22 +1516,19 @@ filter is a literal path — `s['a']['b']`, `v -> 'a' ->> 'k'`,
 `l[i]['f'] ->> 'k'`, or such a path on an `unnest(l)` output — each Oracle
 reader decodes only that path's leaves. A Struct path reads its field's leaves; a shredded Variant path reads its
 `typed_value` subtree, omitting `metadata` and its path-local residual `value`
-when every row group in the file proves the residual is all-null (and reading
+when file evidence proves the residual is all-null for every selected span (and reading
 `metadata` and `value` otherwise); a List element path reads those leaves of
 every element. Sibling leaves are not decoded. A query
 that uses the whole column, or a path a file did not shred, reads the whole
 root, with the same result.
 
 Hot objects and published files read through one per-file read plan built on
-the `DataFusion` fork's nested projection, decoder filter, and statistics
-pruning, so leader, follower, interactive, and analytical scans cannot drift.
+Vortex nested projection, predicate evaluation and statistics pruning, so leader, follower, interactive, and analytical scans cannot drift.
 Struct access stays exact `get_field` and Variant access stays semantic
 `variant_get`. A literal comparison, `IN`, or null test on such a path filters
-while decoding. It skips row groups or pages only when a Variant path's
+while decoding. It skips spans only when a Variant path's
 residual is all-null and its type matches, or a Struct field's statistics are
 complete; otherwise the predicate is evaluated on the decoded values.
-Unshredded against shredded Variant reads are DataFusion's behavior, timed by
-DataFusion's `parquet_variant_query` benchmark.
 
 ### Distributed analytical execution
 
@@ -1612,8 +1662,8 @@ root, never an independently sized pool: the view refuses growth past that
 query's own ceiling, and the root's single tracked spill-fair pool, bounded by
 the shared Bifrost memory cap that Scribe, Forge, and in-flight transport also
 charge, arbitrates what all live queries hold together. No role holds a fixed
-share or a precharge. An Oracle-serving node's Parquet footer cache and
-Parquet byte-range cache have byte ceilings, `metadata_cache_bytes` and
+share or a precharge. An Oracle-serving node's Vortex metadata cache and
+warehouse byte-range cache have byte ceilings, `metadata_cache_bytes` and
 `data_cache_bytes`, not reservations: each cached entry is charged to the
 Oracle memory root at its retained size while anyone holds it, so an empty
 cache withholds nothing, and an evicted footer or range a scan still holds
@@ -1703,10 +1753,9 @@ partition per started `WYRD_BIFROST_ORACLE_PARTITION_SCAN_BYTES` (24 MiB by
 default), at least one. Scanned bytes are measured by one owner,
 `scan_sizing::ScanSizer`, on every tier: the query's projected columns in the
 units its filters cannot rule out by their recorded bounds, counted in decoded
-bytes. A Parquet unit is a row group of a published file, hot file, or staged
-run, counted by its uncompressed column chunks from the footer the node already
-caches (planning reads no footer, so a file whose footer is not cached counts
-its size on disk); a memtable unit is an append
+bytes. A Vortex unit is a prunable span of a published file, hot file, or staged
+run, counted by its recorded uncompressed column sizes (a file whose
+footer cannot be read counts its size on disk); a memtable unit is an append
 batch, counted by each column's Arrow data, recorded once at append so sizing
 adds stored numbers. Oracle sizes published and hot
 files; each Scribe reports its memtable batches and staged runs for the same
@@ -1714,7 +1763,7 @@ columns and filters, and its follower sizes its memtable leaf from the batches
 it actually keeps. Neither the grant nor the pinned file count changes it.
 Where the rule cannot apply (a filter conjunct that does not plan, a footer
 not read, a batch column without a recorded size) sizing counts it in
-`bifrost_scan_sizing_fallback_total{reason}`; Oracle counts the row groups it
+`bifrost_scan_sizing_fallback_total{reason}`; Oracle counts the scan units it
 sized in `oracle_query_row_groups_sized_total`, read beside
 `oracle_query_row_groups_scanned_total`, and the query capacity benchmark
 flags a window where either diverges.
@@ -1734,10 +1783,8 @@ the physical plan.
 
 Pinned published and hot scan leaves honor that partition count. The pinned
 files are laid end to end and cut into equal contiguous byte ranges, one per
-partition; a row group belongs to the partition whose range holds its
-midpoint, which is the same rule Iceberg's reader applies to a split
-`FileScanTask`. One large file and many small files therefore both use every
-partition, and each row group is read exactly once.
+partition. The Vortex scan uses the assigned file ranges to cover each pinned
+row exactly once across all partitions.
 
 Operators and exchange consumers share that issued query ceiling without
 separate sublimits. Admission refuses before dispatch when checked graph counts
@@ -1971,15 +2018,15 @@ to: one row per authorized request rather than continuous high-rate ingest,
 date-range rather than recent-window queries, and retention measured in years
 rather than days.
 
-The seven verification tables — `bifrost.drift.observations`,
-`bifrost.verification.execution_inputs`, `bifrost.verification.execution_outputs`,
-`bifrost.verification.execution_events`, `bifrost.verification.evidence`,
-`bifrost.verification.approvals`, and `bifrost.verification.results` — also partition by UTC day on each table's
-time column — `created_at` for observations, `recorded_at` for execution
-inputs and evidence, `occurred_at` for execution events, `decided_at` for
-approvals, and `ended_at` for
-execution outputs and results —
-never by Verifier, subject, binding, or tenant ID. A Drift schedule window does
+Partition `bifrost.drift.observations` by UTC day on `created_at`,
+`bifrost.verification.evidence` on `recorded_at`, and
+`bifrost.verification.approvals` on `decided_at`. Both verification
+`execution_history` and `executions` use UTC day on immutable `admission_at`.
+Freeze it before input staging and carry it across activation and takeover.
+Use reservation time for inputless dispositions. Keep actual ingest time
+separate. Cluster history within tenant by execution and sequence, discovery
+by admission and execution. Finish-only scans cannot assume admission pruning.
+Never partition by Verifier, subject, binding or tenant ID. A Drift schedule window does
 not determine partition size. `bifrost.storage.objects` partitions by UTC day
 on `recorded_at`.
 
@@ -2152,7 +2199,7 @@ Attempt output paths are table-bound and identify the selected output table
 version:
 
 ```text
-{table}/data/forge/{table_version}/{attempt_uuidv7}-{writer_ordinal:05}-{writer_uuidv7}.parquet
+{table}/data/forge/{table_version}/{attempt_uuidv7}-{writer_ordinal:05}-{writer_uuidv7}.vortex
 ```
 
 The version segment is the canonical decimal table version, not a second
@@ -2394,7 +2441,7 @@ across a restart; durable batch, file, and task rows answer that question.
   `forge`. A file with no Variant bytes records nothing. A rising share means layouts are missing keys. Forge
   reads each output footer once after the rewrite and logs, never fails on, a
   footer it cannot read. Recovery-stage runs are not measured.
-- **Storage.** Parquet footers are cached in `DataFusion`'s node-wide metadata
+- **Storage.** Vortex file metadata is cached in the node-wide metadata
   cache and warehouse byte ranges in the node's byte-range cache, each charged
   in whole to the Oracle memory root at composition.
   `bifrost_footer_cache_{hits,misses}_total` and
@@ -2445,13 +2492,13 @@ batch as a counted loss.
 
 The surface includes:
 
-- table creation/registration and describe under `/v1/bifrost/tables`, returning
+- table creation/registration and describe under `/v1/tenants/{tenantKey}/bifrost/tables`, returning
   resolved schema/layout, immutable table identity and `table_version`. Describe
   classifies columns: `user_fields` are the table's own, `correlation_fields`
   the writer's `subject_card_uid`/`run_id` inputs, and `envelope_fields` all
   eight managed columns in stored order, so a reader groups the envelope from
   the answer rather than a client-side list;
-- authorized `PATCH /v1/bifrost/tables/{namespace}/{name}` with
+- authorized `PATCH /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}` with
   `expected_table_version`, optional partial layout, nullable custom-column
   additions and stable-ID custom renames. Validate the complete result; omitted
   lists preserve values and supplied lists replace them. Supplied lists name
@@ -2463,9 +2510,25 @@ The surface includes:
 - `AppendReceipt { batch_id, accepted_rows, durability }`, where `durability`
   is the closed `AppendDurability::Acknowledged` value; the synchronous append
   response never reports staged, published, promoted, or rewritten state;
-- terminal-safe query streaming at `POST /v1/query`, with ordered typed bind
+- synchronous streaming bulk load at
+  `POST /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/bulk-load`
+  (`Content-Type: application/vnd.apache.arrow.stream`, required UUID
+  `Idempotency-Key` / `bulk_op_id`, optional `expected_table_version` query
+  parameter), returning
+  `BulkLoadReceipt { bulk_op_id, snapshot_id, table_version, rows_loaded, files_written, bytes_written }`
+  after one atomic Iceberg `fast_append()` commit and `NOTIFY bifrost_cut`.
+  Bulk loads enforce `BifrostRecord` write permission, system-table refusal,
+  nonblocking outbox audit, idle-read timeouts, per-frame decompressed size
+  caps, bounded queues with `MemoryPool` pre-reservation, and concurrency and
+  open-partition writer caps, projected through `wyrd_client::Bifrost::bulk_load`;
+- terminal-safe query streaming at `POST /v1/tenants/{tenantKey}/query`, with ordered typed bind
   values (`params`) for the `$1..$n` placeholders in its SQL;
-- canonical SQL observation reads through the ordinary Bifrost query contract;
+- canonical SQL observation reads through the ordinary Bifrost query contract.
+  Typed Rust [console projections](wyrd-design.md#console-reads) use the same
+  authorization, admission, Oracle planning, pruning and cancellation. Apply
+  recorded-parent visibility before expressions, ranking, counts and paging.
+  Full user SQL stays in Workbench and authored dashboard panels in the UI.
+  Preserve headless SQL. PostgreSQL holds coordination and metadata only.
 - gRPC ingestion through `wyrd.v1.BifrostIngestService`;
 - gRPC query projection through `wyrd.v1.BifrostQueryService`;
 - the `wyrd.bifrost` Python projection and matching TypeScript SDK;
@@ -2492,10 +2555,8 @@ the namespace does not create another storage or authorization model.
 
 Permissions are scoped through `BifrostTable`, `BifrostRecord`, and
 `BifrostQuery`. Generic writes cannot target reserved or system-managed tables;
-`bifrost.gateway.calls`, the six verification tables
-(`bifrost.verification.results`, `bifrost.verification.execution_inputs`,
-`bifrost.verification.execution_outputs`,
-`bifrost.verification.execution_events`,
+`bifrost.gateway.calls`, the four verification tables
+(`bifrost.verification.executions`, `bifrost.verification.execution_history`,
 `bifrost.verification.evidence`, and `bifrost.verification.approvals`), the `bifrost.storage.objects`
 inventory, the `bifrost.metrics.series` index, which Scribe derives from
 admitted points, and `bifrost.rum.events`, which only the server's RUM ingest
@@ -2510,8 +2571,8 @@ tenant's batch may hold rows of many callers: the call's pair for gateway
 capture, the caller's pair for a `verify` result and its inputs, the submitting
 caller's pair for `submit` inputs, and the execution's accepted subject with
 the tenant `System` principal as actor for a queued result. A `submit`
-creates its queued `wyrd.verifier_executions` row only after Scribe
-acknowledges its `execution_inputs` batch, through the existing batched
+creates its queued `wyrd.verification_queue` row only after Scribe
+acknowledges the input in `execution_history`, through the existing batched
 request outbox, and `submit` answers only after that row commits; staged
 inputs not yet acknowledged are lost on abrupt process death, and that
 submission is then never acknowledged. The row stores no input
@@ -2538,7 +2599,7 @@ multipart completion records once, a bulk delete records only the members the
 backend confirmed, and a replay keeps its confirmed-effect `recorded_at`. Rows
 are keyed by `storage_path` and bound to a Card through `subject_card_uid`
 and `relative_path`; a Card deletion also stages one Card-wide deletion row
-that dominates every completion of that Card, earlier or later. A Card file's intake row carries the principals of
+that hides every completion of that Card from Card lookups. It never closes a physical billing interval. A Card file's intake row carries the principals of
 the user who declared the Card and started its upload, whichever path
 completes it (the completion request or Card activation), so a second
 completion is the same row and Scribe absorbs it as a replay; the completing
@@ -2586,7 +2647,7 @@ checks do no catalog or permission SQL and never re-expand roles or groups.
 
 A `bifrost_query:read` grant carries All, schema `{ catalog, schema }`, or exact
 `{ catalog, schema, table_uid }` scope. Ordinary user tables and unattributed
-telemetry retain this table boundary. `POST /v1/query` initially admits on coarse
+telemetry retain this table boundary. `POST /v1/tenants/{tenantKey}/query` initially admits on coarse
 operation capability; Oracle resolves all source identities in the pinned cut
 before provider registration, physical planning, charging, read-audit acceptance,
 peer dispatch or source IO. Every source in a mixed query needs applicable
@@ -2595,8 +2656,8 @@ source authority; one uncovered source refuses the query with
 of managed verification data additionally use the retained parent boundary;
 a table grant alone never unlocks another Card's managed rows.
 
-Managed verification records in execution_inputs, execution_outputs,
-execution_events, results, evidence and approvals retain a trusted exact/family
+Managed verification records in execution_history, executions, evidence
+and approvals retain a trusted exact/family
 authorization parent from acceptance. Ordinary verification uses its subject;
 subjectless direct verification uses the Verifier; PR work and its members use
 the Repository. Server-owned capture/writers retain this identity through normal
@@ -2606,7 +2667,7 @@ never replace owning workload_uid, subject, Verifier or principal/actor identity
 
 Oracle installs managed-row visibility at the source boundary before user
 expressions, aggregates, counts, search or pagination. Apply it identically to
-memtables, Parquet, joins, views, subqueries, live fragments and peer execution.
+memtables, Vortex, joins, views, subqueries, live fragments and peer execution.
 Family grants cover retained history; exact grants follow only their validated
 UID. Unknown/unprovable parents are hidden, including from admin reads, rather
 than guessed. Fixed internal statements returning caller-visible data preserve

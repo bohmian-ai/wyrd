@@ -9,12 +9,9 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use wyrd_client::WyrdClient;
-use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::cards::{CardSelector, Cards};
 use wyrd_client::config::ClientConfig;
-use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
-use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::ListCardsRequest;
@@ -158,23 +155,11 @@ fn json_response(status: u16, body: Value) -> Response {
 
 /// Build a bearer-authenticated [`WyrdClient`] pointed at `base_url` without network IO.
 fn client(base_url: impl Into<String>) -> WyrdClient {
-    let base_url = base_url.into();
     let mut config = ClientConfig::default();
-    config.http.base_url.clone_from(&base_url);
-    let auth = AuthMiddleware::new(
-        &config,
-        ResolvedCredential::BearerToken(SecretString::from("test-bearer")),
-    )
-    .expect("auth builds");
-    let transport = HttpTransport::new(
-        &HttpConfig {
-            base_url,
-            ..HttpConfig::default()
-        },
-        Arc::clone(&auth),
-    )
-    .expect("transport builds");
-    WyrdClient::from_parts(auth, transport, config.grpc)
+    config.http.base_url = base_url.into();
+    config.tenant = Some("acme".to_owned());
+    config.credential = Some(SecretString::from("test-bearer"));
+    WyrdClient::with_config(config).expect("client builds")
 }
 
 /// A fixed valid Card UID for request-shape assertions.
@@ -190,7 +175,7 @@ fn uid() -> CardUid {
 /// # Panics
 /// Panics when the local server, the handle, or the typed
 /// list fails, or when the page is not empty, the request is not a bodyless
-/// `GET /v1/cards`, or its query parameters differ from the filters.
+/// `GET /v1/tenants/acme/cards`, or its query parameters differ from the filters.
 #[tokio::test]
 async fn list_uses_typed_query_parameters_and_an_empty_get_body() {
     let server = TestServer::start(vec![json_response(
@@ -228,7 +213,7 @@ async fn list_uses_typed_query_parameters_and_an_empty_get_body() {
         .expect("the listing carries its filters as a query string");
     let mut parameters = query.split('&').collect::<Vec<_>>();
     parameters.sort_unstable();
-    assert_eq!(path, "/v1/cards");
+    assert_eq!(path, "/v1/tenants/acme/cards");
     assert_eq!(
         parameters,
         [
@@ -271,7 +256,7 @@ async fn uid_delete_uses_kind_qualified_path_and_preserves_idempotence() {
     assert_eq!(requests[0].method, "DELETE");
     assert_eq!(
         requests[0].target,
-        "/v1/cards/by-uid/Prompt/01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00"
+        "/v1/tenants/acme/cards/by-uid/Prompt/01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00"
     );
     assert!(requests[0].body.is_empty());
 }
@@ -311,7 +296,7 @@ async fn server_problem_code_and_status_survive_registry_boundary() {
     assert_eq!(requests[0].method, "GET");
     assert_eq!(
         requests[0].target,
-        "/v1/cards/by-uid/Prompt/01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00"
+        "/v1/tenants/acme/cards/by-uid/Prompt/01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00"
     );
 }
 

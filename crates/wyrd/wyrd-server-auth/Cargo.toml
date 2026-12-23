@@ -1,0 +1,67 @@
+[package]
+name = "wyrd-server-auth"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "Server-side authentication, authorization, tenant resource policies, and operator credential operations."
+
+[features]
+test-support = [
+    "wyrd-server-outbox/test-support",
+    "wyrd-server-bifrost/test-support",
+    "wyrd-sql/test-support",
+]
+
+[dependencies]
+arc-swap = { workspace = true }
+bifrost-oracle = { workspace = true }
+chrono = { workspace = true }
+http = { workspace = true }
+ipnet = { workspace = true }
+jsonwebtoken = { workspace = true }
+lru = { workspace = true }
+metrics = { workspace = true }
+secrecy = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+vala-sql = { workspace = true }
+wyrd-auth = { workspace = true }
+wyrd-auth-issue = { workspace = true }
+wyrd-auth-verify = { workspace = true }
+wyrd-kms = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-server-bifrost = { workspace = true }
+wyrd-server-foundation = { workspace = true }
+wyrd-server-outbox = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-sql = { workspace = true }
+wyrd-telemetry = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+bifrost-oracle = { workspace = true, features = ["test-support", "cloud"] }
+workspace-hack.workspace = true
+wyrd-client = { workspace = true, features = ["internal", "test-support"] }
+wyrd-dev-fixtures = { workspace = true, features = ["pg", "tracing"] }
+wyrd-server-bifrost = { workspace = true, features = ["test-support", "cloud"] }
+wyrd-server-outbox = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
+wyrd-sql = { workspace = true, features = ["test-support"] }
+wyrd-storage = { workspace = true, features = ["cloud", "emulator"] }
+wyrd-telemetry = { workspace = true, features = ["test-support"] }
+wyrd-tonic = { workspace = true, features = ["client", "server"] }
+
+[lints]
+workspace = true

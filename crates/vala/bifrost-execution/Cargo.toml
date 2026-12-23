@@ -1,0 +1,79 @@
+[package]
+name = "bifrost-execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Bifrost physical execution tier: Vortex scans, fused operators, the grouped engine, and the per-attempt execution binding Oracle resolves before dispatch."
+
+[features]
+default = []
+test-support = [
+    "bifrost-storage/test-support",
+    "dep:parquet-variant-compute",
+    "dep:tempfile",
+    "dep:url",
+    "dep:wyrd-queue",
+    "dep:wyrd-types",
+]
+
+[dependencies]
+bifrost-storage = { workspace = true }
+wyrd-queue = { workspace = true, optional = true }
+wyrd-spec = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-telemetry = { workspace = true }
+wyrd-types = { workspace = true, optional = true }
+
+arrow = { workspace = true, features = ["pool"] }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+blake3 = { workspace = true }
+bytes = "1"
+chrono = { workspace = true }
+datafusion = { workspace = true, features = ["variant"] }
+datafusion-datasource = { workspace = true }
+datafusion-distributed = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+iceberg = { workspace = true }
+memchr = { workspace = true }
+metrics = { workspace = true }
+num-traits = { workspace = true }
+object_store = { workspace = true }
+parquet = { workspace = true, features = ["async"] }
+parquet-variant-compute = { workspace = true, optional = true }
+rayon = { workspace = true }
+serde_json = { workspace = true }
+simdutf8 = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true, optional = true }
+vortex = { workspace = true }
+vortex-datafusion = { workspace = true }
+vortex-onpair = { workspace = true }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+bifrost-storage = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["time"] }
+tempfile = { workspace = true }
+url = { workspace = true }
+datafusion-proto = { workspace = true }
+wyrd-bench = { workspace = true }
+wyrd-storage = { workspace = true }
+wyrd-types = { workspace = true }
+wyrd-queue = { workspace = true }
+parquet-variant-compute = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+
+[lints]
+workspace = true

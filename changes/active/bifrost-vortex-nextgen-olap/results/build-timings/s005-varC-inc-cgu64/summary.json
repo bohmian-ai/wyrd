@@ -1,0 +1,806 @@
+{
+  "label": "s005-varC-inc-cgu64",
+  "layout": "unsplit",
+  "packages": [
+    "vala-bifrost-redux"
+  ],
+  "git_head": "0233e98206a0ac5387a02f77e049616b45f0d818",
+  "git_dirty_paths": 48,
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0\nLLVM version: 23.1.1",
+  "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+  "nextest": "cargo-nextest 0.9.143 (60fa45f63 2026-08-04)",
+  "linker": "rust-lld: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145) (compatible with GNU linkers)",
+  "host": {
+    "os": "Linux-7.1.5-76070105-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+    "logical_cpus": 32,
+    "ram_bytes": 98742128640
+  },
+  "target_dir": "/home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-vortex/target",
+  "feature_graph_sha256": "21a7ad160f3a7709799b4e85787d013202460dd4f89f525506f6650b67cef2ae",
+  "release_feature_graph_sha256": "bb363e6f88c9636c98988077e5f4fac051506e1549ec7589914ad21da4fb6fd1",
+  "release_env": {
+    "RUSTFLAGS": "-C force-frame-pointers=yes -C target-cpu=x86-64-v3",
+    "CARGO_PROFILE_RELEASE_DEBUG": "line-tables-only",
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "64",
+    "CARGO_PROFILE_RELEASE_INCREMENTAL": "true",
+    "CARGO_PROFILE_RELEASE_LTO": "false"
+  },
+  "samples_per_class": 5,
+  "warmups_per_class": 1,
+  "classes": [
+    {
+      "class": "release_bench_rebuild_engine",
+      "command": "mise run bench:build:release",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/oracle/engine/key.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn siphash24_128(k0: u64, k1: u64, bytes: &[u8]) -> [u64; 2] {",
+      "pre_edit_sha256": "d52c0aab74b5f2ea643053b1a6cb2a8d5c0adfcf944b3e7ca29c23adcf85e4a0",
+      "focused_test": null,
+      "warmup_s": 639.631,
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 52.381,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 1.0,
+              "duration": 41.25,
+              "end": 42.25,
+              "rmeta_time": 8.23,
+              "overlap_with_server_lib": 12.31
+            },
+            "wyrd_server_lib": {
+              "start": 9.25,
+              "duration": 12.31,
+              "end": 21.56,
+              "rmeta_time": 9.93
+            },
+            "wyrd_server_bin": {
+              "start": 42.26,
+              "duration": 10.0,
+              "end": 52.26,
+              "rmeta_time": null,
+              "gap_after_server_lib": 20.7
+            }
+          }
+        },
+        {
+          "sample": 2,
+          "seconds": 49.903,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.52,
+              "duration": 40.42,
+              "end": 40.94,
+              "rmeta_time": 7.65,
+              "overlap_with_server_lib": 16.22
+            },
+            "wyrd_server_lib": {
+              "start": 8.19,
+              "duration": 16.22,
+              "end": 24.41,
+              "rmeta_time": 10.2
+            },
+            "wyrd_server_bin": {
+              "start": 40.94,
+              "duration": 8.81,
+              "end": 49.75,
+              "rmeta_time": null,
+              "gap_after_server_lib": 16.53
+            }
+          }
+        },
+        {
+          "sample": 3,
+          "seconds": 50.177,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.49,
+              "duration": 40.31,
+              "end": 40.8,
+              "rmeta_time": 7.45,
+              "overlap_with_server_lib": 16.39
+            },
+            "wyrd_server_lib": {
+              "start": 7.96,
+              "duration": 16.39,
+              "end": 24.35,
+              "rmeta_time": 10.08
+            },
+            "wyrd_server_bin": {
+              "start": 40.81,
+              "duration": 9.22,
+              "end": 50.03,
+              "rmeta_time": null,
+              "gap_after_server_lib": 16.46
+            }
+          }
+        },
+        {
+          "sample": 4,
+          "seconds": 48.801,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.48,
+              "duration": 39.58,
+              "end": 40.06,
+              "rmeta_time": 7.44,
+              "overlap_with_server_lib": 15.76
+            },
+            "wyrd_server_lib": {
+              "start": 7.95,
+              "duration": 15.76,
+              "end": 23.71,
+              "rmeta_time": 9.75
+            },
+            "wyrd_server_bin": {
+              "start": 40.06,
+              "duration": 8.61,
+              "end": 48.67,
+              "rmeta_time": null,
+              "gap_after_server_lib": 16.35
+            }
+          }
+        },
+        {
+          "sample": 5,
+          "seconds": 50.111,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.97,
+              "duration": 39.41,
+              "end": 40.38,
+              "rmeta_time": 7.4,
+              "overlap_with_server_lib": 15.13
+            },
+            "wyrd_server_lib": {
+              "start": 8.39,
+              "duration": 15.13,
+              "end": 23.52,
+              "rmeta_time": 9.78
+            },
+            "wyrd_server_bin": {
+              "start": 40.39,
+              "duration": 9.6,
+              "end": 49.99,
+              "rmeta_time": null,
+              "gap_after_server_lib": 16.87
+            }
+          }
+        }
+      ],
+      "timing_html": "timings/release_bench_rebuild_engine.html",
+      "median_s": 50.111,
+      "min_s": 48.801,
+      "max_s": 52.381,
+      "recompiled_union": [
+        "vala-bifrost-redux",
+        "wyrd-server"
+      ],
+      "unit_medians": {
+        "vala_bifrost_redux": {
+          "start": 0.52,
+          "duration": 40.31,
+          "rmeta_time": 7.45,
+          "overlap_with_server_lib": 15.76
+        },
+        "wyrd_server_bin": {
+          "start": 40.81,
+          "duration": 9.22,
+          "gap_after_server_lib": 16.53
+        },
+        "wyrd_server_lib": {
+          "start": 8.19,
+          "duration": 15.76,
+          "rmeta_time": 9.93
+        }
+      }
+    },
+    {
+      "class": "release_bench_rebuild_scan",
+      "command": "mise run bench:build:release",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/oracle/vortex_scan/derived_dict.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn derived_alloc_err(e: std::collections::TryReserveError) -> DataFusionError {",
+      "pre_edit_sha256": "e041bd6d82a186e3ec3be754c5b75d1610545162640aaac097b9053c18f47911",
+      "focused_test": null,
+      "warmup_s": 60.191,
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 44.05,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.51,
+              "duration": 35.06,
+              "end": 35.57,
+              "rmeta_time": 6.26,
+              "overlap_with_server_lib": 10.09
+            },
+            "wyrd_server_lib": {
+              "start": 6.81,
+              "duration": 10.09,
+              "end": 16.9,
+              "rmeta_time": 8.42
+            },
+            "wyrd_server_bin": {
+              "start": 35.57,
+              "duration": 8.33,
+              "end": 43.9,
+              "rmeta_time": null,
+              "gap_after_server_lib": 18.67
+            }
+          }
+        },
+        {
+          "sample": 2,
+          "seconds": 45.968,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.51,
+              "duration": 37.0,
+              "end": 37.51,
+              "rmeta_time": 7.55,
+              "overlap_with_server_lib": 13.68
+            },
+            "wyrd_server_lib": {
+              "start": 8.1,
+              "duration": 13.68,
+              "end": 21.78,
+              "rmeta_time": 8.67
+            },
+            "wyrd_server_bin": {
+              "start": 37.51,
+              "duration": 8.33,
+              "end": 45.84,
+              "rmeta_time": null,
+              "gap_after_server_lib": 15.73
+            }
+          }
+        },
+        {
+          "sample": 3,
+          "seconds": 45.452,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.57,
+              "duration": 36.11,
+              "end": 36.68,
+              "rmeta_time": 7.5,
+              "overlap_with_server_lib": 13.76
+            },
+            "wyrd_server_lib": {
+              "start": 8.08,
+              "duration": 13.76,
+              "end": 21.84,
+              "rmeta_time": 9.9
+            },
+            "wyrd_server_bin": {
+              "start": 36.68,
+              "duration": 8.64,
+              "end": 45.32,
+              "rmeta_time": null,
+              "gap_after_server_lib": 14.84
+            }
+          }
+        },
+        {
+          "sample": 4,
+          "seconds": 52.326,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 1.01,
+              "duration": 38.26,
+              "end": 39.27,
+              "rmeta_time": 7.53,
+              "overlap_with_server_lib": 11.65
+            },
+            "wyrd_server_lib": {
+              "start": 8.57,
+              "duration": 11.65,
+              "end": 20.22,
+              "rmeta_time": 9.9
+            },
+            "wyrd_server_bin": {
+              "start": 39.27,
+              "duration": 12.92,
+              "end": 52.19,
+              "rmeta_time": null,
+              "gap_after_server_lib": 19.05
+            }
+          }
+        },
+        {
+          "sample": 5,
+          "seconds": 45.055,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.48,
+              "duration": 35.67,
+              "end": 36.15,
+              "rmeta_time": 7.5,
+              "overlap_with_server_lib": 11.56
+            },
+            "wyrd_server_lib": {
+              "start": 8.0,
+              "duration": 11.56,
+              "end": 19.56,
+              "rmeta_time": 9.86
+            },
+            "wyrd_server_bin": {
+              "start": 36.15,
+              "duration": 8.79,
+              "end": 44.94,
+              "rmeta_time": null,
+              "gap_after_server_lib": 16.59
+            }
+          }
+        }
+      ],
+      "timing_html": "timings/release_bench_rebuild_scan.html",
+      "median_s": 45.452,
+      "min_s": 44.05,
+      "max_s": 52.326,
+      "recompiled_union": [
+        "vala-bifrost-redux",
+        "wyrd-server"
+      ],
+      "unit_medians": {
+        "vala_bifrost_redux": {
+          "start": 0.51,
+          "duration": 36.11,
+          "rmeta_time": 7.5,
+          "overlap_with_server_lib": 11.65
+        },
+        "wyrd_server_bin": {
+          "start": 36.68,
+          "duration": 8.64,
+          "gap_after_server_lib": 16.59
+        },
+        "wyrd_server_lib": {
+          "start": 8.08,
+          "duration": 11.65,
+          "rmeta_time": 9.86
+        }
+      }
+    },
+    {
+      "class": "release_bench_rebuild_fused",
+      "command": "mise run bench:build:release",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/oracle/fused/top_k.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn push_arena_slice(arena: &mut Vec<u8>, bytes: &[u8]) -> DataFusionResult<u64> {",
+      "pre_edit_sha256": "010251170954fb4bf67af95ba6f2ad9dd4c9ccc66938d9189c368eeeeb021a39",
+      "focused_test": null,
+      "warmup_s": 52.209,
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 47.148,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 1.01,
+              "duration": 37.23,
+              "end": 38.24,
+              "rmeta_time": 7.58,
+              "overlap_with_server_lib": 11.68
+            },
+            "wyrd_server_lib": {
+              "start": 8.61,
+              "duration": 11.68,
+              "end": 20.29,
+              "rmeta_time": 9.48
+            },
+            "wyrd_server_bin": {
+              "start": 38.24,
+              "duration": 8.79,
+              "end": 47.03,
+              "rmeta_time": null,
+              "gap_after_server_lib": 17.95
+            }
+          }
+        },
+        {
+          "sample": 2,
+          "seconds": 46.006,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.51,
+              "duration": 37.26,
+              "end": 37.77,
+              "rmeta_time": 7.11,
+              "overlap_with_server_lib": 12.52
+            },
+            "wyrd_server_lib": {
+              "start": 7.65,
+              "duration": 12.52,
+              "end": 20.17,
+              "rmeta_time": 8.3
+            },
+            "wyrd_server_bin": {
+              "start": 37.77,
+              "duration": 8.1,
+              "end": 45.87,
+              "rmeta_time": null,
+              "gap_after_server_lib": 17.6
+            }
+          }
+        },
+        {
+          "sample": 3,
+          "seconds": 49.126,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.76,
+              "duration": 37.82,
+              "end": 38.58,
+              "rmeta_time": 6.45,
+              "overlap_with_server_lib": 9.91
+            },
+            "wyrd_server_lib": {
+              "start": 7.24,
+              "duration": 9.91,
+              "end": 17.15,
+              "rmeta_time": 8.16
+            },
+            "wyrd_server_bin": {
+              "start": 38.58,
+              "duration": 10.43,
+              "end": 49.01,
+              "rmeta_time": null,
+              "gap_after_server_lib": 21.43
+            }
+          }
+        },
+        {
+          "sample": 4,
+          "seconds": 43.154,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.35,
+              "duration": 35.84,
+              "end": 36.19,
+              "rmeta_time": 6.23,
+              "overlap_with_server_lib": 10.02
+            },
+            "wyrd_server_lib": {
+              "start": 6.62,
+              "duration": 10.02,
+              "end": 16.64,
+              "rmeta_time": 8.23
+            },
+            "wyrd_server_bin": {
+              "start": 36.2,
+              "duration": 6.82,
+              "end": 43.02,
+              "rmeta_time": null,
+              "gap_after_server_lib": 19.56
+            }
+          }
+        },
+        {
+          "sample": 5,
+          "seconds": 43.639,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.96,
+              "duration": 35.99,
+              "end": 36.95,
+              "rmeta_time": 6.32,
+              "overlap_with_server_lib": 12.53
+            },
+            "wyrd_server_lib": {
+              "start": 7.32,
+              "duration": 12.53,
+              "end": 19.85,
+              "rmeta_time": 8.03
+            },
+            "wyrd_server_bin": {
+              "start": 36.95,
+              "duration": 6.57,
+              "end": 43.52,
+              "rmeta_time": null,
+              "gap_after_server_lib": 17.1
+            }
+          }
+        }
+      ],
+      "timing_html": "timings/release_bench_rebuild_fused.html",
+      "median_s": 46.006,
+      "min_s": 43.154,
+      "max_s": 49.126,
+      "recompiled_union": [
+        "vala-bifrost-redux",
+        "wyrd-server"
+      ],
+      "unit_medians": {
+        "vala_bifrost_redux": {
+          "start": 0.76,
+          "duration": 37.23,
+          "rmeta_time": 6.45,
+          "overlap_with_server_lib": 11.68
+        },
+        "wyrd_server_bin": {
+          "start": 37.77,
+          "duration": 8.1,
+          "gap_after_server_lib": 17.95
+        },
+        "wyrd_server_lib": {
+          "start": 7.32,
+          "duration": 11.68,
+          "rmeta_time": 8.23
+        }
+      }
+    },
+    {
+      "class": "release_bench_rebuild_non_inline",
+      "command": "mise run bench:build:release",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/oracle/engine/probe.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn is_count_rep_layout(desc: &RecordDesc) -> bool {",
+      "pre_edit_sha256": "81800d1ebb41872698580b1f3ccd2744632602ba7d7a559aacf1d40f348c7765",
+      "focused_test": null,
+      "warmup_s": 54.415,
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 43.003,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.61,
+              "duration": 34.94,
+              "end": 35.55,
+              "rmeta_time": 6.68,
+              "overlap_with_server_lib": 10.26
+            },
+            "wyrd_server_lib": {
+              "start": 7.33,
+              "duration": 10.26,
+              "end": 17.59,
+              "rmeta_time": 8.63
+            },
+            "wyrd_server_bin": {
+              "start": 35.55,
+              "duration": 7.34,
+              "end": 42.89,
+              "rmeta_time": null,
+              "gap_after_server_lib": 17.96
+            }
+          }
+        },
+        {
+          "sample": 2,
+          "seconds": 42.286,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.34,
+              "duration": 34.8,
+              "end": 35.14,
+              "rmeta_time": 6.15,
+              "overlap_with_server_lib": 11.89
+            },
+            "wyrd_server_lib": {
+              "start": 6.53,
+              "duration": 11.89,
+              "end": 18.42,
+              "rmeta_time": 8.5
+            },
+            "wyrd_server_bin": {
+              "start": 35.14,
+              "duration": 7.03,
+              "end": 42.17,
+              "rmeta_time": null,
+              "gap_after_server_lib": 16.72
+            }
+          }
+        },
+        {
+          "sample": 3,
+          "seconds": 41.85,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.96,
+              "duration": 34.04,
+              "end": 35.0,
+              "rmeta_time": 6.13,
+              "overlap_with_server_lib": 10.15
+            },
+            "wyrd_server_lib": {
+              "start": 7.13,
+              "duration": 10.15,
+              "end": 17.28,
+              "rmeta_time": 8.34
+            },
+            "wyrd_server_bin": {
+              "start": 35.0,
+              "duration": 6.73,
+              "end": 41.73,
+              "rmeta_time": null,
+              "gap_after_server_lib": 17.72
+            }
+          }
+        },
+        {
+          "sample": 4,
+          "seconds": 42.816,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.36,
+              "duration": 34.78,
+              "end": 35.14,
+              "rmeta_time": 6.16,
+              "overlap_with_server_lib": 14.33
+            },
+            "wyrd_server_lib": {
+              "start": 6.56,
+              "duration": 14.33,
+              "end": 20.89,
+              "rmeta_time": 8.59
+            },
+            "wyrd_server_bin": {
+              "start": 35.13,
+              "duration": 7.56,
+              "end": 42.69,
+              "rmeta_time": null,
+              "gap_after_server_lib": 14.24
+            }
+          }
+        },
+        {
+          "sample": 5,
+          "seconds": 41.907,
+          "recompiled": [
+            "vala-bifrost-redux",
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true,
+          "units": {
+            "vala_bifrost_redux": {
+              "start": 0.5,
+              "duration": 34.35,
+              "end": 34.85,
+              "rmeta_time": 6.21,
+              "overlap_with_server_lib": 14.44
+            },
+            "wyrd_server_lib": {
+              "start": 6.75,
+              "duration": 14.44,
+              "end": 21.19,
+              "rmeta_time": 8.44
+            },
+            "wyrd_server_bin": {
+              "start": 34.85,
+              "duration": 6.93,
+              "end": 41.78,
+              "rmeta_time": null,
+              "gap_after_server_lib": 13.66
+            }
+          }
+        }
+      ],
+      "timing_html": "timings/release_bench_rebuild_non_inline.html",
+      "median_s": 42.286,
+      "min_s": 41.85,
+      "max_s": 43.003,
+      "recompiled_union": [
+        "vala-bifrost-redux",
+        "wyrd-server"
+      ],
+      "unit_medians": {
+        "vala_bifrost_redux": {
+          "start": 0.5,
+          "duration": 34.78,
+          "rmeta_time": 6.16,
+          "overlap_with_server_lib": 11.89
+        },
+        "wyrd_server_bin": {
+          "start": 35.13,
+          "duration": 7.03,
+          "gap_after_server_lib": 16.72
+        },
+        "wyrd_server_lib": {
+          "start": 6.75,
+          "duration": 11.89,
+          "rmeta_time": 8.5
+        }
+      }
+    }
+  ]
+}

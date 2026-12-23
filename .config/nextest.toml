@@ -47,7 +47,7 @@ slow-timeout = { period = "300s", terminate-after = 3 }
 fail-fast = false
 
 [[profile.default.overrides]]
-filter = 'package(vala-bifrost-redux) and binary(integration)'
+filter = 'package(bifrost-oracle) and binary(integration)'
 test-group = 'postgres-fixtures'
 
 # The router smoke module's Forge readiness matrix boots one WyrdTestServer per
@@ -55,13 +55,13 @@ test-group = 'postgres-fixtures'
 # quarantine state that a shared server could not isolate. It carries the same
 # per-fixture connection cost, so it takes the same ceiling.
 [[profile.default.overrides]]
-filter = 'package(wyrd-server) and binary(integration) and test(/^pg_router_smoke::/)'
+filter = 'package(wyrd-testing) and binary(server_transport) and test(/^pg_router_smoke::/)'
 test-group = 'postgres-fixtures'
 
 # The platform administration journeys also boot one WyrdTestServer per test;
 # unbounded default-profile parallelism exhausts Postgres connections at boot.
 [[profile.default.overrides]]
-filter = 'package(wyrd-server) and binary(integration) and test(/^platform_admin_e2e::/)'
+filter = 'package(wyrd-testing) and binary(server_platform) and test(/^platform_admin_e2e::/)'
 test-group = 'postgres-fixtures'
 
 [[profile.default.overrides]]
@@ -98,7 +98,7 @@ test-group = 'release-server-ports'
 max-threads = 8
 
 [[profile.default.overrides]]
-filter = '((package(wyrd-server) | package(wyrd-sql) | package(vala-sql)) and binary(integration) and test(/^pg_/)) or test(/pg_[a-z_]*tests::/)'
+filter = '((package(wyrd-testing) and (binary(server_transport) | binary(server_platform) | binary(server_verification) | binary(server_registry)) and test(/^pg_/)) | ((package(wyrd-sql) | package(vala-sql)) and binary(integration) and test(/^pg_/))) or test(/pg_[a-z_]*tests::/)'
 test-group = 'pg-servers'
 
 [profile.journey]
@@ -139,14 +139,11 @@ threads-required = 'num-test-threads'
 filter = 'package(wyrd-testing) and binary(oracle) and test(/^analytical_lifecycle::/)'
 threads-required = 3
 
-# Every Bifrost peer cluster gives its pods the canonical public, gRPC, and
-# peer ports on distinct loopback addresses starting at 127.0.0.2, as a real
-# deployment does. Two clusters alive together therefore bind the same sockets
-# and the second fails with `Address already in use`. One cluster at a time
-# keeps pod-like addressing without sharing sockets between tests.
-[test-groups.peer-clusters]
-max-threads = 1
-
+# Each analytical-activation, peer-network, and mcp oracle journey boots a
+# multi-server peer cluster on ephemeral loopback ports (no shared sockets),
+# holding roughly two journeys' worth of Postgres connections. Reserving two
+# slots lets up to three clusters run concurrently inside the 6-slot journey
+# pool without oversubscribing Postgres max_connections.
 [[profile.journey.overrides]]
 filter = 'package(wyrd-testing) and binary(oracle) and test(/^(analytical_activation|peer_network|mcp)::/)'
-test-group = 'peer-clusters'
+threads-required = 2

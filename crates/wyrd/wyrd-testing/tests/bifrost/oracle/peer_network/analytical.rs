@@ -1,5 +1,5 @@
 use wyrd_client::WyrdClient;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 
 use super::support::PeerJourneyError;
@@ -1614,7 +1614,7 @@ async fn prove_window_blocked_scribe_stop() -> Result<(), PeerJourneyError> {
 
     let mut last = (
         0,
-        vala_bifrost_redux::scribe::tail_rpc::live_batches_produced_for_test(),
+        bifrost_oracle::scribe::tail_rpc::live_batches_produced_for_test(),
     );
     let mut blocked = false;
     for _ in 0..LIVE_RELEASE_POLLS {
@@ -1622,7 +1622,7 @@ async fn prove_window_blocked_scribe_stop() -> Result<(), PeerJourneyError> {
         let (producers, _) = cluster.live_scribe_holds(SCRIBE)?;
         let now = (
             producers,
-            vala_bifrost_redux::scribe::tail_rpc::live_batches_produced_for_test(),
+            bifrost_oracle::scribe::tail_rpc::live_batches_produced_for_test(),
         );
         if producers == 1 && now.1 > 0 && now == last {
             blocked = true;
@@ -1639,7 +1639,7 @@ async fn prove_window_blocked_scribe_stop() -> Result<(), PeerJourneyError> {
     }
 
     cluster.stop(SCRIBE).await?;
-    let producers = vala_bifrost_redux::scribe::tail_rpc::open_live_producers_for_test();
+    let producers = bifrost_oracle::scribe::tail_rpc::open_live_producers_for_test();
     if producers != 0 {
         return Err(format!("{case}: the stopped Scribe still holds {producers} producers").into());
     }

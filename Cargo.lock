@@ -905,6 +905,7 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
+ "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -999,6 +1000,287 @@ name = "better_io"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef0a3155e943e341e557863e69a708999c94ede624e37865c8e2a91b94efa78f"
+
+[[package]]
+name = "bifrost-execution"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "arrow-buffer",
+ "arrow-schema",
+ "async-stream",
+ "async-trait",
+ "bifrost-storage",
+ "blake3",
+ "bohmian-parquet-variant-compute",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "datafusion-datasource",
+ "datafusion-distributed",
+ "datafusion-proto",
+ "futures-util",
+ "hex",
+ "iceberg",
+ "memchr",
+ "metrics",
+ "num-traits",
+ "object_store",
+ "parquet",
+ "rayon",
+ "serde_json",
+ "simdutf8",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "vortex",
+ "vortex-datafusion",
+ "vortex-onpair",
+ "workspace-hack",
+ "wyrd-bench",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-spec",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-types",
+]
+
+[[package]]
+name = "bifrost-forge"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "bifrost-storage",
+ "blake3",
+ "bohmian-parquet-variant-compute",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures-util",
+ "hex",
+ "iceberg",
+ "iceberg-compaction-core",
+ "metrics",
+ "num-traits",
+ "object_store",
+ "parquet",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "typetag",
+ "uuid",
+ "vala-sql",
+ "vortex",
+ "workspace-hack",
+ "wyrd-bench",
+ "wyrd-runtime",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "bifrost-ingest"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "async-stream",
+ "async-trait",
+ "bifrost-storage",
+ "blake3",
+ "bohmian-parquet-variant-compute",
+ "bytes",
+ "chrono",
+ "crc32c",
+ "datafusion",
+ "futures-util",
+ "hex",
+ "iceberg",
+ "metrics",
+ "num-traits",
+ "object_store",
+ "parquet",
+ "rand 0.8.7",
+ "rayon",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "ulid",
+ "uuid",
+ "vala-sql",
+ "vortex",
+ "workspace-hack",
+ "wyrd-bench",
+ "wyrd-benchmark",
+ "wyrd-dev-fixtures",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-spec",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "bifrost-oracle"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "arrow-buffer",
+ "arrow-schema",
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "bifrost-execution",
+ "bifrost-forge",
+ "bifrost-ingest",
+ "bifrost-storage",
+ "blake3",
+ "bohmian-parquet-variant-compute",
+ "bytes",
+ "chrono",
+ "crc32c",
+ "datafusion",
+ "datafusion-datasource",
+ "datafusion-distributed",
+ "datafusion-proto",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body",
+ "iceberg",
+ "iceberg-compaction-core",
+ "iceberg-datafusion",
+ "lru",
+ "metrics",
+ "mini-moka",
+ "num-traits",
+ "object_store",
+ "parquet",
+ "pin-project",
+ "prost",
+ "rand 0.8.7",
+ "rayon",
+ "rcgen",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "typetag",
+ "ulid",
+ "url",
+ "uuid",
+ "vala-sql",
+ "vortex",
+ "vortex-datafusion",
+ "vortex-onpair",
+ "workspace-hack",
+ "wyrd-auth-verify",
+ "wyrd-bench",
+ "wyrd-benchmark",
+ "wyrd-dev-fixtures",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "bifrost-storage"
+version = "0.4.2"
+dependencies = [
+ "arc-swap",
+ "arrow",
+ "arrow-schema",
+ "async-channel",
+ "async-trait",
+ "blake3",
+ "bohmian-parquet-variant",
+ "bohmian-parquet-variant-compute",
+ "bohmian-parquet-variant-json",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "datafusion-proto",
+ "futures-util",
+ "hex",
+ "iceberg",
+ "iceberg-catalog-sql",
+ "iceberg-datafusion",
+ "lru",
+ "metrics",
+ "mini-moka",
+ "num-traits",
+ "object_store",
+ "parquet",
+ "prost",
+ "rand 0.8.7",
+ "rustix",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "twox-hash",
+ "typetag",
+ "uuid",
+ "vala-sql",
+ "vortex",
+ "vortex-datafusion",
+ "vortex-onpair",
+ "workspace-hack",
+ "wyrd-bench",
+ "wyrd-benchmark",
+ "wyrd-dev-fixtures",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-tonic",
+ "wyrd-types",
+]
 
 [[package]]
 name = "bigdecimal"
@@ -2396,7 +2678,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "datafusion"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2449,7 +2731,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2473,7 +2755,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2496,7 +2778,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2523,7 +2805,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "futures",
  "log",
@@ -2533,7 +2815,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-compression",
@@ -2570,7 +2852,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2594,7 +2876,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2617,7 +2899,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2640,7 +2922,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2709,12 +2991,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 
 [[package]]
 name = "datafusion-execution"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2739,7 +3021,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2764,7 +3046,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2775,7 +3057,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2807,7 +3089,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -2829,7 +3111,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2840,7 +3122,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -2864,7 +3146,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2881,7 +3163,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-variant"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "bohmian-parquet-variant",
@@ -2895,7 +3177,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2911,7 +3193,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2920,7 +3202,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2930,7 +3212,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "chrono",
@@ -2949,7 +3231,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2974,7 +3256,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2988,7 +3270,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "chrono",
@@ -3006,7 +3288,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3026,7 +3308,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -3065,7 +3347,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -3091,7 +3373,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3101,7 +3383,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -3111,7 +3393,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3126,7 +3408,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -3141,7 +3423,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
+source = "git+https://github.com/bohmian-ai/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -4712,11 +4994,12 @@ dependencies = [
 [[package]]
 name = "iceberg-compaction-core"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/iceberg-compaction?rev=f432ad42409fc7a39c211349ee91d941278a5ffc#f432ad42409fc7a39c211349ee91d941278a5ffc"
+source = "git+https://github.com/bohmian-ai/iceberg-compaction?rev=c7618aed522f31c1d7552eaa57c28ead0f96e4eb#c7618aed522f31c1d7552eaa57c28ead0f96e4eb"
 dependencies = [
  "async-stream",
  "async-trait",
  "backon",
+ "bytes",
  "ctor 0.2.9",
  "datafusion",
  "derive_builder",
@@ -5941,6 +6224,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin 0.9.8",
+ "version_check",
+]
+
+[[package]]
 name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6252,7 +6552,7 @@ version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.21.7",
  "chrono",
  "getrandom 0.2.17",
  "http",
@@ -7301,7 +7601,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -7322,7 +7622,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.118",
@@ -10430,85 +10730,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vala-bifrost-redux"
-version = "0.4.2"
-dependencies = [
- "arc-swap",
- "arrow",
- "arrow-schema",
- "async-channel",
- "async-stream",
- "async-trait",
- "base64 0.22.1",
- "blake3",
- "bohmian-parquet-variant",
- "bohmian-parquet-variant-compute",
- "bohmian-parquet-variant-json",
- "bytes",
- "chrono",
- "crc32c",
- "datafusion",
- "datafusion-datasource",
- "datafusion-distributed",
- "datafusion-proto",
- "futures-util",
- "hex",
- "http",
- "http-body",
- "iceberg",
- "iceberg-catalog-sql",
- "iceberg-compaction-core",
- "iceberg-datafusion",
- "lru",
- "metrics",
- "mini-moka",
- "num-traits",
- "object_store",
- "parquet",
- "pin-project",
- "prost",
- "rand 0.8.7",
- "rayon",
- "rcgen",
- "rustix",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "sysinfo",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tower",
- "tracing",
- "twox-hash",
- "typetag",
- "ulid",
- "url",
- "uuid",
- "vala-bifrost-redux",
- "vala-sql",
- "vortex",
- "vortex-datafusion",
- "vortex-onpair",
- "workspace-hack",
- "wyrd-auth-verify",
- "wyrd-bench",
- "wyrd-benchmark",
- "wyrd-dev-fixtures",
- "wyrd-queue",
- "wyrd-runtime",
- "wyrd-spec",
- "wyrd-sql",
- "wyrd-storage",
- "wyrd-telemetry",
- "wyrd-tonic",
- "wyrd-types",
-]
-
-[[package]]
 name = "vala-drift"
 version = "0.4.2"
 dependencies = [
@@ -10530,8 +10751,8 @@ name = "vala-ingest"
 version = "0.4.2"
 dependencies = [
  "arrow",
+ "bifrost-oracle",
  "bytes",
- "vala-bifrost-redux",
  "workspace-hack",
  "wyrd-tonic",
 ]
@@ -10639,7 +10860,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vortex"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "vortex-alp",
  "vortex-array",
@@ -10677,7 +10898,7 @@ dependencies = [
 [[package]]
 name = "vortex-alp"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "alp",
  "fearless_simd 1.3.0",
@@ -10697,7 +10918,7 @@ dependencies = [
 [[package]]
 name = "vortex-array"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arc-swap",
  "arcref",
@@ -10739,7 +10960,7 @@ dependencies = [
 [[package]]
 name = "vortex-array-macros"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10749,7 +10970,7 @@ dependencies = [
 [[package]]
 name = "vortex-arrow"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -10775,7 +10996,7 @@ dependencies = [
 [[package]]
 name = "vortex-btrblocks"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
@@ -10806,7 +11027,7 @@ dependencies = [
 [[package]]
 name = "vortex-buffer"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "allocator-api2",
  "arrow-buffer",
@@ -10823,7 +11044,7 @@ dependencies = [
 [[package]]
 name = "vortex-bytebool"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -10837,7 +11058,7 @@ dependencies = [
 [[package]]
 name = "vortex-compressor"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "num-traits",
  "parking_lot 0.12.5",
@@ -10855,7 +11076,7 @@ dependencies = [
 [[package]]
 name = "vortex-compute"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "vortex-buffer",
 ]
@@ -10863,7 +11084,7 @@ dependencies = [
 [[package]]
 name = "vortex-datafusion"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -10898,7 +11119,7 @@ dependencies = [
 [[package]]
 name = "vortex-datetime-parts"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "num-traits",
  "prost",
@@ -10914,7 +11135,7 @@ dependencies = [
 [[package]]
 name = "vortex-decimal-byte-parts"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "num-traits",
  "prost",
@@ -10931,7 +11152,7 @@ dependencies = [
 [[package]]
 name = "vortex-edition"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "parking_lot 0.12.5",
  "vortex-error",
@@ -10941,7 +11162,7 @@ dependencies = [
 [[package]]
 name = "vortex-elias-fano"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "num-traits",
  "prost",
@@ -10954,7 +11175,7 @@ dependencies = [
 [[package]]
 name = "vortex-error"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arrow-schema",
  "flatbuffers",
@@ -10967,7 +11188,7 @@ dependencies = [
 [[package]]
 name = "vortex-expr"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
@@ -10983,7 +11204,7 @@ dependencies = [
 [[package]]
 name = "vortex-fastlanes"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "fastlanes",
  "fearless_simd 1.3.0",
@@ -11002,7 +11223,7 @@ dependencies = [
 [[package]]
 name = "vortex-file"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -11052,7 +11273,7 @@ dependencies = [
 [[package]]
 name = "vortex-fsst"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "fsst-rs",
  "num-traits",
@@ -11069,7 +11290,7 @@ dependencies = [
 [[package]]
 name = "vortex-functions"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arrow-buffer",
  "itertools 0.14.0",
@@ -11095,7 +11316,7 @@ dependencies = [
 [[package]]
 name = "vortex-io"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "async-channel",
  "async-executor",
@@ -11124,7 +11345,7 @@ dependencies = [
 [[package]]
 name = "vortex-ipc"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "bytes",
  "flatbuffers",
@@ -11140,7 +11361,7 @@ dependencies = [
 [[package]]
 name = "vortex-json"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -11158,7 +11379,7 @@ dependencies = [
 [[package]]
 name = "vortex-layout"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arcref",
  "arrow-array",
@@ -11200,12 +11421,13 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-utils",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "vortex-mask"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "itertools 0.14.0",
  "vortex-buffer",
@@ -11215,7 +11437,7 @@ dependencies = [
 [[package]]
 name = "vortex-metrics"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "parking_lot 0.12.5",
  "sketches-ddsketch 0.4.2",
@@ -11224,7 +11446,7 @@ dependencies = [
 [[package]]
 name = "vortex-onpair"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "fastlanes",
  "num-traits",
@@ -11243,7 +11465,7 @@ dependencies = [
 [[package]]
 name = "vortex-parquet-variant"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -11265,8 +11487,9 @@ dependencies = [
 [[package]]
 name = "vortex-pco"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
+ "parking_lot 0.12.5",
  "pco",
  "prost",
  "vortex-array",
@@ -11279,7 +11502,7 @@ dependencies = [
 [[package]]
 name = "vortex-scan"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -11307,7 +11530,7 @@ dependencies = [
 [[package]]
 name = "vortex-sequence"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "num-traits",
  "prost",
@@ -11325,7 +11548,7 @@ dependencies = [
 [[package]]
 name = "vortex-session"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arc-swap",
  "lasso",
@@ -11337,7 +11560,7 @@ dependencies = [
 [[package]]
 name = "vortex-sparse"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -11353,7 +11576,7 @@ dependencies = [
 [[package]]
 name = "vortex-utils"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "dashmap 6.2.1",
  "hashbrown 0.17.1",
@@ -11362,7 +11585,7 @@ dependencies = [
 [[package]]
 name = "vortex-uuid"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -11377,7 +11600,7 @@ dependencies = [
 [[package]]
 name = "vortex-zigzag"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -11392,7 +11615,7 @@ dependencies = [
 [[package]]
 name = "vortex-zstd"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/vortex?rev=6c672e995584d7d82a4549f92cee40529ae99827#6c672e995584d7d82a4549f92cee40529ae99827"
+source = "git+https://github.com/bohmian-ai/vortex?rev=19f4039b5f3599f3a63d680145ea8fc34fc471fe#19f4039b5f3599f3a63d680145ea8fc34fc471fe"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -11895,6 +12118,7 @@ dependencies = [
  "arrayvec",
  "arrow",
  "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-data",
  "arrow-ipc",
@@ -11904,7 +12128,6 @@ dependencies = [
  "aws-lc-sys",
  "axum",
  "axum-core",
- "base64 0.22.1",
  "base64 0.23.1",
  "bigdecimal",
  "bit-set",
@@ -11914,7 +12137,6 @@ dependencies = [
  "brotli 8.0.4",
  "brotli-decompressor 5.0.3",
  "bytemuck",
- "byteorder",
  "bytes",
  "cc",
  "chrono",
@@ -11943,7 +12165,6 @@ dependencies = [
  "datafusion-physical-plan",
  "digest 0.10.7",
  "digest 0.11.3",
- "either",
  "errno",
  "fastrand",
  "flatbuffers",
@@ -12032,7 +12253,6 @@ dependencies = [
  "serde_core",
  "serde_json",
  "sha2 0.10.9",
- "sha2 0.11.0",
  "signature",
  "simd-adler32",
  "simdutf8",
@@ -12041,9 +12261,6 @@ dependencies = [
  "smallvec",
  "socket2",
  "spin 0.9.8",
- "sqlx",
- "sqlx-core",
- "sqlx-postgres",
  "stable_deref_trait",
  "strum",
  "subtle",
@@ -12052,7 +12269,6 @@ dependencies = [
  "sync_wrapper",
  "sysinfo",
  "temp-env",
- "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-rustls",
@@ -12197,6 +12413,7 @@ dependencies = [
  "uuid",
  "workspace-hack",
  "wyrd-auth-verify",
+ "wyrd-dev-fixtures",
  "wyrd-runtime",
  "wyrd-semver",
  "wyrd-spec",
@@ -12247,6 +12464,7 @@ dependencies = [
  "wiremock",
  "workspace-hack",
  "wyrd-auth-oidc",
+ "wyrd-dev-fixtures",
  "wyrd-runtime",
  "wyrd-semver",
  "wyrd-spec",
@@ -12304,6 +12522,7 @@ dependencies = [
  "hdrhistogram",
  "hex",
  "http",
+ "iceberg",
  "metrics",
  "metrics-exporter-prometheus",
  "num-traits",
@@ -12328,6 +12547,7 @@ dependencies = [
  "workspace-hack",
  "wyrd-benchmark",
  "wyrd-client",
+ "wyrd-dev-fixtures",
  "wyrd-queue",
  "wyrd-spec",
  "wyrd-tls",
@@ -12404,6 +12624,8 @@ dependencies = [
  "wyrd-runtime",
  "wyrd-semver",
  "wyrd-server",
+ "wyrd-server-outbox",
+ "wyrd-server-registry",
  "wyrd-spec",
  "wyrd-storage",
  "wyrd-testing",
@@ -12454,11 +12676,11 @@ dependencies = [
  "tracing-subscriber",
  "urlencoding",
  "uuid",
- "vala-bifrost-redux",
  "wiremock",
  "workspace-hack",
  "wyrd-benchmark",
  "wyrd-cards",
+ "wyrd-dev-fixtures",
  "wyrd-loader",
  "wyrd-queue",
  "wyrd-runtime",
@@ -12466,7 +12688,6 @@ dependencies = [
  "wyrd-skald-prompt",
  "wyrd-skald-spec",
  "wyrd-spec",
- "wyrd-testing",
  "wyrd-tls",
  "wyrd-tonic",
  "wyrd-types",
@@ -12509,20 +12730,36 @@ dependencies = [
 name = "wyrd-dev-fixtures"
 version = "0.4.2"
 dependencies = [
+ "async-stream",
+ "async-trait",
  "aws-lc-rs",
+ "axum",
  "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "object_store",
+ "rcgen",
+ "reqwest 0.13.4",
  "secrecy",
+ "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "vala-sql",
+ "wiremock",
  "workspace-hack",
+ "wyrd-benchmark",
+ "wyrd-kms",
  "wyrd-runtime",
  "wyrd-spec",
  "wyrd-sql",
+ "wyrd-tls",
 ]
 
 [[package]]
@@ -12666,6 +12903,7 @@ dependencies = [
  "arrow",
  "axum",
  "base64 0.22.1",
+ "bifrost-oracle",
  "chrono",
  "futures-util",
  "http",
@@ -12680,12 +12918,14 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
- "vala-bifrost-redux",
  "wiremock",
  "workspace-hack",
  "wyrd-client",
  "wyrd-runtime",
  "wyrd-server",
+ "wyrd-server-mcp",
+ "wyrd-server-outbox",
+ "wyrd-server-verification",
  "wyrd-spec",
  "wyrd-sql",
  "wyrd-telemetry",
@@ -12764,6 +13004,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "pyo3",
+ "pyo3-build-config",
  "secrecy",
  "serde",
  "serde_json",
@@ -12816,6 +13057,7 @@ name = "wyrd-sdk-ts-testing"
 version = "0.4.2"
 dependencies = [
  "arrow",
+ "bifrost-oracle",
  "chrono",
  "napi",
  "napi-build",
@@ -12824,7 +13066,6 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
- "vala-bifrost-redux",
  "wyrd-auth-verify",
  "wyrd-cli",
  "wyrd-client",
@@ -12852,78 +13093,52 @@ version = "0.4.2"
 dependencies = [
  "arc-swap",
  "arrow",
- "async-stream",
  "async-trait",
  "axum",
- "base64 0.22.1",
- "blake3",
- "bohmian-code-review-pipeline",
+ "bifrost-oracle",
  "bytes",
  "chrono",
  "clap",
- "crc32c",
- "datafusion",
- "flate2",
  "futures-util",
- "glob",
  "hex",
  "http-body",
  "http-body-util",
- "iceberg",
- "insta",
+ "hyper",
+ "hyper-util",
  "ipnet",
- "jsonschema",
  "jsonwebtoken",
  "libmimalloc-sys",
- "lru",
  "metrics",
  "metrics-exporter-prometheus",
  "mimalloc",
- "monty-pool",
- "monty-proto",
- "monty-types",
  "nix",
- "num-traits",
- "oauth2",
- "object_store",
  "opentelemetry",
- "rand 0.9.5",
- "regex",
+ "rcgen",
  "reqwest 0.13.4",
  "rmcp",
  "rustix",
- "schemars 1.2.1",
+ "rustls",
  "secrecy",
  "serde",
- "serde_jcs",
  "serde_json",
- "sha1 0.10.7",
  "sha2 0.10.9",
  "shellexpand",
  "sqlx",
- "subtle",
- "tar",
  "temp-env",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "tower",
  "tower-http",
  "tracing",
- "tracing-subscriber",
- "unicase",
- "unicode-normalization",
  "url",
  "utoipa",
  "utoipa-axum",
  "uuid",
- "vala-bifrost-redux",
- "vala-drift",
  "vala-sql",
- "vala-verify",
  "wiremock",
  "workspace-hack",
  "wyrd-auth",
@@ -12932,31 +13147,606 @@ dependencies = [
  "wyrd-auth-verify",
  "wyrd-benchmark",
  "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-kms",
+ "wyrd-loader",
+ "wyrd-runtime",
+ "wyrd-server-analytics",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-gateway",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-mcp",
+ "wyrd-server-otlp-codec",
+ "wyrd-server-outbox",
+ "wyrd-server-platform",
+ "wyrd-server-registry",
+ "wyrd-server-verification",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tls",
+ "wyrd-tonic",
+ "wyrd-utils",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "wyrd-server-analytics"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body-util",
+ "jsonwebtoken",
+ "metrics",
+ "rmcp",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "vala-sql",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-verify",
+ "wyrd-benchmark",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-gateway",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-semver",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "wyrd-server-auth"
+version = "0.4.2"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "chrono",
+ "http",
+ "ipnet",
+ "jsonwebtoken",
+ "lru",
+ "metrics",
+ "secrecy",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "vala-sql",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-issue",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-kms",
+ "wyrd-runtime",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "zeroize",
+]
+
+[[package]]
+name = "wyrd-server-bifrost"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "bifrost-oracle",
+ "chrono",
+ "clap",
+ "datafusion",
+ "futures-util",
+ "iceberg",
+ "metrics",
+ "num-traits",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+ "workspace-hack",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-server-foundation",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "wyrd-server-foundation"
+version = "0.4.2"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+ "vala-sql",
+ "vala-verify",
+ "workspace-hack",
+ "wyrd-auth-oidc",
+ "wyrd-kms",
+ "wyrd-spec",
+ "wyrd-sql",
+]
+
+[[package]]
+name = "wyrd-server-gateway"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http",
+ "jsonwebtoken",
+ "lru",
+ "metrics",
+ "reqwest 0.13.4",
+ "secrecy",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "wiremock",
+ "workspace-hack",
+ "wyrd-auth-verify",
+ "wyrd-benchmark",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-gateway",
+ "wyrd-kms",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-skald-providers",
+ "wyrd-skald-spec",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-github"
+version = "0.4.2"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bohmian-code-review-pipeline",
+ "chrono",
+ "futures-util",
+ "hex",
+ "jsonwebtoken",
+ "reqwest 0.13.4",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "vala-verify",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-oidc",
+ "wyrd-client",
  "wyrd-crypt",
+ "wyrd-runtime",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-http"
+version = "0.4.2"
+dependencies = [
+ "axum",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "jsonwebtoken",
+ "metrics",
+ "rmcp",
+ "schemars 1.2.1",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-issue",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-runtime",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-spec",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-mcp"
+version = "0.4.2"
+dependencies = [
+ "axum",
+ "bifrost-oracle",
+ "rmcp",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "workspace-hack",
+ "wyrd-client",
+ "wyrd-runtime",
+ "wyrd-server-analytics",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-gateway",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-platform",
+ "wyrd-server-registry",
+ "wyrd-server-verification",
+ "wyrd-skald-tool",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-otlp-codec"
+version = "0.4.2"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "workspace-hack",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-outbox"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hex",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "workspace-hack",
+ "wyrd-benchmark",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-server-foundation",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-platform"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http",
+ "iceberg",
+ "jsonwebtoken",
+ "metrics",
+ "reqwest 0.13.4",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "vala-sql",
+ "wiremock",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-issue",
+ "wyrd-auth-oidc",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-gateway",
+ "wyrd-kms",
+ "wyrd-runtime",
+ "wyrd-semver",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-gateway",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "zeroize",
+]
+
+[[package]]
+name = "wyrd-server-registry"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures-util",
+ "hex",
+ "http",
+ "metrics",
+ "rmcp",
+ "schemars 1.2.1",
+ "secrecy",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "workspace-hack",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-semver",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-skald-spec",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "wyrd-server-verification"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "flate2",
+ "futures-util",
+ "glob",
+ "hex",
+ "http",
+ "jsonschema",
+ "jsonwebtoken",
+ "lru",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "monty-pool",
+ "monty-proto",
+ "monty-types",
+ "regex",
+ "reqwest 0.13.4",
+ "rmcp",
+ "rustix",
+ "secrecy",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "unicase",
+ "unicode-normalization",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "vala-drift",
+ "vala-verify",
+ "wiremock",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-oidc",
+ "wyrd-auth-verify",
+ "wyrd-benchmark",
+ "wyrd-client",
  "wyrd-dev-fixtures",
  "wyrd-extract",
  "wyrd-gateway",
  "wyrd-kms",
- "wyrd-loader",
  "wyrd-queue",
  "wyrd-runtime",
  "wyrd-semver",
+ "wyrd-server-analytics",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-gateway",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-server-registry",
  "wyrd-skald-agent",
  "wyrd-skald-prompt",
  "wyrd-skald-providers",
- "wyrd-skald-runtime",
  "wyrd-skald-spec",
  "wyrd-skald-tool",
  "wyrd-spec",
  "wyrd-sql",
  "wyrd-storage",
  "wyrd-telemetry",
- "wyrd-testing",
- "wyrd-tls",
  "wyrd-tonic",
- "wyrd-types",
- "wyrd-utils",
- "zeroize",
  "zip",
 ]
 
@@ -13193,7 +13983,6 @@ dependencies = [
  "wyrd-runtime",
  "wyrd-spec",
  "wyrd-sql",
- "wyrd-testing",
  "wyrd-tls",
  "wyrd-utils",
 ]
@@ -13203,6 +13992,7 @@ name = "wyrd-telemetry"
 version = "0.4.2"
 dependencies = [
  "http",
+ "log",
  "metrics",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -13223,11 +14013,16 @@ dependencies = [
 name = "wyrd-testing"
 version = "0.4.2"
 dependencies = [
+ "arc-swap",
  "arrow",
+ "arrow-schema",
  "async-stream",
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bifrost-oracle",
+ "blake3",
+ "bohmian-code-review-pipeline",
  "bohmian-parquet-variant-compute",
  "bytes",
  "chrono",
@@ -13243,10 +14038,14 @@ dependencies = [
  "http-body",
  "http-body-util",
  "iceberg",
+ "jsonschema",
  "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
+ "monty-pool",
+ "monty-types",
  "num-traits",
+ "oauth2",
  "object_store",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -13254,15 +14053,20 @@ dependencies = [
  "parquet",
  "rand 0.9.5",
  "rcgen",
+ "regex",
  "reqwest 0.13.4",
  "rmcp",
+ "schemars 1.2.1",
  "secrecy",
  "serde",
  "serde_jcs",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "sqlx",
  "sysinfo",
+ "tar",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -13273,7 +14077,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "vala-bifrost-redux",
  "vala-sql",
  "vala-verify",
  "wiremock",
@@ -13287,13 +14090,32 @@ dependencies = [
  "wyrd-client",
  "wyrd-crypt",
  "wyrd-dev-fixtures",
+ "wyrd-extract",
  "wyrd-gateway",
  "wyrd-kms",
+ "wyrd-loader",
  "wyrd-queue",
  "wyrd-runtime",
  "wyrd-semver",
  "wyrd-server",
+ "wyrd-server-analytics",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-gateway",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-mcp",
+ "wyrd-server-outbox",
+ "wyrd-server-platform",
+ "wyrd-server-registry",
+ "wyrd-server-verification",
+ "wyrd-skald-agent",
+ "wyrd-skald-prompt",
  "wyrd-skald-providers",
+ "wyrd-skald-runtime",
+ "wyrd-skald-spec",
+ "wyrd-skald-tool",
  "wyrd-spec",
  "wyrd-sql",
  "wyrd-storage",
@@ -13301,6 +14123,7 @@ dependencies = [
  "wyrd-tls",
  "wyrd-tonic",
  "wyrd-types",
+ "zip",
 ]
 
 [[package]]

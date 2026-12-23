@@ -8,7 +8,7 @@ use crate::cards::error::RegistryEngineError;
 /// Submit the flat card-declaration request with a stable idempotency key.
 ///
 /// This helper lives in `submit` because it owns only the authenticated
-/// `POST /v1/cards` transport call. The declaration saga calls it after local
+/// `POST /v1/tenants/{tenantKey}/cards` transport call. The declaration saga calls it after local
 /// preparation and before any artifact upload; `WyrdClient` owns transport and
 /// error mapping while the server owns durable lifecycle state.
 ///

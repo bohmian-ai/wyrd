@@ -84,7 +84,7 @@ jobs:
 
       - name: Run the family lanes under the recorder
         env:
-          RUST_LOG: info,vala_bifrost_redux::oracle=debug,wyrd_server::http::router=debug
+          RUST_LOG: info,bifrost_oracle::oracle=debug,wyrd_server::http::router=debug
           DIAG_OUT_DIR: ${{ github.workspace }}/.dev/ci-memory-diagnosis/runs/families
         run: mise run ci:diagnose-build -- mise run gate:rust:families
 

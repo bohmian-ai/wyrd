@@ -1,0 +1,23 @@
+.aParts:has(.bindings){display:flex;flex-direction:column}
+.aParts #part3[open]:has(.bindings){order:-1}
+.agentPage #part3:has(.bindings) .aContent{padding:0}
+.bindBar,.bindHead,.bindLine{padding-inline:var(--pad)}
+.bindBar{height:51px;display:flex;gap:12px;align-items:center;position:sticky;top:0;background:var(--bg);z-index:3}
+.bindBar select{height:33px;background:var(--bg);font:inherit;color:inherit;border:1px solid var(--edge);border-radius:6px;padding-inline:9px}
+.bindBar>span{font-size:12px;color:var(--muted);white-space:nowrap}
+.bindHead,.bindLine{display:grid;grid-template-columns:32% 15% 32% 21%;min-height:36px;border-bottom:1px solid var(--edge);width:100%;text-align:left;gap:0;align-items:center;border-radius:0}
+.bindHead{background:var(--sub);border-top:1px solid var(--edge);font-size:12px;color:var(--muted);font-weight:500;position:sticky;top:51px;z-index:2}
+.bindHead span:first-child{padding-left:22px}
+.bindLine>span,.bRef{display:flex;align-items:center;gap:7px}
+.bindLine>span:first-child{font-weight:500}.bindLine>span:first-child svg{color:var(--muted)}
+.bindLine svg{color:var(--accent);flex:none}
+.bindLine:hover,.bindLine[aria-expanded=true]{background:var(--soft)}
+.bindLine[aria-expanded=true]>span:first-child{color:var(--accent)}
+.bindLine>span:last-child,.bRef code{color:var(--muted);font-size:12px}
+.bindDetail{display:grid;grid-template-columns:1fr 1fr 1fr;padding:16px var(--pad) 16px calc(var(--pad) + 22px);background:var(--sub);border-bottom:1px solid var(--edge)}
+.bindDetail strong{display:block;font-size:12px;color:var(--muted);font-weight:500;margin-bottom:6px}.bindDetail .bRef+.bRef{margin-top:4px}
+.bindEmpty{padding:24px;text-align:center}.bindEmpty button{color:var(--accent)}
+.restRefs p{display:flex;gap:8px}.restRefs summary{cursor:pointer;color:var(--accent)}
+@container(max-width:780px){.bindHead,.bindLine{grid-template-columns:46% 20% 34%;font-size:12px}.bindHead span:last-child,.bindLine>span:last-child{display:none}.bindLine .bRef code{display:none}.bindBar{gap:5px}.bindBar>span{display:none}.bindLine>span{overflow-wrap:anywhere;min-width:0}.bindDetail{grid-template-columns:1fr;gap:12px}}
+@container(max-width:540px){.bindLine,.bindHead{grid-template-columns:72% 28%}.bindLine>span:nth-child(3),.bindHead span:nth-child(3){display:none}.bindBar select{max-width:117px}.bindLine{min-height:41px}}
+@container(max-width:540px){.bindBar select{max-width:136px;padding-inline:6px;font-size:12px}.bindBar input{font-size:12px}.bindBar .findDashboard{padding-inline:7px}}

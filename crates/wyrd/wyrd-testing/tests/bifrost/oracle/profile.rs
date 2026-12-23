@@ -14,7 +14,7 @@ use std::time::Duration;
 use wyrd_client::Bifrost;
 use wyrd_client::bifrost::BifrostClientError;
 use wyrd_runtime::Permission;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass, QueryParam, QueryTerminalOutcome};
 use wyrd_spec::vala::query_profile::{
@@ -234,7 +234,7 @@ async fn prove_history_authority() -> Result<(), JourneyError> {
         .ok_or("server composed no Bifrost catalog")?
         .ensure_builtin(
             tenant,
-            vala_bifrost_redux::tables::builtin_table("traces", "spans")
+            bifrost_oracle::tables::builtin_table("traces", "spans")
                 .ok_or("no canonical bifrost.traces.spans definition")?,
             wyrd_spec::auth::Attribution::unresolved(),
         )

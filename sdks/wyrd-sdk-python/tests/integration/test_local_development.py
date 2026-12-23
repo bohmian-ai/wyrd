@@ -377,10 +377,10 @@ def wait_for_local_cli(
     """Assert readiness, or the first-setup offer's outcome, without exposing credentials.
 
     ``decline`` answers the offer, ``interrupt`` interrupts the CLI at it, and
-    ``exit`` terminates only the UI child while it is unanswered, after which
-    the CLI must settle its server too. ``restart`` requires readiness with no
-    offer. Every listener in ``binds`` is free once an interrupted or failed
-    CLI has exited.
+    ``exit`` terminates the owned server child while it is unanswered, after
+    which the CLI must exit cleanly and release its listener. ``restart``
+    requires readiness with no offer. Every listener in ``binds`` is free once
+    an interrupted or failed CLI has exited.
     """
     assert child.stdout is not None
     if not terminal:
@@ -418,10 +418,10 @@ def wait_for_local_cli(
                 elif terminal == "interrupt":
                     child.send_signal(signal.SIGINT)
                 else:
-                    ui = subprocess.check_output(
-                        ["pgrep", "-P", str(child.pid), "-f", "ui/build/index.js"], text=True
+                    server = subprocess.check_output(
+                        ["pgrep", "-P", str(child.pid), "-x", "wyrd-server"], text=True
                     )
-                    for pid in ui.split():
+                    for pid in server.split():
                         os.kill(int(pid), signal.SIGTERM)
             if not chunk:
                 assert terminal in ("interrupt", "exit") and asked
@@ -468,7 +468,7 @@ def local_deployment() -> Generator[tuple[Path, dict[str, str]]]:
     The database outlives every CLI and SDK process started for this
     deployment, so restarts reuse its database, configuration, and warehouse.
     The CLI migrates it and issues credentials; this fixture never does. The
-    release's ``ui/`` is the checkout's production UI build.
+    release binary embeds the compiled SPA directly.
     """
     root = Path(__file__).resolve().parents[4]
     version = subprocess.check_output(
@@ -484,9 +484,6 @@ def local_deployment() -> Generator[tuple[Path, dict[str, str]]]:
         config.mkdir(mode=0o700)
         release.mkdir(parents=True)
         shutil.copy2(root / "target/debug/wyrd-server", release / "wyrd-server")
-        ui = root / "crates/wyrd/wyrd-server/wyrd-ui"
-        assert (ui / "build/index.js").is_file(), "build the production UI through mise first"
-        (release / "ui").symlink_to(ui)
         (config / "server/current").symlink_to(Path("versions") / version)
         env = dict(os.environ)
         for name in (
@@ -510,7 +507,6 @@ def local_deployment() -> Generator[tuple[Path, dict[str, str]]]:
             WYRD_SERVER_BIND=local_listener(),
             WYRD_GRPC_BIND=local_listener(),
             WYRD_BIFROST_PEER_BIND_ADDR=local_listener(),
-            WYRD_UI_BIND=local_listener(),
             WYRD_METRICS_BIND="127.0.0.1:0",
             WYRD_LOCAL_DEV_CONFIG_HOME=str(config),
         )
@@ -553,9 +549,7 @@ def installed_local_cli(
             os.close(slave)
         try:
             try:
-                wait_for_local_cli(
-                    child, master, terminal, (env["WYRD_SERVER_BIND"], env["WYRD_UI_BIND"])
-                )
+                wait_for_local_cli(child, master, terminal, (env["WYRD_SERVER_BIND"],))
                 errors.seek(0)
                 failure = errors.read()
                 assert "wyrd_sk_" not in failure and "wyrd_global_" not in failure
@@ -715,7 +709,10 @@ class LosingProxy(BaseHTTPRequestHandler):
             payload = answer.read()
         finally:
             upstream.close()
-        if self.command == "POST" and target.path == "/v1/admin/gateway/provider-deployments":
+        if (
+            self.command == "POST"
+            and target.path == "/v1/tenants/acme/admin/gateway/provider-deployments"
+        ):
             self.close_connection = True
             return
         self.send_response(answer.status)

@@ -1,0 +1,70 @@
+.mScroll:has(.findingStudy){display:flex;flex-direction:column}
+.findingStudy,#reportF{display:flex;flex-direction:column;min-height:0;flex:1}
+.findingStudy{--pad:22px;--rule:1px solid var(--edge)}
+.findingStudy :is(.mName,.subtabs,.summaryF,.filtersF){flex:none}
+.findingStudy .mName{min-height:46px}
+.summaryF,.summaryF span,.filtersF,.segmentsF,.squareF,.fileF,.fMeta,.flatRow,.fTitle,.fileLabel,.srcLine,.rateLine,.rateLine button,.noteLine,.readerF h3,.pathF,.folderF{display:flex;align-items:center;gap:8px}
+.summaryF,.filtersF{padding:0 var(--pad);border-bottom:var(--rule);font-size:12px;color:var(--muted)}
+.summaryF{min-height:39px}
+.summaryF b{color:var(--fg);margin-right:5px}
+.summaryF span{white-space:nowrap}
+.summaryF svg{color:var(--good)}
+.filtersF{min-height:53px;gap:6px}
+.filtersF .mFind{margin-left:9px;width:260px}
+.segmentsF{gap:3px}
+.segmentsF button,.rateLine button{padding:6px 9px;font-size:12px;font-weight:500;border:1px solid transparent}
+.segmentsF button span{color:var(--muted);margin-left:3px}
+.segmentsF button.sel,.rateLine button.rated{color:var(--accent);background:var(--soft)}
+.counterF{white-space:nowrap;margin-right:6px}
+.squareF{height:28px;width:28px;border:var(--rule);justify-content:center}
+.fSpace{flex:1;min-height:0;display:grid;grid-template-columns:minmax(285px,29%) minmax(0,1fr)}
+.fSpace.a{display:flex}
+.fSpace.b{grid-template-columns:244px minmax(0,1fr)}
+.flatF,.byFileF,.fileTreeF,.navF,.fSpace.c>.readerF{overflow:auto;min-height:0;scrollbar-width:thin}
+.flatF{width:100%}
+.fileTreeF,.navF{border-right:var(--rule)}
+.findingStudy :is(.fileF,.resultF,.flatRow,.pathF,.folderF){width:100%;border-radius:0;text-align:left}
+.fileF,.resultF,.flatRow{border-bottom:var(--rule)}
+.fileF{height:38px;padding:0 13px;background:var(--sub);font-size:12px!important;font-weight:500;position:sticky;top:0;z-index:1}
+.fileF span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fileF small,.pathF small{font-size:11px;color:var(--muted)}
+.resultF{padding:11px 16px;display:block}
+.fText{display:block;font-weight:500;font-size:13px;margin-top:5px;line-height:1.35}
+.fMeta code,.flatRow code,.fTitle code,.levelF{color:var(--muted)}
+.fMeta code{font-size:11px}
+.findingStudy :is(.resultF,.flatRow,.pathF).sel{background:var(--soft);box-shadow:inset 3px 0 var(--accent);color:var(--accent)}
+.flatRow{min-height:41px;padding:7px var(--pad);gap:12px}
+.flatRow b{font-weight:500}
+.flatF .readerF,.byFileF .readerF{border-bottom:var(--rule)}
+.flatF .readerF{padding-inline:54px}
+.readerF{padding:20px 26px 25px;min-width:0}
+.readerF h2{font-size:19px;line-height:1.35;letter-spacing:-.025em;margin:10px 0 6px}
+.readerF h3{font-size:13px;margin:17px 0 10px}
+.readerF p{max-width:89ch;line-height:1.55;margin:0 0 15px}
+.fTitle{color:var(--muted);font-size:12px}
+.sev{font-size:11px;display:inline-flex;align-items:center;line-height:1.5;border:1px solid currentColor;padding:1px 6px;background:var(--bg);border-radius:4px;font-weight:500;white-space:nowrap}
+.sev.High{color:#c2410c}.sev.Medium{color:#935900}.sev.Low{color:#475569}
+.dark .sev.High{color:#fb923c}.dark .sev.Medium{color:#facc15}.dark .sev.Low{color:#94a3b8}
+.fileLabel{background:var(--sub);color:var(--muted);border-bottom:var(--rule);font-size:12px;padding:9px 13px;flex-wrap:wrap}
+.fileLabel code{color:var(--fg)}
+.sourceF,.editF{background:var(--codebg);border:var(--rule);border-radius:7px;overflow:hidden}
+.srcLine{gap:0;min-height:24px;padding:2px 12px 2px 0}
+.srcLine i{min-width:43px;font:11px 'IBM Plex Mono';text-align:right;margin-right:16px;color:var(--muted);user-select:none}
+.srcLine code{white-space:pre-wrap;overflow-wrap:anywhere}
+.hitF{box-shadow:inset 3px 0 #d49b3c;background:var(--honey)}
+.addedF{background:var(--mint)}.removedF{background:var(--errorbg)}
+.rateF{margin-top:20px;border-top:var(--rule);padding-top:16px}
+.rateLine{flex-wrap:wrap}
+.rateLine button{border:var(--rule);gap:5px}
+.noteLine{margin-top:13px}
+.noteLine textarea{background:var(--bg);color:var(--fg);font:inherit;flex:1;border:var(--rule);padding:9px;border-radius:6px;min-width:0}
+.noteLine button{height:32px}
+.fileTreeF{padding:9px 0}
+.folderF{height:35px;padding:0 11px;font-weight:600}
+.pathF{padding:0 13px 0 32px;height:34px;font-size:12px!important}
+.byFileF .sourceF{margin-bottom:16px}
+.byFileF .readerF{padding-block:15px}
+.emptyF{padding:30px}
+.findingStudy .mobF{display:none}
+@container(max-width:990px){.summaryF span{display:none}.filtersF .mFind{width:175px}.readerF{padding-inline:15px}.fSpace.c{grid-template-columns:270px minmax(0,1fr)}.rateLine button{padding:4px 6px}.flatRow{padding-inline:10px}.flatF .readerF{padding-inline:24px}}
+@container(max-width:830px){.filtersF{flex-wrap:wrap;padding:8px 10px}.filtersF .mFind{order:5;width:100%;margin:0}.fSpace.c,.fSpace.b{display:block;overflow:auto}.fSpace .navF,.fSpace .fileTreeF{display:none}.fSpace.showList :is(.navF,.fileTreeF){display:block}.fSpace.showList :is(.readerF,.byFileF){display:none}.findingStudy:has(.c,.b) .mobF{display:flex;gap:5px;align-items:center}.flatRow code{display:none}.findingStudy .summaryF{padding-block:5px}.findingStudy .subtabs{gap:12px}.segmentsF button{padding:5px}.summaryF b{white-space:nowrap}}

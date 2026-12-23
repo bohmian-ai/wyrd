@@ -173,6 +173,24 @@ successful backup job is not evidence of recoverability; scheduled restore
 qualification must recreate an isolated deployment and validate protocol,
 tenant, audit, catalog, and query invariants.
 
+## Workspace recovery and erasure
+
+On confirmed renewal failure notify admins immediately and on days 7 and 13.
+Allow normal service for 14 days from the original due time. Then stop
+renewals and new ingestion, uploads, execution starts and Gateway calls.
+Preserve reads, export, cleanup and recovery. Day 30 closes the subscription
+and restricts access to admin recovery, export, cleanup and payment. Re-entry
+requires a new subscription. Day 90 requires operator review. Never erase a
+workspace solely because of nonpayment or provider unavailability.
+
+An administrator's deletion request starts an independent 30-day recovery
+window. Stop activity and future renewals, preserve accrued charges and keep
+normal expiration running. Recovery neither resets usage nor resumes billing.
+Recheck cancellation, payment and holds before irreversible removal. Revoke
+access, fence writes, verify removal from Bifrost, object storage, identity and
+metadata and track protected copies through backup expiry. Restores must
+respect those removals and preserve confirmed billing and metering identities.
+
 ## Restore ordering
 
 Restore proceeds under write isolation:
@@ -292,48 +310,41 @@ direct-Iceberg relay is not a recovery mechanism.
 
 ## Verification execution state and recovery
 
-Direct and queued verification run one engine on a live in-memory `RunState`.
-Engine transitions never wait for SQL, lease confirmation, outbox capacity or
-Scribe acknowledgement. A background flush per execution coalesces dirty state
-into the next revision, written as a `bifrost.verification.execution_events` row
-whose batch id derives from execution and revision; the first fenced write of a
-revision wins. Queued revisions wait in background for reserved outbox capacity
-and retry until accepted or the lease is lost. Direct revisions are best effort
-and shed with counted loss when the outbox is full. PostgreSQL owns queue
-admission, claims, lease renewal and retry scheduling, not a second
-invocation/publication recovery payload. Direct verify is queue-free and never
-resumes; disconnect does not schedule background Agent work. Scheduled/group
-activation retains its existing queue path and retries preserve original windows
-and pinned inputs.
+Direct and queued verification share one evaluator. For a direct call the
+server adapter fulfills one engine reservation by reserving both outbox
+items atomically. It stages input, detail and summary asynchronously.
+Direct calls never checkpoint or resume. Only queued work has live recovery state.
+Ordinary graph transitions use memory. One writer coalesces changes and
+freezes one candidate at a time. Keep the original source, window, input,
+authority and execution identity. The acknowledged input becomes revision
+zero only at queue activation.
 
-A crash loses live and unaccepted progress, including an unaccepted terminal
-decision. Queued redelivery loads the exact accepted revision (the fenced prefix)
-with the same execution ID, input, source, policy and original deadline, and may
-repeat later work, effects and spend. Authoritative absence permits fresh
-execution; unavailable or incomplete state defers preparation, never older/empty
-fallback, and an unsupported `ExecutionState` format defers with
-`execution_state_incompatible`. Ordinary analytical query success is not proof
-of complete recovery. A revision the old owner froze just before takeover may be
-accepted first and is then inherited. A refused revision breaks its writer; the
-engine's next transition fails into ordinary retry, not a crash of healthy
-sibling capabilities.
+Follow [progress selection](../wyrd-design.md#verification-progress-and-settlement).
+A crash before selection can repeat later effects and spend. On reclaim
+validate every selected digest and frame before effects. Restore spent
+attempts and budgets, releases, fanout, waits, Agent continuation, exact
+File and tool publication references, routing and final-only evidence.
+An unreadable selected record defers preparation without consuming another
+graph attempt, even after deadline or final attempt exhaustion. Reuse the
+selected terminal outcome before evaluating those limits. Defer unavailable
+or unsupported state as `execution_state_unavailable` or
+`execution_state_incompatible`. On corruption stop dispatch, retain evidence
+and require the verified original chain. Never fall back to older state.
 
-The original deadline is admission time plus the runtime execution timeout,
-computed by PostgreSQL at claim; reclaim and lease renewal never extend it.
+PostgreSQL computes the original deadline at claim from queue `created_at`
+plus the runtime execution timeout. The history bucket uses `admission_at`.
+Neither reclaim nor lease renewal extends the deadline.
 Cancellation reaches a running claim through the lease-renewal `LISTEN` on
 `wyrd_verification_cancelled` and renewal ticks, which set its local token.
 
-When queued computation ends, its workspace, Python, model and block permits are
-released. The runner keeps its claim permit and lease renewal until Scribe
-acknowledges the revision holding the terminal decision and then the result rows,
-then completes through token-fenced batched completion; there is no
-acknowledgement timeout. While Scribe is unavailable, full claim capacity pauses
-new claims and the direct lane stays available. A recovered accepted terminal
-decision is delivered without recomputation. A dropped result acknowledgement
-retries with `result_undelivered` within the attempt budget. Lease loss or
-cancellation ends the old owner's waits and releases its claim permit. Existing
-writer batching and backpressure remain bounded; no separate writer, owed-delivery
-queue, archive handoff, replica protocol or object-publication/Iceberg wait.
+Release computation permits before terminal persistence waits. Retain
+claim capacity and lease renewal through selection and settlement. Lease
+loss or cancellation stops new work and releases waits. Already submitted
+IO can land but cannot advance a replaced pointer. Reserve capacity for
+direct recording and closure under pressure. Retry pending publication by
+lifecycle version after restart without rerunning the graph. Acknowledging
+a stale version cannot clear a newer publication. No new payload queue,
+replication protocol or Iceberg wait.
 The WAL guarantee requires retained Scribe storage; permanent loss of unpublished
 WAL remains outside automatic recovery. Recovery may wait for its owner/volume.
 
@@ -361,18 +372,42 @@ still shows what was not redelivered.
 
 Existing File completion, session recovery, integrity, inventory acknowledgement
 and evidence retention retain their owners. Accepted descriptors stay with run
-state from acceptance onward; there is no PostgreSQL-to-Bifrost root transfer or
-new execution cleanup/retention policy. Preserve replay/cursor/cancel behavior,
+state from acceptance onward. Preserve replay, cursor and cancellation behavior,
 group comparisons/dedup, binding summaries and independent registry, repository,
 library and Operator/provider delivery lifetimes when obsolete payload paths are
 removed. Old-format custody must not be erased or relabelled as fresh state;
 rollout drains or safely preserves existing work and refuses unsafe interpretation.
 
-Qualify crashes and delayed replies at checkpoint acceptance, writer takeover,
-WAL rejection replay, exact-state loading, publication acceptance, result delivery
-and queue completion. Include stale writes beside healthy batched work and
-independent delivery progress. These are required implementation proofs, not a
-claim that the current Bifrost reader/fence extensions already exist.
+Cap each queued recovery chain at 32 MiB and 50,000 logical events,
+including root and terminal. Reserve 64 KiB and one event within those
+limits for closure. Count encoded framing, frozen and pending changes and
+the next bounded outcome once before effects. Reference large immutable
+Files. Refuse impossible work before activation. On permanent exhaustion
+stop effects and use reserved space for a bounded failure. Charge decoder,
+directory, live and duplicate buffers to the shared memory governor.
+Temporary pressure defers work. These limits do not expire retained evidence.
+
+Recover from the committed revision and digest. Read the selected history
+backwards, retaining one copy of each selected frame. Discard other
+branches from working memory. Charge actual buffers while held. Verify
+the complete chain through the original input before resuming. A partial
+or resource-limited read defers recovery under the original deadline.
+Keep cancellation available. Never skip a selected fact to make a read fit.
+
+Recovery requires no storage rewrite. Duplicate and abandoned records
+may remain indefinitely. [Bifrost retention](../bifrost-design.md#durability-and-visibility)
+still protects evidence, receipts and WAL handoff. Sweep settled queue
+rows in bounded tenant pages only after terminal publication.
+Recheck lease, dispatch, schedule, group selection and previous verdict,
+latest binding, approval, PR and retry dependencies transactionally. Pin
+indefinite keyed admissions while they are the sole proof. Measure pins and
+oldest age. Keep cumulative group sources even when activation was refused.
+
+For executions created under the [current layout](deployment-and-release.md#verification-queue-installation),
+verify recovery from the selected chain after a process restart. Exercise
+both takeover orders, stale writes alongside healthy work and lost replies
+at append, selection, settlement and publication. Recover the same selected
+result and delivery identities without repeating selected effects.
 
 ## Dependency and regional failure
 

@@ -106,7 +106,13 @@ def test_execution_pages_are_stable_and_tenant_scoped(
             "pages_cards", [{"resource": "cards", "action": "read", "scope": "all"}]
         )
     )
-    assert cards_only.invocations()["execution_id"] == submitted.id
+    assert refused(cards_only.invocations) == DENIED
+    all_executions = as_key(
+        wyrd_server.scoped_api_key(
+            "pages_executions_all", [{"resource": "executions", "action": "read", "scope": "all"}]
+        )
+    )
+    assert all_executions.invocations()["execution_id"] == submitted.id
     run_only = as_key(
         wyrd_server.scoped_api_key(
             "pages_run", [{"resource": "verifier", "action": "run", "scope": "all"}]

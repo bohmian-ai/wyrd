@@ -16,11 +16,11 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use bifrost_oracle::catalog::{TableRef, TenantTableBinding};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use iceberg::spec::{Literal, PrimitiveLiteral};
 use serde_json::{Value, json};
-use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     DataTypeSpec, FieldSpec, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
@@ -90,6 +90,7 @@ async fn register(
     server: &WyrdTestServer,
     jwt: &str,
     tenant: DataTenantId,
+    tenant_slug: &str,
     name: &str,
 ) -> JourneyTable {
     let request = RegisterTableRequest {
@@ -128,7 +129,7 @@ async fn register(
         server,
         jwt,
         "POST",
-        "/v1/bifrost/tables",
+        &format!("/v1/tenants/{tenant_slug}/bifrost/tables"),
         Some(serde_json::to_value(request).expect("request encodes")),
     )
     .await;
@@ -276,15 +277,17 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
         .expect("the journey pod carries a Forge completion observer");
     let server = cluster.server(0).expect("the embedded pod is running");
     let tenant_a = cluster.data_tenant_id();
+    let tenant_a_slug = server.pg_fixture().tenant_slug().to_owned();
+    let tenant_b_slug = unique_table("expiry_tenant_b");
     let tenant_b = server
-        .seed_tenant(&unique_table("expiry_tenant_b"))
+        .seed_tenant(&tenant_b_slug)
         .await
         .expect("the second tenant seeds");
     let admin_a = user(server, tenant_a, "expiry-admin-a", &["admin"]).await;
     let admin_b = user(server, tenant_b, "expiry-admin-b", &["admin"]).await;
     let name = unique_table("expiring_events");
-    let table_a = register(server, &admin_a, tenant_a, &name).await;
-    let table_b = register(server, &admin_b, tenant_b, &name).await;
+    let table_a = register(server, &admin_a, tenant_a, &tenant_a_slug, &name).await;
+    let table_b = register(server, &admin_b, tenant_b, &tenant_b_slug, &name).await;
     let client_a = tenant_client(server, tenant_a).await;
     let client_b = tenant_client(server, tenant_b).await;
 
@@ -310,7 +313,8 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
     let (accepted, _) = usage_on(server, &admin_a, Utc::now()).await;
     assert!(accepted > 0, "A's appends are accepted ingress");
 
-    let policy_uri = format!("/v1/bifrost/tables/bifrost.datasets/{name}/expiration");
+    let policy_uri =
+        format!("/v1/tenants/test-tenant-1/bifrost/tables/bifrost.datasets/{name}/expiration");
     let horizon = json!({ "amount": 2, "unit": "days" });
     let (status, stored) = call(
         server,
@@ -446,9 +450,9 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn query_history_expires_after_the_configured_window() {
-    use vala_bifrost_redux::tables::audit::stage_query_profile;
-    use vala_bifrost_redux::tables::{DomainTable, QueryProfilesTable};
-    use wyrd_server::scribe_outbox::ScribeWrite;
+    use bifrost_oracle::tables::audit::stage_query_profile;
+    use bifrost_oracle::tables::{DomainTable, QueryProfilesTable};
+    use wyrd_server_outbox::scribe_outbox::ScribeWrite;
     use wyrd_spec::auth::Attribution;
     use wyrd_spec::request_id::RequestId;
     use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
@@ -460,9 +464,9 @@ async fn query_history_expires_after_the_configured_window() {
 
     let window_days = 10;
     let spec = BifrostClusterSpec::one_mixed().with_oracle_runtime_for_test(
-        wyrd_server::config::OracleRuntimeConfig {
+        wyrd_server_bifrost::config::OracleRuntimeConfig {
             query_profile_retention_days: window_days,
-            ..wyrd_server::config::OracleRuntimeConfig::default()
+            ..wyrd_server_bifrost::config::OracleRuntimeConfig::default()
         },
     );
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(spec)
@@ -523,7 +527,7 @@ async fn query_history_expires_after_the_configured_window() {
         server,
         &admin,
         "GET",
-        "/v1/bifrost/tables/bifrost.system/query_profiles/expiration",
+        "/v1/tenants/test-tenant-1/bifrost/tables/bifrost.system/query_profiles/expiration",
         None,
     )
     .await;
@@ -749,7 +753,7 @@ async fn platform_diagnostics_expire_under_their_deployment_horizon() {
         server,
         &admin,
         "GET",
-        "/v1/bifrost/tables/bifrost.traces/spans/expiration",
+        "/v1/tenants/test-tenant-1/bifrost/tables/bifrost.traces/spans/expiration",
         None,
     )
     .await;
@@ -774,8 +778,8 @@ async fn record_usage(
     at: DateTime<Utc>,
     bytes: u64,
 ) {
-    use vala_bifrost_redux::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
-    use wyrd_server::components::usage::projector::ScribeUsageEmitter;
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+    use wyrd_server_outbox::usage::ScribeUsageEmitter;
     use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
     let emitter = ScribeUsageEmitter::new(Arc::clone(server.state().bifrost.scribe_outbox()));
     let summary = UsageSummary {
@@ -806,7 +810,7 @@ async fn record_usage(
 async fn usage_on(server: &WyrdTestServer, jwt: &str, at: DateTime<Utc>) -> (u64, NaiveDate) {
     let from = at.date_naive();
     let uri = format!(
-        "/v1/usage?from={from}T00:00:00Z&to={}T00:00:00Z",
+        "/v1/tenants/test-tenant-1/usage?from={from}T00:00:00Z&to={}T00:00:00Z",
         from + TimeDelta::days(1)
     );
     let (status, report) = call(server, jwt, "GET", &uri, None).await;
@@ -887,7 +891,8 @@ async fn usage_history_keeps_thirteen_months_by_default_and_longer_by_policy() {
     );
     assert_eq!(usage_on(server, &admin, recent).await.0, 2);
 
-    let policy_uri = "/v1/bifrost/tables/bifrost.system/usage_hourly/expiration";
+    let policy_uri =
+        "/v1/tenants/test-tenant-1/bifrost/tables/bifrost.system/usage_hourly/expiration";
     let (status, refused) = call(
         server,
         &admin,

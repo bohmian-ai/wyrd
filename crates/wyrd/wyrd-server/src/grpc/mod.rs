@@ -4,7 +4,7 @@
 //! `pub use` that forwards to the owning `wyrd_tonic` crate. The one body this
 //! module owns is [`build_app_grpc`]: the single code path that mounts the
 //! Gate-served ingest service, shared by `main.rs` and the `wyrd-testing`
-//! harness. The ingest service itself is `vala_bifrost_redux::gate::Gate`; this
+//! harness. The ingest service itself is `bifrost_oracle::gate::Gate`; this
 //! module binds the socket and wraps the ingest services in transport
 //! admission, nothing more. The public query service keeps tonic's default
 //! decoded-message ceiling and is not charged against ingest admission.
@@ -12,7 +12,7 @@ pub use wyrd_tonic::error;
 pub use wyrd_tonic::health::WyrdHealthSentinel;
 pub use wyrd_tonic::server::*;
 
-pub(crate) mod capture_peer;
+pub mod capture_peer;
 mod forge_peer;
 mod otlp;
 #[cfg(debug_assertions)]
@@ -27,12 +27,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use bifrost_oracle::gate::IngestError;
+use bifrost_oracle::gate::auth::{ResolvedCaller, extract_bearer};
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use tower::Service;
-use vala_bifrost_redux::gate::IngestError;
-use vala_bifrost_redux::gate::auth::{ResolvedCaller, extract_bearer};
+use tracing::Instrument as _;
 use wyrd_auth_verify::VerifiedToken;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_tonic::error::wyrd_error_to_status;
 use wyrd_tonic::tonic::Status;
@@ -40,15 +42,15 @@ use wyrd_tonic::tonic::body::Body;
 use wyrd_tonic::tonic::codegen::http::{HeaderValue, Request, Response};
 use wyrd_tonic::tonic::metadata::MetadataMap;
 use wyrd_tonic::tonic::server::NamedService;
+use wyrd_tonic::tonic::service::Routes;
 use wyrd_tonic::tonic::transport::server::Router as TonicRouter;
 use wyrd_tonic::tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use wyrd_tonic::tonic_health::pb::health_server::{Health, HealthServer};
 
 use crate::AppState;
-use crate::components::auth::token_extract::{
+use wyrd_server_auth::token::{
     WYRD_ACCESS_TOKEN_HEADER, WYRD_WORKLOAD_UID_HEADER, verify_access_token,
 };
-use crate::http::error::WyrdErrorResponse;
 
 /// Encoded bytes occupied by the gRPC compression flag and big-endian length.
 const GRPC_FRAME_HEADER_BYTES: usize = 5;
@@ -170,7 +172,7 @@ impl TransportPlane {
     /// The public plane has no transport identity to check. The peer listener's
     /// handshake has already verified the client leaf's chain to the dedicated
     /// cluster CA, its validity, and its usage; this narrows that leaf to the
-    /// fixed [`crate::config::PEER_SERVER_NAME`] identity, so another leaf the
+    /// fixed [`wyrd_server_foundation::PEER_SERVER_NAME`] identity, so another leaf the
     /// same CA issued never reaches a body. A request with no recorded peer
     /// certificate is refused, keeping the check fail-closed.
     fn admits<B>(self, request: &Request<B>) -> bool {
@@ -183,7 +185,10 @@ impl TransportPlane {
             .and_then(TlsConnectInfo::peer_certs)
             .is_some_and(|chain| {
                 chain.first().is_some_and(|leaf| {
-                    wyrd_tls::certificate_has_dns_name(leaf, crate::config::PEER_SERVER_NAME)
+                    wyrd_tls::certificate_has_dns_name(
+                        leaf,
+                        wyrd_server_foundation::PEER_SERVER_NAME,
+                    )
                 })
             })
     }
@@ -193,7 +198,7 @@ impl TransportPlane {
     /// The counter exists only in test-support builds; a production binary
     /// keeps this a no-op so the private path pays nothing for the evidence.
     fn record_body_poll(self) {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if self == Self::Peer {
             PEER_BODY_POLLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -201,7 +206,7 @@ impl TransportPlane {
 }
 
 /// Request bodies the private peer plane has polled since process start.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 static PEER_BODY_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Reads how many request bodies this process's peer plane has polled.
@@ -210,7 +215,7 @@ static PEER_BODY_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// request must leave this unchanged while an admitted one advances it. A
 /// multi-process journey reads it to prove that ordering from outside the
 /// process rather than by inspecting the layer stack.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn peer_body_polls() -> u64 {
     PEER_BODY_POLLS.load(std::sync::atomic::Ordering::Acquire)
@@ -222,17 +227,14 @@ struct GrpcTransportAdmissionService<S> {
     /// Generated tonic service invoked only after transport admission.
     inner: S,
     /// Process-wide byte-weighted body owner shared with HTTP.
-    admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
+    admission: bifrost_oracle::limits::BifrostTransportAdmission,
     /// Trust plane this wrapper serves.
     plane: TransportPlane,
 }
 
 impl<S> GrpcTransportAdmissionService<S> {
     /// Wraps one public-plane service with the process transport owner.
-    fn new(
-        inner: S,
-        admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
-    ) -> Self {
+    fn new(inner: S, admission: bifrost_oracle::limits::BifrostTransportAdmission) -> Self {
         Self {
             inner,
             admission,
@@ -241,10 +243,7 @@ impl<S> GrpcTransportAdmissionService<S> {
     }
 
     /// Wraps one private peer-plane service with the process transport owner.
-    fn new_peer(
-        inner: S,
-        admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
-    ) -> Self {
+    fn new_peer(inner: S, admission: bifrost_oracle::limits::BifrostTransportAdmission) -> Self {
         Self {
             inner,
             admission,
@@ -336,9 +335,9 @@ where
 ///
 /// Native and OTLP gRPC ingest both authorize through here, and from here
 /// through the same
-/// [`authorize`](crate::components::auth::token_extract::VerifiedBearer::authorize)
+/// [`authorize`](wyrd_server_auth::token::VerifiedBearer::authorize)
 /// and
-/// [`select_root`](crate::components::auth::AuthenticatedPrincipal::select_root)
+/// [`select_root`](wyrd_server_auth::AuthenticatedPrincipal::select_root)
 /// every HTTP bearer ingress uses: signature checks stay store-free, current
 /// grants come from the process authority cache, a bearer already signing
 /// `root` is returned without a store read, and a rootless bearer is narrowed
@@ -360,14 +359,63 @@ async fn authorize_bearer(
         token,
         wyrd_auth_verify::TokenAudience::Bifrost,
     )
-    .map_err(|WyrdErrorResponse(error)| status(error))?
-    .authorize(state)
+    .map_err(status)?
+    .authorize(&state.auth.authority, state.postgres.wyrd())
     .await
     .map_err(status)?
-    .select_root(state, root)
+    .select_root(&state.auth.authority, state.postgres.wyrd(), root)
     .await
     .map_err(status)?
     .into_verified())
+}
+
+/// Refuse a native request whose explicitly selected tenant route key is not
+/// `verified`'s own, before Gate accepts any of its data.
+///
+/// The gRPC counterpart of the HTTP tenant route check: the client sends the
+/// key it selected beside an issued token on
+/// [`TENANT_ROUTE_HEADER`](wyrd_spec::auth::TENANT_ROUTE_HEADER), and the
+/// key selects nothing; it is only compared with the verified tenant's route
+/// key from the authority cache, so a warm request reads nothing and a cold
+/// one reads the directory once, shared. A request that selected no key is
+/// admitted as its token's tenant without resolving any route.
+///
+/// # Errors
+/// Returns the `NOT_FOUND` status the HTTP check answers for a repeated,
+/// unreadable or mismatched key, and the status of a failed directory read,
+/// so the request fails closed.
+async fn require_selected_route(
+    state: &AppState,
+    headers: &wyrd_tonic::tonic::codegen::http::HeaderMap,
+    verified: &VerifiedToken,
+) -> Result<(), Status> {
+    let mut selected = headers.get_all(wyrd_spec::auth::TENANT_ROUTE_HEADER).iter();
+    let Some(first) = selected.next() else {
+        return Ok(());
+    };
+    let mismatch = || {
+        wyrd_error_to_status(
+            WyrdError::NotFound {
+                message: "Wyrd route not found".to_owned(),
+                details: serde_json::json!({ "reason": "tenant_mismatch" }),
+            },
+            None,
+        )
+    };
+    let key = first.to_str().map_err(|_| mismatch())?;
+    if selected.next().is_some() {
+        return Err(mismatch());
+    }
+    state
+        .auth
+        .authority
+        .require_route(
+            state.postgres.wyrd(),
+            verified.principal.tenant_id,
+            Some(key),
+        )
+        .await
+        .map_err(|error| wyrd_error_to_status(error, None))
 }
 
 /// Native ingest's server-owned authorization and workload-root selection,
@@ -377,8 +425,11 @@ async fn authorize_bearer(
 /// every bearer request is verified, given its caller's current authority,
 /// and narrowed to any `x-wyrd-workload-uid` root here through
 /// [`authorize_bearer`]; Gate admits the result as a [`ResolvedCaller`] under
-/// its own readiness, frame, and permission rules. A refused bearer never
-/// reaches Gate. A request with no bearer or a malformed selector reaches
+/// its own readiness, frame, and permission rules. A tenant route key the
+/// client explicitly selected must be the bearer's own
+/// ([`require_selected_route`]). Admission runs in the
+/// `grpc.native.admission` span, so its statements are attributed to it. A
+/// refused bearer or selection never reaches Gate. A request with no bearer or a malformed selector reaches
 /// Gate unchanged and is refused there.
 #[derive(Clone)]
 struct NativeRootSelection<S> {
@@ -426,7 +477,14 @@ where
                 && let Ok(root) = selector
             {
                 let metadata = MetadataMap::from_headers(headers.clone());
-                match authorize_bearer(&state, &metadata, root.as_ref()).await {
+                let admitted = async {
+                    let verified = authorize_bearer(&state, &metadata, root.as_ref()).await?;
+                    require_selected_route(&state, headers, &verified).await?;
+                    Ok::<_, Status>(verified)
+                }
+                .instrument(tracing::info_span!("grpc.native.admission"))
+                .await;
+                match admitted {
                     Ok(verified) => {
                         request.extensions_mut().insert(ResolvedCaller(verified));
                     }
@@ -444,16 +502,13 @@ where
 /// reflection, Scribe ingest, OTLP, and the Vala/Bifrost query services. Every
 /// private peer service lives on the separate peer router built by
 /// [`build_peer_grpc`], so a peer RPC is unreachable on this listener even with
-/// a valid client token.
-///
-/// A role-absent topology returns the health-only router and does not mount
-/// Scribe ingest, OTLP, or query services. Fallible: ingest is never mounted
-/// unauthenticated, so a `None` `AppState.token_verifier` is a hard
-/// [`GrpcError::MissingTokenVerifier`].
+/// a valid client token. It is exactly [`grpc_server`] carrying
+/// [`build_app_grpc_routes`].
 ///
 /// # Errors
 /// Returns [`GrpcError::MissingTokenVerifier`] when no token verifier is
-/// configured, or a router-assembly error from [`build_grpc_router`].
+/// configured, or a router-assembly error from [`grpc_server`] or
+/// [`build_app_grpc_routes`].
 pub fn build_app_grpc<H>(
     state: &AppState,
     health_service: HealthServer<H>,
@@ -462,19 +517,45 @@ pub fn build_app_grpc<H>(
 where
     H: Health,
 {
+    let routes = build_app_grpc_routes(state, health_service, cfg.reflection_enabled)?;
+    Ok(grpc_server(cfg)?.add_routes(routes))
+}
+
+/// The public application gRPC services as unbound routes.
+///
+/// A plaintext listener serves them through [`build_app_grpc`]'s tonic
+/// server; the native TLS listener dispatches each HTTP/2 gRPC request to
+/// them beside the HTTP router, so both serve one set of services.
+///
+/// A role-absent topology returns the health-only routes and does not mount
+/// Scribe ingest, OTLP, or query services. Fallible: ingest is never mounted
+/// unauthenticated, so a `None` `AppState.token_verifier` is a hard
+/// [`GrpcError::MissingTokenVerifier`].
+///
+/// # Errors
+/// Returns [`GrpcError::MissingTokenVerifier`] when no token verifier is
+/// configured, or [`GrpcError::Reflection`] when reflection cannot be built.
+pub fn build_app_grpc_routes<H>(
+    state: &AppState,
+    health_service: HealthServer<H>,
+    reflection_enabled: bool,
+) -> Result<Routes, GrpcError>
+where
+    H: Health,
+{
     if state.auth.token_verifier.is_none() {
         return Err(GrpcError::MissingTokenVerifier);
     }
-    let router = build_grpc_router(health_service, NoopInterceptor, cfg)?;
+    let routes = grpc_routes(health_service, NoopInterceptor, reflection_enabled)?;
     if !state.bifrost.serves_api() {
-        return Ok(router);
+        return Ok(routes);
     }
     let traces = otlp::TraceOtlpGrpcService::new(state);
     let metrics = otlp::MetricsOtlpGrpcService::new(state);
     let logs = otlp::LogsOtlpGrpcService::new(state);
     let bifrost_query = query::BifrostQueryGrpc::new(state.clone());
     let transport = state.bifrost.transport_admission();
-    Ok(router
+    Ok(routes
         .add_service(GrpcTransportAdmissionService::new(
             NativeRootSelection {
                 inner: state.bifrost.gate().clone().into_server(),
@@ -534,7 +615,7 @@ pub fn build_peer_grpc(
     // capability is absent fails closed instead.
     let router = wyrd_tonic::server::mutual_tls_server(tls)?.add_service(
         GrpcTransportAdmissionService::new_peer(
-            crate::oracle::OraclePeerGrpc::new(
+            wyrd_server_bifrost::oracle::OraclePeerGrpc::new(
                 Arc::clone(&state.bifrost),
                 state.shutdown_token.clone(),
             )
@@ -553,7 +634,7 @@ pub fn build_peer_grpc(
                 // request ceiling as public ingest, not tonic's default.
                 capture_peer::ScribeCapturePeerGrpc::new(
                     Arc::clone(scribe.scribe()) as _,
-                    Some(vala_bifrost_redux::gate::attribution::CardRegistry::new(
+                    Some(bifrost_oracle::gate::attribution::CardRegistry::new(
                         state.postgres.wyrd().clone(),
                     )),
                 )
@@ -572,13 +653,12 @@ pub fn build_peer_grpc(
             // graph owns its own upstream worker so that upstream's task cache,
             // and the exchange connections its cached plans hold, die with the
             // graph instead of outliving it on a process-wide worker.
-            let workers =
-                vala_bifrost_redux::oracle::analytical_transport::GraphWorkerServices::new(
-                    Arc::clone(&ingress),
-                    vala_bifrost_redux::oracle::analytical_transport::UpstreamWorker::into_worker_server,
-                );
+            let workers = bifrost_oracle::oracle::analytical_transport::GraphWorkerServices::new(
+                Arc::clone(&ingress),
+                bifrost_oracle::oracle::analytical_transport::UpstreamWorker::into_worker_server,
+            );
             router.add_service(GrpcTransportAdmissionService::new_peer(
-                vala_bifrost_redux::oracle::analytical_transport::AnalyticalStageAuthLayer::new(
+                bifrost_oracle::oracle::analytical_transport::AnalyticalStageAuthLayer::new(
                     ingress,
                 )
                 .layer_service(workers),
@@ -596,7 +676,7 @@ pub fn build_peer_grpc(
     };
     let router = match state.bifrost_query() {
         Some(query) => router.add_service(GrpcTransportAdmissionService::new_peer(
-            crate::oracle::OracleLifecycleGrpc::new(Arc::clone(query)).into_server(),
+            wyrd_server_bifrost::oracle::OracleLifecycleGrpc::new(Arc::clone(query)).into_server(),
             transport,
         )),
         None => router,
@@ -614,9 +694,7 @@ mod tests {
     use tower::ServiceExt;
     use wyrd_tonic::tonic::codegen::Bytes;
 
-    use vala_bifrost_redux::gate::limits::{
-        BIFROST_INGEST_REQUEST_LIMIT_BYTES, BifrostTransportAdmission,
-    };
+    use bifrost_oracle::limits::{BIFROST_INGEST_REQUEST_LIMIT_BYTES, BifrostTransportAdmission};
 
     /// Minimal tonic-shaped service recording admission state before body decode.
     #[derive(Clone)]

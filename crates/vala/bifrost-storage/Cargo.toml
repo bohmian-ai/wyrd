@@ -1,0 +1,85 @@
+[package]
+name = "bifrost-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Bifrost storage tier: object storage, catalog, Vortex representation and publication, shared resources, and retained cache ownership."
+
+[features]
+default = []
+test-support = []
+# Cloud object stores, enabled with `wyrd-storage/cloud` by the server.
+cloud = ["wyrd-storage/cloud"]
+
+[dependencies]
+metrics.workspace = true
+mini-moka = { workspace = true }
+num-traits = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-queue = { workspace = true }
+wyrd-types = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-sql = { workspace = true }
+wyrd-storage = { workspace = true }
+# `server`: the OTLP signal message types the table projections decode.
+wyrd-tonic = { workspace = true, features = ["server"] }
+vala-sql = { workspace = true }
+
+arc-swap = { workspace = true }
+async-channel = { workspace = true }
+async-trait = { workspace = true }
+blake3 = { workspace = true }
+bytes = "1"
+chrono = { workspace = true }
+datafusion = { workspace = true, features = ["variant"] }
+datafusion-proto = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+iceberg = { workspace = true }
+iceberg-catalog-sql = { workspace = true }
+iceberg-datafusion = { workspace = true }
+lru = { workspace = true }
+arrow = { workspace = true, features = ["pool"] }
+arrow-schema = { workspace = true }
+object_store = { workspace = true }
+parquet = { workspace = true, features = ["async"] }
+parquet-variant = { workspace = true }
+parquet-variant-compute = { workspace = true }
+prost = { workspace = true }
+rand = "0.8"
+rustix = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+# `any`: the Iceberg SQL catalog opens its Postgres pool through sqlx's Any
+# driver, on this same sqlx and its TLS backend.
+sqlx = { workspace = true, features = ["any"] }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+twox-hash = { workspace = true }
+typetag = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+vortex = { workspace = true }
+vortex-datafusion = { workspace = true }
+vortex-onpair = { workspace = true }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+wyrd-spec = { workspace = true, features = ["test-utils"] }
+wyrd-sql = { workspace = true, features = ["test-support"] }
+wyrd-benchmark = { workspace = true, features = ["bench"] }
+tokio = { workspace = true, features = ["time", "test-util", "net"] }
+wyrd-dev-fixtures = { workspace = true, features = ["pg"] }
+wyrd-bench = { workspace = true }
+parquet-variant-json = { workspace = true }
+
+[lints]
+workspace = true

@@ -102,7 +102,7 @@ export async function deploy(client: WyrdClient, bundle: string): Promise<Desk> 
     if (!deployed.some(({ name }) => name === executionRoute.deployment)) {
       throw new Error(
         `the support Agent's model ${route} is not deployed; configure a gateway provider deployment ` +
-          `for ${route} (PUT /v1/admin/gateway/provider-deployments/{name})`,
+          `for ${route} (PUT /v1/tenants/{tenantKey}/admin/gateway/provider-deployments/{name})`,
       );
     }
   }

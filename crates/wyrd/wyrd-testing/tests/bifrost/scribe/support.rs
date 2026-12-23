@@ -5,12 +5,12 @@
 //! and the production Oracle read path. Nothing here builds a parallel topology
 //! or writes a durable row the production path did not produce.
 
+use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::geometry::ScribeGeometry;
+use bifrost_oracle::scribe::telemetry::{ScribeBucketMemorySnapshot, ScribeInspectionSnapshot};
+use bifrost_oracle::tables::{DomainTable, ObjectsTable};
 use object_store::ObjectStoreExt as _;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::geometry::ScribeGeometry;
-use vala_bifrost_redux::scribe::telemetry::{ScribeBucketMemorySnapshot, ScribeInspectionSnapshot};
-use vala_bifrost_redux::tables::{DomainTable, ObjectsTable};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire};
 use wyrd_testing::WyrdTestServer;
@@ -145,10 +145,9 @@ pub(super) async fn register(
         .expect("the catalog registers the table");
 }
 
-/// Builds a unique table name for one case.
-pub(super) fn unique_table(prefix: &str) -> String {
-    format!("{prefix}_{}", uuid::Uuid::now_v7().simple())
-}
+pub(super) use wyrd_testing::bifrost::scribe_helpers::{
+    append_batch, encode_ipc, endpoint_client, published_rows, tenant_key, unique_table,
+};
 
 /// Builds one authenticated public SDK client bound to `tenant`.
 ///
@@ -165,59 +164,6 @@ pub(super) async fn tenant_client(
     tenant: DataTenantId,
 ) -> wyrd_client::WyrdClient {
     endpoint_client(server, &tenant_key(server, tenant).await)
-}
-
-/// Mints one new service principal in `tenant` and returns its API key.
-///
-/// The principal pair is part of a batch's identity, so a case that resends
-/// an acknowledged batch, after a restart or through another pod, builds every
-/// client from one key with [`endpoint_client`]; a new principal's resend is a
-/// different batch.
-///
-/// # Panics
-///
-/// Panics when the service cannot be bootstrapped or returns no API key.
-pub(super) async fn tenant_key(
-    server: &WyrdTestServer,
-    tenant: DataTenantId,
-) -> secrecy::SecretString {
-    server
-        .bootstrap_service_in_tenant(tenant, &unique_table("scribe_client"), &["admin"])
-        .await
-        .expect("tenant service bootstrap")
-        .api_key()
-        .expect("service API key")
-        .clone()
-}
-
-/// Builds one public SDK client that reaches `server`'s endpoints with
-/// `api_key`.
-///
-/// One identity may serve through several pods, so a multi-pod case mints the
-/// key once and builds one client per pod endpoint.
-///
-/// # Panics
-///
-/// Panics when `server` has no bound gRPC or HTTP URL or the client
-/// configuration is refused.
-pub(super) fn endpoint_client(
-    server: &WyrdTestServer,
-    api_key: &secrecy::SecretString,
-) -> wyrd_client::WyrdClient {
-    wyrd_client::WyrdClient::with_config(wyrd_client::config::ClientConfig {
-        grpc: wyrd_client::transport::GrpcConfig {
-            endpoint: server.grpc_url().expect("bound gRPC URL"),
-            connect_retries: 0,
-            ..wyrd_client::transport::GrpcConfig::default()
-        },
-        http: wyrd_client::transport::HttpConfig {
-            base_url: server.base_url().expect("bound HTTP URL").to_owned(),
-            ..wyrd_client::transport::HttpConfig::default()
-        },
-        credential: Some(api_key.clone()),
-        ..wyrd_client::config::ClientConfig::default()
-    })
-    .expect("tenant SDK client")
 }
 
 /// Returns the single-column ingress schema `register_table` declares.
@@ -253,16 +199,6 @@ pub(super) fn event_time_field() -> Field {
     )
 }
 
-/// Encodes one batch as the native Arrow IPC stream public ingest accepts.
-pub(super) fn encode_ipc(batch: &arrow::record_batch::RecordBatch) -> Vec<u8> {
-    let mut ipc = Vec::new();
-    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut ipc, batch.schema().as_ref())
-        .expect("IPC writer");
-    writer.write(batch).expect("IPC batch");
-    writer.finish().expect("IPC terminal");
-    ipc
-}
-
 /// Appends one fixed-identity batch of values through public gRPC ingest.
 ///
 /// Returns the ingest error rather than panicking so pressure, fencing and
@@ -288,33 +224,6 @@ pub(super) async fn append_values(
     )
     .expect("value batch");
     append_batch(client, table, batch_id, &batch).await
-}
-
-/// Appends one caller-built batch through public gRPC ingest.
-///
-/// Fencing cases need to send a batch whose schema is deliberately not the
-/// registered one, which the typed helpers cannot express.
-///
-/// # Errors
-///
-/// Returns the stable Wyrd error the public ingest route produced.
-///
-/// # Panics
-///
-/// Panics when the public ingest transport cannot connect or the batch
-/// cannot be IPC-encoded.
-pub(super) async fn append_batch(
-    client: &wyrd_client::WyrdClient,
-    table: &str,
-    batch_id: uuid::Uuid,
-    batch: &arrow::record_batch::RecordBatch,
-) -> Result<(), wyrd_spec::error::WyrdError> {
-    wyrd_testing::bifrost::write::RawIngest::connect(client)
-        .await
-        .expect("public ingest transport connects")
-        .insert(table, batch_id, encode_ipc(batch))
-        .await
-        .map(|_request_id| ())
 }
 
 /// [`append_batch`] at a caller-chosen table version, as a writer retrying
@@ -442,23 +351,6 @@ pub(super) async fn published_object_count(
 
 /// Returns how many rows one tenant's published hot objects account for.
 ///
-/// Row count rather than object count is what proves exactly-once publication:
-/// the same rows may legitimately land in one object or several, but the sum
-/// must always equal what the client acknowledged.
-pub(super) async fn published_rows(
-    server: &WyrdTestServer,
-    tenant: DataTenantId,
-    table_name: &str,
-) -> u64 {
-    server
-        .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), table_name)
-        .await
-        .expect("published hot files are inspectable")
-        .iter()
-        .map(|file| file.row_count)
-        .sum()
-}
-
 /// Waits until Scribe's bounded persistence queue has settled.
 ///
 /// The freeze hands generations to the persistence runtime; the staged member
@@ -469,7 +361,7 @@ pub(super) async fn published_rows(
 /// # Panics
 ///
 /// Panics when the queue has not drained inside the case deadline.
-pub(super) async fn await_persistence_drained(scribe: &vala_bifrost_redux::scribe::ScribeImpl) {
+pub(super) async fn await_persistence_drained(scribe: &bifrost_oracle::scribe::ScribeImpl) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while scribe.persistence_queue_depth_for_test() > 0 {
         assert!(
@@ -609,7 +501,7 @@ pub(super) fn span_batch(values: &[i64]) -> arrow::record_batch::RecordBatch {
             }
         })
         .collect();
-    let (batch, outcome) = vala_bifrost_redux::tables::traces::project_resource_spans(
+    let (batch, outcome) = bifrost_oracle::tables::traces::project_resource_spans(
         &[ResourceSpans {
             resource: Some(Resource {
                 attributes: vec![attribute("service.name", "scribe-journey")],
@@ -687,10 +579,7 @@ pub(super) async fn published_run(
     server: &WyrdTestServer,
     tenant: DataTenantId,
     object_key: &str,
-) -> (
-    vala_bifrost_redux::vortex::SealedRun,
-    tempfile::NamedTempFile,
-) {
+) -> (bifrost_oracle::vortex::SealedRun, tempfile::NamedTempFile) {
     let bytes = server
         .state()
         .bifrost_storage()
@@ -704,7 +593,7 @@ pub(super) async fn published_run(
         .expect("the published object body");
     let copy = tempfile::NamedTempFile::new().expect("the object copy opens");
     std::fs::write(copy.path(), &bytes).expect("the object copy writes");
-    let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), tenant)
+    let run = bifrost_oracle::vortex::SealedRun::open(copy.path(), tenant)
         .expect("the published object is a sealed Vortex object");
     (run, copy)
 }

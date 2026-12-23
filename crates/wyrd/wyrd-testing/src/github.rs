@@ -48,11 +48,7 @@ pub const OAUTH_CLIENT_ID: &str = "Iv1.wyrdtestclient";
 pub const OAUTH_CLIENT_SECRET: &str = "wyrd-test-oauth-client-secret";
 /// The mock App's webhook secret.
 pub const WEBHOOK_SECRET: &str = "wyrd-test-webhook-secret";
-/// The mock App's RSA private key, PKCS#1 like the keys GitHub issues.
-pub const APP_PRIVATE_KEY_PEM: &str = include_str!("github_test_app_key.pem");
-/// The public half of [`APP_PRIVATE_KEY_PEM`], which the mock verifies App
-/// JWTs with. It is not a signing key.
-pub const APP_PUBLIC_KEY_PEM: &str = include_str!("github_test_app_key.pub.pem");
+pub use wyrd_dev_fixtures::github::{APP_PRIVATE_KEY_PEM, APP_PUBLIC_KEY_PEM};
 /// Prefix of every user token the mock issues.
 pub const USER_TOKEN_PREFIX: &str = "gho_wyrdmock_";
 /// Prefix of every installation token the mock issues.
@@ -1719,16 +1715,39 @@ pub struct GithubBrowser {
 const MAX_HOPS: usize = 10;
 
 impl GithubBrowser {
-    /// A browser at `server_base` signed in with `api_key` through the
-    /// production browser API-key sign-in for tenant `tenant`.
+    /// A browser at `server_base` signed in as a local human password User
+    /// through `POST /auth/browser/password/login` for tenant `tenant`, using
+    /// `server_base`'s origin as the `Origin` header.
     ///
     /// # Errors
     /// Returns [`WyrdTestServerError::Auth`] when sign-in refuses or sets no
     /// session cookie, or [`WyrdTestServerError::Io`] when it cannot be sent.
-    pub async fn sign_in(
+    pub async fn sign_in_password(
         server_base: &str,
         tenant: &str,
-        api_key: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<Self, WyrdTestServerError> {
+        let wyrd = Url::parse(server_base.trim_end_matches('/'))
+            .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
+        let origin = wyrd.origin().ascii_serialization();
+        Self::sign_in_password_with_origin(server_base, &origin, tenant, username, password).await
+    }
+
+    /// A browser at `server_base` signed in as a local human password User
+    /// through `POST /auth/browser/password/login` for tenant `tenant`,
+    /// sending `origin` as the `Origin` header (for deployments whose
+    /// configured public origin differs from the loopback bind URL).
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Auth`] when sign-in refuses or sets no
+    /// session cookie, or [`WyrdTestServerError::Io`] when it cannot be sent.
+    pub async fn sign_in_password_with_origin(
+        server_base: &str,
+        origin: &str,
+        tenant: &str,
+        username: &str,
+        password: &str,
     ) -> Result<Self, WyrdTestServerError> {
         let wyrd = Url::parse(server_base.trim_end_matches('/'))
             .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
@@ -1741,23 +1760,21 @@ impl GithubBrowser {
             wyrd,
             cookies: BTreeMap::new(),
         };
-        let origin = browser.wyrd.origin().ascii_serialization();
-        let response = browser
-            .http
-            .post(browser.wyrd.join("/auth/browser/api-key").map_err(io)?)
-            .header(header::ORIGIN, origin)
-            .json(&json!({ "tenant": tenant, "api_key": api_key }))
-            .send()
-            .await
-            .map_err(io)?;
+        let response = crate::human_login::post_password_login(
+            &browser.http,
+            server_base,
+            origin,
+            tenant,
+            username,
+            password,
+        )
+        .await
+        .map_err(io)?;
         let status = response.status();
+        let has_tenant_cookie =
+            crate::human_login::tenant_session_cookie(response.headers(), tenant).is_some();
         browser.keep_cookies(response.headers());
-        if !status.is_success()
-            || !browser
-                .cookies
-                .keys()
-                .any(|name| name.starts_with("wyrd_session_"))
-        {
+        if !status.is_success() || !has_tenant_cookie {
             return Err(WyrdTestServerError::Auth(format!(
                 "browser sign-in answered {status}"
             )));

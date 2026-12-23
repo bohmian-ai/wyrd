@@ -1,0 +1,37 @@
+#study select{font:inherit;color:inherit;border:1px solid var(--edge);border-radius:5px;padding:5px;background:var(--bg)}
+.quotaQ{max-width:1140px;margin:5px auto;font-size:13px;container-type:inline-size}
+.quotaQ :is(h1,h2,p){margin:0}
+.quotaQ h1{font-size:21px;letter-spacing:-.04em;font-weight:600}
+.quotaQ h2{font-size:15px;font-weight:600}
+.quotaQ p,.quotaQ small{font-size:12px;color:var(--muted);line-height:1.55}
+.quotaQ p{margin:6px 0 18px}
+.quotaQ em{background:var(--soft);color:var(--accent);padding:2px 8px;font-style:normal;border-radius:5px;font-size:12px}
+.gridQ{display:grid;grid-template-columns:1.15fr 1fr;gap:24px;border-top:1px solid var(--edge);padding:21px 0}
+.lineQ,.savedQ{display:flex;align-items:center;gap:8px}
+.resourceQ,.editorQ{display:block;width:100%;border:1px solid var(--edge);padding:18px;border-radius:8px;white-space:normal}
+.resourceQ{margin:14px 0}
+.resourceQ.selectedQ{border-color:var(--accent);background:color-mix(in srgb,var(--soft) 45%,var(--bg))}
+.meterQ{height:6px;background:var(--edge);border-radius:6px;overflow:hidden;margin:18px 0 9px}
+.meterQ i{height:100%;display:block;background:var(--accent);border-radius:6px}
+.metaQ{border-top:1px solid var(--edge);margin-top:14px;padding-top:12px;color:var(--accent);font-size:12px}
+.warnQ{color:var(--warning)}.goodQ,.savedQ{color:var(--good)}
+.savedQ{margin-bottom:18px}
+.editorQ{padding:18px 20px;align-self:start}
+.ruleQ{height:37px;border-bottom:1px solid var(--edge);color:var(--muted)}
+.ruleQ b{color:var(--fg);font-weight:500}
+.fieldQ{margin:20px 0 9px}
+.inputQ{border:1px solid var(--accent);border-radius:6px;padding:9px 12px;margin-bottom:6px}
+.inputQ input{flex:1;font-size:15px;font-weight:550}
+.previewQ{background:var(--sub);border-radius:7px;padding:14px;margin:18px 0 12px}
+.previewQ strong{font-size:16px;color:var(--accent)}
+.previewQ .lineQ+.lineQ{margin-top:9px;font-size:12.5px}
+.previewQ svg{flex:none}
+.quotaQ .primary{color:var(--ink)}.quotaQ button:disabled{opacity:.5}
+.quotaQ .linkQ{font-size:12px;color:var(--accent)}
+.resourcesQ :is(h2,p){grid-column:1/-1}
+.quotaQ #modalP .editorQ{border:none;padding:0}
+@container(max-width:790px){.quotaQ .gridQ,.quotaQ .resourcesQ{display:block}.resourceQ{padding:12px}.editorQ{margin-top:12px}}
+.quotaQ #modalP label.inputQ{display:flex}.quotaQ .ruleQ{height:37px}
+
+.quotaQ input {font:inherit;color:inherit;background:var(--bg);border:1px solid var(--edge);border-radius:6px;padding:6px}
+.quotaQ .pri {background:var(--citrus);color:var(--ink)}

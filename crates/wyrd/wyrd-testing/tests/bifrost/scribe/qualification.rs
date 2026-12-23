@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 
@@ -250,7 +250,7 @@ async fn register_payload_table(
     register(
         server,
         tenant,
-        vala_bifrost_redux::catalog::TableRef::new(BifrostNamespace::Datasets, name),
+        bifrost_oracle::catalog::TableRef::new(BifrostNamespace::Datasets, name),
         vec![
             arrow::datatypes::Field::new("value", arrow::datatypes::DataType::Int64, false),
             arrow::datatypes::Field::new("payload", arrow::datatypes::DataType::Binary, false),

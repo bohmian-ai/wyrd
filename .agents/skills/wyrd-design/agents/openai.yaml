@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Design"
-  short_description: "Design a Wyrd change’s architecture together"
-  default_prompt: "Use $wyrd-design to understand my goal and existing context, research the options, and design the complete architecture with me. For every material design question, explain the context and options, recommend an approach with reasons, and ask for the specific decision. Maintain the design notes as we go."
+  short_description: "Scope initiatives and design a deliverable change"
+  default_prompt: "Use $wyrd-design to classify my request, settle shared architecture and recommend the next independently useful change."

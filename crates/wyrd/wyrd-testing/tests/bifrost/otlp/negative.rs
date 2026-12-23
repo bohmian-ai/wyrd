@@ -509,8 +509,8 @@ mod pg_tests {
             .server()
             .commit_bloom_revision(
                 tenant,
-                &vala_bifrost_redux::catalog::TableRef::new(
-                    vala_bifrost_redux::namespaces::BifrostNamespace::Traces,
+                &bifrost_oracle::catalog::TableRef::new(
+                    bifrost_oracle::namespaces::BifrostNamespace::Traces,
                     "spans",
                 ),
                 &["scope_name", "trace_state"],
@@ -601,8 +601,8 @@ mod pg_tests {
             .server()
             .commit_identity_partition_revision(
                 journey.server().data_tenant_id(),
-                &vala_bifrost_redux::catalog::TableRef::new(
-                    vala_bifrost_redux::namespaces::BifrostNamespace::Traces,
+                &bifrost_oracle::catalog::TableRef::new(
+                    bifrost_oracle::namespaces::BifrostNamespace::Traces,
                     "spans",
                 ),
                 "scope_name",
@@ -1779,7 +1779,7 @@ mod pg_tests {
         }
         .encode_to_vec();
         assert!(
-            expands.len() < vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            expands.len() < bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
             "the expanding export is within the wire ceiling: {}",
             expands.len()
         );

@@ -1,0 +1,57 @@
+.deploymentsD{font-size:13px;--pane:365px}
+.deploymentsD :is(h2,h3,p){margin:0}
+.deploymentsD h2{font-size:15px;font-weight:600;letter-spacing:-.025em}
+.deploymentsD code{font:12px/1.55 var(--font-mono);letter-spacing:-.025em;overflow-wrap:anywhere;white-space:normal}
+.deskD{display:flex;min-height:0;flex:1}
+.inventoryD{min-width:0;flex:1;display:flex;flex-direction:column;container-type:inline-size}
+.listHeadingD,.identityD,.stateD,.accessD,.paneHeadD,.keyD,.chainD>div,.inspectD h3,.linkD{display:flex;align-items:center;gap:8px}
+.listHeadingD,.paneHeadD{height:54px;border-bottom:1px solid var(--edge);padding:0 20px;flex:none}
+.listHeadingD>span:not(.grow){font-size:12px;color:var(--muted)}
+.listHeadingD>span:nth-child(2){background:var(--sub);border-radius:5px;padding:2px 7px}
+.listHeadingD .proposalD{font-weight:500;color:var(--accent)}
+.tableD{min-height:0;overflow:auto}
+.rowD{width:100%;display:grid;align-items:center;column-gap:10px;border-bottom:1px solid var(--edge);border-radius:0;min-height:61px;padding:8px 18px;color:var(--fg);grid-template-columns:1.1fr 1fr 1.35fr .9fr .9fr 16px;min-width:870px}
+.openedD .rowD{grid-template-columns:1.12fr 1fr 1.3fr .88fr 16px;min-width:695px}
+.rowD>div{min-width:0}
+.rowD>div>code{display:block}
+.rowD>svg,.subD,.identityD small,.headersD,.inspectD p{color:var(--muted)}
+.rowD.headersD{font-size:12px;font-weight:500;min-height:35px;background:var(--sub);position:sticky;top:0;z-index:1}
+.identityD{gap:10px}
+.identityD>svg,.paneHeadD>svg,.linkD,.chainD span{color:var(--accent)}
+.identityD strong{font-weight:550;font-size:14px}
+.identityD small{font-size:12px;display:block;margin-top:2px}
+.stateD,.accessD,.linkD{gap:5px;white-space:nowrap}
+.stateD{font-weight:500}
+.s0{color:var(--good)}.s1{color:var(--warning)}.s2{color:var(--bad)}
+.accessD svg,.keyD svg{color:var(--muted)}
+.rowD:hover,.rowD[aria-expanded=true]{background:var(--soft);color:var(--fg)}
+.rowD[aria-expanded=true]{box-shadow:inset 3px 0 var(--accent)}
+.rowD[aria-expanded=true]>svg{color:var(--accent)}
+.inspectD{flex:0 0 var(--pane);min-width:0;display:flex;flex-direction:column;border-left:1px solid var(--edge)}
+.paneHeadD{padding-right:12px}
+.paneBodyD{overflow:auto;padding:0 20px}
+.paneBodyD section{padding:17px 0;border-bottom:1px solid var(--edge)}
+.paneBodyD section:last-child{border:0}
+.paneBodyD h3{font-size:13px;font-weight:600;margin-bottom:8px}
+.paneBodyD h3:not(:first-child){margin-top:14px}
+.paneBodyD p{line-height:1.56;margin-top:5px}
+.paneBodyD strong{font-weight:500}
+.linkD{font-weight:500;font-size:13px}
+.linkD:hover{text-decoration:underline}
+.pathsD code{display:block;width:fit-content;background:var(--sub);padding:3px 7px;border-radius:4px}
+.pathsD code+code{margin-top:4px}
+.chainD{display:grid;gap:9px;padding-top:4px}
+.chainD+.chainD{border-top:1px solid var(--edge);margin-top:14px;padding-top:14px}
+.chainD span{width:21px;height:21px;display:grid;place-items:center;position:relative;border-radius:50%;font-size:11px;background:var(--soft);flex:none}
+.chainD>div+div>span:before{content:'';position:absolute;top:-9px;height:9px;border-left:1px solid var(--edge)}
+.keyD span{font-size:12px;margin-left:auto}
+.usageD .rowD{grid-template-columns:1.5fr 1.25fr .83fr .6fr .59fr .85fr 14px;min-width:745px;padding-inline:14px}
+.usageD .rowD>div:nth-child(n+3){text-align:right}
+.usageD .rowD>div:nth-child(6){font-weight:550}
+.noticeD{padding:10px 16px;color:var(--warning);background:var(--sub)}
+#destinationD{color:var(--fg);background:var(--bg);border:1px solid var(--edge);border-radius:10px;width:min(95%,405px);padding:20px}
+#destinationD::backdrop{background:#1e092144}
+#destinationD p{margin:16px 0}
+@container(max-width:1090px){.deploymentsD .inspectD{flex-basis:320px}}
+@container(max-width:740px){.variantD-c:not(.usageD) .rowD{min-width:0;grid-template-columns:minmax(0,1fr) auto 14px;gap:6px 10px;padding:13px 16px}.variantD-c:not(.usageD) .rowD.headersD{display:none}.variantD-c:not(.usageD) .rowD>svg{grid-column:3;grid-row:1}.variantD-c:not(.usageD) .rowD>div:nth-child(n+3){grid-column:1/-1;display:flex;gap:7px;flex-wrap:wrap;font-size:12px}.variantD-c:not(.usageD) .rowD>div:nth-child(5):before{content:'Credential';color:var(--muted)}}
+@container(max-width:890px){.deskD:has(.inspectD) .inventoryD{display:none}.deskD .inspectD{flex:1;border:0}}

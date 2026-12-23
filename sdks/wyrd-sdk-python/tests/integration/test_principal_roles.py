@@ -430,7 +430,7 @@ def test_another_familys_account_cannot_run_as_the_root(
         Bifrost(client=client_of(server, foreign, root)).sql(TENANT_WIDE, model=Count)
     assert foreign_root.value.code == "WYRD_AUTH_401_WORKLOAD_UID_REFUSED"
     selected = httpx.get(
-        f"{server.base_url}/v1/cards/by-uid/Service/{root}",
+        f"{server.base_url}/v1/tenants/{server.tenant_slug}/cards/by-uid/Service/{root}",
         headers={
             "x-wyrd-access-token": f"Bearer {client_of(server, foreign).access_token()}",
             "x-wyrd-workload-uid": root,

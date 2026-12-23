@@ -2,7 +2,7 @@
 //!
 //! A tenant has at most one `Active` connection that human login trusts and at
 //! most one `Candidate` staged to replace it. The lifecycle is headless:
-//! `PUT /v1/identity/oidc/candidate` stages or rotates, `POST .../test` starts
+//! `PUT /v1/tenants/{tenantKey}/identity/oidc/candidate` stages or rotates, `POST .../test` starts
 //! a real test sign-in that proves the exact candidate revision against the
 //! provider, and `POST .../activate` swaps it in. The bearer credential, never a request field, selects the
 //! tenant.
@@ -155,7 +155,7 @@ pub struct HumanConnectionView {
     pub callback_url: Option<String>,
 }
 
-/// `GET /v1/identity/oidc/connections` response.
+/// `GET /v1/tenants/{tenantKey}/identity/oidc/connections` response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -169,7 +169,7 @@ pub struct HumanConnectionsResponse {
     pub callback_url: Option<String>,
 }
 
-/// `PUT /v1/identity/oidc/candidate` body: stage or rotate the candidate.
+/// `PUT /v1/tenants/{tenantKey}/identity/oidc/candidate` body: stage or rotate the candidate.
 ///
 /// Also the rotation path for a secret or group-role map on an unchanged
 /// issuer: stage the same issuer with the new values, test, and activate.
@@ -265,7 +265,7 @@ impl ConnectionInput {
     }
 }
 
-/// `POST /v1/identity/oidc/candidate/test` body.
+/// `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -274,7 +274,7 @@ pub struct ConnectionTestRequest {
     pub expected_revision: u64,
 }
 
-/// `POST /v1/identity/oidc/candidate/test` response: the test sign-in to
+/// `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test` response: the test sign-in to
 /// complete.
 ///
 /// The candidate is marked tested only when a person completes this real
@@ -290,7 +290,7 @@ pub struct ConnectionTestResponse {
     pub authorization_url: AbsoluteUrl,
 }
 
-/// `POST /v1/identity/oidc/candidate/activate` body.
+/// `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/activate` body.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -315,7 +315,7 @@ pub struct LoginPolicyConnection {
     pub revision: u64,
 }
 
-/// `GET /v1/identity/login-policy` response: whether the tenant requires
+/// `GET /v1/tenants/{tenantKey}/identity/login-policy` response: whether the tenant requires
 /// company SSO, and what enabling it would affect.
 ///
 /// Read by tenant administrators before they confirm a change. The warning
@@ -339,7 +339,7 @@ pub struct LoginPolicyView {
     pub users_without_company_identity: u64,
 }
 
-/// `PUT /v1/identity/login-policy` body: the desired policy and the
+/// `PUT /v1/tenants/{tenantKey}/identity/login-policy` body: the desired policy and the
 /// revisions the administrator confirmed it against.
 ///
 /// Only a browser session created by a company sign-in through the current
@@ -368,7 +368,7 @@ pub fn refuse_human_trusted_issuer(principal_kind: IssuerTokenPolicy) -> Result<
     if principal_kind == IssuerTokenPolicy::Human {
         return Err(WyrdError::HumanConnectionRequired {
             message: "trusted issuers are workload-only; configure human login through the \
-                      tenant OIDC connection API (/v1/identity/oidc)"
+                      tenant OIDC connection API (/v1/tenants/{tenantKey}/identity/oidc)"
                 .to_owned(),
             details: serde_json::json!({ "principal_kind": "human" }),
         });

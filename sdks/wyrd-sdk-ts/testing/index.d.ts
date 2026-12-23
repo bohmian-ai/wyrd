@@ -7,6 +7,7 @@ import type {
 } from "wyrd-ai";
 
 export {
+  minScribeOutboxCapacity,
   type NativeBrowserAnswer,
   type NativeGithubAppMock,
   type NativeGithubBrowser,

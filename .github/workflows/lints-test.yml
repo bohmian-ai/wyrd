@@ -28,9 +28,12 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       ui: ${{ steps.filter.outputs.ui }}
       package_server: ${{ steps.filter.outputs.package_server }}
+      package_server_debian: ${{ steps.filter.outputs.package_server_debian }}
+      package_server_rocky: ${{ steps.filter.outputs.package_server_rocky }}
       full_gate: ${{ steps.filter.outputs.full_gate }}
       rust_packages: ${{ steps.filter.outputs.rust_packages }}
       ci_jobs: ${{ steps.filter.outputs.ci_jobs }}
+      change_base: ${{ steps.filter.outputs.change_base }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,7 +45,9 @@ jobs:
         env:
           WYRD_CHANGE_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           WYRD_CHANGE_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-        run: .github/scripts/detect-changes.sh
+        run: |
+          echo "change_base=${WYRD_CHANGE_BASE}" >> "$GITHUB_OUTPUT"
+          .github/scripts/detect-changes.sh
 
   # The full gate's shards already run every Linux lane, so a full-gate change
   # runs the SDK platform jobs on macOS only; a selected change runs them on
@@ -96,6 +101,8 @@ jobs:
         uses: runs-on/action@v2
 
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: ./.github/actions/setup-rust-ci
         with:
@@ -122,8 +129,9 @@ jobs:
 
       - name: Run lanes
         env:
-          RUST_LOG: info,vala_bifrost_redux::oracle=debug,wyrd_server::http::router=debug
+          RUST_LOG: info,bifrost_oracle::oracle=debug,wyrd_server::http::router=debug
           WYRD_TEST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
+          WYRD_CHANGE_BASE: ${{ needs.changes.outputs.change_base }}
           CI_LANES: ${{ matrix.job.lanes }}
         run: |
           printf '### Lane timings\n\n| lane | duration |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
@@ -280,26 +288,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The UI typechecks and tests against the built wyrd-ai addon. It runs
-      # whenever the addon changes, so it refreshes the Linux napi cache.
-      - uses: ./.github/actions/setup-rust-ci
+      # The SPA is pure browser TypeScript + Vite and has no wyrd-ai N-API addon dependency.
+      - uses: jdx/mise-action@v3
         with:
-          cache-key: napi
-          save-cache: "true"
+          install_args: node npm:pnpm
+          cache: true
 
-      - name: Typecheck and test the UI
+      - name: Typecheck and test the SPA
         run: mise run ui:check
 
       - name: Token drift lock
         working-directory: crates/wyrd/wyrd-server/wyrd-ui
         run: node brand/gen-theme.mjs --check
 
-  # The official debian image built from this runner's bundle, then both
-  # startup journeys against it, on Linux x86 and arm.
+  # The official debian image built once from this runner's bundle, then both
+  # startup modes and the container identity journey against that exact ID.
   image:
     name: image (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server == 'true'
+    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server_debian == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -318,12 +325,88 @@ jobs:
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev pkg-config lld
 
-      - name: Startup journeys
-        run: mise run test:server:startup
+      - name: Build official image and run startup and container identity journeys
+        run: |
+          image_id="$(scripts/build.sh image debian wyrd:ci)"
+          echo "Built official image: $image_id"
+          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
+          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
+
+  # Build the Rocky Linux 9 glibc-linked server bundle inside a Rocky 9 container,
+  # then verify the official Rocky image on a Docker-enabled host.
+  build-rocky-bundle:
+    name: rocky bundle (amd64)
+    needs: changes
+    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server_rocky == 'true'
+    runs-on: ubuntu-24.04
+    container: rockylinux:9
+    timeout-minutes: 90
+    steps:
+      - name: Install Rocky build packages
+        run: |
+          dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make perl perl-Digest-SHA \
+            git tar gzip xz pkgconf-pkg-config openssl-devel libcurl-devel libatomic
+          dnf clean all
+
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust protoc cmake node npm:pnpm
+          cache: true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-rocky-bundle
+
+      - name: Build Rocky server bundle
+        run: |
+          scripts/build.sh bundle
+          tar -czf wyrd-server-rocky.tar.gz -C release .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-wyrd-server-rocky
+          path: wyrd-server-rocky.tar.gz
+          retention-days: 1
+
+  image-rocky:
+    name: image (rocky-9-amd64)
+    needs: [changes, build-rocky-bundle]
+    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server_rocky == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          docker-images: "false"
+          cache-key: image-rocky-amd64
+          save-cache: "true"
+
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev pkg-config lld
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ci-wyrd-server-rocky
+          path: ./artifacts
+
+      - name: Build official Rocky image and run startup and container identity journeys
+        run: |
+          mkdir -p release
+          tar -xzf ./artifacts/wyrd-server-rocky.tar.gz -C release
+          revision="$(git rev-parse HEAD)"
+          image_id="$(docker build -q -f docker/official/rocky/Dockerfile \
+            --label "org.opencontainers.image.revision=$revision" -t wyrd:ci-rocky .)"
+          echo "Built official Rocky image: $image_id"
+          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
+          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
 
   ci-complete:
     name: ci complete
-    needs: [changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image]
+    needs: [changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, build-rocky-bundle, image-rocky]
     # Not always(): a superseded run must stop here, or the next push's run
     # waits for this job before the concurrency group lets it start.
     if: ${{ !cancelled() }}
@@ -345,3 +428,5 @@ jobs:
           "${{ needs.docs.result }}"
           "${{ needs.ui.result }}"
           "${{ needs.image.result }}"
+          "${{ needs.build-rocky-bundle.result }}"
+          "${{ needs.image-rocky.result }}"

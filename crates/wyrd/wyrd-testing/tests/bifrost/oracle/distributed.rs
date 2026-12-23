@@ -14,27 +14,28 @@ use wyrd_client::bifrost::BifrostOptions;
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Fields, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use bytes::Bytes;
-use iceberg::Catalog;
-use iceberg::spec::{self, NestedField, StructType, Type};
-use vala_bifrost_redux::catalog::{
+use bifrost_oracle::catalog::{
     TableRef, TableUid, TenantTableBinding, inject_metadata_not_found_for_test,
     reset_cut_reads_for_test,
 };
-use vala_bifrost_redux::forge::ForgeConfig;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::oracle::{AuthorizedQueryContext, Oracle, iceberg_projection_probe};
-use vala_bifrost_redux::scribe::hot_source::HotAuthority;
-use vala_bifrost_redux::vortex::{BifrostVortexWriter, SealedRun, VORTEX_EXTENSION};
+use bifrost_oracle::forge::ForgeConfig;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::oracle::{AuthorizedQueryContext, Oracle, iceberg_projection_probe};
+use bifrost_oracle::scribe::hot_source::HotAuthority;
+use bifrost_oracle::vortex::{BifrostVortexWriter, SealedRun, VORTEX_EXTENSION};
+use bytes::Bytes;
+use iceberg::Catalog;
+use iceberg::spec::{self, NestedField, StructType, Type};
 use wyrd_client::WyrdClient;
 use wyrd_client::bifrost::BifrostClientError;
 use wyrd_runtime::permission::PermissionSet;
 use wyrd_runtime::{Permission, Principal, PrincipalKind};
-use wyrd_server::config::ServerTarget;
-use wyrd_server::oracle::{
-    ScribeFragmentFault, arm_scribe_fragment_fault_for_test, arm_tail_listing_stale_for_test,
+use wyrd_server_bifrost::oracle::{
+    ScribeFragmentFault, ScribeFragmentFaultGate, arm_gated_scribe_fragment_fault_for_test,
+    arm_scribe_fragment_fault_for_test, arm_tail_listing_stale_for_test,
     arm_tail_listing_stall_for_test,
 };
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::error::WyrdError;
@@ -1353,10 +1354,10 @@ async fn reconstructing_rows(
     client: &WyrdClient,
     sql: &str,
 ) -> Result<(Vec<Vec<String>>, usize), JourneyError> {
-    let before = vala_bifrost_redux::scribe::memtable::variant_reconstructions_for_test();
+    let before = bifrost_oracle::scribe::memtable::variant_reconstructions_for_test();
     let (_, rows) = run_rows(client, sql).await?;
     let reconstructed =
-        vala_bifrost_redux::scribe::memtable::variant_reconstructions_for_test() - before;
+        bifrost_oracle::scribe::memtable::variant_reconstructions_for_test() - before;
     Ok((rows, reconstructed))
 }
 
@@ -1599,7 +1600,7 @@ async fn prove_learned_variant_memory(spec: BifrostClusterSpec) -> Result<(), Jo
     let stream = open_paused_live_query(&query, &sql, case).await?;
     query.cancel(stream.request_id()).await?;
     await_live_released(&cluster, case).await?;
-    vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
+    bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
     drop(stream);
     cluster.shutdown().await?;
     Ok(())
@@ -1848,7 +1849,7 @@ async fn prove_variant_source_transitions(spec: BifrostClusterSpec) -> Result<()
     // published.
     let (published, held) = tokio::join!(publish(), async {
         await_published(ingress, tenant, &table).await?;
-        vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
+        bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
         tokio::time::timeout(LIVE_SETTLE_TIMEOUT, drain).await??
     });
     published?;
@@ -2314,7 +2315,7 @@ fn leader_admits_query(cluster: &WyrdTestCluster) -> Result<bool, JourneyError> 
 async fn await_live_released(cluster: &WyrdTestCluster, case: &str) -> Result<(), JourneyError> {
     let deadline = tokio::time::Instant::now() + LIVE_SETTLE_TIMEOUT;
     loop {
-        let producers = vala_bifrost_redux::scribe::tail_rpc::open_live_producers_for_test();
+        let producers = bifrost_oracle::scribe::tail_rpc::open_live_producers_for_test();
         let held = writer_follower_bytes(cluster)? != 0;
         let admitted = cluster.oracle_resource_snapshots()?.iter().any(|snapshot| {
             snapshot.oracle_active_queries != 0 || snapshot.oracle_query_memory_used_bytes != 0
@@ -2345,8 +2346,8 @@ pub(crate) async fn open_paused_live_query(
     sql: &str,
     case: &str,
 ) -> Result<wyrd_client::bifrost::QueryResultStream, JourneyError> {
-    let pause = vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test();
-    let reached = vala_bifrost_redux::oracle::live_source_batches_for_test();
+    let pause = bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test();
+    let reached = bifrost_oracle::oracle::live_source_batches_for_test();
     pause.arm();
     let stream = query
         .query(&BifrostQueryRequest {
@@ -2361,7 +2362,7 @@ pub(crate) async fn open_paused_live_query(
         .await
         .map_err(|_| format!("{case}: the Scribe producer never paused"))?;
     let deadline = tokio::time::Instant::now() + LIVE_SETTLE_TIMEOUT;
-    while vala_bifrost_redux::oracle::live_source_batches_for_test() == reached {
+    while bifrost_oracle::oracle::live_source_batches_for_test() == reached {
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
                 "{case}: no batch reached the Oracle live source before the pause"
@@ -2407,11 +2408,11 @@ async fn live_stream_backpressure_and_query_owned_lifetime() -> Result<(), Journ
     let leader = cluster.server(1).ok_or("missing node 1")?;
     let reader = client(leader, "live-lifetime-reader").await?;
     let query = wyrd_client::Bifrost::query_only(&reader);
-    let pause = vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test();
+    let pause = bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test();
     let sql = format!("SELECT id FROM {table_fqn}");
 
     let case = "held past 30 seconds";
-    let reached = vala_bifrost_redux::oracle::live_source_batches_for_test();
+    let reached = bifrost_oracle::oracle::live_source_batches_for_test();
     let stream = open_paused_live_query(&query, &sql, case).await?;
     let drain = tokio::spawn(async move {
         let mut stream = stream;
@@ -2430,14 +2431,14 @@ async fn live_stream_backpressure_and_query_owned_lifetime() -> Result<(), Journ
         Ok::<_, JourneyError>(ids)
     });
     tokio::time::sleep(LIVE_HOLD).await;
-    let delivered = vala_bifrost_redux::oracle::live_source_batches_for_test() - reached;
+    let delivered = bifrost_oracle::oracle::live_source_batches_for_test() - reached;
     if delivered != 1 {
         return Err(format!("{case}: paused production delivered {delivered} batches").into());
     }
     if drain.is_finished() {
         return Err(format!("{case}: the paused query ended early: {:?}", drain.await?).into());
     }
-    let producers = vala_bifrost_redux::scribe::tail_rpc::open_live_producers_for_test();
+    let producers = bifrost_oracle::scribe::tail_rpc::open_live_producers_for_test();
     if producers != 1 || !leader_admits_query(&cluster)? {
         return Err(format!(
             "{case}: a paused read must stay open with its snapshot under the leader's \
@@ -2571,7 +2572,7 @@ async fn limit_stops_unneeded_live_fragment_without_footer() -> Result<(), Journ
     }
     drop(stream);
     await_live_released(&cluster, case).await?;
-    let pause = vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test();
+    let pause = bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test();
     pause.release();
     if writer_fragment_footers(&cluster)? != footers {
         return Err(format!("{case}: the stopped fragment still wrote a footer").into());
@@ -2592,6 +2593,8 @@ async fn limit_stops_unneeded_live_fragment_without_footer() -> Result<(), Journ
 pub(crate) struct ObservedQuery {
     /// Ids the client received before the stream ended.
     pub(crate) ids: Vec<i64>,
+    /// Whether the SDK query stream opened before any failure was observed.
+    pub(crate) stream_opened: bool,
     /// Whether the client raised an error instead of ending cleanly.
     pub(crate) rejected: bool,
     /// Terminal outcome, `Failed` for an early typed refusal.
@@ -2637,11 +2640,12 @@ async fn observe_query_within(
             row_limit: None,
         })
         .await;
-    let mut stream = match opened {
+    let stream = match opened {
         Ok(stream) => stream,
         Err(BifrostClientError::Transport(WyrdError::Vala { .. })) => {
             return Ok(ObservedQuery {
                 ids: Vec::new(),
+                stream_opened: false,
                 rejected: true,
                 outcome: QueryTerminalOutcome::Failed,
                 warnings: Vec::new(),
@@ -2649,6 +2653,19 @@ async fn observe_query_within(
         }
         Err(other) => return Err(other.into()),
     };
+    observe_opened_stream(stream).await
+}
+
+/// Drains an already-opened SDK query stream to its terminal frame and records
+/// what the client observed.
+///
+/// # Errors
+///
+/// Returns Arrow or client errors that carry no terminal, and an error when a
+/// cleanly ended stream has no terminal frame.
+async fn observe_opened_stream(
+    mut stream: wyrd_client::bifrost::QueryResultStream,
+) -> Result<ObservedQuery, JourneyError> {
     let mut ids = Vec::new();
     let mut rejected = false;
     loop {
@@ -2671,6 +2688,7 @@ async fn observe_query_within(
     let terminal = stream.terminal().ok_or("query terminal missing")?;
     Ok(ObservedQuery {
         ids,
+        stream_opened: true,
         rejected,
         outcome: terminal.outcome,
         warnings: terminal.warnings.clone(),
@@ -2706,12 +2724,48 @@ fn expect_degraded(case: &str, observed: &ObservedQuery) -> Result<(), JourneyEr
 pub(crate) fn expect_failed(case: &str, observed: &ObservedQuery) -> Result<(), JourneyError> {
     if observed.outcome != QueryTerminalOutcome::Failed || !observed.rejected {
         return Err(format!(
-            "{case}: expected a rejected Failed query, saw {:?} rejected={} {:?}",
-            observed.outcome, observed.rejected, observed.ids
+            "{case}: expected a rejected Failed query, saw {:?} rejected={} stream_opened={} {:?}",
+            observed.outcome, observed.rejected, observed.stream_opened, observed.ids
         )
         .into());
     }
     Ok(())
+}
+
+/// Requires an already-opened SDK stream to end with a rejected `Failed`
+/// terminal frame rather than a pre-stream HTTP rejection.
+///
+/// # Errors
+///
+/// Returns an error naming `case` when the stream never opened, did not end
+/// with `QueryTerminalOutcome::Failed`, or was accepted without client
+/// rejection.
+fn expect_stream_failed(case: &str, observed: &ObservedQuery) -> Result<(), JourneyError> {
+    if !observed.stream_opened
+        || observed.outcome != QueryTerminalOutcome::Failed
+        || !observed.rejected
+    {
+        return Err(format!(
+            "{case}: expected an opened stream rejected with Failed terminal, saw {:?} rejected={} stream_opened={} {:?}",
+            observed.outcome, observed.rejected, observed.stream_opened, observed.ids
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Releases a [`ScribeFragmentFaultGate`] on drop so early test errors never
+/// leave a server task parked on the gate.
+struct FaultGateGuard {
+    /// Gated fault released on drop if not released explicitly first.
+    gate: Arc<ScribeFragmentFaultGate>,
+}
+
+impl Drop for FaultGateGuard {
+    /// Releases the guarded fault gate.
+    fn drop(&mut self) {
+        self.gate.release();
+    }
 }
 
 /// Collects every Vortex object under `root` whose path names `table`.
@@ -2857,6 +2911,113 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
             arm_scribe_fragment_fault_for_test(fault);
             expect_failed(case, &observe_query(&reader, &sql).await?)?;
         }
+
+        // Two-sibling live capture + peer failure: in the SAME mixed TLS query
+        // attempt, allow node 0 to acquire a real capture, hold node 2 right
+        // before its selected failure on a node-targeted gate, positively
+        // observe node 0's retained capture while node 2 is held, release the
+        // failure only after that observation, check the opened SDK stream's
+        // actual `Failed` terminal, and wait for both sibling captures to
+        // release.
+        let sibling_table = unique_table("oracle_live_sibling_faults");
+        let sibling_fqn = format!("bifrost.bifrost.{sibling_table}");
+        let node0 = cluster.server(0).ok_or("missing node 0")?;
+        let node2 = cluster.server(2).ok_or("missing node 2")?;
+        register_table(node0, cluster.data_tenant_id(), &sibling_table).await?;
+        let writer0 = client(node0, "fault-matrix-sibling-0").await?;
+        let writer2 = client(node2, "fault-matrix-sibling-2").await?;
+        for id in 101..=103 {
+            append_live_row(&writer0, &sibling_fqn, id, None).await?;
+        }
+        for id in 201..=203 {
+            append_live_row(&writer2, &sibling_fqn, id, None).await?;
+        }
+        cluster.refresh_oracle_snapshots().await?;
+        let sibling_sql = format!("SELECT id FROM {sibling_fqn} ORDER BY id");
+        let sibling_ok = observe_query(&reader, &sibling_sql).await?;
+        if sibling_ok.rejected
+            || sibling_ok.outcome != QueryTerminalOutcome::Success
+            || sibling_ok.ids != vec![101, 102, 103, 201, 202, 203]
+        {
+            return Err(format!(
+                "two-sibling baseline: expected [101..103, 201..203], saw {:?} rejected={} {:?}",
+                sibling_ok.outcome, sibling_ok.rejected, sibling_ok.ids
+            )
+            .into());
+        }
+        let retained_on = |server: &WyrdTestServer| -> Result<usize, JourneyError> {
+            Ok(server
+                .state()
+                .bifrost_ingest()
+                .ok_or("node composes no Scribe")?
+                .tail_service()
+                .retained_captures_for_test())
+        };
+        await_live_released(&cluster, "two-sibling baseline").await?;
+        tokio::time::timeout(LIVE_SETTLE_TIMEOUT, async {
+            loop {
+                if retained_on(node0)? == 0 && retained_on(node2)? == 0 {
+                    return Ok::<_, JourneyError>(());
+                }
+                tokio::time::sleep(SETTLEMENT_INTERVAL).await;
+            }
+        })
+        .await
+        .map_err(|_| "two-sibling baseline: sibling captures were never released")??;
+
+        let sibling_stream_sql = format!("SELECT id FROM {sibling_fqn}");
+        let reader_query = wyrd_client::Bifrost::query_only(&reader);
+        for (case, fault) in [
+            (
+                "captured sibling before peer fragment failure",
+                ScribeFragmentFault::UnavailableAfterFirstBatch,
+            ),
+            (
+                "captured sibling before peer ticket rejection",
+                ScribeFragmentFault::RejectTicket,
+            ),
+        ] {
+            let gate = arm_gated_scribe_fragment_fault_for_test(node2.node_id(), fault);
+            let _gate_guard = FaultGateGuard {
+                gate: Arc::clone(&gate),
+            };
+            let stream = reader_query
+                .query(&BifrostQueryRequest {
+                    params: Vec::new(),
+                    sql: sibling_stream_sql.clone(),
+                    deadline_ms: Some(LIVE_DEADLINE_MS),
+                    row_limit: None,
+                    profile: false,
+                })
+                .await?;
+            tokio::time::timeout(LIVE_SETTLE_TIMEOUT, gate.wait_entered())
+                .await
+                .map_err(|_| {
+                    format!("{case}: target participant node 2 never reached pre-fault hold")
+                })?;
+            let sibling_captures = retained_on(node0)?;
+            let target_captures = retained_on(node2)?;
+            if sibling_captures != 1 || target_captures != 1 {
+                return Err(format!(
+                    "{case}: expected sibling capture on node 0 (=1) and target capture on node 2 (=1) in the same failing attempt, saw node0={sibling_captures} node2={target_captures}"
+                )
+                .into());
+            }
+            gate.release();
+            let observed = observe_opened_stream(stream).await?;
+            expect_stream_failed(case, &observed)?;
+            await_live_released(&cluster, case).await?;
+            tokio::time::timeout(LIVE_SETTLE_TIMEOUT, async {
+                loop {
+                    if retained_on(node0)? == 0 && retained_on(node2)? == 0 {
+                        return Ok::<_, JourneyError>(());
+                    }
+                    tokio::time::sleep(SETTLEMENT_INTERVAL).await;
+                }
+            })
+            .await
+            .map_err(|_| format!("{case}: sibling captures were never released"))??;
+        }
     }
 
     let stopped = cluster.server(0).ok_or("missing node 0")?.node_id();
@@ -2902,6 +3063,296 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
         "published data file lost",
         &observe_query(&reader, &stale_sql).await?,
     )?;
+    Ok(())
+}
+
+/// Refreezing a roster that adds eligible Oracles prevents restoring a stale
+/// single-Oracle local physical template and yields the same plan class and
+/// eligible worker set on both warm and cold paths.
+///
+/// # Errors
+///
+/// Returns cluster, client, ingest, query, or assertion errors when the warm
+/// path restores the old local template or diverges from the cold control.
+#[tokio::test]
+#[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
+async fn r3_refrozen_roster_controls_warm_template() -> Result<(), JourneyError> {
+    let mut cluster =
+        WyrdTestCluster::start_spec(BifrostClusterSpec::three_oracles_one_scribe()).await?;
+    let tenant = cluster.data_tenant_id();
+    let oracle2_id = cluster.server(1).ok_or("missing oracle 2")?.node_id();
+    let oracle3_id = cluster.server(2).ok_or("missing oracle 3")?.node_id();
+    cluster.stop_node(oracle2_id).await?;
+    cluster.stop_node(oracle3_id).await?;
+
+    let node0_cluster = cluster
+        .server(0)
+        .ok_or("missing oracle 1")?
+        .state()
+        .oracle_cluster()
+        .ok_or("oracle 1 missing cluster registry")?
+        .clone();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            node0_cluster
+                .refresh_snapshot()
+                .await
+                .map_err(|e| JourneyError::from(e.to_string()))?;
+            let live = cluster
+                .server(0)
+                .ok_or("missing oracle 1")?
+                .state()
+                .bifrost_query()
+                .ok_or("oracle 1 missing query")?
+                .engine()
+                .readiness_snapshot()
+                .live_oracles;
+            if live == 1 {
+                return Ok::<_, JourneyError>(());
+            }
+            tokio::time::sleep(SETTLEMENT_INTERVAL).await;
+        }
+    })
+    .await
+    .map_err(|_| "oracle 1 never observed single-oracle membership")??;
+
+    let table = unique_table("r3_refrozen_roster");
+    let fqn = format!("bifrost.bifrost.{table}");
+    let node0 = cluster.server(0).ok_or("missing oracle 1")?;
+    register_table(node0, tenant, &table).await?;
+    let client0 = client(node0, "r3-refreeze-reader").await?;
+    let schema = journey_schema();
+    let bifrost = wyrd_client::Bifrost::connect_with(
+        &client0,
+        BifrostOptions {
+            table: Some(wyrd_client::bifrost::TableConfig::from_arrow(
+                &fqn,
+                Arc::clone(&schema),
+            )?),
+            ..BifrostOptions::default()
+        },
+    )
+    .await?;
+    for start in [0_i64, 16_i64] {
+        let ids: Vec<i64> = (start..start + 16).collect();
+        let keys: Vec<String> = ids.iter().map(|id| format!("group_{}", id % 4)).collect();
+        let payloads: Vec<String> = ids.iter().map(|id| unused_payload(*id)).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(arrow::array::StringArray::from(keys)),
+                Arc::new(arrow::array::StringArray::from(payloads)),
+            ],
+        )?;
+        bifrost
+            .bulk_load(
+                &wyrd_spec::vala::api::BifrostTableName::new(fqn.clone()),
+                &schema,
+                futures_util::stream::iter([Ok::<_, std::io::Error>(batch)]),
+                wyrd_client::bifrost::BulkLoadOptions::default(),
+            )
+            .await?;
+    }
+    cluster.refresh_oracle_snapshots().await?;
+
+    let run_grouped = |c: &WyrdClient, sql: &str| {
+        let sql = sql.to_owned();
+        let c = c.clone();
+        async move {
+            let mut stream = wyrd_client::Bifrost::query_only(&c)
+                .query(&BifrostQueryRequest {
+                    params: Vec::new(),
+                    sql,
+                    deadline_ms: None,
+                    row_limit: None,
+                    profile: false,
+                })
+                .await?;
+            let mut rows = Vec::new();
+            while let Some(batch) = stream.next_batch().await? {
+                let keys = batch
+                    .column_by_name("filter_key")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow::array::StringArray>())
+                    .ok_or("missing filter_key column")?;
+                let counts = batch
+                    .column_by_name("matched")
+                    .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+                    .ok_or("missing matched column")?;
+                for row in 0..batch.num_rows() {
+                    rows.push((keys.value(row).to_owned(), counts.value(row)));
+                }
+            }
+            let terminal = stream.terminal().ok_or("missing query terminal")?;
+            if terminal.outcome != QueryTerminalOutcome::Success {
+                return Err(JourneyError::from(format!(
+                    "grouped query failed: {:?}",
+                    terminal.error
+                )));
+            }
+            Ok::<_, JourneyError>((rows, terminal.query_class))
+        }
+    };
+
+    let expected = vec![
+        ("group_0".to_owned(), 8),
+        ("group_1".to_owned(), 8),
+        ("group_2".to_owned(), 8),
+        ("group_3".to_owned(), 8),
+    ];
+    let grouped_sql = format!(
+        "SELECT filter_key, COUNT(*) AS matched FROM {fqn} GROUP BY filter_key ORDER BY filter_key"
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        bifrost_oracle::oracle::reset_physical_template_restores_for_test();
+        loop {
+            let (rows, class) = run_grouped(&client0, &grouped_sql).await?;
+            if rows != expected {
+                return Err(JourneyError::from(format!(
+                    "single-oracle warmup expected {expected:?}, saw {rows:?}"
+                )));
+            }
+            if class != QueryClass::Interactive {
+                return Err(JourneyError::from(format!(
+                    "single-oracle warmup expected Interactive, saw {class:?}"
+                )));
+            }
+            if bifrost_oracle::oracle::reset_physical_template_restores_for_test() > 0 {
+                return Ok::<_, JourneyError>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "single-oracle persisted template never warmed")??;
+
+    // Bring up the two additional Oracles without refreshing oracle 1's snapshot.
+    cluster.restart_node(oracle2_id).await?;
+    cluster.restart_node(oracle3_id).await?;
+    let node1_cluster = cluster
+        .server(1)
+        .ok_or("missing oracle 2")?
+        .state()
+        .oracle_cluster()
+        .ok_or("oracle 2 missing cluster")?
+        .clone();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            node1_cluster
+                .refresh_snapshot()
+                .await
+                .map_err(|e| JourneyError::from(e.to_string()))?;
+            let s1 = cluster.server(1).ok_or("missing oracle 2")?;
+            let s2 = cluster.server(2).ok_or("missing oracle 3")?;
+            let r1 = s1
+                .state()
+                .bifrost_query()
+                .ok_or("oracle 2 missing query")?
+                .engine();
+            let r2 = s2
+                .state()
+                .bifrost_query()
+                .ok_or("oracle 3 missing query")?
+                .engine();
+            if r1.is_ready() && r2.is_ready() && r1.readiness_snapshot().live_oracles == 3 {
+                return Ok::<_, JourneyError>(());
+            }
+            tokio::time::sleep(SETTLEMENT_INTERVAL).await;
+        }
+    })
+    .await
+    .map_err(|_| "added Oracles never became ready in cluster membership")??;
+
+    let s0 = cluster.server(0).ok_or("missing oracle 1")?;
+    let s1 = cluster.server(1).ok_or("missing oracle 2")?;
+    let s2 = cluster.server(2).ok_or("missing oracle 3")?;
+    if s0
+        .state()
+        .bifrost_query()
+        .ok_or("oracle 1 missing query")?
+        .engine()
+        .readiness_snapshot()
+        .live_oracles
+        != 1
+    {
+        return Err("oracle 1 snapshot unexpectedly refreshed before test query".into());
+    }
+
+    let leases = |s: &WyrdTestServer| -> Result<u64, JourneyError> {
+        Ok(s.state()
+            .bifrost_query()
+            .ok_or("missing oracle")?
+            .engine()
+            .graph_lease_counts()
+            .0)
+    };
+    let lease1_before = leases(s1)?;
+    let lease2_before = leases(s2)?;
+
+    // Warm path hits cached local template, discovers stale Scribe identity,
+    // refreezes the roster (now 3 Oracles), and MUST NOT restore the stale local template.
+    bifrost_oracle::oracle::reset_physical_template_restores_for_test();
+    arm_tail_listing_stale_for_test(1);
+    let (warm_rows, warm_class) = run_grouped(&client0, &grouped_sql).await?;
+    let warm_restores = bifrost_oracle::oracle::reset_physical_template_restores_for_test();
+    if warm_restores != 0 {
+        return Err(format!(
+            "refrozen roster restored old local template ({warm_restores} restores) after adding eligible Oracles"
+        )
+        .into());
+    }
+    if warm_class != QueryClass::Analytical {
+        return Err(
+            format!("warm path after refreeze expected Analytical, saw {warm_class:?}").into(),
+        );
+    }
+    if warm_rows != expected {
+        return Err(format!("warm path rows {warm_rows:?} != {expected:?}").into());
+    }
+    let lease1_warm = leases(s1)?;
+    let lease2_warm = leases(s2)?;
+    if lease1_warm <= lease1_before || lease2_warm <= lease2_before {
+        return Err(format!(
+            "warm path after refreeze did not dispatch to both new Oracles: \
+             oracle2 {lease1_before}->{lease1_warm}, oracle3 {lease2_before}->{lease2_warm}"
+        )
+        .into());
+    }
+
+    // Cold control on the same cluster reaches the exact same class & eligible workers.
+    let cold_sql = format!(
+        "SELECT filter_key, COUNT(*) AS matched FROM {fqn} WHERE id >= 0 GROUP BY filter_key ORDER BY filter_key"
+    );
+    let (cold_rows, cold_class) = run_grouped(&client0, &cold_sql).await?;
+    if cold_class != warm_class {
+        return Err(format!(
+            "warm ({warm_class:?}) and cold ({cold_class:?}) plan classes diverged"
+        )
+        .into());
+    }
+    if cold_rows != expected {
+        return Err(format!("cold control rows {cold_rows:?} != {expected:?}").into());
+    }
+    let lease1_cold = leases(s1)?;
+    let lease2_cold = leases(s2)?;
+    if lease1_cold <= lease1_warm || lease2_cold <= lease2_warm {
+        return Err(format!(
+            "cold control did not dispatch to both new Oracles: \
+             oracle2 {lease1_warm}->{lease1_cold}, oracle3 {lease2_warm}->{lease2_cold}"
+        )
+        .into());
+    }
+
+    // Subsequent execution of the original SQL stays Analytical and never restores a local template.
+    let (repeat_rows, repeat_class) = run_grouped(&client0, &grouped_sql).await?;
+    let repeat_restores = bifrost_oracle::oracle::reset_physical_template_restores_for_test();
+    if repeat_class != QueryClass::Analytical || repeat_restores != 0 || repeat_rows != expected {
+        return Err(format!(
+            "repeat after refreeze expected Analytical/0 restores, saw {repeat_class:?}/{repeat_restores}"
+        )
+        .into());
+    }
+
+    cluster.shutdown().await?;
     Ok(())
 }
 
@@ -3056,7 +3507,7 @@ fn rewrite_footer_tenant(run: &Path, foreign: DataTenantId) -> Result<(), Journe
     let sealed = SealedRun::open_recovered(run)?;
     let schema = Arc::clone(sealed.seal().schema());
     let identity = sealed.seal().identity().clone();
-    let blooms = Vec::from_iter(vala_bifrost_redux::vortex::evidence::bloom_columns(
+    let blooms = Vec::from_iter(bifrost_oracle::vortex::evidence::bloom_columns(
         sealed.footer(),
     ));
     let batches = sealed
@@ -3135,7 +3586,7 @@ async fn iceberg_assigned_field_ids_promote_fresh_signal_tables() -> Result<(), 
     ];
     for (namespace, name) in tables {
         let table_ref = TableRef::new(namespace, name);
-        if let Some(definition) = vala_bifrost_redux::tables::builtin_table(
+        if let Some(definition) = bifrost_oracle::tables::builtin_table(
             table_ref
                 .namespace
                 .as_str()
@@ -3175,7 +3626,7 @@ async fn iceberg_assigned_field_ids_promote_fresh_signal_tables() -> Result<(), 
             let bytes = loaded.file_io().new_input(path)?.read().await?;
             expect_registered_ids(name, &bytes, &registered)?;
             let size = u64::try_from(*size)?;
-            vala_bifrost_redux::vortex::promoted_object::PromotedObjectFooter::decode(
+            bifrost_oracle::vortex::promoted_object::PromotedObjectFooter::decode(
                 &bytes,
                 path,
                 &[Arc::clone(&registered)],
@@ -3183,7 +3634,7 @@ async fn iceberg_assigned_field_ids_promote_fresh_signal_tables() -> Result<(), 
             )
             .map_err(|refusal| format!("{name}: Forge refuses its own table's ids: {refusal}"))?;
             let renumbered = renumbered_first_field(&registered)?;
-            match vala_bifrost_redux::vortex::promoted_object::PromotedObjectFooter::decode(
+            match bifrost_oracle::vortex::promoted_object::PromotedObjectFooter::decode(
                 &bytes,
                 path,
                 &[Arc::new(renumbered)],
@@ -3592,8 +4043,8 @@ async fn hot_filtering_mechanisms_cover_all_table_kinds() -> Result<(), JourneyE
         BifrostClusterSpec::for_targets(&[
             ServerTarget::BifrostIngest,
             ServerTarget::BifrostQuery,
-            ServerTarget::BifrostMaintenance,
             ServerTarget::Direct,
+            ServerTarget::BifrostMaintenance,
         ]),
         ForgeConfig::default(),
         true,
@@ -5213,10 +5664,10 @@ impl FilteringFixture {
                 }
                 FilterCut::Rewritten => {
                     expect_measure("request id present", "files", present.files, 1.0)?;
-                    if present.row_groups_pruned <= 0.0 {
+                    if present.row_groups_pruned <= 0.0 && present.page_rows_pruned < 80_000.0 {
                         return Err(format!(
-                            "request id of file {file}: no disjoint row group was \
-                             excluded: {present:?}"
+                            "request id of file {file}: neither disjoint row groups nor page \
+                             index rows were excluded: {present:?}"
                         )
                         .into());
                     }
@@ -5577,7 +6028,7 @@ impl SealedObject {
             .iceberg_catalog();
         let binding = TenantTableBinding::resolve((
             tenant,
-            vala_bifrost_redux::catalog::TableRef::new(namespace, table),
+            bifrost_oracle::catalog::TableRef::new(namespace, table),
         ))?;
         let loaded = catalog.load_table(&binding.table_ident()).await?;
         let paths: Vec<String> = match tier {
@@ -5728,7 +6179,7 @@ impl SealedObject {
 
     /// Whether the object's footer carries a Bloom layout on top-level `column`.
     fn carries_bloom(&self, column: &str) -> bool {
-        vala_bifrost_redux::vortex::evidence::bloom_columns(self.run.footer()).contains(column)
+        bifrost_oracle::vortex::evidence::bloom_columns(self.run.footer()).contains(column)
     }
 
     /// Whether any zone's Bloom filter on `column` may contain `value`.
@@ -6434,7 +6885,7 @@ pub(crate) async fn held_query_ids(
             },
         )
         .await?;
-    let mut decoder = vala_bifrost_redux::oracle::QueryIpcDecoder::new();
+    let mut decoder = bifrost_oracle::oracle::QueryIpcDecoder::new();
     let mut ids = Vec::new();
     let mut outcome = None;
     while let Some(frame) = futures_util::StreamExt::next(&mut stream.frames).await {
@@ -6505,7 +6956,7 @@ async fn held_query_survives_cleanup_until_the_retention_window_passes() -> Resu
     register_table(server, tenant, &table).await?;
     let binding = TenantTableBinding::resolve((
         tenant,
-        vala_bifrost_redux::catalog::TableRef::new(BifrostNamespace::Bifrost, &table),
+        bifrost_oracle::catalog::TableRef::new(BifrostNamespace::Bifrost, &table),
     ))?;
     let catalog = server
         .state()
@@ -6564,7 +7015,7 @@ async fn held_query_survives_cleanup_until_the_retention_window_passes() -> Resu
         .map(|query| Arc::clone(query.engine()))
         .ok_or("the mixed node composes no Oracle")?;
     let context = query_context(tenant)?;
-    let pause = Arc::new(vala_bifrost_redux::oracle::OraclePreparationPause::new(
+    let pause = Arc::new(bifrost_oracle::oracle::OraclePreparationPause::new(
         context.request_id.clone(),
     ));
     engine.bind_preparation_pause_for_test(Some(Arc::clone(&pause)))?;

@@ -93,8 +93,10 @@ async fn with_repository() -> (GithubAppMock, Deployment, CardRef) {
     mock.install_target(101);
     let deployment =
         Deployment::start_with(WyrdTestServer::builder().with_github_app_for_test(&mock)).await;
-    let key = deployment.key("github_admin", &["admin"]).await;
-    deployment.connect_github(&key).await;
+    let (username, password, key) = deployment
+        .password_user_key("github_admin", &["admin"])
+        .await;
+    deployment.connect_github(&username, &password, &key).await;
 
     let dir = tempfile::tempdir().expect("a directory is created");
     let path = dir.path().join("repository.yaml");

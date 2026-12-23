@@ -2,9 +2,11 @@
 //!
 //! The written outputs are the UI problem examples and the TypeScript error-code
 //! union, which `mise run codegen:check` keeps reproducible. The `contracts`
-//! mode prints the SDK wire-contract bundle that the TypeScript type emitter and
-//! the docs diagram check read from a pipe or temporary file.
+//! mode prints the transient wire-contract bundle that the TypeScript type
+//! emitter (for both SDK and browser SPA audiences) and the docs diagram check
+//! read from a pipe or temporary file.
 
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fmt::Write as _;
 use std::fs;
@@ -16,17 +18,25 @@ use wyrd_spec::analytics::{
     AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetQuery, AnalyticsAssetSummary,
     AnalyticsExecution, AnalyticsHome, AssetAccessList, AssetPageQuery, AssetReferenceList,
     AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
-    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
-    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery,
-    SelectAnalyticsHomeRequest, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+    DashboardPreset, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
+    ExecuteDashboardRequest, GrantAssetAccessRequest, ListAnalyticsAssetsQuery,
+    ListAssetAccessQuery, SelectAnalyticsHomeRequest, SetMaintainerRequest,
+    UpdateAnalyticsAssetRequest,
 };
 use wyrd_spec::auth::{
-    AbsoluteUrl, AccessCounts, AccessQuery, AccessSummary, CallbackQuery, CreateGroupRequest,
-    CreateRoleBindingRequest, CreateServicePrincipalRequest, CreateServicePrincipalResponse,
-    CredentialListQuery, CredentialListResponse, CurrentUserProfile, GatewayAccess, GroupList,
-    IssuedCredential, IssuerUrl, LoginInitResponse, PrincipalChoicePage, PrincipalChoiceQuery,
-    PrincipalKindTag, PrincipalPage, PrincipalQuery, PutRoleRequest, RevokePrincipalRequest,
-    RoleBindingList, RoleBindingQuery, RoleList, RoleQuery, TokenAudience, TokenRequest,
+    AbsoluteUrl, AccessCounts, AccessQuery, AccessSummary, BrowserLoginRequest,
+    BrowserLoginResponse, BrowserLogoutRequest, BrowserSessionQuery, BrowserSessionView,
+    BrowserSessionsResponse, CallbackQuery, ContactRequest, ContactVerifyRequest,
+    CreateGroupRequest, CreateRoleBindingRequest, CreateServicePrincipalRequest,
+    CreateServicePrincipalResponse, CreateUserCredentialRequest, CredentialListQuery,
+    CredentialListResponse, CurrentUserProfile, DiscoveryPage, DiscoveryQuery, DiscoveryRequest,
+    DiscoveryVerifyRequest, GatewayAccess, GroupList, IssuedCredential, IssuerUrl,
+    LoginInitResponse, LoginMethodsQuery, LoginMethodsResponse, PasswordChangeRequest,
+    PasswordLoginRequest, PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest,
+    PermissionCatalog, PrincipalChoicePage, PrincipalChoiceQuery, PrincipalKindTag, PrincipalPage,
+    PrincipalQuery, ProofStatusResponse, PutRoleRequest, RevokePrincipalRequest, RoleBindingList,
+    RoleBindingQuery, RoleList, RoleQuery, SignupBeginRequest, SignupCompleteRequest,
+    SignupCompleteResponse, SignupProofResponse, SignupVerifyRequest, TokenAudience, TokenRequest,
     TokenResponse,
 };
 use wyrd_spec::card::agent::AgentSpec;
@@ -50,9 +60,9 @@ use wyrd_spec::card::operator::{
 use wyrd_spec::card::policy::{InvokeContext, InvokeOutcome, PolicyDecision, PolicySpec};
 use wyrd_spec::card::prompt::{ParameterName, PromptRef, PromptSpec};
 use wyrd_spec::card::repository::{RepositoryProvider, RepositorySpec};
-use wyrd_spec::card::service::{LockedComponent, ServiceLock};
 use wyrd_spec::card::service::{
-    ServiceRuntime, ServiceRuntimeKind, ServiceRuntimeMode, ServiceRuntimePolicy, ServiceSpec,
+    LockedComponent, ServiceLock, ServiceRuntime, ServiceRuntimeKind, ServiceRuntimeMode,
+    ServiceRuntimePolicy, ServiceSpec,
 };
 use wyrd_spec::card::source::{
     LogConnection, MetricsConnection, SourceAuth, SourceKind, SourceSpec, SqlConnection,
@@ -61,7 +71,7 @@ use wyrd_spec::card::source::{
 use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
 use wyrd_spec::envelope::{Card, CardKind};
-use wyrd_spec::error::WyrdError;
+use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::experiment::{
     ExperimentSource, MetricHistoryQuery, MetricPoint, RunArtifact, RunArtifactsQuery, RunFile,
     RunFilesQuery, RunQuery, RunRecord, RunSummary,
@@ -78,6 +88,27 @@ use wyrd_spec::gateway::{
 use wyrd_spec::github_connection::{
     GithubConnectResponse, GithubConnectionView, GithubPullRequestReviewRequest,
     GithubPullRequestReviewResponse,
+};
+use wyrd_spec::ids::{TENANT_SLUG_MAX_LEN, TENANT_SLUG_MIN_LEN, TENANT_SLUG_PATTERN};
+use wyrd_spec::observe::{
+    HomeServiceSummary, HomeServiceTrend, HomeServicesRequest, HomeServicesResponse,
+    ObserveAttributeKey, ObserveAttributeKeysRequest, ObserveAttributeKeysResponse,
+    ObserveFacetSection, ObserveFacetValue, ObserveFacetValuesRequest, ObserveFacetValuesResponse,
+    ObserveFilter, ObserveLogDetailRequest, ObserveLogDetailResponse, ObserveLogRow,
+    ObserveLogTimelineBucket, ObserveLogsSearchRequest, ObserveLogsSearchResponse,
+    ObserveLogsTimelineRequest, ObserveLogsTimelineResponse, ObserveMetricAggregation,
+    ObserveMetricGroupKeysRequest, ObserveMetricGroupKeysResponse, ObserveMetricIdentity,
+    ObserveMetricNameEntry, ObserveMetricNamesRequest, ObserveMetricNamesResponse,
+    ObserveMetricPointRow, ObserveMetricPointsRequest, ObserveMetricPointsResponse,
+    ObserveMetricSeries, ObserveMetricSeriesPoint, ObserveMetricSeriesRequest,
+    ObserveMetricSeriesResponse, ObserveOverviewCountBucket, ObserveOverviewErrorRateBucket,
+    ObserveOverviewLatencyBucket, ObserveOverviewSectionKind, ObserveOverviewSectionRequest,
+    ObserveOverviewSectionResponse, ObserveOverviewSelectorsRequest,
+    ObserveOverviewSelectorsResponse, ObserveSignalKind, ObserveSortDirection, ObserveSpanRow,
+    ObserveSpansSearchRequest, ObserveSpansSearchResponse, ObserveTraceRow, ObserveTraceSortField,
+    ObserveTraceSummaryBucket, ObserveTracesSearchRequest, ObserveTracesSearchResponse,
+    ObserveTracesSummaryRequest, ObserveTracesSummaryResponse, TraceSpanDetailResponse,
+    TraceSpanSummary, TraceSpansPageRequest, TraceSpansPageResponse,
 };
 use wyrd_spec::operator_connection::{
     CreateOperatorConnectionRequest, OperatorConnectionView, UpdateOperatorConnectionRequest,
@@ -101,6 +132,13 @@ use wyrd_spec::rum::{
 };
 use wyrd_spec::run::{RunKind, RunRef};
 use wyrd_spec::security::{SecretRef, TlsConfig};
+use wyrd_spec::short_link::{
+    CreateShortLinkRequest, CreateShortLinkResponse, DashboardShortLinkState, ExecutionDetailTab,
+    ExecutionPublicationLinkSelection, ExecutionShortLinkState, HomeShortLinkState,
+    ObserveShortLinkState, QueryShortLinkState, ResolvedShortLink, ShortLinkRouteKind,
+    ShortLinkTarget, TraceLogScope, TraceOriginState, TraceOriginTab, TraceShortLinkState,
+    TraceViewKind, VerifyShortLinkState,
+};
 use wyrd_spec::storage::{
     AbortResponse, DownloadInitRequest, DownloadInitResponse, DownloadPlan,
     LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
@@ -128,24 +166,99 @@ use wyrd_spec::vala::query_profile::{
 };
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::execution::{
-    ApprovalDecision, ApprovalReceipt, CancelExecutionResponse, EnqueueVerificationResponse,
-    EvidencePlanRequest, EvidencePlanResponse, ExecutionPageQuery, InvocationPage, Publication,
-    PublicationPage, PublicationSelector, PublishEvidenceResponse, VerificationDetails,
-    VerificationExecutionState, VerificationRequest, VerificationResult,
+    ApprovalDecision, ApprovalReceipt, CancelExecutionResponse, DecideApprovalRequest,
+    EnqueueVerificationResponse, EvidencePlanRequest, EvidencePlanResponse, ExecutionPageQuery,
+    InvocationPage, Publication, PublicationPage, PublicationSelector, PublishEvidenceResponse,
+    VerificationDetails, VerificationExecutionState, VerificationRequest, VerificationResult,
 };
 use wyrd_spec::verification::feedback::{
     FindingAssessment, FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery, FindingTarget,
     SaveFindingFeedbackRequest,
 };
 use wyrd_spec::verification::report::{CodeReviewReport, ReviewInspection};
+use wyrd_spec::verification::search::{
+    ExecutionDriftHistoryResponse, ExecutionDriftPoint, ExecutionDriftQuery,
+    ExecutionGroupMemberItem, ExecutionGroupMemberPage, ExecutionGroupMembersQuery,
+    ExecutionInputSlotResponse, ExecutionInspectionQuery, ExecutionPublicationTextResponse,
+    ExecutionReviewAssociationResponse, VerifyBucketPoint, VerifyExecutionRow, VerifyFacetBucket,
+    VerifyFacetField, VerifyFacetResult, VerifyFilter, VerifyGroupBy, VerifyRankedVerifier,
+    VerifySearchRequest, VerifySearchResponse, VerifySeriesKind, VerifySortDirection,
+    VerifySortField, VerifySummaryRequest, VerifySummaryResponse, VerifyValuesRequest,
+    VerifyValuesResponse, VerifyVerdictCount,
+};
 use wyrd_spec::verification::{ExecutionPlan, VerificationBindingStatus};
+
+/// Target audience that consumes a registered contract root.
+#[derive(Clone, Copy)]
+enum Audience {
+    /// Emitted only in the TypeScript SDK (`card-types.ts`).
+    Sdk,
+    /// Emitted only in the browser SPA (`spa/generated/contracts.ts`).
+    Spa,
+    /// Emitted in both SDK and browser SPA outputs.
+    Both,
+    /// Registered in the transient schema bundle only (Card specialization or docs `$defs`).
+    SchemaOnly,
+}
+
+impl Audience {
+    /// Wire string written to `root_meta` in the transient contract bundle.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sdk => "sdk",
+            Self::Spa => "spa",
+            Self::Both => "both",
+            Self::SchemaOnly => "schema_only",
+        }
+    }
+}
+
+/// Wire direction of a registered contract root.
+#[derive(Clone, Copy)]
+enum Direction {
+    /// Sent by a client as a request body or query parameters (keeps input optionality).
+    Input,
+    /// Returned by the server (defaulted serialized fields become required).
+    Output,
+    /// Sent by a client while sharing nested definitions with server responses (`<Name>Input`).
+    SplitInput,
+}
+
+impl Direction {
+    /// Wire string written to `root_meta` in the transient contract bundle.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::SplitInput => "split_input",
+        }
+    }
+}
+
+/// Card kinds whose envelopes receive typed `spec` unions in generated TypeScript.
+const TYPED_CARD_KINDS: &[&str] = &[
+    "Data",
+    "Model",
+    "Artifact",
+    "Experiment",
+    "Prompt",
+    "Agent",
+    "Mcp",
+    "Service",
+    "Audit",
+    "Verifier",
+    "Trigger",
+    "Operator",
+    "Repository",
+];
 
 /// Writes the consumed generated outputs, or prints the transient contract bundle.
 ///
 /// Run from the repository root. Without arguments it rewrites the UI problem
-/// examples and the TypeScript error-code union. With `contracts` it writes
-/// nothing and prints [`contracts`] to stdout for the TypeScript type emitter
-/// and the docs diagram check, so no schema tree is committed.
+/// examples and the TypeScript error-code union when their bytes change. With
+/// `contracts` it writes nothing and prints [`contracts`] to stdout for the
+/// TypeScript type emitter and the docs diagram check, so no schema tree is
+/// committed.
 ///
 /// # Errors
 /// Returns serialization or filesystem failures from any output, or an
@@ -160,336 +273,542 @@ fn main() -> Result<(), Box<dyn StdError>> {
             println!("{}", to_string_pretty(&contracts())?);
             Ok(())
         }
-        Some(other) => Err(format!("unknown argument {other:?}; expected `contracts`").into()),
+        Some("sample-fixtures") => {
+            println!("{}", to_string_pretty(&sample_fixtures())?);
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unknown argument {other:?}; expected `contracts` or `sample-fixtures`"
+        )
+        .into()),
     }
 }
 
-/// Registers each listed type as a named root of one shared schema
-/// generator, as a heap-allocated list of `(type name, schema)` pairs, so a
-/// long root list never builds a large array on the stack.
+/// Registers each listed `(type, audience, direction)` tuple as a named root of
+/// one shared schema generator, returning both the root schema map and the
+/// root metadata map.
 ///
 /// # Panics
-/// Panics if a derived schema fails to serialize, which a `JsonSchema`
-/// derive cannot produce.
+/// Panics if a derived schema fails to serialize or if a root name is
+/// registered twice.
 macro_rules! roots {
-    ($generator:ident, $($ty:ty),+ $(,)?) => {
-        vec![$((
-            stringify!($ty).to_owned(),
-            serde_json::to_value($generator.subschema_for::<$ty>())
-                .expect("a derived schema serializes"),
-        )),+]
-    };
+    ($generator:ident, $(($ty:ty, $audience:ident, $direction:ident)),+ $(,)?) => {{
+        let mut schemas = Map::new();
+        let mut meta = Map::new();
+        $(
+            let name = stringify!($ty).to_owned();
+            let schema = serde_json::to_value($generator.subschema_for::<$ty>())
+                .expect("a derived schema serializes");
+            assert!(
+                schemas.insert(name.clone(), schema).is_none(),
+                "duplicate contract root registration: {name}"
+            );
+            meta.insert(
+                name,
+                json!({
+                    "audience": Audience::$audience.as_str(),
+                    "direction": Direction::$direction.as_str(),
+                }),
+            );
+        )+
+        (schemas, meta)
+    }};
 }
 
-/// Builds one JSON document holding every SDK-facing wire contract.
+/// Builds one JSON document holding every SDK-facing and browser-facing wire contract.
 ///
 /// All roots share a single JSON Schema 2020-12 generator, so each Rust type
-/// appears once under `$defs` by its schema name, and `roots` maps each root's
-/// Rust type name (or its import alias) to its schema. Consumers resolve
-/// `#/$defs/<name>` within this one document. The bundle is transient: it is
-/// printed, never committed.
+/// appears once under `$defs` by its schema name. `roots` maps each root's
+/// Rust type name (or its import alias) to its schema, `root_meta` carries the
+/// audience and wire direction for each root, `typed_card_kinds` lists the
+/// typed Card kinds once, and `error_codes`, `problem_examples`, and
+/// `tenant_slug` carry the browser-safe constants derived from Rust. Consumers
+/// resolve `#/$defs/<name>` within this one document. The bundle is transient:
+/// it is printed, never committed.
 ///
 /// # Panics
 /// Panics if a derived schema fails to serialize, which a `JsonSchema` derive
 /// cannot produce.
 fn contracts() -> Value {
     let mut generator = SchemaGenerator::default();
-    let roots: Map<String, Value> = roots!(
+    let (roots, root_meta) = roots!(
         generator,
-        Card,
-        CardKind,
-        CardRef,
-        RunKind,
-        RunRef,
-        ServiceLock,
-        LockedComponent,
-        FieldSpec,
-        DataSchema,
-        SplitStrategy,
-        DataSplit,
-        DataInterface,
-        SqlLogic,
-        DataStats,
-        DataSpec,
-        ModelSpec,
-        ModelInterface,
-        TaskType,
-        ModelSignature,
-        SampleInput,
-        SampleInputKind,
-        TorchSaveFormat,
-        TfSaveFormat,
-        HuggingFaceTask,
-        ExperimentSpec,
-        PromptSpec,
-        PromptRef,
-        ParameterName,
-        AgentSpec,
-        DriftSpec,
-        TriggerSpec,
-        TriggerActivation,
-        RepositorySpec,
-        RepositoryProvider,
-        VerifierSpec,
-        VerificationBinding,
-        OperatorSpec,
-        OperatorAction,
-        NotifyChannel,
-        HttpMethod,
-        HttpAuth,
-        OperatorBudget,
-        PagerDutySeverity,
-        OperatorFailureContext,
-        SourceSpec,
-        SourceKind,
-        SqlConnection,
-        MetricsConnection,
-        LogConnection,
-        TraceConnection,
-        SourceAuth,
-        ServiceSpec,
-        ServiceRuntime,
-        ServiceRuntimeKind,
-        ServiceRuntimeMode,
-        ServiceRuntimePolicy,
-        PolicySpec,
-        InvokeContext,
-        InvokeOutcome,
-        PolicyDecision,
-        McpSpec,
-        AuditSpec,
-        ArtifactSpec,
-        FrameworkAdapterRef,
-        UploadInitRequest,
-        UploadInitResponse,
-        UploadPlan,
-        UploadCompleteRequest,
-        UploadCompleteResponse,
-        PartUrlResponse,
-        AbortResponse,
-        LocalBlobUploadResponse,
-        DownloadInitRequest,
-        DownloadInitResponse,
-        DownloadPlan,
-        WireProtocol,
-        VerificationGuarantee,
-        CardSubmission,
-        ArtifactManifestEntry,
-        CardDeclarationOutcome,
-        CardUploadPlan,
-        CardUploadEntry,
-        DeclareCardRequest,
-        DeclareCardResponse,
-        DeclarationReceipt,
-        DeclarationReplaySeed,
-        DeclarationOperationId,
-        RelativeArtifactPath,
-        CardLifecycleStatus,
-        DeclarationOutcomeKind,
-        GetCardResponse,
-        DeleteCardResponse,
-        CardSummary,
-        ListCardsRequest,
-        ListCardsResponse,
-        CardInventoryResponse,
-        CardLookupRequest,
-        CardLookupResponse,
-        RelatedCardsRequest,
-        RelatedCardsResponse,
-        ListRepositoriesRequest,
-        ListRepositoriesResponse,
-        ListVersionsResponse,
-        CardLocator,
-        ArtifactInventoryResponse,
-        StoredArtifactEntry,
-        TokenRequest,
-        TokenResponse,
-        AbsoluteUrl,
-        IssuerUrl,
-        LoginInitResponse,
-        CallbackQuery,
-        PrincipalKindTag,
-        RevokePrincipalRequest,
-        TokenAudience,
-        CreateServicePrincipalRequest,
-        CreateServicePrincipalResponse,
-        IssuedCredential,
-        CredentialListResponse,
-        CredentialListQuery,
-        CurrentUserProfile,
-        AccessSummary,
-        AccessQuery,
-        AccessCounts,
-        CreateRoleBindingRequest,
-        RoleBindingList,
-        RoleBindingQuery,
-        RoleList,
-        RoleQuery,
-        PutRoleRequest,
-        GroupList,
-        CreateGroupRequest,
-        PrincipalPage,
-        PrincipalQuery,
-        PrincipalChoicePage,
-        PrincipalChoiceQuery,
-        SecretRef,
-        TlsConfig,
-        GatewayAccess,
-        ProviderCredentialWrite,
-        ProviderCredentialView,
-        ProviderDeployment,
-        GatewayFallbackPolicy,
-        GatewayFallbackOverride,
-        GatewayGovernancePolicy,
-        GatewayCapturePolicyWrite,
-        GatewayCapturePolicy,
-        GatewayAccountingEntryV1,
-        GatewayCallPayloadV1,
-        GatewayAttemptSpanFieldsV1,
-        GatewayStatusView,
-        GatewayViewQuery,
-        GatewayOverviewView,
-        GatewayDeploymentsView,
-        GatewayControlsView,
-        GatewayPricingView,
-        ProviderCredentialInventory,
-        GatewayGovernancePatch,
-        GatewayPriceVersionWrite,
-        GatewayModelPricing,
-        GatewayPriceRetirement,
-        GatewayPriceRetired,
-        BifrostTableEntry,
-        BifrostTableDescription,
-        TableStatus,
-        DataTypeSpec,
-        BifrostFieldSpec,
-        TimeUnit,
-        TimeGranularityWire,
-        SortDirectionWire,
-        NullOrderWire,
-        SortKeyWire,
-        PhysicalLayoutWire,
-        RegisterTableRequest,
-        RegisterOutcome,
-        RegisterTableResponse,
-        AlterTableRequest,
-        BifrostQueryRequest,
-        RunningQueryLifecycleState,
-        RunningQueryProgress,
-        RunningQuerySummary,
-        ListRunningQueriesResponse,
-        GetRunningQueryRequest,
-        CancelRunningQueryRequest,
-        CancelRunningQueryResponse,
-        ListTablesQuery,
-        ValidatePredicateRequest,
-        ValidatePredicateResponse,
-        QueryTerminalFrame,
-        QueryExecutionProfile,
-        GetQueryProfileRequest,
-        QueryProfileHistoryEntry,
-        AuditEvent,
-        AuthMethod,
-        AuditOutcome,
-        VerificationRequest,
-        EvidencePlanRequest,
-        EvidencePlanResponse,
-        EnqueueVerificationResponse,
-        VerificationBindingStatus,
-        VerificationResult,
-        VerificationExecutionState,
-        PublishEvidenceResponse,
-        ApprovalDecision,
-        ApprovalReceipt,
-        InvocationPage,
-        PublicationPage,
-        Publication,
-        CancelExecutionResponse,
-        ExecutionPageQuery,
-        PublicationSelector,
-        ExecutionPlan,
-        VerificationDetails,
-        ReviewInspection,
-        CodeReviewReport,
-        FindingTarget,
-        FindingAssessment,
-        SaveFindingFeedbackRequest,
-        FindingFeedback,
-        FindingFeedbackQuery,
-        FindingFeedbackPage,
-        CreateOperatorConnectionRequest,
-        UpdateOperatorConnectionRequest,
-        OperatorConnectionView,
-        GithubConnectResponse,
-        GithubConnectionView,
-        GithubPullRequestReviewRequest,
-        GithubPullRequestReviewResponse,
-        UsageQuery,
-        UsageReport,
-        TenantPolicyDocument,
-        TenantPolicyRevision,
-        PutTenantResourcesRequest,
-        TenantResourcesRevision,
-        UsagePricingDocument,
-        UsagePricingRevision,
-        SpanRecord,
-        ExperimentSource,
-        RunSummary,
-        RunRecord,
-        RunArtifact,
-        MetricPoint,
-        RunQuery,
-        MetricHistoryQuery,
-        RunArtifactsQuery,
-        RunFile,
-        RunFilesQuery,
-        CardFilePreviewRequest,
-        CardFilePreview,
-        RumApplicationWrite,
-        RumApplication,
-        RumApplicationList,
-        RumApplicationPage,
-        RumExplorer,
-        RumExplorerQuery,
-        RumBatch,
-        RumBatchReceipt,
-        RumSourceArtifactIdentity,
-        RumSourceArtifact,
-        RumSourceArtifactList,
-        RumRange,
-        RumPageQuery,
-        RumSessionList,
-        RumSessionTimeline,
-        RumErrorGroupList,
-        RumErrorOccurrenceList,
-        RumErrorDetail,
-        RumPerformance,
-        AnalyticsAsset,
-        AnalyticsAssetList,
-        AnalyticsAssetQuery,
-        AnalyticsAssetSummary,
-        AnalyticsExecution,
-        AnalyticsHome,
-        AssetAccessList,
-        AssetPageQuery,
-        AssetReferenceList,
-        AssetRevisionList,
-        CopyAnalyticsAssetRequest,
-        CreateAnalyticsAssetRequest,
-        DashboardExecution,
-        ExecuteAnalyticsRequest,
-        ExecuteDashboardDefinitionRequest,
-        ExecuteDashboardRequest,
-        GrantAssetAccessRequest,
-        ListAnalyticsAssetsQuery,
-        ListAssetAccessQuery,
-        SelectAnalyticsHomeRequest,
-        SetMaintainerRequest,
-        UpdateAnalyticsAssetRequest,
-    )
-    .into_iter()
-    .collect();
-    sort_keys(json!({ "roots": roots, "$defs": generator.definitions() }))
+        // Card envelopes and specs.
+        (Card, Both, Output),
+        (CardKind, SchemaOnly, Output),
+        (CardRef, SchemaOnly, Output),
+        (RunKind, SchemaOnly, Output),
+        (RunRef, SchemaOnly, Output),
+        (ServiceLock, SchemaOnly, Output),
+        (LockedComponent, SchemaOnly, Output),
+        (FieldSpec, SchemaOnly, Output),
+        (DataSchema, SchemaOnly, Output),
+        (SplitStrategy, SchemaOnly, Output),
+        (DataSplit, SchemaOnly, Output),
+        (DataInterface, SchemaOnly, Output),
+        (SqlLogic, SchemaOnly, Output),
+        (DataStats, SchemaOnly, Output),
+        (DataSpec, SchemaOnly, Output),
+        (ModelSpec, SchemaOnly, Output),
+        (ModelInterface, SchemaOnly, Output),
+        (TaskType, SchemaOnly, Output),
+        (ModelSignature, SchemaOnly, Output),
+        (SampleInput, SchemaOnly, Output),
+        (SampleInputKind, SchemaOnly, Output),
+        (TorchSaveFormat, SchemaOnly, Output),
+        (TfSaveFormat, SchemaOnly, Output),
+        (HuggingFaceTask, SchemaOnly, Output),
+        (ExperimentSpec, SchemaOnly, Output),
+        (PromptSpec, SchemaOnly, Output),
+        (PromptRef, SchemaOnly, Output),
+        (ParameterName, SchemaOnly, Output),
+        (AgentSpec, SchemaOnly, Output),
+        (DriftSpec, SchemaOnly, Output),
+        (TriggerSpec, SchemaOnly, Output),
+        (TriggerActivation, SchemaOnly, Output),
+        (RepositorySpec, SchemaOnly, Output),
+        (RepositoryProvider, SchemaOnly, Output),
+        (VerifierSpec, SchemaOnly, Output),
+        (VerificationBinding, SchemaOnly, Output),
+        (OperatorSpec, SchemaOnly, Output),
+        (OperatorAction, SchemaOnly, Output),
+        (NotifyChannel, SchemaOnly, Output),
+        (HttpMethod, SchemaOnly, Output),
+        (HttpAuth, SchemaOnly, Output),
+        (OperatorBudget, SchemaOnly, Output),
+        (PagerDutySeverity, SchemaOnly, Output),
+        (OperatorFailureContext, SchemaOnly, Output),
+        (SourceSpec, SchemaOnly, Output),
+        (SourceKind, SchemaOnly, Output),
+        (SqlConnection, SchemaOnly, Output),
+        (MetricsConnection, SchemaOnly, Output),
+        (LogConnection, SchemaOnly, Output),
+        (TraceConnection, SchemaOnly, Output),
+        (SourceAuth, SchemaOnly, Output),
+        (ServiceSpec, SchemaOnly, Output),
+        (ServiceRuntime, SchemaOnly, Output),
+        (ServiceRuntimeKind, SchemaOnly, Output),
+        (ServiceRuntimeMode, SchemaOnly, Output),
+        (ServiceRuntimePolicy, SchemaOnly, Output),
+        (PolicySpec, SchemaOnly, Output),
+        (InvokeContext, SchemaOnly, Output),
+        (InvokeOutcome, SchemaOnly, Output),
+        (PolicyDecision, SchemaOnly, Output),
+        (McpSpec, SchemaOnly, Output),
+        (AuditSpec, SchemaOnly, Output),
+        (ArtifactSpec, SchemaOnly, Output),
+        (FrameworkAdapterRef, SchemaOnly, Output),
+        // Storage.
+        (UploadInitRequest, SchemaOnly, Output),
+        (UploadInitResponse, SchemaOnly, Output),
+        (UploadPlan, SchemaOnly, Output),
+        (UploadCompleteRequest, SchemaOnly, Output),
+        (UploadCompleteResponse, SchemaOnly, Output),
+        (PartUrlResponse, SchemaOnly, Output),
+        (AbortResponse, SchemaOnly, Output),
+        (LocalBlobUploadResponse, SchemaOnly, Output),
+        (DownloadInitRequest, SchemaOnly, Output),
+        (DownloadInitResponse, Both, Output),
+        (DownloadPlan, SchemaOnly, Output),
+        (WireProtocol, SchemaOnly, Output),
+        (VerificationGuarantee, SchemaOnly, Output),
+        // Registry.
+        (CardSubmission, SchemaOnly, Output),
+        (ArtifactManifestEntry, SchemaOnly, Output),
+        (CardDeclarationOutcome, Sdk, Output),
+        (CardUploadPlan, SchemaOnly, Output),
+        (CardUploadEntry, SchemaOnly, Output),
+        (DeclareCardRequest, SchemaOnly, Output),
+        (DeclareCardResponse, SchemaOnly, Output),
+        (DeclarationReceipt, Sdk, Output),
+        (DeclarationReplaySeed, SchemaOnly, Output),
+        (DeclarationOperationId, SchemaOnly, Output),
+        (RelativeArtifactPath, SchemaOnly, Output),
+        (CardLifecycleStatus, SchemaOnly, Output),
+        (DeclarationOutcomeKind, SchemaOnly, Output),
+        (GetCardResponse, Spa, Output),
+        (DeleteCardResponse, SchemaOnly, Output),
+        (CardSummary, Both, Output),
+        (ListCardsRequest, Sdk, Input),
+        (ListCardsResponse, Sdk, Output),
+        (CardInventoryResponse, Both, Output),
+        (CardLookupRequest, Both, Input),
+        (CardLookupResponse, Both, Output),
+        (RelatedCardsRequest, Sdk, Input),
+        (RelatedCardsResponse, Both, Output),
+        (ListRepositoriesRequest, Sdk, Input),
+        (ListRepositoriesResponse, Sdk, Output),
+        (ListVersionsResponse, SchemaOnly, Output),
+        (CardLocator, SchemaOnly, Output),
+        (ArtifactInventoryResponse, Sdk, Output),
+        (StoredArtifactEntry, SchemaOnly, Output),
+        // Authentication, browser sessions, and principals.
+        (TokenRequest, SchemaOnly, Output),
+        (TokenResponse, SchemaOnly, Output),
+        (AbsoluteUrl, SchemaOnly, Output),
+        (IssuerUrl, SchemaOnly, Output),
+        (LoginInitResponse, SchemaOnly, Output),
+        (CallbackQuery, SchemaOnly, Output),
+        (PrincipalKindTag, SchemaOnly, Output),
+        (RevokePrincipalRequest, Sdk, Input),
+        (TokenAudience, Sdk, Output),
+        (CreateServicePrincipalRequest, Sdk, Input),
+        (CreateServicePrincipalResponse, Sdk, Output),
+        (CreateUserCredentialRequest, Spa, Input),
+        (IssuedCredential, Both, Output),
+        (CredentialListResponse, Both, Output),
+        (CredentialListQuery, Both, Input),
+        (CurrentUserProfile, Both, Output),
+        (LoginMethodsQuery, Spa, Input),
+        (LoginMethodsResponse, Spa, Output),
+        (BrowserLoginRequest, Spa, Input),
+        (BrowserLoginResponse, Spa, Output),
+        (SignupBeginRequest, Spa, Input),
+        (SignupVerifyRequest, Spa, Input),
+        (SignupCompleteRequest, Spa, Input),
+        (ProofStatusResponse, Spa, Output),
+        (SignupProofResponse, Spa, Output),
+        (SignupCompleteResponse, Spa, Output),
+        (DiscoveryRequest, Spa, Input),
+        (DiscoveryVerifyRequest, Spa, Input),
+        (DiscoveryQuery, Spa, Input),
+        (DiscoveryPage, Spa, Output),
+        (ContactRequest, Spa, Input),
+        (ContactVerifyRequest, Spa, Input),
+        (PasswordSignupRequest, Spa, Input),
+        (PasswordLoginRequest, Spa, Input),
+        (PasswordChangeRequest, Spa, Input),
+        (PasswordResetCodeRequest, Spa, Input),
+        (PasswordResetRequest, Spa, Input),
+        (BrowserSessionQuery, Spa, Input),
+        (BrowserLogoutRequest, Spa, Input),
+        (BrowserSessionView, Spa, Output),
+        (BrowserSessionsResponse, Spa, Output),
+        (PermissionCatalog, Spa, Output),
+        (WyrdProblem, Spa, Output),
+        // Scoped access administration.
+        (AccessSummary, Sdk, Output),
+        (AccessQuery, Sdk, Input),
+        (AccessCounts, Sdk, Output),
+        (CreateRoleBindingRequest, Sdk, Output),
+        (RoleBindingList, Sdk, Output),
+        (RoleBindingQuery, Sdk, Output),
+        (RoleList, Sdk, Output),
+        (RoleQuery, Sdk, Input),
+        (PutRoleRequest, Sdk, Output),
+        (GroupList, Sdk, Output),
+        (CreateGroupRequest, Sdk, Output),
+        (PrincipalPage, Sdk, Output),
+        (PrincipalQuery, Sdk, Input),
+        (PrincipalChoicePage, Sdk, Output),
+        (PrincipalChoiceQuery, Sdk, Output),
+        // Security and Gateway.
+        (SecretRef, SchemaOnly, Output),
+        (TlsConfig, SchemaOnly, Output),
+        (GatewayAccess, SchemaOnly, Output),
+        (ProviderCredentialWrite, SchemaOnly, Output),
+        (ProviderCredentialView, Sdk, Output),
+        (ProviderDeployment, Sdk, Input),
+        (GatewayFallbackPolicy, Sdk, Input),
+        (GatewayFallbackOverride, SchemaOnly, Output),
+        (GatewayGovernancePolicy, Sdk, Input),
+        (GatewayCapturePolicyWrite, Sdk, Input),
+        (GatewayCapturePolicy, Sdk, Output),
+        (GatewayAccountingEntryV1, SchemaOnly, Output),
+        (GatewayCallPayloadV1, SchemaOnly, Output),
+        (GatewayAttemptSpanFieldsV1, SchemaOnly, Output),
+        (GatewayStatusView, Sdk, Output),
+        (GatewayViewQuery, Sdk, Output),
+        (GatewayOverviewView, Sdk, Output),
+        (GatewayDeploymentsView, Sdk, Output),
+        (GatewayControlsView, Sdk, Output),
+        (GatewayPricingView, Sdk, Output),
+        (ProviderCredentialInventory, Sdk, Output),
+        (GatewayGovernancePatch, Sdk, Output),
+        (GatewayPriceVersionWrite, Sdk, Output),
+        (GatewayModelPricing, Sdk, Output),
+        (GatewayPriceRetirement, Sdk, Output),
+        (GatewayPriceRetired, Sdk, Output),
+        // Bifrost.
+        (BifrostTableEntry, Both, Output),
+        (BifrostTableDescription, Both, Output),
+        (TableStatus, SchemaOnly, Output),
+        (DataTypeSpec, SchemaOnly, Output),
+        (BifrostFieldSpec, SchemaOnly, Output),
+        (TimeUnit, SchemaOnly, Output),
+        (TimeGranularityWire, SchemaOnly, Output),
+        (SortDirectionWire, SchemaOnly, Output),
+        (NullOrderWire, SchemaOnly, Output),
+        (SortKeyWire, SchemaOnly, Output),
+        (PhysicalLayoutWire, SchemaOnly, Output),
+        (RegisterTableRequest, SchemaOnly, Output),
+        (RegisterOutcome, SchemaOnly, Output),
+        (RegisterTableResponse, SchemaOnly, Output),
+        (AlterTableRequest, Sdk, SplitInput),
+        (BifrostQueryRequest, Both, Input),
+        (RunningQueryLifecycleState, SchemaOnly, Output),
+        (RunningQueryProgress, SchemaOnly, Output),
+        (RunningQuerySummary, Sdk, Output),
+        (ListRunningQueriesResponse, SchemaOnly, Output),
+        (GetRunningQueryRequest, SchemaOnly, Output),
+        (CancelRunningQueryRequest, SchemaOnly, Output),
+        (CancelRunningQueryResponse, Sdk, Output),
+        (ListTablesQuery, Sdk, Output),
+        (ValidatePredicateRequest, SchemaOnly, Output),
+        (ValidatePredicateResponse, SchemaOnly, Output),
+        (QueryTerminalFrame, Sdk, Output),
+        (QueryExecutionProfile, SchemaOnly, Output),
+        (GetQueryProfileRequest, SchemaOnly, Output),
+        (QueryProfileHistoryEntry, Sdk, Output),
+        (AuditEvent, SchemaOnly, Output),
+        (AuthMethod, SchemaOnly, Output),
+        (AuditOutcome, SchemaOnly, Output),
+        // Verification, delivery, and feedback.
+        (VerificationRequest, SchemaOnly, Output),
+        (EvidencePlanRequest, SchemaOnly, Output),
+        (EvidencePlanResponse, SchemaOnly, Output),
+        (EnqueueVerificationResponse, SchemaOnly, Output),
+        (VerificationBindingStatus, SchemaOnly, Output),
+        (VerificationResult, Sdk, Output),
+        (VerificationExecutionState, Both, Output),
+        (PublishEvidenceResponse, Sdk, Output),
+        (ApprovalDecision, Both, Output),
+        (DecideApprovalRequest, Spa, Input),
+        (ApprovalReceipt, Both, Output),
+        (InvocationPage, Both, Output),
+        (PublicationPage, Both, Output),
+        (Publication, Both, Output),
+        (CancelExecutionResponse, Both, Output),
+        (ExecutionPageQuery, Both, Input),
+        (PublicationSelector, Both, Input),
+        (ExecutionPlan, Both, Output),
+        (VerificationDetails, Both, Output),
+        (ReviewInspection, Both, Output),
+        (CodeReviewReport, Both, Output),
+        (FindingTarget, Both, Output),
+        (FindingAssessment, Both, Output),
+        (SaveFindingFeedbackRequest, Both, Input),
+        (FindingFeedback, Both, Output),
+        (FindingFeedbackQuery, Both, Input),
+        (FindingFeedbackPage, Both, Output),
+        // Verify search, summary, facets, and progressive execution sub-reads (SPA).
+        (VerifySortDirection, Spa, Output),
+        (VerifySortField, Spa, Output),
+        (VerifyGroupBy, Spa, Output),
+        (VerifyFacetField, Spa, Output),
+        (VerifySeriesKind, Spa, Output),
+        (VerifyFilter, Spa, Input),
+        (VerifySearchRequest, Spa, Input),
+        (VerifyExecutionRow, Spa, Output),
+        (VerifySearchResponse, Spa, Output),
+        (VerifySummaryRequest, Spa, Input),
+        (VerifyBucketPoint, Spa, Output),
+        (VerifyVerdictCount, Spa, Output),
+        (VerifyRankedVerifier, Spa, Output),
+        (VerifySummaryResponse, Spa, Output),
+        (VerifyValuesRequest, Spa, Input),
+        (VerifyFacetBucket, Spa, Output),
+        (VerifyFacetResult, Spa, Output),
+        (VerifyValuesResponse, Spa, Output),
+        (ExecutionInspectionQuery, Spa, Input),
+        (ExecutionInputSlotResponse, Spa, Output),
+        (ExecutionGroupMemberItem, Spa, Output),
+        (ExecutionGroupMembersQuery, Spa, Input),
+        (ExecutionGroupMemberPage, Spa, Output),
+        (ExecutionDriftQuery, Spa, Input),
+        (ExecutionDriftPoint, Spa, Output),
+        (ExecutionDriftHistoryResponse, Spa, Output),
+        (ExecutionReviewAssociationResponse, Spa, Output),
+        (ExecutionPublicationTextResponse, Spa, Output),
+        (CreateOperatorConnectionRequest, Sdk, Input),
+        (UpdateOperatorConnectionRequest, Sdk, Input),
+        (OperatorConnectionView, Sdk, Output),
+        (GithubConnectResponse, Sdk, Output),
+        (GithubConnectionView, Sdk, Output),
+        (GithubPullRequestReviewRequest, Sdk, Output),
+        (GithubPullRequestReviewResponse, Sdk, Output),
+        // Usage and tenant policy.
+        (UsageQuery, Sdk, Input),
+        (UsageReport, Sdk, Output),
+        (TenantPolicyDocument, Sdk, SplitInput),
+        (TenantPolicyRevision, Sdk, Output),
+        (PutTenantResourcesRequest, Sdk, SplitInput),
+        (TenantResourcesRevision, Sdk, Output),
+        (UsagePricingDocument, Sdk, SplitInput),
+        (UsagePricingRevision, Sdk, Output),
+        // Traces and experiments.
+        (SpanRecord, Sdk, Output),
+        (ExperimentSource, Sdk, Output),
+        (RunSummary, Sdk, Output),
+        (RunRecord, Both, Output),
+        (RunArtifact, Both, Output),
+        (MetricPoint, Both, Output),
+        (RunQuery, Sdk, Input),
+        (MetricHistoryQuery, Sdk, Input),
+        (RunArtifactsQuery, Sdk, Input),
+        (RunFile, Both, Output),
+        (RunFilesQuery, Sdk, Input),
+        (CardFilePreviewRequest, Sdk, Input),
+        (CardFilePreview, Sdk, Output),
+        // Browser RUM.
+        (RumApplicationWrite, Both, Output),
+        (RumApplication, Both, Output),
+        (RumApplicationList, Both, Output),
+        (RumApplicationPage, Both, Output),
+        (RumExplorer, Both, Output),
+        (RumExplorerQuery, Both, Output),
+        (RumBatch, Sdk, Output),
+        (RumBatchReceipt, Sdk, Output),
+        (RumSourceArtifactIdentity, Sdk, Output),
+        (RumSourceArtifact, Sdk, Output),
+        (RumSourceArtifactList, Sdk, Output),
+        (RumRange, Both, Output),
+        (RumPageQuery, Both, Output),
+        (RumSessionList, Both, Output),
+        (RumSessionTimeline, Both, Output),
+        (RumErrorGroupList, Both, Output),
+        (RumErrorOccurrenceList, Both, Output),
+        (RumErrorDetail, Both, Output),
+        (RumPerformance, Both, Output),
+        // Saved analytics.
+        (AnalyticsAsset, Both, Output),
+        (AnalyticsAssetList, Both, Output),
+        (AnalyticsAssetQuery, Both, Output),
+        (AnalyticsAssetSummary, Both, Output),
+        (AnalyticsExecution, Both, Output),
+        (AnalyticsHome, Both, Output),
+        (AssetAccessList, Both, Output),
+        (AssetPageQuery, Both, SplitInput),
+        (AssetReferenceList, Both, Output),
+        (AssetRevisionList, Both, Output),
+        (CopyAnalyticsAssetRequest, Both, SplitInput),
+        (CreateAnalyticsAssetRequest, Both, SplitInput),
+        (DashboardExecution, Both, Output),
+        (DashboardPreset, Both, Output),
+        (ExecuteAnalyticsRequest, Both, SplitInput),
+        (ExecuteDashboardDefinitionRequest, Both, SplitInput),
+        (ExecuteDashboardRequest, Both, SplitInput),
+        (GrantAssetAccessRequest, Both, SplitInput),
+        (ListAnalyticsAssetsQuery, Both, SplitInput),
+        (ListAssetAccessQuery, Both, SplitInput),
+        (SelectAnalyticsHomeRequest, Both, Output),
+        (SetMaintainerRequest, Both, SplitInput),
+        (UpdateAnalyticsAssetRequest, Both, SplitInput),
+        // Observe, Trace detail, Home Services, and Short Links (SPA).
+        (ObserveSortDirection, Spa, Output),
+        (ObserveTraceSortField, Spa, Output),
+        (ObserveSignalKind, Spa, Output),
+        (ObserveFilter, Spa, Input),
+        (ObserveOverviewSectionKind, Spa, Output),
+        (ObserveOverviewSectionRequest, Spa, Input),
+        (ObserveOverviewCountBucket, Spa, Output),
+        (ObserveOverviewErrorRateBucket, Spa, Output),
+        (ObserveOverviewLatencyBucket, Spa, Output),
+        (ObserveOverviewSectionResponse, Spa, Output),
+        (ObserveOverviewSelectorsRequest, Spa, Input),
+        (ObserveOverviewSelectorsResponse, Spa, Output),
+        (ObserveLogsSearchRequest, Spa, Input),
+        (ObserveLogRow, Spa, Output),
+        (ObserveLogsSearchResponse, Spa, Output),
+        (ObserveLogsTimelineRequest, Spa, Input),
+        (ObserveLogTimelineBucket, Spa, Output),
+        (ObserveLogsTimelineResponse, Spa, Output),
+        (ObserveLogDetailRequest, Spa, Input),
+        (ObserveLogDetailResponse, Spa, Output),
+        (ObserveTracesSearchRequest, Spa, Input),
+        (ObserveTraceRow, Spa, Output),
+        (ObserveTracesSearchResponse, Spa, Output),
+        (ObserveSpansSearchRequest, Spa, Input),
+        (ObserveSpanRow, Spa, Output),
+        (ObserveSpansSearchResponse, Spa, Output),
+        (ObserveTracesSummaryRequest, Spa, Input),
+        (ObserveTraceSummaryBucket, Spa, Output),
+        (ObserveTracesSummaryResponse, Spa, Output),
+        (ObserveFacetValuesRequest, Spa, Input),
+        (ObserveFacetValue, Spa, Output),
+        (ObserveFacetSection, Spa, Output),
+        (ObserveFacetValuesResponse, Spa, Output),
+        (ObserveAttributeKeysRequest, Spa, Input),
+        (ObserveAttributeKey, Spa, Output),
+        (ObserveAttributeKeysResponse, Spa, Output),
+        (ObserveMetricIdentity, Spa, Input),
+        (ObserveMetricAggregation, Spa, Output),
+        (ObserveMetricNamesRequest, Spa, Input),
+        (ObserveMetricNameEntry, Spa, Output),
+        (ObserveMetricNamesResponse, Spa, Output),
+        (ObserveMetricPointsRequest, Spa, Input),
+        (ObserveMetricPointRow, Spa, Output),
+        (ObserveMetricPointsResponse, Spa, Output),
+        (ObserveMetricSeriesRequest, Spa, Input),
+        (ObserveMetricSeriesPoint, Spa, Output),
+        (ObserveMetricSeries, Spa, Output),
+        (ObserveMetricSeriesResponse, Spa, Output),
+        (ObserveMetricGroupKeysRequest, Spa, Input),
+        (ObserveMetricGroupKeysResponse, Spa, Output),
+        (TraceSpansPageRequest, Spa, Input),
+        (TraceSpanSummary, Spa, Output),
+        (TraceSpansPageResponse, Spa, Output),
+        (TraceSpanDetailResponse, Spa, Output),
+        (HomeServicesRequest, Spa, Input),
+        (HomeServiceSummary, Spa, Output),
+        (HomeServiceTrend, Spa, Output),
+        (HomeServicesResponse, Spa, Output),
+        (ShortLinkRouteKind, Spa, Output),
+        (VerifyShortLinkState, Spa, Input),
+        (ObserveShortLinkState, Spa, Input),
+        (TraceOriginTab, Spa, Output),
+        (TraceViewKind, Spa, Output),
+        (TraceLogScope, Spa, Output),
+        (TraceOriginState, Spa, Input),
+        (TraceShortLinkState, Spa, Input),
+        (ExecutionDetailTab, Spa, Input),
+        (ExecutionPublicationLinkSelection, Spa, Input),
+        (ExecutionShortLinkState, Spa, Input),
+        (HomeShortLinkState, Spa, Input),
+        (QueryShortLinkState, Spa, Input),
+        (DashboardShortLinkState, Spa, Input),
+        (ShortLinkTarget, Spa, Input),
+        (CreateShortLinkRequest, Spa, Input),
+        (CreateShortLinkResponse, Spa, Output),
+        (ResolvedShortLink, Spa, Output),
+    );
+    let error_codes: Vec<&str> = sorted_error_codes().into_iter().collect();
+    sort_keys(json!({
+        "roots": roots,
+        "root_meta": root_meta,
+        "typed_card_kinds": TYPED_CARD_KINDS,
+        "error_codes": error_codes,
+        "problem_examples": problem_examples_value(),
+        "tenant_slug": {
+            "min_len": TENANT_SLUG_MIN_LEN,
+            "max_len": TENANT_SLUG_MAX_LEN,
+            "pattern": TENANT_SLUG_PATTERN,
+        },
+        "$defs": generator.definitions(),
+    }))
+}
+
+/// Return the sorted, de-duplicated catalog of stable [`WyrdError`] codes.
+fn sorted_error_codes() -> BTreeSet<&'static str> {
+    WyrdError::codes().into_iter().collect()
+}
+
+/// Write `content` to `path` only when its bytes differ from any existing file,
+/// preserving mtimes on idempotent regenerations.
+///
+/// # Errors
+/// Returns filesystem failures creating parent directories or writing `path`.
+fn write_if_changed(path: &Path, content: &str) -> Result<(), Box<dyn StdError>> {
+    if let Ok(existing) = fs::read(path)
+        && existing == content.as_bytes()
+    {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    Ok(())
 }
 
 /// Emit the TypeScript `WyrdErrorCode` literal union from the derive-backed
@@ -500,30 +819,24 @@ fn contracts() -> Value {
 /// # Errors
 /// Returns filesystem failures writing `path`.
 fn write_ts_error_codes(path: &Path) -> Result<(), Box<dyn StdError>> {
-    let codes: std::collections::BTreeSet<&str> = WyrdError::codes().into_iter().collect();
+    let codes = sorted_error_codes();
     let variants = codes.iter().fold(String::new(), |mut variants, code| {
         write!(variants, "\n  | \"{code}\"").expect("writing to a String cannot fail");
         variants
     });
-    fs::write(
+    write_if_changed(
         path,
-        format!(
+        &format!(
             "// Generated by `mise run codegen:regen` from `wyrd_spec::error::WyrdError`. Do not edit.\n\n\
              /** Stable Wyrd error code from the derive-backed catalog. */\n\
              export type WyrdErrorCode ={variants};\n"
         ),
-    )?;
-    Ok(())
+    )
 }
 
-/// Exports safe BFF examples to `out` using the same error projection as the Rust server.
-///
-/// The UI imports `ui_problem_examples.json` so its problem payloads match the
-/// derive-backed catalog without duplicating wire metadata.
-///
-/// # Errors
-/// Returns serialization or filesystem failures.
-fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
+/// Build the canonical safe problem examples shared by `ui_problem_examples.json`
+/// and the generated browser contract module.
+fn problem_examples_value() -> Value {
     let examples = [
         (
             "validation",
@@ -722,9 +1035,122 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
         value["detail"] = Value::from(error.title());
         catalog.insert(name.to_owned(), value);
     }
-    let output = to_string_pretty(&sort_keys(Value::Object(catalog)))? + "\n";
-    fs::write(out.join("ui_problem_examples.json"), output)?;
-    Ok(())
+    sort_keys(Value::Object(catalog))
+}
+
+/// Exports safe problem examples to `out` using the same error projection as the Rust server.
+///
+/// # Errors
+/// Returns serialization or filesystem failures.
+fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
+    let output = to_string_pretty(&problem_examples_value())? + "\n";
+    write_if_changed(&out.join("ui_problem_examples.json"), &output)
+}
+
+/// Builds real serialized Rust wire payloads for browser-facing contracts so
+/// contract tests verify generated TypeScript types directly against producer
+/// serialization output.
+fn sample_fixtures() -> Value {
+    use uuid::Uuid;
+    use wyrd_spec::auth::{
+        AccountAuthentication, BrowserCredential, CreationMethods, CredentialMetadata,
+        EmailMethods, PrincipalId, SecretBearer, SignInMethods, SocialProvider,
+    };
+    use wyrd_spec::ids::{DataTenantId, TenantSlug};
+
+    let tenant = TenantSlug::new("acme").expect("valid sample slug");
+    let tenant_id = DataTenantId::SYSTEM_OWNER;
+    let principal_id = PrincipalId::new(Uuid::nil());
+    let expires_at = chrono::DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+        .expect("valid sample timestamp")
+        .to_utc();
+    let password_session = BrowserSessionView {
+        tenant: tenant.clone(),
+        tenant_id,
+        tenant_name: "Acme".to_owned(),
+        principal_id,
+        principal_kind: PrincipalKindTag::User,
+        username: Some("alice".to_owned()),
+        credential: BrowserCredential::Password,
+        permissions: vec!["cards:read".to_owned()],
+        expires_at,
+    };
+    let sso_session = BrowserSessionView {
+        tenant: tenant.clone(),
+        tenant_id,
+        tenant_name: "Acme".to_owned(),
+        principal_id,
+        principal_kind: PrincipalKindTag::User,
+        username: None,
+        credential: BrowserCredential::Sso,
+        permissions: vec!["cards:read".to_owned()],
+        expires_at,
+    };
+    let sessions = BrowserSessionsResponse {
+        sessions: vec![password_session.clone(), sso_session.clone()],
+    };
+    let methods = LoginMethodsResponse {
+        sign_in: SignInMethods {
+            password: true,
+            company_sso: true,
+            providers: vec![SocialProvider::Google, SocialProvider::Github],
+        },
+        email: EmailMethods {
+            email_discovery: true,
+            password_reset: true,
+        },
+        creation: CreationMethods {
+            signup: true,
+            local_signup: true,
+            email_verification_required: true,
+            signup_providers: vec![SocialProvider::Google],
+            signup_challenge_site_key: None,
+        },
+    };
+    let profile = CurrentUserProfile {
+        tenant,
+        tenant_id,
+        principal_id,
+        principal_kind: PrincipalKindTag::User,
+        username: Some("alice".to_owned()),
+        display_name: None,
+        email: Some("alice@acme.test".to_owned()),
+        authentication: AccountAuthentication::Password,
+        permissions: vec!["cards:read".to_owned()],
+    };
+    let credential_list = CredentialListResponse {
+        credentials: vec![CredentialMetadata {
+            id: Uuid::nil(),
+            prefix: "wyrd_sk_abcd".to_owned(),
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+            name: Some("ci-token".to_owned()),
+            permission_ceiling: Some(vec!["cards:read".to_owned()]),
+        }],
+        next_cursor: None,
+    };
+    let issued = IssuedCredential {
+        id: Uuid::nil(),
+        credential: SecretBearer::new("wyrd_sk_sample_secret_value".to_owned()),
+    };
+    let problem = WyrdError::PermissionDeniedRbac {
+        message: "Permission denied".to_owned(),
+        details: json!({ "resource": "cards", "action": "read" }),
+    }
+    .as_problem_json();
+
+    json!({
+        "BrowserSessionView_password": password_session,
+        "BrowserSessionView_sso": sso_session,
+        "BrowserSessionsResponse": sessions,
+        "LoginMethodsResponse": methods,
+        "CurrentUserProfile": profile,
+        "CredentialListResponse": credential_list,
+        "IssuedCredential": issued,
+        "WyrdProblem": problem,
+    })
 }
 
 /// Rebuilds `value` with every object's keys in sorted order.

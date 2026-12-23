@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use wyrd_spec::auth::SecretBearer;
+use wyrd_spec::ids::TenantSlug;
 
 use crate::error::WyrdClientError;
 use crate::saved_login::saved_login;
@@ -46,6 +47,36 @@ struct DefaultProfile {
     access_token: Option<String>,
     /// When `access_token` expires.
     access_expires_at: Option<DateTime<Utc>>,
+    /// The normalized origin that issued `access_token`. Absent in an entry
+    /// written before the origin was kept, which is then never reused.
+    access_origin: Option<String>,
+    /// The verified tenant route key the grant named beside `access_token`.
+    access_tenant: Option<TenantSlug>,
+    /// Hex SHA-256 of the API key that was exchanged for `access_token`.
+    /// Absent in an entry written before the issuing key was kept, which is
+    /// then never reused.
+    access_key_sha256: Option<String>,
+}
+
+/// An access token cached beside an API key, as one entry: the token, its
+/// expiry, and the verified route key its grant named, when the entry was
+/// issued by the origin reading it.
+#[derive(Debug)]
+pub(crate) struct CachedApiKeyToken {
+    /// The cached access token.
+    pub(crate) access_token: SecretBearer,
+    /// When the token expires.
+    pub(crate) expires_at: DateTime<Utc>,
+    /// The route key its grant named; `None` for an entry written without
+    /// one, which the caller then discovers or re-exchanges for.
+    pub(crate) tenant: Option<TenantSlug>,
+}
+
+/// Hex SHA-256 of `api_key`, naming the key a cached token was exchanged
+/// for without writing the key a second time.
+fn key_digest(api_key: &SecretString) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(api_key.expose_secret().as_bytes()))
 }
 
 /// The Wyrd credential file in one configuration directory.
@@ -107,34 +138,49 @@ impl CredentialsFile {
             .map(SecretString::from))
     }
 
-    /// The access token cached beside `[default].api_key`, with its expiry,
-    /// when that key is `api_key`.
+    /// The access token cached beside `[default].api_key`, with its expiry
+    /// and route key, when that key is `api_key` and the entry records both
+    /// that `api_key` was exchanged for the token and that `origin` issued
+    /// it.
     ///
-    /// Any other key, an unsafe or unreadable file, or no cached token
-    /// yields `None`, so a token is only ever reused by the key it was
-    /// issued for. Freshness is the caller's decision.
+    /// Any other key, a token another key was exchanged for (the key was
+    /// replaced in place), another issuing origin, an entry missing either
+    /// attribution (written before both were kept), an unsafe or unreadable
+    /// file, or no cached token yields `None`: the caller then exchanges
+    /// `api_key`, so a token and its route are only ever reused by the key
+    /// and origin they were issued for. An attributed entry without a route
+    /// yields its token with no route, which the caller discovers, and a
+    /// refusal of it re-exchanges. Freshness is the caller's decision.
     pub(crate) fn cached_api_key_token(
         &self,
         api_key: &SecretString,
-    ) -> Option<(SecretBearer, DateTime<Utc>)> {
+        origin: &str,
+    ) -> Option<CachedApiKeyToken> {
         let text = self.read_text().ok()??;
         let profile = toml::from_str::<DefaultProfileFile>(&text).ok()?.default?;
-        if profile.api_key.as_deref() != Some(api_key.expose_secret()) {
+        if profile.api_key.as_deref() != Some(api_key.expose_secret())
+            || profile.access_key_sha256.as_deref() != Some(key_digest(api_key).as_str())
+            || profile.access_origin.as_deref() != Some(origin)
+        {
             return None;
         }
-        Some((
-            SecretBearer::new(profile.access_token?),
-            profile.access_expires_at?,
-        ))
+        Some(CachedApiKeyToken {
+            access_token: SecretBearer::new(profile.access_token?),
+            expires_at: profile.access_expires_at?,
+            tenant: profile.access_tenant,
+        })
     }
 
     /// Cache `access_token` beside `[default].api_key` when that key is
     /// `api_key`, so every process using that key reuses the token.
     ///
     /// Under the file lock the file is reread; when its key is another or
-    /// absent nothing is written. Otherwise `access_token` and
-    /// `access_expires_at` are set in `[default]` and the file is replaced
-    /// atomically with the user's other content unchanged.
+    /// absent nothing is written. Otherwise `access_token`,
+    /// `access_expires_at`, the SHA-256 of `api_key`, the issuing `origin` and
+    /// the grant's verified route key `tenant` are set in `[default]`
+    /// together, a missing route
+    /// removing any earlier one, and the file is replaced atomically with the
+    /// user's other content unchanged.
     ///
     /// # Errors
     /// Returns [`WyrdClientError::SavedLogin`] with reason `unsafe_store`,
@@ -143,8 +189,10 @@ impl CredentialsFile {
     pub(crate) fn cache_api_key_token(
         &self,
         api_key: &SecretString,
+        origin: &str,
         access_token: &SecretBearer,
         expires_at: DateTime<Utc>,
+        tenant: Option<&TenantSlug>,
     ) -> Result<(), WyrdClientError> {
         let _lock = self.lock()?;
         let mut document = self.document()?;
@@ -163,6 +211,16 @@ impl CredentialsFile {
             "access_expires_at",
             toml_edit::value(expires_at.to_rfc3339()),
         );
+        profile.insert("access_key_sha256", toml_edit::value(key_digest(api_key)));
+        profile.insert("access_origin", toml_edit::value(origin));
+        match tenant {
+            Some(tenant) => {
+                profile.insert("access_tenant", toml_edit::value(tenant.as_str()));
+            }
+            None => {
+                profile.remove("access_tenant");
+            }
+        }
         self.replace(&document)
     }
 

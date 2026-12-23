@@ -13,7 +13,8 @@ Treat the database URL as a secret: anyone who can read the server's environment
 This page covers the database, the server's persistent settings, and the first tenant.
 [Configure the verification runtime](/operate/configure-verification-runtime/)
 covers the Python worker and the limits on Verifier execution.
-TLS termination and multi-replica topology are not documented yet.
+[Serve Wyrd at a public HTTPS address](/operate/serve-wyrd-over-https/)
+covers the public URL and TLS for a VM, a same-host proxy, or a Kubernetes gateway.
 
 ## Prerequisites
 
@@ -90,7 +91,7 @@ The `kms/v1` key encrypts the secrets Wyrd stores in PostgreSQL, such as LLM pro
 To keep this key in Google Cloud KMS, AWS KMS, or Vault Transit, set the `WYRD_KMS_*` variables in [Stored-secret encryption](/reference/stored-secret-encryption/) instead of the three below.
 </Aside>
 
-Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
+Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`. Wyrd serves plain HTTP only on loopback; to reach it from anywhere else, set `WYRD_PUBLIC_URL` and native TLS or a same-host proxy as [Serve Wyrd at a public HTTPS address](/operate/serve-wyrd-over-https/) describes.
 
 | Variable | Value | If unset |
 | --- | --- | --- |
@@ -108,13 +109,13 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://<server-host>:8080/readyz
+curl -s -o /dev/null -w '%{http_code}\n' https://wyrd.example.com/readyz
 ```
 
 `200` means the server checked the schema and the login and is serving. If the server exits instead, its last log line says why; see [Troubleshoot a deployment](/operate/troubleshoot-a-deployment/).
 
 <Aside type="caution" title="Put the image behind a proxy that keeps each visitor's address">
-Wyrd limits sign-in and signup starts per visitor address. The `bohmian/wyrd` image takes each visitor's address from the TCP connection that reaches its port 8080. Behind a load balancer that opens its own connections, every visitor arrives from the balancer's address and shares one limit. Use a balancer that preserves the client address, or set `WYRD_CLIENT_ADDRESS_HEADER` to a single-address header your edge always overwrites, such as `CF-Connecting-IP`, and make sure nothing else can reach port 8080.
+Wyrd limits sign-in and signup starts per visitor address. Wyrd takes each visitor's address from the TCP connection that reaches it. Behind a load balancer that opens its own connections, every visitor arrives from the balancer's address and shares one limit. Use a balancer that preserves the client address, or set `WYRD_TRUSTED_INGRESS` to the balancer's addresses and `WYRD_CLIENT_ADDRESS_HEADER` to a single-address header it always overwrites, such as `CF-Connecting-IP`.
 </Aside>
 
 ## 4. Create the first tenant
@@ -122,7 +123,7 @@ Wyrd limits sign-in and signup starts per visitor address. The `bohmian/wyrd` im
 With the server running, from a machine that has the same two database URLs exported:
 
 ```bash
-wyrd-server setup --tenant acme --server http://<server-host>:8080 \
+wyrd-server setup --tenant acme --server https://wyrd.example.com \
   --admin-username alice --admin-password-stdin < alice-password.txt
 ```
 
@@ -158,7 +159,7 @@ curl -X PUT https://wyrd.example.com/platform/login-settings \
 
 The root page then shows **Create a workspace**. A visitor proves an email address or a Google or GitHub account, names the workspace and its URL, and becomes its administrator. `signup_workspace_cap` limits how many workspaces one proven identity may create; the page says so when it is reached.
 
-Email signup, **Find my workspaces**, recovery email and mailed password reset codes need a mail relay ([Email invitations](/operate/add-people/#email-invitations)). Without one, Wyrd sends no mail and the pages say so instead of offering those steps: invitations are copied links, and an administrator issues password reset codes.
+Email signup, **Find my workspaces**, recovery email and mailed password reset codes need a mail relay ([Email invitations](/operate/add-people/#email-invitations)). Without one, Wyrd sends no mail and the pages say so instead of offering those steps: invitations are copied links, and an administrator finds the user with `wyrd principal list --kind user` and issues a one-time reset code with `wyrd principal user password-reset <principal-id>`.
 
 Give the administrator credential to the first person who will manage the tenant. They save it as `[default].api_key` in their `credentials.toml`, [connect an agent](/get-started/use-with-your-coding-agent/), and grant roles to others; [Identity and access](/understand/identity-and-authorization/) explains the model.
 

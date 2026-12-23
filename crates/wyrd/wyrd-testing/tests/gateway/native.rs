@@ -690,7 +690,7 @@ async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
         request.header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
     };
     let listed: Value = admin(journey.http.get(format!(
-        "{}/v1/principals/{retired_id}/credentials",
+        "{}/v1/tenants/test-tenant-1/principals/{retired_id}/credentials",
         journey.base
     )))
     .send()
@@ -711,7 +711,7 @@ async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
         "the listed credential is the warmed key"
     );
     let retire = admin(journey.http.delete(format!(
-        "{}/v1/principals/{retired_id}/credentials/{}",
+        "{}/v1/tenants/test-tenant-1/principals/{retired_id}/credentials/{}",
         journey.base,
         credential["id"].as_str().expect("credential id")
     )))
@@ -724,7 +724,7 @@ async fn gateway_api_key_exchange_is_scoped_cached_and_revocable() {
         "the warmed credential is retired"
     );
     let principals: Value = admin(journey.http.get(format!(
-        "{}/v1/principals?kind=service&name=key_retired",
+        "{}/v1/tenants/test-tenant-1/principals?kind=service&name=key_retired",
         journey.base
     )))
     .send()
@@ -1102,12 +1102,12 @@ async fn gateway_api_keys_remain_rejected_outside_ingress() {
         ),
         (
             reqwest::Method::GET,
-            "/v1/admin/gateway/provider-deployments",
+            "/v1/tenants/test-tenant-1/admin/gateway/provider-deployments",
             None,
         ),
         (
             reqwest::Method::POST,
-            "/v1/query",
+            "/v1/tenants/test-tenant-1/query",
             Some(json!({"sql": "SELECT 1"})),
         ),
     ];

@@ -14,8 +14,8 @@ use std::time::Duration;
 use arrow::array::{Float64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::forge::ForgeConfig;
 use chrono::{DateTime, TimeDelta, Utc};
-use vala_bifrost_redux::forge::ForgeConfig;
 use wyrd_client::bifrost::{Bifrost, BifrostOptions, QueryParam};
 use wyrd_client::experiments::{
     Comparison, ExperimentRun, ExperimentSelector, Experiments, HardwareMeasurement, Metric,

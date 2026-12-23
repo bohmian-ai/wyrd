@@ -17,6 +17,22 @@ use arrow::datatypes::{DataType, Field, Schema};
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderValue, Request, Response, StatusCode, header};
 use base64::Engine as _;
+use bifrost_oracle::catalog::{BifrostCatalog, TableRef, TenantTableBinding};
+use bifrost_oracle::cluster::{ClusterRegistry, RoleTiming};
+use bifrost_oracle::forge::{
+    ForgeClock, ForgeClockControl, ForgeConfig, ForgeSchedulerTrigger, ForgeWorker,
+    ForgeWorkerCompletionObserver, ForgeWorkerConfig,
+};
+use bifrost_oracle::limits::IngestLimits;
+use bifrost_oracle::maintenance::{StagingFilePublisher, staging_file_channel};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::resources::{
+    BifrostRole, BifrostRuntimeResources, ResourceSource, ScribeWorkerOverrides,
+    SystemResourceSnapshot,
+};
+use bifrost_oracle::scribe::ScribeImpl;
+use bifrost_oracle::scribe::admission::AdmissionConfig;
+use bifrost_oracle::storage::BifrostStorage;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ed25519_dalek::VerifyingKey;
 use secrecy::{ExposeSecret, SecretString};
@@ -27,22 +43,6 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::{BifrostCatalog, TableRef, TenantTableBinding};
-use vala_bifrost_redux::cluster::{ClusterRegistry, RoleTiming};
-use vala_bifrost_redux::forge::{
-    ForgeClock, ForgeClockControl, ForgeConfig, ForgeSchedulerTrigger, ForgeWorker,
-    ForgeWorkerCompletionObserver, ForgeWorkerConfig,
-};
-use vala_bifrost_redux::gate::limits::IngestLimits;
-use vala_bifrost_redux::maintenance::{StagingFilePublisher, staging_file_channel};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::resources::{
-    BifrostRole, BifrostRuntimeResources, ResourceSource, ScribeWorkerOverrides,
-    SystemResourceSnapshot,
-};
-use vala_bifrost_redux::scribe::ScribeImpl;
-use vala_bifrost_redux::scribe::admission::AdmissionConfig;
-use vala_bifrost_redux::storage::BifrostStorage;
 use wyrd_auth::issuance::{TenantGrant, TokenExchangeSettings};
 use wyrd_auth::issue_api_key::WyrdApiKey;
 use wyrd_auth::seed::seed_builtin_roles_for_tenant;
@@ -56,29 +56,31 @@ use wyrd_kms::{KmsBackendKind, KmsConfig};
 use wyrd_queue::variant::variant_cell_to_json;
 use wyrd_runtime::{Permission, PrincipalId, RbacCheck};
 use wyrd_semver::VersionBlock;
-use wyrd_server::boot::data_root::BifrostDataRoot;
 use wyrd_server::boot::{BifrostExternalDependencies, BootedServer, StartInputs};
-use wyrd_server::components::platform::builtins::BuiltinTables;
-use wyrd_server::config::{
-    BifrostRuntimeRole, ForgeRuntimeConfig, GatewayConfig, IssuerEntry, ServeMode, ServerTarget,
-    WorkloadBindingEntry,
+use wyrd_server::config::{IssuerEntry, WorkloadBindingEntry};
+use wyrd_server::state::TestHooks;
+use wyrd_server_auth::{SystemReadAuthority, SystemReadAuthorityError};
+use wyrd_server_bifrost::AuthorizedQueryRunner;
+use wyrd_server_bifrost::config::{BifrostRuntimeRole, ForgeRuntimeConfig};
+use wyrd_server_bifrost::data_root::BifrostDataRoot;
+use wyrd_server_bifrost::{
+    BifrostShutdownReport, BifrostTestControls, QueryStreamFault, ScribeCoordinationRuntime,
 };
-use wyrd_server::postgres::ServerPostgres;
-use wyrd_server::query::scheduled::ScheduledQueryCaller;
-use wyrd_server::state::{
-    BifrostShutdownReport, BifrostTestControls, EngineWorker, QueryStreamFault,
-    QueryStreamFaultController, ScribeCoordinationRuntime, TestHooks,
-};
+use wyrd_server_foundation::EngineWorker;
+use wyrd_server_foundation::ServerPostgres;
+use wyrd_server_foundation::{ServeMode, ServerTarget};
+use wyrd_server_gateway::GatewayConfig;
+use wyrd_server_platform::platform::builtins::BuiltinTables;
 /// The runtime bounds [`WyrdTestServerBuilder::with_verification_runtime_limits_for_test`] takes.
-pub use wyrd_server::verification::RuntimeLimits;
+pub use wyrd_server_verification::RuntimeLimits;
 /// The hosted Verifier limits [`WyrdTestServerBuilder::with_verification_limits_for_test`] takes.
-pub use wyrd_server::verification::hosted::HostedLimits;
+pub use wyrd_server_verification::hosted::HostedLimits;
 /// The execution lane a journey selects hosted capacity by.
-pub use wyrd_server::verification::telemetry::ExecutionMode;
+pub use wyrd_server_verification::telemetry::ExecutionMode;
 /// Reserved Scribe outbox slots a journey holds to fill the server's
 /// reserved share; dropping it releases them.
 pub type ScribeReservation =
-    wyrd_runtime::outbox::Reservation<wyrd_server::scribe_outbox::ScribeSink>;
+    wyrd_runtime::outbox::Reservation<wyrd_server_outbox::scribe_outbox::ScribeSink>;
 use wyrd_server::{AppState, WyrdServer, WyrdServerConfig, build_router};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::NodeId;
@@ -214,6 +216,9 @@ pub struct WyrdTestServer {
     requested_bind: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     /// Peer identity this server presents and verifies on the private plane.
     peer_tls: Option<TestBifrostPeerTls>,
+    /// Public native TLS identity and the trust root its readiness probe
+    /// verifies it against.
+    server_tls: Option<TestBifrostPeerTls>,
     /// Retains generated peer PEM files for as long as this server exists.
     _peer_tls_root: Option<Arc<TempDir>>,
     /// Exact private peer address this server binds and advertises.
@@ -285,13 +290,11 @@ struct WyrdTestServerInner {
     forge_process_role: ServerTarget,
     /// Stable identity assigned to this server process.
     node_id: NodeId,
-    /// Atomic one-shot query truncation controls for language journeys.
-    query_stream_fault: QueryStreamFaultController,
     /// Every notification-backed schema stall armed, newest last.
     ///
     /// Retained so a journey holding several stalled queries can still resolve
     /// each one's lifecycle probe by its identity.
-    query_stream_stall: std::sync::Mutex<Vec<Arc<wyrd_server::state::QueryStreamStall>>>,
+    query_stream_stall: std::sync::Mutex<Vec<Arc<wyrd_server_bifrost::QueryStreamStall>>>,
     /// Sole owner of the dedicated Scribe coordination runtime this server composed.
     ///
     /// The harness calls `compose_bifrost` directly, so a bound test server
@@ -304,7 +307,10 @@ struct WyrdTestServerInner {
     /// Retained for the same reason as the coordination runtime above, and
     /// released in the same struct drop order: an admitted plan runner must not
     /// be abandoned between writing its outputs and Preparing its operation.
-    _compaction_runtime: wyrd_server::state::ForgeCompactionRuntime,
+    _compaction_runtime: wyrd_server_bifrost::ForgeCompactionRuntime,
+    /// Optional test-only request delay and cancellation observer shared
+    /// across both in-process and bound HTTP routers.
+    request_gate: Option<Arc<crate::request_gate::RequestGate>>,
     /// Postgres fixture whose ephemeral database this server uses.
     ///
     /// Declared after every runtime owner so struct drop order releases the
@@ -317,7 +323,7 @@ struct WyrdTestServerInner {
 #[derive(Debug)]
 pub struct ServerShutdownInspection {
     /// Final Scribe ownership snapshot when this process hosted Scribe.
-    pub scribe: Option<vala_bifrost_redux::scribe::telemetry::ScribeInspectionSnapshot>,
+    pub scribe: Option<bifrost_oracle::scribe::telemetry::ScribeInspectionSnapshot>,
     /// Admitted append requests Scribe still owned once the serve task joined.
     ///
     /// Read after the production drain, so a nonzero count is an accepted
@@ -419,7 +425,7 @@ pub struct PublishedHotFileInspection {
     /// Lowercase SHA-256 of the published object.
     pub file_checksum: String,
     /// Typed promotion evidence committed in the same transaction.
-    pub promotion_record: vala_bifrost_redux::scribe::promotion::ScribePublishedHotFileV1,
+    pub promotion_record: bifrost_oracle::vortex::promotion::ScribePublishedHotFileV1,
     /// Inclusive lower WAL bound the publication set recorded.
     ///
     /// The bound spans every member the publishing claim merged, so it is an
@@ -462,6 +468,8 @@ enum Mode {
         addr: std::net::SocketAddr,
         base_url: String,
         grpc_addr: std::net::SocketAddr,
+        /// `https` behind native TLS, otherwise `http`.
+        scheme: &'static str,
     },
 }
 
@@ -494,10 +502,10 @@ pub struct WyrdTestServerBuilder {
     /// Optional `bifrost.resources.effective_cpu` cap on the injected CPU.
     effective_cpu_cap: Option<usize>,
     /// Optional projection of production Scribe rotation limits for real-server journeys.
-    scribe_geometry_for_test: Option<vala_bifrost_redux::scribe::geometry::ScribeGeometry>,
+    scribe_geometry_for_test: Option<bifrost_oracle::scribe::geometry::ScribeGeometry>,
     /// Optional faults installed in the real Scribe persistence graph for journeys.
     scribe_persistence_faults_for_test:
-        Option<vala_bifrost_redux::scribe::persistence::PersistenceFaults>,
+        Option<bifrost_oracle::scribe::persistence::PersistenceFaults>,
     /// Optional accelerated role cadence for heartbeat-specific journeys.
     role_timing: Option<RoleTiming>,
     /// Stable node identity retained when a cluster restarts this builder.
@@ -530,7 +538,7 @@ pub struct WyrdTestServerBuilder {
     ///
     /// A journey that proves queue or total-deadline expiry states short
     /// limits rather than waiting out the hour-scale production defaults.
-    oracle_runtime: Option<wyrd_server::config::OracleRuntimeConfig>,
+    oracle_runtime: Option<wyrd_server_bifrost::config::OracleRuntimeConfig>,
     /// Process-installed production telemetry guard shared by every node.
     telemetry: Option<Arc<TelemetryGuard>>,
     /// Optional fixed HTTP/gRPC addresses used for truthful peer advertisement.
@@ -539,6 +547,13 @@ pub struct WyrdTestServerBuilder {
     github: Option<crate::github::GithubAppMock>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
+    /// Optional test-only request delay and cancellation observer.
+    request_gate: Option<Arc<crate::request_gate::RequestGate>>,
+    /// The deployment's public origin; `None` reads `WYRD_PUBLIC_URL` from
+    /// the test process, as the server does, and falls back to its default.
+    public_url: Option<String>,
+    /// Directory holding the native TLS `tls.crt` and `tls.key`.
+    server_tls: Option<TestBifrostPeerTls>,
     /// Whether the server self-collects its safe platform diagnostics.
     self_collect_server_traces: bool,
     /// The platform metrics backend the server reads fleet history from,
@@ -564,7 +579,7 @@ pub struct WyrdTestServerBuilder {
     /// Compose the server with no token verifier configured.
     omit_token_verifier: bool,
     /// Optional non-default edge limits applied to the composed `AppState`.
-    limits: Option<wyrd_server::state::LimitsConfig>,
+    limits: Option<wyrd_server_foundation::LimitsConfig>,
     /// Built-in provider base URLs of an attached HTTP gateway engine; `None`
     /// keeps the default engine that dispatches nothing.
     gateway_endpoints: Option<BuiltinEndpoints>,
@@ -578,7 +593,7 @@ pub struct WyrdTestServerBuilder {
     /// refresh at an unreachable local address so offline tests never reach
     /// the public catalog. Boxed so the builder, which journeys hold across
     /// awaits, stays small.
-    gateway_price_catalog: Option<Box<wyrd_server::config::GatewayPriceCatalogConfig>>,
+    gateway_price_catalog: Option<Box<wyrd_server_gateway::GatewayPriceCatalogConfig>>,
     /// Replace the serve task with a cancellation-resistant test task.
     stalled_drain_for_test: Option<Arc<AtomicBool>>,
     /// Optional bounded drain budget copied into the bound server's config.
@@ -592,7 +607,7 @@ pub struct WyrdTestServerBuilder {
     /// The same operator-facing type production reads from configuration, so a
     /// journey that declares a cache mode configures the production owner
     /// rather than labelling evidence.
-    bifrost_storage_io: wyrd_server::config::BifrostStorageIoConfig,
+    bifrost_storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig,
     /// Test-only request to panic the bound serve task after its drain returns.
     serve_task_panic_for_test: bool,
     /// Register the test-support MCP context probe in the `/mcp` tool catalog.
@@ -640,7 +655,7 @@ impl TestBifrostPeerTls {
             certificate_path: dir.join("tls.crt"),
             private_key_path: dir.join("tls.key"),
             ca_path: dir.join("ca.crt"),
-            server_name: wyrd_server::config::PEER_SERVER_NAME.to_owned(),
+            server_name: wyrd_server_foundation::PEER_SERVER_NAME.to_owned(),
             dir,
         }
     }
@@ -658,17 +673,17 @@ impl TestBifrostPeerTls {
     /// or the key is not PEM text.
     pub fn bifrost_peer_tls(
         &self,
-    ) -> Result<vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls, WyrdTestServerError> {
-        let bundle = wyrd_server::config::BifrostPeerConfig {
+    ) -> Result<bifrost_oracle::cluster::BifrostPeerTls, WyrdTestServerError> {
+        let bundle = wyrd_server_bifrost::config::BifrostPeerConfig {
             tls_dir: Some(self.dir.clone()),
-            ..wyrd_server::config::BifrostPeerConfig::default()
+            ..wyrd_server_bifrost::config::BifrostPeerConfig::default()
         }
         .read_bundle()
         .map_err(WyrdTestServerError::Start)?
         .ok_or_else(|| {
             WyrdTestServerError::Start("peer TLS directory enables no peer bundle".to_owned())
         })?;
-        Ok(vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls::new(
+        Ok(bifrost_oracle::cluster::BifrostPeerTls::new(
             bundle.ca_certificate,
             self.server_name.clone(),
             bundle.certificate_chain,
@@ -718,6 +733,9 @@ impl Default for WyrdTestServerBuilder {
             github: None,
             social: None,
             trusted_ingress: None,
+            request_gate: None,
+            public_url: None,
+            server_tls: None,
             self_collect_server_traces: false,
             platform_metrics: None,
             peer_tls: None,
@@ -737,7 +755,7 @@ impl Default for WyrdTestServerBuilder {
             shutdown_drain_for_test: None,
             postgres_proxy_for_test: None,
             verification_runtime: false,
-            bifrost_storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
+            bifrost_storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig::default(),
             serve_task_panic_for_test: false,
             mcp_context_probe: false,
             kms: None,
@@ -752,7 +770,7 @@ impl Default for WyrdTestServerBuilder {
 /// Result of a fixture-path principal bootstrap.
 pub use crate::principal::Bootstrap;
 /// Process memory a test holds until it drops.
-pub use wyrd_server::verification::hosted::sandbox::OccupiedForTest;
+pub use wyrd_server_verification::hosted::sandbox::OccupiedForTest;
 
 /// The hosted limits a test server starts with: the defaults with no
 /// prewarmed worker.
@@ -963,8 +981,8 @@ impl WyrdTestServer {
     /// have settled, and a call cancelled mid-abort leaves the owner unsettled
     /// so the next call repeats the idempotent abort.
     ///
-    /// [`Bifrost::shutdown`]: wyrd_server::state::Bifrost::shutdown
-    /// [`Bifrost::abort`]: wyrd_server::state::Bifrost::abort
+    /// [`Bifrost::shutdown`]: wyrd_server_bifrost::Bifrost::shutdown
+    /// [`Bifrost::abort`]: wyrd_server_bifrost::Bifrost::abort
     ///
     /// # Errors
     /// Returns [`WyrdTestServerError::Join`] when the serve task panicked. The
@@ -1068,7 +1086,7 @@ impl WyrdTestServer {
         let storage_root = self.inner.storage_root.clone();
         let data_dir = Arc::clone(&self.inner.bifrost_data_dir);
         let data_path = self.inner.bifrost_data_path.clone();
-        self.inherit_kms(&mut builder);
+        self.inherit_deployment(&mut builder);
         self.shutdown().await?;
         builder.bifrost_data_dir.get_or_insert(data_dir);
         builder.bifrost_data_path.get_or_insert(data_path);
@@ -1101,7 +1119,7 @@ impl WyrdTestServer {
         &self,
         mut builder: WyrdTestServerBuilder,
     ) -> Result<WyrdTestServer, WyrdTestServerError> {
-        self.inherit_kms(&mut builder);
+        self.inherit_deployment(&mut builder);
         let fixture = Arc::clone(&self.inner.fixture);
         let storage = Arc::clone(&self.inner.state.storage);
         let storage_root = self.inner.storage_root.clone();
@@ -1151,7 +1169,7 @@ impl WyrdTestServer {
         &self,
         mut builder: WyrdTestServerBuilder,
     ) -> Result<WyrdTestServer, WyrdTestServerError> {
-        self.inherit_kms(&mut builder);
+        self.inherit_deployment(&mut builder);
         if builder.bind_addrs.is_none() {
             builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
         }
@@ -1377,7 +1395,7 @@ impl WyrdTestServer {
             .expect("a fresh semaphore grants its only permit");
         self.inner.state.bifrost.scribe_outbox().stage(
             tenant,
-            wyrd_server::scribe_outbox::ScribeWrite::ServerSpans {
+            wyrd_server_outbox::scribe_outbox::ScribeWrite::ServerSpans {
                 attribution: Attribution::unresolved(),
                 spans: Box::new(spans),
                 permit,
@@ -1467,14 +1485,14 @@ impl WyrdTestServer {
     /// Returns flush or sync errors when the pod has no operator pool or
     /// publication fails.
     ///
-    /// [`StorageReconciler`]: wyrd_server::components::storage::reconciler::StorageReconciler
+    /// [`StorageReconciler`]: wyrd_server_registry::storage::reconciler::StorageReconciler
     pub async fn project_usage(&self) -> Result<(), WyrdTestServerError> {
-        use wyrd_server::components::storage::reconciler::StorageReconciler;
+        use wyrd_server_registry::storage::reconciler::StorageReconciler;
         self.flush_bifrost().await?;
         let operator = self.inner.state.postgres.operator_pool().ok_or_else(|| {
             WyrdTestServerError::Flush("the pod owns no operator pool".to_owned())
         })?;
-        StorageReconciler::new(self.inner.state.clone(), operator.clone())
+        StorageReconciler::new(self.inner.state.registry().clone(), operator.clone())
             .tick()
             .await;
         let local_scribe = self
@@ -1559,7 +1577,7 @@ impl WyrdTestServer {
     /// keys stay staged and their WAL stays authoritative.
     pub async fn publish_bifrost_partition_for_test(
         &self,
-        partition: vala_bifrost_redux::catalog::TimePartition,
+        partition: bifrost_oracle::catalog::TimePartition,
     ) -> Result<usize, WyrdTestServerError> {
         self.bifrost_scribe()
             .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))?
@@ -1580,8 +1598,7 @@ impl WyrdTestServer {
     /// poisoned.
     pub fn bifrost_live_authorities_for_test(
         &self,
-    ) -> Result<Vec<vala_bifrost_redux::scribe::hot_source::LiveAuthority>, WyrdTestServerError>
-    {
+    ) -> Result<Vec<bifrost_oracle::scribe::hot_source::LiveAuthority>, WyrdTestServerError> {
         self.bifrost_scribe()
             .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))?
             .live_authorities_for_test()
@@ -1695,14 +1712,18 @@ impl WyrdTestServer {
     /// Schedule EOF for the next query after its schema frame.
     pub fn fail_next_query_after_schema(&self) {
         self.inner
-            .query_stream_fault
+            .state
+            .bifrost
+            .query_stream_fault()
             .set_next(QueryStreamFault::EofAfterSchema);
     }
 
     /// Schedule EOF for the next query after its first batch frame.
     pub fn fail_next_query_after_batch(&self) {
         self.inner
-            .query_stream_fault
+            .state
+            .bifrost
+            .query_stream_fault()
             .set_next(QueryStreamFault::EofAfterBatch);
     }
 
@@ -1725,13 +1746,20 @@ impl WyrdTestServer {
     /// of the configured whole days, so a journey can observe expiry.
     pub fn set_query_profile_retention_for_test(&self, retention: Duration) {
         self.inner
-            .query_stream_fault
+            .state
+            .bifrost
+            .query_stream_fault()
             .set_profile_retention(retention);
     }
 
     /// Stall the next query after its schema frame using test-tier notifications.
     pub fn stall_next_query_after_schema(&self) {
-        let stall = self.inner.query_stream_fault.stall_next_after_schema();
+        let stall = self
+            .inner
+            .state
+            .bifrost
+            .query_stream_fault()
+            .stall_next_after_schema();
         if let Ok(mut stalls) = self.inner.query_stream_stall.lock() {
             stalls.push(stall);
         }
@@ -1779,7 +1807,7 @@ impl WyrdTestServer {
     /// Returns a start error when this server does not host an Oracle role.
     pub fn park_next_query_after_rows(
         &self,
-    ) -> Result<Arc<vala_bifrost_redux::resources::OracleQueryPark>, WyrdTestServerError> {
+    ) -> Result<Arc<bifrost_oracle::resources::OracleQueryPark>, WyrdTestServerError> {
         Ok(self.oracle_memory_hold()?.park_next_after_rows())
     }
 
@@ -1800,13 +1828,12 @@ impl WyrdTestServer {
     /// Returns a start error when this server composed no Oracle capability.
     fn oracle_memory_hold(
         &self,
-    ) -> Result<Arc<vala_bifrost_redux::resources::OracleQueryMemoryHold>, WyrdTestServerError>
-    {
+    ) -> Result<Arc<bifrost_oracle::resources::OracleQueryMemoryHold>, WyrdTestServerError> {
         Ok(self
             .inner
             .state
             .bifrost_resources()
-            .and_then(vala_bifrost_redux::resources::BifrostRoleResources::oracle)
+            .and_then(bifrost_oracle::resources::BifrostRoleResources::oracle)
             .ok_or_else(|| WyrdTestServerError::Start("Oracle role is not hosted".to_owned()))?
             .memory_hold())
     }
@@ -1821,8 +1848,12 @@ impl WyrdTestServer {
     #[must_use]
     pub fn capture_next_query_resource_probe(
         &self,
-    ) -> Arc<wyrd_server::state::QueryStreamProbeCapture> {
-        self.inner.query_stream_fault.capture_next_probe()
+    ) -> Arc<wyrd_server_bifrost::QueryStreamProbeCapture> {
+        self.inner
+            .state
+            .bifrost
+            .query_stream_fault()
+            .capture_next_probe()
     }
 
     /// Wait until the scheduled query reaches its schema stall.
@@ -1974,7 +2005,7 @@ impl WyrdTestServer {
     fn query_resource_probe(
         &self,
         query_id: &str,
-    ) -> Result<Arc<vala_bifrost_redux::oracle::QueryResourceProbe>, WyrdTestServerError> {
+    ) -> Result<Arc<bifrost_oracle::oracle::QueryResourceProbe>, WyrdTestServerError> {
         let stalls = self
             .inner
             .query_stream_stall
@@ -2097,7 +2128,7 @@ impl WyrdTestServer {
                     file_ordinal: row.file_ordinal,
                     file_checksum: row.file_checksum.unwrap_or_default(),
                     promotion_record:
-                        vala_bifrost_redux::scribe::promotion::ScribePublishedHotFileV1::from_json(
+                        bifrost_oracle::vortex::promotion::ScribePublishedHotFileV1::from_json(
                             &row.promotion_record,
                         )
                         .map_err(|error| WyrdTestServerError::Start(error.to_string()))?,
@@ -2184,7 +2215,7 @@ impl WyrdTestServer {
                 .map_err(|error| start(&error))?;
             let copy = tempfile::NamedTempFile::new().map_err(|error| start(&error))?;
             std::fs::write(copy.path(), &bytes).map_err(|error| start(&error))?;
-            let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), tenant)
+            let run = bifrost_oracle::vortex::SealedRun::open(copy.path(), tenant)
                 .map_err(|error| start(&error))?;
             let schema = run.stored_schema().map_err(|error| start(&error))?;
             for field in schema.fields() {
@@ -2233,7 +2264,7 @@ impl WyrdTestServer {
     fn audit_inspection_context(
         &self,
         tenant: DataTenantId,
-    ) -> Result<vala_bifrost_redux::oracle::AuthorizedQueryContext, WyrdTestServerError> {
+    ) -> Result<bifrost_oracle::oracle::AuthorizedQueryContext, WyrdTestServerError> {
         let permission = Permission::bifrost_query_read();
         let principal = wyrd_runtime::Principal::new(
             PrincipalId::new(AUDIT_INSPECTION_PRINCIPAL),
@@ -2244,7 +2275,7 @@ impl WyrdTestServer {
                 Permission::executions_read_any(),
             ]),
         );
-        vala_bifrost_redux::oracle::AuthorizedQueryContext::try_new(
+        bifrost_oracle::oracle::AuthorizedQueryContext::try_new(
             principal,
             tenant,
             wyrd_spec::request_id::RequestId::now_v7(),
@@ -2280,6 +2311,52 @@ impl WyrdTestServer {
                  AND sub_principal_id <> '{AUDIT_INSPECTION_PRINCIPAL}' \
                  ORDER BY created_at"
             ),
+        )
+        .await
+    }
+
+    /// A tenant SYSTEM read authority over exactly `tables`, held by a
+    /// principal minted for it, with that principal's id.
+    ///
+    /// Retained decisions are then selectable by the principal alone, without
+    /// filtering on the permission or outcome under assertion.
+    ///
+    /// # Errors
+    /// Returns the authority error when a table identity cannot be read.
+    pub async fn system_read_authority_for_test(
+        &self,
+        tenant: DataTenantId,
+        tables: &[TableRef],
+    ) -> Result<(PrincipalId, SystemReadAuthority), SystemReadAuthorityError> {
+        let principal = PrincipalId::new(uuid::Uuid::now_v7());
+        let state = self.state();
+        let authority = SystemReadAuthority::resolve(
+            &state.bifrost,
+            &state.postgres,
+            tenant,
+            Some(principal),
+            tables,
+        )
+        .await?;
+        Ok((principal, authority))
+    }
+
+    /// Every retained decision `principal` acted in, as
+    /// `[operation, permission, outcome]` in commit order, once the outbox has
+    /// settled.
+    ///
+    /// # Errors
+    /// Returns the settle or retained-history failure.
+    pub async fn retained_decisions_by(
+        &self,
+        tenant: DataTenantId,
+        principal: PrincipalId,
+    ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
+        self.await_audit_retained().await?;
+        self.retained_audit_records(
+            tenant,
+            "operation, permission, outcome",
+            &format!("act_principal_id = '{principal}'"),
         )
         .await
     }
@@ -2325,8 +2402,8 @@ impl WyrdTestServer {
         tenant: DataTenantId,
         sql: String,
     ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
+        use bifrost_oracle::oracle::QueryIpcDecoder;
         use futures_util::StreamExt as _;
-        use vala_bifrost_redux::oracle::QueryIpcDecoder;
         use wyrd_spec::vala::api::QueryStreamFrame;
         use wyrd_spec::vala::error::BifrostError;
 
@@ -2409,19 +2486,22 @@ impl WyrdTestServer {
         use wyrd_spec::vala::error::BifrostError;
 
         let context = self.audit_inspection_context(tenant)?;
-        let outcome =
-            ScheduledQueryCaller::new(self.inner.state.clone(), context, CancellationToken::new())
-                .run(wyrd_spec::vala::api::BifrostQueryRequest {
-                    params: Vec::new(),
-                    sql: format!(
-                        "SELECT operation FROM {AUDIT_LOG} WHERE ({predicate}) \
+        let outcome = AuthorizedQueryRunner::new(
+            Arc::clone(&self.inner.state.bifrost),
+            context,
+            CancellationToken::new(),
+        )
+        .run(wyrd_spec::vala::api::BifrostQueryRequest {
+            params: Vec::new(),
+            sql: format!(
+                "SELECT operation FROM {AUDIT_LOG} WHERE ({predicate}) \
                  AND sub_principal_id <> '{AUDIT_INSPECTION_PRINCIPAL}'"
-                    ),
-                    deadline_ms: Some(60_000),
-                    profile: false,
-                    row_limit: None,
-                })
-                .await;
+            ),
+            deadline_ms: Some(60_000),
+            profile: false,
+            row_limit: None,
+        })
+        .await;
         match outcome {
             Ok(outcome) => Ok(Some(outcome.rows)),
             Err(WyrdError::Vala {
@@ -2668,7 +2748,7 @@ impl WyrdTestServer {
     pub fn scribe_staging_backlog_for_test(
         &self,
         table_name: Option<&str>,
-    ) -> Result<vala_bifrost_redux::scribe::assembly::StagingBacklog, WyrdTestServerError> {
+    ) -> Result<bifrost_oracle::scribe::assembly::StagingBacklog, WyrdTestServerError> {
         self.bifrost_scribe()
             .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))?
             .staging_backlog_for_test(table_name)
@@ -2710,7 +2790,7 @@ impl WyrdTestServer {
     /// Return the server-owned Scribe snapshot used by journey inspection.
     pub fn scribe_inspection_snapshot(
         &self,
-    ) -> Result<vala_bifrost_redux::scribe::telemetry::ScribeInspectionSnapshot, WyrdTestServerError>
+    ) -> Result<bifrost_oracle::scribe::telemetry::ScribeInspectionSnapshot, WyrdTestServerError>
     {
         self.inner
             .state
@@ -2725,6 +2805,19 @@ impl WyrdTestServer {
             Mode::Bound { base_url, .. } => Some(base_url.as_str()),
             Mode::InProcess => None,
         }
+    }
+
+    /// The deployment's public origin, without a trailing slash: every
+    /// browser mutation must name it as its `Origin`, and every issuer and
+    /// callback URL starts with it, whatever listener address serves it.
+    #[must_use]
+    pub fn public_origin(&self) -> String {
+        self.inner
+            .state
+            .auth
+            .public_origin
+            .origin()
+            .ascii_serialization()
     }
 
     /// Return the bound socket address when in bound mode.
@@ -2743,7 +2836,9 @@ impl WyrdTestServer {
     #[must_use]
     pub fn grpc_url(&self) -> Option<String> {
         match &self.mode {
-            Mode::Bound { grpc_addr, .. } => Some(format!("http://{grpc_addr}")),
+            Mode::Bound {
+                grpc_addr, scheme, ..
+            } => Some(format!("{scheme}://{grpc_addr}")),
             Mode::InProcess => None,
         }
     }
@@ -2945,7 +3040,7 @@ impl WyrdTestServer {
     #[must_use]
     pub fn forge_expiry_controls_for_test(
         &self,
-    ) -> Option<vala_bifrost_redux::forge::ExpiryTestControls> {
+    ) -> Option<bifrost_oracle::forge::ExpiryTestControls> {
         self.inner
             .state
             .forge()
@@ -3009,7 +3104,7 @@ impl WyrdTestServer {
     /// committed before cancellation.
     pub async fn create_bifrost_table_for_test(
         &self,
-        request: vala_bifrost_redux::catalog::CreateTableRequest,
+        request: bifrost_oracle::catalog::CreateTableRequest,
     ) -> Result<(), WyrdTestServerError> {
         self.inner
             .bifrost_catalog
@@ -3050,7 +3145,7 @@ impl WyrdTestServer {
         name: &str,
     ) -> Result<(), WyrdTestServerError> {
         let definition =
-            vala_bifrost_redux::tables::builtin_table(namespace, name).ok_or_else(|| {
+            bifrost_oracle::tables::builtin_table(namespace, name).ok_or_else(|| {
                 WyrdTestServerError::Start(format!("missing {namespace} {name} built-in"))
             })?;
         self.inner
@@ -3165,7 +3260,7 @@ impl WyrdTestServer {
     /// Returns an error when this server was started without a Bifrost Scribe.
     pub fn stall_next_bifrost_write(
         &self,
-    ) -> Result<Arc<vala_bifrost_redux::scribe::IngestStall>, WyrdTestServerError> {
+    ) -> Result<Arc<bifrost_oracle::scribe::IngestStall>, WyrdTestServerError> {
         self.bifrost_scribe()
             .map(|scribe| scribe.stall_next_ingest_for_test())
             .ok_or_else(|| WyrdTestServerError::Start("server has no Bifrost Scribe".to_owned()))
@@ -3179,7 +3274,7 @@ impl WyrdTestServer {
     pub fn stall_next_bifrost_write_into(
         &self,
         table: &str,
-    ) -> Result<Arc<vala_bifrost_redux::scribe::IngestStall>, WyrdTestServerError> {
+    ) -> Result<Arc<bifrost_oracle::scribe::IngestStall>, WyrdTestServerError> {
         self.bifrost_scribe()
             .map(|scribe| scribe.stall_next_ingest_into_for_test(table))
             .ok_or_else(|| WyrdTestServerError::Start("server has no Bifrost Scribe".to_owned()))
@@ -3240,8 +3335,7 @@ impl WyrdTestServer {
     /// Returns an error when this server hosts no Verifier blocks.
     fn hosted_sandbox(
         &self,
-    ) -> Result<&Arc<wyrd_server::verification::hosted::sandbox::Sandbox>, WyrdTestServerError>
-    {
+    ) -> Result<&Arc<wyrd_server_verification::hosted::sandbox::Sandbox>, WyrdTestServerError> {
         self.inner
             .state
             .verification
@@ -3532,6 +3626,30 @@ impl WyrdTestServer {
         roles: &[&str],
         ceiling: &[&str],
     ) -> Result<(PrincipalId, SecretString), WyrdTestServerError> {
+        let (id, _, key) = self
+            .bootstrap_password_user_key_in_tenant(
+                self.data_tenant_id(),
+                self.pg_fixture().tenant_slug(),
+                name,
+                roles,
+                ceiling,
+            )
+            .await?;
+        Ok((id, key))
+    }
+
+    /// Create a local password User `name` in `tenant_id` (route slug `slug`)
+    /// holding `roles` with a generated password, returning
+    /// `(id, username, password)`.
+    ///
+    /// # Errors
+    /// Returns an error when hashing the password or inserting the User fails.
+    pub async fn bootstrap_password_user_in_tenant(
+        &self,
+        tenant_id: DataTenantId,
+        name: &str,
+        roles: &[&str],
+    ) -> Result<(PrincipalId, String, SecretString), WyrdTestServerError> {
         let password = format!("fixture user {}", Uuid::now_v7());
         let verifier = wyrd_auth::passwords::hash_password(SecretString::from(password.clone()))
             .await
@@ -3543,34 +3661,48 @@ impl WyrdTestServer {
                 scope: wyrd_spec::auth::PermissionScope::All,
             })
             .collect::<Vec<_>>();
-        let mut conn = self.tenant_conn().await?;
+        let mut conn = self.tenant_conn_for(tenant_id).await?;
         let user_id = wyrd_auth::passwords::create_local_user(&mut conn, name, &verifier, &roles)
             .await
             .map_err(|error| WyrdTestServerError::Auth(error.to_string()))?;
         conn.commit().await.map_err(sql)?;
-        let slug = self.pg_fixture().tenant_slug();
-        let (headers, _) = self
-            .browser_json(
-                "/auth/browser/password/login",
-                None,
-                &serde_json::json!({ "tenant": slug, "username": name, "password": password }),
-            )
+        Ok((
+            PrincipalId::new(user_id),
+            name.to_owned(),
+            SecretString::from(password),
+        ))
+    }
+
+    /// Create a local password User `name` in `tenant_id` (route slug `slug`)
+    /// holding `roles`, sign them in through the production password login,
+    /// and create a personal API key limited to `ceiling`; returns
+    /// `(id, password, api_key)`.
+    ///
+    /// # Errors
+    /// Returns an error when the User cannot be created, signed in, or issued
+    /// a personal key.
+    pub async fn bootstrap_password_user_key_in_tenant(
+        &self,
+        tenant_id: DataTenantId,
+        slug: &str,
+        name: &str,
+        roles: &[&str],
+        ceiling: &[&str],
+    ) -> Result<(PrincipalId, SecretString, SecretString), WyrdTestServerError> {
+        let (user_id, username, password) = self
+            .bootstrap_password_user_in_tenant(tenant_id, name, roles)
             .await?;
-        let cookie = headers
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .find_map(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .filter(|pair| pair.starts_with("wyrd_session_"))
-            })
-            .ok_or_else(|| WyrdTestServerError::Auth("login set no session cookie".to_owned()))?
-            .to_owned();
+        let cookie = crate::human_login::oneshot_password_cookie(
+            self,
+            &self.public_origin(),
+            slug,
+            &username,
+            password.expose_secret(),
+        )
+        .await?;
         let (_, issued) = self
             .browser_json(
-                &format!("/v1/principals/{user_id}/credentials"),
+                &format!("/v1/tenants/{slug}/principals/{user_id}/credentials"),
                 Some(&cookie),
                 &serde_json::json!({ "name": name, "permission_ceiling": ceiling, "expires_in": 3600 }),
             )
@@ -3578,10 +3710,7 @@ impl WyrdTestServer {
         let key = issued["credential"]
             .as_str()
             .ok_or_else(|| WyrdTestServerError::Auth("issuance returned no key".to_owned()))?;
-        Ok((
-            PrincipalId::new(user_id),
-            SecretString::from(key.to_owned()),
-        ))
+        Ok((user_id, password, SecretString::from(key.to_owned())))
     }
 
     /// Store `count` more keys owned by User `user`, all created at one
@@ -3635,8 +3764,7 @@ impl WyrdTestServer {
         body: &serde_json::Value,
     ) -> Result<(axum::http::HeaderMap, serde_json::Value), WyrdTestServerError> {
         let mut request = Request::post(uri)
-            .header(header::HOST, "wyrd.test")
-            .header(header::ORIGIN, "http://wyrd.test")
+            .header(header::ORIGIN, self.public_origin())
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(cookie) = cookie {
             request = request.header(header::COOKIE, cookie);
@@ -4084,7 +4212,10 @@ impl WyrdTestServer {
         ] {
             let request = Request::builder()
                 .method("PUT")
-                .uri(format!("/v1/admin/gateway/{route}"))
+                .uri(format!(
+                    "/v1/tenants/{}/admin/gateway/{route}",
+                    self.pg_fixture().tenant_slug()
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
                 .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
@@ -4598,12 +4729,19 @@ impl WyrdTestServer {
         self.inner.kms_dir.as_deref().map(TempDir::path)
     }
 
-    /// Give `builder` this server's `[kms]` unless it names its own, so a
-    /// restart or replica opens what this server sealed.
-    fn inherit_kms(&self, builder: &mut WyrdTestServerBuilder) {
+    /// Give `builder` this server's `[kms]` and public origin unless it
+    /// names its own, so a restart or replica opens what this server sealed
+    /// and serves the same deployment origin. A GitHub App server keeps its
+    /// own listener origin.
+    fn inherit_deployment(&self, builder: &mut WyrdTestServerBuilder) {
         if builder.kms.is_none() {
             builder.kms = Some(self.inner.kms.clone());
             builder.kms_dir.clone_from(&self.inner.kms_dir);
+        }
+        // A GitHub App server's origin is its own listener, which the mock
+        // redirects back to, so it never inherits another one.
+        if builder.public_url.is_none() && builder.github.is_none() {
+            builder.public_url = Some(self.public_origin());
         }
     }
 
@@ -4865,6 +5003,16 @@ impl WyrdTestServer {
                 .map_err(|e| WyrdTestServerError::Start(e.to_string()))?,
             |server, (name, worker)| server.spawn_worker(name, worker),
         );
+        let server = if let Some(gate) = self.inner.request_gate.clone() {
+            server.wrap_http_for_test(|router| {
+                router.layer(axum::middleware::from_fn(move |request, next| {
+                    let gate = Arc::clone(&gate);
+                    gate.middleware(request, next)
+                }))
+            })
+        } else {
+            server
+        };
         let bound = server
             .bind(ServeMode::Both)
             .await
@@ -4886,7 +5034,12 @@ impl WyrdTestServer {
         let grpc_addr = bound
             .grpc_addr()
             .ok_or_else(|| WyrdTestServerError::Bind("no gRPC address bound".to_owned()))?;
-        let base_url = format!("http://{addr}");
+        let scheme = if self.config.http.tls_dir.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        let base_url = format!("{scheme}://{addr}");
 
         let serve_handle: JoinHandle<Result<BifrostShutdownReport, wyrd_server::BootExit>> =
             if let Some(aborted) = self.stalled_drain_for_test.take() {
@@ -4925,6 +5078,7 @@ impl WyrdTestServer {
             addr,
             base_url: base_url.clone(),
             grpc_addr,
+            scheme,
         };
 
         if self.readiness_failure {
@@ -4934,7 +5088,8 @@ impl WyrdTestServer {
                 ))
                 .await);
         }
-        if let Err(error) = wait_for_ready(&base_url, &self.inner.state).await {
+        if let Err(error) = wait_for_ready(addr, self.server_tls.as_ref(), &self.inner.state).await
+        {
             return Err(self.rollback_bound_startup(error).await);
         }
 
@@ -5039,7 +5194,7 @@ impl WyrdTestServerBuilder {
     /// [`AppState::start`] reads exactly as production does, so the router
     /// under test is the composed production router with one value changed.
     #[must_use]
-    pub fn with_limits_for_test(mut self, limits: wyrd_server::state::LimitsConfig) -> Self {
+    pub fn with_limits_for_test(mut self, limits: wyrd_server_foundation::LimitsConfig) -> Self {
         self.limits = Some(limits);
         self
     }
@@ -5092,7 +5247,7 @@ impl WyrdTestServerBuilder {
     pub fn with_live_gateway_providers_for_test(mut self) -> Self {
         if self.gateway_price_catalog.is_none() {
             self.gateway_price_catalog = Some(Box::new(
-                wyrd_server::config::GatewayPriceCatalogConfig::default(),
+                wyrd_server_gateway::GatewayPriceCatalogConfig::default(),
             ));
         }
         self.with_gateway_endpoints_for_test(BuiltinEndpoints::default())
@@ -5129,7 +5284,7 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_gateway_price_catalog_for_test(mut self, url: Url) -> Self {
         self.gateway_price_catalog =
-            Some(Box::new(wyrd_server::config::GatewayPriceCatalogConfig {
+            Some(Box::new(wyrd_server_gateway::GatewayPriceCatalogConfig {
                 url,
                 refresh_interval_seconds: std::num::NonZeroU64::MIN,
             }));
@@ -5156,6 +5311,38 @@ impl WyrdTestServerBuilder {
         social: wyrd_server::config::SocialConfig,
     ) -> Self {
         self.social = Some(social);
+        self
+    }
+
+    /// Serve under `url` as the deployment's public origin, as
+    /// `WYRD_PUBLIC_URL` does, whatever address the listener binds.
+    #[must_use]
+    pub fn with_public_url_for_test(mut self, url: &str) -> Self {
+        self.public_url = Some(url.to_owned());
+        self
+    }
+
+    /// Serve every public HTTP and gRPC request over native TLS from
+    /// `tls.dir`, as `WYRD_SERVER_TLS_DIR` does: the HTTP bind becomes the
+    /// one listener, and [`WyrdTestServer::base_url`] and
+    /// [`WyrdTestServer::grpc_url`] report `https` URLs for it. Startup
+    /// waits until the listener presents a certificate that verifies
+    /// against `tls.ca_path` for `tls.server_name`.
+    #[must_use]
+    pub fn with_server_tls_for_test(mut self, tls: &TestBifrostPeerTls) -> Self {
+        self.server_tls = Some(tls.clone());
+        self
+    }
+
+    /// Install a test-only [`crate::request_gate::RequestGate`] in front of
+    /// the composed router so browser journeys can hold real authenticated
+    /// requests and observe release, completion, or client cancellation.
+    #[must_use]
+    pub fn with_request_gate_for_test(
+        mut self,
+        gate: Arc<crate::request_gate::RequestGate>,
+    ) -> Self {
+        self.request_gate = Some(gate);
         self
     }
 
@@ -5344,7 +5531,7 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub const fn with_bifrost_storage_io_for_test(
         mut self,
-        storage_io: wyrd_server::config::BifrostStorageIoConfig,
+        storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig,
     ) -> Self {
         self.bifrost_storage_io = storage_io;
         self
@@ -5478,18 +5665,23 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Minimum `scribe.outbox_capacity` a server boots with, forwarded from
+    /// [`wyrd_server_bifrost::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY`].
+    pub const MIN_SCRIBE_OUTBOX_CAPACITY: usize =
+        wyrd_server_bifrost::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY;
+
     /// Lowers `scribe.outbox_capacity` so a journey can fill the production
     /// Scribe outbox bound with a handful of calls.
     ///
     /// # Panics
     ///
     /// Panics when `capacity` is below
-    /// [`ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY`](wyrd_server::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY),
+    /// [`ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY`](wyrd_server_bifrost::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY),
     /// which configuration validation refuses because boot could not finish.
     #[must_use]
     pub const fn with_scribe_outbox_capacity_for_test(mut self, capacity: usize) -> Self {
         assert!(
-            capacity >= wyrd_server::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY,
+            capacity >= wyrd_server_bifrost::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY,
             "scribe.outbox_capacity is below the minimum a server boots with"
         );
         self.scribe_outbox_capacity = Some(capacity);
@@ -5534,7 +5726,7 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_scribe_geometry_for_test(
         mut self,
-        geometry: vala_bifrost_redux::scribe::geometry::ScribeGeometry,
+        geometry: bifrost_oracle::scribe::geometry::ScribeGeometry,
     ) -> Self {
         self.scribe_geometry_for_test = Some(geometry);
         self
@@ -5547,7 +5739,7 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_scribe_persistence_faults_for_test(
         mut self,
-        faults: vala_bifrost_redux::scribe::persistence::PersistenceFaults,
+        faults: bifrost_oracle::scribe::persistence::PersistenceFaults,
     ) -> Self {
         self.scribe_persistence_faults_for_test = Some(faults);
         self
@@ -5555,13 +5747,13 @@ impl WyrdTestServerBuilder {
 
     /// Run this server under one production Bifrost process target.
     ///
-    /// The role set is derived by [`BifrostRoles::for_target`](wyrd_server::config::BifrostRoles::for_target) — the same
+    /// The role set is derived by [`BifrostRoles::for_target`](wyrd_server_bifrost::config::BifrostRoles::for_target) — the same
     /// derivation `WYRD_TARGET` drives in production — so a Scribe-only test
     /// server activates exactly the subsystems a Scribe pod activates, without
     /// a test-specific topology.
     #[must_use]
     pub fn with_bifrost_target_for_test(mut self, target: ServerTarget) -> Self {
-        self.bifrost_roles = wyrd_server::config::BifrostRoles::for_target(target)
+        self.bifrost_roles = wyrd_server_bifrost::config::BifrostRoles::for_target(target)
             .iter()
             .copied()
             .collect();
@@ -5645,7 +5837,7 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_oracle_runtime_for_test(
         mut self,
-        config: wyrd_server::config::OracleRuntimeConfig,
+        config: wyrd_server_bifrost::config::OracleRuntimeConfig,
     ) -> Self {
         self.oracle_runtime = Some(config);
         self
@@ -5861,7 +6053,7 @@ impl WyrdTestServerBuilder {
         });
         // The same configuration boot reads, projected onto the resource
         // policy through the production translation.
-        let mut bifrost_config = wyrd_server::config::BifrostRuntimeConfig::default();
+        let mut bifrost_config = wyrd_server_bifrost::config::BifrostRuntimeConfig::default();
         bifrost_config.resources.effective_cpu = self.effective_cpu_cap;
         bifrost_config.resources.oracle_query_slot_limit = self.oracle_query_slot_limit;
         bifrost_config.resources.oracle_partition_scan_bytes = self.oracle_partition_scan_bytes;
@@ -5890,7 +6082,7 @@ impl WyrdTestServerBuilder {
         // then the catalog that runs its Iceberg I/O through it.
         let mut bifrost_storage = BifrostStorage::new(
             storage.backend_config(),
-            vala_bifrost_redux::storage::BifrostStoragePolicy::resolve(
+            bifrost_oracle::storage::BifrostStoragePolicy::resolve(
                 self.bifrost_storage_io.to_storage_config(),
                 u64::try_from(bifrost_resources.plan().managed_memory_bytes).unwrap_or(u64::MAX),
                 bifrost_resources.oracle().is_some(),
@@ -5950,9 +6142,9 @@ impl WyrdTestServerBuilder {
                 .bifrost_roles
                 .contains(&BifrostRuntimeRole::ForgeWorker))
         .then(|| ForgeObjectStoreControl::new(&bifrost_storage));
-        let composed_forge_object_store = forge_object_store.as_ref().map(|control| {
-            Arc::clone(control) as Arc<dyn vala_bifrost_redux::forge::ForgeObjectStore>
-        });
+        let composed_forge_object_store = forge_object_store
+            .as_ref()
+            .map(|control| Arc::clone(control) as Arc<dyn bifrost_oracle::forge::ForgeObjectStore>);
         let test_controls = BifrostTestControls {
             forge_clock,
             forge_scheduler_trigger: forge_scheduler_trigger.clone(),
@@ -5997,11 +6189,22 @@ impl WyrdTestServerBuilder {
             })?;
             let public_url = format!("http://{http}");
             mock.set_public_url(&public_url);
+            // The mock redirects the browser back to this listener, so it is
+            // also the deployment's origin unless a test chose another.
+            config.http.public_url = Some(public_url.clone());
             config.github = wyrd_server::config::GithubConfig {
                 public_url: Some(public_url),
                 ..mock.server_config()
             };
         }
+        if let Some(public_url) = self
+            .public_url
+            .clone()
+            .or_else(|| std::env::var("WYRD_PUBLIC_URL").ok())
+        {
+            config.http.public_url = Some(public_url);
+        }
+        config.http.tls_dir = self.server_tls.as_ref().map(|tls| tls.dir.clone());
         if let Some(endpoints) = self.gateway_endpoints {
             config.gateway.endpoints = endpoints;
         }
@@ -6069,7 +6272,6 @@ impl WyrdTestServerBuilder {
             config.platform_metrics = *platform_metrics;
         }
         config.serve.mode = ServeMode::Both;
-        let query_stream_fault = QueryStreamFaultController::default();
         let BootedServer {
             state,
             coordination_runtime,
@@ -6125,7 +6327,6 @@ impl WyrdTestServerBuilder {
                 bifrost_test_controls: Some(test_controls),
                 test_hooks: TestHooks {
                     mcp_context_probe: self.mcp_context_probe,
-                    query_stream_fault: Some(query_stream_fault.clone()),
                     omit_token_verifier: self.omit_token_verifier,
                     hold_verification_runner: !self.verification_runtime,
                 },
@@ -6140,10 +6341,18 @@ impl WyrdTestServerBuilder {
             .ok_or_else(|| start("startup composed no issuing key".to_owned()))?;
         let (forge_publisher, _forge_inbox) = staging_file_channel(16)
             .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
-        let router = build_router(state.clone());
+        let mut router = build_router(state.clone());
+        let request_gate = self.request_gate.clone();
+        if let Some(gate) = self.request_gate {
+            router = router.layer(axum::middleware::from_fn(move |request, next| {
+                let gate = Arc::clone(&gate);
+                gate.middleware(request, next)
+            }));
+        }
 
         Ok(WyrdTestServer {
             inner: WyrdTestServerInner {
+                request_gate,
                 fixture,
                 kms: config.kms.clone(),
                 kms_dir,
@@ -6163,7 +6372,6 @@ impl WyrdTestServerBuilder {
                 object_reads,
                 forge_process_role: self.forge_process_role,
                 node_id,
-                query_stream_fault,
                 query_stream_stall: std::sync::Mutex::new(Vec::new()),
                 _coordination_runtime: coordination_runtime,
                 _compaction_runtime: compaction_runtime,
@@ -6173,6 +6381,7 @@ impl WyrdTestServerBuilder {
             serve_handle: None,
             requested_bind: self.bind_addrs,
             peer_tls: self.peer_tls,
+            server_tls: self.server_tls,
             _peer_tls_root: self.peer_tls_root,
             peer_bind: self.peer_bind,
             readiness_failure: self.readiness_failure,
@@ -6310,7 +6519,7 @@ fn test_gateway_config(
     let binding = |name: &str, provider: &str| {
         Ok((
             wyrd_spec::ids::CredentialBindingName::new(name).map_err(invalid)?,
-            wyrd_server::config::GatewayCredentialBinding {
+            wyrd_server_gateway::GatewayCredentialBinding {
                 secret: wyrd_spec::security::SecretRef::Env {
                     name: TEST_GATEWAY_PROVIDER_KEY_VARIABLE.to_owned(),
                 },
@@ -6318,9 +6527,9 @@ fn test_gateway_config(
             },
         ))
     };
-    Ok(wyrd_server::config::GatewayConfig {
+    Ok(wyrd_server_gateway::GatewayConfig {
         endpoints: wyrd_gateway::BuiltinEndpoints::default(),
-        price_catalog: wyrd_server::config::GatewayPriceCatalogConfig::offline_for_test(),
+        price_catalog: wyrd_server_gateway::GatewayPriceCatalogConfig::offline_for_test(),
         credential_bindings: [
             binding(TEST_GATEWAY_CREDENTIAL_BINDING, "openai")?,
             binding(TEST_GATEWAY_ANTHROPIC_BINDING, "anthropic")?,
@@ -6332,7 +6541,7 @@ fn test_gateway_config(
         .collect(),
         secret_backends: std::collections::BTreeMap::from([(
             wyrd_spec::ids::SecretBackendName::new(TEST_GATEWAY_SECRET_BACKEND).map_err(invalid)?,
-            wyrd_server::config::VaultBackendConfig {
+            wyrd_server_gateway::VaultBackendConfig {
                 address: match &vault_backend {
                     Some((address, _)) => address.clone(),
                     None => url::Url::parse("http://127.0.0.1:1")
@@ -6378,6 +6587,24 @@ const RESERVATION_ATTEMPTS: u32 = 512;
 // ponytail: assumes the OS default ephemeral range; a host that lowers it
 // below 32768 reopens the race.
 const RESERVATION_BAND: Range<u16> = 16384..32768;
+
+/// Returns the built `wyrd-server` executable from the current Cargo profile
+/// directory (produced by `mise run build:server`), failing closed if missing.
+///
+/// # Panics
+/// Panics when `wyrd-server` has not been built in the active Cargo profile
+/// directory.
+#[must_use]
+pub fn built_wyrd_server_bin() -> std::path::PathBuf {
+    let path = std::path::Path::new(env!("WYRD_TESTING_PROFILE_DIR"))
+        .join(format!("wyrd-server{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        path.is_file(),
+        "wyrd-server binary missing at {}; run `mise run build:server` before running server journeys",
+        path.display()
+    );
+    path
+}
 
 /// Ask the OS for one currently free loopback address used by a bound harness
 /// or by a test that hands the address to a server process it spawns.
@@ -6478,21 +6705,40 @@ fn bound_loopback_addr(port: u16) -> Result<SocketAddr, WyrdTestServerError> {
 /// `/healthz` proves only that HTTP serves. A peer-mode Oracle activates later
 /// in the peer serve task, and until that activation publishes membership a
 /// query is refused as unroutable. So the poll also waits for
-/// [`Oracle::is_ready`](wyrd_server::state::Oracle::is_ready), the same check
+/// [`Oracle::is_ready`](wyrd_server_bifrost::Oracle::is_ready), the same check
 /// `/readyz` reports, read in process rather than through the cached readiness
-/// snapshot.
+/// snapshot. A native TLS listener at `addr` is probed as
+/// `tls.server_name`, trusting only `tls.ca_path`, so readiness also proves
+/// the listener presents a verifiable certificate.
 ///
 /// # Errors
 ///
 /// Returns [`WyrdTestServerError::Start`] when another Rustls provider already
-/// owns the process, or [`WyrdTestServerError::Bind`] when the server does not
-/// become ready within the bounded retry window. Cancellation stops polling
-/// without stopping the independently owned server task.
-async fn wait_for_ready(base_url: &str, state: &AppState) -> Result<(), WyrdTestServerError> {
+/// owns the process or the trust root cannot be read, or
+/// [`WyrdTestServerError::Bind`] when the server does not become ready within
+/// the bounded retry window. Cancellation stops polling without stopping the
+/// independently owned server task.
+async fn wait_for_ready(
+    addr: SocketAddr,
+    tls: Option<&TestBifrostPeerTls>,
+    state: &AppState,
+) -> Result<(), WyrdTestServerError> {
     wyrd_tls::install_crypto_provider()
         .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
-    let client = reqwest::Client::new();
-    let url = format!("{base_url}/healthz");
+    let start = |error: &dyn std::fmt::Display| WyrdTestServerError::Start(error.to_string());
+    let (client, url) = match tls {
+        None => (reqwest::Client::new(), format!("http://{addr}/healthz")),
+        Some(tls) => {
+            let ca = std::fs::read(&tls.ca_path).map_err(|error| start(&error))?;
+            let client = reqwest::Client::builder()
+                .tls_certs_only([reqwest::Certificate::from_pem(&ca).map_err(|e| start(&e))?])
+                .resolve(&tls.server_name, addr)
+                .build()
+                .map_err(|error| start(&error))?;
+            let url = format!("https://{}:{}/healthz", tls.server_name, addr.port());
+            (client, url)
+        }
+    };
     for attempt in 0..30u32 {
         if client
             .get(&url)
@@ -6506,7 +6752,7 @@ async fn wait_for_ready(base_url: &str, state: &AppState) -> Result<(), WyrdTest
         tokio::time::sleep(Duration::from_millis(100 + (u64::from(attempt) * 10))).await;
     }
     Err(WyrdTestServerError::Bind(format!(
-        "server at {base_url} never became ready"
+        "server at {url} never became ready"
     )))
 }
 
@@ -6886,8 +7132,8 @@ pub fn test_storage_owner(storage: &StorageHandle) -> Arc<BifrostStorage> {
     Arc::new(
         BifrostStorage::new(
             storage.backend_config(),
-            vala_bifrost_redux::storage::BifrostStoragePolicy::resolve(
-                vala_bifrost_redux::storage::BifrostStorageConfig::default(),
+            bifrost_oracle::storage::BifrostStoragePolicy::resolve(
+                bifrost_oracle::storage::BifrostStorageConfig::default(),
                 u64::from(u32::MAX),
                 false,
             )
@@ -6913,7 +7159,7 @@ pub fn server_postgres_from_fixture(fixture: &PgFixture) -> ServerPostgres {
 /// Proves the test server boots on the one production resource composition.
 #[cfg(test)]
 mod production_composition_tests {
-    use vala_bifrost_redux::resources::{
+    use bifrost_oracle::resources::{
         BifrostResourcePolicy, BifrostRuntimeResources, ResourceSource, SystemResourceSnapshot,
     };
 
@@ -6940,7 +7186,7 @@ mod production_composition_tests {
         let composed = BifrostRuntimeResources::from_snapshot(
             observation,
             BifrostResourcePolicy {
-                roles: [vala_bifrost_redux::resources::BifrostRole::Oracle]
+                roles: [bifrost_oracle::resources::BifrostRole::Oracle]
                     .into_iter()
                     .collect(),
                 process_memory_limit_bytes: None,
@@ -6948,7 +7194,7 @@ mod production_composition_tests {
                 bifrost_memory_limit_bytes: None,
                 scratch_limit_bytes: None,
                 effective_cpu: None,
-                scribe_workers: vala_bifrost_redux::resources::ScribeWorkerOverrides::default(),
+                scribe_workers: bifrost_oracle::resources::ScribeWorkerOverrides::default(),
                 oracle_query_slot_limit: None,
                 oracle_partition_scan_bytes: None,
                 scratch_root: Some(scratch.path().to_owned()),

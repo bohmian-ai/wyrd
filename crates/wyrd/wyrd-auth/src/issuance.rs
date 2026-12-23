@@ -28,7 +28,7 @@ use wyrd_spec::auth::{
     TokenResponse, TokenType, WorkloadFamily,
 };
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::CardUid;
+use wyrd_spec::ids::{CardUid, DataTenantId, TenantSlug};
 use wyrd_spec::reference::CardRefScope;
 use wyrd_spec::vala::api::{AuditDetail, AuditOutcome};
 use wyrd_spec::vala::audit_detail::AuditDelegationStep;
@@ -88,31 +88,41 @@ pub struct ExchangedToken {
     pub token_type: TokenType,
     /// Access token expiry.
     pub expires_at: DateTime<Utc>,
+    /// The verified tenant the token was issued in; the server resolves its
+    /// route key from this, never from a name the caller sent.
+    pub tenant: DataTenantId,
 }
 
 impl ExchangedToken {
-    /// Convert to the RFC 6749 §5.1 token response, with `expires_in` the
-    /// whole seconds left until the access token's expiry.
+    /// Whole seconds left until the access token's expiry, zero once past.
     #[must_use]
-    pub fn into_response(self) -> TokenResponse {
+    pub fn expires_in(&self) -> u64 {
+        u64::try_from((self.expires_at - Utc::now()).num_seconds()).unwrap_or(0)
+    }
+
+    /// Convert to the RFC 6749 §5.1 token response naming `route`, the
+    /// route key the server resolved for [`Self::tenant`].
+    #[must_use]
+    pub fn into_response(self, route: TenantSlug) -> TokenResponse {
         TokenResponse {
             access_token: SecretBearer::new(self.access_token.expose_secret().to_owned()),
             token_type: self.token_type,
-            expires_in: u64::try_from((self.expires_at - Utc::now()).num_seconds()).unwrap_or(0),
+            expires_in: self.expires_in(),
             refresh_token: self
                 .refresh_token
                 .map(|token| SecretBearer::new(token.expose_secret().to_owned())),
             issued_token_type: None,
+            tenant: Some(route),
         }
     }
 
     /// Convert to the RFC 8693 §2.2.1 token-exchange response: the RFC 6749
     /// §5.1 response with `issued_token_type` naming the access token.
     #[must_use]
-    pub fn into_exchange_response(self) -> TokenResponse {
+    pub fn into_exchange_response(self, route: TenantSlug) -> TokenResponse {
         TokenResponse {
             issued_token_type: Some(ExchangeTokenType::AccessToken),
-            ..self.into_response()
+            ..self.into_response(route)
         }
     }
 }
@@ -767,6 +777,7 @@ impl TenantTokenIssuer {
             refresh_token: None,
             token_type: TokenType::Bearer,
             expires_at,
+            tenant,
         })
     }
 

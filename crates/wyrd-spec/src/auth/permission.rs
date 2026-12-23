@@ -482,48 +482,7 @@ impl Permission {
     /// that action, and with field `scope` when a Verifier or Service
     /// operation names a Card of another kind.
     pub fn validate(&self) -> Result<(), PermissionScopeError> {
-        self.scope.validate()?;
-        let refuse = |field: &'static str, value: Option<&'static str>| {
-            Err(PermissionScopeError::InvalidIdentifier {
-                field,
-                value: value.unwrap_or("any_of").to_owned(),
-            })
-        };
-        let actions: &[Action] = match (&self.scope, &self.resource) {
-            (PermissionScope::All, _) => return Ok(()),
-            (PermissionScope::Bifrost(_), Resource::BifrostQuery) => &[Action::Read],
-            (PermissionScope::Bifrost(_), Resource::BifrostRecord) => &[Action::Write],
-            (PermissionScope::Gateway(_), Resource::Gateway)
-            | (PermissionScope::Tool(_), Resource::Tool) => &[Action::Invoke],
-            (PermissionScope::Card(_), Resource::Cards) => {
-                &[Action::Read, Action::Write, Action::Delete]
-            }
-            (PermissionScope::GithubConnection(_), Resource::GithubConnections)
-            | (PermissionScope::Card(_), Resource::Artifacts | Resource::Executions) => {
-                &[Action::Read, Action::Write]
-            }
-            (PermissionScope::Analytics(_), Resource::Analytics) => {
-                &[Action::Read, Action::Write, Action::ManageAccess]
-            }
-            (PermissionScope::Card(card), Resource::Verifier) => {
-                if *card.kind() != crate::envelope::CardKind::Verifier {
-                    return refuse("scope", Some(card.kind().wire_name()));
-                }
-                &[Action::Run, Action::Approve]
-            }
-            (PermissionScope::Card(card), Resource::Services) => {
-                if *card.kind() != crate::envelope::CardKind::Service {
-                    return refuse("scope", Some(card.kind().wire_name()));
-                }
-                &[Action::Install]
-            }
-            (_, resource) => return refuse("resource", resource.as_str()),
-        };
-        if actions.contains(&self.action) {
-            Ok(())
-        } else {
-            refuse("action", self.action.as_str())
-        }
+        crate::auth::validate_operation_scope(&self.resource, &self.action, &self.scope)
     }
 
     /// This permission's operation at `scope`.

@@ -23,22 +23,22 @@ use crate::principal::credential::TenantEndpoint;
 #[derive(Debug, Subcommand)]
 pub enum ExpirationCommand {
     /// List one page of the tenant's expirable tables with each policy and
-    /// the horizon in force (GET /v1/bifrost/expiration); pass the printed
+    /// the horizon in force (GET /v1/tenants/{tenantKey}/bifrost/expiration); pass the printed
     /// `next_cursor` as `--cursor` for the next page.
     List(ListArgs),
-    /// Read one table's expiration (GET /v1/bifrost/tables/{namespace}/{name}/expiration).
+    /// Read one table's expiration (GET /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration).
     Get(TableArgs),
     /// Set one table's rule: a horizon, or `--retain` to keep every
     /// partition regardless of the tenant default
-    /// (PUT /v1/bifrost/tables/{namespace}/{name}/expiration).
+    /// (PUT /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration).
     Set(SetArgs),
     /// Clear one table's rule, so it inherits the tenant default, else its
-    /// declared default (DELETE /v1/bifrost/tables/{namespace}/{name}/expiration).
+    /// declared default (DELETE /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration).
     Clear(TableArgs),
-    /// Read the tenant default retention (GET /v1/bifrost/expiration/default).
+    /// Read the tenant default retention (GET /v1/tenants/{tenantKey}/bifrost/expiration/default).
     GetDefault(EndpointArgs),
     /// Set the tenant default retention, or `--clear` it
-    /// (PUT /v1/bifrost/expiration/default).
+    /// (PUT /v1/tenants/{tenantKey}/bifrost/expiration/default).
     SetDefault(SetDefaultArgs),
 }
 

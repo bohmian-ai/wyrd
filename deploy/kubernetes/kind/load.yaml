@@ -28,9 +28,9 @@ spec:
             - -c
             - |
               read_once() {
-                curl -sS -o /dev/null --max-time 5 -X POST \
+                curl -sS -o /dev/null --max-time 5 --cacert /etc/wyrd/server/ca.crt -X POST \
                   -H "x-wyrd-access-token: Bearer $TOKEN" -H 'content-type: application/json' \
-                  -d "$BODY" http://wyrd-oracle.wyrd-kind.svc:8080/v1/query || true
+                  -d "$BODY" https://wyrd-oracle.wyrd-kind.svc:8080/v1/tenants/acme/query || true
               }
               end=$(( $(date +%s) + DURATION_SECONDS ))
               while [ "$(date +%s)" -lt "$end" ]; do
@@ -47,6 +47,11 @@ spec:
                 done
               done
               wait
+          volumeMounts:
+            - {name: server-ca, mountPath: /etc/wyrd/server, readOnly: true}
           resources:
             requests: {cpu: 50m, memory: 32Mi}
             limits: {cpu: 500m, memory: 128Mi}
+      volumes:
+        - name: server-ca
+          secret: {secretName: wyrd-server-tls, items: [{key: ca.crt, path: ca.crt}]}

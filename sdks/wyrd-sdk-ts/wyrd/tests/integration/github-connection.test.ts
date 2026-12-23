@@ -27,7 +27,7 @@ const ACCESSIBLE = [
 /** The administrator's handle and browser, signed in as one principal, and the scripted GitHub. */
 const test = serverTest({ githubApp: true }).extend<{
   github: NativeGithubAppMock;
-  admin: { sdk: GithubConnection; key: string };
+  admin: { sdk: GithubConnection; username: string; password: string; key: string };
 }>({
   github: [
     async ({ server }, use) => {
@@ -43,8 +43,14 @@ const test = serverTest({ githubApp: true }).extend<{
   ],
   admin: [
     async ({ server }, use) => {
-      const key = server.bootstrapService(["admin"], "github_admin");
-      await use({ sdk: await GithubConnection.connect({ client: WyrdClient.connect({ credential: key }) }), key });
+      const username = "github_admin";
+      const [, password, key] = server.bootstrapPasswordUserKey(["admin"], username, ["wildcard:wildcard"]);
+      await use({
+        sdk: await GithubConnection.connect({ client: WyrdClient.connect({ credential: key }) }),
+        username,
+        password,
+        key,
+      });
     },
     { scope: "file" },
   ],
@@ -56,7 +62,7 @@ function expectRefused(answer: NativeBrowserAnswer, status: number, code: string
 }
 
 test("admin connects, reads and disconnects the GitHub App", async ({ server, github, admin }) => {
-  const browser = signInGithubBrowser(server.baseUrl, server.tenantSlug, admin.key);
+  const browser = signInGithubBrowser(server.baseUrl, server.tenantSlug, admin.username, admin.password);
 
   const receipt = await admin.sdk.begin();
   const answer = browser.open(receipt.authorization_url);
@@ -104,12 +110,18 @@ test("another principal's or tenant's browser and a viewer are refused", async (
   await expect(viewer.begin()).rejects.toMatchObject({ code: "WYRD_PERMISSION_403_DENIED_RBAC" });
   await expect(viewer.get()).rejects.toMatchObject({ code: "WYRD_PERMISSION_403_DENIED_RBAC" });
 
-  const otherKey = server.bootstrapService(["admin"], "github_other_admin");
+  const [, otherPassword] = server.bootstrapPasswordUserKey(["admin"], "github_other_admin", ["wildcard:wildcard"]);
   const tenantB = server.seedTenant("github-b");
-  const tenantBKey = server.bootstrapServiceInTenant(tenantB, ["admin"], "github_b_admin");
+  const [, tenantBPassword, tenantBKey] = server.bootstrapPasswordUserKeyInTenant(
+    tenantB,
+    "github-b",
+    ["admin"],
+    "github_b_admin",
+    ["wildcard:wildcard"],
+  );
   const intruders = [
-    signInGithubBrowser(server.baseUrl, server.tenantSlug, otherKey),
-    signInGithubBrowser(server.baseUrl, "github-b", tenantBKey),
+    signInGithubBrowser(server.baseUrl, server.tenantSlug, "github_other_admin", otherPassword),
+    signInGithubBrowser(server.baseUrl, "github-b", "github_b_admin", tenantBPassword),
   ];
   for (const intruder of intruders) {
     const receipt = await admin.sdk.begin();

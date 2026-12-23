@@ -54,9 +54,11 @@ pub struct ClientConfig {
     /// a workload token's exchange asks for, ahead of an ambient
     /// `WYRD_TENANT`. Without it, the newest saved login for this server is
     /// used; with it, a server whose saved logins all belong to other tenants
-    /// is refused with `WYRD_CLIENT_401_SAVED_LOGIN_UNUSABLE`. A bearer or API
-    /// key already names its tenant, so resolving one beside a selector is
-    /// refused.
+    /// is refused with `WYRD_CLIENT_401_SAVED_LOGIN_UNUSABLE`. Beside an
+    /// already-issued access token it is the token's route key, so the client
+    /// skips discovery; the server refuses a key that is not the token's own.
+    /// An API key already names its tenant, so resolving one beside a
+    /// selector is refused.
     pub tenant: Option<String>,
     /// Token cache mode.
     pub token_cache: TokenCacheMode,
@@ -87,8 +89,8 @@ impl ClientConfig {
     ///
     /// - `WYRD_SERVER_URL` overrides the HTTP base URL (default:
     ///   `http://localhost:8080`).
-    /// - `WYRD_GRPC_URL` overrides the gRPC endpoint (default: the server
-    ///   URL's scheme and host on the public gRPC port `50051`).
+    /// - `WYRD_GRPC_URL` overrides the gRPC endpoint (default: derived from
+    ///   the server URL by [`grpc_endpoint_for`]).
     ///
     /// The [`ClientConfig::credential`] field is left `None`; set it
     /// explicitly after construction to make it the highest-priority
@@ -209,14 +211,15 @@ impl ClientConfig {
     /// A `credentials.toml` that is unsafe or corrupt, or a selected tenant
     /// with no saved login when the server has others, fails here instead of
     /// falling through to the floor, so a person's selection is never
-    /// silently replaced by another identity. A tenant selector beside
-    /// a bearer or API key (tiers 1, 2, 4, and 6) is refused rather than
-    /// ignored, because that credential already names its tenant.
+    /// silently replaced by another identity. A tenant selector beside an API
+    /// key (tiers 1, 4, and 6) is refused rather than ignored, because the
+    /// key already names its tenant; beside an access token it is the
+    /// token's route key.
     ///
     /// # Errors
     /// Returns [`WyrdClientError::SavedLogin`] for the saved-login refusals
     /// above, [`WyrdClientError::Config`] for an unparsable server URL or a
-    /// tenant selector beside a bearer or API key, and
+    /// tenant selector beside an API key, and
     /// [`WyrdClientError::NoCredentials`] when no tier yields a credential.
     pub fn resolve_credential(&self) -> Result<ResolvedCredential, WyrdClientError> {
         let mut chain = CredentialChain::default();
@@ -242,31 +245,30 @@ impl ClientConfig {
         self.refuse_selector(CredentialChain::credentials_file(&self.environment).resolve()?)
     }
 
-    /// Pass `credential` through unless it is a bearer or API key resolved
-    /// beside a non-empty tenant selector.
+    /// Pass `credential` through unless it is an API key resolved beside a
+    /// non-empty tenant selector.
     ///
-    /// Such a credential is bound to its tenant by the server, so the
-    /// selector could only be ignored or contradicted; refusing keeps a
-    /// person's selection from silently meaning nothing.
+    /// A key is bound to its tenant by the server, so the selector could only
+    /// be ignored or contradicted; refusing keeps a person's selection from
+    /// silently meaning nothing. A bearer keeps the selector as its route
+    /// key, which the server checks against the token on every request.
     ///
     /// # Errors
-    /// Returns [`WyrdClientError::Config`] on field `tenant` for a bearer or
-    /// API key with a selector set.
+    /// Returns [`WyrdClientError::Config`] on field `tenant` for an API key
+    /// with a selector set.
     fn refuse_selector(
         &self,
         credential: ResolvedCredential,
     ) -> Result<ResolvedCredential, WyrdClientError> {
         let selector = self.tenant.as_deref().filter(|tenant| !tenant.is_empty());
         match (&credential, selector) {
-            (ResolvedCredential::BearerToken(_) | ResolvedCredential::ApiKey(_), Some(tenant)) => {
-                Err(WyrdClientError::Config {
-                    field: "tenant".to_owned(),
-                    reason: format!(
-                        "this credential already names its tenant; remove the tenant selector \
+            (ResolvedCredential::ApiKey(_), Some(tenant)) => Err(WyrdClientError::Config {
+                field: "tenant".to_owned(),
+                reason: format!(
+                    "this credential already names its tenant; remove the tenant selector \
                          {tenant} (client tenant option, client.tenant, or WYRD_TENANT)"
-                    ),
-                })
-            }
+                ),
+            }),
             _ => Ok(credential),
         }
     }
@@ -333,6 +335,13 @@ mod tests {
             ..GlobalConfig::default()
         };
 
+        let explicit = ClientConfig::from_environment(
+            Environment::from([("WYRD_GRPC_URL", "environment-grpc")]),
+            &config,
+            Some("https://api.example.com"),
+            Some("https://ingest.example.com:8443"),
+        );
+        assert_eq!(explicit.grpc.endpoint, "https://ingest.example.com:8443");
         let resolved = ClientConfig::from_environment(environment, &config, None, None);
 
         assert_eq!(resolved.grpc.endpoint, "file-grpc");
@@ -364,11 +373,25 @@ mod tests {
         assert_eq!(cfg.grpc.endpoint, "https://grpc.example.com:443");
     }
 
-    /// A client given only `server_url` dials gRPC on the same scheme and host
-    /// at the public port; an explicit gRPC URL still wins.
+    /// Derive the local ingest port or hosted HTTPS authority unless explicitly overridden.
+    ///
+    /// # Panics
+    /// Panics if the client selects the wrong listener or changes the HTTP base URL.
     #[test]
     fn grpc_endpoint_derives_from_server_url_unless_overridden() {
         let global = GlobalConfig::default();
+        for (server, expected) in [
+            ("http://localhost:8080", "http://localhost:50051"),
+            (
+                "https://cloud.example.org:8443/api?q=1#part",
+                "https://cloud.example.org:8443",
+            ),
+            ("https://cloud.example.org", "https://cloud.example.org:443"),
+        ] {
+            let client =
+                ClientConfig::from_environment(Environment::from([]), &global, Some(server), None);
+            assert_eq!(client.grpc.endpoint, expected, "{server}");
+        }
 
         let derived = ClientConfig::from_environment(
             Environment::from([]),
@@ -384,12 +407,13 @@ mod tests {
         );
 
         assert_eq!(derived.http.base_url, "https://wyrd.example.com");
-        assert_eq!(derived.grpc.endpoint, "https://wyrd.example.com:50051");
+
         assert_eq!(overridden.grpc.endpoint, "https://grpc.example.com:443");
         assert_eq!(
             config_in(Environment::from([])).grpc.endpoint,
             GRPC_DEFAULT_ENDPOINT
         );
+        assert_eq!(derived.grpc.endpoint, "https://wyrd.example.com:443");
     }
 
     /// `WYRD_SERVER_URL` replaces the default HTTP base URL.
@@ -637,14 +661,11 @@ mod tests {
         );
     }
 
-    /// A tenant selector beside a credential that already names its tenant —
-    /// an explicit bearer or API key, `WYRD_ACCESS_TOKEN`, `WYRD_API_KEY`, or
-    /// the `credentials.toml` floor — is refused during resolution, before any
-    /// request, and never falls to another tier; the selector routes a
-    /// workload token ahead of an ambient `WYRD_TENANT`.
+    /// An explicit tenant supplies the route for a bearer. An API key still
+    /// identifies its own tenant, and a workload uses the configured selector.
     ///
     /// # Panics
-    /// Panics when a tier accepts a selector or the workload is misrouted.
+    /// Panics on wrong selector precedence or incompatible credential handling.
     #[cfg(unix)]
     #[test]
     fn tenant_selector_is_refused_beside_a_self_naming_credential() {
@@ -701,6 +722,10 @@ mod tests {
 
         for (tier, unselected, selected) in outcomes {
             unselected.unwrap_or_else(|error| panic!("{tier} resolves alone: {error}"));
+            if matches!(tier, "explicit bearer" | "WYRD_ACCESS_TOKEN") {
+                selected.unwrap_or_else(|error| panic!("{tier} accepts a known route: {error}"));
+                continue;
+            }
             let error = selected.expect_err("a selector beside a self-naming credential");
             assert_eq!(error.code(), "WYRD_CLIENT_400_CONFIG_INVALID", "{tier}");
             assert!(

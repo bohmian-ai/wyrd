@@ -1,61 +1,31 @@
-# Wyrd React Architecture
+# React application ownership
 
-Stack: React 19 on React Router v7 (framework mode, `ssr: true`), TypeScript, Vite,
-Tailwind v4, Radix primitives, Apache ECharts, React Flow (`@xyflow/react`) with dagre,
-TanStack Table, Shiki, Zod, and `@fontsource` fonts.
+Rust serves an embedded Vite SPA. TanStack Router owns validated URLs,
+navigation, route code splitting and browser history. Keep shareable filters,
+selection and paging in the URL. Use Router context for the session client.
+Route loading and mounted views share Query options and normalized keys.
+Let Query decide freshness, including on intent preload. Do not maintain
+another result store in Router or component effects.
 
-## Server and client split
+[External loading](https://tanstack.com/router/latest/docs/framework/react/guide/external-data-loading)
+and [parallel reads](https://tanstack.com/query/latest/docs/framework/react/guides/request-waterfalls)
+guide route composition. Load the route module alongside one session read.
+Start independent authorized reads together. Avoid serial child fetches,
+per-row lookups, hidden panel reads and wide invalidation. Pass Query's
+[AbortSignal](https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation)
+through fetch. Verify release at the server. Honor active polling separately
+from cache freshness. Virtualize span rows and keep graph interaction local.
 
-- The host is a BFF. Route `loader`s and `action`s call the server through the
-  `wyrd-ai` SDK via `wyrd-ai-ui/node`, as the signed-in session.
-- The browser calls host resource routes for reads and writes. The BFF forwards
-  the selected session cookie and trusted public origin to Rust. The host-only
-  HttpOnly session cookie contains only an opaque session ID. Rust creates,
-  validates, expires, and revokes browser sessions.
-  [First-party browser sessions](../../../../architecture/wyrd-security-posture.md#first-party-browser-sessions)
-- Tenant comes from the `:tenantKey` route param and the session's memberships, never
-  from the request body. A route that cannot prove the tenant refuses the request.
-- `wyrd-ai` is SSR-external and `wyrd-ai-ui` is bundled into the server build
-  (`vite.config.ts`). Never import `wyrd-ai` into browser code; `contract.ts` imports
-  only its types.
-- Every route is listed in `app/routes.ts`; there is no file-system routing.
+Use a session-owned QueryClient with tenant, viewer, operation and normalized
+inputs in each key. On identity change hide prior results, cancel reads,
+discard the cache and clear Recent. Reconcile other tabs before restoring
+protected content. Refusal of one resource leaves the session intact.
+Use same-origin typed HTTP. Rust selects the cookie and enforces Origin,
+live grants and expiry. Keep secrets out of URLs, storage and diagnostics.
+Mutations require confirmation before targeted invalidation. Never replay
+an uncertain write. Read back its authoritative state where supported.
 
-## Sessions and mutations
-
-- `app/server/session.ts` owns the request helpers. `requireTenantSession` resolves the
-  session for a page loader and redirects to sign-in without one. `requireApiSession`
-  does the same for a resource route and answers the unauthenticated problem instead of
-  a redirect. `tenantAction` and `publicAction` run a form action.
-- A mutation must carry this public origin. The helpers refuse another origin before
-  reading the form or the session.
-- The root route's middleware marks every response `private, no-store`; a route does
-  not set caching itself.
-
-## Errors
-
-- Errors are problems projected from the Rust `WyrdError` catalog: stable `code`,
-  `title`, and `remediation`. Use `wyrdProblem` (`packages/ui`) and
-  `app/lib/server/problem.ts` (host); never invent a response envelope or a code.
-- `problem.ts` keeps known canonical metadata only and drops arbitrary upstream
-  diagnostics.
-- A refused loader throws its safe problem under the problem's status, which the root
-  `ErrorBoundary` renders. A refused action returns `{ problem }` under its status with
-  nothing assumed changed.
-
-## Routes and state
-
-- Shareable view state round-trips through the URL (`cards-host.ts`,
-  `observe-host.ts`, `verify-host.ts`), so reload, Back, and shared links restore the
-  view.
-- Signed-out pages sit outside the `tenant-layout.tsx` layout route in `app/routes.ts`.
-- After a mutation, revalidate the narrowest loader: export `shouldRevalidate`, or have
-  the action answer what it stored so the page applies it in place.
-- Validate form fields with `app/lib/server/form.ts`.
-
-## Production entry
-
-`pnpm build` runs `react-router build`, then `scripts/emit-entry.mjs` writes
-`build/index.js`: a Node server that serves `build/client/` and hands every other
-request to the React Router request listener. It honors `HOST`, `PORT`, and the public
-origin from `ORIGIN`, or from the proxy headers `PROTOCOL_HEADER` and `HOST_HEADER`
-name.
+Follow RT-4 for freshness, retention and retry rules. Keep session identity
+in the client lifetime. Manual refresh, visible progress and Live still
+reach the server while fresh. Coalesce overlaps and stop inactive polls.
+Do not use focus or reconnect probes for silent permission changes.

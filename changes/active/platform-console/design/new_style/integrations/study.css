@@ -1,0 +1,14 @@
+.settingsS .scrollS:has(.githubG){padding:0}
+.settingsS .gh-c section{border:none;border-radius:0;margin:0;overflow:visible}
+.settingsS .gh-c .listG{border-block:1px solid var(--edge)}
+.settingsS .gh-c .dangerG{color:var(--bad)}
+.entryI{max-width:1000px;padding:26px;margin:auto}
+.entryI>p{margin:5px 0 22px}
+.lineI,.backI{display:flex;align-items:center;gap:12px;padding:18px 20px}
+.lineI p{margin-top:4px;font-size:12.5px}
+.lineI+.lineI{border-top:1px solid var(--edge)}
+a.lineI:hover{background:var(--sub)}
+.entryI .headingS h2{font-size:13px}
+.settingsS .backI{color:var(--accent);padding:18px 26px 0}
+.settingsS .entryI .btn{display:flex;align-items:center;justify-content:center;gap:6px}
+@container(max-width:740px){.lineI{flex-wrap:wrap}.entryI{padding:16px}}

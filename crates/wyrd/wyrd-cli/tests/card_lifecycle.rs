@@ -781,7 +781,7 @@ mod pg_tests {
     use wyrd_client::cards::CardSelector;
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::{HttpTransport, ResolvedCredential};
-    use wyrd_server::components::storage::inventory::{ObjectOrigin, ObjectState};
+    use wyrd_server_registry::storage::inventory::{ObjectOrigin, ObjectState};
     use wyrd_testing::Bootstrap;
     use wyrd_testing::principal::within_propagation;
 
@@ -1136,7 +1136,9 @@ mod pg_tests {
 
         let artifact = b"cli-card-artifact";
         let planned: Value = reqwest::Client::new()
-            .post(format!("{base_url}/v1/verification/evidence"))
+            .post(format!(
+                "{base_url}/v1/tenants/test-tenant-1/verification/evidence"
+            ))
             .header("x-wyrd-access-token", format!("Bearer {jwt}"))
             .json(&serde_json::json!({ "files": [{
                 "sha256": format!("{:x}", sha2::Sha256::digest(artifact)),
@@ -1579,10 +1581,12 @@ mod pg_tests {
         };
         server.state().bifrost.scribe_outbox().stage(
             server.data_tenant_id(),
-            wyrd_server::scribe_outbox::ScribeWrite::from(wyrd_runtime::objects::StagedObject {
-                fact,
-                acked: acked_tx,
-            }),
+            wyrd_server_outbox::scribe_outbox::ScribeWrite::from(
+                wyrd_runtime::objects::StagedObject {
+                    fact,
+                    acked: acked_tx,
+                },
+            ),
         );
         acked_rx.await.expect("the escaping object records");
         let unsafe_path = run_cli_async_with_token!(
@@ -2588,7 +2592,9 @@ mod pg_tests {
         let synthetic = "synthetic-unreachable-credential";
         let unreachable =
             run_cli_logged(get_args("http://127.0.0.1:1"), synthetic, logs.path()).await;
-        json_failure(&unreachable, 1);
+        // A bearer's first request asks the unreachable server for its
+        // workspace, so the failure is the transport's own EX_UNAVAILABLE.
+        json_failure(&unreachable, 69);
         let log = std::fs::read_to_string(logs.path().join("logs/cli.log"))
             .expect("requested tracing is retained in the CLI diagnostic log");
         assert!(

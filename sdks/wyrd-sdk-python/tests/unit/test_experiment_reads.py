@@ -27,6 +27,7 @@ from wyrd.experiment import (
 )
 
 RUN_ID = "01a20b4a-0000-7000-8000-000000000001"
+RUNS = "/v1/tenants/acme/experiments/runs"
 OBSERVED_AT = datetime(2026, 11, 23, 12, 30, 15, 250000, tzinfo=UTC)
 RECORD = {
     "run_id": RUN_ID,
@@ -105,15 +106,17 @@ class _RunServer(BaseHTTPRequestHandler):
         body = json.loads(raw) if raw and is_json else None
         type(self).requests.append(("POST", self.path, body))
         if self.path == "/auth/token":
-            self._send({"access_token": "t", "token_type": "Bearer", "expires_in": 3600})
-        elif self.path == "/v1/experiments/runs":
+            self._send(
+                {"access_token": "t", "token_type": "Bearer", "expires_in": 3600, "tenant": "acme"}
+            )
+        elif self.path == RUNS:
             self._send({**RUNNING_SUMMARY, "parameters": {}})
-        elif self.path == f"/v1/experiments/runs/{RUN_ID}/resume":
+        elif self.path == f"{RUNS}/{RUN_ID}/resume":
             self._send(RUNNING_SUMMARY)
-        elif self.path == f"/v1/experiments/runs/{RUN_ID}/records":
+        elif self.path == f"{RUNS}/{RUN_ID}/records":
             type(self).sequence += 1
             self._send({"run_id": RUN_ID, "sequence": type(self).sequence})
-        elif self.path == f"/v1/experiments/runs/{RUN_ID}/end":
+        elif self.path == f"{RUNS}/{RUN_ID}/end":
             self._send(
                 {**RUNNING_SUMMARY, "status": "finished", "ended_at": "2026-11-23T13:00:00Z"}
             )
@@ -122,11 +125,11 @@ class _RunServer(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - http.server's handler name
         type(self).requests.append(("GET", self.path, None))
-        if self.path.startswith(f"/v1/experiments/runs/{RUN_ID}/artifacts"):
+        if self.path.startswith(f"{RUNS}/{RUN_ID}/artifacts"):
             self._send(ARTIFACTS_PAGE)
-        elif self.path.startswith(f"/v1/experiments/runs/{RUN_ID}/files"):
+        elif self.path.startswith(f"{RUNS}/{RUN_ID}/files"):
             self._send({"items": [], "next_cursor": None})
-        elif self.path == f"/v1/experiments/runs/{RUN_ID}":
+        elif self.path == f"{RUNS}/{RUN_ID}":
             self._send(RECORD if type(self).sequence == 0 else RUNNING_RECORD)
         else:
             self.send_error(404)
@@ -162,7 +165,7 @@ def test_a_run_read_returns_native_hardware_limitations(run_server: str) -> None
 
     assert [path for _, path, _ in _RunServer.requests] == [
         "/auth/token",
-        f"/v1/experiments/runs/{RUN_ID}",
+        f"{RUNS}/{RUN_ID}",
     ]
     assert type(record) is RunRecord
     assert not hasattr(record, "recording")
@@ -250,7 +253,7 @@ def test_parameter_cache_and_resume_request_capture(run_server: str) -> None:
     record_bodies = [
         body
         for method, path, body in _RunServer.requests
-        if method == "POST" and path == f"/v1/experiments/runs/{RUN_ID}/records" and body
+        if method == "POST" and path == f"{RUNS}/{RUN_ID}/records" and body
     ]
     sent_params = [
         (param["name"], param["value"])
@@ -276,6 +279,6 @@ def test_parameter_cache_and_resume_request_capture(run_server: str) -> None:
     resumed_records = [
         body
         for method, path, body in _RunServer.requests
-        if method == "POST" and path == f"/v1/experiments/runs/{RUN_ID}/records"
+        if method == "POST" and path == f"{RUNS}/{RUN_ID}/records"
     ]
     assert resumed_records == []

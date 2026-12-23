@@ -16,14 +16,14 @@ use arrow::array::{Array, StringArray};
 use arrow::datatypes::Schema;
 use arrow::ipc::writer::StreamWriter;
 use arrow::json::ReaderBuilder;
+use bifrost_oracle::tables::{CallsTable, DomainTable};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use url::Url;
-use vala_bifrost_redux::tables::{CallsTable, DomainTable};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_runtime::Permission;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::GatewayAccess;
 use wyrd_spec::error::WyrdError;
@@ -44,7 +44,9 @@ use crate::harness::{PROVIDER_KEY, api_key, exchange};
 /// Panics when the request fails or is refused.
 async fn put(http: &reqwest::Client, base: &str, admin: &str, route: &str, body: Value) {
     let response = http
-        .put(format!("{base}/v1/admin/gateway/{route}"))
+        .put(format!(
+            "{base}/v1/tenants/test-tenant-1/admin/gateway/{route}"
+        ))
         .header("x-wyrd-access-token", format!("Bearer {admin}"))
         .json(&body)
         .send()

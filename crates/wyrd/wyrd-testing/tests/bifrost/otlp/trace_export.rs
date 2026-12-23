@@ -750,7 +750,10 @@ mod pg_tests {
             "an unknown API key is refused on the OTLP route"
         );
         let elsewhere = http
-            .get(format!("{}/v1/cards", journey.base_url()))
+            .get(format!(
+                "{}/v1/tenants/test-tenant-1/cards",
+                journey.base_url()
+            ))
             .header("x-wyrd-api-key", api_key.clone())
             .send()
             .await

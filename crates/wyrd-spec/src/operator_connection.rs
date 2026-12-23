@@ -239,7 +239,7 @@ pub enum HttpAuthScheme {
     },
 }
 
-/// `POST /v1/operator-connections` body.
+/// `POST /v1/tenants/{tenantKey}/operator-connections` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
@@ -310,7 +310,7 @@ impl CreateOperatorConnectionRequest {
     }
 }
 
-/// `PATCH /v1/operator-connections/{connection_id}` body.
+/// `PATCH /v1/tenants/{tenantKey}/operator-connections/{connection_id}` body.
 ///
 /// Omitted fields are preserved; a supplied secret replaces the encrypted
 /// secret atomically. The provider tag must equal the stored provider, and the
@@ -510,7 +510,7 @@ pub struct OperatorConnectionView {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Query of `GET /v1/operator-connections`: keyset paging in provider and
+/// Query of `GET /v1/tenants/{tenantKey}/operator-connections`: keyset paging in provider and
 /// name order. Without `limit` every connection is listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::IntoParams))]

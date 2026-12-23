@@ -514,8 +514,8 @@ jobs:
   # A Linux bundle links the glibc it was built on, so each builds on the
   # oldest system it supports: the gnu bundles (the debian images and native
   # installs) on Ubuntu 22.04 runners, the rocky bundle in a Rocky Linux 9 job
-  # container. Every bundle carries the production UI in ui/; native installs
-  # run it on the system Node.
+  # container. Every bundle ships the single `wyrd-server` executable with the
+  # compiled Vite SPA embedded; no Node runtime or `./ui/` directory is included.
   build-server:
     name: server - ${{ matrix.bundle }}
     needs: locate-build
@@ -578,7 +578,15 @@ jobs:
         run: |
           tar -czf "$BUNDLE" -C release .
           tar -tzf "$BUNDLE" | grep -qx './wyrd-server'
-          tar -tzf "$BUNDLE" | grep -qx './ui/build/index.js'
+          if tar -tzf "$BUNDLE" | grep -qE '^\./ui(/|$)'; then
+            echo "error: release bundle unexpectedly contains retired ./ui payload" >&2
+            exit 1
+          fi
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+          tar -xzf "$BUNDLE" -C "$verify_dir"
+          "$verify_dir/wyrd-server" --version
+          "$verify_dir/wyrd-server" check-spa
           shasum -a 256 "$BUNDLE" > SHA256SUMS.wyrd-server-${{ matrix.bundle }}
 
       - uses: actions/upload-artifact@v7
@@ -680,6 +688,7 @@ jobs:
         id: push
         run: |
           docker run --rm --entrypoint /usr/local/bin/wyrd-server "$IMAGE" --version
+          docker run --rm --entrypoint /usr/local/bin/wyrd-server "$IMAGE" check-spa
           docker push "$IMAGE"
           digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" | cut -d@ -f2)"
           test -n "$digest"

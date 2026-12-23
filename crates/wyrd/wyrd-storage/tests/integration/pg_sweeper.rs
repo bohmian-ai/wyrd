@@ -194,6 +194,7 @@ mod pg_tests {
         }
         let caller = wyrd_storage::service::StorageCaller {
             data_tenant_id: tenant,
+            route: Some(wyrd_spec::ids::TenantSlug::new("sweeper".to_owned()).expect("route key")),
         };
         wyrd_storage::service::file_upload_init(
             &handle,

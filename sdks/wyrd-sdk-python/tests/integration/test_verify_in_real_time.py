@@ -27,7 +27,7 @@ from wyrd.client import WyrdClient
 from wyrd.gateway_admin import Gateway
 from wyrd.operators import OperatorConnections
 from wyrd.state import WyrdState
-from wyrd.testing import WyrdTestServer
+from wyrd.testing import MIN_SCRIBE_OUTBOX_CAPACITY, WyrdTestServer
 
 from ..upstream import Receiver
 from .conftest import registered_assistant, serving
@@ -126,7 +126,7 @@ def verify_over_http(server: WyrdTestServer, cards: Cards, traceparent: str) -> 
         credential=service_key("assistant"), workload_uid=str(registered["assistant"].uid)
     ).access_token()
     response = httpx.post(
-        f"{server.base_url}/v1/verification/execute",
+        f"{server.base_url}/v1/tenants/{server.tenant_slug}/verification/execute",
         headers={"x-wyrd-access-token": f"Bearer {token}", "traceparent": traceparent},
         json={
             "verifier_card_uid": str(registered["answer-judged"].uid),
@@ -473,7 +473,7 @@ def enqueue_response(
 ) -> httpx.Response:
     """Enqueue ``body`` over plain HTTP as ``client`` with ``idempotency_key``."""
     return httpx.post(
-        f"{server.base_url}/v1/verification/enqueue",
+        f"{server.base_url}/v1/tenants/{server.tenant_slug}/verification/enqueue",
         headers={
             "x-wyrd-access-token": f"Bearer {client.access_token()}",
             "idempotency-key": idempotency_key,
@@ -1028,10 +1028,18 @@ def test_grouped_conversations_coexist_with_drift(
         time.sleep(0.5)
 
 
-STAGING_CAPACITY = 30
-"""Scribe outbox capacity of the staging-pressure story: the smallest a server
-boots with. Its reserved three quarters, 20 writes, is what verifier calls may
-hold."""
+def _staging_capacity() -> int:
+    """Smallest boot-valid Scribe outbox capacity whose reserved share is even."""
+    capacity = MIN_SCRIBE_OUTBOX_CAPACITY
+    while (capacity * 3 // 4) % 2 != 0:
+        capacity += 1
+    return capacity
+
+
+STAGING_CAPACITY = _staging_capacity()
+"""Scribe outbox capacity of the staging-pressure story: the smallest
+boot-valid capacity whose reserved three-quarters share is even, so two-write
+verifier calls fill every reserved slot without remainder."""
 
 STAGING_BURST = STAGING_CAPACITY * 3 // 4 // 2
 """Direct judgments that hold the whole reserved share, an inputs and a result

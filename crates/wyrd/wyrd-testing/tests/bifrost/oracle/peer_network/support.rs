@@ -7,10 +7,10 @@
 
 use std::net::SocketAddr;
 
-use vala_bifrost_redux::oracle::peer::{
+use bifrost_oracle::oracle::peer::{
     ReservationBinding, ReservationOperationV1, ReservationTicketClaims, reservation_body_digest,
 };
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::NodeId;
 use wyrd_testing::bifrost::peer_ca::{BifrostPeerCa, BifrostPeerLeaf};
 use wyrd_tonic::prost::Message as _;

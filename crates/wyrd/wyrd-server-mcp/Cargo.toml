@@ -1,0 +1,62 @@
+[package]
+name = "wyrd-server-mcp"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "Authenticated inbound MCP Streamable HTTP adapter, catalog discovery, and tool dispatch for Wyrd."
+
+[features]
+test-support = [
+    "wyrd-server-analytics/test-support",
+    "wyrd-server-auth/test-support",
+]
+
+[dependencies]
+axum = { workspace = true }
+rmcp = { workspace = true, features = [
+    "server",
+    "macros",
+    "transport-streamable-http-server",
+] }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+skald-tool = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-server-analytics = { workspace = true }
+wyrd-server-auth = { workspace = true }
+wyrd-server-gateway = { workspace = true }
+wyrd-server-github = { workspace = true }
+wyrd-server-http = { workspace = true }
+wyrd-server-platform = { workspace = true }
+wyrd-server-registry = { workspace = true }
+wyrd-server-verification = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-telemetry = { workspace = true }
+
+[dev-dependencies]
+bifrost-oracle = { workspace = true, features = ["test-support", "cloud"] }
+workspace-hack.workspace = true
+wyrd-client = { workspace = true, features = ["internal", "test-support"] }
+wyrd-server-analytics = { workspace = true, features = ["test-support"] }
+wyrd-server-auth = { workspace = true, features = ["test-support"] }
+wyrd-server-bifrost = { workspace = true, features = ["test-support", "cloud"] }
+wyrd-server-gateway = { workspace = true, features = ["test-support"] }
+wyrd-server-platform = { workspace = true, features = ["test-support"] }
+wyrd-server-registry = { workspace = true, features = ["test-support"] }
+wyrd-server-verification = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
+wyrd-sql = { workspace = true, features = ["test-support"] }
+wyrd-storage = { workspace = true, features = ["cloud", "emulator"] }
+wyrd-telemetry = { workspace = true, features = ["test-support"] }
+wyrd-tonic = { workspace = true, features = ["client", "server"] }
+
+[lints]
+workspace = true

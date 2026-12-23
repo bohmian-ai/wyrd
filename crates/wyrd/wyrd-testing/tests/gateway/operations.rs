@@ -624,7 +624,9 @@ async fn gemini_decisions_dispatch_natively_within_their_boundaries() {
         .await
         .expect("second tenant seeds");
     let Bootstrap::Machine {
-        api_key: other_key, ..
+        id: other_id,
+        api_key: other_key,
+        ..
     } = journey
         .server
         .bootstrap_service_in_tenant(other, "decisions_other", &["admin"])
@@ -646,9 +648,22 @@ async fn gemini_decisions_dispatch_natively_within_their_boundaries() {
         openai_code,
     )
     .await;
-    assert!(
-        journey.captured_calls(&other_key, 0).await.is_empty(),
-        "the second tenant reads none of the first tenant's captured calls"
+    assert_eq!(
+        journey
+            .captured_json(
+                &other_key,
+                "SELECT CAST(sub_principal_id AS VARCHAR) AS sub, error_code, attempt_count, refused \
+                 FROM bifrost.gateway.calls",
+                1,
+            )
+            .await,
+        vec![json!({
+            "sub": other_id.to_string(),
+            "error_code": "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
+            "attempt_count": 0,
+            "refused": true,
+        })],
+        "the second tenant reads its own refused call and none of the first tenant's"
     );
     assert_eq!(
         journey.upstream_calls().await.len(),
@@ -753,7 +768,7 @@ async fn gateway_cache_batches() {
 }
 
 /// Proves a captured binary answer is billed as standalone storage, never as
-/// accepted ingress, through the tenant's own `/v1/usage` report.
+/// accepted ingress, through the tenant's own `/v1/tenants/{tenantKey}/usage` report.
 ///
 /// A `payload` capture policy selecting the response stores a 64 KiB speech
 /// answer as one Gateway capture object. Once the call drains and its usage
@@ -805,7 +820,7 @@ async fn a_captured_speech_answer_is_standalone_storage_not_ingress() {
     let report = journey
         .http
         .get(format!(
-            "{}/v1/usage?from={today}T00:00:00Z&to={}T00:00:00Z",
+            "{}/v1/tenants/test-tenant-1/usage?from={today}T00:00:00Z&to={}T00:00:00Z",
             journey.base,
             today + chrono::TimeDelta::days(1)
         ))

@@ -18,6 +18,11 @@ change. Follow CodeGraph instructions before tracing repository behavior.
 Inspect existing owners, consumers and tests only far enough to distinguish
 current behavior from the agreed outcome and identify relevant constraints.
 
+Specify one [selected change](../../../changes/spec-driven-development.md#change-artifact-lifecycle).
+If handed only a roadmap, return to `$wyrd-design` for the next deliverable
+and its release boundary. Preserve shared architecture by reference. Do not
+import future features or silently narrow an existing approved revision.
+
 For a new change, consume finalized `changes/active/<slug>/design/notes.md` and
 its relevant supplements as the normal predecessor. If the solution has not
 been settled, return the missing material decision to `$wyrd-design` rather
@@ -97,8 +102,13 @@ authorize another requirement.
 
 ## Define falsifiable acceptance contracts
 
-Within the existing acceptance observations, give each runtime obligation an
-executable check. Connect its conditions and trigger to the actual production
+Specify observable outcomes and required boundaries. Leave test counts, files
+and lane scheduling to the [testing policy](../../../TESTING.md#which-lane-do-i-run).
+Shared evidence may establish several obligations. Preserve explicitly agreed
+proof requirements.
+
+Within the existing acceptance observations, give each runtime obligation a
+testable expected outcome. Connect its conditions and trigger to the actual production
 entry point, expected result, positive evidence that the intended work ran,
 prohibited effects and a plausible incorrect implementation the check must
 detect. Name the measured operation, observation window, units, limit or
@@ -112,8 +122,8 @@ cached path ran and issue zero catalog statements. A known lookup must register
 on the same probe. An unavailable probe cannot prove zero.
 
 Only human-approved behavior and governing authority set thresholds. Return
-unsettled limits to design. Planning authors executable tests and controls,
-independent review assesses them, and implementation supplies passing evidence.
+unsettled limits to design. Planning defines scenarios and assertions. Implementation
+writes tests and records results. Independent review checks both against the spec.
 Keep fixture mechanics out of the spec unless they define the required boundary.
 
 ## Approve and hand off

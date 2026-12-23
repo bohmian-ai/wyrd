@@ -1466,7 +1466,7 @@ const card = await (await Cards.connect()).get("default/Service/support-desk@1.0
 for (const edge of card.relationships.outbound_refs) console.log(edge.alias, edge.ref);
 ```
 
-It prints one line per component, with its alias and exact version. A Card read carries only the Cards it references. To find the Cards that use `support-prompt`, page them with `cards.related` (`POST /v1/cards/related` with `direction: inbound`), at most 50 per page with a `next_cursor` for the rest.
+It prints one line per component, with its alias and exact version. A Card read carries only the Cards it references. To find the Cards that use `support-prompt`, page them with `cards.related` (`POST /v1/tenants/{tenantKey}/cards/related` with `direction: inbound`), at most 50 per page with a `next_cursor` for the rest.
 
 ## 6. Change a component
 
@@ -2376,7 +2376,7 @@ Pass the remote with `wyrd declare wyrd.toml --repository https://github.com/acm
 
 ## 5. Watch a pull request run
 
-Open a pull request on the repository. When GitHub delivers the event, Wyrd queues one execution per binding of the selected policy. The Repository lists its bindings under `status.verification.binding_ids`. Read one with `verification.get_binding` (`GET /v1/verification/bindings/{binding_id}`): its `last_execution_id` is the newest execution. Then inspect it:
+Open a pull request on the repository. When GitHub delivers the event, Wyrd queues one execution per binding of the selected policy. The Repository lists its bindings under `status.verification.binding_ids`. Read one with `verification.get_binding` (`GET /v1/tenants/{tenantKey}/verification/bindings/{binding_id}`): its `last_execution_id` is the newest execution. Then inspect it:
 
 ```bash
 wyrd execution status --execution-id <execution_id>
@@ -2384,7 +2384,7 @@ wyrd execution status --execution-id <execution_id>
 
 Reading a pull request's execution, its results, and its evidence needs `executions:read` on the Repository, which a `viewer` binding on the Repository gives; no grant on the Verifier is needed. Its `pull_request` field shows what the execution was pinned to when GitHub's delivery was accepted: the pull request `number`, the `base` and `head` branch and exact commit, and the head repository (it differs for a fork). The `generation` shared by every execution admitted together and the `delivery_id` or review `request_key` that admitted it are recorded on each execution's row of `bifrost.github.pull_request_reviews`. The policy is always the repository's selected version at that moment, never `wyrd.toml` from the pull request's own branch.
 
-To review a pull request again without a new commit, send `POST /v1/integrations/github/pull-requests/reviews` with its `host`, `repository_id` and `number` and an `Idempotency-Key`, or call `review_pull_request` on `GithubConnection` in an SDK or `github_connection.review_pull_request` over MCP. Wyrd admits a new generation under the selected policy, supersedes the older one, and returns the `generation` and every member execution, refused ones included. A retry with the same key returns the same generation, even after the head moves. It needs `cards:read`, and `verifier:run` on every selected Verifier. A pull request that is closed, a draft, missing, or bound to no Verifier answers `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE` with `details.reason`, and nothing is admitted.
+To review a pull request again without a new commit, send `POST /v1/tenants/{tenantKey}/integrations/github/pull-requests/reviews` with its `host`, `repository_id` and `number` and an `Idempotency-Key`, or call `review_pull_request` on `GithubConnection` in an SDK or `github_connection.review_pull_request` over MCP. Wyrd admits a new generation under the selected policy, supersedes the older one, and returns the `generation` and every member execution, refused ones included. A retry with the same key returns the same generation, even after the head moves. It needs `cards:read`, and `verifier:run` on every selected Verifier. A pull request that is closed, a draft, missing, or bound to no Verifier answers `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE` with `details.reason`, and nothing is admitted.
 
 Every member, refused ones included, keeps its pins in `bifrost.verification.execution_inputs` with origin `pull_request`, and its `recorded_at` is the time its generation observed the pull request. The current set is the generation with the latest `recorded_at`. A set is complete only when every execution its generation admitted has a record; fewer visible records mean its handoff has not finished.
 
@@ -5708,7 +5708,7 @@ With a report, Wyrd also posts one `COMMENT` review on the reviewed commit, even
 
 ## 5. Inspect the delivery
 
-Read the execution with the MCP tool `verification.get_execution` or `GET /v1/verification/executions/{execution_id}`. Its `github_delivery` field is separate from the verdict:
+Read the execution with the MCP tool `verification.get_execution` or `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}`. Its `github_delivery` field is separate from the verdict:
 
 ```json
 {
@@ -5732,9 +5732,9 @@ Delivery runs after the verdict, from the stored result: it never reruns the rev
 
 ## 6. Read the report and assess its findings
 
-The execution's completed details (`GET /v1/verification/executions/{execution_id}/details`) carry `review`: which step output the server selected as the report, where each finding's anchors sit in the retained source, and how delivery placed each finding. In the Wyrd UI, open the pull request under Repositories and choose **Open review report** for a settled member.
+The execution's completed details (`GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/details`) carry `review`: which step output the server selected as the report, where each finding's anchors sit in the retained source, and how delivery placed each finding. In the Wyrd UI, open the pull request under Repositories and choose **Open review report** for a settled member.
 
-Record whether a finding is right with `PUT /v1/verification/executions/{execution_id}/feedback`, giving the finding's `target`, an `assessment` (`correct`, `incorrect` or `not_actionable`) and an optional `note`. Read it back with `GET` on the same path, passing the target's `step`, `item` and `finding` as query parameters; the answer holds your assessment as `mine` and other authors' as `others`. Each caller keeps one current assessment per finding; send the `expected_revision` you read to change it, and a stale revision is refused without overwriting the newer one. Saving needs `executions:write` on the execution's Repository or Service. Feedback stays in Wyrd: it never changes the report, the verdict or what was posted to GitHub.
+Record whether a finding is right with `PUT /v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback`, giving the finding's `target`, an `assessment` (`correct`, `incorrect` or `not_actionable`) and an optional `note`. Read it back with `GET` on the same path, passing the target's `step`, `item` and `finding` as query parameters; the answer holds your assessment as `mine` and other authors' as `others`. Each caller keeps one current assessment per finding; send the `expected_revision` you read to change it, and a stale revision is refused without overwriting the newer one. Saving needs `executions:write` on the execution's Repository or Service. Feedback stays in Wyrd: it never changes the report, the verdict or what was posted to GitHub.
 
 ## If it fails
 
@@ -6137,7 +6137,8 @@ Treat the database URL as a secret: anyone who can read the server's environment
 This page covers the database, the server's persistent settings, and the first tenant.
 [Configure the verification runtime](/wyrd/operate/configure-verification-runtime/)
 covers the Python worker and the limits on Verifier execution.
-TLS termination and multi-replica topology are not documented yet.
+[Serve Wyrd at a public HTTPS address](/wyrd/operate/serve-wyrd-over-https/)
+covers the public URL and TLS for a VM, a same-host proxy, or a Kubernetes gateway.
 
 ## Prerequisites
 
@@ -6213,7 +6214,7 @@ The `kms/v1` key encrypts the secrets Wyrd stores in PostgreSQL, such as LLM pro
 **Use a cloud KMS or Vault instead:**
 To keep this key in Google Cloud KMS, AWS KMS, or Vault Transit, set the `WYRD_KMS_*` variables in [Stored-secret encryption](/wyrd/reference/stored-secret-encryption/) instead of the three below.
 
-Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
+Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`. Wyrd serves plain HTTP only on loopback; to reach it from anywhere else, set `WYRD_PUBLIC_URL` and native TLS or a same-host proxy as [Serve Wyrd at a public HTTPS address](/wyrd/operate/serve-wyrd-over-https/) describes.
 
 | Variable | Value | If unset |
 | --- | --- | --- |
@@ -6231,20 +6232,20 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://<server-host>:8080/readyz
+curl -s -o /dev/null -w '%{http_code}\n' https://wyrd.example.com/readyz
 ```
 
 `200` means the server checked the schema and the login and is serving. If the server exits instead, its last log line says why; see [Troubleshoot a deployment](/wyrd/operate/troubleshoot-a-deployment/).
 
 **Put the image behind a proxy that keeps each visitor's address:**
-Wyrd limits sign-in and signup starts per visitor address. The `bohmian/wyrd` image takes each visitor's address from the TCP connection that reaches its port 8080. Behind a load balancer that opens its own connections, every visitor arrives from the balancer's address and shares one limit. Use a balancer that preserves the client address, or set `WYRD_CLIENT_ADDRESS_HEADER` to a single-address header your edge always overwrites, such as `CF-Connecting-IP`, and make sure nothing else can reach port 8080.
+Wyrd limits sign-in and signup starts per visitor address. Wyrd takes each visitor's address from the TCP connection that reaches it. Behind a load balancer that opens its own connections, every visitor arrives from the balancer's address and shares one limit. Use a balancer that preserves the client address, or set `WYRD_TRUSTED_INGRESS` to the balancer's addresses and `WYRD_CLIENT_ADDRESS_HEADER` to a single-address header it always overwrites, such as `CF-Connecting-IP`.
 
 ## 4. Create the first tenant
 
 With the server running, from a machine that has the same two database URLs exported:
 
 ```bash
-wyrd-server setup --tenant acme --server http://<server-host>:8080 \
+wyrd-server setup --tenant acme --server https://wyrd.example.com \
   --admin-username alice --admin-password-stdin < alice-password.txt
 ```
 
@@ -6280,7 +6281,7 @@ curl -X PUT https://wyrd.example.com/platform/login-settings \
 
 The root page then shows **Create a workspace**. A visitor proves an email address or a Google or GitHub account, names the workspace and its URL, and becomes its administrator. `signup_workspace_cap` limits how many workspaces one proven identity may create; the page says so when it is reached.
 
-Email signup, **Find my workspaces**, recovery email and mailed password reset codes need a mail relay ([Email invitations](/wyrd/operate/add-people/#email-invitations)). Without one, Wyrd sends no mail and the pages say so instead of offering those steps: invitations are copied links, and an administrator issues password reset codes.
+Email signup, **Find my workspaces**, recovery email and mailed password reset codes need a mail relay ([Email invitations](/wyrd/operate/add-people/#email-invitations)). Without one, Wyrd sends no mail and the pages say so instead of offering those steps: invitations are copied links, and an administrator finds the user with `wyrd principal list --kind user` and issues a one-time reset code with `wyrd principal user password-reset <principal-id>`.
 
 Give the administrator credential to the first person who will manage the tenant. They save it as `[default].api_key` in their `credentials.toml`, [connect an agent](/wyrd/get-started/use-with-your-coding-agent/), and grant roles to others; [Identity and access](/wyrd/understand/identity-and-authorization/) explains the model.
 
@@ -6413,6 +6414,116 @@ wyrd principal credential revoke --principal <principal-id> --credential-id <old
 
 [Identity and access](/wyrd/understand/identity-and-authorization/) explains accounts, roles, and how a key and a bundle together identify a release.
 
+# Serve Wyrd at a public HTTPS address
+
+Page: /wyrd/operate/serve-wyrd-over-https/
+
+> Set the public URL, choose native TLS, a same-host proxy or a gateway, and point browsers and SDKs at one address.
+
+People and SDKs reach Wyrd at one HTTPS address, such as `https://wyrd.example.com`. This page sets that address on the server and connects it to Wyrd for each way of deploying: local development, a single VM, and Kubernetes or SaaS behind a gateway.
+
+## Prerequisites
+
+- A migrated database and the server settings from [Deploy for a team](/wyrd/operate/deploy-wyrd-for-a-team/).
+- For any address other than localhost: a DNS name you control, or an HTTPS URL your hosting provider assigns.
+
+## 1. Pick the public URL
+
+Two settings name an address, and they are set in different places:
+
+| Setting | Set on | Value |
+| --- | --- | --- |
+| `WYRD_PUBLIC_URL` | the server | The origin people open in a browser. Wyrd builds sign-in redirects and identity provider callbacks from it and accepts browser requests only from exactly this origin. Forwarded headers never change it. Defaults to `http://localhost:8080` |
+| `WYRD_SERVER_URL` | each SDK, CLI or agent | The address a client calls. Use the same public URL. The credential selects the tenant, so every tenant on the deployment shares this one address |
+
+Choose the address before anyone signs in:
+
+- **Custom domain.** Pick the hostname, such as `wyrd.example.com`. Once your gateway, load balancer or VM has an address, point the name's DNS record at it.
+- **Provider-assigned URL.** Create the service first, read the HTTPS URL the provider assigns, then set it as `WYRD_PUBLIC_URL`.
+
+Wyrd reads `WYRD_PUBLIC_URL` at startup. After changing it, restart Wyrd, and register the new callback URL with your identity provider ([Add people](/wyrd/operate/add-people/)).
+
+For local development set nothing: the server listens on `127.0.0.1:8080` for HTTP and `127.0.0.1:50051` for gRPC, and you open `http://localhost:8080`.
+
+## 2. Connect TLS to Wyrd
+
+Pick one row. Certificate issuance and renewal stay outside Wyrd, in a tool such as cert-manager or certbot, or in your provider.
+
+| Deployment | Who terminates public TLS | What reaches Wyrd |
+| --- | --- | --- |
+| Single VM, native TLS | Wyrd | One HTTPS listener, normally port 443, serving pages, the HTTP API and gRPC |
+| Single VM behind a reverse proxy | The proxy, on the same host | Plain HTTP over loopback only |
+| Kubernetes or SaaS | The gateway or managed load balancer | An authenticated, encrypted connection to Wyrd's native TLS listener |
+
+Without `WYRD_SERVER_TLS_DIR`, a deployed server refuses to start when `WYRD_SERVER_BIND` or `WYRD_GRPC_BIND` names an address other than loopback.
+
+### Single VM with native TLS
+
+Put the certificate chain in `tls.crt` and its private key in `tls.key`, both PEM, in one directory, then start Wyrd with:
+
+```bash
+export WYRD_PUBLIC_URL=https://wyrd.example.com
+export WYRD_SERVER_BIND=0.0.0.0:443
+export WYRD_SERVER_TLS_DIR=/etc/wyrd/tls
+```
+
+Wyrd loads both files at startup and refuses to start when either is missing or invalid. It negotiates HTTP/2 and HTTP/1.1 on that one listener, sends gRPC to Bifrost ingest and everything else to the HTTP API, and opens no second plaintext listener.
+
+To rotate the certificate, replace both files, then restart Wyrd. A single instance drops open connections briefly during the restart; with several replicas, restart them one at a time.
+
+### Single VM behind a reverse proxy
+
+Keep Wyrd on its loopback defaults and make the proxy the only public entry point on the host. Route requests with content type `application/grpc` over HTTP/2 to `127.0.0.1:50051` and everything else to `127.0.0.1:8080`. Set `WYRD_PUBLIC_URL` to the proxy's public URL.
+
+Plain HTTP is allowed only over loopback on one trusted host. A Kubernetes Service, a Docker bridge network or a private subnet does not qualify: bearer credentials cross it in the clear.
+
+### Kubernetes or SaaS behind a gateway
+
+Terminate public TLS at the gateway and encrypt the connection from the gateway to Wyrd:
+
+1. Mount a backend certificate the gateway trusts at `WYRD_SERVER_TLS_DIR` on every replica, and set `WYRD_PUBLIC_URL` to the public HTTPS URL.
+2. Configure the gateway to connect to Wyrd's listener with TLS and verify its name, for example with a Gateway API `BackendTLSPolicy`. A service mesh that encrypts the hop and reaches Wyrd over loopback gives the same protection.
+3. Send gRPC and ordinary HTTPS to the same hostname on 443. The gateway must support gRPC over HTTP/2, including streaming, trailers and cancellation. If it needs a separate gRPC hostname, give it one on 443 and set `WYRD_GRPC_URL` on each client.
+4. Set `WYRD_TRUSTED_INGRESS` to the gateway's addresses and `WYRD_CLIENT_ADDRESS_HEADER` to the header it overwrites with each visitor's address, so sign-in limits apply per visitor.
+
+Renewing the gateway's public certificate needs no Wyrd restart. Replacing the backend certificate needs a rolling restart.
+
+Replica-to-replica Bifrost traffic keeps its own `wyrd-peer` certificates at `WYRD_PEER_TLS_DIR`, separate from these.
+
+## 3. Connect a client
+
+Give every SDK and agent the public URL and a credential:
+
+```bash
+export WYRD_SERVER_URL=https://wyrd.example.com
+export WYRD_API_KEY=<credential>
+```
+
+Clients find the gRPC endpoint for Bifrost writes in this order: the client constructor's `grpc_url` argument, then `[client].grpc_url` in the saved config, then `WYRD_GRPC_URL`. With none set, an `https` server URL uses its own origin, on 443 unless it names a port, and an `http` server URL uses its host on port `50051`:
+
+| `WYRD_SERVER_URL` | gRPC endpoint |
+| --- | --- |
+| `https://wyrd.example.com` | `https://wyrd.example.com:443` |
+| `https://wyrd.example.com:8443/base` | `https://wyrd.example.com:8443` |
+| `http://localhost:8080` | `http://localhost:50051` |
+
+A client never retries another port. A deployment that serves gRPC on a separate HTTPS listener sets `WYRD_GRPC_URL` to it.
+
+Check the deployment with both paths: sign in at the public URL in a browser, then write and read one row in [Bifrost](/wyrd/understand/bifrost/) from an SDK given only `WYRD_SERVER_URL` and `WYRD_API_KEY`.
+
+## If it fails
+
+| You see | Fix |
+| --- | --- |
+| Startup fails with `would serve plaintext beyond this host` | Set `WYRD_SERVER_TLS_DIR`, or bind loopback behind the host's only proxy |
+| Sign-in returns `403` or redirects to the wrong host | Set `WYRD_PUBLIC_URL` to the exact origin in the browser's address bar, then restart Wyrd |
+| SDK writes fail with `WYRD_CLIENT_503_TRANSPORT_DOWN` while queries work | The gateway is not routing gRPC over HTTP/2 on the public host; fix the route or set `WYRD_GRPC_URL` |
+| The browser shows the old certificate after rotation | Restart Wyrd; it reads `tls.crt` and `tls.key` only at startup |
+
+## Next
+
+- [Add people](/wyrd/operate/add-people/) connects your identity provider using the callback URL built from `WYRD_PUBLIC_URL`.
+
 # Add people
 
 Page: /wyrd/operate/add-people/
@@ -6432,13 +6543,14 @@ You connect the provider once per tenant. Wyrd only trusts a connection after a 
 
 ## 1. Get the callback URL
 
-Use the address people will open Wyrd at, not an internal one. Wyrd builds the callback URL from the address the request arrives at.
+Wyrd builds the callback URL from the server's `WYRD_PUBLIC_URL`, the address people open Wyrd at. Every tenant operation lives under the tenant's path, `/v1/tenants/<slug>`, where `<slug>` is the `slug` that `setup` printed, such as `acme`.
 
 ```bash
 export WYRD_SERVER_URL=https://wyrd.example.com
 export WYRD_API_KEY=<admin_credential>
+TENANT_API="$WYRD_SERVER_URL/v1/tenants/acme"
 TOKEN="$(wyrd auth access-token)"
-curl -s -H "Authorization: Bearer $TOKEN" "$WYRD_SERVER_URL/v1/identity/oidc/connections"
+curl -s -H "X-Wyrd-Access-Token: Bearer $TOKEN" "$TENANT_API/identity/oidc/connections"
 ```
 
 ```json
@@ -6500,8 +6612,8 @@ Save the connection as `connection.json`:
 Stage it:
 
 ```bash
-curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  --data @connection.json "$WYRD_SERVER_URL/v1/identity/oidc/candidate"
+curl -s -X PUT -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
+  --data @connection.json "$TENANT_API/identity/oidc/candidate"
 ```
 
 The response shows the connection with `"state":"Candidate"` and a `revision`, such as `1`. Wyrd encrypts the client secret and never returns it. Delete `connection.json` once it is staged if it holds a secret.
@@ -6509,8 +6621,8 @@ The response shows the connection with `"state":"Candidate"` and a `revision`, s
 ## 4. Test it with a real sign-in
 
 ```bash
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"expected_revision": 1}' "$WYRD_SERVER_URL/v1/identity/oidc/candidate/test"
+curl -s -X POST -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"expected_revision": 1}' "$TENANT_API/identity/oidc/candidate/test"
 ```
 
 ```json
@@ -6524,12 +6636,12 @@ Wyrd has already checked that the issuer answers and publishes signing keys. Ope
 Within 15 minutes of the test:
 
 ```bash
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -s -X POST -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d "{\"expected_revision\": 1, \"recovery_api_key\": \"$WYRD_API_KEY\"}" \
-  "$WYRD_SERVER_URL/v1/identity/oidc/candidate/activate"
+  "$TENANT_API/identity/oidc/candidate/activate"
 ```
 
-The response shows `"state":"Active"`. The recovery key proves an administrator can still get in with a key if the provider ever breaks; Wyrd checks it and does not store it. Keep the `admin_credential` in your secret manager for that reason.
+The response shows `"state":"Active"`. The recovery key proves an administrator still holds an API key for headless access if the provider ever breaks; Wyrd checks it and does not store it. Keep the `admin_credential` in your secret manager for that reason.
 
 ## 6. Sign in and grant access
 
@@ -6601,7 +6713,7 @@ wyrd principal user invite --recipient alice@example.com --recipient bob@example
   --grant viewer:Repository/payments
 ```
 
-Each recipient gets a separate `invitation_link`, printed only this once. Send each person their link. Until an operator configures a mail relay (see [Email invitations](#email-invitations)), Wyrd does not email links, and `delivery` reads `not_emailed`. The person opens the link and chooses a username and password. Each link works once, for 24 hours. Anyone holding a live link can use it, so revoke one that reached the wrong person. `GET /v1/principals/users/invitations` lists pending invitations without their links. `POST /v1/principals/users/invitations/{id}/resend` replaces a link, and the old one stops working. `DELETE /v1/principals/users/invitations/{id}` revokes it.
+Each recipient gets a separate `invitation_link`, printed only this once. Send each person their link. Until an operator configures a mail relay (see [Email invitations](#email-invitations)), Wyrd does not email links, and `delivery` reads `not_emailed`. The person opens the link and chooses a username and password. Each link works once, for 24 hours. Anyone holding a live link can use it, so revoke one that reached the wrong person. `GET /v1/tenants/{tenantKey}/principals/users/invitations` lists pending invitations without their links. `POST /v1/tenants/{tenantKey}/principals/users/invitations/{id}/resend` replaces a link, and the old one stops working. `DELETE /v1/tenants/{tenantKey}/principals/users/invitations/{id}` revokes it.
 
 You can also create the User yourself. The password is read from standard input, so it never enters the command line or your shell history:
 
@@ -6617,7 +6729,7 @@ Either way, the account holds exactly the grants you named, and each `--grant` n
 
 ## Recovery email and password reset
 
-A person with a password resets it on the sign-in page with **Reset your password**. With a mail relay, they enter their username and Wyrd emails a one-time code to the account's verified recovery email; the page answers every username the same, so it never says whether an account exists. Without a relay, or when the account has no verified recovery email, an administrator issues the code with `POST /v1/principals/users/{principal_id}/password-reset` and gives it to the person. A code works once, for fifteen minutes. Setting the new password signs the person out everywhere and ends their CLI sign-ins; API keys keep working.
+A person with a password resets it on the sign-in page with **Reset your password**. With a mail relay, they enter their username and Wyrd emails a one-time code to the account's verified recovery email; the page answers every username the same, so it never says whether an account exists. Without a relay, or when the account has no verified recovery email, an administrator finds the account with `wyrd principal list --kind user` and issues the code with `wyrd principal user password-reset <principal-id>` (or `POST /v1/tenants/{tenantKey}/principals/users/{principal_id}/password-reset`) and gives it to the person. A code works once, for fifteen minutes. Setting the new password signs the person out everywhere and ends their CLI sign-ins; API keys keep working.
 
 Each person verifies their own recovery email under **Settings**, then **Account**, then **Recovery email**. The section appears only when the deployment has a mail relay, needs a sign-in from the last five minutes, and never shows the current address. Wyrd emails a link to the new address; opening it in the same browser while signed in finishes the change, and the previous address is told. A verified recovery email is also what **Find my workspaces** uses to list the workspaces that address can sign in to; an unverified profile email is never used for either.
 
@@ -6639,7 +6751,7 @@ From then on, Wyrd emails each new or resent link separately to its recipient an
 
 | You see | Fix |
 | --- | --- |
-| The provider says the redirect URI is invalid | Register the exact `callback_url` from step 1. Call the API at the public address, not an internal one |
+| The provider says the redirect URI is invalid | Register the exact `callback_url` from step 1. If it names an internal address, set the server's `WYRD_PUBLIC_URL` to the public one and restart Wyrd |
 | `WYRD_AUTH_409_CONNECTION_NOT_TESTED` from activate | The test expired after 15 minutes, or you staged a new revision since. Rerun step 4 |
 | `WYRD_AUTH_409_CONNECTION_CONFLICT` | `expected_revision` is stale, or the recovery key is not an admin key of this tenant. Read the current revision with the step 1 call |
 | `WYRD_AUTH_403_RECENT_LOGIN_REQUIRED` when you enable or disable company sign-in | Sign in through your company again, return to **Settings**, and confirm again |
@@ -8024,7 +8136,7 @@ When to use each kind is in [Steps and checks](/wyrd/understand/how-verification
 
 - `extract` reads `pdf`, `text`, `markdown`, `csv`, `json`, `html`, `docx`, `xlsx`, and `pptx`, choosing the extractor by format.
 - `agent` is a path such as `./reader.yaml` or a CardRef. `inputs` maps each Prompt placeholder to a reference; a placeholder takes text, so a `media` slot goes through `extract` first. `workspace` maps paths under `/inputs/` to a reference such as `inputs.policy`, or to `{artifact: {card: {kind: Artifact, name, version}, path}}`, which mounts one file, a directory, or (without `path`) every file of an uploaded Artifact version, unchanged and pinned with the Verifier. Tools are in [Agent tools and authorization](/wyrd/reference/agent-tools-and-authorization/).
-- `extract` with `extractor: pull_request` takes no `from`. It runs only in an execution queued by a [Repository's](/wyrd/build-and-verify/declare/declare-a-repository/) `pull_request` Trigger, so a Verifier holding it is queued-only: verifying it directly is refused with `WYRD_VERIFICATION_422_INPUT_UNSUPPORTED` before any step runs. Its output is JSON with `format`, `pr` (number, title, body, `base`, `head`, `merge_base`), `review` (`mode`, `comparison_base`, `previous` execution, `fallback_reason`, and the whole pull request as `full_pr`), `changes` (the reviewed range), and `context` (related code with its `omissions`). `changes` and `review.full_pr` are each `{base, head, files}`; every entry in `files` is `{path, previous_path, status, before, after, hunks}`, with `status` one of `added`, `modified`, `deleted`, `renamed` or `type_changed`. `before` is `null` for an added file and `after` is `null` for a deleted one; otherwise a side is `{kind: text, blob, text}`, `{kind: binary, blob}`, `{kind: unavailable, blob, limit_bytes}` or `{kind: excluded, blob, reason}`. The first review, or one after a policy change or when the previous head was rewritten or is unavailable, is `full`, naming why in `fallback_reason` (`first_review`, `policy_changed`, `history_rewritten`, `history_unavailable`); later ones review only the commits since the last execution that extracted source. Pass it to an Agent through `inputs` or `workspace`, for example `workspace: {/inputs/pr.json: steps.pr.output}`. Wyrd never checks out the repository. A binary file, a file over 1 MiB, a symlink, a submodule and vendored or generated files are carried by blob id with `kind` `binary`, `unavailable` or `excluded` instead of text; a changed file GitHub cannot serve fails the step, and an empty change is never a pass. `changes.files` is empty when nothing changed since the previous review, so assert on it rather than on `changes`: `check: {kind: assert, path: steps.pr.output.changes.files, operator: is_non_empty}`. Read the output with `GET /v1/verification/executions/{id}/details`, or the MCP tool `verification.get_execution_details`.
+- `extract` with `extractor: pull_request` takes no `from`. It runs only in an execution queued by a [Repository's](/wyrd/build-and-verify/declare/declare-a-repository/) `pull_request` Trigger, so a Verifier holding it is queued-only: verifying it directly is refused with `WYRD_VERIFICATION_422_INPUT_UNSUPPORTED` before any step runs. Its output is JSON with `format`, `pr` (number, title, body, `base`, `head`, `merge_base`), `review` (`mode`, `comparison_base`, `previous` execution, `fallback_reason`, and the whole pull request as `full_pr`), `changes` (the reviewed range), and `context` (related code with its `omissions`). `changes` and `review.full_pr` are each `{base, head, files}`; every entry in `files` is `{path, previous_path, status, before, after, hunks}`, with `status` one of `added`, `modified`, `deleted`, `renamed` or `type_changed`. `before` is `null` for an added file and `after` is `null` for a deleted one; otherwise a side is `{kind: text, blob, text}`, `{kind: binary, blob}`, `{kind: unavailable, blob, limit_bytes}` or `{kind: excluded, blob, reason}`. The first review, or one after a policy change or when the previous head was rewritten or is unavailable, is `full`, naming why in `fallback_reason` (`first_review`, `policy_changed`, `history_rewritten`, `history_unavailable`); later ones review only the commits since the last execution that extracted source. Pass it to an Agent through `inputs` or `workspace`, for example `workspace: {/inputs/pr.json: steps.pr.output}`. Wyrd never checks out the repository. A binary file, a file over 1 MiB, a symlink, a submodule and vendored or generated files are carried by blob id with `kind` `binary`, `unavailable` or `excluded` instead of text; a changed file GitHub cannot serve fails the step, and an empty change is never a pass. `changes.files` is empty when nothing changed since the previous review, so assert on it rather than on `changes`: `check: {kind: assert, path: steps.pr.output.changes.files, operator: is_non_empty}`. Read the output with `GET /v1/tenants/{tenantKey}/verification/executions/{id}/details`, or the MCP tool `verification.get_execution_details`.
 - `approval` waits for a person, as in [Approve a pull request](/wyrd/build-and-verify/verify/approve-a-pull-request/). Each step, fanout item and repeat iteration it reaches is one occurrence with its own `approval_id`, listed in the execution's `approvals` with `step_id`, `item`, `iteration`, `message` and `status` (`pending`, `approved`, `rejected` or `expired`). Steps that do not depend on it keep running; the execution reports `waiting` while an occurrence is pending and continues under the same ID once it is decided. It has no deadline of its own: when the execution ends or times out, an undecided occurrence is `expired` with no actor. Deciding needs `verifier:approve` on the Verifier and read access to its subject. Completing the step proves nothing; require approval explicitly with `check: {kind: assert, path: steps.<id>.output.status, operator: equals, expected: approved}`, which a rejection fails. A Verifier with an approval step is queued-only: `verify` refuses it.
 - `code` calls the function `entrypoint` with `inputs` as keyword arguments. `source` is `{inline: "<python>"}` or `{artifact: {card, path?}}`, where `card` names an Artifact Card.
 
@@ -8663,7 +8775,7 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | `verification.list_publications` | `executions:read` on the execution's trusted parent | `{execution_id, limit?, cursor?}` → `{execution_id, items, next_cursor}` | Page publication names, kinds, and producers |
 | `verification.get_publication` | `executions:read` on the execution's trusted parent | `{execution_id, step_id, name, attempt, item_index?, iteration_index?}` → publication | Read one publication's JSON value or manifest |
 | `verification.download_publication` | `executions:read` on the execution's trusted parent | The `verification.get_publication` arguments plus `path` for a directory → `{plan, size_bytes, sha256}` | Plan one publication file's download |
-| `verification.evidence` | `verifier:run` | `{files: [{sha256, size_bytes}]}` → `{uploads: [{sha256, upload_id, plan}]}` | Plan uploads for files the tenant lacks; complete each with `POST /v1/cards/upload/{upload_id}/complete` |
+| `verification.evidence` | `verifier:run` | `{files: [{sha256, size_bytes}]}` → `{uploads: [{sha256, upload_id, plan}]}` | Plan uploads for files the tenant lacks; complete each with `POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/complete` |
 | `verification.publish_evidence` | `verifier:run` on each subscribed Verifier | `{repository: "owner/name", tags: {commit}, input, value}` → `{evidence_id, repository, tags, input, status, matched_subscriptions, recorded_at}` | Publish a deferred input for one commit; waiting executions resume; `status` is `accepted` or `replayed` |
 | `verification.execute` | `verifier:run` on exact Verifier | Verifier, subject, optional `run_id`, and named input declarations → `VerificationResult` | Verify now and store the result; no Operator dispatch |
 | `verification.enqueue` | `verifier:run` on exact Verifier | The `verification.execute` arguments plus optional `idempotency_key` → `{execution_id}` | Queue a verification; poll `verification.get_execution` |
@@ -9007,10 +9119,10 @@ Each resource that stores a secret offers three separate actions under its exist
 
 | Resource | Renew encryption | Replace | Revoke |
 | --- | --- | --- | --- |
-| Operator connection | `POST /v1/operator-connections/{connection_id}/renew-encryption`, `wyrd operator-connection renew-encryption` | Update with a new credential | Disable |
-| Gateway managed secret | `POST /v1/admin/gateway/provider-credentials/{name}/renew-encryption`, `wyrd gateway credential renew-encryption` | Put the credential again | Revoke |
-| Human OIDC connection | `POST /v1/identity/oidc/connections/{id}/renew-encryption` | Stage, test, and activate a candidate | Delete the connection |
-| Trusted issuer | `POST /v1/admin/trusted-issuers/renew-encryption?issuer=`, `wyrd auth trusted-issuer renew-encryption` | `PUT /v1/admin/trusted-issuers/client-secret?issuer=` with `{"client_secret": "..."}`, `wyrd auth trusted-issuer replace-secret`; workload bindings are kept | Delete the issuer |
+| Operator connection | `POST /v1/tenants/{tenantKey}/operator-connections/{connection_id}/renew-encryption`, `wyrd operator-connection renew-encryption` | Update with a new credential | Disable |
+| Gateway managed secret | `POST /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/renew-encryption`, `wyrd gateway credential renew-encryption` | Put the credential again | Revoke |
+| Human OIDC connection | `POST /v1/tenants/{tenantKey}/identity/oidc/connections/{id}/renew-encryption` | Stage, test, and activate a candidate | Delete the connection |
+| Trusted issuer | `POST /v1/tenants/{tenantKey}/admin/trusted-issuers/renew-encryption?issuer=`, `wyrd auth trusted-issuer renew-encryption` | `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret?issuer=` with `{"client_secret": "..."}`, `wyrd auth trusted-issuer replace-secret`; workload bindings are kept | Delete the issuer |
 | Platform OIDC connection | `POST /platform/oidc/connection/renew-encryption` | `PUT /platform/oidc/connection` | `DELETE /platform/oidc/connection` |
 
 `wyrd auth trusted-issuer replace-secret` reads the new secret from `--client-secret-file` or `WYRD_ISSUER_CLIENT_SECRET`, never from an argument.
@@ -9140,7 +9252,7 @@ The pieces, in the order a team sets them up:
 
 | Piece | Owner |
 | --- | --- |
-| RUM application: a name, a Service and its allowed environments | `PUT /v1/rum/applications/{name}` or `Rum.put_application` |
+| RUM application: a name, a Service and its allowed environments | `PUT /v1/tenants/{tenantKey}/rum/applications/{name}` or `Rum.put_application` |
 | Collector in the page | `initBrowserRum` from `wyrd-ai/browser` (`pnpm add wyrd-ai`) |
 | Relay: a same-origin route in the application's backend | `Rum.ingest` with a credential rooted at the application's Service |
 | Debug ids and private source maps from CI | `wyrd rum sourcemaps inject` and `wyrd rum sourcemaps upload` |
@@ -9191,7 +9303,7 @@ Drop reasons are `queue_full`, `oversize`, `filtered`, `filter_failed`, `rejecte
 
 ## Relay contract
 
-The relay posts the browser's JSON body unchanged to `POST /v1/rum/applications/{name}/batches` and returns the answer's status to the browser. Its credential must be rooted at the application's Service and hold `bifrost_record:write`. Wyrd takes the tenant, Service, environment and release check from that credential and the stored application, never from the batch. A retried batch, or an event already received in another batch, is stored once; the receipt counts `accepted` and `duplicates`. Apply the application's own session and abuse controls in the relay.
+The relay posts the browser's JSON body unchanged to `POST /v1/tenants/{tenantKey}/rum/applications/{name}/batches` and returns the answer's status to the browser. Its credential must be rooted at the application's Service and hold `bifrost_record:write`. Wyrd takes the tenant, Service, environment and release check from that credential and the stored application, never from the batch. A retried batch, or an event already received in another batch, is stored once; the receipt counts `accepted` and `duplicates`. Apply the application's own session and abuse controls in the relay.
 
 ## Source maps
 
@@ -9204,7 +9316,7 @@ An error resolves against an artifact with the matching debug id, or the same re
 
 ### Expiring source maps
 
-Wyrd sets no expiry on source maps. `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` removes one map, its index row and its usage. To expire maps by age, add a lifecycle rule to the `WYRD_STORAGE_URL` bucket. The rule must match only the tenant's RUM prefix, because the same tenant prefix also holds Cards and Bifrost tables. Each map is stored at `<data_tenant_id>/rum/<application_id>/<artifact_id>`.
+Wyrd sets no expiry on source maps. `DELETE /v1/tenants/{tenantKey}/rum/applications/{name}/sources/{artifact_id}` removes one map, its index row and its usage. To expire maps by age, add a lifecycle rule to the `WYRD_STORAGE_URL` bucket. The rule must match only the tenant's RUM prefix, because the same tenant prefix also holds Cards and Bifrost tables. Each map is stored at `<data_tenant_id>/rum/<application_id>/<artifact_id>`.
 
 | Store | Rule |
 | --- | --- |
@@ -9218,14 +9330,14 @@ Once a rule removes a map, its errors read with mapping `unavailable` and keep t
 
 | Route | Permission |
 | --- | --- |
-| `GET /v1/rum/applications` | `cards:read` on the Service family; lists only readable applications |
-| `GET`, `PUT`, `DELETE /v1/rum/applications/{name}` | `cards:read` or `cards:write` on the Service family |
-| `POST /v1/rum/applications/{name}/batches` | `bifrost_record:write`, rooted at the application's Service |
-| `POST /v1/rum/applications/{name}/sources` | `rum_source:write` |
-| `GET /v1/rum/applications/{name}/sources` | `rum_source:read` |
-| `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` | `rum_source:write` |
-| `GET /v1/rum/applications/{name}/sessions`, `/sessions/{session_id}`, `/errors`, `/errors/{event_id}`, `/performance` | `cards:read` on the Service family and `bifrost_query:read` |
-| `GET /v1/rum/explorer` | the same, per section: one application's view, an error group's occurrences, and an open session or error in one request |
+| `GET /v1/tenants/{tenantKey}/rum/applications` | `cards:read` on the Service family; lists only readable applications |
+| `GET`, `PUT`, `DELETE /v1/tenants/{tenantKey}/rum/applications/{name}` | `cards:read` or `cards:write` on the Service family |
+| `POST /v1/tenants/{tenantKey}/rum/applications/{name}/batches` | `bifrost_record:write`, rooted at the application's Service |
+| `POST /v1/tenants/{tenantKey}/rum/applications/{name}/sources` | `rum_source:write` |
+| `GET /v1/tenants/{tenantKey}/rum/applications/{name}/sources` | `rum_source:read` |
+| `DELETE /v1/tenants/{tenantKey}/rum/applications/{name}/sources/{artifact_id}` | `rum_source:write` |
+| `GET /v1/tenants/{tenantKey}/rum/applications/{name}/sessions`, `/sessions/{session_id}`, `/errors`, `/errors/{event_id}`, `/performance` | `cards:read` on the Service family and `bifrost_query:read` |
+| `GET /v1/tenants/{tenantKey}/rum/explorer` | the same, per section: one application's view, an error group's occurrences, and an open session or error in one request |
 
 Reads take `from` and `to` (ingestion time, `to` exclusive). Lists return 50 rows and a `next_cursor`; pass it back as `cursor` with the same application, window and filter to read the next 50, and a cursor from another read is refused with `WYRD_RUM_400_INVALID_REQUEST`. Sessions take `page` to keep only sessions that viewed that exact page, with all their events. Errors group by exact type and message, and their session counts are estimates. Performance reports each view's latest vital sample, ten slowest pages and requests, and the minimum and maximum sampling rate; a failed section is named in `problems` while the others still answer. An error's original frames appear only for a caller with `rum_source:read`; others see its mapping status alone. Events follow tenant table expiration, and source maps follow the bucket lifecycle rule above; RUM adds no default expiry.
 
@@ -9306,7 +9418,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_400_BAD_TOKEN_FORMAT` | 400 | Access token header malformed | Use `X-Wyrd-Access-Token: Bearer &lt;token&gt;` with a single Bearer credential. |
 | `WYRD_AUTH_400_DELEGATION_DEPTH_EXCEEDED` | 400 | Delegation chain exceeds maximum depth | Reduce the delegation chain; the caller's existing `act` chain plus the requested hop must be at most 5 layers. |
 | `WYRD_AUTH_400_DEVICE_AUTHORIZATION` | 400 | Device authorization did not issue a credential | Keep polling on `authorization_pending`, poll five seconds slower on `slow_down`, and start a new login on any other `details.error`. |
-| `WYRD_AUTH_400_HUMAN_CONNECTION_REQUIRED` | 400 | Human login uses the tenant OIDC connection | Trusted issuers and `[[trusted_issuers]]` accept only `principal_kind = workload`. Configure human sign-in through the tenant OIDC connection API: PUT /v1/identity/oidc/candidate, POST /v1/identity/oidc/candidate/test, then POST /v1/identity/oidc/candidate/activate. |
+| `WYRD_AUTH_400_HUMAN_CONNECTION_REQUIRED` | 400 | Human login uses the tenant OIDC connection | Trusted issuers and `[[trusted_issuers]]` accept only `principal_kind = workload`. Configure human sign-in through the tenant OIDC connection API: PUT /v1/tenants/`{tenantKey}`/identity/oidc/candidate, POST /v1/tenants/`{tenantKey}`/identity/oidc/candidate/test, then POST /v1/tenants/`{tenantKey}`/identity/oidc/candidate/activate. |
 | `WYRD_AUTH_400_INVALID_CARD_REF_VERSION` | 400 | Non-human principal CardRef.version must be an exact Pin | Re-issue the request with `card_ref.version` set to an exact `Pin`, for example `1.2.3`; version requirements are rejected for card-bound principals. |
 | `WYRD_AUTH_400_INVALID_NONCE` | 400 | Invalid OIDC nonce | Restart the login flow. The ID token nonce must match the server-stored login nonce. |
 | `WYRD_AUTH_400_INVALID_STATE` | 400 | Invalid OIDC state | Restart the login flow. The callback state is single-use and must match the server-stored login state. |
@@ -9337,8 +9449,8 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_404_ADMIN_NOT_FOUND` | 404 | Admin resource not found in tenant | Confirm the issuer URL (and subject for bindings) and that the resource exists in the current tenant. |
 | `WYRD_AUTH_404_PRINCIPAL_NOT_FOUND` | 404 | Requested principal not found in tenant | The principal named by the `subject_token` or `actor_token` no longer exists in the current tenant. Re-authenticate both parties and retry the exchange. |
 | `WYRD_AUTH_409_ADMIN_CONFLICT` | 409 | Admin resource already exists or is still referenced | A trusted issuer or workload binding with this key already exists, or the issuer still has live bindings. Use a distinct key, or delete the bindings first (or with --cascade). |
-| `WYRD_AUTH_409_CONNECTION_CONFLICT` | 409 | Tenant OIDC connection conflict | Re-read GET /v1/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`. |
-| `WYRD_AUTH_409_CONNECTION_NOT_TESTED` | 409 | Tenant OIDC candidate is not freshly tested | Run POST /v1/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test. |
+| `WYRD_AUTH_409_CONNECTION_CONFLICT` | 409 | Tenant OIDC connection conflict | Re-read GET /v1/tenants/`{tenantKey}`/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`. |
+| `WYRD_AUTH_409_CONNECTION_NOT_TESTED` | 409 | Tenant OIDC candidate is not freshly tested | Run POST /v1/tenants/`{tenantKey}`/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test. |
 | `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` | 409 | Tenant member limit reached | Delete a member, or raise the tenant's member_limit through the tenant or platform policy route, then retry. |
 | `WYRD_AUTH_409_WORKLOAD_BINDING_CONFLICT` | 409 | Workload family already has a runtime account | Each Service family has at most one family-restricted runtime account. Issue another credential on that account for rotation or concurrent releases, or first set the existing account's restriction to `unrestricted`. |
 | `WYRD_AUTH_413_CARD_SCOPE_TOO_LARGE` | 413 | Card scope too large | Reduce or split the selected root's declared Card graph so its transitive observation-target scope fits the token size limit, or select a root with a smaller graph. |
@@ -9450,9 +9562,9 @@ This page is generated from the error definitions in the Wyrd source.
 | --- | ---: | --- | --- |
 | `WYRD_GITHUB_400_INVALID_REQUEST` | 400 | Invalid GitHub request | Send the documented query parameters or JSON body; details.field names the rejected part. |
 | `WYRD_GITHUB_401_WEBHOOK_REFUSED` | 401 | GitHub webhook refused | Configure the GitHub App's webhook secret to equal the deployment's WYRD_GITHUB_WEBHOOK_SECRET. |
-| `WYRD_GITHUB_403_CONNECTION_REFUSED` | 403 | GitHub connection refused | Begin a new connection with POST /v1/integrations/github/connect and finish it in a browser signed in to Wyrd as the same principal, authorizing a GitHub account that can access the installation; details.reason names the refused check. |
+| `WYRD_GITHUB_403_CONNECTION_REFUSED` | 403 | GitHub connection refused | Begin a new connection with POST /v1/tenants/`{tenantKey}`/integrations/github/connect and finish it in a browser signed in to Wyrd as the same principal, authorizing a GitHub account that can access the installation; details.reason names the refused check. |
 | `WYRD_GITHUB_403_REPOSITORY_INACCESSIBLE` | 403 | GitHub repository not accessible | Select the repository in the tenant's GitHub installation and reconnect, or restore the installation; Wyrd uses a repository only while the installation can reach it and the tenant selected it. |
-| `WYRD_GITHUB_404_NOT_CONNECTED` | 404 | GitHub not connected | Connect the tenant with POST /v1/integrations/github/connect and complete the GitHub installation and authorization in a signed-in browser. |
+| `WYRD_GITHUB_404_NOT_CONNECTED` | 404 | GitHub not connected | Connect the tenant with POST /v1/tenants/`{tenantKey}`/integrations/github/connect and complete the GitHub installation and authorization in a signed-in browser. |
 | `WYRD_GITHUB_409_CONNECTION_CONFLICT` | 409 | GitHub connection conflict | An installation belongs to at most one tenant and a tenant to one installation: disconnect the existing association first, or begin a new connection when details.reason is connection_changed. |
 | `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE` | 409 | Pull request not reviewable | Request a review only for an open, ready pull request of a repository whose selected Repository declares pull_request bindings; details.reason is not_found, closed, draft or no_bindings, and no work was accepted. |
 | `WYRD_GITHUB_503_NOT_CONFIGURED` | 503 | GitHub integration not configured | Ask the deployment operator to configure the GitHub App (WYRD_GITHUB_* settings) and restart the server; every other Wyrd operation is unaffected. |
@@ -9488,7 +9600,7 @@ This page is generated from the error definitions in the Wyrd source.
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_OPERATOR_400_INVALID_CONNECTION` | 400 | Invalid Operator connection | Send the provider-tagged shape matching the connection's provider with a non-empty secret and a normalized https origin. |
-| `WYRD_OPERATOR_404_CONNECTION_NOT_FOUND` | 404 | Operator connection not found | List GET /v1/operator-connections in the same tenant and retry with one of those connection IDs. |
+| `WYRD_OPERATOR_404_CONNECTION_NOT_FOUND` | 404 | Operator connection not found | List GET /v1/tenants/`{tenantKey}`/operator-connections in the same tenant and retry with one of those connection IDs. |
 | `WYRD_OPERATOR_409_CONNECTION_CONFLICT` | 409 | Operator connection conflict | For a create, choose another name or PATCH the existing connection to rotate its secret; for a concurrent update, read the connection again and retry. |
 | `WYRD_OPERATOR_503_KEY_UNAVAILABLE` | 503 | Operator connection key unavailable | Configure [kms] (WYRD_KMS_*) and restore its wrapping backend so it can serve the active and retained keys, then retry. |
 
@@ -9692,7 +9804,7 @@ This page is generated from the error definitions in the Wyrd source.
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_STORAGE_400_ARTIFACT_TOO_LARGE` | 400 | Artifact size exceeds backend capacity | Split the artifact into multiple cards or use a backend with higher per-object limits. |
-| `WYRD_STORAGE_400_INVALID_UPLOAD_ID` | 400 | Upload id not recognised | Use the upload_id returned by POST /v1/cards/upload/init. |
+| `WYRD_STORAGE_400_INVALID_UPLOAD_ID` | 400 | Upload id not recognised | Use the upload_id returned by POST /v1/tenants/`{tenantKey}`/cards/upload/init. |
 | `WYRD_STORAGE_400_INVALID_URI` | 400 | Source URI failed to parse | Pass an absolute URI with a scheme and authority recognised by the configured backend. |
 | `WYRD_STORAGE_400_SHA256_INVALID` | 400 | Invalid SHA-256 in upload init | Recompute SHA-256 of the artifact and base64-encode the 32-byte digest. |
 | `WYRD_STORAGE_400_SHA256_MISMATCH` | 400 | Stored object SHA-256 does not match expected_sha256 | Recompute the SHA-256 of the artifact bytes and retry. |
@@ -9702,7 +9814,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_STORAGE_400_TENANT_PREFIX_INVALID` | 400 | Source URI tenant prefix is not a UUIDv7 | Object URIs must start with the caller's data_tenant_id. |
 | `WYRD_STORAGE_403_UPLOAD_FOREIGN_TENANT` | 403 | Upload belongs to a different tenant | Authenticate with a token whose data_tenant_id matches the upload's tenant prefix. |
 | `WYRD_STORAGE_404_OBJECT_NOT_FOUND` | 404 | Object not found in backend | Verify card_uid and relative_path; re-upload if the object was deleted. |
-| `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` | 404 | Upload id not found | Use the upload_id returned by POST /v1/cards/upload/init. |
+| `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` | 404 | Upload id not found | Use the upload_id returned by POST /v1/tenants/`{tenantKey}`/cards/upload/init. |
 | `WYRD_STORAGE_409_ENCRYPTION_MISSING` | 409 | Server-side encryption verification failed | Configure backend server-side encryption and retry. |
 | `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` | 409 | Card files are deleted with their Card | Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id. |
 | `WYRD_STORAGE_409_UPLOAD_NOT_PENDING` | 409 | Cannot complete or abort a terminal upload | Inspect upload status; only pending uploads can be completed or aborted. |
@@ -9751,7 +9863,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE` | 400 | Unsupported Bifrost type | Use a supported Bifrost column type; store open data in a Variant field. |
 | `WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM` | 400 | Expiration horizon below minimum | Send a horizon at least as long as the minimum reported for this table. |
 | `WYRD_VALA_400_EXPIRATION_HORIZON_INVALID` | 400 | Expiration horizon out of range | Send an amount from 1 to 36500 days or 1 to 1200 months. |
-| `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED` | 400 | Table does not support expiration | List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy. |
+| `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED` | 400 | Table does not support expiration | List expirable tables with GET /v1/tenants/`{tenantKey}`/bifrost/expiration; this table is retained and accepts no policy. |
 | `WYRD_VALA_400_FILTER_INVALID` | 400 | Query filter invalid | Correct the filter value; see the error detail for the offending field. |
 | `WYRD_VALA_400_INGEST_PROTO` | 400 | Invalid ingest request | Fix the ingest request fields and retry with a valid Wyrd ingest payload. |
 | `WYRD_VALA_400_OTLP_REQUEST_MALFORMED` | 400 | OTLP request body malformed | The OTLP request body could not be decoded. Verify the Content-Type matches the encoding (application/x-protobuf or application/json) and that the payload is a valid OTLP ExportRequest. |
@@ -9834,9 +9946,9 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VERIFICATION_400_INVALID_WINDOW` | 400 | Invalid Drift window | Send a UTC half-open drift_window with start before end spanning at most 31 days. |
 | `WYRD_VERIFICATION_404_APPROVAL_NOT_FOUND` | 404 | Verification approval not found | Read the execution and decide an approval_id listed in its approvals. |
 | `WYRD_VERIFICATION_404_BINDING_NOT_FOUND` | 404 | Verification binding not found | Read the owner Card's card.status.verification.binding_ids and retry with one of those binding IDs. |
-| `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND` | 404 | Verification execution not found | Use the execution_id returned by POST /v1/verification/enqueue in the same tenant; a just-accepted execution may take a moment to become visible. |
+| `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND` | 404 | Verification execution not found | Use the execution_id returned by POST /v1/tenants/`{tenantKey}`/verification/enqueue in the same tenant; a just-accepted execution may take a moment to become visible. |
 | `WYRD_VERIFICATION_404_FINDING_NOT_FOUND` | 404 | Verification finding not found | Read the execution's details: feedback targets a finding of its one valid retained report, by that report's producer step, fanout item and finding ID. |
-| `WYRD_VERIFICATION_404_PUBLICATION_NOT_FOUND` | 404 | Verification publication not found | List GET /v1/verification/executions/`{execution_id}`/publications and select a listed name with its exact producer attempt, item_index, and iteration_index. |
+| `WYRD_VERIFICATION_404_PUBLICATION_NOT_FOUND` | 404 | Verification publication not found | List GET /v1/tenants/`{tenantKey}`/verification/executions/`{execution_id}`/publications and select a listed name with its exact producer attempt, item_index, and iteration_index. |
 | `WYRD_VERIFICATION_404_TARGET_NOT_FOUND` | 404 | Verification target not found | Use an active Verifier Card UID and an active subject Card UID declared in the caller's tenant. |
 | `WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING` | 409 | Verification approval not pending | An accepted decision is final and an ended execution takes none: read the execution for the occurrence's status, and decide a pending occurrence of a current execution instead. |
 | `WYRD_VERIFICATION_409_BASELINE_LEGACY` | 409 | Verification baseline legacy | Register a new Verifier version so its baseline is refitted under the current format. |

@@ -13,14 +13,14 @@ use std::sync::Arc;
 
 use arrow::array::Int64Array;
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::oracle::Oracle;
+use bifrost_oracle::oracle::QueryIpcDecoder;
+use bifrost_oracle::oracle::analytical::AnalyticalLiveInspection;
 use futures_util::StreamExt as _;
-use vala_bifrost_redux::oracle::Oracle;
-use vala_bifrost_redux::oracle::QueryIpcDecoder;
-use vala_bifrost_redux::oracle::analytical::AnalyticalLiveInspection;
 use wyrd_client::Bifrost;
 use wyrd_client::WyrdClient;
 use wyrd_client::bifrost::{BifrostClientError, QueryResultStream};
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass};

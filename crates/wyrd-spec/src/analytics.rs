@@ -1402,7 +1402,20 @@ pub struct ExecuteDashboardRequest {
     pub variable_text: BTreeMap<String, String>,
 }
 
-/// Execute one unsaved dashboard definition's panels.
+/// Named built-in dashboard presets executed by Rust without sending raw SQL
+/// from the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardPreset {
+    /// Home's two starter charts: operation counts across all named Services
+    /// and selected verification completions by verdict across the authorized
+    /// population.
+    HomeStarters,
+}
+
+/// Execute one unsaved dashboard definition's panels, or one named Rust-owned
+/// built-in [`DashboardPreset`].
 ///
 /// The definition is validated and run, never stored, as a page runs its
 /// built-in or Card-declared charts in one request.
@@ -1411,7 +1424,13 @@ pub struct ExecuteDashboardRequest {
 #[serde(deny_unknown_fields)]
 pub struct ExecuteDashboardDefinitionRequest {
     /// The dashboard run; its saved panel pins are read-checked for the caller.
-    pub definition: DashboardDefinition,
+    /// Required unless `preset` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<DashboardDefinition>,
+    /// Named Rust-owned built-in preset to execute instead of an authored
+    /// `definition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<DashboardPreset>,
     /// Further definitions run in the same execution, each validated like
     /// `definition`; their panels follow its panels in the response, so panel
     /// ids must be unique across all of them. At most

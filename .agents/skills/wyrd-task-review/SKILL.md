@@ -1,14 +1,13 @@
 ---
 name: wyrd-task-review
-description: Independently review Wyrd acceptance tests before production edits or verify a completed task candidate and prepare remediation.
+description: Check proposed Wyrd tasks for readiness or independently verify a completed task candidate and prepare remediation.
 ---
 
 # Wyrd Task Review
 
-Use **acceptance mode** for proposed tests before production edits and
-**candidate mode** for implemented tasks and fixes. Identify the mode and
-covered scope in the verdict. The maintainer initiates review. Return the
-verdict to the caller without launching implementation or another review.
+The maintainer initiates review directly or through an authorized sequence. For proposed tasks use readiness review
+only. For implemented tasks and fixes use candidate review. Return the
+verdict without launching implementation or another review.
 
 The approved spec defines behavior. Tasks define scenarios, implementation
 records evidence, and review independently verifies all three against source.
@@ -16,7 +15,30 @@ A task can omit required behavior or prescribe invalid mechanics. Neither its
 wording, passing tests, nor a finding creates new product authority. This is an
 acceptance audit, not an opportunity to improve, redesign, or refactor.
 
-## Establish the subject
+## Readiness review
+
+Use one independent reader for the requested tasks together. Read the approved
+spec, proposed tasks, applicable authority and
+[workflow](../../../changes/spec-driven-development.md#review-and-remediation).
+Check actual owners, consumers and available harnesses where needed. Confirm
+that each task can finish with existing inputs or named predecessor outputs,
+that the order works, and that no material decision is left to the implementer.
+Check the [task boundary](../../../changes/spec-driven-development.md#task-contract).
+Flag combined independent owners, a rollout before its first working path
+has been reviewed, or checks broader than the actual risk and required gates.
+Check planned observations against the spec. Identify any plausible shortcut
+that would satisfy the wording while violating the approved behavior.
+
+Return a concise verdict with task references and the smallest necessary
+corrections. Use `READY` for executable plans, `REVISE_TASKS` for missing cases,
+unclear checks or dependency errors, `SPEC_REVISION_REQUIRED` for material
+contract decisions and `BLOCKED` for unavailable inputs needed for review.
+A named predecessor output suffices for planning. Verify it exists before
+implementing the dependent task.
+Do not require test files, runs, checksums, candidate reports or remediation
+tasks. Stop here. The remaining instructions apply only to implemented work.
+
+## Candidate review
 
 Require every touched repository root (including sibling fork repositories in
 multi-repo candidates), unambiguous base and candidate identities (committed
@@ -38,109 +60,37 @@ instructions when tracing source. Build a compact navigation map of owners,
 changed symbols, callers, consumers, and tests; it is a starting point, not a
 coverage claim or a conclusion.
 
-Create a new `changes/active/<slug>/review/<review-name>/` directory without
-overwriting prior attempts. It holds reports and remediation tasks only; never
-store diffs, patches, or source archives there. Record each repository's commit
-identities (or `HEAD` + working-tree diff checksum for uncommitted candidates);
-reviewers read `git diff <base>...<candidate>` (or `git diff HEAD` plus
-untracked files) directly in each touched repo. For remediation use
-`git diff <prior-candidate> <candidate>`, with the cumulative range available.
-If rebasing changed ancestry, establish patch correspondence before carrying
-forward evidence and inspect differences that affect behavior.
+Prefer Git ranges. Read `git diff <base>...<candidate>` and, for a repair,
+`git diff <prior-candidate> <candidate>`. For working trees include untracked
+content. Keep cumulative context available and establish patch correspondence
+after rebases. One reproducible candidate reference per repo is enough.
+Use [current review entries](../../../changes/spec-driven-development.md#change-artifact-lifecycle).
 
 ## Delegate independent review
 
-The calling agent orchestrates; it does not act as a reviewer or validate its
-own findings. Use fresh, separate subagents for discovery and validation;
-simulating roles in one context is not independent review.
+Use fresh reviewers independent of implementation. The caller coordinates
+and never validates its own work. Supply the immutable subject, assigned
+obligations, relevant authority and evidence without suggesting a verdict.
 
-- **First review:** one primary `behavior-rev` reviews assigned requirements,
-  coverage, implementation, assertions, repository rules, maintainability, and
-  relevant failure/recovery paths. It writes `task-review-behavior.md`.
-- **Specialists:** add a reviewer for each materially affected boundary that
-  needs separate expertise. Use `invariant-rev` for complex shared state or
-  lifecycle behavior, `repo-rev` for broad cross-tier rule coverage,
-  `maintainer-rev` for substantial owner or abstraction changes, `system-rev`
-  for material failure propagation or recovery, and `domain-rev` for sensitive
-  security, tenancy, concurrency, or persistent-data boundaries. Scope each to
-  a concrete boundary and give it an exact report path.
-- **Validation:** one fresh `ponytail-rev` independently checks requirement
-  coverage, proof strength, specialist applicability, and every proposed
-  finding, even when discovery found nothing. It writes
-  `findings-validation.md`. No reviewer validates its own new finding.
-- **Remediation:** default to one fresh `ponytail-rev` checking prior finding
-  closure, changed code, and affected paths using prior validated evidence.
-  Add discovery or specialists only for material changes or unresolved gaps.
-  Any new finding needs separate focused source validation before retention.
+- First review uses one primary reviewer and one independent validator. The
+  primary traces behavior, architecture and proof. The validator independently
+  checks coverage and proposed findings even when none were raised.
+- A narrow repair uses one fresh validator. Check closures, the latest diff
+  and affected seams. Do not launch another discovery or specialist sweep.
+  If the validator finds a new blocker, obtain one focused independent source
+  check before retaining it. Never self-confirm a new finding.
+- Use the relevant expertise in those roles. Reserve broader specialist audits
+  for integrated review. If necessary expertise or independent confirmation
+  is unavailable, return `BLOCKED` with the specific gap.
 
-Record boundary assignments and specialist selection or omission reasons once
-in the verdict. Assess affected contracts, producers, consumers, and unchanged
-dependencies, not just diff paths. The primary reviewer retains coverage of
-rules and boundaries not assigned to specialists. Missing required expertise
-or coverage blocks acceptance; do not add a reviewer merely for another vote.
-
-Give discovery reviewers the immutable subject, approved spec, original task,
-assigned scope, relevant authority, navigation map, verification evidence, and
-any implementer-supplied supporting artifacts (treated as claims/data to verify
-against source, never as authoritative conclusions), without other
-reviewers' conclusions or an intended verdict. The validator also receives
-selected reports, supporting artifacts, and prior closure evidence. All can inspect cumulative source.
-Use one focused follow-up only for a material conflict, unresolved path, or
-untraced common cause; a unique finding alone needs no extra discovery pass.
-A missing selected reviewer or report returns `BLOCKED`.
-
-## Acceptance mode
-
-Review the immutable test-only candidate and baseline, including reused
-tests. Apply the independent discovery and validation roles above to the
-proof. Exclude the test author and production implementor from judging it.
-Use steps 1, 2 and 4 below to judge the proof, with the deferred exception
-below. Keep the same reports and matrix. A passing acceptance row means
-the test is fit to judge the promise. It does not assert production success.
-
-- Compare the starting source with the proposed tests, including inline
-  edits and untracked files. Reject production changes bundled into test
-  authoring. On a dirty base, a diff against HEAD alone cannot establish
-  this. For late review of work already implemented, use the shared
-  [recovery rules](../../../changes/spec-driven-development.md#tdd-execution)
-  and record the actual sequence.
-
-- Trace the actual test trigger through production ingress, planner, worker
-  or lifecycle, dependencies and consumer. Identify what would pass if the
-  owner were bypassed. Check each new or changed adapter, fixture, comparator
-  and probe semantically. Reject substitute loops, hardcoded outputs and
-  uncontrolled shared mutable test state. Import restrictions cannot prove
-  that production ran.
-- Follow each measurement from the real producer through collection and
-  comparison. Confirm scope, positive execution, independent bounds and
-  rejection of absent samples, skipped selectors and incomplete runs.
-- Run the focused selection where executable. Verify the expected cases and
-  the precise behavioral failure or existing guarantee. Inspect or reproduce
-  a demonstrated control per distinct probe and material bypass risk.
-  Only for a wholly new capability with no executable entry point, assess
-  the exact test source, destination, intended selector, assertions and
-  control strategy in place of runtime proof. Pin its identity. Record the
-  deferral and require execution and a demonstrated control at candidate review.
-- Check material decisions, superseded expectations and remaining coverage.
-  Reuse verified shared harness evidence only for equivalent inputs and use.
-
-Write `verdict.md` with the spec revision, covered scenarios, pinned base and
-test identity, assertion and control evidence, deferrals, reviewer assignments
-and limitations. Apply [acceptance integrity](../../../changes/spec-driven-development.md#acceptance-integrity).
-Return one of the following and stop before the candidate verdict procedure.
-
-- `ACCEPTANCE_READY` releases only the verified scope for production edits.
-- `ACCEPTANCE_FIX_REQUIRED` identifies the precise inadequate proof, plausible
-  shortcut and required correction for the acceptance author to resubmit.
-- `SPEC_REVISION_REQUIRED` identifies an unresolved material contract decision.
-- `BLOCKED` identifies missing access, subject or independent validation.
+Return findings to the caller for one consolidated verdict. Do not require
+separate reviewer files. For combined review, coordinate with
+`$wyrd-change-review` so the same independent pair covers both scopes once.
 
 ## Shared review procedure
 
-Every reviewer applies this procedure within its assigned scope; specialists
-report coverage and findings for their boundary without repeating the complete
-acceptance matrix. The validator reconciles the primary report and specialist
-evidence into the final verdict record.
+Apply these checks to the assigned scope. In a repair, retain unaffected
+conclusions and focus on evidence invalidated by the change.
 
 1. **Establish requirements.** Read the assigned approved requirements and
    relevant authority independently of the task scenarios. Identify what changes
@@ -160,21 +110,36 @@ evidence into the final verdict record.
 3. **Check implementation.** Trace caller-to-result behavior and state from
    producer to every active consumer across all touched repositories, including
    sibling callers, all live reader paths (legacy and current, local and
-   distributed), writers, and failure paths. Verify contracted mechanism
-   fidelity (flag silent substitutions of simpler workarounds) and live
-   production wiring (flag new caches, fast paths, or flags that are dead,
-   test-only, or behind tautological guards). Try to falsify the promise
-   through a realistic supported scenario. Check affected repository rules,
-   generated projections, rustdoc, and shipped language surfaces; one surface
-   cannot stand in for another.
+   distributed), writers, and failure paths. In the initial review, include an
+   **ownership and transition assessment** for each affected durable identity
+   or asynchronous workflow: its authoritative owner, valid
+   states, prohibited transitions, and affected consumers, reviewing sibling
+   transitions together (for example revision changes, history, pinned/latest
+   saves, and pending/failed edits, or recorded cutoffs, result identities, and
+   pagination) rather than as isolated checklist items. Verify contracted
+   mechanism fidelity (flag silent substitutions of simpler workarounds) and
+   live production wiring (flag new caches, fast paths, or flags that are dead,
+   test-only, or behind tautological guards). Flag split mutable identities,
+   component-local patch chains (refs, flags, `Set`/`Map` workarounds papering
+   over broken ownership), and task/remediation IDs cited in production code.
+   Try to falsify the promise through a realistic supported scenario. Check
+   affected repository rules, generated projections, rustdoc, and shipped
+   language surfaces; one surface cannot stand in for another.
 4. **Check evidence.** Compare the planned case with the actual assertion or
    observation location, exact command where applicable, result, and tested
-   revision. Trace the real entry point or delivered artifact. Confirm fixtures
-   cross the required dependency boundary and downstream consumers use
+   revision. Every claimed closure must supply **falsifiable proof**: the exact
+   production failure prevented, the real triggering action, the independently
+   expected result, and the assertion that fails if that regression is
+   reintroduced. Trace the real entry point or delivered artifact. Confirm
+   fixtures cross the required dependency boundary and downstream consumers use
    predecessor outputs. Require executable proof for runtime behavior at the
-   assigned tier. Verify structural properties, documentation claims, and
-   generated projections at the artifact or surface where each is observable.
-   Accept substitute proof only after checking that it preserves the required
+   assigned tier. Browser journeys must establish which
+   lifecycle event actually occurred (do not accept request cancellation as
+   proof of successful late-response handling, nor fabricated continuation
+   state, proxy triggers, self-derived expected values, or weakened probes).
+   Verify structural properties, documentation claims, and generated
+   projections at the artifact or surface where each is observable. Accept
+   substitute proof only after checking that it preserves the required
    boundaries and assertions under
    [equivalent verification](../../../changes/implementation-execution.md#equivalent-verification).
    Leave cases with missing, stale, or inadequate proof open in the verdict.
@@ -186,15 +151,13 @@ evidence into the final verdict record.
    override approved Wyrd behavior. Check each proposed correction against
    adjacent lifecycle, ownership, security, durability, and availability rules.
 
-In candidate mode require applicable `ACCEPTANCE_READY` verdicts. For work
-completed before the workflow changed, apply the shared
-[transition rule](../../../changes/spec-driven-development.md#executable-acceptance).
-Compare accepted tests and support with the delivered
-candidate, including inline changes and selectors. Require renewed independent
-review for altered proof. Confirm deferred cases now run and detect the
-intended failure. Recheck actual selected cases and positive execution.
-Invalidate affected results after changes to relevant inputs. Check earlier
-journeys, structural checks and any authorized comparisons independently.
+Inspect tests, helpers, selectors and measurement sources alongside production
+changes. Compare with the baseline for lost assertions or bypassed callers.
+Verify that actual cases ran. For a bound, check both the useful result and
+that the probe observes the intended operation. Reject comparisons that derive
+expected values from the implementation under test. For independently supplied
+examples, check that their expected results and coverage were preserved.
+Recheck affected results when fixtures, configuration or dependencies change.
 For hot paths list every added or moved PostgreSQL, Scribe, object storage
 or Vault wait and cite its sanctioned basis. Flag unsanctioned waits.
 
@@ -210,21 +173,20 @@ and the fix must sit at the shared owner. Check diagnostic requirements from
 `wyrd-implement` for unexpected failures; an expected TDD RED is not such a
 failure. A required diagnostician diagnoses causes, not acceptance.
 
-Record behavioral verification, TDD compliance and prior acceptance review
-history separately. RED evidence
-must show the expected missing behavior before production changes; compilation
-or setup errors do not establish RED. Later mutation checks may strengthen
-assertions but cannot establish test-first history. Preserve TDD violations in
-the verdict; never require historical RED or production churn to repair them.
+Check any reported pre-fix failure against the intended behavior. Setup
+or compilation errors cannot prove a regression. Judge the delivered proof
+without requiring reconstruction of test-first history.
 
 ## Coverage and findings
 
-Use one review matrix as a verdict record with existing requirement and
-scenario references, implementation locations, assertions/execution evidence,
-and `PASS | FAIL | UNRESOLVED`. It does not define or rewrite requirements.
-Reuse prior source-backed rows where valid; do not duplicate the task's
-scenario text or create another obligations ledger. Older task records remain
-usable evidence, not new authority.
+Reference the task's existing acceptance entries. Check assigned obligations
+and cite gaps, carried proof and material exceptions. Reserve full matrix
+reconciliation for final change review. Inspect actual results first and use
+[verification scope](../../../TESTING.md#which-lane-do-i-run) for reruns.
+Challenge redundant tests and unnecessary lanes. Require new coverage only
+for a concrete missed regression or a mandatory boundary. Distinguish a
+blind measurement probe from optional extra hardening. Optional observations
+never enter the remediation queue or prevent PASS.
 
 Distinguish:
 
@@ -250,94 +212,47 @@ rarity or correction cost. Omit optional improvements, speculative hardening,
 subjective style, and unrelated debt. Stop when credible coverage and material
 findings are resolved; no finding quota or exhaustive input search is required.
 
-The validator traces each proposed finding against source and affected callers,
-checks the requirement reference and proof, and returns `CONFIRMED`, `REVISED`,
-or `REJECTED` with reasons. Consolidate shared causes and reject speculative
-corrections. For `DRIFT`, identify unnecessary machinery and the deletion or
-existing owner that preserves required behavior. Challenge correction burden
-without using cost to waive a required promise. Agreement is corroboration,
-not proof; a unique finding can still be valid.
-
-The validator checks coverage even when the finding set is empty, including
-whether omitted specialists or carried-forward evidence leave a gap. Obtain
-missing specialist evidence before a verdict. A blocker newly discovered by
-the validator needs another independent focused source check. Missing source,
-unresolved authority, incomplete coverage, or unavailable independent
-validation blocks acceptance.
-
-Retained findings receive stable `FIND-<task>-<n>` IDs. Preserve them across
-rounds, assigning new numbers only to new findings; never relabel human scope
-additions as independently discovered defects. Record each retained finding
-once in `findings-validation.md`; the verdict references it. Rejected proposals
-create no remediation work and are not retained as optional advice.
+The validator checks proposed findings against source and affected callers.
+Reject speculation and consolidate shared causes. Keep stable `FIND-<task>-<n>`
+IDs across repairs. Report only confirmed blockers and material limitations.
+Check each new blocker independently against source. Keep optional advice
+out of the required work.
 
 ## Remediation review
 
-Retain the original task, approved spec, prior verdict and candidates,
-remediation task, and cumulative candidate as context. Check prior finding
-closure and the latest diff's affected callers, consumers, invariants, and
-tests. Carry forward unchanged acceptance evidence only when dependencies,
-authority, and proof remain valid. Reopen an unchanged area for a specific
-new material defect or affected behavior, recording why; inspect missing
-prior evidence narrowly rather than restarting discovery across the task.
+Apply the [shared remediation limit](../../../changes/spec-driven-development.md#review-and-remediation).
+Check for lost assertions and invalidated inputs. Inspect all affected sibling
+transitions and consumers, including those outside the diff. Reopen unchanged
+work only with a concrete reason. On the second unsuccessful repair, stop
+and obtain the independent cause assessment. Examine why the design allowed
+recurrence and whether a correction at the existing owner can replace local
+workarounds. No third assignment without a maintainer decision.
 
-After two unsuccessful remediation rounds, distinguish incomplete fixes,
-fix-induced regressions, missed original defects, and expanding expectations.
-Consolidate common causes and identify the next bounded scope. This is a
-convergence assessment, not an automatic PASS, round limit, or approval gate.
+## Verdict and remediation assignment
 
-## Verdict and remediation task
+Return one verdict for the caller to record in the task's section of
+`changes/active/<slug>/review.md`. For standalone task review, write that
+entry after inspecting the pinned candidate. Record the reviewed range, spec revision, round, verdict,
+evidence references, limitations and remaining findings. Preserve explicit
+existing packet locations when required. In combined review return this
+information in the final payload and leave the target untouched.
 
-Write `verdict.md` with immutable identities, review scope, authority references,
-reviewer/boundary assignments, reconciled coverage matrix, validated finding
-references, verification limits, prior closure, and any convergence assessment.
-Report behavioral verification, TDD compliance and any missed or late
-acceptance review separately. Return:
+- `PASS` requires credible proof of all assigned obligations, independent
+  coverage and no unresolved blocker.
+- `FIX_REQUIRED` covers validated defects, proof gaps and mandatory gate
+  violations within agreed scope and the repair limit.
+- `SPEC_REVISION_REQUIRED` identifies a material ambiguity or boundary change.
+- `BLOCKED` identifies a missing subject, authority, access, independent review,
+  contradictory task mechanics or exhausted repair allowance. Distinguish
+  inaccessible evidence from available but inadequate proof.
 
-- `PASS`: every assigned requirement and applicable invariant has credible
-  implementation and proof, non-goals remain excluded, required independent
-  coverage is complete, and no validated blocking finding remains. Preserve any
-  recorded TDD violation; behavioral acceptance does not erase process history.
-- `FIX_REQUIRED`: validated implementation defects, evidence gaps, or mandatory
-  gate violations remain within settled approved behavior.
-- `SPEC_REVISION_REQUIRED`: approved behavior needs clarification or correction
-  requires changing a material contract or boundary.
-- `BLOCKED`: the subject, governing authority, required review, or necessary
-  external access cannot be obtained, or contradictory task mechanics prevent
-  acceptance under an otherwise settled spec. Name the precise missing input
-  or task correction. Available but inadequate proof is an evidence gap.
+For `FIX_REQUIRED`, group confirmed gaps by owner in that entry. Reference the
+task, finding IDs, source locations, authority, scenario, consequence and
+evidence once. Give the affected callers and smallest observable closure
+condition. For execution-only gaps name the missing run and expected result.
+The entry is the assignment for `$wyrd-implement`.
 
-For `FIX_REQUIRED`, write one cohesive `<task-id>-R<n>-<name>.md` in the review
-directory containing:
-
-- spec revision, original task, reviewed identities, and stable finding IDs;
-- each diagnosed gap, its requirement, concrete behavioral scenario and evidence;
-- the smallest correction boundary, existing owner/mechanism to reuse, affected
-  consumers, preserved behavior, and non-goals; and
-- observable closure scenarios mapped to findings and existing requirements,
-  with exact test locations, assertions, selectors, expected failure and
-  passing observations, plus affected checks. For execution-only gaps name
-  the missing run and expected evidence.
-
-An implementation defect needs a correction at its owner. An evidence gap may
-need only a test or valid execution evidence; do not demand production changes
-without a code defect. Settle shared root cause, sibling callers, material signatures, state
-ownership, invariant ordering and error propagation for the correction.
-Leave equivalent helpers and decomposition open. Clarify ambiguous contracts
-before prescribing remediation. Never add product requirements through findings.
-
-Reuse accepted tests when sufficient. If new proof is needed, finish the
-immutable verdict first. As a separate acceptance-authoring step, write the
-regression tests against a distinct test-only candidate based on the reviewed
-source, following [executable acceptance](../../../changes/spec-driven-development.md#executable-acceptance).
-Never edit the reviewed tree or store patches in reports. If separate work
-is unavailable, return the exact proof specification to `$wyrd-plan` through
-the caller. Require fresh independent acceptance review of new or changed
-proof before implementation. No reviewer judges their own tests.
-
-Use focused journey tests where required, not full journey suites or broad
-aggregates; those run on the integrated candidate at change review. Include
-bounded mandatory documentation corrections without creating style-only rounds.
-Return the verdict, verdict path, remediation path if present, finding IDs,
-and material clarification or verification limits. `PASS` is the task's
-completion gate. Review does not implement, merge, push, or deploy.
+Keep the reviewed candidate immutable. Reuse a test that already exposes the
+regression. Add or extend proof only for an uncovered gap. Review the correction
+and evidence together. Return the verdict, task and entry references, open IDs
+and material limits. Review never implements, merges, pushes or deploys.

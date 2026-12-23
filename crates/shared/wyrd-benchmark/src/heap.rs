@@ -113,13 +113,16 @@ unsafe impl std::alloc::GlobalAlloc for SampledSystem {
         ptr
     }
 
-    /// Reports the old block freed and the resized block allocated.
+    /// Reports the old block freed and the resized block allocated only after
+    /// the resize succeeds.
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        freed(ptr);
         // SAFETY: `ptr`/`layout` describe a live block from this allocator, and
         // `new_size` is the caller's — all forwarded unchanged.
         let new_ptr = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
-        allocated(new_ptr, new_size);
+        if !new_ptr.is_null() {
+            freed(ptr);
+            allocated(new_ptr, new_size);
+        }
         new_ptr
     }
 }

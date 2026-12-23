@@ -70,7 +70,7 @@ fn now_range() -> Vec<(&'static str, String)> {
 struct Reader {
     /// The HTTP client.
     http: reqwest::Client,
-    /// The server's base URL.
+    /// The fixture tenant's `/rum` mount URL.
     base: String,
     /// The caller's access token.
     token: String,
@@ -85,16 +85,12 @@ impl Reader {
         let token = client.access_token().await.expect("access token mints");
         Self {
             http: reqwest::Client::new(),
-            base: deployment
-                .server()
-                .base_url()
-                .expect("bound server has a URL")
-                .to_owned(),
+            base: deployment.tenant_url("/rum"),
             token: token.expose().to_owned(),
         }
     }
 
-    /// `GET /v1/rum{path}` with `query`, decoded as `T`, or the refusal's
+    /// `GET /v1/tenants/{tenantKey}/rum{path}` with `query`, decoded as `T`, or the refusal's
     /// stable error code.
     ///
     /// # Errors
@@ -109,7 +105,7 @@ impl Reader {
     ) -> Result<T, String> {
         let response = self
             .http
-            .get(format!("{}/v1/rum{path}", self.base))
+            .get(format!("{}{path}", self.base))
             .header("X-Wyrd-Access-Token", format!("Bearer {}", self.token))
             .query(query)
             .send()
@@ -1024,7 +1020,7 @@ async fn shared_charts_run_as_each_viewer_and_platform_diagnostics_hold_no_brows
         .await
         .expect("the chart is visible without query read");
     assert!(
-        matches!(&denied.outcome, ExecutionOutcome::Denied { problem } if problem.code == "WYRD_VALA_403_QUERY_FORBIDDEN"),
+        matches!(&denied.outcome, ExecutionOutcome::Denied { problem } if problem.code == "WYRD_PERMISSION_403_DENIED_RBAC"),
         "{:?}",
         denied.outcome
     );
@@ -1694,13 +1690,7 @@ async fn a_deep_link_reads_its_application_once() {
         .expect("access token mints");
     let range = now_range();
     let (from, to) = (range[0].1.clone(), range[1].1.clone());
-    let url = format!(
-        "{}/v1/rum/explorer",
-        deployment
-            .server()
-            .base_url()
-            .expect("bound server has a URL")
-    );
+    let url = deployment.tenant_url("/rum/explorer");
 
     statements.take();
     let before = deployment

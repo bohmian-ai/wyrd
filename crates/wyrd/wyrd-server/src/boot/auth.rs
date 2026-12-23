@@ -17,8 +17,8 @@ use wyrd_auth_verify::{
     ExternalVerifier, Kid, TokenVerifier, WyrdAuthVerifySettings, public_key_from_pem,
 };
 
-use crate::auth::pg_resolvers::PgIssuerResolver;
 use crate::boot::ServerBootError;
+use wyrd_auth::pg_resolvers::PgIssuerResolver;
 
 /// Wyrd's own issuer identity, stamped into minted tokens (`iss`) and checked by
 /// the verifier. A single self-hosted deployment has one issuer.

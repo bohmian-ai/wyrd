@@ -74,6 +74,7 @@ async fn running_query_request_id_and_controls_round_trip() {
                 base_url: format!("http://{address}"),
                 ..HttpConfig::default()
             },
+            tenant: Some("acme".to_owned()),
             ..ClientConfig::default()
         };
         let auth = AuthMiddleware::new(
@@ -282,7 +283,10 @@ mod transport_behavior {
 
     fn make_transport(base_url: String) -> HttpTransport {
         let credential = ResolvedCredential::BearerToken("test-bearer".to_owned().into());
-        let config = ClientConfig::default();
+        let config = ClientConfig {
+            tenant: Some("acme".to_owned()),
+            ..ClientConfig::default()
+        };
         let auth = AuthMiddleware::new(&config, credential).expect("auth builds");
         let http_config = HttpConfig {
             base_url,
@@ -309,17 +313,10 @@ mod transport_behavior {
     /// Build an API-key [`WyrdClient`] over a mock server, so a public handle
     /// exercises the same renewal the transport owns.
     fn make_api_key_client(base_url: String) -> WyrdClient {
-        let credential = ResolvedCredential::ApiKey("api-key-value".to_owned().into());
         let mut config = ClientConfig::default();
-        config.http.base_url.clone_from(&base_url);
-        let auth = AuthMiddleware::new(&config, credential).expect("auth builds");
-        let http_config = HttpConfig {
-            base_url,
-            ..HttpConfig::default()
-        };
-        let transport =
-            HttpTransport::new(&http_config, Arc::clone(&auth)).expect("transport builds");
-        wyrd_client::WyrdClient::from_parts(auth, transport, config.grpc)
+        config.http.base_url = base_url;
+        config.credential = Some("wyrd_sk_api-key-value".to_owned().into());
+        WyrdClient::with_config(config).expect("client builds")
     }
 
     /// Revoking a credential renews once after an authentication refusal, like
@@ -375,7 +372,7 @@ mod transport_behavior {
             "the replay carries the re-exchanged token"
         );
         assert!(
-            captured[3].starts_with("DELETE /v1/principals/"),
+            captured[3].starts_with("DELETE /v1/tenants/acme/principals/"),
             "the replay repeats the same revocation: {}",
             captured[3].lines().next().unwrap_or_default()
         );
@@ -430,6 +427,7 @@ mod transport_behavior {
             "refresh_token": "drop",
             "token_type": "Bearer",
             "expires_in": 3600,
+            "tenant": "acme",
         })
         .to_string()
     }
@@ -535,7 +533,10 @@ mod transport_behavior {
         let (refused, replay) = (&captured[1], &captured[3]);
         assert_eq!(request_body(refused), expected);
         assert_eq!(request_body(replay), expected);
-        assert!(refused.starts_with("POST /v1/test ") && replay.starts_with("POST /v1/test "));
+        assert!(
+            refused.starts_with("POST /v1/tenants/acme/test ")
+                && replay.starts_with("POST /v1/tenants/acme/test ")
+        );
         let id = extract_header(refused, "wyrd-request-id").expect("request id");
         assert_eq!(extract_header(replay, "wyrd-request-id"), Some(id));
         assert_eq!(
@@ -1055,7 +1056,11 @@ mod transport_behavior {
     /// Panics when the auth middleware or transport cannot be built.
     fn make_short_timeout_transport(base_url: String) -> HttpTransport {
         let credential = ResolvedCredential::BearerToken("test-bearer".to_owned().into());
-        let auth = AuthMiddleware::new(&ClientConfig::default(), credential).expect("auth builds");
+        let config = ClientConfig {
+            tenant: Some("acme".to_owned()),
+            ..ClientConfig::default()
+        };
+        let auth = AuthMiddleware::new(&config, credential).expect("auth builds");
         HttpTransport::new(
             &HttpConfig {
                 base_url,

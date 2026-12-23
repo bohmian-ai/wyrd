@@ -7,8 +7,9 @@ use wyrd_telemetry::TelemetryGuard;
 
 use crate::app::metrics::WyrdTelemetryRuntime;
 use crate::boot::{BootedServer, StartInputs, production_guards};
-use crate::config::{ServeMode, WyrdServerConfig};
+use crate::config::WyrdServerConfig;
 use crate::state::AppState;
+use wyrd_server_foundation::ServeMode;
 
 pub mod metrics;
 pub mod peer_plane;
@@ -17,6 +18,7 @@ pub mod serve;
 pub mod server;
 pub mod shutdown;
 pub mod supervise;
+pub mod tls;
 
 pub use serve::serve;
 pub use server::{BoundServer, WyrdServer};
@@ -161,7 +163,7 @@ mod tests {
         // owning the runtime for the whole server lifetime.
         let harness = include_str!("../../../wyrd-testing/src/server.rs");
         assert!(
-            harness.contains("_compaction_runtime: wyrd_server::state::ForgeCompactionRuntime"),
+            harness.contains("_compaction_runtime: wyrd_server_bifrost::ForgeCompactionRuntime"),
             "the test harness must retain the executor for the server's lifetime"
         );
     }
@@ -189,13 +191,14 @@ mod tests {
             "the process entry must not own a second Forge composition"
         );
         let boot = include_str!("../boot/mod.rs");
+        let compose = include_str!("../../../wyrd-server-bifrost/src/compose.rs");
         assert_eq!(
-            boot.matches("ForgeWorker::new(").count(),
-            1,
-            "boot must construct the Forge worker exactly once"
+            [boot, compose].map(|source| source.matches("ForgeWorker::new(").count()),
+            [0, 1],
+            "boot must construct the Forge worker exactly once, in its Bifrost composition"
         );
         assert!(
-            boot.contains("node_id.as_uuid()"),
+            compose.contains("node_id.as_uuid()"),
             "normal ForgeWorker construction must use the boot-resolved physical identity"
         );
 

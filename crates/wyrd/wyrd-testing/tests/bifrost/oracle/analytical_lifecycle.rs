@@ -16,11 +16,11 @@
 use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::oracle::QueryIpcDecoder;
+use bifrost_oracle::oracle::analytical::DataFusionQueryId;
+use bifrost_oracle::oracle::analytical_supervisor::AnalyticalAttemptKey;
+use bifrost_oracle::oracle::telemetry::AnalyticalAttemptOutcome;
 use futures_util::StreamExt as _;
-use vala_bifrost_redux::oracle::QueryIpcDecoder;
-use vala_bifrost_redux::oracle::analytical::DataFusionQueryId;
-use vala_bifrost_redux::oracle::analytical_supervisor::AnalyticalAttemptKey;
-use vala_bifrost_redux::oracle::telemetry::AnalyticalAttemptOutcome;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryStreamFrame};
 use wyrd_testing::WyrdTestServer;
@@ -283,7 +283,7 @@ async fn prove_stale_and_sibling_fencing() -> Result<(), JourneyError> {
     let stale = AnalyticalAttemptKey::new(
         live.public_query_id,
         live.datafusion_query_id,
-        vala_bifrost_redux::oracle::analytical_supervisor::StageId::new(7),
+        bifrost_oracle::oracle::analytical_supervisor::StageId::new(7),
         live.task,
         live.attempt,
     );

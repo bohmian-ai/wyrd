@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Implement"
-  short_description: "Make accepted Wyrd journeys pass and record proof"
-  default_prompt: "Use $wyrd-implement to verify acceptance readiness for runtime work, implement each journey without changing accepted proof, record results and return without starting review."
+  short_description: "Implement a slice with focused verification"
+  default_prompt: "Use $wyrd-implement to implement the assigned slice or repair, reuse valid evidence and return the candidate for independent review."

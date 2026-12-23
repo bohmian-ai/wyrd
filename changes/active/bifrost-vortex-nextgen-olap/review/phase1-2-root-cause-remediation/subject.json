@@ -1,0 +1,20 @@
+{
+  "candidate": "WORKING_TREE",
+  "excluded_review_output": "changes/active/bifrost-vortex-nextgen-olap/review/phase1-2-root-cause-remediation",
+  "repositories": [
+    {
+      "root": "/home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-vortex",
+      "head": "57448e8f80db17c5e0c61e89e9fab1d5166e1595",
+      "tracked_diff_sha256": "201597a37413453de7bd53ac739566bde1be859bf47e5b92b7ea8a7541a11336",
+      "untracked_sha256": "b863834abb5c8c388860125dce07236ede943af1ca0332b2c31f561d21804ff6",
+      "untracked_files": 20
+    },
+    {
+      "root": "/home/thorrester/Documents/GitHub/vortex",
+      "head": "06d8267928d3e5f179d555926ede2752cb470acd",
+      "tracked_diff_sha256": "2988f67081187cc1abffd05fde830724086f1a5c62bfccb0c5fe3b7c24c9cacc",
+      "untracked_sha256": "e669b1d8c03314048477c1d25ec2f4562e82bf976c0c9567f1a67ba5bebc2827",
+      "untracked_files": 2
+    }
+  ]
+}

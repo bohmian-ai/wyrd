@@ -5,7 +5,7 @@ Enables the public gateway capture policy in ``payload`` mode for both
 failure). Queries ``bifrost.gateway.calls`` and ``bifrost.traces.spans`` via
 public ``Bifrost`` handles after ``server.flush_bifrost(to="published")``,
 correlates execution/check records to spans and gateway calls by recorded IDs,
-resolves captured binary payload objects through ``/v1/gateway/payload-objects/{digest}``,
+resolves captured binary payload objects through ``/v1/tenants/{tenantKey}/gateway/payload-objects/{digest}``,
 and verifies delivered media/text/cells and final answers.
 """
 
@@ -104,7 +104,7 @@ def _fetch_payload_object(server: WyrdTestServer, admin: WyrdClient, digest: str
     """Fetch captured binary bytes through the authorized payload-object read endpoint."""
     token = admin.access_token()
     response = httpx.get(
-        f"{server.base_url}/v1/gateway/payload-objects/{digest}",
+        f"{server.base_url}/v1/tenants/{server.tenant_slug}/gateway/payload-objects/{digest}",
         headers={"X-Wyrd-Access-Token": f"Bearer {token}"},
         timeout=30.0,
     )

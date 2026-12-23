@@ -1,0 +1,260 @@
+body {
+  --code-bg: #ffffff;
+  --code-text: #1d1830;
+  --code-muted: #5e5769;
+  --code-keyword: #2f5fc8;
+  --code-string: #5c6f21;
+  --code-number: #a84b06;
+  --code-hit: #e4e7f3;
+  --shiki-foreground: var(--code-text);
+  --shiki-background: var(--code-bg);
+  --shiki-token-comment: var(--code-muted);
+  --shiki-token-punctuation: var(--code-muted);
+  --shiki-token-keyword: var(--code-keyword);
+  --shiki-token-string: var(--code-string);
+  --shiki-token-string-expression: var(--code-string);
+  --shiki-token-constant: var(--code-number);
+  --shiki-token-function: var(--code-number);
+  --shiki-token-parameter: var(--code-text);
+  --shiki-token-link: var(--code-string);
+}
+body.dark {
+  --code-bg: #12141c;
+  --code-text: #edf0f7;
+  --code-muted: #8f92a5;
+  --code-keyword: #7c9cf0;
+  --code-string: #b4d335;
+  --code-number: #f08a24;
+  --code-hit: #21253c;
+}
+.quick {
+  overflow: auto;
+  flex: 1;
+  padding: 24px 32px 44px;
+  font:
+    14px/1.5 Inter,
+    sans-serif;
+}
+.quick > div {
+  max-width: 850px;
+  margin: auto;
+}
+.quick h1 {
+  font-size: 22px;
+  letter-spacing: -0.04em;
+  margin: 0;
+  font-weight: 600;
+}
+.quick p {
+  margin: 4px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.quick .qHead,
+.quick .qTabs,
+.quick .qRow,
+.quick .switchQ,
+.quick .qResult,
+.quick .qActions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.quick button,
+.quick a,
+.linkQ {
+  font: 500 13px Inter;
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 9px;
+  border-radius: 5px;
+}
+.quick .qHead a {
+  background: var(--citrus);
+  color: var(--ink);
+  padding: 0 12px;
+  font-weight: 600;
+  min-height: 33px;
+}
+.quick button:hover {
+  background: var(--soft);
+}
+.quick .qHead select {
+  height: 33px;
+}
+.quick .qTabs {
+  margin: 12px 0 18px;
+  gap: 23px;
+  border-bottom: 1px solid var(--edge);
+}
+.quick .qTabs button {
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  padding: 0 2px;
+  height: 40px;
+}
+.quick .qTabs .activeQ {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.quick .qSection {
+  margin: 19px 0 0;
+}
+.quick h2 {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.018em;
+}
+.quick h2 i {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  background: var(--soft);
+  color: var(--accent);
+  border-radius: 50%;
+  font: 600 12px Inter;
+}
+.quick .switchQ {
+  background: var(--sub);
+  border: 1px solid var(--edge);
+  padding: 2px;
+  border-radius: 6px;
+  gap: 1px;
+}
+.quick .switchQ button {
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.quick .switchQ .activeQ {
+  background: var(--soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.quick .qCode {
+  position: relative;
+  border: 1px solid var(--edge);
+  background: var(--sub);
+  border-radius: 7px;
+  margin: 9px 0;
+}
+.quick pre,
+.quick code {
+  color: var(--code-text);
+  font: 12.5px/1.55 var(--font-mono);
+  font-variant-ligatures: none;
+}
+.quick pre {
+  background: transparent !important;
+  margin: 0;
+  padding: 11px 48px 11px 15px;
+  overflow: auto;
+}
+.quick pre .line {
+  display: inline;
+  margin: 0;
+  padding: 0;
+}
+.quick .qCode button {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  color: var(--muted);
+}
+.quick .qCode button:hover {
+  color: var(--accent);
+}
+.quick details summary {
+  cursor: pointer;
+  color: var(--accent);
+  font: 500 13px Inter;
+  padding: 5px 0;
+}
+.quick details[open] {
+  margin: 6px 0 12px;
+}
+.quick .qResult {
+  font-size: 13px;
+  margin-top: 11px;
+  padding-left: 2px;
+}
+.quick .qResult strong {
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--good);
+}
+.quick .qResult .fail {
+  color: var(--bad);
+}
+.quick .qActions {
+  border-top: 1px solid var(--edge);
+  margin-top: 20px;
+  padding-top: 10px;
+}
+.quick .qActions button {
+  padding-left: 0;
+}
+.quick p code,
+.quick .qResult code {
+  font-size: 12px;
+  color: var(--accent);
+}
+.quick .qShell {
+  margin: 9px 0;
+}
+.quick .qShell pre {
+  padding: 8px 46px 8px 12px;
+  border-left: 2px solid var(--bar);
+}
+.quick .qShell button {
+  top: 2px;
+}
+.quick .startQ {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+.quick dialog {
+  max-width: min(880px, 95vw);
+  padding: 18px;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+}
+.quick dialog::backdrop {
+  background: #13101466;
+}
+@media (max-width: 800px) {
+  .quick {
+    padding: 18px;
+  }
+  .quick .qTabs {
+    gap: 12px;
+  }
+  .quick pre,
+  .quick code {
+    font-size: 12px;
+  }
+  .quick .qHead h1 {
+    width: 100%;
+  }
+  .quick pre,
+  .quick pre code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}

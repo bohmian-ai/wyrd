@@ -132,17 +132,38 @@ pub(crate) async fn stop_served(
 /// Probe whether one token still reaches an authenticated `/v1` route.
 ///
 /// Uses the in-process router rather than the CLI, so the assertion is about the
-/// token's standing and not about a second command's behavior.
+/// token's standing and not about a second command's behavior. The token's own
+/// workspace is read from `GET /auth/tenant` first, as a client holding only a
+/// token does; a refusal there is the probe's answer.
+///
+/// # Panics
+/// Panics when a request cannot be built or answered, or a successful
+/// discovery body does not name a tenant.
 pub(crate) async fn v1_status(server: &WyrdTestServer, token: &str) -> StatusCode {
-    server
-        .oneshot_authenticated(
+    let send = |uri: String| {
+        server.oneshot_authenticated(
             token,
             Request::builder()
                 .method(Method::GET)
-                .uri("/v1/cards")
+                .uri(uri)
                 .body(Body::empty())
                 .expect("probe request builds"),
         )
+    };
+    let discovered = send("/auth/tenant".to_owned())
+        .await
+        .expect("discovery call completes");
+    if !discovered.status().is_success() {
+        return discovered.status();
+    }
+    let body = axum::body::to_bytes(discovered.into_body(), 1 << 16)
+        .await
+        .expect("discovery body reads");
+    let route: serde_json::Value = serde_json::from_slice(&body).expect("discovery is JSON");
+    let tenant = route["tenant"]
+        .as_str()
+        .expect("discovery names the tenant");
+    send(format!("/v1/tenants/{tenant}/cards"))
         .await
         .expect("probe call completes")
         .status()
@@ -628,4 +649,357 @@ async fn principal_user_cli_journey() {
     }
 
     stop_served(server, shutdown, serve_handle).await;
+}
+
+/// Offline administrator recovery after a real clean `wyrd init` without SMTP:
+/// run `wyrd init --tenant local --non-interactive` on a pseudo-terminal, lose
+/// the generated initial password, use the saved administrator credential with
+/// `wyrd principal list --kind user` to discover the `admin` User id, issue a
+/// one-time reset code with `wyrd principal user password-reset <principal-id>`
+/// (refused to non-admins), redeem the code at the returned reset URL without
+/// auto-login (revoking prior password sessions and related CLI renewals while
+/// keeping headless API keys alive), reject replay, and complete a fresh human
+/// password login.
+///
+/// # Panics
+/// Panics when `wyrd init`, discovery, CLI reset, redaction, revocation, replay
+/// refusal, or fresh login differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn password_reset_recovers_local_admin_without_smtp() {
+    use secrecy::ExposeSecret as _;
+    use serde_json::json;
+    use wyrd_client::global_config::GlobalConfig;
+
+    let local = crate::pg_tests::LocalDev::new().await;
+    let mut command = local.command();
+    command.args(["init", "--tenant", "local", "--non-interactive"]);
+    let mut init = crate::pg_tests::Guided::spawn(command);
+    init.expect("Local Wyrd ready at ").await;
+    let shown = |label: &str| {
+        init.printed
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(label))
+            .map(str::to_owned)
+    };
+    assert_eq!(shown("username: ").as_deref(), Some("admin"));
+    let initial_pw = shown("password: ").expect("wyrd init discloses the initial password");
+    let tenant = "local".to_owned();
+    let base_url = format!("http://{}", local.bind);
+    let ui_origin = base_url.clone();
+    let admin_key = GlobalConfig::local_api_key(&local.environment())
+        .expect("saved credentials.toml is protected")
+        .expect("wyrd init saved administrator api_key")
+        .expose_secret()
+        .to_owned();
+
+    let http = reqwest::Client::new();
+    let new_pw = "recovered admin password 2026";
+
+    // Sign in with the initial password so we can prove reset revokes it.
+    let old_login = http
+        .post(format!("{base_url}/auth/browser/password/login"))
+        .header("origin", &ui_origin)
+        .json(&json!({
+            "tenant": tenant,
+            "username": "admin",
+            "password": initial_pw
+        }))
+        .send()
+        .await
+        .expect("initial login");
+    assert_eq!(old_login.status(), StatusCode::OK);
+    let old_cookie = old_login
+        .headers()
+        .get("set-cookie")
+        .expect("cookie set")
+        .to_str()
+        .expect("ascii")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+
+    // Complete a CLI device login anchored to that password session so we can
+    // prove password reset revokes its refresh token too.
+    let device = http
+        .post(format!("{base_url}/auth/device_authorization"))
+        .form(&[("client_id", "wyrd-cli"), ("tenant", tenant.as_str())])
+        .send()
+        .await
+        .expect("device authorization starts");
+    assert_eq!(device.status(), StatusCode::OK);
+    let device_body: serde_json::Value = device.json().await.expect("device json");
+    let device_code = device_body["device_code"]
+        .as_str()
+        .expect("device_code")
+        .to_owned();
+    let user_code = device_body["user_code"]
+        .as_str()
+        .expect("user_code")
+        .to_owned();
+    let approved = http
+        .post(format!("{base_url}/auth/device"))
+        .header("origin", &ui_origin)
+        .header("cookie", &old_cookie)
+        .form(&[
+            ("tenant", tenant.as_str()),
+            ("user_code", user_code.as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .expect("device approves");
+    assert_eq!(approved.status(), StatusCode::OK);
+    let polled = http
+        .post(format!("{base_url}/auth/token"))
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", "wyrd-cli"),
+            ("device_code", device_code.as_str()),
+        ])
+        .send()
+        .await
+        .expect("device token polls");
+    assert_eq!(polled.status(), StatusCode::OK);
+    let cli_tokens: serde_json::Value = polled.json().await.expect("cli token json");
+    let cli_refresh = cli_tokens["refresh_token"]
+        .as_str()
+        .expect("cli refresh_token")
+        .to_owned();
+
+    // Create a viewer service account using the saved admin key to verify
+    // non-admins are refused password-reset issuance.
+    let exchanged = http
+        .post(format!("{base_url}/auth/token"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", admin_key.as_str()),
+            ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+        ])
+        .send()
+        .await
+        .expect("admin key exchanges");
+    assert_eq!(exchanged.status(), StatusCode::OK);
+    let admin_token = exchanged.json::<serde_json::Value>().await.expect("jwt")["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_owned();
+    let viewer_svc = http
+        .post(format!("{base_url}/v1/tenants/{tenant}/principals"))
+        .header("x-wyrd-access-token", format!("Bearer {admin_token}"))
+        .json(&json!({
+            "name": "reset-viewer-svc",
+            "assignments": [{ "role": "viewer", "scope": "all" }]
+        }))
+        .send()
+        .await
+        .expect("viewer service creates");
+    assert_eq!(viewer_svc.status(), StatusCode::OK);
+    let viewer_key = viewer_svc
+        .json::<serde_json::Value>()
+        .await
+        .expect("viewer json")["credential"]
+        .as_str()
+        .expect("viewer key")
+        .to_owned();
+
+    // Lose the initial password; discover the local admin's id via CLI using
+    // the saved administrator credential.
+    let listed = run_cli_async_with_credential(
+        vec![
+            "principal".to_owned(),
+            "list".to_owned(),
+            "--kind".to_owned(),
+            "user".to_owned(),
+            "--server".to_owned(),
+            base_url.clone(),
+        ],
+        "WYRD_API_KEY",
+        admin_key.clone(),
+    )
+    .await;
+    let listed_out = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let admin_user_id = listed_out
+        .lines()
+        .find_map(|line| {
+            let mut cols = line.split_whitespace();
+            let id = cols.next()?;
+            uuid::Uuid::parse_str(id).ok()?;
+            line.contains("admin").then(|| id.to_owned())
+        })
+        .expect("wyrd principal list --kind user prints the admin user id");
+
+    // A viewer credential cannot issue a password reset.
+    let refused = run_cli_async_with_credential(
+        vec![
+            "principal".to_owned(),
+            "user".to_owned(),
+            "password-reset".to_owned(),
+            admin_user_id.clone(),
+            "--server".to_owned(),
+            base_url.clone(),
+        ],
+        "WYRD_API_KEY",
+        viewer_key,
+    )
+    .await;
+    assert!(!refused.status.success());
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+        "{refused_err}"
+    );
+
+    // Issue the reset code offline without SMTP using the saved admin API key.
+    let issued = run_cli_async_with_credential(
+        vec![
+            "principal".to_owned(),
+            "user".to_owned(),
+            "password-reset".to_owned(),
+            admin_user_id.clone(),
+            "--server".to_owned(),
+            base_url.clone(),
+        ],
+        "WYRD_API_KEY",
+        admin_key.clone(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&issued.stdout);
+    assert!(
+        issued.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issued.stderr)
+    );
+    let field = |name: &str| {
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+            .expect("field present")
+            .to_owned()
+    };
+    let reset_url = field("reset_url");
+    let reset_code = field("reset_code");
+    assert_eq!(field("principal_id"), admin_user_id);
+    assert_eq!(reset_url, format!("{ui_origin}/t/{tenant}/reset"));
+    assert!(
+        !reset_url.contains(&reset_code),
+        "reset code must be separate from URL: {reset_url}"
+    );
+    assert!(
+        !reset_url.contains('?'),
+        "no proof in query string: {reset_url}"
+    );
+
+    // Redeem the code: no auto-login, single-use, old session & CLI renewal revoked.
+    let redeemed = http
+        .post(format!("{base_url}/auth/browser/password/reset"))
+        .header("origin", &ui_origin)
+        .json(&json!({
+            "tenant": tenant,
+            "reset_code": reset_code,
+            "new_password": new_pw
+        }))
+        .send()
+        .await
+        .expect("reset redeems");
+    assert_eq!(redeemed.status(), StatusCode::NO_CONTENT);
+    assert!(
+        !redeemed.headers().contains_key("set-cookie"),
+        "password reset must not auto-login"
+    );
+
+    // Replay is refused.
+    let replay = http
+        .post(format!("{base_url}/auth/browser/password/reset"))
+        .header("origin", &ui_origin)
+        .json(&json!({
+            "tenant": tenant,
+            "reset_code": reset_code,
+            "new_password": "another password attempt 2026"
+        }))
+        .send()
+        .await
+        .expect("replay");
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+    // Prior password session and its CLI renewal token are both revoked.
+    let dead_session = http
+        .get(format!("{base_url}/auth/browser/session?tenant={tenant}"))
+        .header("cookie", &old_cookie)
+        .send()
+        .await
+        .expect("old session check");
+    assert_eq!(dead_session.status(), StatusCode::UNAUTHORIZED);
+    let dead_refresh = http
+        .post(format!("{base_url}/auth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", "wyrd-cli"),
+            ("refresh_token", cli_refresh.as_str()),
+        ])
+        .send()
+        .await
+        .expect("old cli refresh");
+    assert!(
+        dead_refresh.status().is_client_error(),
+        "CLI refresh token must be revoked after password reset: {}",
+        dead_refresh.status()
+    );
+
+    // Saved headless administrator API key still works.
+    let still_exchanges = http
+        .post(format!("{base_url}/auth/token"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", admin_key.as_str()),
+            ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+        ])
+        .send()
+        .await
+        .expect("headless key exchange");
+    assert_eq!(
+        still_exchanges.status(),
+        StatusCode::OK,
+        "headless admin key must survive password reset"
+    );
+
+    // Fresh human login succeeds with the new password and fails with the old one.
+    let bad_login = http
+        .post(format!("{base_url}/auth/browser/password/login"))
+        .header("origin", &ui_origin)
+        .json(&json!({
+            "tenant": tenant,
+            "username": "admin",
+            "password": initial_pw
+        }))
+        .send()
+        .await
+        .expect("old password login");
+    assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+    let fresh_login = http
+        .post(format!("{base_url}/auth/browser/password/login"))
+        .header("origin", &ui_origin)
+        .json(&json!({
+            "tenant": tenant,
+            "username": "admin",
+            "password": new_pw
+        }))
+        .send()
+        .await
+        .expect("fresh login");
+    assert_eq!(fresh_login.status(), StatusCode::OK);
+    assert!(fresh_login.headers().contains_key("set-cookie"));
+
+    init.interrupt().await;
 }

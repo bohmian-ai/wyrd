@@ -32,6 +32,9 @@ pub mod metrics;
 /// Observation forward contract — envelope, closed kind taxonomy, and record
 /// descriptor for the Vala ingest surface.
 pub mod observation;
+/// Canonical schema v2 query-work profile wire contract shared across
+/// producers and out-of-process consumers.
+pub mod profile;
 pub mod query_profile;
 pub mod trace;
 

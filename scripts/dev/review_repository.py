@@ -17,6 +17,7 @@ for every member's verdict and prints the UI links that inspect it.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import time
@@ -32,7 +33,12 @@ if TYPE_CHECKING:
     from wyrd.github import GithubConnectionView
 
 REPOSITORY = "bohmian-ai/wyrd-example-py"
-UI = "http://127.0.0.1:3000/t/dev"
+
+
+def ui_origin() -> str:
+    """Resolve the single public console origin from WYRD_PUBLIC_URL or the server default."""
+    base = os.environ.get("WYRD_PUBLIC_URL") or "http://localhost:8080"
+    return f"{base.rstrip('/')}/t/dev"
 
 
 def waiting_for(view: GithubConnectionView) -> str | None:
@@ -131,12 +137,13 @@ def review(
         number=number,
         idempotency_key=f"dev-full-review-{number}",
     )
-    pull = f"{UI}/repositories/{root.name}/pulls/{number}?set={answer['generation']}"
+    origin = ui_origin()
+    pull = f"{origin}/repositories/{root.name}/pulls/{number}?set={answer['generation']}"
     print(f"review       pull request #{number} admitted: {pull}", flush=True)
     for execution in answer["executions"]:
         verdict = Execution.connect(execution).wait(300).verdict
         print(
-            f"review       #{number} {verdict}; report {UI}/verify/executions/{execution}?node=report",
+            f"review       #{number} {verdict}; report {origin}/verify/executions/{execution}?node=report",
             flush=True,
         )
 

@@ -41,12 +41,15 @@ wyrd-testing = { workspace = true }
 # Journey plumbing only: the discovery journey registers a second tenant's
 # table through the production catalog so the list projection's tenancy claim
 # is about two real tables, not one.
-vala-bifrost-redux = { workspace = true, features = ["test-support"] }
+bifrost-oracle = { workspace = true, features = ["test-support"] }
 # Reuse native result mapping and reports when seeding retained evidence.
 wyrd-sql = { workspace = true }
 arrow = { workspace = true }
 wyrd-server = { workspace = true, features = ["test-support"] }
-wyrd-spec = { path = "../../wyrd-spec" }
+wyrd-server-mcp = { workspace = true, features = ["test-support"] }
+wyrd-server-outbox = { workspace = true, features = ["test-support"] }
+wyrd-server-verification = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true }
 wyrd-runtime = { path = "../../shared/wyrd-runtime" }
 tokio = { workspace = true }
 serde_json = { workspace = true }

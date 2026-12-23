@@ -9,7 +9,7 @@ authors.workspace = true
 
 [dependencies]
 bytes = { workspace = true }
-vala-bifrost-redux = { workspace = true }
+bifrost-oracle = { workspace = true }
 # tonic / prost / tonic-types are consumed ONLY through wyrd-tonic re-exports
 # (only wyrd-tonic depends on tonic directly).
 wyrd-tonic = { workspace = true, features = ["server"] }

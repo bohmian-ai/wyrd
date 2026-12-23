@@ -1,0 +1,1722 @@
+//! [`FusedUnorderedLimitExec`]: unordered grouped `LIMIT K` physical operator
+//! over [`VortexSource`].
+//!
+//! Executes in two phases over [`MorselScheduler`]:
+//!
+//! - **Phase A (Pilot):** scans just enough rows from the first morsel(s) to
+//!   lock up to `K` distinct candidate groups, recording exact counts for every
+//!   pilot-scanned row and handing any remaining batches of the pilot morsel
+//!   plus all remaining morsels to Phase B with zero double-counting.
+//! - **Phase B (Parallel completion):** fans out all remaining work across
+//!   `W = target_partitions` [`tokio::task::JoinSet`] workers, each owning `K`
+//!   local counters. When a fixed-width integer/temporal group column is
+//!   present (e.g. `UserID` in `GROUP BY UserID, SearchPhrase LIMIT 10`),
+//!   workers decode that column via [`PreparedPrimitive`] `<= 1,024`-row tiles
+//!   and reject non-matching rows before touching or decoding secondary string
+//!   columns; only fixed-key hits compare secondary columns by borrowing with
+//!   zero per-row heap allocation.
+//!
+//! Emits [`super::unordered_limit::UNORDERED_LIMIT_LOCKED_GROUPS_METRIC`] ONLY
+//! when [`super::work_diagnostics_enabled`] is `true`.
+
+use std::collections::HashMap;
+use std::fmt::{self, Debug, Formatter};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use arrow::array::{
+    Array, BooleanArray, Date32Array, Date64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+};
+use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
+use datafusion::datasource::source::DataSource as _;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Literal, in_list};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::PushedDown;
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    SendableRecordBatchStream,
+};
+use datafusion::scalar::ScalarValue;
+use tokio_util::sync::CancellationToken;
+use vortex::array::arrays::chunked::ChunkedArrayExt as _;
+use vortex::array::arrays::struct_::StructArrayExt as _;
+use vortex::array::arrays::{Chunked, Struct};
+use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
+use vortex::encodings::fastlanes::PrimitiveTileScratch;
+use vortex_datafusion::{VortexScanBatch, VortexSource};
+
+use super::distinct_exec::scan_batch_to_record_batch;
+use super::memory::{FusedReservation, RetainedBatchStream};
+use super::top_k_scan::{
+    SharedProbeDictCache, SpanProbeDictResolver, check_cancelled, prepared_primitive_aux_bytes,
+};
+use super::two_pass_exec::{CompositeKeyVal, TwoPassOutputCol, extract_composite_key_val};
+use crate::storage::file_cache::{GranuleStats, StatScalar};
+use crate::vortex_engine::dict_eval::cache::hash_map_backing_bytes;
+use crate::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
+use crate::vortex_engine::unordered_limit::scan::VortexBatchStream;
+use crate::vortex_engine::vector::{
+    DecodedSegment, VortexColumn, peel_scan_batch, peel_scan_batch_admitted, read_arrow_bytes,
+};
+use crate::vortex_engine::vector::{
+    peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
+    unwrap_shared,
+};
+
+mod execution;
+#[cfg(test)]
+mod tests;
+mod workers;
+
+use execution::execute_unordered_limit;
+use workers::{EscapeWorkerShared, PhaseBShared, run_parallel_escape_worker, run_phase_b_worker};
+
+/// Return payload of one parallel-escape grouping worker.
+type EscapeWorkerResult =
+    DataFusionResult<(HashMap<Vec<CompositeKeyVal>, i64>, usize, FusedReservation)>;
+
+/// Maximum distinct primary fixed-key values checked via flat L1 linear scan
+/// before switching to the existing group index for O(1) lookup.
+const LINEAR_PRIMARY_FILTER_MAX: usize = 32;
+
+/// Row interval between cooperative cancellation checks inside CPU loops.
+const CANCEL_POLL_ROW_MASK: usize = 0x3ff;
+
+/// Maximum contiguous rows one Phase B range open covers for row-range claims.
+///
+/// Each range open re-proves the locked predicate against the file's
+/// statistics, so Phase B advances its running claim in spans of up to 32
+/// granules instead of one granule per open while leaving the unstarted
+/// suffix stealable.
+const PHASE_B_CLAIM_MAX_ROWS: u64 = 262_144;
+
+/// Maximum contiguous bytes one Phase B range open covers for byte-range claims.
+const PHASE_B_CLAIM_MAX_BYTES: u64 = 64 << 20;
+
+/// Immutable physical specification of one [`FusedUnorderedLimitExec`].
+#[derive(Clone)]
+pub(crate) struct FusedUnorderedLimitSpec {
+    /// Underlying DataFusion file scan configuration.
+    pub(crate) file_scan_config: FileScanConfig,
+    /// Underlying Vortex file source carrying session, caches, and predicate.
+    pub(crate) vortex_source: Arc<VortexSource>,
+    /// Raw Arrow schema emitted by [`Self::vortex_source`].
+    pub(crate) raw_schema: SchemaRef,
+    /// `(raw_scan_col_idx, output_data_type)` for every `GROUP BY` column.
+    pub(crate) group_scan_cols: Vec<(usize, DataType)>,
+    /// Maximum number of distinct groups (`LIMIT K`) to lock and complete.
+    pub(crate) limit: usize,
+    /// Maps each output column in [`Self::output_schema`] to a group column or `COUNT(*)`.
+    pub(crate) output_col_map: Vec<TwoPassOutputCol>,
+    /// Exact Arrow output schema emitted by this operator.
+    pub(crate) output_schema: SchemaRef,
+    /// Whether [`Self::vortex_source`] carries a pushed-down filter predicate.
+    pub(crate) has_filter: bool,
+}
+
+/// Fused unordered grouped `LIMIT K` physical operator over [`VortexSource`].
+pub struct FusedUnorderedLimitExec {
+    /// Immutable operator specification.
+    spec: Arc<FusedUnorderedLimitSpec>,
+    /// DataFusion physical plan properties (1 partition, final emission).
+    properties: Arc<PlanProperties>,
+    /// Per-execution metrics registry.
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl FusedUnorderedLimitExec {
+    /// Constructs a new [`FusedUnorderedLimitExec`] from `spec`.
+    #[must_use]
+    pub(crate) fn from_spec(spec: FusedUnorderedLimitSpec) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&spec.output_schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        Self {
+            spec: Arc::new(spec),
+            properties,
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
+    /// Returns the underlying [`FileScanConfig`] for
+    /// Oracle's `OracleQueryScanStats`.
+    #[inline]
+    #[must_use]
+    pub fn file_scan_config(&self) -> &FileScanConfig {
+        &self.spec.file_scan_config
+    }
+
+    /// Returns the underlying [`VortexSource`] for physical-plan cache
+    /// inspection, attempt-context binding, and in-memory rebinding.
+    #[inline]
+    #[must_use]
+    pub fn vortex_source(&self) -> &VortexSource {
+        self.spec.vortex_source.as_ref()
+    }
+
+    /// Rebinds this operator for a fresh query execution with a newly bound
+    /// tenant [`VortexSource`] and an empty metrics registry.
+    #[must_use]
+    pub fn rebind_vortex_source(&self, bound: Arc<VortexSource>) -> Arc<Self> {
+        let mut spec = (*self.spec).clone();
+        spec.file_scan_config.file_source =
+            Arc::clone(&bound) as Arc<dyn datafusion::datasource::physical_plan::FileSource>;
+        spec.vortex_source = bound;
+        Arc::new(Self {
+            spec: Arc::new(spec),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+}
+
+impl Debug for FusedUnorderedLimitExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FusedUnorderedLimitExec")
+            .field("limit", &self.spec.limit)
+            .field("group_cols", &self.spec.group_scan_cols.len())
+            .field("has_filter", &self.spec.has_filter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DisplayAs for FusedUnorderedLimitExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "FusedUnorderedLimitExec: limit={}, group_cols={}, filter={}",
+            self.spec.limit,
+            self.spec.group_scan_cols.len(),
+            self.spec.has_filter,
+        )
+    }
+}
+
+impl ExecutionPlan for FusedUnorderedLimitExec {
+    fn name(&self) -> &'static str {
+        "FusedUnorderedLimitExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(format!(
+                "FusedUnorderedLimitExec expected 0 children, got {}",
+                children.len()
+            )));
+        }
+        Ok(Arc::new(Self {
+            spec: Arc::clone(&self.spec),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }))
+    }
+
+    fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self {
+            spec: Arc::clone(&self.spec),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "FusedUnorderedLimitExec partition {partition} out of bounds for 1 partition"
+            )));
+        }
+
+        let schema = Arc::clone(&self.spec.output_schema);
+        let spec = Arc::clone(&self.spec);
+        let metrics = self.metrics.clone();
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let input_rows = MetricBuilder::new(&self.metrics).counter("input_rows", partition);
+
+        let fut = async move {
+            let _timer = baseline.elapsed_compute().timer();
+            let count_col = spec
+                .output_col_map
+                .iter()
+                .position(|c| matches!(c, TwoPassOutputCol::CountStar));
+            let (batch, reservation) =
+                execute_unordered_limit(spec, context, &metrics, partition).await?;
+            let rows = count_col
+                .and_then(|i| batch.column(i).as_any().downcast_ref::<Int64Array>())
+                .map_or(0, |a| {
+                    a.values().iter().fold(0usize, |s, &v| {
+                        s.saturating_add(usize::try_from(v).unwrap_or(0))
+                    })
+                });
+            input_rows.add(rows.max(batch.num_rows()));
+            baseline.record_output(batch.num_rows());
+            Ok((batch, reservation))
+        };
+
+        Ok(Box::pin(RetainedBatchStream::from_single_optional(
+            schema, fut,
+        )))
+    }
+}
+
+/// Test-only execution instrumentation proving prepared-tile usage,
+/// fixed-key-first secondary-column skip, and simultaneous parallel worker overlap.
+#[cfg(test)]
+#[derive(Default)]
+struct PhaseBStats {
+    /// Optional first-batch rendezvous for fixtures that require concurrent workers.
+    overlap: std::sync::OnceLock<Arc<tests::BatchOverlap>>,
+    /// Number of `<= 1,024`-row tiles scanned via [`PreparedPrimitive`].
+    prepared_tiles: AtomicUsize,
+    /// Number of rows rejected on the primary fixed key before touching secondary columns.
+    rows_rejected_on_fixed_key: AtomicUsize,
+    /// Number of rows where secondary columns were probed after a primary hit.
+    secondary_probes: AtomicUsize,
+    /// Number of spans where secondary columns were lazily peeled for a hit.
+    secondary_spans_peeled: AtomicUsize,
+    /// Current number of Phase B workers actively processing batches simultaneously.
+    in_flight_workers: AtomicUsize,
+    /// Peak simultaneous active Phase B workers observed during this execution.
+    peak_concurrent_workers: AtomicUsize,
+    /// Number of morsels popped serially during Phase A pilot discovery.
+    pilot_morsels_scanned: AtomicUsize,
+    /// `1` if Phase A escaped to parallel grouping when discovery stalled.
+    pilot_escaped: AtomicUsize,
+    /// `1` if Phase B pushed a locked primary-key `IN (...)` / `IS NULL` predicate
+    /// down into `VortexSource`.
+    phase_b_predicate_pushed: AtomicUsize,
+    /// Total rows received by Phase B workers from `VortexSource` streams.
+    phase_b_rows_received: AtomicUsize,
+    /// File ranges and granules the Phase B source excluded by statistics or
+    /// Bloom filters before decoding any row, folded from its pruning metrics
+    /// after the workers join.
+    phase_b_granules_pruned: AtomicUsize,
+    /// Granules the Phase B source's statistics kept for decoding.
+    phase_b_granules_matched: AtomicUsize,
+    /// Granules inside morsels the zone walk opened; zero when it declined.
+    zone_granules_scanned: AtomicUsize,
+}
+
+/// RAII guard tracking simultaneous in-flight Phase B workers in tests.
+#[cfg(test)]
+struct ActiveWorkerGuard<'a> {
+    /// Shared Phase B instrumentation counters updated on enter and drop.
+    stats: &'a PhaseBStats,
+}
+
+#[cfg(test)]
+impl<'a> ActiveWorkerGuard<'a> {
+    /// Enters an active worker region and updates `peak_concurrent_workers`.
+    async fn enter(stats: &'a PhaseBStats) -> Self {
+        let active = stats.in_flight_workers.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        stats
+            .peak_concurrent_workers
+            .fetch_max(active, AtomicOrdering::SeqCst);
+        let guard = Self { stats };
+        if let Some(overlap) = stats.overlap.get() {
+            overlap.wait().await;
+        }
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.stats
+            .in_flight_workers
+            .fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+}
+
+/// Width-specialized signed or unsigned primary fixed-key filter built from
+/// the `K` pilot-locked groups so non-matching rows reject in registers before
+/// touching secondary string columns.
+enum PrimaryFixedFilter {
+    /// Signed integer / temporal primary filter (`i8`/`i16`/`i32`/`i64`/`Date32`/`Date64`/`Timestamp`).
+    Signed {
+        /// Raw scan column index inside the Vortex/Arrow batch.
+        scan_col: usize,
+        /// Arrow data type of this primary column.
+        dt: DataType,
+        /// Distinct non-null locked values (tiny L1 slice when `<= 32`).
+        values: Vec<i64>,
+        /// Maps each locked `i64` value to the locked group indices sharing it.
+        groups_by_val: HashMap<i64, Vec<usize>>,
+        /// Locked group indices whose primary column is `NULL`.
+        null_groups: Vec<usize>,
+    },
+    /// Unsigned integer primary filter (`u8`/`u16`/`u32`/`u64`).
+    Unsigned {
+        /// Raw scan column index inside the Vortex/Arrow batch.
+        scan_col: usize,
+        /// Arrow data type of this primary column.
+        dt: DataType,
+        /// Distinct non-null locked values (tiny L1 slice when `<= 32`).
+        values: Vec<u64>,
+        /// Maps each locked `u64` value to the locked group indices sharing it.
+        groups_by_val: HashMap<u64, Vec<usize>>,
+        /// Locked group indices whose primary column is `NULL`.
+        null_groups: Vec<usize>,
+    },
+}
+
+impl PrimaryFixedFilter {
+    /// Returns the raw scan column index of the primary column.
+    #[inline]
+    fn scan_col(&self) -> usize {
+        match self {
+            Self::Signed { scan_col, .. } | Self::Unsigned { scan_col, .. } => *scan_col,
+        }
+    }
+
+    /// Returns `true` when at least one locked group has `NULL` in the primary column.
+    #[inline]
+    fn has_null(&self) -> bool {
+        match self {
+            Self::Signed { null_groups, .. } | Self::Unsigned { null_groups, .. } => {
+                !null_groups.is_empty()
+            }
+        }
+    }
+
+    /// Returns the locked group indices whose primary column is `NULL`.
+    #[inline]
+    fn null_groups(&self) -> &[usize] {
+        match self {
+            Self::Signed { null_groups, .. } | Self::Unsigned { null_groups, .. } => null_groups,
+        }
+    }
+
+    /// Fast-path membership test for a signed value in registers/L1.
+    #[inline]
+    fn contains_i64(&self, v: i64) -> bool {
+        match self {
+            Self::Signed {
+                values,
+                groups_by_val,
+                ..
+            } => {
+                if values.len() <= LINEAR_PRIMARY_FILTER_MAX {
+                    values.contains(&v)
+                } else {
+                    groups_by_val.contains_key(&v)
+                }
+            }
+            Self::Unsigned { .. } => false,
+        }
+    }
+
+    /// Fast-path membership test for an unsigned value in registers/L1.
+    #[inline]
+    fn contains_u64(&self, v: u64) -> bool {
+        match self {
+            Self::Unsigned {
+                values,
+                groups_by_val,
+                ..
+            } => {
+                if values.len() <= LINEAR_PRIMARY_FILTER_MAX {
+                    values.contains(&v)
+                } else {
+                    groups_by_val.contains_key(&v)
+                }
+            }
+            Self::Signed { .. } => false,
+        }
+    }
+
+    /// Returns the locked group indices matching signed value `v`.
+    #[inline]
+    fn groups_for_i64(&self, v: i64) -> &[usize] {
+        match self {
+            Self::Signed { groups_by_val, .. } => groups_by_val.get(&v).map_or(&[], Vec::as_slice),
+            Self::Unsigned { .. } => &[],
+        }
+    }
+
+    /// Returns the locked group indices matching unsigned value `v`.
+    #[inline]
+    fn groups_for_u64(&self, v: u64) -> &[usize] {
+        match self {
+            Self::Unsigned { groups_by_val, .. } => {
+                groups_by_val.get(&v).map_or(&[], Vec::as_slice)
+            }
+            Self::Signed { .. } => &[],
+        }
+    }
+
+    /// Returns `true` only when exact `stats` over `row_count` rows prove no
+    /// row can carry a locked primary value (or `NULL` when a locked group is
+    /// `NULL`). Inexact, missing, out-of-range, or mismatched bounds retain.
+    fn excludes_stats(&self, stats: &GranuleStats, row_count: u64) -> bool {
+        if !stats.exact {
+            return false;
+        }
+        let Some(nulls) = stats.null_count.map(u64::from) else {
+            return false;
+        };
+        if nulls > row_count || (self.has_null() && nulls > 0) {
+            return false;
+        }
+        if nulls == row_count {
+            return true;
+        }
+        match (self, &stats.min, &stats.max) {
+            (
+                Self::Signed { values, .. },
+                Some(StatScalar::I64(min)),
+                Some(StatScalar::I64(max)),
+            ) => min <= max && !values.iter().any(|v| (min..=max).contains(&v)),
+            (
+                Self::Unsigned { values, .. },
+                Some(StatScalar::U64(min)),
+                Some(StatScalar::U64(max)),
+            ) => min <= max && !values.iter().any(|v| (min..=max).contains(&v)),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` only when exact, ordered, non-overlapping `granules`
+    /// cover `rows` within `file_rows` and every overlapping granule excludes
+    /// all locked primary values via [`Self::excludes_stats`] using full
+    /// granule row counts. Polls `cancel` every `CANCEL_POLL_ROW_MASK + 1`
+    /// granules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` fires during the walk.
+    fn excludes_range(
+        &self,
+        granules: &[GranuleStats],
+        rows: std::ops::Range<u64>,
+        file_rows: u64,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<bool> {
+        if granules.is_empty() || rows.start >= rows.end || rows.end > file_rows {
+            return Ok(false);
+        }
+        let start_idx = granules.partition_point(|g| g.row_range.1 <= rows.start);
+        let (mut covered, mut prev_end) = (rows.start, None);
+        for (walked, g) in granules[start_idx..].iter().enumerate() {
+            if walked & CANCEL_POLL_ROW_MASK == 0 {
+                check_cancelled(cancel)?;
+            }
+            let (s, e) = g.row_range;
+            if s >= e || e > file_rows || prev_end.is_some_and(|p| s < p) {
+                return Ok(false);
+            }
+            if covered >= rows.end {
+                break;
+            }
+            if s > covered || !self.excludes_stats(g, e - s) {
+                return Ok(false);
+            }
+            (prev_end, covered) = (Some(e), e);
+        }
+        Ok(covered >= rows.end)
+    }
+}
+
+/// Once-per-file exclusion decisions for the locked primary-key predicate of
+/// one [`LockedGroupMatcher`].
+///
+/// Phase B consults the census before opening a claimed range, so a file
+/// whose statistics prove no locked group can occur is skipped without a
+/// scan open and its statistics are evaluated once rather than once per
+/// claimed range. A verdict is recorded only after statistics resolve; a
+/// file without resolvable statistics stays undecided and is always read.
+/// The matcher owns its census, so a different locked predicate always starts
+/// from an empty census. The default census has no slots and retains every file.
+#[derive(Default)]
+struct FileExclusionCensus {
+    /// Verdict slot per file location; `Some(true)` means proven excluded.
+    decisions: HashMap<String, Mutex<Option<bool>>>,
+    /// Test-only count of resolved statistics evaluations.
+    #[cfg(test)]
+    evaluations: AtomicUsize,
+}
+
+impl FileExclusionCensus {
+    /// Bounds the census table and its owned location keys for `config`.
+    fn backing_bytes(config: &FileScanConfig) -> usize {
+        let (files, key_bytes) = config.file_groups.iter().flat_map(FileGroup::files).fold(
+            (0_usize, 0_usize),
+            |(files, bytes), file| {
+                (
+                    files.saturating_add(1),
+                    bytes.saturating_add(file.object_meta.location.as_ref().len()),
+                )
+            },
+        );
+        hash_map_backing_bytes::<String, Mutex<Option<bool>>>(files).saturating_add(key_bytes)
+    }
+
+    /// Builds one undecided slot per distinct file location in `config`.
+    fn new(config: &FileScanConfig) -> Self {
+        let files = config.file_groups.iter().flat_map(FileGroup::files);
+        let mut decisions = HashMap::with_capacity(files.clone().count());
+        for file in files {
+            decisions
+                .entry(file.object_meta.location.as_ref().to_owned())
+                .or_insert_with(|| Mutex::new(None));
+        }
+        Self {
+            decisions,
+            #[cfg(test)]
+            evaluations: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns `true` when `location` is proven to hold no locked group.
+    ///
+    /// Runs `decide` under the file's slot lock until it resolves, so
+    /// concurrent workers evaluate each file's statistics at most once. An
+    /// unresolved `decide` (`None`) retains the file and is retried on the
+    /// next claimed range, since statistics may become resident later.
+    fn excludes(&self, location: &str, decide: impl FnOnce() -> Option<bool>) -> bool {
+        let Some(slot) = self.decisions.get(location) else {
+            return false;
+        };
+        let mut verdict = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(excluded) = *verdict {
+            return excluded;
+        }
+        *verdict = decide();
+        #[cfg(test)]
+        if verdict.is_some() {
+            self.evaluations.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        verdict.unwrap_or(false)
+    }
+}
+
+/// Immutable L1-resident matcher shared across all Phase B parallel workers.
+struct LockedGroupMatcher {
+    /// Group column `(raw_scan_col_idx, DataType)` specification.
+    group_scan_cols: Vec<(usize, DataType)>,
+    /// Locked candidate group keys (`K <= spec.limit`).
+    locked_keys: Vec<Vec<CompositeKeyVal>>,
+    /// Optional fixed-width primary column pre-filter (e.g. `UserID` on Q17).
+    primary_fixed: Option<PrimaryFixedFilter>,
+    /// Positions in `group_scan_cols` other than `primary_fixed` (empty when single-col fixed).
+    secondary_positions: Vec<usize>,
+    /// Raw scan column indices aligned with `secondary_positions`.
+    secondary_scan_cols: Vec<usize>,
+    /// File exclusion verdicts bound to this matcher's locked primary filter;
+    /// empty when there is no primary fixed-key filter.
+    census: FileExclusionCensus,
+    /// Test-only execution proof counters.
+    #[cfg(test)]
+    stats: PhaseBStats,
+}
+
+impl LockedGroupMatcher {
+    /// Bounds cloned column descriptors, both secondary vectors, the
+    /// primary index and, with a primary filter, the file exclusion census
+    /// over `files`. Each group index belongs to exactly one list, including
+    /// the null list. Four words per index cover either a singleton's minimum
+    /// allocation or both generations during geometric list growth.
+    fn backing_bytes(cols: &[(usize, DataType)], groups: usize, files: &FileScanConfig) -> usize {
+        let descriptors = cols.len().saturating_mul(size_of::<(usize, DataType)>());
+        let primary = select_primary_fixed_col(cols).is_some();
+        let secondary = cols.len() - usize::from(primary);
+        let mut bytes =
+            descriptors.saturating_add(secondary.saturating_mul(2 * size_of::<usize>()));
+        if primary {
+            bytes = bytes
+                .saturating_add(hash_map_backing_bytes::<u64, Vec<usize>>(groups))
+                .saturating_add(groups.saturating_mul(size_of::<u64>() + 4 * size_of::<usize>()))
+                .saturating_add(FileExclusionCensus::backing_bytes(files));
+        }
+        bytes
+    }
+
+    /// Builds a [`LockedGroupMatcher`] from `group_scan_cols` and the pilot's
+    /// `locked_keys`, with an undecided exclusion census over `files` when a
+    /// primary fixed-key filter exists.
+    fn new(
+        group_scan_cols: Vec<(usize, DataType)>,
+        locked_keys: Vec<Vec<CompositeKeyVal>>,
+        files: &FileScanConfig,
+    ) -> Self {
+        let primary_pos = select_primary_fixed_col(&group_scan_cols);
+        let primary_fixed = primary_pos.map(|pos| {
+            let (scan_col, ref dt) = group_scan_cols[pos];
+            build_primary_fixed_filter(pos, scan_col, dt, &locked_keys)
+        });
+        let secondary = group_scan_cols.len() - usize::from(primary_pos.is_some());
+        let mut secondary_positions = Vec::with_capacity(secondary);
+        let mut secondary_scan_cols = Vec::with_capacity(secondary);
+        for (pos, &(scan_col, _)) in group_scan_cols.iter().enumerate() {
+            if primary_pos != Some(pos) {
+                secondary_positions.push(pos);
+                secondary_scan_cols.push(scan_col);
+            }
+        }
+        let census = if primary_fixed.is_some() {
+            FileExclusionCensus::new(files)
+        } else {
+            FileExclusionCensus::default()
+        };
+        Self {
+            group_scan_cols,
+            locked_keys,
+            primary_fixed,
+            secondary_positions,
+            secondary_scan_cols,
+            census,
+            #[cfg(test)]
+            stats: PhaseBStats::default(),
+        }
+    }
+
+    /// Number of locked groups (`K`).
+    #[inline]
+    fn num_groups(&self) -> usize {
+        self.locked_keys.len()
+    }
+
+    /// Returns `true` when this matcher's locked primary filter is proven to
+    /// exclude every row of the file at `location`, evaluating `decide` at most
+    /// once per file until it resolves. Always `false` without a primary filter.
+    fn excludes_file(
+        &self,
+        location: &str,
+        decide: impl FnOnce(&PrimaryFixedFilter) -> Option<bool>,
+    ) -> bool {
+        let Some(filter) = self.primary_fixed.as_ref() else {
+            return false;
+        };
+        self.census.excludes(location, || decide(filter))
+    }
+}
+
+/// Selects the widest prepared-eligible integer/temporal column in
+/// `group_scan_cols` as the primary fixed-key rejection filter.
+fn select_primary_fixed_col(group_scan_cols: &[(usize, DataType)]) -> Option<usize> {
+    let mut best: Option<(usize, u8)> = None;
+    for (pos, (_, dt)) in group_scan_cols.iter().enumerate() {
+        let rank = match dt {
+            DataType::Int64 | DataType::UInt64 | DataType::Date64 | DataType::Timestamp(_, _) => 4,
+            DataType::Int32 | DataType::UInt32 | DataType::Date32 => 3,
+            DataType::Int16 | DataType::UInt16 => 2,
+            DataType::Int8 | DataType::UInt8 => 1,
+            _ => 0,
+        };
+        if rank > best.map_or(0, |(_, r)| r) {
+            best = Some((pos, rank));
+        }
+    }
+    best.map(|(pos, _)| pos)
+}
+
+/// Builds a [`PrimaryFixedFilter`] from column `col_pos` of `locked_keys`.
+fn build_primary_fixed_filter(
+    col_pos: usize,
+    scan_col: usize,
+    dt: &DataType,
+    locked_keys: &[Vec<CompositeKeyVal>],
+) -> PrimaryFixedFilter {
+    match dt {
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            let mut values: Vec<u64> = Vec::with_capacity(locked_keys.len());
+            let mut groups_by_val: HashMap<u64, Vec<usize>> =
+                HashMap::with_capacity(locked_keys.len());
+            let mut null_groups: Vec<usize> = Vec::new();
+            for (g, key) in locked_keys.iter().enumerate() {
+                match key[col_pos] {
+                    CompositeKeyVal::UInt64(v) => {
+                        let entry = groups_by_val.entry(v).or_default();
+                        if entry.is_empty() {
+                            values.push(v);
+                        }
+                        entry.push(g);
+                    }
+                    CompositeKeyVal::Null => null_groups.push(g),
+                    _ => {}
+                }
+            }
+            PrimaryFixedFilter::Unsigned {
+                scan_col,
+                dt: dt.clone(),
+                values,
+                groups_by_val,
+                null_groups,
+            }
+        }
+        _ => {
+            let mut values: Vec<i64> = Vec::with_capacity(locked_keys.len());
+            let mut groups_by_val: HashMap<i64, Vec<usize>> =
+                HashMap::with_capacity(locked_keys.len());
+            let mut null_groups: Vec<usize> = Vec::new();
+            for (g, key) in locked_keys.iter().enumerate() {
+                match key[col_pos] {
+                    CompositeKeyVal::Int64(v) => {
+                        let entry = groups_by_val.entry(v).or_default();
+                        if entry.is_empty() {
+                            values.push(v);
+                        }
+                        entry.push(g);
+                    }
+                    CompositeKeyVal::Null => null_groups.push(g),
+                    _ => {}
+                }
+            }
+            PrimaryFixedFilter::Signed {
+                scan_col,
+                dt: dt.clone(),
+                values,
+                groups_by_val,
+                null_groups,
+            }
+        }
+    }
+}
+
+/// Reusable per-worker L1 tile scratch for the single active primary fixed-key
+/// width.
+enum PrimaryTileScratch {
+    /// No integer/temporal primary filter active.
+    None,
+    /// Signed 8-bit integer tile scratch.
+    I8(Box<PrimitiveTileScratch<i8>>),
+    /// Signed 16-bit integer tile scratch.
+    I16(Box<PrimitiveTileScratch<i16>>),
+    /// Signed 32-bit integer / `Date32` tile scratch.
+    I32(Box<PrimitiveTileScratch<i32>>),
+    /// Signed 64-bit integer / `Date64` / `Timestamp` tile scratch.
+    I64(Box<PrimitiveTileScratch<i64>>),
+    /// Unsigned 8-bit integer tile scratch.
+    U8(Box<PrimitiveTileScratch<u8>>),
+    /// Unsigned 16-bit integer tile scratch.
+    U16(Box<PrimitiveTileScratch<u16>>),
+    /// Unsigned 32-bit integer tile scratch.
+    U32(Box<PrimitiveTileScratch<u32>>),
+    /// Unsigned 64-bit integer tile scratch.
+    U64(Box<PrimitiveTileScratch<u64>>),
+}
+
+impl PrimaryTileScratch {
+    /// Computes the exact heap bytes required by [`Self::for_filter`] without
+    /// allocating, so workers can pre-admit scratch against [`FusedReservation`].
+    fn required_bytes_for_filter(filter: Option<&PrimaryFixedFilter>) -> usize {
+        let Some(f) = filter else {
+            return 0;
+        };
+        let dt = match f {
+            PrimaryFixedFilter::Signed { dt, .. } | PrimaryFixedFilter::Unsigned { dt, .. } => dt,
+        };
+        match dt {
+            DataType::Int8 => size_of::<PrimitiveTileScratch<i8>>(),
+            DataType::Int16 => size_of::<PrimitiveTileScratch<i16>>(),
+            DataType::Int32 | DataType::Date32 => size_of::<PrimitiveTileScratch<i32>>(),
+            DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => {
+                size_of::<PrimitiveTileScratch<i64>>()
+            }
+            DataType::UInt8 => size_of::<PrimitiveTileScratch<u8>>(),
+            DataType::UInt16 => size_of::<PrimitiveTileScratch<u16>>(),
+            DataType::UInt32 => size_of::<PrimitiveTileScratch<u32>>(),
+            DataType::UInt64 => size_of::<PrimitiveTileScratch<u64>>(),
+            _ => 0,
+        }
+    }
+
+    /// Pre-allocates the single tile scratch needed for `filter`.
+    fn for_filter(filter: Option<&PrimaryFixedFilter>) -> Self {
+        let Some(f) = filter else {
+            return Self::None;
+        };
+        let dt = match f {
+            PrimaryFixedFilter::Signed { dt, .. } | PrimaryFixedFilter::Unsigned { dt, .. } => dt,
+        };
+        match dt {
+            DataType::Int8 => Self::I8(Box::default()),
+            DataType::Int16 => Self::I16(Box::default()),
+            DataType::Int32 | DataType::Date32 => Self::I32(Box::default()),
+            DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => {
+                Self::I64(Box::default())
+            }
+            DataType::UInt8 => Self::U8(Box::default()),
+            DataType::UInt16 => Self::U16(Box::default()),
+            DataType::UInt32 => Self::U32(Box::default()),
+            DataType::UInt64 => Self::U64(Box::default()),
+            _ => Self::None,
+        }
+    }
+}
+
+/// Probes [`PrimaryFixedFilter`] for a signed or unsigned primitive tile value
+/// without duplicating signed and unsigned prepared-tile loops.
+trait PrimaryFilterInt: Copy {
+    /// Returns `true` when `self` matches any locked primary value in `filter`.
+    fn matches_filter(self, filter: &PrimaryFixedFilter) -> bool;
+
+    /// Returns the locked group indices matching `self` in `filter`.
+    fn filter_groups(self, filter: &PrimaryFixedFilter) -> &[usize];
+}
+
+macro_rules! impl_primary_filter_signed {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl PrimaryFilterInt for $t {
+                #[inline]
+                fn matches_filter(self, filter: &PrimaryFixedFilter) -> bool {
+                    filter.contains_i64(i64::from(self))
+                }
+
+                #[inline]
+                fn filter_groups(self, filter: &PrimaryFixedFilter) -> &[usize] {
+                    filter.groups_for_i64(i64::from(self))
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_primary_filter_unsigned {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl PrimaryFilterInt for $t {
+                #[inline]
+                fn matches_filter(self, filter: &PrimaryFixedFilter) -> bool {
+                    filter.contains_u64(u64::from(self))
+                }
+
+                #[inline]
+                fn filter_groups(self, filter: &PrimaryFixedFilter) -> &[usize] {
+                    filter.groups_for_u64(u64::from(self))
+                }
+            }
+        )+
+    };
+}
+
+impl_primary_filter_signed!(i8, i16, i32, i64);
+impl_primary_filter_unsigned!(u8, u16, u32, u64);
+
+/// Compares row `row` of an Arrow column against `target` by borrowing with
+/// zero heap allocation.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `dt` is unsupported or does not
+/// match `array`.
+#[inline]
+fn arrow_col_row_eq_key_val(
+    array: &dyn Array,
+    dt: &DataType,
+    row: usize,
+    target: &CompositeKeyVal,
+) -> DataFusionResult<bool> {
+    if array.is_null(row) {
+        return Ok(matches!(target, CompositeKeyVal::Null));
+    }
+    match target {
+        CompositeKeyVal::Null => Ok(false),
+        CompositeKeyVal::Bool(expected) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| DataFusionError::Execution("expected BooleanArray".to_owned()))?;
+            Ok(a.value(row) == *expected)
+        }
+        CompositeKeyVal::Int64(expected) => {
+            let actual = read_arrow_i64(array, dt, row)?;
+            Ok(actual == *expected)
+        }
+        CompositeKeyVal::UInt64(expected) => {
+            let actual = read_arrow_u64(array, dt, row)?;
+            Ok(actual == *expected)
+        }
+        CompositeKeyVal::Str(expected) => {
+            let Some(actual) = read_arrow_bytes(array, row) else {
+                return Ok(false);
+            };
+            Ok(actual == expected.as_bytes())
+        }
+        CompositeKeyVal::Bytes(expected) => {
+            let Some(actual) = read_arrow_bytes(array, row) else {
+                return Ok(false);
+            };
+            Ok(actual == expected.as_slice())
+        }
+    }
+}
+
+/// Reads a non-null signed integer / temporal value from `array` at `row`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on type mismatch.
+#[inline]
+fn read_arrow_i64(array: &dyn Array, dt: &DataType, row: usize) -> DataFusionResult<i64> {
+    match dt {
+        DataType::Int8 => array
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .map(|a| i64::from(a.value(row))),
+        DataType::Int16 => array
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .map(|a| i64::from(a.value(row))),
+        DataType::Int32 => array
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .map(|a| i64::from(a.value(row))),
+        DataType::Int64 => array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .map(|a| a.value(row)),
+        DataType::Date32 => array
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .map(|a| i64::from(a.value(row))),
+        DataType::Date64 => array
+            .as_any()
+            .downcast_ref::<Date64Array>()
+            .map(|a| a.value(row)),
+        DataType::Timestamp(TimeUnit::Second, _) => array
+            .as_any()
+            .downcast_ref::<TimestampSecondArray>()
+            .map(|a| a.value(row)),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .map(|a| a.value(row)),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .map(|a| a.value(row)),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => array
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .map(|a| a.value(row)),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        DataFusionError::Execution(format!(
+            "unexpected Arrow array type {:?} for signed key type {dt:?}",
+            array.data_type()
+        ))
+    })
+}
+
+/// Reads a non-null unsigned integer value from `array` at `row`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on type mismatch.
+#[inline]
+fn read_arrow_u64(array: &dyn Array, dt: &DataType, row: usize) -> DataFusionResult<u64> {
+    match dt {
+        DataType::UInt8 => array
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .map(|a| u64::from(a.value(row))),
+        DataType::UInt16 => array
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .map(|a| u64::from(a.value(row))),
+        DataType::UInt32 => array
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .map(|a| u64::from(a.value(row))),
+        DataType::UInt64 => array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .map(|a| a.value(row)),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        DataFusionError::Execution(format!(
+            "unexpected Arrow array type {:?} for unsigned key type {dt:?}",
+            array.data_type()
+        ))
+    })
+}
+
+/// Compares row `row` of a peeled [`VortexColumn`] against `target` by
+/// borrowing without allocating owned `String` or `Vec<CompositeKeyVal>`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if Vortex dictionary or scalar decoding fails.
+#[inline]
+fn vortex_col_row_eq_key_val(
+    col: &VortexColumn,
+    dt: &DataType,
+    row: usize,
+    target: &CompositeKeyVal,
+    resolver: &mut SpanProbeDictResolver,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<bool> {
+    match dt {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _) => {
+            let val = resolver.read_i64(col, row, ctx)?;
+            Ok(match (val, target) {
+                (None, CompositeKeyVal::Null) => true,
+                (Some(a), CompositeKeyVal::Int64(b)) => a == *b,
+                _ => false,
+            })
+        }
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            let val = resolver.read_u64(col, row, ctx)?;
+            Ok(match (val, target) {
+                (None, CompositeKeyVal::Null) => true,
+                (Some(a), CompositeKeyVal::UInt64(b)) => a == *b,
+                _ => false,
+            })
+        }
+        DataType::Boolean => match col {
+            VortexColumn::ArrowFallback { array, offset, .. } => {
+                arrow_col_row_eq_key_val(array.as_ref(), dt, *offset + row, target)
+            }
+            VortexColumn::Constant { scalar, .. } => {
+                let val = scalar.as_bool_opt().and_then(|b| b.value());
+                Ok(match (val, target) {
+                    (None, CompositeKeyVal::Null) => true,
+                    (Some(a), CompositeKeyVal::Bool(b)) => a == *b,
+                    _ => false,
+                })
+            }
+            _ => Err(DataFusionError::Execution(
+                "unsupported Boolean column representation in FusedUnorderedLimitExec".to_owned(),
+            )),
+        },
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => {
+            resolver.with_str_bytes(col, row, ctx, |opt| match (opt, target) {
+                (None, CompositeKeyVal::Null) => true,
+                (Some(a), CompositeKeyVal::Str(b)) => a == b.as_bytes(),
+                (Some(a), CompositeKeyVal::Bytes(b)) => a == b.as_slice(),
+                _ => false,
+            })
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported group key data type in FusedUnorderedLimitExec: {other:?}"
+        ))),
+    }
+}
+
+/// Returns the borrowed byte length of a string/binary value (including
+/// dictionary-encoded string/binary columns) at `row` without allocating, so
+/// Phase A can pre-admit owned pilot key bytes BEFORE calling
+/// [`extract_composite_key_val`].
+#[inline]
+fn arrow_varlen_byte_len(array: &dyn Array, row: usize) -> usize {
+    if array.is_null(row) {
+        return 0;
+    }
+    if let Some(bytes) = read_arrow_bytes(array, row) {
+        return bytes.len();
+    }
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        return match resolve_arrow_dict_entry(array, row) {
+            Ok((values, Some(val_idx))) => read_arrow_bytes(values, val_idx).map_or(0, <[u8]>::len),
+            Ok((_, None)) | Err(_) => 0,
+        };
+    }
+    0
+}
+
+/// Checks whether row `row` of `rb` matches any locked group in `locked_keys`
+/// by borrowing without allocating.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if column comparison fails.
+fn find_matching_group_in_rb(
+    rb: &RecordBatch,
+    row: usize,
+    group_scan_cols: &[(usize, DataType)],
+    locked_keys: &[Vec<CompositeKeyVal>],
+) -> DataFusionResult<Option<usize>> {
+    'group: for (slot, key) in locked_keys.iter().enumerate() {
+        for (pos, &(scan_col, ref dt)) in group_scan_cols.iter().enumerate() {
+            if !arrow_col_row_eq_key_val(rb.column(scan_col).as_ref(), dt, row, &key[pos])? {
+                continue 'group;
+            }
+        }
+        return Ok(Some(slot));
+    }
+    Ok(None)
+}
+
+/// Lazily peeled secondary columns for one `StructArray` span, populated ONLY
+/// if at least one row in the span hits the primary fixed-key filter.
+struct LazySecondarySpan<'a> {
+    /// Original leaf array covering `base_off..base_off + base_len`.
+    leaf: &'a VortexArrayRef,
+    /// Start offset in `leaf`.
+    base_off: usize,
+    /// Row length of this span.
+    base_len: usize,
+    /// Lazily peeled `(seg_start, seg_end, DecodedSegment)` covering `0..base_len`.
+    segments: Option<Vec<(usize, usize, DecodedSegment)>>,
+    /// Charge for the peeled segments' metadata and decoded columns,
+    /// admitted before each is built and held until this span (and so its
+    /// last sub-span) is dropped. Declared after `segments` so it releases
+    /// only once they have dropped; stays empty when no row hits.
+    res: FusedReservation,
+}
+
+impl<'a> LazySecondarySpan<'a> {
+    /// Creates an unpeeled secondary-column handle for one `StructArray`
+    /// span whose peeling will be charged to `res`, an empty reservation.
+    fn new(
+        leaf: &'a VortexArrayRef,
+        (base_off, base_len): (usize, usize),
+        res: FusedReservation,
+    ) -> Self {
+        Self {
+            leaf,
+            base_off,
+            base_len,
+            segments: None,
+            res,
+        }
+    }
+
+    /// Ensures secondary columns are peeled for this span and checks whether
+    /// `candidate_groups` match at `span_row` (`0..base_len`), incrementing
+    /// `local_counts[g]` on match. The first hit peels the whole span once,
+    /// charging its metadata and decode peaks to the span's reservation
+    /// before they are built; a span without hits never peels or charges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses
+    /// the peel (leaving the span unpeeled, with the charges of columns
+    /// already built held until the span drops), and [`DataFusionError`] if
+    /// peeling or row reading fails.
+    fn verify_and_count(
+        &mut self,
+        span_row: usize,
+        candidate_groups: &[usize],
+        matcher: &LockedGroupMatcher,
+        local_counts: &mut [i64],
+        resolver: &mut SpanProbeDictResolver,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<()> {
+        if candidate_groups.is_empty() {
+            return Ok(());
+        }
+        if matcher.secondary_positions.is_empty() {
+            let slot = candidate_groups[0];
+            local_counts[slot] = local_counts[slot].saturating_add(1);
+            return Ok(());
+        }
+        #[cfg(test)]
+        matcher
+            .stats
+            .secondary_probes
+            .fetch_add(1, AtomicOrdering::Relaxed);
+
+        if self.segments.is_none() {
+            #[cfg(test)]
+            matcher
+                .stats
+                .secondary_spans_peeled
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            let sliced = if self.base_off == 0 && self.base_len == self.leaf.len() {
+                self.leaf.clone()
+            } else {
+                self.leaf
+                    .slice(self.base_off..self.base_off + self.base_len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            let peeled = peel_scan_batch_admitted(
+                VortexScanBatch::Vortex(sliced),
+                &matcher.secondary_scan_cols,
+                &mut self.res,
+                ctx,
+            )?;
+            let mut indexed = Vec::with_capacity(peeled.len());
+            let mut offset = 0usize;
+            for seg in peeled {
+                let end = offset + seg.len;
+                indexed.push((offset, end, seg));
+                offset = end;
+            }
+            self.segments = Some(indexed);
+        }
+
+        let segs = self
+            .segments
+            .as_ref()
+            .expect("secondary segments initialized above");
+        let Some((seg_start, _, seg)) = segs
+            .iter()
+            .find(|&&(start, end, _)| span_row >= start && span_row < end)
+        else {
+            return Ok(());
+        };
+        let local_row = span_row - seg_start;
+
+        'cand: for &g in candidate_groups {
+            let key = &matcher.locked_keys[g];
+            for (sec_idx, &pos) in matcher.secondary_positions.iter().enumerate() {
+                let (_, ref dt) = matcher.group_scan_cols[pos];
+                if !vortex_col_row_eq_key_val(
+                    &seg.columns[sec_idx],
+                    dt,
+                    local_row,
+                    &key[pos],
+                    resolver,
+                    ctx,
+                )? {
+                    continue 'cand;
+                }
+            }
+            local_counts[g] = local_counts[g].saturating_add(1);
+            return Ok(());
+        }
+        Ok(())
+    }
+}
+
+/// Converts a locked signed integer/temporal value `v` to a DataFusion
+/// [`ScalarValue`] matching `dt`, returning `None` for unsupported types or
+/// out-of-range casts.
+fn signed_key_to_scalar(dt: &DataType, v: i64) -> Option<ScalarValue> {
+    match dt {
+        DataType::Int8 => Some(ScalarValue::Int8(Some(i8::try_from(v).ok()?))),
+        DataType::Int16 => Some(ScalarValue::Int16(Some(i16::try_from(v).ok()?))),
+        DataType::Int32 => Some(ScalarValue::Int32(Some(i32::try_from(v).ok()?))),
+        DataType::Int64 => Some(ScalarValue::Int64(Some(v))),
+        DataType::Date32 => Some(ScalarValue::Date32(Some(i32::try_from(v).ok()?))),
+        DataType::Date64 => Some(ScalarValue::Date64(Some(v))),
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            Some(ScalarValue::TimestampSecond(Some(v), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            Some(ScalarValue::TimestampMillisecond(Some(v), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            Some(ScalarValue::TimestampMicrosecond(Some(v), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            Some(ScalarValue::TimestampNanosecond(Some(v), tz.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Converts a locked unsigned integer value `v` to a DataFusion [`ScalarValue`]
+/// matching `dt`, returning `None` for unsupported types or out-of-range casts.
+fn unsigned_key_to_scalar(dt: &DataType, v: u64) -> Option<ScalarValue> {
+    match dt {
+        DataType::UInt8 => Some(ScalarValue::UInt8(Some(u8::try_from(v).ok()?))),
+        DataType::UInt16 => Some(ScalarValue::UInt16(Some(u16::try_from(v).ok()?))),
+        DataType::UInt32 => Some(ScalarValue::UInt32(Some(u32::try_from(v).ok()?))),
+        DataType::UInt64 => Some(ScalarValue::UInt64(Some(v))),
+        _ => None,
+    }
+}
+
+/// Bytes a pushed-down primary predicate over `keys` literals retains
+/// through Phase B: each shared literal and its list slot, the `IN` list's
+/// evaluated value array and membership set, the source's converted copy of
+/// every literal, and a fixed allowance for the column, `OR`, and `IS NULL`
+/// nodes.
+fn pushdown_predicate_bytes(keys: usize) -> usize {
+    let literal = size_of::<Literal>()
+        + 2 * size_of::<usize>()
+        + size_of::<Arc<dyn PhysicalExpr>>()
+        + size_of::<u64>()
+        + size_of::<ScalarValue>();
+    keys.saturating_mul(literal)
+        .saturating_add(keys.div_ceil(8))
+        .saturating_add(hash_map_backing_bytes::<usize, ()>(keys))
+        .saturating_add(4 * size_of::<BinaryExpr>())
+}
+
+/// Builds a Phase B `(VortexSource, FileScanConfig)` with a pushed-down
+/// primary-key `IN (locked_keys)` (and `OR primary_col IS NULL` whenever a
+/// locked candidate has a `NULL` primary key) predicate conjuncted onto any
+/// existing scan predicate, together with the reservation covering the
+/// predicate ([`pushdown_predicate_bytes`]), admitted before any literal is
+/// built. The caller holds the reservation until Phase B's last worker has
+/// dropped the returned source.
+///
+/// Pushdown is governed solely by pool admission of the predicate's bytes,
+/// whatever the locked key count. Returns `None` when the pool refuses the
+/// predicate, the type is unsupported, or [`VortexSource`] declines any part
+/// of the pushdown. The
+/// pushdown is only an optimization: callers fall back cleanly to the
+/// original scan config while the exact downstream matcher counts the same
+/// rows, and a declined pushdown leaves nothing charged.
+fn build_phase_b_primary_pushdown(
+    spec: &FusedUnorderedLimitSpec,
+    filter: &PrimaryFixedFilter,
+    worker_cancel: &CancellationToken,
+    pool: &Arc<dyn MemoryPool>,
+) -> Option<(Arc<VortexSource>, FileScanConfig, FusedReservation)> {
+    let keys = match filter {
+        PrimaryFixedFilter::Signed { values, .. } => values.len(),
+        PrimaryFixedFilter::Unsigned { values, .. } => values.len(),
+    };
+    let mut predicate_res =
+        FusedReservation::new("FusedUnorderedLimitExec[phase_b_pushdown]", pool);
+    predicate_res
+        .try_grow(pushdown_predicate_bytes(keys))
+        .ok()?;
+    let (scan_col, literals, has_nulls) = match filter {
+        PrimaryFixedFilter::Signed {
+            scan_col,
+            dt,
+            values,
+            null_groups,
+            ..
+        } => {
+            let mut lits: Vec<Arc<dyn PhysicalExpr>> = Vec::with_capacity(values.len());
+            for &v in values {
+                let sv = signed_key_to_scalar(dt, v)?;
+                lits.push(Arc::new(Literal::new(sv)));
+            }
+            (*scan_col, lits, !null_groups.is_empty())
+        }
+        PrimaryFixedFilter::Unsigned {
+            scan_col,
+            dt,
+            values,
+            null_groups,
+            ..
+        } => {
+            let mut lits: Vec<Arc<dyn PhysicalExpr>> = Vec::with_capacity(values.len());
+            for &v in values {
+                let sv = unsigned_key_to_scalar(dt, v)?;
+                lits.push(Arc::new(Literal::new(sv)));
+            }
+            (*scan_col, lits, !null_groups.is_empty())
+        }
+    };
+
+    if literals.is_empty() && !has_nulls {
+        return None;
+    }
+
+    let field = spec.raw_schema.fields().get(scan_col)?;
+    let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), scan_col));
+    let non_null_expr: Option<Arc<dyn PhysicalExpr>> = if literals.is_empty() {
+        None
+    } else if literals.len() == 1 {
+        let single = literals.into_iter().next().expect("checked len == 1");
+        Some(Arc::new(BinaryExpr::new(
+            Arc::clone(&col_expr),
+            Operator::Eq,
+            single,
+        )))
+    } else {
+        Some(in_list(Arc::clone(&col_expr), literals, &false, &spec.raw_schema).ok()?)
+    };
+
+    let pred: Arc<dyn PhysicalExpr> = match (non_null_expr, has_nulls) {
+        (Some(expr), false) => expr,
+        (None, true) => Arc::new(IsNullExpr::new(col_expr)),
+        (Some(expr), true) => Arc::new(BinaryExpr::new(
+            expr,
+            Operator::Or,
+            Arc::new(IsNullExpr::new(col_expr)),
+        )),
+        (None, false) => return None,
+    };
+
+    let prop = spec
+        .file_scan_config
+        .try_pushdown_filters(vec![pred], &ConfigOptions::default())
+        .ok()?;
+    if !prop.filters.iter().all(|p| matches!(p, PushedDown::Yes)) {
+        return None;
+    }
+    let updated_fsc = prop.updated_node?.downcast_ref::<FileScanConfig>()?.clone();
+    let updated_vs = Arc::new(
+        updated_fsc
+            .file_source()
+            .downcast_ref::<VortexSource>()?
+            .clone(),
+    );
+    crate::vortex_scan::bind_source_attempt_context(
+        &updated_vs,
+        Some(worker_cancel.clone()),
+        Some(Arc::clone(pool)),
+    );
+    Some((updated_vs, updated_fsc, predicate_res))
+}
+
+/// Substrate diagnostic counter handles emitted by [`FusedUnorderedLimitExec`].
+#[derive(Clone)]
+struct UnorderedLimitSubstrateMetrics {
+    /// Storage files opened across pilot and parallel workers.
+    files_opened: Count,
+    /// Physical scans built across pilot and parallel workers.
+    scans_built: Count,
+    /// Column segments scanned across pilot and parallel workers.
+    segments_scanned: Count,
+    /// Scheduled storage bytes scanned across pilot and parallel workers.
+    bytes_read: Count,
+}
+
+/// Admits the replacement hash table while the old table, payloads and
+/// any decoded batch are still live. Count maps only insert, never remove.
+///
+/// # Errors
+/// Returns pool refusal before rehashing or publishing a new group.
+fn reserve_count_entry<V>(
+    map: &mut HashMap<Vec<CompositeKeyVal>, V>,
+    reservation: &mut FusedReservation,
+    live: usize,
+) -> DataFusionResult<()> {
+    if map.len() == map.capacity() {
+        let replacement =
+            hash_map_backing_bytes::<Vec<CompositeKeyVal>, V>(map.len().saturating_add(1));
+        reservation.sync_exact(live.saturating_add(replacement))?;
+        map.reserve(1);
+    } else {
+        reservation.sync(live)?;
+    }
+    Ok(())
+}
+
+/// Computes total owned heap bytes for one composite group key `key`.
+#[inline]
+fn composite_key_owned_bytes(key: &[CompositeKeyVal], cap: usize) -> usize {
+    cap.saturating_mul(size_of::<CompositeKeyVal>())
+        .saturating_add(key.iter().map(CompositeKeyVal::heap_bytes).sum())
+}
+
+/// Estimates a decoded Arrow buffer byte upper bound for one Vortex column
+/// array `arr` targeting `field`, BEFORE `execute_arrow` allocates buffers,
+/// delegating to the single-owner decoded-size estimator in
+/// [`super::distinct_exec::estimate_vortex_decoded_array_bytes`].
+fn estimate_vortex_col_decoded_bytes(
+    arr: &VortexArrayRef,
+    field: &arrow::datatypes::Field,
+) -> usize {
+    let row_count = arr.len();
+    if row_count == 0 {
+        return 0;
+    }
+    super::distinct_exec::estimate_vortex_decoded_array_bytes(arr, field.data_type(), row_count)
+}
+
+/// Estimates decoded Arrow buffer bytes for a single column `field` over
+/// `row_count` rows given its encoded byte footprint `encoded_bytes`.
+fn estimate_field_decoded_bytes(
+    field: &arrow::datatypes::Field,
+    row_count: usize,
+    encoded_bytes: usize,
+) -> usize {
+    let validity_bytes = if field.is_nullable() {
+        row_count.div_ceil(8)
+    } else {
+        0
+    };
+    let payload_and_overhead = match field.data_type() {
+        DataType::Utf8 | DataType::Binary => row_count
+            .saturating_add(1)
+            .saturating_mul(size_of::<i32>())
+            .saturating_add(encoded_bytes.saturating_mul(8)),
+        DataType::LargeUtf8 | DataType::LargeBinary => row_count
+            .saturating_add(1)
+            .saturating_mul(size_of::<i64>())
+            .saturating_add(encoded_bytes.saturating_mul(8)),
+        DataType::Utf8View | DataType::BinaryView => row_count
+            .saturating_mul(16)
+            .saturating_add(encoded_bytes.saturating_mul(8)),
+        DataType::Boolean => row_count.div_ceil(8),
+        DataType::FixedSizeBinary(w) => row_count.saturating_mul(usize::try_from(*w).unwrap_or(0)),
+        other => {
+            if let Some(width) = other.primitive_width() {
+                row_count.saturating_mul(width)
+            } else {
+                row_count
+                    .saturating_mul(size_of::<i64>())
+                    .saturating_add(encoded_bytes.saturating_mul(8))
+            }
+        }
+    };
+    payload_and_overhead
+        .saturating_add(validity_bytes)
+        .max(encoded_bytes)
+}
+
+/// Estimates a decoded Arrow [`RecordBatch`] byte upper bound for `batch`
+/// matching `raw_schema` BEFORE `execute_arrow` allocates Arrow buffers.
+fn estimate_scan_batch_decoded_bytes(batch: &VortexScanBatch, raw_schema: &SchemaRef) -> usize {
+    match batch {
+        VortexScanBatch::Arrow(rb) => rb.get_array_memory_size(),
+        VortexScanBatch::Vortex(arr) => {
+            if arr.is_empty() {
+                return 0;
+            }
+            let unwrapped = unwrap_shared(arr.clone());
+            if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
+                return chunked.chunks().iter().fold(0_usize, |acc, chunk| {
+                    acc.saturating_add(estimate_scan_batch_decoded_bytes(
+                        &VortexScanBatch::Vortex(chunk.clone()),
+                        raw_schema,
+                    ))
+                });
+            }
+            if let Some(struct_arr) = unwrapped.as_opt::<Struct>() {
+                let mut total = 0_usize;
+                let nfields = struct_arr.struct_fields().nfields();
+                for (col_idx, field) in raw_schema.fields().iter().enumerate() {
+                    if col_idx < nfields {
+                        total = total.saturating_add(estimate_vortex_col_decoded_bytes(
+                            struct_arr.unmasked_field(col_idx),
+                            field,
+                        ));
+                    } else {
+                        total = total.saturating_add(estimate_field_decoded_bytes(
+                            field,
+                            unwrapped.len(),
+                            0,
+                        ));
+                    }
+                }
+                return total.max(usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX));
+            }
+            let row_count = unwrapped.len();
+            let encoded_bytes = usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX);
+            let mut fixed_and_overhead = 0_usize;
+            let mut has_varlen = false;
+            for field in raw_schema.fields() {
+                if matches!(
+                    field.data_type(),
+                    DataType::Utf8
+                        | DataType::LargeUtf8
+                        | DataType::Utf8View
+                        | DataType::Binary
+                        | DataType::LargeBinary
+                        | DataType::BinaryView
+                ) {
+                    has_varlen = true;
+                    fixed_and_overhead = fixed_and_overhead
+                        .saturating_add(estimate_field_decoded_bytes(field, row_count, 0));
+                } else {
+                    fixed_and_overhead = fixed_and_overhead
+                        .saturating_add(estimate_field_decoded_bytes(field, row_count, 0));
+                }
+            }
+            let varlen_bound = if has_varlen {
+                encoded_bytes.saturating_mul(8)
+            } else {
+                0
+            };
+            fixed_and_overhead
+                .saturating_add(varlen_bound)
+                .max(encoded_bytes)
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Thread-local counter incremented right before `admit_and_decode_scan_batch`
+    /// invokes `scan_batch_to_record_batch` (`execute_arrow`) on a non-empty
+    /// `VortexScanBatch::Vortex` batch.
+    static EXECUTE_ARROW_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Resets the test-only `execute_arrow` entry counter on the current thread.
+#[cfg(test)]
+fn reset_execute_arrow_entries() {
+    EXECUTE_ARROW_ENTRIES.with(|c| c.set(0));
+}
+
+/// Returns the test-only `execute_arrow` entry count on the current thread.
+#[cfg(test)]
+fn execute_arrow_entries() -> usize {
+    EXECUTE_ARROW_ENTRIES.with(std::cell::Cell::get)
+}
+
+/// Pre-admits a decoded-size upper bound for `batch` against `reservation`
+/// BEFORE `execute_arrow` allocates Arrow buffers, decodes `batch` into a
+/// [`RecordBatch`], and reconciles `reservation` to `base_bytes + exact_batch_bytes`
+/// so the live Arrow batch stays continuously governed while in use.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] BEFORE calling
+/// `execute_arrow` if `base_bytes + decoded_bound` exceeds the memory pool, or
+/// a [`DataFusionError`] if Vortex Arrow execution fails.
+fn admit_and_decode_scan_batch(
+    batch: VortexScanBatch,
+    raw_schema: &SchemaRef,
+    ctx: &mut ExecutionCtx,
+    reservation: &mut FusedReservation,
+    base_bytes: usize,
+) -> DataFusionResult<Option<(RecordBatch, usize)>> {
+    let est_batch_bytes = estimate_scan_batch_decoded_bytes(&batch, raw_schema);
+    if est_batch_bytes > 0 {
+        reservation.sync(base_bytes.saturating_add(est_batch_bytes))?;
+    }
+    #[cfg(test)]
+    if matches!(&batch, VortexScanBatch::Vortex(arr) if !arr.is_empty()) {
+        EXECUTE_ARROW_ENTRIES.with(|c| c.set(c.get().saturating_add(1)));
+    }
+    let Some(rb) = scan_batch_to_record_batch(batch, raw_schema, ctx)? else {
+        reservation.sync(base_bytes)?;
+        return Ok(None);
+    };
+    let actual_batch_bytes = rb.get_array_memory_size();
+    reservation.sync_exact(base_bytes.saturating_add(actual_batch_bytes))?;
+    Ok(Some((rb, actual_batch_bytes)))
+}

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Platform admin sign-in</title>
+  <link rel="stylesheet" href="../brand/tokens.css" /><link
+    rel="stylesheet"
+    href="../entry.css"
+  /><link rel="stylesheet" href="../auth.css" />
+  <script src="../icons.js"></script>
+  <script src="../auth.js"></script>
+  <body>
+    <style>
+      main {
+        min-height: 100dvh;
+        padding: 32px 20px;
+      }
+      article {
+        gap: 18px;
+      }
+      .intro p {
+        line-height: 1.5;
+        margin-top: 7px;
+      }
+      .method,
+      .primary {
+        width: 100%;
+      }
+      input[type='password'] {
+        font-family: Inter, sans-serif;
+      }
+    </style>
+    <main><article></article></main>
+    <script>
+      let params = new URLSearchParams(location.search)
+      document.body.classList.toggle('dark', params.has('dark'))
+      let method = params.get('m') || 'mixed',
+        state = params.get('s')
+      const sso =
+        '<button class="' +
+        (method === 'sso' ? 'primary' : 'method') +
+        '" onclick="enter(1)">' +
+        icon('building-2') +
+        'Sign in with platform SSO</button>'
+      const password =
+        '<form onsubmit="event.preventDefault();enter(0)"><label>Username<input readonly value="jdavis"></label><label>Password<input type="password" readonly value="preview-only"></label><button class="primary">Sign in</button></form>'
+      const messages = {
+        ended: 'Your platform session ended. Sign in again to continue.',
+        refused: 'Sign-in failed. Check your platform credentials and try again.',
+        wait: 'Too many attempts. Try again in 30 seconds.',
+        down: 'Platform sign-in is unavailable. Try again later.',
+      }
+      document.querySelector('article').innerHTML =
+        brand +
+        '<div class="intro"><h1>Sign in to <strong>Platform admin</strong></h1><p>Manage this Wyrd deployment.</p></div>' +
+        (messages[state] ? notice(messages[state], state === 'ended' ? '' : 'bad') : '') +
+        (state === 'down'
+          ? '<button class="method" onclick="enter(2)">Try again</button>'
+          : method === 'sso'
+            ? sso
+            : method === 'password'
+              ? password
+              : password + '<div class="rule">or</div>' + sso)
+      if (state === 'wait') document.querySelectorAll('button').forEach((b) => (b.disabled = true))
+      function enter(n) {
+        parent.postMessage(['password', 'sso', 'login'][n], '*')
+      }
+    </script>
+  </body>
+</html>

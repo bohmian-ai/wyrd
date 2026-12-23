@@ -1,7 +1,7 @@
 //! Describe reaches the exact stored physical schema for both table kinds.
 
 use arrow::array::Array;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use wyrd_client::Bifrost;
 use wyrd_client::bifrost::BifrostOptions;
 use wyrd_spec::vala::api::BifrostQueryRequest;
@@ -78,7 +78,7 @@ async fn described_canonical_and_dynamic_schemas_reach_exact_physical_schema() {
         .describe_table("bifrost.traces", "spans")
         .await
         .expect("describe the canonical span table");
-    let definition = vala_bifrost_redux::tables::builtin_table("traces", "spans")
+    let definition = bifrost_oracle::tables::builtin_table("traces", "spans")
         .expect("the spans built-in resolves");
     assert_eq!(
         canonical.canonical_physical_fingerprint.as_deref(),
@@ -96,8 +96,7 @@ async fn described_canonical_and_dynamic_schemas_reach_exact_physical_schema() {
         let name = stored.name().as_str();
         // Server-resolved columns are not a writer's to supply; `run_id` is the
         // one managed column a writer may still send.
-        if vala_bifrost_redux::tables::managed_columns::is_managed_column(name) && name != "run_id"
-        {
+        if bifrost_oracle::tables::managed_columns::is_managed_column(name) && name != "run_id" {
             continue;
         }
         let described = described_schema
@@ -152,7 +151,7 @@ async fn described_canonical_and_dynamic_schemas_reach_exact_physical_schema() {
         "a dynamic table publishes no canonical physical fingerprint"
     );
     // Both kinds describe the whole managed envelope apart from their own fields.
-    let managed: Vec<&str> = vala_bifrost_redux::tables::managed_columns::MANAGED_COLUMNS
+    let managed: Vec<&str> = bifrost_oracle::tables::managed_columns::MANAGED_COLUMNS
         .iter()
         .map(|column| column.field.name)
         .collect();
@@ -1434,9 +1433,9 @@ async fn tenant_layout_overrides_survive_restart_and_refresh() {
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn an_edit_returns_its_own_committed_definition() {
+    use bifrost_oracle::catalog::pause_next_alter_after_publication_for_test;
     use std::sync::Arc;
     use tokio::sync::Notify;
-    use vala_bifrost_redux::catalog::pause_next_alter_after_publication_for_test;
 
     let server = start_scribe_server().await;
     let tenant = server.data_tenant_id();
@@ -1545,7 +1544,7 @@ async fn table_patch_http_contract_refuses_invalid_requests() {
     let writer = token(tenant, &["patch_writer_reader"]).await;
     let foreign = token(neighbour, &["admin"]).await;
     let url = format!(
-        "{}/v1/bifrost/tables/bifrost.datasets/{name}",
+        "{}/v1/tenants/test-tenant-1/bifrost/tables/bifrost.datasets/{name}",
         server.base_url().expect("HTTP URL")
     );
     let http = reqwest::Client::new();
@@ -1680,7 +1679,7 @@ async fn table_patch_http_contract_refuses_invalid_requests() {
             &foreign,
             r#"{"expected_table_version":"2","physical_layout":{"bloom_columns":[]}}"#,
             404,
-            "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND",
+            "WYRD_SPEC_404_NOT_FOUND",
         ),
     ];
     for (caller, body, status, expected_code) in cases {
@@ -1696,6 +1695,27 @@ async fn table_patch_http_contract_refuses_invalid_requests() {
         );
         assert_eq!(describe().await, committed, "{body} changed nothing");
     }
+    let neighbour_url = format!(
+        "{}/v1/tenants/http-patch-neighbour/bifrost/tables/bifrost.datasets/{name}",
+        server.base_url().expect("HTTP URL")
+    );
+    let neighbour_response = http
+        .patch(&neighbour_url)
+        .header("x-wyrd-access-token", format!("Bearer {foreign}"))
+        .header("content-type", "application/json")
+        .body(r#"{"expected_table_version":"2","physical_layout":{"bloom_columns":[]}}"#)
+        .send()
+        .await
+        .expect("the neighbour edit responds");
+    assert_eq!(neighbour_response.status(), 404);
+    let neighbour_problem: serde_json::Value = neighbour_response
+        .json()
+        .await
+        .expect("a neighbour refusal is problem JSON");
+    assert_eq!(
+        neighbour_problem["code"], "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND",
+        "neighbour mount does not see tenant A's table: {neighbour_problem}"
+    );
     // The committed edit, the conflict, and the denial reached authorization;
     // decode failures are refused before it.
     server.await_audit_retained().await.expect("audit settles");

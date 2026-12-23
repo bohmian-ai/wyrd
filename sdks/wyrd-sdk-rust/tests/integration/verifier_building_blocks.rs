@@ -74,11 +74,6 @@ const TOOLS: [&str; 3] = ["cards.get", "bifrost.query", "code.run"];
 /// call's error.
 const DENIED: &str = "WYRD_PERMISSION_403_DENIED_RBAC";
 
-/// The stable code of a query the caller may make but whose table no grant
-/// covers: Card read admits the query surface for managed verification rows,
-/// and an ordinary telemetry table still needs its own query grant.
-const QUERY_FORBIDDEN: &str = "WYRD_VALA_403_QUERY_FORBIDDEN";
-
 /// The permissions every `tool-review` principal holds: run any Verifier and
 /// invoke the gateway its investigator calls the model through.
 const VERIFIES: [&str; 2] = ["verifier:run", "gateway:invoke"];
@@ -760,7 +755,7 @@ impl PolicyDesk {
     /// Assert the `NESTED` investigation `question` made one model-visible
     /// `code.run` call whose nested calls, recorded for `code` in start
     /// order, are `children` as (tool, allowed), each denied one carrying
-    /// [`QUERY_FORBIDDEN`] and returning nothing, and that the model received only
+    /// [`DENIED`] and returning nothing, and that the model received only
     /// the program's `printed` line.
     ///
     /// # Panics
@@ -786,7 +781,7 @@ impl PolicyDesk {
                 assert!(
                     call.error
                         .as_deref()
-                        .is_none_or(|error| error.contains(QUERY_FORBIDDEN)),
+                        .is_none_or(|error| error.contains(DENIED)),
                     "{question}: {call:?}"
                 );
                 (
@@ -1665,7 +1660,7 @@ async fn hosted_tools_need_the_tool_and_domain_grants() {
             "no_domain_grant",
             &["tool:invoke", "cards:read"],
             &[TOOLS[0], TOOLS[2]],
-            QUERY_FORBIDDEN,
+            DENIED,
         ),
     ];
 
@@ -1686,7 +1681,7 @@ async fn hosted_tools_need_the_tool_and_domain_grants() {
     desk.assert_tools(&result, "card_tool_only", &[TOOLS[0]], DENIED)
         .await;
 
-    let denied = format!("query {QUERY_FORBIDDEN} repaired True");
+    let denied = format!("query {DENIED} repaired True");
     let nested = [
         (
             "NESTED all_tools",
@@ -3218,18 +3213,14 @@ async fn file_inputs_use_shared_uploads() {
         .access_token()
         .await
         .expect("access token mints");
-    let base_url = desk
-        .deployment
-        .server()
-        .base_url()
-        .expect("bound server has a URL");
+    let evidence = desk.deployment.tenant_url("/verification/evidence");
     for bytes in [std::fs::read(&path).expect("the sample reads"), in_memory] {
         let files = json!({ "files": [{
             "sha256": wyrd_spec::auth::Sha256Hex::digest(&bytes).to_string(),
             "size_bytes": bytes.len(),
         }] });
         let planned: Value = reqwest::Client::new()
-            .post(format!("{base_url}/v1/verification/evidence"))
+            .post(&evidence)
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .json(&files)
             .send()

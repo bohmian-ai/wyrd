@@ -27,7 +27,7 @@ pub enum PrincipalCommand {
     /// Read and change scoped access: bindings, roles, and groups.
     #[command(subcommand)]
     Access(access::AccessCommand),
-    /// Create local Users and invite people to sign up.
+    /// Create local Users, invite people to sign up, and issue password resets.
     #[command(subcommand)]
     User(user::UserCommand),
 }

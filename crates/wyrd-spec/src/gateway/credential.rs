@@ -120,7 +120,7 @@ pub enum ProviderCredentialWriteSource {
     },
 }
 
-/// `PUT /v1/admin/gateway/provider-credentials/{name}` body.
+/// `PUT /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]

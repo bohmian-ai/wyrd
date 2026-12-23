@@ -902,55 +902,16 @@ fn fact_step(
     )])
 }
 
-/// The recipient, purpose, and destination slots.
-fn release_inputs() -> [(&'static str, InputSlot); 3] {
-    [
-        (
-            "recipient",
-            InputSlot::json(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["email", "authorized", "permitted_purposes"],
-                "properties": {
-                    "email": {"type": "string"},
-                    "authorized": {"type": "boolean"},
-                    "permitted_purposes": {"type": "array", "items": {"type": "string"}},
-                },
-            })),
-        ),
-        ("purpose", InputSlot::json(json!({"type": "string"}))),
-        (
-            "destination",
-            InputSlot::json(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["url", "encrypted", "restricted_access", "public_sharing"],
-                "properties": {
-                    "url": {"type": "string"},
-                    "encrypted": {"type": "boolean"},
-                    "restricted_access": {"type": "boolean"},
-                    "public_sharing": {"type": "boolean"},
-                },
-            })),
-        ),
-    ]
-}
-
 /// The `card_authoring` story's Service, authored in code, with the report
 /// judge mounting `policy`.
 fn finance_release(policy: ArtifactFile) -> Service {
     let reviewer = policy_judge("report-reviewer");
     let mut report_policy = Verifier::new("report-policy", "1.0.0")
         .description("The report is fit to share under the company sharing policy.")
-        .inputs(release_inputs());
+        .inputs(wyrd_dev_fixtures::authoring::card_authoring_release_input_schemas());
     report_policy.add_input(
         "report",
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["text"],
-            "properties": {"text": {"type": "string"}},
-        }),
+        wyrd_dev_fixtures::authoring::card_authoring_report_schema(),
     );
     let mut judge = Check::agent(reviewer.clone())
         .inputs(["report", "recipient", "purpose"].map(|name| (name, format!("inputs.{name}"))));
@@ -990,7 +951,7 @@ fn finance_release(policy: ArtifactFile) -> Service {
 
     let mut release_access = Verifier::new("release-access", "1.0.0")
         .description("The recipient and destination may receive the report.")
-        .inputs(release_inputs());
+        .inputs(wyrd_dev_fixtures::authoring::card_authoring_release_input_schemas());
     release_access
         .add_input("notes", json!({"type": "string"}))
         .add_step(fact_step(

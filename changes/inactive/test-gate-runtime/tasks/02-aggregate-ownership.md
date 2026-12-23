@@ -1,7 +1,7 @@
 ---
 id: TASK-002
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-03, REQ-12]
@@ -10,7 +10,7 @@ depends_on: []
 
 # Give repeated SDK and MCP cases one aggregate owner
 
-Use [SDK ownership](../design/sdks.md#eliminate-repeated-work-first) and the [Rust audit](../design/rust.md). The same default cases enter through the family runner and `test:rust-sdk:journey`. The gateway MCP case also enters through a whole ignored binary. Adjust `mise.toml`, `scripts/run-family-tests.sh` and the consuming family and journey selections in `.github/scripts/select-ci.py` together. Preserve standalone commands, existing profiles, service environments and failure status.
+Use [SDK ownership](../../../initiatives/test-gate-runtime/research/sdks.md#eliminate-repeated-work-first) and the [Rust audit](../../../initiatives/test-gate-runtime/research/rust.md). The same default cases enter through the family runner and `test:rust-sdk:journey`. The gateway MCP case also enters through a whole ignored binary. Adjust `mise.toml`, `scripts/run-family-tests.sh` and the consuming family and journey selections in `.github/scripts/select-ci.py` together. Preserve standalone commands, existing profiles, service environments and failure status.
 
 ## Acceptance
 

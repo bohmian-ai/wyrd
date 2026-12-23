@@ -1,7 +1,7 @@
 ---
 id: TASK-014
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-04, REQ-06]
@@ -10,7 +10,7 @@ depends_on: []
 
 # Consolidate repeated contract and shared-library assertions
 
-Use the [expanded review](../design/reduction.md#reading-the-ledger) and the `expanded` rows in [the ledger](../design/reduction-candidates.csv) under `crates/wyrd-spec/` (108 groups) and `crates/shared/` (69). Resolve each row from source and test identity. Use its retained behavior column as the starting comparison. Accept a group only if the same assertion shape or actual result eliminates work. Keep distinct failure branches independently selectable.
+Use the [expanded review](../../../initiatives/test-gate-runtime/research/reduction.md#reading-the-ledger) and the `expanded` rows in [the ledger](../../../initiatives/test-gate-runtime/research/reduction-candidates.csv) under `crates/wyrd-spec/` (108 groups) and `crates/shared/` (69). Resolve each row from source and test identity. Use its retained behavior column as the starting comparison. Accept a group only if the same assertion shape or actual result eliminates work. Keep distinct failure branches independently selectable.
 
 ## Acceptance
 

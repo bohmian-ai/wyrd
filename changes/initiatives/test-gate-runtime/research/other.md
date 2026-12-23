@@ -1,6 +1,6 @@
 # Installed CLI, browser, examples and image audit
 
-This is a source audit of the current worktree. [Previous local measurements](../../platform-console/design/rust-build-cycle-evidence.md#62-runtime-server-storage-ui-bifrost--packaging-gates) report 1,690 s for `test:local-dev:journey`, 244 s for identity, 98 s for identity UI and 92 s for board UI. They include setup and builds, with no comparable phase split. The standalone UI check was 9 s. These figures identify measurement priorities. They cannot establish the current gate duration or recoverable time.
+This is a source audit of the current worktree. [Previous local measurements](../../../active/platform-console/design/rust-build-cycle-evidence.md#62-runtime-server-storage-ui-bifrost--packaging-gates) report 1,690 s for `test:local-dev:journey`, 244 s for identity, 98 s for identity UI and 92 s for board UI. They include setup and builds, with no comparable phase split. The standalone UI check was 9 s. These figures identify measurement priorities. They cannot establish the current gate duration or recoverable time.
 
 ## Start with the installed CLI
 

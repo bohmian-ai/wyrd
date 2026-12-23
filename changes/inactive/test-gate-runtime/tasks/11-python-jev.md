@@ -1,7 +1,7 @@
 ---
 id: TASK-011
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-10]
@@ -10,7 +10,7 @@ depends_on: []
 
 # Reuse compatible Jev deployments without sharing call history
 
-Follow the [five Python groups](../design/language-journeys.md#python-gateway-and-verification-21-starts-to-five). In `sdks/wyrd-sdk-python/tests/integration/test_gateway_jev.py` reuse the existing `jev` setup and teardown for a scoped receiver and server. Keep function isolation for incompatible cases. Preserve the pytest entry points and every parameter ID in the integration and gateway lanes.
+Follow the [five Python groups](../../../initiatives/test-gate-runtime/research/language-journeys.md#python-gateway-and-verification-21-starts-to-five). In `sdks/wyrd-sdk-python/tests/integration/test_gateway_jev.py` reuse the existing `jev` setup and teardown for a scoped receiver and server. Keep function isolation for incompatible cases. Preserve the pytest entry points and every parameter ID in the integration and gateway lanes.
 
 ## Acceptance
 

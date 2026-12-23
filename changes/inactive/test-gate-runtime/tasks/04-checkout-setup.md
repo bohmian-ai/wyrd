@@ -1,7 +1,7 @@
 ---
 id: TASK-004
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-03, REQ-13]
@@ -10,7 +10,7 @@ depends_on: []
 
 # Prepare compatible tools and artifacts once per checkout
 
-Follow [locked setup and execution](../design/workflow.md#time-evidence) and [SDK build inputs](../design/sdks.md#eliminate-repeated-work-first). Repair the generated `mise.lock` and referenced pnpm assets through their owner. Trace `.github/actions/setup-rust-ci/action.yml` used in `.github/workflows/{lints-test,nightly}.yml` into `mise.toml` prerequisite edges. Reuse compatible builds within a checkout. Preserve standalone entry points and serialize all Cargo work sharing a checkout or target directory.
+Follow [locked setup and execution](../../../initiatives/test-gate-runtime/research/workflow.md#time-evidence) and [SDK build inputs](../../../initiatives/test-gate-runtime/research/sdks.md#eliminate-repeated-work-first). Repair the generated `mise.lock` and referenced pnpm assets through their owner. Trace `.github/actions/setup-rust-ci/action.yml` used in `.github/workflows/{lints-test,nightly}.yml` into `mise.toml` prerequisite edges. Reuse compatible builds within a checkout. Preserve standalone entry points and serialize all Cargo work sharing a checkout or target directory.
 
 ## Acceptance
 

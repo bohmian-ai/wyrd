@@ -1,7 +1,7 @@
 ---
 id: TASK-015
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-04, REQ-05, REQ-06]
@@ -10,7 +10,7 @@ depends_on: [TASK-006]
 
 # Reduce repeated server and provider checks at their owners
 
-Start with TASK-006's retained cases. Review only [expanded rows](../design/reduction-candidates.csv) under `crates/wyrd/` excluding `wyrd-ui/` (129 groups) and `crates/skald/` (47). Apply [the reduction rules](../design/reduction.md#what-earns-a-cut). The ledger flags four Wyrd and three Skald potential outright cuts. The first entry in each expanded deletion row is the survivor. Verify equivalent coverage before removing anything.
+Start with TASK-006's retained cases. Review only [expanded rows](../../../initiatives/test-gate-runtime/research/reduction-candidates.csv) under `crates/wyrd/` excluding `wyrd-ui/` (129 groups) and `crates/skald/` (47). Apply [the reduction rules](../../../initiatives/test-gate-runtime/research/reduction.md#what-earns-a-cut). The ledger flags four Wyrd and three Skald potential outright cuts. The first entry in each expanded deletion row is the survivor. Verify equivalent coverage before removing anything.
 
 ## Acceptance
 

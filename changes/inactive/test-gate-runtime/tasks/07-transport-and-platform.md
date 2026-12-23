@@ -1,7 +1,7 @@
 ---
 id: TASK-007
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-04, REQ-06]
@@ -10,7 +10,7 @@ depends_on: [TASK-006]
 
 # Reuse routed responses and platform state within one journey
 
-Start from TASK-006's surviving HTTP and gRPC assertions. Use the 11 [transport](../design/transport-journeys.md) and nine [platform](../design/platform-journeys.md) groups in `crates/wyrd/wyrd-testing/tests/{server_transport,server_platform}/`. Preserve original in-process, bound and browser boundaries. Each group owns shutdown and discards an invalid fixture. Keep distinct targets, cold starts and credentials. Resolve active filter references when a case moves.
+Start from TASK-006's surviving HTTP and gRPC assertions. Use the 11 [transport](../../../initiatives/test-gate-runtime/research/transport-journeys.md) and nine [platform](../../../initiatives/test-gate-runtime/research/platform-journeys.md) groups in `crates/wyrd/wyrd-testing/tests/{server_transport,server_platform}/`. Preserve original in-process, bound and browser boundaries. Each group owns shutdown and discards an invalid fixture. Keep distinct targets, cold starts and credentials. Resolve active filter references when a case moves.
 
 ## Acceptance
 

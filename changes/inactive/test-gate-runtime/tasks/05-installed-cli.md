@@ -1,7 +1,7 @@
 ---
 id: TASK-005
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-03, REQ-11, REQ-13]
@@ -10,7 +10,7 @@ depends_on: [TASK-004]
 
 # Reuse the installed CLI environment and recording windows
 
-Use TASK-004's verified embedded and unembedded inputs. Follow the [installed CLI design](../design/other.md#start-with-the-installed-cli) from `mise.toml` through `scripts/postgres/with-test-postgres.sh`, `scripts/check_ts_package.mjs` and `sdks/wyrd-sdk-python/tests/integration/test_local_development.py`. Preserve the installed CLI, wheel and packed Node entry points. Keep `ts:pack:check` usable independently.
+Use TASK-004's verified embedded and unembedded inputs. Follow the [installed CLI design](../../../initiatives/test-gate-runtime/research/other.md#start-with-the-installed-cli) from `mise.toml` through `scripts/postgres/with-test-postgres.sh`, `scripts/check_ts_package.mjs` and `sdks/wyrd-sdk-python/tests/integration/test_local_development.py`. Preserve the installed CLI, wheel and packed Node entry points. Keep `ts:pack:check` usable independently.
 
 ## Acceptance
 

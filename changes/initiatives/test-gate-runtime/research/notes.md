@@ -2,6 +2,8 @@
 
 Status: finalized
 
+This is the original design supporting revision 2. Use the [initiative roadmap](../roadmap.md) for current work and the [shared design](../design.md) for delivery decisions.
+
 ## Problem
 
 Developers wait for repeated builds, deployments and real-time journeys after the Rust crate and feature changes. The [source inventory](inventory.csv) found 10,387 declarations across Rust, Python and JS/TS. Only a fraction require a live server. Test count alone cannot tell us which work controls completion.
@@ -68,6 +70,6 @@ Verify that [sharing a server](harness.md#keeping-independent-rust-test-processe
 
 ## Handoff
 
-[Specification revision 2](../spec.md) is approved. The [reduction audit](reduction.md), [retirement map](retirements.md), [journey inventory](journeys.md), [fixture rules](harness.md#eligibility), [CI routing](monorepo.md#routing-after-the-crate-split) and [workflow acceptance criteria](workflow.md#proof-of-an-hour) support planning. The precise package assignment depends on compatible environments and observed completion times.
+[Specification revision 2](../requirements.md) is approved. The [reduction audit](reduction.md), [retirement map](retirements.md), [journey inventory](journeys.md), [fixture rules](harness.md#eligibility), [CI routing](monorepo.md#routing-after-the-crate-split) and [workflow acceptance criteria](workflow.md#proof-of-an-hour) support planning. The precise package assignment depends on compatible environments and observed completion times.
 
 This revision records the design and required evidence. It changes no workflow or test implementation. The routing simulations and Cargo feature checks establish selection behavior only. No baseline or full gate was run.

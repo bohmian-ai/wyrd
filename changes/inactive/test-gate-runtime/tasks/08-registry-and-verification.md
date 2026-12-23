@@ -1,7 +1,7 @@
 ---
 id: TASK-008
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-04, REQ-06]
@@ -10,7 +10,7 @@ depends_on: [TASK-006]
 
 # Consolidate registry and verification journeys around real state transitions
 
-Use the retained publication proof from TASK-006. The [11 registry groups](../design/registry-journeys.md) and [six verification groups](../design/verification-journeys.md) live under `crates/wyrd/wyrd-testing/tests/{server_registry,server_verification}/`. Give each compatible group one owning nextest case with labeled steps and explicit cleanup. Preserve genuine concurrency, distinct subjects and operation keys except where replay is the point.
+Use the retained publication proof from TASK-006. The [11 registry groups](../../../initiatives/test-gate-runtime/research/registry-journeys.md) and [six verification groups](../../../initiatives/test-gate-runtime/research/verification-journeys.md) live under `crates/wyrd/wyrd-testing/tests/{server_registry,server_verification}/`. Give each compatible group one owning nextest case with labeled steps and explicit cleanup. Preserve genuine concurrency, distinct subjects and operation keys except where replay is the point.
 
 ## Acceptance
 

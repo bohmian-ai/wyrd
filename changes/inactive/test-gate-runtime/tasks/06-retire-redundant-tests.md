@@ -1,7 +1,7 @@
 ---
 id: TASK-006
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-04, REQ-05]
@@ -10,7 +10,7 @@ depends_on: []
 
 # Retire the reviewed duplicates without losing an assertion
 
-Start with the 37 `original/delete` rows in the [candidate ledger](../design/reduction-candidates.csv) and the three additional [SDK parameter rows](../design/sdk-retirements.md). Use the owner and survivor pairs in the [retirement review](../design/retirements.md) and its linked server, verification, Bifrost, SDK and UI reviews. This task owns only that initial set. Expanded deletions stay with their owner groups.
+Start with the 37 `original/delete` rows in the [candidate ledger](../../../initiatives/test-gate-runtime/research/reduction-candidates.csv) and the three additional [SDK parameter rows](../../../initiatives/test-gate-runtime/research/sdk-retirements.md). Use the owner and survivor pairs in the [retirement review](../../../initiatives/test-gate-runtime/research/retirements.md) and its linked server, verification, Bifrost, SDK and UI reviews. This task owns only that initial set. Expanded deletions stay with their owner groups.
 
 ## Acceptance
 

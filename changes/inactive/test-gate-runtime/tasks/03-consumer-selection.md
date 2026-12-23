@@ -1,7 +1,7 @@
 ---
 id: TASK-003
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-12, REQ-16, REQ-17]
@@ -10,7 +10,7 @@ depends_on: [TASK-002]
 
 # Select jobs from changed inputs and their consumers
 
-Use TASK-002's actual aggregate owners. Follow [selection order and examples](../design/monorepo.md#routing-after-the-crate-split) through `.github/scripts/detect-changes.sh`, `select-ci.py` (`select`, `Workspace.closure`, `ci_jobs`) and `.github/workflows/lints-test.yml`. Separate test targets and fixtures from shipped inputs before traversal. Keep normal and build edges transitive and direct dev consumers test-only. Preserve the reason for each decision in the existing summary. Avoid a second crate list.
+Use TASK-002's actual aggregate owners. Follow [selection order and examples](../../../initiatives/test-gate-runtime/research/monorepo.md#routing-after-the-crate-split) through `.github/scripts/detect-changes.sh`, `select-ci.py` (`select`, `Workspace.closure`, `ci_jobs`) and `.github/workflows/lints-test.yml`. Separate test targets and fixtures from shipped inputs before traversal. Keep normal and build edges transitive and direct dev consumers test-only. Preserve the reason for each decision in the existing summary. Avoid a second crate list.
 
 ## Acceptance
 

@@ -1,7 +1,7 @@
 ---
 id: TASK-016
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-03, REQ-04, REQ-05, REQ-06]
@@ -10,7 +10,7 @@ depends_on: [TASK-001, TASK-006]
 
 # Reduce Vala and Bifrost cases without losing feature-specific proof
 
-Use TASK-001's corrected Oracle discovery and TASK-006's surviving Vala checks. Review the 199 `expanded` rows under `crates/vala/` in the [ledger](../design/reduction-candidates.csv). The [audit](../design/reduction.md#what-earns-a-cut) estimates eight whole removals and 287 consolidations. Keep `wyrd-testing` server journeys separate.
+Use TASK-001's corrected Oracle discovery and TASK-006's surviving Vala checks. Review the 199 `expanded` rows under `crates/vala/` in the [ledger](../../../initiatives/test-gate-runtime/research/reduction-candidates.csv). The [audit](../../../initiatives/test-gate-runtime/research/reduction.md#what-earns-a-cut) estimates eight whole removals and 287 consolidations. Keep `wyrd-testing` server journeys separate.
 
 ## Acceptance
 

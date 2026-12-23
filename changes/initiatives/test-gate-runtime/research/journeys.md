@@ -6,7 +6,7 @@
 
 | Journey | Starts | Shared work and regression proof |
 |---|---:|---|
-| [Served OpenAPI contract](transport-journeys.md) | 22 → 1 | Keep `pg_openapi_contract::the_served_document_describes_the_composed_surface` as the [existing fixed entry](../../platform-console/design/rust-build-cycle-plan.md#L991). Fetch the live document once. Run all 22 labeled checks on it. Keep live requests against the operations separate. |
+| [Served OpenAPI contract](transport-journeys.md) | 22 → 1 | Keep `pg_openapi_contract::the_served_document_describes_the_composed_surface` as the [existing fixed entry](../../../active/platform-console/design/rust-build-cycle-plan.md#L991). Fetch the live document once. Run all 22 labeled checks on it. Keep live requests against the operations separate. |
 | [Permission catalog](platform-journeys.md) | 4 → 2 | `console_permission_catalog` and `console_delivery_permissions` both call the entire same helper. Inspect the returned set once for both sets of assertions. Keep both 1/50-binding captures, bearer and cookie, cold restart and warm follow-up. The surviving two compositions use one database. |
 | [Protected HTTP extensions](transport-journeys.md) | 4 → 1 | One state, two router compositions. Check the protected refusal, ID and code on one response, the raw route without an ID, then the authenticated panic conversion. |
 | [MCP query](gateway-journeys.md) | 4 → 1 | Seed and publish the two rows once. Exercise invalid SQL, explain/analyze, delegated reads and scoped predicates with the original identities and transport. A reused plan must still refuse the wrong principal. |

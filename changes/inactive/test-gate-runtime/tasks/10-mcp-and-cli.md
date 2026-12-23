@@ -1,7 +1,7 @@
 ---
 id: TASK-010
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-04, REQ-06]
@@ -10,7 +10,7 @@ depends_on: []
 
 # Reuse bound fixtures for MCP and compiled CLI callers
 
-Use the [five MCP and CLI groups](../design/gateway-journeys.md) under `crates/wyrd/wyrd-mcp/tests/bifrost/mcp/` and `crates/wyrd/wyrd-cli/tests/`. Keep one owner per group. Preserve real transports, process boundaries and separate credentials. Leave the conditional gateway pair, cooldown and first-request probes isolated.
+Use the [five MCP and CLI groups](../../../initiatives/test-gate-runtime/research/gateway-journeys.md) under `crates/wyrd/wyrd-mcp/tests/bifrost/mcp/` and `crates/wyrd/wyrd-cli/tests/`. Keep one owner per group. Preserve real transports, process boundaries and separate credentials. Leave the conditional gateway pair, cooldown and first-request probes isolated.
 
 ## Acceptance
 

@@ -1,7 +1,7 @@
 ---
 id: TASK-019
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-03, REQ-12, REQ-13, REQ-18]
@@ -10,7 +10,7 @@ depends_on: [TASK-001, TASK-003, TASK-004, TASK-018]
 
 # Distribute family packages across existing CI workers
 
-Use TASK-001's Oracle feature handling, TASK-003's selected packages and environments, TASK-004's compatible checkout prerequisites and TASK-018's actual job and case evidence. Follow [the assignment design](../design/workflow.md#distributing-rust-family-tests). Extend `gate_shards`, `plan_jobs`, `gate_jobs` and `ci_jobs` in `.github/scripts/select-ci.py` and the PR and nightly consumers. Preserve `mise.toml` local family commands and `scripts/run-family-tests.sh` discovery. Replace assumptions about a fixed worker layout in selector tests and [the CI guide](../../../../TESTING.md#what-ci-selects).
+Use TASK-001's Oracle feature handling, TASK-003's selected packages and environments, TASK-004's compatible checkout prerequisites and TASK-018's actual job and case evidence. Follow [the assignment design](../../../initiatives/test-gate-runtime/research/workflow.md#distributing-rust-family-tests). Extend `gate_shards`, `plan_jobs`, `gate_jobs` and `ci_jobs` in `.github/scripts/select-ci.py` and the PR and nightly consumers. Preserve `mise.toml` local family commands and `scripts/run-family-tests.sh` discovery. Replace assumptions about a fixed worker layout in selector tests and [the CI guide](../../../../TESTING.md#what-ci-selects).
 
 ## Acceptance
 

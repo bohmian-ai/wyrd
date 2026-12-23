@@ -1,7 +1,7 @@
 ---
 id: TASK-017
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-04, REQ-06]
@@ -10,7 +10,7 @@ depends_on: []
 
 # Reuse equivalent Python, UI and docs test inputs
 
-Use the 41 [expanded groups](../design/reduction-candidates.csv) in `sdks/wyrd-sdk-python/tests/`, `crates/wyrd/wyrd-server/wyrd-ui/` and `docs/src/`. Apply [the assertion review](../design/reduction.md#how-to-verify-the-target). Preserve language-specific projections and independent mirrored SDK stories. The excluded language integration groups remain independently named.
+Use the 41 [expanded groups](../../../initiatives/test-gate-runtime/research/reduction-candidates.csv) in `sdks/wyrd-sdk-python/tests/`, `crates/wyrd/wyrd-server/wyrd-ui/` and `docs/src/`. Apply [the assertion review](../../../initiatives/test-gate-runtime/research/reduction.md#how-to-verify-the-target). Preserve language-specific projections and independent mirrored SDK stories. The excluded language integration groups remain independently named.
 
 ## Acceptance
 

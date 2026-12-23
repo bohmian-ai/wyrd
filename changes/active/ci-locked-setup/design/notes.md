@@ -4,7 +4,7 @@ Status: exploring
 
 ## Outcome
 
-A fresh checkout on a supported runner can install the pinned tools with verification enabled and enter its assigned job. The maintainer selected this first because the [recorded CI failure](../../test-gate-runtime/design/workflow.md#time-evidence) stopped the runner before testing. This change covers the fresh-install portion of [REQ-13](../../test-gate-runtime/spec.md#monorepo-and-ci-workflow) in the [faster verification initiative](../../../initiatives/test-gate-runtime/design.md).
+A fresh checkout on a supported runner can install the pinned tools with verification enabled and enter its assigned job. The maintainer selected this first because the [recorded CI failure](../../../initiatives/test-gate-runtime/research/workflow.md#time-evidence) stopped the runner before testing. This change covers the fresh-install portion of [REQ-13](../../../initiatives/test-gate-runtime/requirements.md#monorepo-and-ci-workflow) in the [initiative roadmap](../../../initiatives/test-gate-runtime/roadmap.md#1-reliability).
 
 ## Failure and ownership
 

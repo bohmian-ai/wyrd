@@ -20,7 +20,7 @@ The scan counted line-leading Rust test and tokio test attributes, Python test_ 
 
 ## Time evidence
 
-[Recorded Linux measurements](../../platform-console/design/rust-build-cycle-evidence.md#L134) on a related working tree include installed CLI 28m10s, identity 4m04s, identity UI 1m38s, board 1m32s, gateway 1m36s and storage 50s. Those six standalone observations total **37m50s**. They do not establish a warm gate floor. They include different prerequisite and cache states. The same report lists failures in usage, policy citations, hosted compaction and Vortex. Recheck them before treating a run as complete. Standalone operator, peer, Kind, release cost and benchmark tasks are not extra terms to add to the gate.
+[Recorded Linux measurements](../../../active/platform-console/design/rust-build-cycle-evidence.md#L134) on a related working tree include installed CLI 28m10s, identity 4m04s, identity UI 1m38s, board 1m32s, gateway 1m36s and storage 50s. Those six standalone observations total **37m50s**. They do not establish a warm gate floor. They include different prerequisite and cache states. The same report lists failures in usage, policy citations, hosted compaction and Vortex. Recheck them before treating a run as complete. Standalone operator, peer, Kind, release cost and benchmark tasks are not extra terms to add to the gate.
 
 Historical GitHub run and job timestamps, rounded to seconds. Links go to the original runs. These older successful workflows used separate TS and Rust journey jobs and a different dependency stage. They predate the current build split. Detailed logs for the October PR returned HTTP 410. Job times include startup and teardown and overlap each other.
 

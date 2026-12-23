@@ -1,7 +1,7 @@
 ---
 id: TASK-012
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-test-gate-runtime
 spec_revision: 2
 requirements: [REQ-10]
@@ -10,7 +10,7 @@ depends_on: []
 
 # Scope Vitest servers to compatible verification stories
 
-Follow the [TypeScript assessment](../design/language-journeys.md#typescript-verification-14-starts-to-two) under `sdks/wyrd-sdk-ts/wyrd/tests/`. Extend the use of `serverTest` and `assistantTest` in `support/{server,assistant}.ts`. Preserve the original files, named outcomes, explicit selectors and per-test fixtures for other cases. Restore the correct environment before each case.
+Follow the [TypeScript assessment](../../../initiatives/test-gate-runtime/research/language-journeys.md#typescript-verification-14-starts-to-two) under `sdks/wyrd-sdk-ts/wyrd/tests/`. Extend the use of `serverTest` and `assistantTest` in `support/{server,assistant}.ts`. Preserve the original files, named outcomes, explicit selectors and per-test fixtures for other cases. Restore the correct environment before each case.
 
 ## Acceptance
 

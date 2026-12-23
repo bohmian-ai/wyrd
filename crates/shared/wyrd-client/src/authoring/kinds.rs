@@ -71,6 +71,27 @@ macro_rules! card_kind {
 }
 
 card_kind!(
+    /// An independently versioned rule without an evaluator.
+    RequirementCard => Requirement
+);
+
+fields!(RequirementCard [card.spec] {
+    one title: Value = "title";
+    one statement: Value = "statement";
+    one description: Value = "description";
+    one category: Value = "category";
+});
+
+card_kind!(
+    /// An ordered set of independently versioned requirements.
+    RequirementSet => RequirementSet
+);
+
+fields!(RequirementSet [card.spec] {
+    list members, add_member: FieldValue = "members";
+});
+
+card_kind!(
     /// A Service Card: a running system, its components, and the Verifiers
     /// that check it.
     Service => Service

@@ -164,6 +164,8 @@ pub fn shell_owners(
         crate::verification::RuntimeLimits::default().execution_timeout,
     );
     AppStateInner {
+        protected_verifiers: Default::default(),
+        allow_requirement_writes: false,
         settings: ServerSettings {
             deployment_profile: DeploymentProfile::Development,
             role: ServerTarget::Combined,

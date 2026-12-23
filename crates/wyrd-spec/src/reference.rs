@@ -1182,6 +1182,7 @@ mod tests {
             requirements: vec![Requirement {
                 id: TaskId::new("judge").expect("fixture requirement id is valid"),
                 statement: "The answer is grounded.".to_owned(),
+                requirement: None,
                 check: Check::Agent(
                     AgentCall {
                         agent,
@@ -1191,6 +1192,7 @@ mod tests {
                     .into(),
                 ),
             }],
+            requirement_bindings: None,
             decide: Decide::All,
             context_capture: None,
             order_by: None,

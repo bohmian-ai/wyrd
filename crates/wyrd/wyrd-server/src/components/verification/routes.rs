@@ -30,7 +30,7 @@ use wyrd_spec::verification::{
 };
 
 use super::service::{InputDownload, VerificationControl};
-use crate::components::auth::Caller;
+use crate::components::auth::{AuthenticatedPrincipal, Caller};
 use crate::components::storage::routes::extract_idempotency_key;
 use crate::http::error::{WyrdErrorResponse, path_rejection, query_rejection};
 use crate::http::middleware::edge_timeout::EdgeTimer;
@@ -1041,7 +1041,7 @@ async fn get_execution_details(
 #[tracing::instrument(
     name = "verification.handle",
     level = "debug",
-    skip(state, caller, body),
+    skip(state, caller, authenticated, body),
     fields(operation = "verification.execute")
 )]
 async fn execute(
@@ -1049,6 +1049,7 @@ async fn execute(
     arrival: Option<Extension<RequestArrival>>,
     edge_timer: Option<Extension<EdgeTimer>>,
     caller: Caller,
+    authenticated: AuthenticatedPrincipal,
     body: Body,
 ) -> Result<Json<VerificationResult>, WyrdErrorResponse> {
     let request: VerificationRequest = decode_body(body).await?;
@@ -1056,6 +1057,7 @@ async fn execute(
         VerificationControl::new(&state)
             .execute(
                 &caller,
+                &authenticated,
                 request,
                 edge_timer.map(|Extension(timer)| timer).as_ref(),
                 arrival.map(|Extension(arrival)| arrival),

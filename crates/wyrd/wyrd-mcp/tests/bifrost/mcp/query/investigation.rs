@@ -148,6 +148,7 @@ impl EvidenceInvestigation {
                 verdict: VerificationVerdict::Failed,
                 requirements: vec![ExecutedRequirement {
                     result: RequirementResult {
+                        lineage: None,
                         id: TaskId::new(id)?,
                         step: None,
                         item_index: None,

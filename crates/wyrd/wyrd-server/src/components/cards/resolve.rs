@@ -232,15 +232,33 @@ impl EffectiveSpecs {
             }
         }
 
+        // Check every authored UID before deduplicating identities. A stale
+        // pin must never be replaced by a matching name and version.
+        let authored = refs.clone();
         refs.sort_by_key(display_ref);
         refs.dedup_by(|left, right| left.same_identity(right));
 
         let resolved_refs = select_card_uids_by_ref_batch(conn, &refs).await?;
-        if let Some(missing) = refs.iter().find(|card_ref| {
-            !resolved_refs
-                .iter()
-                .any(|(resolved, _)| resolved.same_identity(card_ref))
+        let by_identity: HashMap<_, _> = resolved_refs
+            .iter()
+            .map(|(reference, uid)| (reference.identity_key(), uid))
+            .collect();
+        if authored.iter().any(|reference| {
+            reference.uid.as_ref().is_some_and(|uid| {
+                by_identity
+                    .get(&reference.identity_key())
+                    .is_none_or(|resolved| *resolved != uid)
+            })
         }) {
+            return Err(WyrdError::RegistryUnresolvedDependency {
+                message: "a requested dependency is unavailable".to_owned(),
+                details: serde_json::json!({}),
+            });
+        }
+        if let Some(missing) = refs
+            .iter()
+            .find(|card_ref| !by_identity.contains_key(&card_ref.identity_key()))
+        {
             let identity = display_ref(missing);
             return Err(WyrdError::RegistryUnresolvedDependency {
                 message: format!("card dependency {identity} was not found"),
@@ -498,7 +516,9 @@ impl EffectiveSpecs {
             };
             let declared = match &reference.field {
                 SourceField::Input(name) => target.inputs.contains_key(name),
-                SourceField::Outcome(id) => target.all_requirements().any(|r| &r.id == id),
+                SourceField::Outcome(id) => {
+                    target.declared_checks().any(|(check_id, _)| check_id == id)
+                }
             };
             if !declared {
                 return Err(refuse(format!(

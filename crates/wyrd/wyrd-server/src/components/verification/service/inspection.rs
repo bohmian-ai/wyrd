@@ -27,6 +27,7 @@ use wyrd_runtime::permission::{Action, PermissionScope, Resource};
 use wyrd_spec::error::WyrdError;
 
 use wyrd_spec::auth::CardPermissionScope;
+use wyrd_spec::envelope::Spec;
 use wyrd_spec::ids::{ApprovalId, ExecutionId, SlotName, VerificationResultId};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::storage::{DownloadInitResponse, StorageBackendKind};
@@ -220,20 +221,28 @@ fn page<T>(
 
 /// One invocation attempt's public progress, with the disposition `state`
 /// recorded for its step.
-fn invocation(state: &ExecutionState, entry: InvocationRecord) -> ExecutionInvocation {
+fn invocation(
+    state: &ExecutionState,
+    entry: InvocationRecord,
+    restricted: bool,
+) -> ExecutionInvocation {
     let (progress, reason) = match entry.settlement {
         None => (InvocationProgress::Started, None),
         Some(InvocationSettlement::Action { result, .. }) => (
             InvocationProgress::Action {
                 status: result.status,
             },
-            result.reason,
+            if restricted { None } else { result.reason },
         ),
         Some(InvocationSettlement::Requirement { result }) => (
             InvocationProgress::Requirement {
                 outcome: result.result.outcome,
             },
-            Some(result.result.reason),
+            Some(if restricted {
+                format!("{:?}", result.result.outcome)
+            } else {
+                result.result.reason
+            }),
         ),
     };
     ExecutionInvocation {
@@ -849,6 +858,26 @@ impl<'a> VerificationControl<'a> {
         let (status, revision, state) = self
             .accepted(caller, execution_id, LIST_INVOCATIONS)
             .await?;
+        // Checkpoints retain native reasons for recovery. A later action can
+        // echo a registered rule, so restrict every reason in such a run.
+        let restricted = if state.invocations.is_empty() {
+            false
+        } else if let Some(identity) = &state.identity
+            && let Some(uid) = &identity.verifier.uid
+        {
+            let mut conn = self
+                .state
+                .registry_tenant_conn(caller.data_tenant_id)
+                .await?;
+            match get_card_for_reconciliation(&mut conn, uid).await {
+                Ok(row) if exact_ref(&row) == identity.verifier => {
+                    !matches!(row.spec, Spec::Verifier(ref spec) if !spec.has_requirement_references())
+                }
+                _ => true,
+            }
+        } else {
+            true
+        };
         let (items, next_cursor) = page(
             state
                 .invocations
@@ -867,7 +896,7 @@ impl<'a> VerificationControl<'a> {
             status,
             items: items
                 .into_iter()
-                .map(|entry| invocation(&state, entry))
+                .map(|entry| invocation(&state, entry, restricted))
                 .collect(),
             next_cursor,
             history: HistoryProjection {
@@ -894,6 +923,10 @@ impl<'a> VerificationControl<'a> {
         let (_, _, state) = self
             .accepted(caller, execution_id, LIST_PUBLICATIONS)
             .await?;
+        if !state.publications.is_empty() {
+            self.authorize_publications(caller, execution_id, &state)
+                .await?;
+        }
         let (items, next_cursor) = page(
             state.publications.iter().map(|accepted| {
                 let publication = &accepted.publication;
@@ -1157,6 +1190,8 @@ impl<'a> VerificationControl<'a> {
             return Err(invalid("attempt is one-based", "attempt"));
         }
         let (_, _, state) = self.accepted(caller, execution_id, operation).await?;
+        self.authorize_publications(caller, execution_id, &state)
+            .await?;
         state
             .publications
             .into_iter()
@@ -1180,6 +1215,48 @@ impl<'a> VerificationControl<'a> {
                     "iteration_index": selector.iteration_index,
                 }),
             })
+    }
+
+    /// Check current source visibility before exposing publication names or content.
+    async fn authorize_publications(
+        &self,
+        caller: &Caller,
+        execution_id: ExecutionId,
+        state: &ExecutionState,
+    ) -> Result<(), WyrdError> {
+        // A downstream publication can echo a registered rule or its native
+        // reason. Recheck source access before returning content or a URL.
+        let identity = state
+            .identity
+            .as_ref()
+            .ok_or_else(|| execution_not_found(execution_id))?;
+        let uid = identity
+            .verifier
+            .uid
+            .as_ref()
+            .ok_or_else(|| execution_not_found(execution_id))?;
+        let mut conn = self
+            .state
+            .registry_tenant_conn(caller.data_tenant_id)
+            .await?;
+        let row = get_card_for_reconciliation(&mut conn, uid)
+            .await
+            .map_err(|_| execution_not_found(execution_id))?;
+        if exact_ref(&row) != identity.verifier {
+            return Err(execution_not_found(execution_id));
+        }
+        let Spec::Verifier(verifier) = &row.spec else {
+            return Err(execution_not_found(execution_id));
+        };
+        if verifier.has_requirement_references() {
+            crate::components::cards::requirements::authorize_retained_requirements(
+                &mut conn, self.state, caller, verifier,
+            )
+            .await
+            .map_err(|_| execution_not_found(execution_id))?;
+        }
+        conn.commit().await.map_err(registry_db_error)?;
+        Ok(())
     }
 
     /// Cancel queued `execution_id` and answer its status after the

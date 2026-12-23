@@ -45,6 +45,10 @@ pub enum Kind {
     Repository,
     /// Unknown/external card kind.
     External,
+    /// Requirement Card.
+    Requirement,
+    /// Requirement Set Card.
+    RequirementSet,
 }
 
 impl Kind {
@@ -66,6 +70,8 @@ impl Kind {
             Self::Source => "Source",
             Self::Repository => "Repository",
             Self::External => "External",
+            Self::Requirement => "Requirement",
+            Self::RequirementSet => "RequirementSet",
         }
     }
 
@@ -87,10 +93,13 @@ impl Kind {
             Self::Source => CardKind::Source,
             Self::Repository => CardKind::Repository,
             Self::External => CardKind::External,
+            Self::Requirement => CardKind::Requirement,
+            Self::RequirementSet => CardKind::RequirementSet,
         }
     }
 
-    pub(crate) fn from_card_kind(kind: &CardKind) -> Self {
+    /// Project a native Card kind onto its Python representation.
+    pub fn from_card_kind(kind: &CardKind) -> Self {
         match kind {
             CardKind::Data => Self::Data,
             CardKind::Model => Self::Model,
@@ -108,6 +117,8 @@ impl Kind {
             CardKind::Source => Self::Source,
             CardKind::Repository => Self::Repository,
             CardKind::External => Self::External,
+            CardKind::Requirement => Self::Requirement,
+            CardKind::RequirementSet => Self::RequirementSet,
         }
     }
 }

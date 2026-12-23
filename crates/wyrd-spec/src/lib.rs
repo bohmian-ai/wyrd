@@ -30,6 +30,8 @@ pub mod metadata;
 pub mod operator_connection;
 pub mod origin;
 pub mod platform_telemetry;
+/// Contracts for execution of isolated operator definitions.
+pub mod protected;
 pub mod query;
 pub mod redaction;
 pub mod reference;

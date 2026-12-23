@@ -126,6 +126,7 @@ fn drift_outcome(report: Option<DriftReport>) -> Result<ExecutedOutcome, ServerJ
         verdict,
         requirements: vec![ExecutedRequirement {
             result: RequirementResult {
+                lineage: None,
                 id: TaskId::new("drift")?,
                 step: None,
                 item_index: None,

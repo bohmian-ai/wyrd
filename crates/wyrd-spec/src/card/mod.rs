@@ -14,6 +14,7 @@ pub mod operator;
 pub mod policy;
 pub mod prompt;
 pub mod repository;
+pub mod requirement;
 pub mod service;
 pub mod source;
 pub mod trigger;
@@ -2813,19 +2814,20 @@ mod kind_tests {
     use proptest::prelude::*;
     use serde_json::json;
 
-    /// Lock 16 native kinds (15 registrable plus `External`), with `Verifier`
-    /// replacing both `Drift` and `Eval` and no `Workflow`.
+    /// Lock 18 native kinds (17 registrable plus `External`).
     ///
     /// # Panics
     /// Panics when the native or registrable kind set changes.
     #[test]
     fn native_card_kind_count_is_locked() {
         assert_eq!(CardKind::native().len(), CardKind::NATIVE_COUNT);
-        assert_eq!(CardKind::NATIVE_COUNT, 16);
+        assert_eq!(CardKind::NATIVE_COUNT, 18);
         assert_eq!(CardKind::registrable().len(), CardKind::REGISTRABLE_COUNT);
-        assert_eq!(CardKind::REGISTRABLE_COUNT, 15);
+        assert_eq!(CardKind::REGISTRABLE_COUNT, 17);
         assert!(CardKind::registrable().contains(&CardKind::Repository));
         assert!(CardKind::registrable().contains(&CardKind::Verifier));
+        assert!(CardKind::registrable().contains(&CardKind::Requirement));
+        assert!(CardKind::registrable().contains(&CardKind::RequirementSet));
         assert!(!CardKind::registrable().contains(&CardKind::External));
         assert!(
             CardKind::native()
@@ -2863,7 +2865,7 @@ mod kind_tests {
         assert_eq!(decoded, CardKind::External);
     }
 
-    /// Publish exactly the 15 registrable kinds in the CardKind schema, with
+    /// Publish exactly the 17 registrable kinds in the CardKind schema, with
     /// no `External` or retired kind.
     ///
     /// # Panics
@@ -2887,10 +2889,12 @@ mod kind_tests {
         assert!(!enum_values.contains(&json!("Skill")));
         assert!(!enum_values.contains(&json!("SubAgent")));
         assert!(enum_values.contains(&json!("Verifier")));
+        assert!(enum_values.contains(&json!("Requirement")));
+        assert!(enum_values.contains(&json!("RequirementSet")));
         assert!(!enum_values.contains(&json!("Drift")));
         assert!(!enum_values.contains(&json!("Eval")));
         assert!(!enum_values.contains(&json!("Workflow")));
-        assert_eq!(enum_values.len(), 15);
+        assert_eq!(enum_values.len(), 17);
     }
 
     proptest! {

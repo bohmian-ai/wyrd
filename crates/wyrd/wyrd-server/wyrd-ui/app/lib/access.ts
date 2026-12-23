@@ -17,6 +17,7 @@ export const OPERATIONS = {
   cards: ['read', 'write', 'delete'],
   artifacts: ['read', 'write'],
   executions: ['read'],
+  protected_results: ['read'],
   verifier: ['run', 'approve'],
   triggers: ['write'],
   policy: ['lock'],
@@ -44,7 +45,7 @@ export const OPERATION_NAMES: readonly string[] = Object.entries(OPERATIONS).fla
 );
 
 /** The Card kinds a scope may name, in the server's spelling. */
-export const CARD_KINDS = ['Repository', 'Service', 'Model', 'Agent', 'Verifier', 'Data', 'Artifact', 'Experiment', 'Prompt', 'Mcp', 'Audit', 'Trigger', 'Operator'] as const satisfies readonly CardTypes.CardKind[];
+export const CARD_KINDS = ['Repository', 'Service', 'Model', 'Agent', 'Verifier', 'Requirement', 'RequirementSet', 'Data', 'Artifact', 'Experiment', 'Prompt', 'Mcp', 'Audit', 'Trigger', 'Operator'] as const satisfies readonly CardTypes.CardKind[];
 
 /** The scope shapes the grant form offers; the value travels as the form's `scopeType`. */
 export const SCOPE_TYPES = [

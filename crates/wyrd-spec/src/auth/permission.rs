@@ -100,6 +100,10 @@ pub enum Resource {
     /// evidence never requires, and never confers, access to the shared
     /// Verifier's definition or to another parent's executions.
     Executions,
+    /// Approved projections of protected executions, scoped to their public
+    /// subject Card. Reading ordinary executions or Cards does not grant this
+    /// separate permission.
+    ProtectedResults,
     /// Drift-backed Verifier Cards and drift observations.
     Drift,
     /// Artifact bytes and metadata.
@@ -324,6 +328,7 @@ impl Resource {
             Self::Operators => "operators",
             Self::Verifier => "verifier",
             Self::Executions => "executions",
+            Self::ProtectedResults => "protected_results",
             Self::Drift => "drift",
             Self::Artifacts => "artifacts",
             Self::Audit => "audit",
@@ -463,7 +468,8 @@ impl Permission {
     /// - Analytics asset scope: `analytics:read|write|manage_access`.
     /// - GitHub connection scope: `github_connections:read` and `:write`.
     /// - Card family/version scope: `cards:read|write|delete`,
-    ///   `executions:read`, `artifacts:read|write` on any registrable kind;
+    ///   `executions:read`, `protected_results:read`, `artifacts:read|write`
+    ///   on any registrable kind;
     ///   `verifier:run|approve` on a Verifier; `services:install` on a
     ///   Service.
     ///
@@ -490,8 +496,9 @@ impl Permission {
             })
         };
         let actions: &[Action] = match (&self.scope, &self.resource) {
+            (PermissionScope::All | PermissionScope::Card(_), Resource::ProtectedResults)
+            | (PermissionScope::Bifrost(_), Resource::BifrostQuery) => &[Action::Read],
             (PermissionScope::All, _) => return Ok(()),
-            (PermissionScope::Bifrost(_), Resource::BifrostQuery) => &[Action::Read],
             (PermissionScope::Bifrost(_), Resource::BifrostRecord) => &[Action::Write],
             (PermissionScope::Gateway(_), Resource::Gateway)
             | (PermissionScope::Tool(_), Resource::Tool) => &[Action::Invoke],
@@ -700,6 +707,27 @@ impl Permission {
     pub const fn executions_read_any() -> Self {
         Self {
             resource: Resource::Executions,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Read approved protected-result projections for the public subject
+    /// `subject`. The caller also needs ordinary execution and subject access.
+    #[must_use]
+    pub const fn protected_results_read(subject: CardPermissionScope) -> Self {
+        Self {
+            resource: Resource::ProtectedResults,
+            action: Action::Read,
+            scope: PermissionScope::Card(subject),
+        }
+    }
+
+    /// Read approved protected-result projections for every subject.
+    #[must_use]
+    pub const fn protected_results_read_any() -> Self {
+        Self {
+            resource: Resource::ProtectedResults,
             action: Action::Read,
             scope: PermissionScope::All,
         }
@@ -1206,11 +1234,13 @@ impl FromStr for Permission {
         let Some((resource, action)) = value.split_once(':') else {
             return Err(PermissionParseError);
         };
-        Ok(Self {
+        let permission = Self {
             resource: parse_resource(resource)?,
             action: parse_action(action)?,
             scope: PermissionScope::All,
-        })
+        };
+        permission.validate().map_err(|_| PermissionParseError)?;
+        Ok(permission)
     }
 }
 
@@ -1221,6 +1251,7 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "operators" => Resource::Operators,
         "verifier" => Resource::Verifier,
         "executions" => Resource::Executions,
+        "protected_results" => Resource::ProtectedResults,
         "drift" => Resource::Drift,
         "artifacts" => Resource::Artifacts,
         "audit" => Resource::Audit,
@@ -1490,6 +1521,7 @@ mod tests {
             Resource::Services,
             Resource::Operators,
             Resource::Verifier,
+            Resource::ProtectedResults,
             Resource::Drift,
             Resource::Artifacts,
             Resource::Audit,
@@ -1871,6 +1903,65 @@ mod tests {
             .is_err(),
             "the retired Verifier UID scope does not decode"
         );
+    }
+
+    /// Protected projections have their own Card-scoped read authority.
+    #[test]
+    fn protected_results_read_is_independent_and_card_scoped() {
+        use crate::auth::CardPermissionScope;
+        use crate::envelope::CardKind;
+        use crate::ids::{CardName, CardUid};
+
+        let name = CardName::new("payments").expect("name");
+        let family = CardPermissionScope::family(CardKind::Repository, name.clone());
+        let exact = CardPermissionScope::version(
+            CardKind::Repository,
+            name,
+            CardUid::new("01927b4c-0000-7000-8000-000000000001").expect("UID"),
+        );
+        let other = CardPermissionScope::family(
+            CardKind::Repository,
+            CardName::new("ledger").expect("name"),
+        );
+        let required = Permission::protected_results_read(exact.clone());
+        let grant = Permission::protected_results_read(family.clone());
+        assert!(grant.covers(&required));
+        assert!(!grant.covers(&Permission::protected_results_read(other)));
+        assert!(!required.covers(&grant));
+        assert!(PermissionSet::from_iter([Permission::wildcard()]).contains(&required));
+        assert!(
+            !PermissionSet::from_iter([
+                Permission::card_read(),
+                Permission::executions_read(family),
+            ])
+            .contains(&required)
+        );
+        assert!(
+            !PermissionSet::from_iter([required.clone()])
+                .contains(&Permission::executions_read(exact))
+        );
+        assert_eq!(
+            "protected_results:read"
+                .parse::<Permission>()
+                .expect("operation"),
+            Permission::protected_results_read_any()
+        );
+        let wire = serde_json::to_value(&required).expect("serialize");
+        assert_eq!(wire["resource"], "protected_results");
+        assert_eq!(
+            serde_json::from_value::<Permission>(wire.clone()).expect("decode"),
+            required
+        );
+        let mut invalid = wire;
+        invalid["action"] = json!("write");
+        assert!(serde_json::from_value::<Permission>(invalid).is_err());
+        assert!(
+            serde_json::from_value::<Permission>(json!({
+                "resource": "protected_results", "action": "write", "scope": "all"
+            }))
+            .is_err()
+        );
+        assert!("protected_results:write".parse::<Permission>().is_err());
     }
 
     /// Proves `tool:invoke` decodes in both approved wire forms, refuses

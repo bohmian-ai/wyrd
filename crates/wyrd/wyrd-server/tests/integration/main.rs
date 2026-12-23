@@ -54,6 +54,15 @@ mod pg_operator_connection_routes;
 mod pg_operator_delivery;
 /// Principal discovery and Role assignment over the authenticated HTTP routes.
 mod pg_principal_roles;
+/// Disclosure checks across isolated deployment surfaces.
+mod pg_protected_disclosure;
+/// Isolated operator definitions and public projections.
+mod pg_protected_requirements;
+/// Protected evidence and feedback across tenants on one server.
+mod pg_protected_tenants;
+/// Registered requirements, resolution and invocation history across tenants.
+mod pg_requirement_identity;
+mod pg_requirements;
 mod pg_router_smoke;
 /// Browser RUM admission against tenant resource budgets.
 mod pg_rum_admission;

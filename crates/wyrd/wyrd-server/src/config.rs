@@ -2869,6 +2869,13 @@ pub struct WyrdServerConfig {
     /// Verification runtime configuration.
     #[serde(default)]
     pub verification: VerificationConfig,
+    /// Permit registering Requirement Cards and Verifiers that reference them.
+    /// Enable only after every listing client and worker supports the new kinds.
+    #[serde(default)]
+    pub allow_requirement_writes: bool,
+    /// Explicit mappings to separately isolated, operator-owned Verifiers.
+    #[serde(default)]
+    pub protected_verifiers: Vec<ProtectedVerifierConfig>,
     /// Operator-owned gateway credential sources.
     #[serde(default)]
     pub gateway: GatewayConfig,
@@ -2885,6 +2892,50 @@ pub struct WyrdServerConfig {
     /// leaves the deployment without recoverable stored secrets.
     #[serde(default)]
     pub kms: KmsConfig,
+}
+
+/// An operator reviewed binding to a Verifier on an isolated Wyrd deployment.
+/// Changing a published binding requires a new public identity.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedVerifierConfig {
+    /// Tenant allowed to publish and use this binding.
+    pub tenant: wyrd_spec::DataTenantId,
+    /// Public identity with a deployment assigned UID.
+    pub verifier: wyrd_spec::reference::CardRef,
+    /// HTTPS origin of the isolated operator deployment.
+    pub origin: String,
+    /// Exact Verifier UID on the isolated deployment.
+    pub private_verifier: wyrd_spec::ids::CardUid,
+    /// Fixed subject UID on the isolated deployment.
+    pub private_subject: wyrd_spec::ids::CardUid,
+    /// File containing the isolated execution service credential.
+    pub execution_token_file: PathBuf,
+    /// File containing a separate isolated inspection credential.
+    pub inspection_token_file: PathBuf,
+    /// Tenant principals allowed to activate or revoke the binding.
+    pub publishers: Vec<wyrd_spec::auth::PrincipalId>,
+    /// Tenant principals allowed to inspect the private root definition.
+    pub inspectors: Vec<wyrd_spec::auth::PrincipalId>,
+    /// Reviewed mapping of private check IDs to public check IDs.
+    pub public_checks: BTreeMap<wyrd_spec::verification::TaskId, wyrd_spec::verification::TaskId>,
+    /// Exact customer rules and sets approved for this public version.
+    #[serde(default)]
+    pub requirements: wyrd_spec::card::requirement::RequirementSelection,
+    /// Map each public check ID to the exact customer rule it judges.
+    #[serde(default)]
+    pub public_rule_checks:
+        BTreeMap<wyrd_spec::verification::TaskId, wyrd_spec::reference::CardRef>,
+}
+
+impl Debug for ProtectedVerifierConfig {
+    /// Do not include private identities, origins, or credential paths in logs.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProtectedVerifierConfig")
+            .field("tenant", &self.tenant)
+            .field("verifier", &self.verifier)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WyrdServerConfig {

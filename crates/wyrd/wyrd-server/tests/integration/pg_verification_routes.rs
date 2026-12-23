@@ -3087,6 +3087,22 @@ async fn details_preserve_retained_execution_evidence() {
         .await;
         assert_eq!((status, &again), (StatusCode::OK, &details));
     }
+    let (status, page) = get(
+        &server,
+        &jwt,
+        &format!("/v1/verification/executions/{queued}/invocations"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page["items"]
+            .as_array()
+            .expect("invocation page")
+            .iter()
+            .any(|item| item["producer"]["step_id"] == "tally-counted"
+                && item["reason"] == "counted"),
+        "ordinary inline checks retain their original reasons: {page}"
+    );
     assert_eq!(
         compacted(&visible_details(&server, &jwt, &direct_id).await),
         direct,

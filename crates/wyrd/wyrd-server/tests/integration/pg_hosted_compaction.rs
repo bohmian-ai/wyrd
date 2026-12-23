@@ -2070,6 +2070,7 @@ async fn hosted_governed_gateway_summary_fallback_and_stop() {
             let engine = blocks.engine(
                 state,
                 Execution {
+                    suppress_gateway_payload: false,
                     caller: admin,
                     verifier: &verifier_scope,
                     routes: &BTreeMap::new(),

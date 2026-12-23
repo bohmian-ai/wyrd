@@ -41,6 +41,8 @@ pub fn cards_router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_cards_http, declare_card_http))
         .routes(routes!(card_inventory_http))
         .routes(routes!(super::lookup::lookup_cards_http))
+        .routes(routes!(super::requirements::resolve_http))
+        .routes(routes!(super::requirements::history_http))
         .routes(routes!(super::lookup::related_cards_http))
         .routes(routes!(super::lookup::list_repositories_http))
         .routes(routes!(get_card_http, delete_card_http))

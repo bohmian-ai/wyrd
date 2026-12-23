@@ -226,12 +226,11 @@ impl Support {
     pub(crate) fn scheduler(&self, capacity: &Arc<Semaphore>) -> VerificationScheduler {
         let state = self.server.state();
         VerificationScheduler::new(
-            state.postgres.wyrd().clone(),
+            state.clone(),
             self.server.operator_pool(),
             VerifierExecutionQueue::default(),
             BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
             DriftEngine::new(state.clone(), Duration::from_secs(30)),
-            Arc::clone(&state.tenant_policies),
             Duration::from_secs(1),
         )
         .with_groups(
@@ -249,12 +248,11 @@ impl Support {
     ) -> VerificationScheduler {
         let state = self.server.state();
         VerificationScheduler::new(
-            state.postgres.wyrd().clone(),
+            state.clone(),
             self.server.operator_pool(),
             VerifierExecutionQueue::default(),
             authority,
             DriftEngine::new(state.clone(), Duration::from_secs(30)),
-            Arc::clone(&state.tenant_policies),
             Duration::from_secs(1),
         )
         .with_groups(

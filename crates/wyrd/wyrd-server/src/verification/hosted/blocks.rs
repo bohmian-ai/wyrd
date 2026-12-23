@@ -88,6 +88,8 @@ pub struct HostedBlocks {
 
 /// The per-execution inputs an engine is bound to.
 pub struct Execution<'a> {
+    /// Referenced rule contents must stay out of tenant gateway payload capture.
+    pub suppress_gateway_payload: bool,
     /// The accepted authority every Card, evidence, query, tool, and model
     /// call is authorized and audited as.
     pub caller: &'a Caller,
@@ -240,6 +242,7 @@ impl HostedBlocks {
             None => evidence,
         });
         let binding = Arc::new(ExecutionBinding {
+            suppress_gateway_payload: execution.suppress_gateway_payload,
             state: state.clone(),
             caller: caller.clone(),
             verifier: execution.verifier.clone(),
@@ -288,6 +291,8 @@ impl HostedBlocks {
 /// or Python budgets. It owns nothing that owns it: [`Blocks`] holds it, and
 /// the Agent executor holds it as its toolset.
 struct ExecutionBinding {
+    /// Whether nested model calls may contain a referenced rule.
+    suppress_gateway_payload: bool,
     /// Server state every Card, evidence, query, tool, and model call uses.
     state: AppState,
     /// The accepted caller every one of them is authorized and audited as.
@@ -434,6 +439,15 @@ impl ExecutionBinding {
             Some(binding.caller.clone()),
             binding.verifier.clone(),
         ));
+        let gateway = ServerWyrdGatewayCaller::new(binding.state.clone(), binding.caller.clone())
+            .attributed(Some(binding.subject.clone()))
+            .admitted(binding.mode.as_str(), Arc::clone(&binding.model_calls))
+            .timed(binding.envelopes.clone());
+        let gateway = if binding.suppress_gateway_payload {
+            gateway.without_payload()
+        } else {
+            gateway
+        };
         let executor = AgentExecutor::new(
             Arc::default(),
             Arc::clone(&registry) as Arc<dyn AgentCardResolver>,
@@ -441,19 +455,18 @@ impl ExecutionBinding {
         )
         .with_evidence(Arc::clone(&binding.evidence) as Arc<dyn EvidenceReader>)
         .with_toolset(Arc::clone(binding) as Arc<dyn AgentToolset>)
-        .with_wyrd_gateway(Arc::new(
-            ServerWyrdGatewayCaller::new(binding.state.clone(), binding.caller.clone())
-                .attributed(Some(binding.subject.clone()))
-                .admitted(binding.mode.as_str(), Arc::clone(&binding.model_calls))
-                .timed(binding.envelopes.clone()),
-        ))
+        .with_wyrd_gateway(Arc::new(gateway))
         .with_route_overrides(binding.routes.clone())
         .with_prepared_schemas(Arc::clone(&binding.schemas))
         .with_journal(Arc::new(HostedJournal::new(
             binding.caller.data_tenant_id,
             binding.execution.as_ref().map(|run| run.execution_id()),
         )));
-        if let Some(run) = &binding.execution {
+        // A check can render a referenced rule into the conversation. Do not
+        // persist that conversation in the tenant's execution event store.
+        if let Some(run) = &binding.execution
+            && !binding.suppress_gateway_payload
+        {
             executor.with_session(
                 Arc::new(HostedSessionStore::for_run_state(Arc::clone(run)))
                     as Arc<dyn skald_agent::SessionMemory>,
@@ -952,6 +965,7 @@ mod pg_tests {
                 let engine = blocks.engine(
                     &state,
                     Execution {
+                        suppress_gateway_payload: false,
                         caller: &caller,
                         verifier: &uid,
                         routes: &routes,

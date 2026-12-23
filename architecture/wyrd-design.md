@@ -422,7 +422,7 @@ regroups sources, infers compression, or owns a billing cap; mechanics are in
 
 ## Kind catalog
 
-Wyrd registers 13 native Card kinds. `CardKind::External` is a non-registrable
+Wyrd registers 15 native Card kinds. `CardKind::External` is a non-registrable
 discriminator used when reading foreign or unknown kind metadata. The foreign
 payload remains opaque and source-specific; it is not a Wyrd Card. There is no
 `ExternalSpec` and no External Card declaration path.
@@ -432,7 +432,7 @@ payload remains opaque and source-specific; it is not a Wyrd Card. There is no
 | Data plane    | Data, Model, Artifact, Experiment |
 | Agent plane   | Prompt, Agent, Mcp |
 | Composition   | Service |
-| Governance    | Audit |
+| Governance    | Audit, Requirement, RequirementSet |
 | Observability | Verifier |
 | Reaction      | Trigger, Operator |
 | Source control| Repository |
@@ -2089,7 +2089,8 @@ spec:
   description?: string
   inputs: { <slot>: InputSlot }              # json | media | trace | samples
   steps?: [Step]                             # id, action, when?, depends_on?, retries?, timeout_seconds?, requirements?
-  requirements?: [Requirement]               # id, statement, check — whole-Verifier
+  requirements?: [Requirement]               # id, statement or requirement, check
+  requirement_bindings?: RequirementBindings # selected sets, rules and checks
   decide?: all | { pass_rate: { threshold } } # default all
   queue_only: bool                           # server-derived at registration; never authored
 ```
@@ -2101,6 +2102,35 @@ declares the `publish` tool, a step is an `approval`, or a slot declares
 `deferred: true`, else
 `false`. A value an author sends is replaced, never honored. Every queued-only
 form is derived here at registration; execution never re-infers it.
+
+### Registered requirements
+
+A Requirement declares a nonblank statement and optional title, description and
+category. A RequirementSet pins a nonempty flat ordered list of Requirements.
+Registration resolves local siblings and external references to server UIDs,
+rejects conflicting versions, and removes repeated members in first occurrence
+order. Sets have no checks. The Verifier can use an inline `statement` or a
+`requirement` reference for each occurrence, with exactly one of the two.
+`requirement_bindings` at either scope selects sets and direct rules and maps
+each selected rule to one or more distinct check IDs. Inline occurrences keep
+their order; mappings follow in authored order. IDs remain unique throughout
+the Verifier. The stored spec retains the references and bindings; the engine
+compiles a transient copy using the authorized pinned statements.
+
+`POST /v1/cards/requirements/resolve` returns a version 1 manifest with the
+resolved sets, first seen rules, all contributing sets and the direct flag.
+Every supplied pin is checked before deduplication. Resolution is advisory:
+registration and execution independently check all sources. A missing or hidden
+member rejects the whole selection. Selection and expansion are bounded to
+1,000 entries. `POST /v1/cards/requirements/history` pages actual invocations by
+exact rule and optional subject. The index keys execution, check ID, item and
+iteration, so repeated delivery cannot create a second occurrence. Readers need
+current access to the rule, its sets, the Verifier and the execution subject.
+Rule text is restored only after source authorization; the durable result stores
+the source identity and configuration digest. Normal inline results are unchanged.
+
+The optional isolated execution boundary is described in
+[`protected-execution.md`](protected-execution.md).
 
 | Slot | Evidence |
 |---|---|
@@ -4295,6 +4325,8 @@ relationship tests all project from it:
   `Service.verified_by`, `Repository.verified_by` — each binding's `verifier`, `runs_on`, and
   `on_failure[]`
 - `Agent.prompt`
+- `RequirementSet.members`; Verifier and step `requirements[].requirement`;
+  `requirement_bindings.requirement_sets[]`, `requirements[]`, and `checks[].requirement`
 - Verifier refs: `agent` action and check `agent`, `code` Artifact `source`,
   and drift check `signal.baseline_ref`
 - Heavy anchors: `Model`/`Data`/`Experiment` `*_refs`, `Artifact` refs

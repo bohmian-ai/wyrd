@@ -1407,6 +1407,8 @@ pub enum ScheduleSkip {
     AuthorityUnavailable,
     /// The scheduled enqueue refused the occurrence.
     Refused(EnqueueRefusal),
+    /// The owner's selected requirements were unavailable or not ready.
+    RequirementsUnavailable,
     /// The stored schedule no longer parses; the cursor was disarmed.
     InvalidSchedule,
     /// An exhausted tenant resource budget with an explicit `reject` refused

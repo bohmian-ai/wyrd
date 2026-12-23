@@ -1,0 +1,18 @@
+# Replace all identities and paths with deployment owned values. The private
+# deployment must be isolated from customer credentials and networks.
+[[protected_verifiers]]
+tenant = "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b01"
+verifier = { kind = "Verifier", name = "approved-review", version = "1.0.0", uid = "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b02" }
+origin = "https://operator-wyrd.example"
+private_verifier = "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b03"
+private_subject = "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b04"
+execution_token_file = "/run/secrets/protected-execution-token"
+inspection_token_file = "/run/secrets/protected-inspection-token"
+publishers = ["01890f28-7c4a-7cc3-98e7-4f4a3c2d1b05"]
+inspectors = ["01890f28-7c4a-7cc3-98e7-4f4a3c2d1b06"]
+# Optional customer selections. Pin the actual registered Card UIDs.
+# requirements = { requirement_sets = [{ kind = "RequirementSet", name = "review-rules", version = "1.0.0", uid = "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b07" }], requirements = [] }
+# public_rule_checks = { review = { kind = "Requirement", name = "review-rule", version = "1.0.0", uid = "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b08" } }
+
+[protected_verifiers.public_checks]
+private-check = "review"

@@ -950,6 +950,27 @@ run = [
 description = "Run the Verifier Python sandbox and registered-Artifact code tests against the real Monty worker and test Postgres"
 run = "scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-server --test integration -E 'test(/^(sandbox_worker|pg_hosted_artifacts)::/)'"
 
+[tasks."test:requirements:protected"]
+description = "Run the protected requirements fixture with the CLI and both public SDKs"
+depends = ["build:server", "py:setup", "ts:build"]
+run = """
+set -eu
+cargo build --locked -p wyrd-cli --bin wyrd
+export WYRD_TEST_CLI_BINARY="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/debug/wyrd"
+export WYRD_PROTECTED_PYTHON="$PWD/sdks/wyrd-sdk-python/.venv/bin/python"
+command -v node >/dev/null
+export WYRD_PROTECTED_NODE="$(command -v node)"
+unset WYRD_PROTECTED_PYTHONPATH
+test -x "$WYRD_TEST_CLI_BINARY"
+test -x "$WYRD_PROTECTED_PYTHON"
+"$WYRD_PROTECTED_PYTHON" -c 'import wyrd'
+scripts/postgres/with-test-postgres.sh -- bash -c '
+  mise run db:migrate:all:inner &&
+  cargo nextest run --locked -p wyrd-server --features test-support --test integration --test-threads=1 \\
+    -E "test(=pg_protected_requirements::isolated_definitions_require_operator_authority_and_project_only_approved_fields)" --no-tests=fail
+'
+"""
+
 [tasks."test:server:startup"]
 description = "Official image journeys: the development setup, then the team deployment"
 run = ["mise run test:server:startup:dev", "mise run test:server:startup:prod"]
@@ -1666,7 +1687,7 @@ cargo run --locked -q -p wyrd-spec --example gen_schemas --features server -- co
 description = "Fail if UI problem examples, TypeScript error codes, TypeScript wire types, UI theme tokens, or the UI component catalog drift from source"
 run = """
 set -eu
-GENERATED="crates/wyrd-spec/schemas/ui_problem_examples.json sdks/wyrd-sdk-ts/wyrd/src/error-codes.ts sdks/wyrd-sdk-ts/wyrd/src/card-types.ts"
+GENERATED="crates/wyrd-spec/schemas/ui_problem_examples.json crates/wyrd-spec/schemas/requirement-manifest-v1.schema.json sdks/wyrd-sdk-ts/wyrd/src/error-codes.ts sdks/wyrd-sdk-ts/wyrd/src/card-types.ts"
 BEFORE=$(mktemp)
 AFTER=$(mktemp)
 trap 'rm -f "$BEFORE" "$AFTER"' EXIT
@@ -1816,8 +1837,8 @@ depends = ["test:bifrost:gate"]
 
 [tasks."gate:rust:journeys"]
 hide = true
-description = "Gate shard: the identity, Rust SDK, installed-CLI local development, docs example, and KMS Vault journeys"
-depends = ["test:identity:journey", "test:rust-sdk:journey", "test:local-dev:journey", "test:examples", "test:kms:vault"]
+description = "Gate shard: identity, Rust SDK, protected requirements, local development, docs examples, and KMS Vault journeys"
+depends = ["test:identity:journey", "test:rust-sdk:journey", "test:requirements:protected", "test:local-dev:journey", "test:examples", "test:kms:vault"]
 
 [tasks."gate:storage"]
 hide = true

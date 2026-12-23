@@ -2901,6 +2901,7 @@ pub(crate) mod tests {
                 requirements: vec![Requirement {
                     id: TaskId::new("judge").expect("fixture requirement id is valid"),
                     statement: "The answer follows the policy.".to_owned(),
+                    requirement: None,
                     check,
                 }],
                 ..assert_verifier()

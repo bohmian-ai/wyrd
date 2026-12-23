@@ -89,10 +89,14 @@ async fn target_exists(
 ) -> Result<bool, WyrdError> {
     Ok(match scope {
         PermissionScope::Card(exact @ CardPermissionScope::Version { uid, .. }) => {
-            card_scopes(conn, std::slice::from_ref(uid))
+            let ordinary = card_scopes(conn, std::slice::from_ref(uid))
                 .await?
                 .get(uid)
-                .is_some_and(|stored| stored == exact)
+                .is_some_and(|stored| stored == exact);
+            ordinary
+                || wyrd_sql::queries::protected::scope_exists(conn, exact)
+                    .await
+                    .map_err(store_error)?
         }
         PermissionScope::Bifrost(BifrostPermissionScope::Table(table)) => {
             table_fqn_by_uid(conn, table.table_uid)

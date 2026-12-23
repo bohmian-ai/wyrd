@@ -50,10 +50,13 @@ use wyrd_spec::refs::ReferenceSlotVisitor;
 use wyrd_spec::registry::CardSubmission;
 
 pub use kinds::{
-    Agent, Artifact, Audit, Binding, Component, Data, Experiment, Mcp, Model, Operator, Service,
-    Table, Trigger,
+    Agent, Artifact, Audit, Binding, Component, Data, Experiment, Mcp, Model, Operator,
+    RequirementCard, RequirementSet, Service, Table, Trigger,
 };
-pub use verifier::{Action, Check, InputSlot, Requirement, Step, Trace, Verifier};
+pub use verifier::{
+    Action, Check, InputSlot, Requirement, RequirementBinding, RequirementBindings, Step, Trace,
+    Verifier,
+};
 pub use wyrd_spec::verification::ExecutionPlan;
 
 /// One step of a location inside an authored value.
@@ -621,6 +624,8 @@ card_ref_shorthands!(
     verifier => Verifier,
     trigger => Trigger,
     operator => Operator,
+    requirement => Requirement,
+    requirement_set => RequirementSet,
 );
 
 impl CardRef {

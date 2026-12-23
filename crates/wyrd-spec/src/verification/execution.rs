@@ -30,7 +30,10 @@ use crate::auth::Sha256Hex;
 use crate::card::agent::{Authored, Compiled, ExecutionRoute, PromptForm, ToolId};
 use crate::card::verifier::{Check, CodeRuntime};
 use crate::error::WyrdError;
-use crate::ids::{ApprovalId, CardUid, EvidenceId, ExecutionId, GroupId, RepositoryId, SlotName};
+use crate::ids::{
+    ApprovalId, CardUid, EvidenceId, ExecutionId, GroupId, RepositoryId, SlotName,
+    VerificationResultId,
+};
 use crate::origin::CommitSha;
 use crate::reference::CardRef;
 use crate::storage::ids::UploadId;
@@ -651,6 +654,9 @@ pub struct RequirementResult<T = Map<String, Value>> {
     pub iteration_index: Option<u32>,
     /// The requirement statement.
     pub statement: String,
+    /// Exact registered rule and selection provenance for this occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<RequirementResultLineage>,
     /// The outcome.
     pub outcome: RequirementOutcome,
     /// Why the outcome holds.
@@ -681,6 +687,98 @@ pub struct RequirementResult<T = Map<String, Value>> {
     /// Check-specific detail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<RequirementDetail>,
+}
+
+/// Immutable identity of a registered rule check in one execution.
+///
+/// Step, item and iteration coordinates are carried by the enclosing result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RequirementResultLineage {
+    /// Exact rule Card.
+    pub rule: CardRef,
+    /// All selected sets containing this rule, in selection order.
+    pub set_refs: Vec<CardRef>,
+    /// Whether the rule was also selected directly.
+    pub direct: bool,
+    /// Exact Verifier that declared this check.
+    pub verifier: CardRef,
+    /// Exact subject, when the execution has one.
+    pub subject: Option<CardRef>,
+    /// Execution that ran this occurrence.
+    pub execution_id: ExecutionId,
+    /// Canonical digest of the effective check configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_digest: Option<crate::envelope::SpecHash>,
+}
+
+/// An indexed occurrence of a registered rule in a completed execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RequirementHistoryEntry {
+    /// Selected result containing this occurrence.
+    pub result_id: VerificationResultId,
+    /// Verifier unique check ID.
+    pub id: TaskId,
+    /// Owning step, if any.
+    pub step: Option<TaskId>,
+    /// Native fanout coordinate, if any.
+    pub item_index: Option<u32>,
+    /// Native repeat coordinate, if any.
+    pub iteration_index: Option<u32>,
+    /// Exact source and execution identity.
+    pub lineage: RequirementResultLineage,
+    /// Outcome of this actual invocation.
+    pub outcome: RequirementOutcome,
+    /// Safe explanation of the outcome.
+    pub reason: String,
+    /// Original evidence slots used by the check in this execution. Resolving
+    /// their contents requires the normal execution evidence permissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_slots: Vec<SlotName>,
+}
+
+/// A keyset position for requirement execution history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RequirementHistoryPosition {
+    /// Execution identity at the position.
+    pub execution_id: ExecutionId,
+    /// Check ID at the position.
+    pub id: TaskId,
+    /// Fanout coordinate, or `None` for a single invocation.
+    pub item_index: Option<u32>,
+    /// Repeat coordinate, or `None` for a single invocation.
+    pub iteration_index: Option<u32>,
+}
+
+/// Read one page of executions of an exact registered rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RequirementHistoryRequest {
+    /// Exact rule to query.
+    pub rule: CardRef,
+    /// Optionally restrict results to one exact subject.
+    pub subject: Option<CardRef>,
+    /// Maximum entries, from one to 100.
+    pub limit: Option<u32>,
+    /// Position returned by the previous page for this selection.
+    pub after: Option<RequirementHistoryPosition>,
+}
+
+/// A permission filtered page of rule execution history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RequirementHistoryPage {
+    /// Actual invocations, ordered by execution and native coordinates.
+    pub entries: Vec<RequirementHistoryEntry>,
+    /// Position of the last entry when another page is available.
+    pub next: Option<RequirementHistoryPosition>,
 }
 
 /// `GET /v1/verification/executions/{execution_id}/details` response: what
@@ -1572,6 +1670,7 @@ impl RequirementResult {
             })?),
         };
         Ok(RequirementResult {
+            lineage: self.lineage,
             id: self.id,
             step: self.step,
             item_index: self.item_index,

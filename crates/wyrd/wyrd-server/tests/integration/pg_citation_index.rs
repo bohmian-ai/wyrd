@@ -2561,6 +2561,7 @@ impl Desk {
         blocks.engine(
             self.server.state(),
             Execution {
+                suppress_gateway_payload: false,
                 caller: &caller,
                 verifier: &scope,
                 routes: &BTreeMap::new(),
@@ -2939,9 +2940,12 @@ async fn csv_window(selection: CsvSelection) {
     let mut rows = [String::new(), String::new(), String::new()];
     for (page, read) in reads.iter().enumerate() {
         for unit in read["units"].as_array().expect("read pieces") {
-            let at = unit["source"]["locator"]["lines"]["start"]
-                .as_u64()
-                .expect("line") as usize;
+            let at = usize::try_from(
+                unit["source"]["locator"]["lines"]["start"]
+                    .as_u64()
+                    .expect("line"),
+            )
+            .expect("line fits in usize");
             assert_eq!(unit["source"], source(at));
             assert!(seen.insert(unit["reference"].as_str().expect("ID")));
             let piece = unit["text"].as_str().expect("piece");
@@ -3125,7 +3129,10 @@ async fn repeated_selections(include_passage: bool) {
         let citations = vec![json!({"reference": id, "quote": null}); current.1];
         let verdict = json!({"outcome":"passed","reason":"within policy","citations":citations});
         let wire = json!({"role":"assistant","content":verdict.to_string()});
-        assert!(serde_json::to_vec(&wire).expect("wire bytes").len() < ROOM as usize / 4);
+        assert!(
+            serde_json::to_vec(&wire).expect("wire bytes").len()
+                < usize::try_from(ROOM).expect("room fits in usize") / 4
+        );
         let response = completion(wire);
         current.3 = Some(
             ledger
@@ -3139,7 +3146,7 @@ async fn repeated_selections(include_passage: bool) {
     .await;
     let blocks = desk.highlight_blocks(&process).await;
     desk.upload(&policy).await;
-    assert!(MANY * LINE_BYTES > ROOM as usize);
+    assert!(MANY * LINE_BYTES > usize::try_from(ROOM).expect("room fits in usize"));
     let mut settled = None;
     let mut source_room = None;
     // Compare the same read on a warm original before the model answers.
@@ -3205,7 +3212,11 @@ async fn repeated_selections(include_passage: bool) {
                     "no validation after refusal"
                 );
                 assert_eq!(observed.unreserved, 0, "{observed:?}");
-                assert!(observed.count * LINE_BYTES <= room as usize, "{observed:?}");
+                assert!(
+                    observed.count * LINE_BYTES
+                        <= usize::try_from(room).expect("room fits in usize"),
+                    "{observed:?}"
+                );
             } else {
                 let judged = json!(outcome.expect("fitting selections").value);
                 let requirement = &judged["requirements"][0];

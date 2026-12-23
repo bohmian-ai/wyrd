@@ -14,6 +14,8 @@ pub mod health;
 pub mod operators;
 pub mod platform;
 pub mod principals;
+/// Isolated operator Verifier publication and public result projection.
+pub mod protected;
 pub mod rum;
 pub mod storage;
 /// Tenant resource policy administration, the budget cache and its refresh.

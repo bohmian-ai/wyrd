@@ -53,6 +53,11 @@ const OLDEST_READABLE_FORMAT: u32 = 3;
 pub struct ExecutionState {
     /// The state format, [`EXECUTION_STATE_FORMAT`] when written.
     pub format: u32,
+    /// This execution can contain registered requirement data, including in
+    /// intermediate attempts and hosted session turns. Ordinary checkpoints
+    /// omit the marker and retain their original representation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registered_requirements: bool,
     /// The exact execution identity every revision records, so retained
     /// reads never consult the registry; `None` only before the first
     /// revision.

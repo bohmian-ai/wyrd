@@ -889,6 +889,23 @@ export declare class NativeCards {
    */
   lookup(requestJson: string): Promise<NativeLifecycleResult>
   /**
+   * Resolves an exact requirement selection through the shared client.
+   *
+   * # Errors
+   * Returns a napi error if the result cannot be projected.
+   */
+  resolveRequirements(requestJson: string): Promise<NativeLifecycleResult>
+  /** Read a page of actual rule invocations. */
+  requirementHistory(requestJson: string): Promise<NativeLifecycleResult>
+  /** Publish or revoke a protected Verifier. */
+  changeProtected(selectionJson: string, publish: boolean): Promise<NativeLifecycleResult>
+  /** Inspect the private root with an explicit inspector grant. */
+  inspectProtected(selectionJson: string): Promise<NativeLifecycleResult>
+  /** Execute a protected Verifier using inline evidence. */
+  executeProtected(requestJson: string): Promise<NativeLifecycleResult>
+  /** Read an approved protected result under current grants. */
+  protectedResult(executionId: string): Promise<NativeLifecycleResult>
+  /**
    * Reads one page of the Cards related to one exact Card.
    *
    * # Errors

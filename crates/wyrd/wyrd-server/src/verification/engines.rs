@@ -138,6 +138,7 @@ mod tests {
     fn requirement(id: &str, detail: Option<RequirementDetail>) -> ExecutedRequirement {
         ExecutedRequirement {
             result: RequirementResult {
+                lineage: None,
                 id: TaskId::new(id).expect("valid task id"),
                 step: None,
                 item_index: None,

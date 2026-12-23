@@ -54,6 +54,7 @@ fields!(Verifier [card.spec] {
     map inputs, add_input: InputSlot = "inputs";
     list steps, add_step: Step = "steps";
     list requirements, add_requirement: Requirement = "requirements";
+    one requirement_bindings: RequirementBindings = "requirement_bindings";
     one decide: Value = "decide";
     one context_capture: Value = "context_capture";
     one order_by: Value = "order_by";
@@ -381,6 +382,7 @@ fields!(Step [body] {
     list depends_on, add_depends_on: Value = "depends_on";
     one when: Value = "when";
     list requirements, add_requirement: Requirement = "requirements";
+    one requirement_bindings: RequirementBindings = "requirement_bindings";
     one timeout_seconds: Value = "timeout_seconds";
     one retries: Value = "retries";
 });
@@ -413,6 +415,89 @@ impl Requirement {
                 ("check", FieldValue::from(check.into())),
             ]),
         }
+    }
+
+    /// A check of an independently declared rule or a sibling Requirement Card.
+    pub fn linked(
+        id: impl Into<String>,
+        requirement: impl Into<FieldValue>,
+        check: impl Into<Check>,
+    ) -> Self {
+        Self {
+            body: Body::new([
+                ("id", FieldValue::from(id.into())),
+                ("requirement", requirement.into()),
+                ("check", FieldValue::from(check.into())),
+            ]),
+        }
+    }
+}
+
+/// Ordered selections and explicit checks at a Verifier or step scope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequirementBindings {
+    /// The binding's authored fields.
+    body: Body,
+}
+
+impl RequirementBindings {
+    /// An empty selection, ready for sets, rules and checks.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            body: Body::default(),
+        }
+    }
+}
+
+impl Default for RequirementBindings {
+    /// An empty selection.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fields!(RequirementBindings [body] {
+    list requirement_sets, add_requirement_set: FieldValue = "requirement_sets";
+    list requirements, add_requirement: FieldValue = "requirements";
+    list checks, add_check: RequirementBinding = "checks";
+});
+
+impl From<RequirementBindings> for FieldValue {
+    /// The canonical binding object.
+    fn from(bindings: RequirementBindings) -> Self {
+        bindings.body.into_field()
+    }
+}
+
+/// One explicit check of a selected rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequirementBinding {
+    /// The mapping's authored fields.
+    body: Body,
+}
+
+impl RequirementBinding {
+    /// Bind a unique check ID to a selected rule.
+    pub fn new(
+        id: impl Into<String>,
+        requirement: impl Into<FieldValue>,
+        check: impl Into<Check>,
+    ) -> Self {
+        Self {
+            body: Body::new([
+                ("id", FieldValue::from(id.into())),
+                ("requirement", requirement.into()),
+                ("check", FieldValue::from(check.into())),
+            ]),
+        }
+    }
+}
+
+impl From<RequirementBinding> for FieldValue {
+    /// The canonical mapping object.
+    fn from(binding: RequirementBinding) -> Self {
+        binding.body.into_field()
     }
 }
 

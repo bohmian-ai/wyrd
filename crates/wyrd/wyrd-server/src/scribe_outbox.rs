@@ -1680,6 +1680,47 @@ impl ScribeSink {
         })
     }
 
+    /// Index acknowledged results in one tenant transaction. Redelivery uses
+    /// the same occurrence keys, including fanout and repeat coordinates.
+    ///
+    /// # Errors
+    /// Returns a retryable refusal when the history index cannot be written.
+    async fn index_requirements(
+        &self,
+        tenant: DataTenantId,
+        items: &[ScribeWrite],
+        lost: &BTreeSet<usize>,
+    ) -> Result<(), ScribeRefusal> {
+        let entries = items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !lost.contains(i))
+            .filter_map(|(_, item)| match item {
+                ScribeWrite::Result { payload, .. } => Some(payload.history()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let Some(postgres) = &self.groups else {
+            return Err(ScribeRefusal::Scheduling);
+        };
+        let recorded = async {
+            let mut conn = postgres.tenant_conn(tenant).await?;
+            wyrd_sql::queries::requirement_history::record(&mut conn, &entries).await?;
+            conn.commit().await?;
+            Ok::<_, wyrd_sql::SqlError>(())
+        }
+        .await;
+        recorded.map_err(|error| {
+            tracing::warn!(%tenant, %error, "requirement history could not be indexed; the result will be retried");
+            ScribeRefusal::Scheduling
+        })
+    }
+
     /// Whether this sink reaches any Scribe, in-process or over the peer plane.
     #[must_use]
     pub const fn reaches_scribe(&self) -> bool {
@@ -1816,10 +1857,11 @@ impl ScribeSink {
             };
             let key = match item {
                 ScribeWrite::Result { payload, acked, .. }
-                    if acked
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_some() =>
+                    if !payload.history().is_empty()
+                        || acked
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_some() =>
                 {
                     Some(payload.result_id().as_uuid())
                 }
@@ -2505,9 +2547,11 @@ impl OutboxSink for ScribeSink {
             | ScribeWrite::QueryProfile(row)
             | ScribeWrite::Status { row, .. } => row.as_ref().map_or(0, StagedRow::owned_bytes),
             ScribeWrite::Capture(capture) => capture.content_bytes(),
-            ScribeWrite::Result { payload, .. } => {
-                payload.rows().iter().map(ResultRow::owned_bytes).sum()
-            }
+            ScribeWrite::Result { payload, .. } => payload
+                .rows()
+                .iter()
+                .map(ResultRow::owned_bytes)
+                .fold(payload.history_weight(), usize::saturating_add),
             ScribeWrite::ExecutionInputs { row, .. } => row.owned_bytes(),
             ScribeWrite::Object { row, .. } | ScribeWrite::Fenced { row, .. } => row.owned_bytes(),
             ScribeWrite::FencedRows { rows, .. } => {
@@ -2574,6 +2618,7 @@ impl OutboxSink for ScribeSink {
                 .await?;
         }
         self.schedule_groups(tenant, items, &lost).await?;
+        self.index_requirements(tenant, items, &lost).await?;
         count_lost::<Self>(lost.len(), LossReason::Rejected);
         for (index, item) in items.iter().enumerate() {
             if let ScribeWrite::ExecutionInputs {
@@ -2786,6 +2831,7 @@ mod tests {
             verdict: VerificationVerdict::Failed,
             requirements: vec![ExecutedRequirement {
                 result: RequirementResult {
+                    lineage: None,
                     id: TaskId::new("drift").expect("task id"),
                     step: None,
                     item_index: None,
@@ -3215,6 +3261,7 @@ mod tests {
         let value = 64 * 1024;
         let requirement = ExecutedRequirement {
             result: RequirementResult {
+                lineage: None,
                 id: TaskId::new("judge").expect("task id"),
                 step: None,
                 item_index: None,

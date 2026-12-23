@@ -29,7 +29,7 @@ use wyrd_spec::verification::{PublicationName, TaskId, VerificationBindingStatus
 
 use super::principals::{parse_args, tool};
 use super::{WyrdMcpHandler, structured};
-use crate::components::auth::Caller;
+use crate::components::auth::{AuthenticatedPrincipal, Caller};
 use crate::components::verification::service::VerificationControl;
 
 /// Wire name of the binding status read.
@@ -465,6 +465,7 @@ impl WyrdMcpHandler {
         &self,
         name: &str,
         caller: Caller,
+        authenticated: AuthenticatedPrincipal,
         arguments: Option<JsonMap<String, JsonValue>>,
     ) -> Result<CallToolResult, WyrdError> {
         let control = VerificationControl::new(&self.state);
@@ -486,6 +487,7 @@ impl WyrdMcpHandler {
                 &control
                     .execute(
                         &caller,
+                        &authenticated,
                         serde_json::from_value(arguments).map_err(invalid)?,
                         None,
                         None,

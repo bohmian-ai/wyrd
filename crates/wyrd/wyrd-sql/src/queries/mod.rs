@@ -24,6 +24,10 @@ pub mod github_installations;
 pub mod operator_connections;
 pub mod operator_dispatches;
 pub mod platform;
+/// Isolated Verifier publications and safe public results.
+pub mod protected;
+/// Permission scoped indexes of actual registered requirement invocations.
+pub mod requirement_history;
 /// Browser RUM applications, event receipts, and the source-artifact index.
 pub mod rum;
 pub mod storage;

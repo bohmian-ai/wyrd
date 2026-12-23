@@ -513,6 +513,91 @@ mod tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A protected output projection survives physical-plan serialization.
+    #[tokio::test]
+    async fn registered_output_guard_round_trips_on_a_peer() {
+        use arrow::array::{Array, ArrayRef, StructArray};
+        use datafusion::catalog::{
+            CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
+            MemorySchemaProvider,
+        };
+        use datafusion::logical_expr::col;
+
+        let catalog = MemoryCatalogProvider::new();
+        catalog
+            .register_schema("public", Arc::new(MemorySchemaProvider::new()))
+            .expect("register schema");
+        let catalogs = MemoryCatalogProviderList::new();
+        catalogs.register_catalog("datafusion".to_owned(), Arc::new(catalog));
+        let session = SessionContext::new_with_state(
+            super::super::session::OracleSessionTemplate::shared().session_with_catalog(
+                datafusion::prelude::SessionConfig::new(),
+                Arc::new(catalogs),
+            ),
+        );
+        let documents: ArrayRef = Arc::new(StringArray::from(vec![
+            r#"{"requirements":[{"statement":"ordinary"}]}"#,
+            r#"{"registered_requirements":true,"requirements":[{"statement":"private"}]}"#,
+        ]));
+        let variants: ArrayRef = parquet_variant_compute::json_to_variant(&documents)
+            .expect("encode variants")
+            .into();
+        let variants =
+            arrow::compute::cast(&variants, &wyrd_types::variant::variant_storage_type())
+                .expect("canonical variant storage");
+        let schema = Arc::new(Schema::new(vec![wyrd_types::variant::variant_field(
+            "output", false,
+        )]));
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![variants]).expect("fixture batch");
+        session
+            .register_table(
+                "source",
+                Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("fixture table")),
+            )
+            .expect("register table");
+        let native = session
+            .table("source")
+            .await
+            .expect("table")
+            .select(vec![super::super::registered_output::guarded_output(col(
+                "output",
+            ))])
+            .expect("projection")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let local = collect(Arc::clone(&native), session.task_ctx())
+            .await
+            .expect("local execution");
+        let mut source = None;
+        let outbound = replace_source(native, &mut source).expect("replace source");
+        let bytes = physical_plan_to_bytes_with_extension_codec(
+            outbound,
+            &OraclePhysicalExtensionCodec::encoder(),
+        )
+        .expect("encode guard");
+        let codec = OraclePhysicalExtensionCodec::decoder(HashMap::from([(
+            "scan".to_owned(),
+            source.expect("source captured"),
+        )]));
+        let task = session.task_ctx();
+        let decoded = physical_plan_from_bytes_with_extension_codec(&bytes, &task, &codec)
+            .expect("decode guard");
+        codec
+            .require_complete_consumption()
+            .expect("source consumed");
+        let peer = collect(decoded, task).await.expect("peer execution");
+        assert_eq!(local, peer);
+        let output = local[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("variant");
+        assert!(output.is_valid(0));
+        assert!(output.is_null(1));
+    }
+
     /// The plan fingerprint commits to the `DataFusion` revision, and that
     /// revision and the Vortex revision are the ones the workspace pins.
     ///

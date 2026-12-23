@@ -2,6 +2,7 @@
 
 mod bundle;
 mod graph;
+mod redeclare;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use wyrd_spec::{error::WyrdError, reference::CardRef};
 
+pub use redeclare::pulled_input;
 pub use wyrd_spec::registry::{
     BundleArtifactManifest, BundleCardManifest, BundleManifest, BundleMode,
 };

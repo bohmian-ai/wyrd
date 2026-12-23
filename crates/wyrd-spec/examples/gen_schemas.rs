@@ -50,6 +50,7 @@ use wyrd_spec::card::operator::{
 use wyrd_spec::card::policy::{InvokeContext, InvokeOutcome, PolicyDecision, PolicySpec};
 use wyrd_spec::card::prompt::{ParameterName, PromptRef, PromptSpec};
 use wyrd_spec::card::repository::{RepositoryProvider, RepositorySpec};
+use wyrd_spec::card::requirement::{RequirementManifest, RequirementSelection};
 use wyrd_spec::card::service::{LockedComponent, ServiceLock};
 use wyrd_spec::card::service::{
     ServiceRuntime, ServiceRuntimeKind, ServiceRuntimeMode, ServiceRuntimePolicy, ServiceSpec,
@@ -81,6 +82,10 @@ use wyrd_spec::github_connection::{
 };
 use wyrd_spec::operator_connection::{
     CreateOperatorConnectionRequest, OperatorConnectionView, UpdateOperatorConnectionRequest,
+};
+use wyrd_spec::protected::{
+    ProtectedExecutionReceipt, ProtectedExecutionRequest, ProtectedExecutionResult,
+    ProtectedVerifierSelection,
 };
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
@@ -133,6 +138,7 @@ use wyrd_spec::verification::execution::{
     PublicationPage, PublicationSelector, PublishEvidenceResponse, VerificationDetails,
     VerificationExecutionState, VerificationRequest, VerificationResult,
 };
+use wyrd_spec::verification::execution::{RequirementHistoryPage, RequirementHistoryRequest};
 use wyrd_spec::verification::feedback::{
     FindingAssessment, FindingFeedback, FindingFeedbackPage, FindingFeedbackQuery, FindingTarget,
     SaveFindingFeedbackRequest,
@@ -154,6 +160,10 @@ fn main() -> Result<(), Box<dyn StdError>> {
     match std::env::args().nth(1).as_deref() {
         None => {
             write_problem_examples(Path::new("crates/wyrd-spec/schemas"))?;
+            fs::write(
+                "crates/wyrd-spec/schemas/requirement-manifest-v1.schema.json",
+                format!("{}\n", to_string_pretty(&requirement_manifest_schema()?)?),
+            )?;
             write_ts_error_codes(Path::new("sdks/wyrd-sdk-ts/wyrd/src/error-codes.ts"))
         }
         Some("contracts") => {
@@ -162,6 +172,30 @@ fn main() -> Result<(), Box<dyn StdError>> {
         }
         Some(other) => Err(format!("unknown argument {other:?}; expected `contracts`").into()),
     }
+}
+
+/// The response always carries resolved UIDs and only rule or set identities.
+fn requirement_manifest_schema() -> Result<Value, Box<dyn StdError>> {
+    let mut schema = serde_json::to_value(schemars::schema_for!(RequirementManifest))?;
+    let reference = &mut schema["$defs"]["CardRef"];
+    reference["description"] = json!("An exact, server resolved requirement or set reference.");
+    reference["required"]
+        .as_array_mut()
+        .expect("CardRef has required fields")
+        .push(json!("uid"));
+    reference["properties"]["uid"] = json!({"$ref": "#/$defs/CardUid"});
+    schema["$defs"]["CardKind"]["enum"] = json!(["Requirement", "RequirementSet"]);
+    let kind = |kind: &str| {
+        json!({"allOf": [
+            {"$ref": "#/$defs/CardRef"},
+            {"properties": {"kind": {"const": kind}}}
+        ]})
+    };
+    schema["properties"]["requirement_sets"]["items"] = kind("RequirementSet");
+    schema["$defs"]["ResolvedRequirement"]["properties"]["ref"] = kind("Requirement");
+    schema["$defs"]["ResolvedRequirement"]["properties"]["set_refs"]["items"] =
+        kind("RequirementSet");
+    Ok(schema)
 }
 
 /// Registers each listed type as a named root of one shared schema
@@ -294,6 +328,14 @@ fn contracts() -> Value {
         CardInventoryResponse,
         CardLookupRequest,
         CardLookupResponse,
+        RequirementSelection,
+        RequirementManifest,
+        RequirementHistoryRequest,
+        RequirementHistoryPage,
+        ProtectedVerifierSelection,
+        ProtectedExecutionRequest,
+        ProtectedExecutionReceipt,
+        ProtectedExecutionResult,
         RelatedCardsRequest,
         RelatedCardsResponse,
         ListRepositoriesRequest,

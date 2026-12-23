@@ -1530,6 +1530,36 @@ export interface CancelRunningQueryResponse {
 }
 
 /**
+ * Universal registered Card envelope.
+ */
+export interface Card {
+  /**
+   * API version. Must be `wyrd/v1` for v1 Cards.
+   */
+  readonly apiVersion: ApiVersion;
+  /**
+   * Card kind discriminator.
+   */
+  readonly kind: CardKind;
+  /**
+   * Card metadata.
+   */
+  readonly metadata: Metadata;
+  /**
+   * Server-derived relationship summary.
+   */
+  readonly relationships?: Relationships;
+  /**
+   * Kind-specific spec payload.
+   */
+  readonly spec: Spec;
+  /**
+   * Optional server-derived status.
+   */
+  readonly status?: Status | null;
+}
+
+/**
  * Outcome for one submission in a composite declaration.
  */
 export interface CardDeclarationOutcome {
@@ -1652,7 +1682,7 @@ export interface CardInventoryResponse {
 /**
  * Wyrd Card kind.
  */
-export type CardKind = "Data" | "Model" | "Experiment" | "Prompt" | "Agent" | "Verifier" | "Service" | "Policy" | "Mcp" | "Audit" | "Artifact" | "Trigger" | "Operator" | "Source" | "Repository";
+export type CardKind = "Data" | "Model" | "Experiment" | "Prompt" | "Agent" | "Verifier" | "Requirement" | "RequirementSet" | "Service" | "Policy" | "Mcp" | "Audit" | "Artifact" | "Trigger" | "Operator" | "Source" | "Repository";
 
 /**
  * How many listed Card versions of one kind the caller may read.
@@ -5524,6 +5554,24 @@ export interface GatewayViewQuery {
 }
 
 /**
+ * Full card response.
+ */
+export interface GetCardResponse {
+  /**
+   * Card envelope.
+   */
+  readonly card: Card;
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Last update time.
+   */
+  readonly updated_at: string;
+}
+
+/**
  * The deployment's configured GitHub App.
  */
 export interface GithubAppIdentity {
@@ -6796,6 +6844,60 @@ export interface LocatorSlide {
 }
 
 /**
+ * Log vendor connection. Discriminated by `vendor`.
+ */
+export type LogConnection = LogConnectionLoki | LogConnectionElasticsearch | LogConnectionSplunk;
+
+/**
+ * Elasticsearch / OpenSearch.
+ */
+export interface LogConnectionElasticsearch {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  /**
+   * Default index or data stream.
+   */
+  readonly index?: string | null;
+  readonly vendor: "elasticsearch";
+}
+
+/**
+ * Grafana Loki.
+ */
+export interface LogConnectionLoki {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "loki";
+}
+
+/**
+ * Splunk.
+ */
+export interface LogConnectionSplunk {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "splunk";
+}
+
+/**
  * Registration of one external MCP connection.
  *
  * Card metadata owns the name and version; the remote server owns its tool
@@ -7047,6 +7149,66 @@ export interface MetricPredicate {
    * Finite value compared against.
    */
   readonly value: number;
+}
+
+/**
+ * Metrics vendor connection. Discriminated by `vendor`.
+ */
+export type MetricsConnection = MetricsConnectionPrometheus | MetricsConnectionDatadog | MetricsConnectionCloudwatch;
+
+/**
+ * AWS CloudWatch.
+ */
+export interface MetricsConnectionCloudwatch {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Default metric namespace.
+   */
+  readonly namespace?: string | null;
+  /**
+   * AWS region.
+   */
+  readonly region: string;
+  readonly vendor: "cloudwatch";
+}
+
+/**
+ * Datadog metrics.
+ */
+export interface MetricsConnectionDatadog {
+  /**
+   * Required API read scopes, e.g. `metrics_read`.
+   */
+  readonly api_scopes?: readonly string[];
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * API site, e.g. `datadoghq.com` or `datadoghq.eu`.
+   */
+  readonly site: string;
+  readonly vendor: "datadog";
+}
+
+/**
+ * Prometheus / PromQL. Any PromQL-compatible backend (Grafana Mimir,
+ * Grafana Cloud, Thanos, VictoriaMetrics) targets this variant via
+ * `endpoint`.
+ */
+export interface MetricsConnectionPrometheus {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "prometheus";
 }
 
 /**
@@ -7341,6 +7503,11 @@ export interface NumpyMeta {
    */
   readonly shape?: readonly number[];
 }
+
+/**
+ * Object-store record format.
+ */
+export type ObjectFormat = "parquet" | "jsonl" | "arrow_ipc" | "csv";
 
 /**
  * The content of one open.
@@ -8224,6 +8391,50 @@ export interface PolarsMeta {
 }
 
 /**
+ * One policy rule.
+ */
+export interface PolicyRule {
+  /**
+   * Action such as `allow`, `warn`, `block`, or `approval_required`.
+   */
+  readonly action: string;
+  /**
+   * Rule expression.
+   */
+  readonly expression: string;
+  /**
+   * Rule metadata.
+   */
+  readonly metadata?: Readonly<Record<string, NonSecretValue>>;
+  /**
+   * Rule name.
+   */
+  readonly name: string;
+}
+
+/**
+ * Declarative policy rule set.
+ */
+export interface PolicySpec {
+  /**
+   * Policy description.
+   */
+  readonly description?: string | null;
+  /**
+   * Free-form details.
+   */
+  readonly details?: Readonly<Record<string, NonSecretValue>>;
+  /**
+   * Enforcement mode.
+   */
+  readonly enforcement?: string | null;
+  /**
+   * Policy rules.
+   */
+  readonly rules?: readonly PolicyRule[];
+}
+
+/**
  * Portable turn content.
  */
 export type PortableContent = string | readonly ContentBlock[];
@@ -8623,6 +8834,121 @@ export interface PromptStatus {
    * Text placeholder names (`{{name}}` or `${name}`) rendering requires.
    */
   readonly variables: readonly string[];
+}
+
+/**
+ * Acknowledgement of a completed protected execution. Reading the projection
+ * requires a separate execution read grant.
+ */
+export interface ProtectedExecutionReceipt {
+  /**
+   * Public execution identity.
+   */
+  readonly execution_id: ExecutionId;
+}
+
+/**
+ * Execute a published protected Verifier against separately authorized evidence.
+ * Only inline JSON is accepted; no routes, tools, or references can be rebound.
+ */
+export interface ProtectedExecutionRequest {
+  /**
+   * Inline evidence supplied by the caller.
+   */
+  readonly inputs: Readonly<Record<string, JsonValue>>;
+  /**
+   * Customer owned Card whose access is checked independently.
+   */
+  readonly subject: CardRef;
+  /**
+   * Exact public identity of the published Verifier.
+   */
+  readonly verifier: CardRef;
+}
+
+/**
+ * Safe projection of a protected execution. It contains no private definitions
+ * or provider output.
+ */
+export interface ProtectedExecutionResult {
+  /**
+   * Public execution identity issued by this deployment.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * Only checks explicitly mapped to public identities.
+   */
+  readonly requirements: readonly ProtectedRequirementResult[];
+  /**
+   * Authorized customer subject.
+   */
+  readonly subject: CardRef;
+  /**
+   * Native decision, including the contributions of unprojected checks.
+   */
+  readonly verdict: VerificationVerdict;
+  /**
+   * Public Verifier identity.
+   */
+  readonly verifier: CardRef;
+}
+
+/**
+ * An approved public check identity and its native outcome.
+ */
+export interface ProtectedRequirementResult {
+  /**
+   * Public identity approved by the deployment operator.
+   */
+  readonly id: TaskId;
+  /**
+   * Native fanout coordinate, when present.
+   */
+  readonly item_index?: number | null;
+  /**
+   * Native repeat coordinate, when present.
+   */
+  readonly iteration_index?: number | null;
+  /**
+   * Public rule identity and selection provenance, when bound to a rule.
+   */
+  readonly lineage?: ProtectedRuleLineage | null;
+  /**
+   * Native outcome of this invocation.
+   */
+  readonly outcome: RequirementOutcome;
+  /**
+   * A fixed explanation derived only from the outcome.
+   */
+  readonly reason: string;
+}
+
+/**
+ * Customer-visible provenance for an operator-reviewed protected check.
+ */
+export interface ProtectedRuleLineage {
+  /**
+   * Whether the rule was also selected directly.
+   */
+  readonly direct: boolean;
+  /**
+   * Exact customer Requirement Card.
+   */
+  readonly rule: CardRef;
+  /**
+   * Selected sets containing the rule.
+   */
+  readonly set_refs: readonly CardRef[];
+}
+
+/**
+ * A public protected Verifier identity selected from the deployment allowlist.
+ */
+export interface ProtectedVerifierSelection {
+  /**
+   * Exact public identity, including its UID.
+   */
+  readonly verifier: CardRef;
 }
 
 /**
@@ -9752,7 +10078,7 @@ export interface RegisteredAuditCard {
 /**
  * One registered Card envelope as `cards.get` returns it, discriminated by `kind`.
  */
-export type RegisteredCard = RegisteredDataCard | RegisteredModelCard | RegisteredArtifactCard | RegisteredExperimentCard | RegisteredPromptCard | RegisteredAgentCard | RegisteredMcpCard | RegisteredServiceCard | RegisteredAuditCard | RegisteredVerifierCard | RegisteredTriggerCard | RegisteredOperatorCard | RegisteredRepositoryCard | RegisteredUntypedCard;
+export type RegisteredCard = RegisteredDataCard | RegisteredModelCard | RegisteredArtifactCard | RegisteredExperimentCard | RegisteredPromptCard | RegisteredAgentCard | RegisteredMcpCard | RegisteredServiceCard | RegisteredAuditCard | RegisteredVerifierCard | RegisteredTriggerCard | RegisteredOperatorCard | RegisteredRepositoryCard | RegisteredRequirementCard | RegisteredRequirementSetCard | RegisteredUntypedCard;
 
 /**
  * Registered `Data` Card envelope.
@@ -9988,6 +10314,66 @@ export interface RegisteredRepositoryCard {
    * Kind-specific spec payload.
    */
   readonly spec: RepositorySpec;
+  /**
+   * Optional server-derived status.
+   */
+  readonly status?: Status | null;
+}
+
+/**
+ * Registered `Requirement` Card envelope.
+ */
+export interface RegisteredRequirementCard {
+  /**
+   * API version. Must be `wyrd/v1` for v1 Cards.
+   */
+  readonly apiVersion: ApiVersion;
+  /**
+   * Card kind discriminator.
+   */
+  readonly kind: "Requirement";
+  /**
+   * Card metadata.
+   */
+  readonly metadata: Metadata;
+  /**
+   * Server-derived relationship summary.
+   */
+  readonly relationships?: Relationships;
+  /**
+   * Kind-specific spec payload.
+   */
+  readonly spec: RequirementSpec;
+  /**
+   * Optional server-derived status.
+   */
+  readonly status?: Status | null;
+}
+
+/**
+ * Registered `RequirementSet` Card envelope.
+ */
+export interface RegisteredRequirementSetCard {
+  /**
+   * API version. Must be `wyrd/v1` for v1 Cards.
+   */
+  readonly apiVersion: ApiVersion;
+  /**
+   * Card kind discriminator.
+   */
+  readonly kind: "RequirementSet";
+  /**
+   * Card metadata.
+   */
+  readonly metadata: Metadata;
+  /**
+   * Server-derived relationship summary.
+   */
+  readonly relationships?: Relationships;
+  /**
+   * Kind-specific spec payload.
+   */
+  readonly spec: RequirementSetSpec;
   /**
    * Optional server-derived status.
    */
@@ -10390,11 +10776,16 @@ export interface RepositoryStatus {
 export type RequestId = string;
 
 /**
- * One declared requirement, producing exactly one verdict.
+ * The mutually exclusive wire forms of a requirement occurrence.
  */
-export interface Requirement {
+export type Requirement = RequirementVariant1 | RequirementVariant2;
+
+/**
+ * One check applied to a selected rule.
+ */
+export interface RequirementBinding {
   /**
-   * The verdict-producing check.
+   * The ordinary check for this occurrence.
    */
   readonly check: Check;
   /**
@@ -10402,9 +10793,27 @@ export interface Requirement {
    */
   readonly id: TaskId;
   /**
-   * The claim the check judges, readable as `requirement.statement`.
+   * The selected rule this check judges.
    */
-  readonly statement: string;
+  readonly requirement: Ref;
+}
+
+/**
+ * Rules selected at one Verifier or step scope and their explicit checks.
+ */
+export interface RequirementBindings {
+  /**
+   * Checks appended after ordinary requirements in this order.
+   */
+  readonly checks?: readonly RequirementBinding[];
+  /**
+   * Sets expanded in order before direct selections.
+   */
+  readonly requirement_sets?: readonly Ref[];
+  /**
+   * Additional directly selected rules.
+   */
+  readonly requirements?: readonly Ref[];
 }
 
 /**
@@ -10461,6 +10870,10 @@ export interface RequirementDetails {
    */
   readonly iteration_index?: number | null;
   /**
+   * Exact registered rule and selection provenance for this occurrence.
+   */
+  readonly lineage?: RequirementResultLineage | null;
+  /**
    * The outcome.
    */
   readonly outcome: RequirementOutcome;
@@ -10492,6 +10905,125 @@ export interface RequirementDetails {
    * empty for every other check and for historical results.
    */
   readonly tool_calls?: readonly ToolCallRecord[];
+}
+
+/**
+ * An indexed occurrence of a registered rule in a completed execution.
+ */
+export interface RequirementHistoryEntry {
+  /**
+   * Original evidence slots used by the check in this execution. Resolving
+   * their contents requires the normal execution evidence permissions.
+   */
+  readonly evidence_slots?: readonly SlotName[];
+  /**
+   * Verifier unique check ID.
+   */
+  readonly id: TaskId;
+  /**
+   * Native fanout coordinate, if any.
+   */
+  readonly item_index?: number | null;
+  /**
+   * Native repeat coordinate, if any.
+   */
+  readonly iteration_index?: number | null;
+  /**
+   * Exact source and execution identity.
+   */
+  readonly lineage: RequirementResultLineage;
+  /**
+   * Outcome of this actual invocation.
+   */
+  readonly outcome: RequirementOutcome;
+  /**
+   * Safe explanation of the outcome.
+   */
+  readonly reason: string;
+  /**
+   * Selected result containing this occurrence.
+   */
+  readonly result_id: VerificationResultId;
+  /**
+   * Owning step, if any.
+   */
+  readonly step?: TaskId | null;
+}
+
+/**
+ * A permission filtered page of rule execution history.
+ */
+export interface RequirementHistoryPage {
+  /**
+   * Actual invocations, ordered by execution and native coordinates.
+   */
+  readonly entries: readonly RequirementHistoryEntry[];
+  /**
+   * Position of the last entry when another page is available.
+   */
+  readonly next?: RequirementHistoryPosition | null;
+}
+
+/**
+ * A keyset position for requirement execution history.
+ */
+export interface RequirementHistoryPosition {
+  /**
+   * Execution identity at the position.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * Check ID at the position.
+   */
+  readonly id: TaskId;
+  /**
+   * Fanout coordinate, or `None` for a single invocation.
+   */
+  readonly item_index?: number | null;
+  /**
+   * Repeat coordinate, or `None` for a single invocation.
+   */
+  readonly iteration_index?: number | null;
+}
+
+/**
+ * Read one page of executions of an exact registered rule.
+ */
+export interface RequirementHistoryRequest {
+  /**
+   * Position returned by the previous page for this selection.
+   */
+  readonly after?: RequirementHistoryPosition | null;
+  /**
+   * Maximum entries, from one to 100.
+   */
+  readonly limit?: number | null;
+  /**
+   * Exact rule to query.
+   */
+  readonly rule: CardRef;
+  /**
+   * Optionally restrict results to one exact subject.
+   */
+  readonly subject?: CardRef | null;
+}
+
+/**
+ * Version one of the resolved requirement manifest.
+ */
+export interface RequirementManifest {
+  /**
+   * Resolved sets, in first selection order.
+   */
+  readonly requirement_sets: readonly CardRef[];
+  /**
+   * Resolved rules, in first occurrence order.
+   */
+  readonly requirements: readonly ResolvedRequirement[];
+  /**
+   * Manifest wire version, currently one.
+   */
+  readonly schema_version: 1;
 }
 
 /**
@@ -10538,6 +11070,10 @@ export interface RequirementResult {
    */
   readonly iteration_index?: number | null;
   /**
+   * Exact registered rule and selection provenance for this occurrence.
+   */
+  readonly lineage?: RequirementResultLineage | null;
+  /**
    * The outcome.
    */
   readonly outcome: RequirementOutcome;
@@ -10560,6 +11096,126 @@ export interface RequirementResult {
    * Owning step of a step requirement.
    */
   readonly step?: TaskId | null;
+}
+
+/**
+ * Immutable identity of a registered rule check in one execution.
+ *
+ * Step, item and iteration coordinates are carried by the enclosing result.
+ */
+export interface RequirementResultLineage {
+  /**
+   * Canonical digest of the effective check configuration.
+   */
+  readonly configuration_digest?: SpecHash | null;
+  /**
+   * Whether the rule was also selected directly.
+   */
+  readonly direct: boolean;
+  /**
+   * Execution that ran this occurrence.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * Exact rule Card.
+   */
+  readonly rule: CardRef;
+  /**
+   * All selected sets containing this rule, in selection order.
+   */
+  readonly set_refs: readonly CardRef[];
+  /**
+   * Exact subject, when the execution has one.
+   */
+  readonly subject?: CardRef | null;
+  /**
+   * Exact Verifier that declared this check.
+   */
+  readonly verifier: CardRef;
+}
+
+/**
+ * Ordered selections for a requirement manifest.
+ */
+export interface RequirementSelection {
+  /**
+   * Exact sets to expand first.
+   */
+  readonly requirement_sets?: readonly CardRef[];
+  /**
+   * Exact rules to select after the sets.
+   */
+  readonly requirements?: readonly CardRef[];
+}
+
+/**
+ * A nonempty ordered selection of exact Requirement Cards.
+ */
+export interface RequirementSetSpec {
+  /**
+   * References to rules, in the order they should be selected.
+   */
+  readonly members: readonly Ref[];
+}
+
+/**
+ * A rule independent of its evaluator or execution policy.
+ */
+export interface RequirementSpec {
+  /**
+   * Optional classification.
+   */
+  readonly category?: string | null;
+  /**
+   * Optional longer explanation.
+   */
+  readonly description?: string | null;
+  /**
+   * The proposition that must hold.
+   */
+  readonly statement: string;
+  /**
+   * Optional display title.
+   */
+  readonly title?: string | null;
+}
+
+/**
+ * An inline statement.
+ */
+export interface RequirementVariant1 {
+  /**
+   * The evaluator.
+   */
+  readonly check: Check;
+  /**
+   * Verifier-unique block ID.
+   */
+  readonly id: TaskId;
+  readonly requirement?: never;
+  /**
+   * The claim to judge.
+   */
+  readonly statement: string;
+}
+
+/**
+ * A registered rule.
+ */
+export interface RequirementVariant2 {
+  /**
+   * The evaluator.
+   */
+  readonly check: Check;
+  /**
+   * Verifier-unique block ID.
+   */
+  readonly id: TaskId;
+  /**
+   * The pinned rule.
+   */
+  readonly requirement: Ref;
+  readonly statement?: never;
 }
 
 /**
@@ -10614,9 +11270,35 @@ export interface ResolvedRange {
 }
 
 /**
+ * One resolved rule and the ways it was selected.
+ */
+export interface ResolvedRequirement {
+  /**
+   * Whether the rule was selected directly as well.
+   */
+  readonly direct: boolean;
+  /**
+   * Exact server-resolved rule identity.
+   */
+  readonly ref: CardRef;
+  /**
+   * Every distinct selected set containing the rule.
+   */
+  readonly set_refs: readonly CardRef[];
+  /**
+   * Statement read from the rule, never from the request.
+   */
+  readonly statement: string;
+  /**
+   * Optional rule title.
+   */
+  readonly title?: string | null;
+}
+
+/**
  * Resource the permission applies to.
  */
-export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "rum_source" | "tool" | "analytics" | "usage" | "storage" | ResourceAnyOf | "wildcard";
+export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "protected_results" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "rum_source" | "tool" | "analytics" | "usage" | "storage" | ResourceAnyOf | "wildcard";
 
 /**
  * OTel-canonical resource projection.
@@ -13005,6 +13687,80 @@ export interface SourceAnchor {
 }
 
 /**
+ * Credential reference for Source read access. Every secret is a named
+ * server-side environment variable resolved at read time; the Card carries
+ * only the env-var *name*, never a secret value (Doctrine #7).
+ *
+ * `CredentialRef` (see `common.rs`) is a distinct type used on ServiceSpec
+ * for outbound service identity. `SourceAuth` is the read-path credential
+ * shape, scoped to Source Cards.
+ */
+export type SourceAuth = SourceAuthNone | SourceAuthEnv | SourceAuthBasic | SourceAuthMultiEnv | SourceAuthSecretStore;
+
+/**
+ * Username (non-secret) plus a password read from an env var.
+ */
+export interface SourceAuthBasic {
+  /**
+   * Server-side env-var name holding the password.
+   */
+  readonly password_env: string;
+  readonly scheme: "basic";
+  /**
+   * Login user (redacted in Debug output; omitted from logs to avoid accidental exposure).
+   */
+  readonly username: string;
+}
+
+/**
+ * Single secret read from one env var (bearer token, password, connection
+ * secret, key-pair, or service-account JSON delivered via env).
+ */
+export interface SourceAuthEnv {
+  /**
+   * Server-side env-var name holding the secret.
+   */
+  readonly env: string;
+  readonly scheme: "env";
+}
+
+/**
+ * Multiple named secrets, each read from its own env var. Keys are logical
+ * credential names (e.g. `api_key`, `app_key`); values are env-var names.
+ */
+export interface SourceAuthMultiEnv {
+  readonly scheme: "multi_env";
+  /**
+   * Logical credential name → server-side env-var name.
+   */
+  readonly vars: Readonly<Record<string, string>>;
+}
+
+/**
+ * No credential (public/unauthenticated endpoint).
+ */
+export interface SourceAuthNone {
+  readonly scheme: "none";
+}
+
+/**
+ * Secret stored in a server-side secret store (Vault, AWS SSM, GCP
+ * Secret Manager). Carries only the provider identifier and secret path,
+ * never the secret value.
+ */
+export interface SourceAuthSecretStore {
+  /**
+   * Secret name or path within the provider.
+   */
+  readonly name: string;
+  /**
+   * Provider identifier, e.g. `vault`, `aws-ssm`, `gcp-secretmanager`.
+   */
+  readonly provider: string;
+  readonly scheme: "secret_store";
+}
+
+/**
  * Completion metadata for one source tier.
  */
 export interface SourceCompletion {
@@ -13035,6 +13791,98 @@ export interface SourceFilter {
    * Exact producing Repository Card.
    */
   readonly repository: CardRef;
+}
+
+/**
+ * Read-shape bucket. The top-level discriminator (`kind`) is the *shape of
+ * data a consumer reads*, not the vendor. Vendors live inside each variant.
+ */
+export type SourceKind = SourceKindObjectStore | SourceKindSqlWarehouse | SourceKindMetrics | SourceKindLogs | SourceKindTraces;
+
+/**
+ * Log query. Yields log records.
+ */
+export interface SourceKindLogs {
+  /**
+   * Vendor connection coordinates and auth.
+   */
+  readonly connection: LogConnection;
+  readonly kind: "logs";
+}
+
+/**
+ * Metric/time-series query. Yields a labeled time series.
+ */
+export interface SourceKindMetrics {
+  /**
+   * Vendor connection coordinates and auth.
+   */
+  readonly connection: MetricsConnection;
+  readonly kind: "metrics";
+}
+
+/**
+ * Blobs at a URI parsed by `format`. Vendor (GCS/S3/Azure/file) is the
+ * URI scheme. Yields a record stream.
+ */
+export interface SourceKindObjectStore {
+  /**
+   * Credential reference for the object store. Defaults to `None`
+   * (unauthenticated / ambient IAM). Use `Env` for service-account
+   * keys or `SecretStore` for Vault/SSM-managed credentials.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * On-disk record format.
+   */
+  readonly format: ObjectFormat;
+  readonly kind: "object_store";
+  /**
+   * Object URI, e.g. `gs://bucket/prefix`, `s3://bucket/prefix`,
+   * `az://container/prefix`, or `file:///path`. Must not embed
+   * credentials in the authority component (Doctrine #7).
+   */
+  readonly uri: string;
+}
+
+/**
+ * SQL query against a warehouse. Yields a row set.
+ */
+export interface SourceKindSqlWarehouse {
+  /**
+   * Vendor connection coordinates and auth.
+   */
+  readonly connection: SqlConnection;
+  readonly kind: "sql_warehouse";
+}
+
+/**
+ * Trace/span query. Yields spans.
+ */
+export interface SourceKindTraces {
+  /**
+   * Vendor connection coordinates and auth.
+   */
+  readonly connection: TraceConnection;
+  readonly kind: "traces";
+}
+
+/**
+ * Read-side reference to an external data system. Wyrd reads, never writes.
+ */
+export interface SourceSpec {
+  /**
+   * Non-secret read defaults (projection, page size, time-window hints).
+   */
+  readonly defaults?: Readonly<Record<string, NonSecretValue>>;
+  /**
+   * Source description.
+   */
+  readonly description?: string | null;
+  /**
+   * Read-shape bucket plus its vendor connection.
+   */
+  readonly source: SourceKind;
 }
 
 /**
@@ -13246,6 +14094,11 @@ export interface SpanStatusUnset {
 }
 
 /**
+ * One typed Wyrd Card spec variant.
+ */
+export type Spec = DataSpec | ModelSpec | ExperimentSpec | PromptSpec | AgentSpec | VerifierSpec | RequirementSpec | RequirementSetSpec | ServiceSpec | PolicySpec | McpSpec | AuditSpec | ArtifactSpec | TriggerSpec | OperatorSpec | SourceSpec | RepositorySpec;
+
+/**
  * Canonical hash of a [`Spec`] over its RFC 8785 (JCS) canonicalized JSON.
  *
  * Two specs that differ only in field ordering, whitespace, or unicode escape
@@ -13328,6 +14181,92 @@ export interface SplitStrategyIndices {
 export interface SplitStrategyMaterialized {
   readonly kind: "Materialized";
   readonly value: Ref;
+}
+
+/**
+ * SQL-warehouse vendor connection. Discriminated by `vendor`.
+ */
+export type SqlConnection = SqlConnectionBigQuery | SqlConnectionSnowflake | SqlConnectionPostgres;
+
+/**
+ * Google BigQuery.
+ */
+export interface SqlConnectionBigQuery {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Default dataset.
+   */
+  readonly dataset?: string | null;
+  /**
+   * Processing location, e.g. `US` or `EU`.
+   */
+  readonly location?: string | null;
+  /**
+   * GCP project id.
+   */
+  readonly project: string;
+  readonly vendor: "big_query";
+}
+
+/**
+ * PostgreSQL (and wire-compatible engines).
+ */
+export interface SqlConnectionPostgres {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Database name.
+   */
+  readonly database: string;
+  /**
+   * Host name.
+   */
+  readonly host: string;
+  /**
+   * TCP port.
+   */
+  readonly port?: number | null;
+  /**
+   * TLS mode, e.g. `require` or `verify-full`.
+   */
+  readonly sslmode?: string | null;
+  readonly vendor: "postgres";
+}
+
+/**
+ * Snowflake.
+ */
+export interface SqlConnectionSnowflake {
+  /**
+   * Account identifier.
+   */
+  readonly account: string;
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Database.
+   */
+  readonly database: string;
+  /**
+   * Session role.
+   */
+  readonly role?: string | null;
+  /**
+   * Default schema.
+   */
+  readonly schema?: string | null;
+  readonly vendor: "snowflake";
+  /**
+   * Virtual warehouse.
+   */
+  readonly warehouse: string;
 }
 
 /**
@@ -13436,6 +14375,10 @@ export interface Step {
    * Runs the action sequentially until a condition holds.
    */
   readonly repeat?: Repeat | null;
+  /**
+   * Optional selection and checks for registered rules on this step.
+   */
+  readonly requirement_bindings?: RequirementBindings | null;
   /**
    * Requirements judged after the action, before dependents start.
    */
@@ -14105,6 +15048,61 @@ export type TorchSaveFormat = "Safetensors" | "Pickle";
  */
 export type TorchSaveFormat2 = "Safetensors" | "Pickle";
 
+/**
+ * Trace vendor connection. Discriminated by `vendor`.
+ *
+ * No `OtlpHttp` variant: OTLP (OpenTelemetry Protocol) is an
+ * ingestion/push protocol. Wyrd reads traces from vendor query APIs
+ * (Jaeger HTTP Query API, Tempo HTTP API, Datadog APM REST), which are
+ * distinct from OTLP ingest endpoints.
+ */
+export type TraceConnection = TraceConnectionTempo | TraceConnectionDatadogApm | TraceConnectionJaeger;
+
+/**
+ * Datadog APM.
+ */
+export interface TraceConnectionDatadogApm {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * API site, e.g. `datadoghq.com`.
+   */
+  readonly site: string;
+  readonly vendor: "datadog_apm";
+}
+
+/**
+ * Jaeger.
+ */
+export interface TraceConnectionJaeger {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "jaeger";
+}
+
+/**
+ * Grafana Tempo.
+ */
+export interface TraceConnectionTempo {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "tempo";
+}
+
 export type TraceId = string;
 
 /**
@@ -14171,7 +15169,7 @@ export interface TriggerSpecSchedule {
 /**
  * Card kinds whose `spec` and `status` `cards.get` types.
  */
-export type TypedCardKind = "Data" | "Model" | "Artifact" | "Experiment" | "Prompt" | "Agent" | "Mcp" | "Service" | "Audit" | "Verifier" | "Trigger" | "Operator" | "Repository";
+export type TypedCardKind = "Data" | "Model" | "Artifact" | "Experiment" | "Prompt" | "Agent" | "Mcp" | "Service" | "Audit" | "Verifier" | "Trigger" | "Operator" | "Repository" | "Requirement" | "RequirementSet";
 
 /**
  * One named evidence slot.
@@ -15110,6 +16108,10 @@ export interface VerifierSpec {
    * can run directly stores and hashes as if the field did not exist.
    */
   readonly queue_only?: boolean;
+  /**
+   * Optional selection and checks for registered rules at this scope.
+   */
+  readonly requirement_bindings?: RequirementBindings | null;
   /**
    * Whole-Verifier requirements, judged after every step finishes.
    */

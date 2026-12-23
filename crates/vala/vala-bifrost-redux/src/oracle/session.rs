@@ -173,6 +173,7 @@ impl CatalogProviderList for QueryCatalogList {
 static SHARED: LazyLock<OracleSessionTemplate> = LazyLock::new(|| {
     let template = super::live::LiveUnionBoundary::install(
         SessionStateBuilder::new()
+            .with_scalar_functions(vec![super::registered_output::udf()])
             .with_default_features()
             .with_physical_optimizer_rule(Arc::new(YieldingJoins)),
     )

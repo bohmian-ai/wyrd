@@ -19,9 +19,12 @@ use wyrd_interfaces::error::{CardPyResult, WyrdPyError};
 use wyrd_loader::{DeclarationInput, LoadError};
 use wyrd_semver::{VersionBlock, VersionBump, VersionSpec};
 use wyrd_spec::api_version::ApiVersion;
+use wyrd_spec::card::requirement::RequirementSelection;
 use wyrd_spec::envelope::{Card, CardKind, Metadata};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::ids::{CardName, CardUid};
+use wyrd_spec::protected::ProtectedExecutionRequest;
 use wyrd_spec::query::MetadataQuery;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
@@ -30,6 +33,7 @@ use wyrd_spec::registry::{
     ListCardsRequest, ListCardsResponse, ListRepositoriesRequest, RelatedCardsRequest,
     RelatedDirection, RepositoryEntry, RepositoryShow,
 };
+use wyrd_spec::verification::execution::{RequirementHistoryPosition, RequirementHistoryRequest};
 
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
 
@@ -847,7 +851,7 @@ impl PyCardEnvelope {
     /// Return the retained Card kind.
     #[getter]
     fn kind(&self) -> Kind {
-        kind_from_card_kind(&self.card.kind)
+        Kind::from_card_kind(&self.card.kind)
     }
     /// Return owned JSON-compatible metadata from the retained envelope.
     ///
@@ -1661,7 +1665,7 @@ impl PyCardSummary {
     /// Card kind.
     #[getter]
     fn kind(&self) -> Kind {
-        kind_from_card_kind(&self.inner.kind)
+        Kind::from_card_kind(&self.inner.kind)
     }
 
     /// Card name.
@@ -1773,7 +1777,7 @@ impl PyCardInventory {
         self.inner
             .counts
             .iter()
-            .map(|count| (kind_from_card_kind(&count.kind), count.count))
+            .map(|count| (Kind::from_card_kind(&count.kind), count.count))
             .collect()
     }
 
@@ -2395,6 +2399,112 @@ impl PyCards {
             .into_iter()
             .map(|item| PyCardLookupItem::new(py, item))
             .collect()
+    }
+
+    /// Resolve an ordered selection of exact sets and rules on the server.
+    ///
+    /// # Errors
+    /// Returns the server's refusal if any dependency is unavailable.
+    #[pyo3(signature = (*, requirement_sets=Vec::new(), requirements=Vec::new()))]
+    fn resolve_requirements(
+        &self,
+        py: Python<'_>,
+        requirement_sets: Vec<PyRef<'_, CardRefPy>>,
+        requirements: Vec<PyRef<'_, CardRefPy>>,
+    ) -> CardPyResult<Py<PyAny>> {
+        let selection = RequirementSelection {
+            requirement_sets: requirement_sets
+                .iter()
+                .map(|reference| reference.0.clone())
+                .collect(),
+            requirements: requirements
+                .iter()
+                .map(|reference| reference.0.clone())
+                .collect(),
+        };
+        let manifest = crate::trace::block_on(py, self.cards(py)?.resolve_requirements(&selection))
+            .map_err(WyrdPyError::from)?;
+        json_to_py(py, &serde_json::to_value(manifest)?)
+    }
+
+    /// Read a page of actual invocations of an exact rule.
+    #[pyo3(signature = (rule, *, subject=None, limit=None, after=None))]
+    fn requirement_history(
+        &self,
+        py: Python<'_>,
+        rule: PyRef<'_, CardRefPy>,
+        subject: Option<PyRef<'_, CardRefPy>>,
+        limit: Option<u32>,
+        after: Option<&Bound<'_, PyAny>>,
+    ) -> CardPyResult<Py<PyAny>> {
+        let after = after
+            .map(|value| {
+                json_value(py, "after", value).and_then(|value| {
+                    serde_json::from_value::<RequirementHistoryPosition>(value)
+                        .map_err(|error| invalid_argument("after", error))
+                })
+            })
+            .transpose()?;
+        let request = RequirementHistoryRequest {
+            rule: rule.0.clone(),
+            subject: subject.map(|s| s.0.clone()),
+            limit,
+            after,
+        };
+        let page = crate::trace::block_on(py, self.cards(py)?.requirement_history(&request))
+            .map_err(WyrdPyError::from)?;
+        json_to_py(py, &serde_json::to_value(page)?)
+    }
+
+    /// Publish an operator configured protected Verifier.
+    fn publish_protected(
+        &self,
+        py: Python<'_>,
+        verifier: PyRef<'_, CardRefPy>,
+    ) -> CardPyResult<()> {
+        crate::trace::block_on(py, self.cards(py)?.publish_protected(&verifier.0))
+            .map_err(WyrdPyError::from)
+    }
+
+    /// Revoke a protected Verifier publication.
+    fn revoke_protected(&self, py: Python<'_>, verifier: PyRef<'_, CardRefPy>) -> CardPyResult<()> {
+        crate::trace::block_on(py, self.cards(py)?.revoke_protected(&verifier.0))
+            .map_err(WyrdPyError::from)
+    }
+
+    /// Inspect a private root under the caller's explicit inspection grant.
+    fn inspect_protected(
+        &self,
+        py: Python<'_>,
+        verifier: PyRef<'_, CardRefPy>,
+    ) -> CardPyResult<Py<PyAny>> {
+        let card = crate::trace::block_on(py, self.cards(py)?.inspect_protected(&verifier.0))
+            .map_err(WyrdPyError::from)?;
+        json_to_py(py, &serde_json::to_value(card)?)
+    }
+
+    /// Execute a protected Verifier with inline JSON evidence.
+    fn execute_protected(
+        &self,
+        py: Python<'_>,
+        request: &Bound<'_, PyAny>,
+    ) -> CardPyResult<Py<PyAny>> {
+        let request: ProtectedExecutionRequest =
+            serde_json::from_value(json_value(py, "request", request)?)
+                .map_err(|error| invalid_argument("request", error))?;
+        let receipt = crate::trace::block_on(py, self.cards(py)?.execute_protected(&request))
+            .map_err(WyrdPyError::from)?;
+        json_to_py(py, &serde_json::to_value(receipt)?)
+    }
+
+    /// Read an approved protected execution projection.
+    fn protected_result(&self, py: Python<'_>, execution_id: &str) -> CardPyResult<Py<PyAny>> {
+        let id = execution_id
+            .parse::<ExecutionId>()
+            .map_err(|error| invalid_argument("execution_id", error))?;
+        let result = crate::trace::block_on(py, self.cards(py)?.protected_result(id))
+            .map_err(WyrdPyError::from)?;
+        json_to_py(py, &serde_json::to_value(result)?)
     }
 
     /// Read one page of the live, readable Cards related to one exact Card.
@@ -3943,28 +4053,6 @@ fn card_ref_from_summary(summary: &CardSummary) -> CardRef {
         name: summary.name.clone(),
         version: summary.version.clone(),
         uid: Some(summary.card_uid.clone()),
-    }
-}
-
-/// Projects a native Card kind onto the Python `Kind` enum, exhaustively.
-fn kind_from_card_kind(kind: &CardKind) -> Kind {
-    match kind {
-        CardKind::Data => Kind::Data,
-        CardKind::Model => Kind::Model,
-        CardKind::Experiment => Kind::Experiment,
-        CardKind::Prompt => Kind::Prompt,
-        CardKind::Agent => Kind::Agent,
-        CardKind::Verifier => Kind::Verifier,
-        CardKind::Service => Kind::Service,
-        CardKind::Policy => Kind::Policy,
-        CardKind::Mcp => Kind::Mcp,
-        CardKind::Audit => Kind::Audit,
-        CardKind::Artifact => Kind::Artifact,
-        CardKind::Trigger => Kind::Trigger,
-        CardKind::Operator => Kind::Operator,
-        CardKind::Source => Kind::Source,
-        CardKind::Repository => Kind::Repository,
-        CardKind::External => Kind::External,
     }
 }
 

@@ -9,11 +9,16 @@ use futures_util::StreamExt;
 use reqwest::Method;
 use wyrd_loader::DeclarationInput;
 use wyrd_semver::VersionBlock;
+use wyrd_spec::card::requirement::{RequirementManifest, RequirementSelection};
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::ExecutionId;
 use wyrd_spec::ids::{CardName, CardUid};
+use wyrd_spec::protected::{
+    ProtectedExecutionReceipt, ProtectedExecutionRequest, ProtectedExecutionResult,
+    ProtectedVerifierSelection,
+};
 use wyrd_spec::reference::CardRef;
-#[cfg(feature = "internal")]
 use wyrd_spec::registry::GetCardResponse;
 use wyrd_spec::registry::{
     CardInventoryResponse, CardLookupRequest, CardLookupResponse, ListCardsRequest,
@@ -22,6 +27,7 @@ use wyrd_spec::registry::{
 };
 #[cfg(feature = "internal")]
 use wyrd_spec::storage::{DownloadInitRequest, DownloadInitResponse};
+use wyrd_spec::verification::execution::{RequirementHistoryPage, RequirementHistoryRequest};
 
 use crate::cards::download;
 use crate::cards::download_progress::DownloadProgressDisplay;
@@ -251,14 +257,15 @@ impl Cards {
         RegistryContext::new(Arc::clone(&self.engine))
     }
 
-    /// Loads one Card document from disk and declares it through the authenticated registry.
+    /// Loads a Card document or pulled bundle and declares its root through the registry.
     ///
     /// The loader resolves the document and its local source context before this method
     /// delegates the durable write to the declaration saga.
     ///
     /// # Arguments
-    /// * `path` - A Card file, or a bundle directory whose Card files and
-    ///   their local sources are declared together.
+    /// * `path` - An authored Card file or directory, or a pulled bundle directory.
+    ///   A pulled root retains its exact external child pins; the server checks
+    ///   them against the current tenant. Its artifacts require a complete pull.
     ///
     /// # Errors
     ///
@@ -270,7 +277,11 @@ impl Cards {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<DeclarationReceipt, WyrdError> {
-        let tree = wyrd_loader::load(path.as_ref())?;
+        let path = path.as_ref();
+        if let Some(input) = crate::cards::pull::pulled_input(path)? {
+            return self.submit(&input).await;
+        }
+        let tree = wyrd_loader::load(path)?;
         let input = wyrd_loader::build_declaration_input(tree)?;
         self.submit(&input).await
     }
@@ -579,6 +590,139 @@ impl Cards {
             .client
             .http
             .request_json(reqwest::Method::POST, "/v1/cards/lookup", Some(request))
+            .await
+    }
+
+    /// Resolve a complete selection of exact requirements and sets.
+    ///
+    /// The server checks every pin and its current visibility. The returned
+    /// manifest is a preview; registration resolves the selection again.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error if any dependency is unavailable or the request fails.
+    pub async fn resolve_requirements(
+        &self,
+        selection: &RequirementSelection,
+    ) -> Result<RequirementManifest, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(
+                reqwest::Method::POST,
+                "/v1/cards/requirements/resolve",
+                Some(selection),
+            )
+            .await
+    }
+
+    /// Read a page of actual invocations of one exact rule.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error for an unavailable rule, invalid page or failed request.
+    pub async fn requirement_history(
+        &self,
+        request: &RequirementHistoryRequest,
+    ) -> Result<RequirementHistoryPage, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(
+                reqwest::Method::POST,
+                "/v1/cards/requirements/history",
+                Some(request),
+            )
+            .await
+    }
+
+    /// Publish an operator configured protected Verifier for this tenant.
+    ///
+    /// # Errors
+    /// Returns a refusal unless the caller is an authorized publisher.
+    pub async fn publish_protected(&self, verifier: &CardRef) -> Result<(), WyrdError> {
+        self.protected_change("/v1/protected/verifiers/publish", verifier)
+            .await
+    }
+
+    /// Revoke the publication of a protected Verifier.
+    ///
+    /// # Errors
+    /// Returns a refusal unless the caller is an authorized publisher.
+    pub async fn revoke_protected(&self, verifier: &CardRef) -> Result<(), WyrdError> {
+        self.protected_change("/v1/protected/verifiers/revoke", verifier)
+            .await
+    }
+
+    /// Inspect the private root as an explicitly authorized inspector.
+    ///
+    /// # Errors
+    /// Returns a refusal if the caller lacks inspection authority.
+    pub async fn inspect_protected(
+        &self,
+        verifier: &CardRef,
+    ) -> Result<GetCardResponse, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(
+                reqwest::Method::POST,
+                "/v1/protected/verifiers/inspect",
+                Some(&ProtectedVerifierSelection {
+                    verifier: verifier.clone(),
+                }),
+            )
+            .await
+    }
+
+    /// Execute a published protected Verifier with inline evidence.
+    ///
+    /// # Errors
+    /// Returns a refusal if the binding, subject, or execution is unavailable.
+    pub async fn execute_protected(
+        &self,
+        request: &ProtectedExecutionRequest,
+    ) -> Result<ProtectedExecutionReceipt, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(
+                reqwest::Method::POST,
+                "/v1/protected/verifiers/execute",
+                Some(request),
+            )
+            .await
+    }
+
+    /// Read a protected execution's approved projection under current grants.
+    ///
+    /// # Errors
+    /// Returns a refusal if the result or its subject is no longer accessible.
+    pub async fn protected_result(
+        &self,
+        id: ExecutionId,
+    ) -> Result<ProtectedExecutionResult, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json::<(), _>(
+                reqwest::Method::GET,
+                &format!("/v1/protected/verifiers/results/{id}"),
+                None,
+            )
+            .await
+    }
+
+    /// Change a publication using its public identity.
+    async fn protected_change(&self, path: &str, verifier: &CardRef) -> Result<(), WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(
+                reqwest::Method::POST,
+                path,
+                Some(&ProtectedVerifierSelection {
+                    verifier: verifier.clone(),
+                }),
+            )
             .await
     }
 

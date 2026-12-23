@@ -2,7 +2,7 @@ import builtins
 from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
-from typing import Any, Literal, TypeAlias, TypeVar, overload
+from typing import Any, Literal, NotRequired, TypeAlias, TypedDict, TypeVar, overload
 
 from ..client import WyrdClient
 from ..data import DataCard, DataInterface
@@ -17,6 +17,79 @@ _ModelInterfaceT = TypeVar("_ModelInterfaceT", bound=ModelInterface)
 
 JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list[JsonValue] | dict[str, JsonValue]
+
+class RequirementRef(TypedDict):
+    kind: Literal["Requirement", "RequirementSet"]
+    name: str
+    version: str
+    uid: str
+
+class ResolvedRequirement(TypedDict):
+    ref: RequirementRef
+    statement: str
+    title: NotRequired[str]
+    set_refs: list[RequirementRef]
+    direct: bool
+
+class RequirementManifest(TypedDict):
+    schema_version: Literal[1]
+    requirement_sets: list[RequirementRef]
+    requirements: list[ResolvedRequirement]
+
+class ProtectedCardRef(TypedDict):
+    kind: str
+    name: str
+    version: str
+    uid: str
+
+class ProtectedExecutionRequest(TypedDict):
+    verifier: ProtectedCardRef
+    subject: ProtectedCardRef
+    inputs: dict[str, JsonValue]
+
+class ProtectedExecutionReceipt(TypedDict):
+    execution_id: str
+
+class ProtectedRuleLineage(TypedDict):
+    rule: ProtectedCardRef
+    set_refs: list[ProtectedCardRef]
+    direct: bool
+
+class ProtectedRequirementResult(TypedDict):
+    id: str
+    lineage: NotRequired[ProtectedRuleLineage | None]
+    outcome: Literal["passed", "failed", "inconclusive", "not_applicable"]
+    reason: str
+    item_index: int | None
+    iteration_index: int | None
+
+class ProtectedExecutionResult(TypedDict):
+    execution_id: str
+    verifier: ProtectedCardRef
+    subject: ProtectedCardRef
+    verdict: Literal["passed", "failed", "inconclusive"]
+    requirements: list[ProtectedRequirementResult]
+
+class RequirementHistoryPosition(TypedDict):
+    execution_id: str
+    id: str
+    item_index: int | None
+    iteration_index: int | None
+
+class RequirementHistoryEntry(TypedDict):
+    result_id: str
+    id: str
+    step: str | None
+    item_index: int | None
+    iteration_index: int | None
+    lineage: dict[str, JsonValue]
+    outcome: Literal["passed", "failed", "inconclusive", "not_applicable"]
+    reason: str
+    evidence_slots: NotRequired[list[str]]
+
+class RequirementHistoryPage(TypedDict):
+    entries: list[RequirementHistoryEntry]
+    next: RequirementHistoryPosition | None
 
 DeclarableCard: TypeAlias = DataCard[Any] | ModelCard[Any] | PromptCard
 
@@ -160,6 +233,8 @@ class CardKind:
     Source: CardKind
     Repository: CardKind
     External: CardKind
+    Requirement: CardKind
+    RequirementSet: CardKind
 
     @property
     def name(self) -> str:
@@ -711,6 +786,30 @@ class Cards:
         """
         ...
 
+    def resolve_requirements(
+        self,
+        *,
+        requirement_sets: builtins.list[CardRef] = ...,
+        requirements: builtins.list[CardRef] = ...,
+    ) -> RequirementManifest:
+        """Resolve exact selections into a server validated preview manifest."""
+        ...
+
+    def requirement_history(
+        self,
+        rule: CardRef,
+        *,
+        subject: CardRef | None = None,
+        limit: int | None = None,
+        after: RequirementHistoryPosition | None = None,
+    ) -> RequirementHistoryPage: ...
+    def publish_protected(self, verifier: CardRef) -> None: ...
+    def revoke_protected(self, verifier: CardRef) -> None: ...
+    def inspect_protected(self, verifier: CardRef) -> dict[str, JsonValue]: ...
+    def execute_protected(
+        self, request: ProtectedExecutionRequest
+    ) -> ProtectedExecutionReceipt: ...
+    def protected_result(self, execution_id: str) -> ProtectedExecutionResult: ...
     def related(
         self,
         card_ref: CardRef,

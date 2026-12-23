@@ -48,7 +48,7 @@ use wyrd_runtime::outbox::Reservation;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::{BindingId, ExecutionId, GroupId};
+use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, GroupId};
 use wyrd_spec::tenant_policy::BudgetedResource;
 use wyrd_spec::verification::VerificationError;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
@@ -59,13 +59,16 @@ use wyrd_sql::queries::verifier_executions::{
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
 use super::authority::{AuthorityRefusal, BackgroundAuthority};
+use super::cache::Db;
 use super::drift::DriftEngine;
 use super::groups::{GroupPollError, GroupPoller};
 use super::inputs::ScheduleSelector;
 use super::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRow, ResultRun};
 use super::submissions::{Queued, SubmissionSink};
 use crate::components::tenant_policy::TenantPolicies;
+use crate::components::{auth::Caller, cards::requirements::compile_for_execution_in};
 use crate::scribe_outbox::{ScribeSink, ScribeWrite};
+use crate::state::AppState;
 
 #[cfg(feature = "test-support")]
 use super::CapabilityCrash;
@@ -167,6 +170,13 @@ enum Step<'c, O> {
     Candidate(O, Box<Queued>, ResultRow),
 }
 
+/// Result of checking the owner's pinned requirements before handoff.
+enum RequirementAdmission {
+    Ready,
+    Refused,
+    Retry,
+}
+
 /// The group loop's snapshot reader and the shared execution capacity each
 /// handoff takes one permit of.
 struct Groups {
@@ -178,6 +188,8 @@ struct Groups {
 
 /// Owner of the binding-schedule loop.
 pub struct VerificationScheduler {
+    /// Shared owners for authoritative requirement preflight.
+    state: AppState,
     /// Wyrd Postgres owner that opens every tenant-scoped schedule transaction.
     postgres: WyrdPostgres,
     /// Operator pool for the cross-tenant due list and queue depth.
@@ -215,21 +227,21 @@ impl VerificationScheduler {
     /// `poll_interval` is only this process's idle wait between passes.
     #[must_use]
     pub fn new(
-        postgres: WyrdPostgres,
+        state: AppState,
         operator: OperatorPool,
         queue: VerifierExecutionQueue,
         authority: BackgroundAuthority,
         drift: DriftEngine,
-        policies: Arc<TenantPolicies>,
         poll_interval: Duration,
     ) -> Self {
         Self {
-            postgres,
+            postgres: state.postgres.wyrd().clone(),
+            policies: Arc::clone(&state.tenant_policies),
+            state,
             operator,
             queue,
             authority,
             drift,
-            policies,
             poll_interval,
             groups: None,
             in_flight: Arc::default(),
@@ -475,7 +487,7 @@ impl VerificationScheduler {
                 let Some(due) = self.queue.claim_due(&mut conn, &skip).await? else {
                     return Ok::<_, SqlError>(None);
                 };
-                let authority = match due.owner() {
+                let mut authority = match due.owner() {
                     _ if rejected.is_some() => Err(ScheduleSkip::BudgetRejected),
                     Some((owner, root)) => self
                         .authority
@@ -484,6 +496,18 @@ impl VerificationScheduler {
                         .map_err(|_| ScheduleSkip::AuthorityUnavailable),
                     None => Err(ScheduleSkip::AuthorityUnavailable),
                 };
+                if let Ok(owner) = &authority {
+                    match self
+                        .requirements_ready(&mut conn, owner, &due.verifier_card_uid, &due.card_uid)
+                        .await?
+                    {
+                        RequirementAdmission::Ready => {}
+                        RequirementAdmission::Refused => {
+                            authority = Err(ScheduleSkip::RequirementsUnavailable);
+                        }
+                        RequirementAdmission::Retry => return Ok(None),
+                    }
+                }
                 let prepared = due.clone();
                 let admission = match self.queue.settle_due(&mut conn, due, authority).await? {
                     DueSettlement::Settled(tick) => return Ok(Some(Step::Settled(conn, tick))),
@@ -547,6 +571,41 @@ impl VerificationScheduler {
     /// # Errors
     /// Returns the selection read's failure, or the record's encoding
     /// failure.
+    async fn requirements_ready(
+        &self,
+        conn: &mut TenantConn<'_>,
+        authority: &wyrd_sql::queries::verifier_executions::ExecutionAuthority,
+        verifier: &CardUid,
+        subject: &CardUid,
+    ) -> Result<RequirementAdmission, SqlError> {
+        let tenant = conn.data_tenant_id();
+        let target = self
+            .state
+            .verification
+            .verifier_cards()
+            .resolve(Db::Conn(conn.transaction()), tenant, verifier, subject)
+            .await?;
+        let Ok(target) = target else {
+            // The queue reports the target's own readiness refusal.
+            return Ok(RequirementAdmission::Ready);
+        };
+        let caller = Caller::accepted(
+            authority.authority(),
+            authority.attribution().act_principal_id,
+        );
+        match compile_for_execution_in(conn, &self.state, &caller, &target.spec).await {
+            Ok(_) => Ok(RequirementAdmission::Ready),
+            Err(error) if error.status() >= 500 => {
+                tracing::warn!(%tenant, code = error.code(), "background requirement preflight unavailable");
+                Ok(RequirementAdmission::Retry)
+            }
+            Err(error) => {
+                tracing::warn!(%tenant, code = error.code(), "background requirement preflight refused");
+                Ok(RequirementAdmission::Refused)
+            }
+        }
+    }
+
     async fn selector(
         &self,
         tenant: DataTenantId,
@@ -785,6 +844,24 @@ impl VerificationScheduler {
             if let Some(rejected) = rejected {
                 break 'refusal rejected.clone();
             }
+            match self
+                .requirements_ready(conn, &authority, &due.verifier_card_uid, &due.card_uid)
+                .await?
+            {
+                RequirementAdmission::Ready => {}
+                RequirementAdmission::Retry => {
+                    return Ok(pending(
+                        "requirements_unavailable",
+                        &"the requirement registry is unavailable",
+                    ));
+                }
+                RequirementAdmission::Refused => {
+                    break 'refusal WyrdError::VerificationInvalidTarget {
+                        message: "a requested requirement dependency is unavailable".to_owned(),
+                        details: serde_json::json!({}),
+                    };
+                }
+            }
             match groups
                 .poller
                 .poll(conn, &self.queue, due, &authority, system)
@@ -951,6 +1028,9 @@ const fn tick_label(outcome: ScheduleOutcome) -> &'static str {
         ScheduleOutcome::Skipped(ScheduleSkip::Inactive) => "inactive",
         ScheduleOutcome::Skipped(ScheduleSkip::AuthorityUnavailable) => "authority_unavailable",
         ScheduleOutcome::Skipped(ScheduleSkip::Refused(_)) => "refused",
+        ScheduleOutcome::Skipped(ScheduleSkip::RequirementsUnavailable) => {
+            "requirements_unavailable"
+        }
         ScheduleOutcome::Skipped(ScheduleSkip::InvalidSchedule) => "invalid_schedule",
         ScheduleOutcome::Skipped(ScheduleSkip::BudgetRejected) => "budget_rejected",
     }

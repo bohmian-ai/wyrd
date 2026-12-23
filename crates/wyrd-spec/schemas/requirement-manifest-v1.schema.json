@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RequirementManifest",
+  "description": "Version one of the resolved requirement manifest.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "description": "Manifest wire version, currently one.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 1,
+      "maximum": 1
+    },
+    "requirement_sets": {
+      "description": "Resolved sets, in first selection order.",
+      "type": "array",
+      "items": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/CardRef"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "RequirementSet"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "requirements": {
+      "description": "Resolved rules, in first occurrence order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ResolvedRequirement"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "requirement_sets",
+    "requirements"
+  ],
+  "$defs": {
+    "CardRef": {
+      "description": "An exact, server resolved requirement or set reference.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Referenced Card kind.",
+          "$ref": "#/$defs/CardKind"
+        },
+        "name": {
+          "description": "Referenced Card name.",
+          "$ref": "#/$defs/CardName"
+        },
+        "version": {
+          "description": "Exact referenced Card version.",
+          "$ref": "#/$defs/VersionBlock"
+        },
+        "uid": {
+          "$ref": "#/$defs/CardUid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "name",
+        "version",
+        "uid"
+      ]
+    },
+    "CardKind": {
+      "title": "CardKind",
+      "description": "Wyrd Card kind.",
+      "type": "string",
+      "enum": [
+        "Requirement",
+        "RequirementSet"
+      ]
+    },
+    "CardName": {
+      "description": "Human-visible Card name.",
+      "type": "string"
+    },
+    "VersionBlock": {
+      "description": "Semver-compatible version string.",
+      "type": "string"
+    },
+    "CardUid": {
+      "description": "Resolved immutable Card UID.",
+      "type": "string"
+    },
+    "ResolvedRequirement": {
+      "description": "One resolved rule and the ways it was selected.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/CardRef"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "Requirement"
+                }
+              }
+            }
+          ]
+        },
+        "statement": {
+          "description": "Statement read from the rule, never from the request.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Optional rule title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "set_refs": {
+          "description": "Every distinct selected set containing the rule.",
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/CardRef"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "RequirementSet"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "direct": {
+          "description": "Whether the rule was selected directly as well.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "statement",
+        "set_refs",
+        "direct"
+      ]
+    }
+  }
+}

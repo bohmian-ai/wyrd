@@ -1,0 +1,25 @@
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: answer-check
+  version: 1.0.0
+spec:
+  inputs:
+    answer: {type: json}
+  requirements:
+    - id: direct-answer
+      requirement: ./answer-rule.yaml
+      check: {kind: assert, path: inputs.answer, operator: equals, expected: 1}
+  requirement_bindings:
+    requirement_sets:
+      - ./core-set.yaml
+      - ./review-set.yaml
+    requirements:
+      - ./answer-rule.yaml
+    checks:
+      - id: selected-answer
+        requirement: ./answer-rule.yaml
+        check: {kind: assert, path: inputs.answer, operator: equals, expected: 1}
+      - id: answer-present
+        requirement: ./answer-rule.yaml
+        check: {kind: assert, path: inputs.answer, operator: is_not_null}

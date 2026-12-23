@@ -229,6 +229,8 @@ pub struct GatewayInvocation<'a> {
     /// The workload the call is admitted as: [`Workload::Gateway`] for a
     /// standalone call, the initiating workload for a nested one.
     workload: Workload,
+    /// Prevent payload capture when a nested call contains a referenced rule.
+    suppress_payload: bool,
     /// The request body's charge [`Self::parsed`] took from the HTTP body
     /// limit, taken once at admission.
     body: std::sync::Mutex<Option<ByteCharge>>,
@@ -342,6 +344,7 @@ impl<'a> GatewayInvocation<'a> {
             bound: None,
             deadline: None,
             workload: Workload::Gateway,
+            suppress_payload: false,
             body: std::sync::Mutex::new(None),
         }
     }
@@ -352,6 +355,13 @@ impl<'a> GatewayInvocation<'a> {
     #[must_use]
     pub(crate) const fn nested(mut self, workload: Workload) -> Self {
         self.workload = workload;
+        self
+    }
+
+    /// Keep call accounting while excluding content from tenant capture stores.
+    #[must_use]
+    pub(crate) const fn without_payload(mut self) -> Self {
+        self.suppress_payload = true;
         self
     }
 
@@ -712,6 +722,15 @@ impl<'a> GatewayInvocation<'a> {
             let snapshot = GatewayAdministration::new(self.state)
                 .snapshot(tenant)
                 .await?;
+            let snapshot =
+                if self.suppress_payload && snapshot.capture.mode == GatewayCaptureMode::Payload {
+                    let mut snapshot = (*snapshot).clone();
+                    snapshot.capture.mode = GatewayCaptureMode::Metadata;
+                    snapshot.capture.payload_fields.clear();
+                    Arc::new(snapshot)
+                } else {
+                    snapshot
+                };
             telemetry.since(Phase::Snapshot, started);
             let started = std::time::Instant::now();
             self.decide(caller, OPERATION, &request.model, &snapshot)

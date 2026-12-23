@@ -12,11 +12,12 @@ use crate::card::drift::{DriftSignal, DriftSpec};
 use crate::card::experiment::ExperimentSpec;
 use crate::card::model::ModelSpec;
 use crate::card::operator::OperatorSpec;
+use crate::card::requirement::RequirementSetSpec;
 use crate::card::service::ServiceSpec;
 use crate::card::trigger::TriggerSpec;
 use crate::card::verifier::{
-    Action, AgentCall, Check, CodeCall, CodeSource, Requirement, VerificationBinding, VerifierSpec,
-    WorkspaceSource,
+    Action, AgentCall, Check, CodeCall, CodeSource, Requirement, RequirementBindings,
+    VerificationBinding, VerifierSpec, WorkspaceSource,
 };
 use crate::envelope::Spec;
 use crate::reference::{CardRef, InlineableRef, Ref, SiblingRef};
@@ -192,7 +193,8 @@ impl ReferenceSlotVisitor {
             Spec::Data(data) => data.visit(&mut f),
             Spec::Model(model) => model.visit(&mut f),
             Spec::Experiment(experiment) => experiment.visit(&mut f),
-            Spec::Prompt(_)
+            Spec::Requirement(_)
+            | Spec::Prompt(_)
             | Spec::Mcp(_)
             | Spec::Policy(_)
             | Spec::Trigger(_)
@@ -200,12 +202,28 @@ impl ReferenceSlotVisitor {
             | Spec::Operator(_) => {}
             Spec::Agent(agent) => agent.visit(&mut f),
             Spec::Verifier(verifier) => verifier.visit(&mut f),
+            Spec::RequirementSet(set) => set.visit(&mut f),
             Spec::Service(service) => service.visit(&mut f),
             Spec::Repository(repository) => {
                 visit_verified_by(&mut repository.verified_by, "spec.verified_by", &mut f);
             }
             Spec::Audit(audit) => audit.visit(&mut f),
             Spec::Artifact(artifact) => artifact.visit(&mut f),
+        }
+    }
+}
+
+impl Visit for RequirementSetSpec {
+    /// Visit each rule in the set in declaration order.
+    fn visit<F>(&mut self, f: &mut F)
+    where
+        F: FnMut(SlotEntry<'_>),
+    {
+        for (i, member) in self.members.iter_mut().enumerate() {
+            f(SlotEntry {
+                path: format!("spec.members[{i}]"),
+                value: SlotValue::Durable(member),
+            });
         }
     }
 }
@@ -354,8 +372,45 @@ impl Visit for VerifierSpec {
                 &format!("spec.steps[{i}].requirements"),
                 f,
             );
+            if let Some(bindings) = &mut step.requirement_bindings {
+                visit_requirement_bindings(
+                    bindings,
+                    &format!("spec.steps[{i}].requirement_bindings"),
+                    f,
+                );
+            }
         }
         visit_requirements(&mut self.requirements, "spec.requirements", f);
+        if let Some(bindings) = &mut self.requirement_bindings {
+            visit_requirement_bindings(bindings, "spec.requirement_bindings", f);
+        }
+    }
+}
+
+/// Visit selections and check references at one requirement binding scope.
+fn visit_requirement_bindings<F>(bindings: &mut RequirementBindings, prefix: &str, f: &mut F)
+where
+    F: FnMut(SlotEntry<'_>),
+{
+    for (i, reference) in bindings.requirement_sets.iter_mut().enumerate() {
+        f(SlotEntry {
+            path: format!("{prefix}.requirement_sets[{i}]"),
+            value: SlotValue::Durable(reference),
+        });
+    }
+    for (i, reference) in bindings.requirements.iter_mut().enumerate() {
+        f(SlotEntry {
+            path: format!("{prefix}.requirements[{i}]"),
+            value: SlotValue::Durable(reference),
+        });
+    }
+    for (i, binding) in bindings.checks.iter_mut().enumerate() {
+        let prefix = format!("{prefix}.checks[{i}]");
+        f(SlotEntry {
+            path: format!("{prefix}.requirement"),
+            value: SlotValue::Durable(&mut binding.requirement),
+        });
+        visit_check(&mut binding.check, &format!("{prefix}.check"), f);
     }
 }
 
@@ -365,13 +420,27 @@ where
     F: FnMut(SlotEntry<'_>),
 {
     for (i, requirement) in requirements.iter_mut().enumerate() {
-        let prefix = format!("{prefix}[{i}].check");
-        match &mut requirement.check {
-            Check::Agent(check) => visit_agent_call(&mut check.call, &prefix, f),
-            Check::Code(check) => visit_code_call(&mut check.call, &prefix, f),
-            Check::Drift(drift) => drift.spec.visit_at(&prefix, f),
-            Check::Assert { .. } | Check::Trace(_) => {}
+        let prefix = format!("{prefix}[{i}]");
+        if let Some(reference) = &mut requirement.requirement {
+            f(SlotEntry {
+                path: format!("{prefix}.requirement"),
+                value: SlotValue::Durable(reference),
+            });
         }
+        visit_check(&mut requirement.check, &format!("{prefix}.check"), f);
+    }
+}
+
+/// Visit the typed Card slots of a check.
+fn visit_check<F>(check: &mut Check, prefix: &str, f: &mut F)
+where
+    F: FnMut(SlotEntry<'_>),
+{
+    match check {
+        Check::Agent(check) => visit_agent_call(&mut check.call, prefix, f),
+        Check::Code(check) => visit_code_call(&mut check.call, prefix, f),
+        Check::Drift(drift) => drift.spec.visit_at(prefix, f),
+        Check::Assert { .. } | Check::Trace(_) => {}
     }
 }
 
@@ -724,6 +793,7 @@ mod completeness_tests {
             requirements: vec![Requirement {
                 id: TaskId::new("judge").expect("fixture requirement id is valid"),
                 statement: "The answer is grounded.".to_owned(),
+                requirement: None,
                 check: Check::Agent(
                     AgentCall {
                         agent: InlineableRef::Inline(Box::new(agent())),
@@ -733,6 +803,7 @@ mod completeness_tests {
                     .into(),
                 ),
             }],
+            requirement_bindings: None,
             decide: Decide::All,
             context_capture: None,
             order_by: None,
@@ -748,6 +819,7 @@ mod completeness_tests {
             requirements: vec![Requirement {
                 id: TaskId::new("stable").expect("fixture requirement id is valid"),
                 statement: "Inputs are stable.".to_owned(),
+                requirement: None,
                 check: Check::Drift(DriftCheck {
                     on: Reference::parse("inputs.current").expect("fixture reference is valid"),
                     spec: drift(),

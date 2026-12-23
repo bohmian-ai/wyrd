@@ -163,6 +163,15 @@ import type {
   ListRepositoriesResponse,
   RelatedCardsRequest,
   RelatedCardsResponse,
+  RequirementManifest,
+  RequirementSelection,
+  RequirementHistoryRequest,
+  RequirementHistoryPage,
+  ProtectedExecutionRequest,
+  ProtectedExecutionReceipt,
+  ProtectedExecutionResult,
+  ProtectedRuleLineage,
+  GetCardResponse,
   RelatedDirection,
   RepositoryEntry,
   RepositoryReadiness,
@@ -429,6 +438,15 @@ export type {
   ListRepositoriesResponse,
   RelatedCardsRequest,
   RelatedCardsResponse,
+  RequirementManifest,
+  RequirementSelection,
+  RequirementHistoryRequest,
+  RequirementHistoryPage,
+  ProtectedExecutionRequest,
+  ProtectedExecutionReceipt,
+  ProtectedExecutionResult,
+  ProtectedRuleLineage,
+  GetCardResponse,
   RelatedDirection,
   RepositoryEntry,
   RepositoryReadiness,
@@ -2240,6 +2258,46 @@ export class Cards {
    */
   async lookup(request: CardLookupRequest): Promise<CardLookupResponse> {
     return lifecycleValue<CardLookupResponse>(await this.#native.lookup(JSON.stringify(request)));
+  }
+
+  /**
+   * Resolve exact requirement and set references into a preview manifest.
+   * @param request - Ordered sets and direct requirements to select.
+   * @returns The complete server resolved selection.
+   * @throws {@link WyrdError} when a dependency is unavailable or the request fails.
+   */
+  async resolveRequirements(request: RequirementSelection): Promise<RequirementManifest> {
+    return lifecycleValue<RequirementManifest>(await this.#native.resolveRequirements(JSON.stringify(request)));
+  }
+
+  /** Read a permission scoped page of actual rule invocations. */
+  async requirementHistory(request: RequirementHistoryRequest): Promise<RequirementHistoryPage> {
+    return lifecycleValue<RequirementHistoryPage>(await this.#native.requirementHistory(JSON.stringify(request)));
+  }
+
+  /** Publish an operator configured protected Verifier. */
+  async publishProtected(verifier: CardRef): Promise<void> {
+    lifecycleValue<unknown>(await this.#native.changeProtected(JSON.stringify({ verifier }), true));
+  }
+
+  /** Revoke a protected Verifier publication. */
+  async revokeProtected(verifier: CardRef): Promise<void> {
+    lifecycleValue<unknown>(await this.#native.changeProtected(JSON.stringify({ verifier }), false));
+  }
+
+  /** Inspect a private root with explicit inspection authority. */
+  async inspectProtected(verifier: CardRef): Promise<GetCardResponse> {
+    return lifecycleValue<GetCardResponse>(await this.#native.inspectProtected(JSON.stringify({ verifier })));
+  }
+
+  /** Execute a published protected Verifier against inline evidence. */
+  async executeProtected(request: ProtectedExecutionRequest): Promise<ProtectedExecutionReceipt> {
+    return lifecycleValue<ProtectedExecutionReceipt>(await this.#native.executeProtected(JSON.stringify(request)));
+  }
+
+  /** Read an approved protected execution projection. */
+  async protectedResult(executionId: string): Promise<ProtectedExecutionResult> {
+    return lifecycleValue<ProtectedExecutionResult>(await this.#native.protectedResult(executionId));
   }
 
   /**

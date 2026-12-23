@@ -88,6 +88,7 @@ pub mod planner;
 mod profile;
 pub use profile::QueryProfileRecorder;
 mod query_stream;
+mod registered_output;
 mod running;
 pub(crate) mod spill;
 
@@ -3043,6 +3044,7 @@ impl Oracle {
             && cuts.iter().all(|cut| cut.hot_files.is_empty())
         {
             Some(planner::PhysicalPlanCacheKey {
+                system_reader: context.principal.kind == wyrd_runtime::PrincipalKind::System,
                 tenant_id: context.data_tenant_id,
                 sql: request.sql.clone(),
                 params: planner::CacheableQueryParam::from_slice(&request.params),
@@ -3567,6 +3569,7 @@ impl Oracle {
         let opt_key = cache_ctx
             .as_ref()
             .map(|ctx| planner::OptimizedLogicalPlanCacheKey {
+                system_reader: context.principal.kind == wyrd_runtime::PrincipalKind::System,
                 tenant_id: context.data_tenant_id,
                 sql: ctx.sql.to_owned(),
                 params: planner::CacheableQueryParam::from_slice(params),
@@ -3639,6 +3642,7 @@ impl Oracle {
         // Check volatility before logical optimization folds `now()` /
         // `current_timestamp()` into timestamp literals.
         let cacheable = logical_plan_is_cacheable(&plan);
+        let plan = restrict_registered_outputs(context, plan)?;
         let plan = restrict_verification_rows(context, plan)?;
         let plan = restrict_service_population(context, plan)?;
         let plan = match row_limit {
@@ -4741,6 +4745,73 @@ fn any_of(
     exprs.pop()
 }
 
+/// Mask registered execution outputs and checkpoints in raw queries until the server can
+/// check the reader's current source permissions. The SYSTEM inspection path
+/// performs that check before returning the result. Ordinary records have no
+/// marker and retain their existing raw representation.
+fn restrict_registered_outputs(
+    context: &AuthorizedQueryContext,
+    plan: datafusion::logical_expr::LogicalPlan,
+) -> Result<datafusion::logical_expr::LogicalPlan, BifrostError> {
+    use crate::tables::verification::{OUTPUT, VALUE};
+    use crate::tables::{DomainTable, ExecutionEventsTable, ExecutionOutputsTable};
+    use datafusion::common::Column;
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::logical_expr::{Expr, LogicalPlanBuilder};
+
+    if context.principal.kind == wyrd_runtime::PrincipalKind::System {
+        return Ok(plan);
+    }
+    let table_name = format!(
+        "bifrost.{}.{}",
+        ExecutionOutputsTable::NAMESPACE,
+        ExecutionOutputsTable::NAME
+    );
+    let checkpoint = format!(
+        "bifrost.{}.{}",
+        ExecutionEventsTable::NAMESPACE,
+        ExecutionEventsTable::NAME
+    );
+    plan.transform_up_with_subqueries(|node| {
+        let datafusion::logical_expr::LogicalPlan::TableScan(scan) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let name = scan.table_name.to_string();
+        let guarded_column = if name == table_name {
+            OUTPUT
+        } else if name == checkpoint {
+            VALUE
+        } else {
+            return Ok(Transformed::no(node));
+        };
+        let table = scan.table_name.clone();
+        let column = |name: &str| Expr::Column(Column::new(Some(table.clone()), name));
+        let projection = scan
+            .projected_schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let expr = column(field.name());
+                if field.name() == guarded_column {
+                    registered_output::guarded_output(expr).alias_qualified_with_metadata(
+                        Some(table.clone()),
+                        guarded_column,
+                        Some(field.metadata().into()),
+                    )
+                } else {
+                    expr
+                }
+            })
+            .collect::<Vec<_>>();
+        LogicalPlanBuilder::from(node)
+            .project(projection)?
+            .build()
+            .map(Transformed::yes)
+    })
+    .map(|transformed| transformed.data)
+    .map_err(|error| map_datafusion_error(&error))
+}
+
 /// Limits every scan of a managed `bifrost.verification` table, and of
 /// `bifrost.github.pull_request_reviews`, to the rows whose trusted parent
 /// the principal's execution read reaches; Card read at a scope compiles to
@@ -4835,6 +4906,17 @@ pub(super) fn restrict_verification_rows(
             .fields()
             .iter()
             .map(|field| {
+                if name == "bifrost.verification.execution_outputs" && field.name() == "output" {
+                    return Ok(registered_output::visible_output(
+                        column(field.name()),
+                        visible.clone(),
+                    )
+                    .alias_qualified_with_metadata(
+                        Some(table.clone()),
+                        field.name(),
+                        Some(field.metadata().into()),
+                    ));
+                }
                 // A CASE drops its column's field metadata. The cast to the
                 // column's own field restores it on the expression itself, so
                 // an extension-typed column such as a Variant still resolves
@@ -4959,15 +5041,14 @@ pub(super) fn restrict_service_population(
     }
 }
 
-/// Refuses a plan reaching `bifrost.gateway.calls` payload content without the
-/// tenant-wide payload-read permission.
+/// Refuses plans that reach restricted gateway payloads.
 ///
 /// Runs on an optimized logical plan, including subqueries, after ordinary
 /// table authorization. A scan reaches payload content when its pushed-down
 /// projection or any pushed-down filter names a payload column; `SELECT *`
-/// therefore reaches it. Metadata-only reads need nothing beyond the scoped
-/// table read, and other tables' sensitive columns are unaffected. Denial
-/// rejects the whole query, so no row is returned.
+/// therefore reaches it. Metadata-only reads retain their scoped table
+/// authorization. Registered checkpoint values are masked separately before
+/// user expressions run.
 ///
 /// # Errors
 ///
@@ -5855,22 +5936,39 @@ mod tests {
     ///
     /// Panics when a built-in definition or in-memory registration fails.
     fn payload_session() -> SessionContext {
-        use datafusion::catalog::SchemaProvider;
+        use datafusion::catalog::{CatalogProvider, SchemaProvider};
 
         let session = SessionContext::new();
         let catalog = MemoryCatalogProvider::new();
-        for (schema, name) in [("gateway", "calls"), ("logs", "records")] {
+        for (schema, name) in [
+            ("gateway", "calls"),
+            ("logs", "records"),
+            ("verification", "execution_events"),
+            ("verification", "execution_outputs"),
+        ] {
             let definition = crate::tables::builtin_table(schema, name).expect("built-in resolves");
-            let table =
+            let table: Arc<dyn TableProvider> = Arc::new(
                 datafusion::datasource::MemTable::try_new((definition.schema)(), vec![Vec::new()])
-                    .expect("empty table builds");
-            let provider = MemorySchemaProvider::new();
+                    .expect("empty table builds"),
+            );
+            if name == "execution_events" {
+                session
+                    .register_table(
+                        TableReference::bare("bifrost.verification.execution_events"),
+                        Arc::clone(&table),
+                    )
+                    .expect("dotted alias registers");
+            }
+            let provider = catalog.schema(schema).unwrap_or_else(|| {
+                let provider: Arc<dyn SchemaProvider> = Arc::new(MemorySchemaProvider::new());
+                catalog
+                    .register_schema(schema, Arc::clone(&provider))
+                    .expect("schema registers");
+                provider
+            });
             provider
-                .register_table(name.to_owned(), Arc::new(table))
+                .register_table(name.to_owned(), table)
                 .expect("table registers");
-            catalog
-                .register_schema(schema, Arc::new(provider))
-                .expect("schema registers");
         }
         session.register_catalog("bifrost", Arc::new(catalog));
         session
@@ -6536,6 +6634,7 @@ mod tests {
         let table_uid = TableUid::from_bytes(*uuid::Uuid::now_v7().as_bytes());
 
         let key_a_s1 = planner::PhysicalPlanCacheKey {
+            system_reader: false,
             tenant_id: tenant_a,
             sql: "SELECT id FROM bifrost.traces.spans".to_owned(),
             params: Vec::new(),
@@ -6653,6 +6752,7 @@ mod tests {
         let initial_exec = restore_cached_physical_plan(&template, &objects, tenant)
             .expect("restore initial execution instance");
         let key = planner::PhysicalPlanCacheKey {
+            system_reader: false,
             tenant_id: tenant,
             sql:
                 "SELECT l.id FROM bifrost.traces.spans l JOIN bifrost.traces.spans r ON l.id = r.id"
@@ -6935,6 +7035,145 @@ mod tests {
             ),
             Err(BifrostError::QueryForbidden)
         ));
+    }
+
+    /// Registered-output masking applies before user projections and filters.
+    #[tokio::test]
+    async fn registered_outputs_are_masked_for_non_system_queries() {
+        let session = payload_session();
+        let caller = payload_context(&[
+            Permission::bifrost_query_read(),
+            Permission::gateway_payload_read(),
+            Permission::executions_read_any(),
+        ]);
+        let mut system = caller.clone();
+        system.principal.kind = wyrd_runtime::PrincipalKind::System;
+        for sql in [
+            "SELECT output FROM bifrost.verification.execution_outputs",
+            "SELECT variant_get_text(output, 'requirements') FROM bifrost.verification.execution_outputs",
+            "SELECT result_id FROM bifrost.verification.execution_outputs WHERE output IS NOT NULL",
+            "SELECT value FROM bifrost.verification.execution_events",
+            "SELECT event FROM bifrost.verification.execution_events WHERE value IS NOT NULL",
+            "SELECT count(*) FROM bifrost.logs.records WHERE EXISTS \
+             (SELECT 1 FROM bifrost.verification.execution_events WHERE value IS NOT NULL)",
+        ] {
+            let masked = Oracle::plan_logical(&session, &caller, &statement(sql), &[], None)
+                .await
+                .expect("masked plan")
+                .display_indent()
+                .to_string();
+            assert!(
+                masked.contains("wyrd_guard_registered_output"),
+                "{sql}: {masked}"
+            );
+            let trusted = Oracle::plan_logical(&session, &system, &statement(sql), &[], None)
+                .await
+                .expect("system plan")
+                .display_indent()
+                .to_string();
+            assert!(
+                !trusted.contains("wyrd_guard_registered_output"),
+                "{sql}: {trusted}"
+            );
+        }
+    }
+
+    /// Execute the output rewrite over real Variant cells, including a legacy
+    /// output without the registration marker.
+    #[tokio::test]
+    async fn registered_output_mask_preserves_ordinary_variant_values() {
+        use datafusion::arrow::array::{Array as _, ArrayRef, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use wyrd_spec::vala::managed_columns::{SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME};
+
+        let session = payload_session();
+        let provider = session
+            .catalog("bifrost")
+            .and_then(|catalog| catalog.schema("verification"))
+            .expect("verification schema");
+        provider
+            .deregister_table("execution_outputs")
+            .expect("remove empty table");
+        let documents: ArrayRef = Arc::new(StringArray::from(vec![
+            r#"{"requirements":[{"statement":"ordinary"}]}"#,
+            r#"{"registered_requirements":true,"requirements":[{"statement":"private"}]}"#,
+        ]));
+        let output: ArrayRef = parquet_variant_compute::json_to_variant(&documents)
+            .expect("fixture variants encode")
+            .into();
+        let output =
+            datafusion::arrow::compute::cast(&output, &wyrd_types::variant::variant_storage_type())
+                .expect("fixture variants use canonical storage");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("result_id", DataType::Utf8, false),
+            Field::new("execution_id", DataType::Utf8, false),
+            wyrd_types::variant::variant_field("output", false),
+            Field::new(SUBJECT_KIND, DataType::Utf8, true),
+            Field::new(SUBJECT_NAME, DataType::Utf8, true),
+            Field::new(SUBJECT_CARD_UID, DataType::Utf8, true),
+        ]));
+        let strings = |values: Vec<&str>| Arc::new(StringArray::from(values)) as ArrayRef;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                strings(vec!["ordinary", "registered"]),
+                strings(vec!["ordinary", "registered"]),
+                output,
+                strings(vec!["Service", "Service"]),
+                strings(vec!["subject", "subject"]),
+                strings(vec!["uid", "uid"]),
+            ],
+        )
+        .expect("fixture batch");
+        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+            .expect("fixture table");
+        provider
+            .register_table("execution_outputs".to_owned(), Arc::new(table))
+            .expect("register output table");
+        let caller = payload_context(&[
+            Permission::bifrost_query_read(),
+            Permission::gateway_payload_read(),
+            Permission::executions_read_any(),
+        ]);
+        let sql = "SELECT result_id, variant_get_text(output, 'requirements', 0, 'statement') \
+                   FROM bifrost.verification.execution_outputs ORDER BY result_id";
+        let plan = Oracle::plan_logical(&session, &caller, &statement(sql), &[], None)
+            .await
+            .expect("masked query plans");
+        let batches = session
+            .execute_logical_plan(plan)
+            .await
+            .expect("masked query creates frame")
+            .collect()
+            .await
+            .expect("masked query executes");
+        let values = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..column.len())
+                    .map(|index| (!column.is_null(index)).then(|| column.value(index).to_owned()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![Some("ordinary".to_owned()), None]);
+        let probe = "SELECT result_id FROM bifrost.verification.execution_outputs \
+                     WHERE CAST(CASE WHEN variant_get_text(output, 'requirements', 0, 'statement') \
+                     = 'private' THEN 'invalid' ELSE '0' END AS BIGINT) > 0";
+        let plan = Oracle::plan_logical(&session, &caller, &statement(probe), &[], None)
+            .await
+            .expect("error probe plans");
+        let batches = session
+            .execute_logical_plan(plan)
+            .await
+            .expect("error probe creates frame")
+            .collect()
+            .await
+            .expect("hidden value cannot cause a predicate error");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     }
 
     /// Proves execution read at any scope admits the managed verification

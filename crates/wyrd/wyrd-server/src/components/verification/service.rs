@@ -48,7 +48,7 @@ use wyrd_sql::queries::verifier_executions::{
 };
 
 use crate::audit;
-use crate::components::auth::Caller;
+use crate::components::auth::{AuthenticatedPrincipal, Caller};
 use crate::components::gateway::GatewayCallContext;
 use crate::components::github::delivery::GithubDeliveries;
 use crate::components::github::presentation::{inspect, retained_extraction};
@@ -373,6 +373,14 @@ impl<'a> VerificationControl<'a> {
                     outcome,
                     deployment_environment: identity.deployment_environment.clone(),
                 });
+        if let Some(result) = &mut state.result {
+            crate::components::cards::requirements::restore_statements(
+                self.state,
+                caller,
+                result.outcome.requirements.iter_mut().collect(),
+            )
+            .await?;
+        }
         Ok(state)
     }
 
@@ -401,10 +409,20 @@ impl<'a> VerificationControl<'a> {
         let (Some(result_id), Some(identity)) = (retained.result_id(), retained.identity()) else {
             return Err(execution_not_found(execution_id));
         };
-        let (run_id, outcome) = records
+        let (run_id, mut outcome) = records
             .result::<OutcomeDetails>(result_id)
             .await?
             .ok_or_else(|| execution_not_found(execution_id))?;
+        crate::components::cards::requirements::restore_statements(
+            self.state,
+            caller,
+            outcome
+                .requirements
+                .iter_mut()
+                .map(|item| &mut item.result)
+                .collect(),
+        )
+        .await?;
         Ok(VerificationDetails {
             execution_id,
             run_id,
@@ -620,6 +638,7 @@ impl<'a> VerificationControl<'a> {
     pub(crate) async fn execute(
         &self,
         caller: &Caller,
+        authenticated: &AuthenticatedPrincipal,
         request: VerificationRequest,
         edge_timer: Option<&EdgeTimer>,
         arrival: Option<RequestArrival>,
@@ -630,6 +649,7 @@ impl<'a> VerificationControl<'a> {
         let (label, result) = self
             .run_direct(
                 caller,
+                authenticated,
                 request,
                 edge_timer,
                 &telemetry,
@@ -656,6 +676,7 @@ impl<'a> VerificationControl<'a> {
     async fn run_direct(
         &self,
         caller: &Caller,
+        authenticated: &AuthenticatedPrincipal,
         mut request: VerificationRequest,
         edge_timer: Option<&EdgeTimer>,
         telemetry: &ExecutionTelemetry,
@@ -767,6 +788,24 @@ impl<'a> VerificationControl<'a> {
                 )),
             );
         };
+        let compiled = match tokio::time::timeout_at(
+            deadline,
+            crate::components::cards::requirements::compile_for_execution(
+                self.state,
+                caller,
+                &target.spec,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(compiled)) => compiled,
+            Ok(Err(error)) => return ("refused", Err(error)),
+            Err(_) => return timed_out(),
+        };
+        let execution_spec = compiled.as_ref().map_or_else(
+            || Arc::clone(&target.spec),
+            |compiled| Arc::new(compiled.spec.clone()),
+        );
         let executor = caller.clone().executed_by_system(system);
         let started_at = Utc::now();
         // The Verifier's own `limits.timeout_seconds` only lowers the
@@ -783,6 +822,7 @@ impl<'a> VerificationControl<'a> {
             blocks.engine(
                 self.state,
                 Execution {
+                    suppress_gateway_payload: compiled.is_some(),
                     caller: &executor,
                     verifier: &verifier_scope,
                     routes: &request.execution_route_overrides,
@@ -810,7 +850,7 @@ impl<'a> VerificationControl<'a> {
                     caller.data_tenant_id,
                     None,
                     engine.run(
-                        Arc::clone(&target.spec),
+                        execution_spec,
                         std::mem::take(&mut request.inputs),
                         deadline,
                     ),
@@ -871,6 +911,50 @@ impl<'a> VerificationControl<'a> {
         };
         // Keep the step buffers admitted through staging and compaction.
         let mut outcome = retained.value;
+        if let Err(error) = crate::components::cards::requirements::attach_lineage(
+            &mut outcome,
+            compiled.as_ref(),
+            &target.verifier,
+            Some(&target.subject),
+            execution_id,
+            &request.execution_route_overrides,
+        ) {
+            return ("errored", Err(error));
+        }
+        if let Some(compiled) = &compiled {
+            // The engine may have waited on hosted work. Refresh the token's
+            // authority and verify the exact sources before releasing data.
+            let recheck = async {
+                let principal = self
+                    .state
+                    .auth
+                    .authority
+                    .authorize(
+                        self.state.postgres.wyrd(),
+                        &authenticated.clone().into_verified(),
+                    )
+                    .await?;
+                let current = Caller {
+                    principal,
+                    ..caller.clone()
+                };
+                self.authorize_verifier(
+                    &current,
+                    Permission::verifier_run(verifier_scope.clone()),
+                    EXECUTE,
+                    &resource,
+                )?;
+                crate::components::cards::requirements::authorize_compiled_requirements(
+                    self.state, &current, compiled,
+                )
+                .await
+            };
+            match tokio::time::timeout_at(deadline, recheck).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return ("refused", Err(error)),
+                Err(_) => return timed_out(),
+            }
+        }
         // The engine returned the one evidence copy it ran on. The caller's
         // declarations become the input record; the slots the engine added,
         // which no Verifier declares, stay with the outcome, whose output
@@ -891,6 +975,23 @@ impl<'a> VerificationControl<'a> {
                 started_at,
             );
         });
+        if let Some(compiled) = &compiled {
+            // Match the retained public projection before returning a direct
+            // result. Native values remain in the staged execution above.
+            crate::components::cards::requirements::redact_output(&mut outcome);
+            let statements = compiled
+                .lineage
+                .iter()
+                .map(|source| ((&source.id, source.step.as_ref()), &source.rule.statement))
+                .collect::<std::collections::HashMap<_, _>>();
+            for item in &mut outcome.requirements {
+                if let Some(statement) =
+                    statements.get(&(&item.result.id, item.result.step.as_ref()))
+                {
+                    item.result.statement.clone_from(statement);
+                }
+            }
+        }
         (
             "completed",
             Ok(VerificationResult {
@@ -969,7 +1070,7 @@ impl<'a> VerificationControl<'a> {
             .as_ref()
             .ok()
             .map(|target| CardPermissionScope::exact(&target.subject, request.card_uid.clone()));
-        let required = match target {
+        let required = match &target {
             Ok(target) => Permission::verifier_run(CardPermissionScope::exact(
                 &target.verifier,
                 request.verifier_card_uid.clone(),
@@ -978,6 +1079,16 @@ impl<'a> VerificationControl<'a> {
         };
         self.authorize_verifier(caller, required, ENQUEUE, &resource)?;
         environment_tag(&request)?;
+        if let Ok(target) = &target {
+            // Validate the complete pinned selection before persisting any input.
+            // The worker repeats this check against the authority it executes as.
+            crate::components::cards::requirements::compile_for_execution(
+                self.state,
+                caller,
+                &target.spec,
+            )
+            .await?;
+        }
         self.state
             .admit(
                 caller.data_tenant_id,

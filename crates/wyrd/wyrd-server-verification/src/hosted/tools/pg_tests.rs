@@ -1086,242 +1086,6 @@ fn citable_results_charge_their_returned_references() {
     });
 }
 
-/// A workspace-free open that can afford one ID but not two cannot leave
-/// the first ID available to a model that never received the reply.
-///
-/// # Panics
-/// Panics on an incomplete selection, a leaked reservation or a usable
-/// reference from the refused opening.
-#[test]
-fn workspace_free_open_rolls_back_a_partly_admitted_reply() {
-    use wyrd_spec::registry::{ArtifactSelection, TextSelection};
-
-    let memory = with_judge(&roomy(), true, None, |session| {
-        let limits = session.limits;
-        let memory = session.evidence.memory().clone();
-        let original: ArtifactFileRef = serde_json::from_value(json!({
-            "card": {"kind": "Artifact", "name": "desk", "version": "1.0.0"},
-            "path": "policy.txt",
-        }))
-        .expect("original");
-        let read = |bytes: &[u8]| {
-            Selection {
-                index: None,
-                bytes,
-                sha256: Sha256Hex::digest(bytes),
-                format: Some(MediaFormat::Text),
-                result_max_bytes: limits.tool_result_max_bytes,
-                limits: limits.extract(),
-                memory: &memory,
-            }
-            .read(ArtifactSelection::Text(TextSelection::default()))
-            .expect("text selection")
-        };
-        let mut single = read(b"first");
-        let before = memory.used();
-        session
-            .cite(
-                &original,
-                &mut single.content,
-                &single.located,
-                &mut single.charge,
-            )
-            .expect("one line fits");
-        let one = memory.used() - before;
-        assert!(one > 0);
-        let OpenedContent::Text(text) = &single.content else {
-            panic!("text selection")
-        };
-        let delivered = text.units[0].reference.as_deref().expect("delivered ID");
-        let prior = session
-            .references
-            .resolve(delivered)
-            .expect("delivered reference");
-        let mut pair = read(b"first\nother");
-        assert_eq!(pair.located.len(), 2);
-        let baseline = memory.used();
-        let filler = memory
-            .try_charge(memory.limit() - baseline - one)
-            .expect("one admission left");
-        let result = session.cite(
-            &original,
-            &mut pair.content,
-            &pair.located,
-            &mut pair.charge,
-        );
-        assert!(
-            matches!(&result, Err(ToolError::Invocation { cause, .. })
-            if matches!(cause.as_ref().and_then(|e| e.downcast_ref::<BlockError>()), Some(BlockError::Busy { .. }))),
-            "{result:?}"
-        );
-        drop(filler);
-        assert_eq!(session.references.resolve(delivered), Some(prior));
-        let OpenedContent::Text(text) = &pair.content else {
-            panic!("text selection")
-        };
-        for id in text
-            .units
-            .iter()
-            .filter_map(|unit| unit.reference.as_deref())
-        {
-            assert_eq!(session.references.resolve(id), None, "undelivered ID");
-        }
-        let prefix = delivered.rsplit_once('-').expect("numbered reference").0;
-        for suffix in [2, 3] {
-            assert_eq!(
-                session.references.resolve(&format!("{prefix}-{suffix}")),
-                None
-            );
-        }
-        drop(pair);
-        assert_eq!(memory.used(), before + one, "no refused reference remains");
-        let mut retry = read(b"first\nother");
-        session
-            .cite(
-                &original,
-                &mut retry.content,
-                &retry.located,
-                &mut retry.charge,
-            )
-            .expect("the full reply fits once capacity returns");
-        let OpenedContent::Text(text) = &retry.content else {
-            panic!("text selection")
-        };
-        for unit in &text.units {
-            let id = unit.reference.as_deref().expect("retry ID");
-            assert_eq!(
-                session
-                    .references
-                    .resolve(id)
-                    .expect("local ID")
-                    .locator
-                    .as_ref(),
-                Some(&unit.locator)
-            );
-        }
-        drop((single, retry));
-        memory
-    });
-    assert_eq!(memory.used(), 0);
-}
-
-/// An exact opened unit remains selectable after the open result disappears.
-/// Room for metadata alone must not authorize even one payload-sized copy.
-///
-/// # Panics
-/// Panics on missing admission, a premature copy or an early or late refund.
-#[test]
-fn workspace_free_open_reserves_before_retaining_passage_bytes() {
-    use wyrd_dev_fixtures::alloc::CountingAllocator;
-    use wyrd_spec::registry::{ArtifactSelection, TextSelection};
-
-    let (reader, id, memory, bytes) = with_judge(&roomy(), true, None, |session| {
-        let limits = session.limits;
-        let memory = session.evidence.memory().clone();
-        let original: ArtifactFileRef = serde_json::from_value(json!({
-            "card": {"kind": "Artifact", "name": "desk", "version": "1.0.0"},
-            "path": "policy.txt",
-        }))
-        .expect("original");
-        let passage = "é".repeat(16 * 1024);
-        let read = |bytes: &[u8]| {
-            Selection {
-                index: None,
-                bytes,
-                sha256: Sha256Hex::digest(bytes),
-                format: Some(MediaFormat::Text),
-                result_max_bytes: limits.tool_result_max_bytes,
-                limits: limits.extract(),
-                memory: &memory,
-            }
-            .read(ArtifactSelection::Text(TextSelection::default()))
-            .expect("whole unit")
-        };
-        let mut short = read(b"policy");
-        let before = memory.used();
-        session
-            .cite(
-                &original,
-                &mut short.content,
-                &short.located,
-                &mut short.charge,
-            )
-            .expect("short unit fits");
-        let admission = memory.used() - before;
-        assert!(admission > 0 && admission < passage.len() as u64);
-        let OpenedContent::Text(short_text) = &short.content else {
-            panic!("text selection")
-        };
-        let prior = short_text.units[0].reference.as_deref().expect("short ID");
-        let prefix = prior.rsplit_once('-').expect("numbered ID").0;
-        let next = format!("{prefix}-2");
-        let mut selected = read(passage.as_bytes());
-        let OpenedContent::Text(text) = &selected.content else {
-            panic!("text selection")
-        };
-        assert_eq!(text.units[0].text, passage);
-        let (copy, copied) = CountingAllocator::measure(|| passage.clone());
-        assert!(copied >= passage.len());
-        drop(copy);
-        let filler = memory
-            .try_charge(memory.available() - (passage.len() as u64 - 1))
-            .expect("room for the metadata, one byte short of the text alone");
-        assert!(memory.available() >= admission);
-        let baseline = memory.used();
-        let (refused, allocated) = CountingAllocator::measure(|| {
-            session.cite(
-                &original,
-                &mut selected.content,
-                &selected.located,
-                &mut selected.charge,
-            )
-        });
-        assert!(
-            matches!(&refused, Err(ToolError::Invocation { cause, .. })
-            if matches!(cause.as_ref().and_then(|e| e.downcast_ref::<BlockError>()), Some(BlockError::Busy { .. }))),
-            "{refused:?}"
-        );
-        assert!(
-            allocated < passage.len(),
-            "copied before reservation: {allocated}"
-        );
-        assert_eq!(memory.used(), baseline, "no retained bytes after refusal");
-        assert_eq!(
-            session.references.resolve(&next),
-            None,
-            "undelivered reference"
-        );
-        let OpenedContent::Text(text) = &selected.content else {
-            panic!("text selection")
-        };
-        assert!(text.units[0].reference.is_none());
-        assert!(session.references.resolve(prior).is_some());
-        drop(filler);
-        session
-            .cite(
-                &original,
-                &mut selected.content,
-                &selected.located,
-                &mut selected.charge,
-            )
-            .expect("capacity returned");
-        let OpenedContent::Text(text) = &selected.content else {
-            panic!("text selection")
-        };
-        let id = text.units[0].reference.clone().expect("delivered ID");
-        let reader = session.references.clone();
-        drop((short, selected));
-        (reader, id, memory, passage.len() as u64)
-    });
-    assert!(reader.resolve(&id).is_some());
-    assert!(
-        memory.used() >= bytes,
-        "reader holds the entire displayed unit"
-    );
-    drop(reader);
-    assert_eq!(memory.used(), 0);
-}
-
 tokio::task_local! {
     /// Observe only the execution under test, before any provider request.
     static OPENED: std::cell::Cell<Option<tokio::sync::oneshot::Sender<Arc<Invocation>>>>;
@@ -1346,7 +1110,6 @@ pub(super) async fn pause_at_open(invocation: Arc<Invocation>) -> Arc<Invocation
 /// Panics if the declaration or the hosted engine cannot open the requested session.
 fn with_judge<T>(
     process: &wyrd_runtime::resources::ProcessResources,
-    passage: bool,
     policy: Option<Value>,
     inspect: impl FnOnce(&Invocation) -> T,
 ) -> T {
@@ -1390,11 +1153,7 @@ fn with_judge<T>(
             InputDeclaration::Json { value },
         );
     }
-    if passage {
-        declaration["requirements"][0]["check"]["citation_precision"] = json!("passage");
-    }
-    let spec: VerifierSpec =
-        serde_json::from_value(declaration).expect("declared citation precision");
+    let spec: VerifierSpec = serde_json::from_value(declaration).expect("declared judge");
     spec.validate().expect("valid judge");
     wyrd_runtime::runtime().block_on(async {
         let blocks = HostedBlocks::start(
@@ -1465,11 +1224,10 @@ fn with_judge<T>(
 /// Panics if the declared mounts do not produce a workspace.
 pub(in crate::hosted) fn with_workspace<T>(
     process: &wyrd_runtime::resources::ProcessResources,
-    passage: bool,
     policy: Value,
     inspect: impl FnOnce(&Workspace, &EvidenceReferences, &wyrd_runtime::resources::ByteLedger) -> T,
 ) -> T {
-    with_judge(process, passage, Some(policy), |session| {
+    with_judge(process, Some(policy), |session| {
         inspect(
             session.workspace.as_deref().expect("mounted workspace"),
             &session.references,
@@ -1485,7 +1243,7 @@ pub(in crate::hosted) fn with_workspace<T>(
 #[test]
 fn source_judge_issues_workspace_free_reference() {
     use wyrd_spec::registry::{ArtifactSelection, TextSelection};
-    with_judge(&roomy(), false, None, |session| {
+    with_judge(&roomy(), None, |session| {
         let original: ArtifactFileRef = serde_json::from_value(json!({
             "card":{"kind":"Artifact","name":"desk","version":"1.0.0"},"path":"policy.txt"
         }))

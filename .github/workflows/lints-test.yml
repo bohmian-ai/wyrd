@@ -114,7 +114,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: ./.github/actions/setup-rust-ci
+      - id: rust
+        uses: ./.github/actions/setup-rust-ci
         with:
           docker-images: "false"
           cache-key: ${{ matrix.job.cache }}
@@ -143,15 +144,11 @@ jobs:
           WYRD_TEST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
           WYRD_CHANGE_BASE: ${{ needs.changes.outputs.change_base }}
           CI_LANES: ${{ matrix.job.lanes }}
-        run: |
-          printf '### Lane timings\n\n| lane | duration |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
-          for lane in $CI_LANES; do
-            started=$SECONDS
-            echo "::group::mise run $lane"
-            mise run "$lane"
-            echo "::endgroup::"
-            echo "| \`$lane\` | $((SECONDS - started))s |" >> "$GITHUB_STEP_SUMMARY"
-          done
+          CI_JOB_NAME: ci (${{ matrix.job.name }})
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_RUST_CACHE_HIT: ${{ steps.rust.outputs.cache-hit }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/ci_report.py lanes $CI_LANES
 
       - name: Print Rust SDK journey log
         if: always() && hashFiles('.dev/ci-logs/rust-sdk-journeys.log') != ''
@@ -426,6 +423,10 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Only this job lists the run's jobs, for the timing report.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
 
@@ -444,3 +445,13 @@ jobs:
           "${{ needs.image.result }}"
           "${{ needs.build-rocky-bundle.result }}"
           "${{ needs.image-rocky.result }}"
+
+      # This job is still running here, so the report is marked partial. It
+      # never changes the required result above.
+      - name: Report run timing
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/ci_report.py run "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY" \
+            || echo "Run timing: unknown (the report failed; see this step's log)" >> "$GITHUB_STEP_SUMMARY"

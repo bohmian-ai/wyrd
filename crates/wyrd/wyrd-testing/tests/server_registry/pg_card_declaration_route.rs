@@ -6180,7 +6180,7 @@ async fn flat_card_http_contract() {
 ///
 /// A Prompt referenced by one declared Agent is read by reference and by
 /// UID; 1000 more referencing Agents are then seeded and the reads repeat.
-/// Each route, at each size, captures exactly its pinned budget of
+/// Each route, warm and at each size, captures exactly its pinned budget of
 /// statements and Card data SELECTs, so a lost capture or one extra read
 /// fails. Both reads issue the identical statements, none of them a read of
 /// the Cards referencing the Prompt, and return the identical Card with its
@@ -6191,13 +6191,15 @@ async fn flat_card_http_contract() {
 /// a route misses its statement budget, or the statements or Card differ
 /// between 1 and 1001 referencing Agents.
 async fn card_read_statements_do_not_grow_with_referencing_cards() {
-    // Each route captures six statements: five Card data SELECTs (the row,
-    // its manifest, its bindings, its drift baseline and its Repository
-    // status) and the transaction's COMMIT; the capture records no BEGIN.
-    const BY_REF_BUDGET: (usize, usize) = (6, 5);
-    const BY_UID_BUDGET: (usize, usize) = (6, 5);
+    // A warm read captures seven statements: the four Card data SELECTs (the
+    // row, its bindings, its drift baseline and its Repository status) and
+    // the SYSTEM principal its file inventory is read as, each group ending
+    // in its transaction's COMMIT; the capture records no BEGIN. The files
+    // themselves come from Bifrost, whose warm query issues no statement.
+    const BY_REF_BUDGET: (usize, usize) = (7, 5);
+    const BY_UID_BUDGET: (usize, usize) = (7, 5);
     let capture = StatementCapture::installed(&["get_card_by_ref_http", "get_card_http"]);
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::start_bound()
         .await
         .expect("test server starts");
     let Bootstrap::User { jwt, .. } = server
@@ -6286,7 +6288,28 @@ async fn card_read_statements_do_not_grow_with_referencing_cards() {
             .count();
         (statements.len(), reads)
     };
-    let (one_cards, one_statements) = read().await;
+    // Oracle serves a table's cut from memory only once its listener connects
+    // after boot, so warm until no read issues a catalog statement.
+    server
+        .flush_bifrost()
+        .await
+        .expect("the declared files' inventory rows publish");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let (one_cards, one_statements) = loop {
+        let (cards, statements) = read().await;
+        if !statements
+            .iter()
+            .flatten()
+            .any(|sql| sql.contains("oracle_read_table_cut"))
+        {
+            break (cards, statements);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the Card read never reached a warm cut: {statements:#?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    };
 
     let agents: Vec<Uuid> = (0..1000).map(|_| Uuid::now_v7()).collect();
     let pool = server

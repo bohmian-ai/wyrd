@@ -207,7 +207,8 @@ impl AgentToolset for FixedToolset {
     }
 }
 
-/// An OpenAI text Prompt over `{{document}}`.
+/// An OpenAI text Prompt over `{{document}}`, on a model whose image cost is
+/// known so a call may carry media.
 ///
 /// # Panics
 /// Panics when the static Prompt is invalid.

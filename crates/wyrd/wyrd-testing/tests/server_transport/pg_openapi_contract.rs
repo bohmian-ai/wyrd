@@ -344,6 +344,42 @@ async fn the_served_document_describes_the_composed_surface() {
 /// document at that commit, one per line.
 const PRE_TENANT_MOUNT_OPERATIONS: &str = include_str!("pre_tenant_mount_operations.txt");
 
+/// Every operation added since the tenant mount, as it is served: tenant
+/// discovery and permissions, the Home, Observe and Verify reads, short links,
+/// and Bifrost bulk load.
+const POST_TENANT_MOUNT_OPERATIONS: [&str; 30] = [
+    "GET /auth/tenant",
+    "GET /v1/access/permissions",
+    "POST /v1/tenants/{tenantKey}/analytics/home/services",
+    "POST /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/bulk-load",
+    "POST /v1/tenants/{tenantKey}/observe/attributes",
+    "POST /v1/tenants/{tenantKey}/observe/logs/detail",
+    "POST /v1/tenants/{tenantKey}/observe/logs/search",
+    "POST /v1/tenants/{tenantKey}/observe/logs/timeline",
+    "POST /v1/tenants/{tenantKey}/observe/metrics/group-keys",
+    "POST /v1/tenants/{tenantKey}/observe/metrics/names",
+    "POST /v1/tenants/{tenantKey}/observe/metrics/points",
+    "POST /v1/tenants/{tenantKey}/observe/metrics/series",
+    "POST /v1/tenants/{tenantKey}/observe/overview/section",
+    "POST /v1/tenants/{tenantKey}/observe/overview/selectors",
+    "POST /v1/tenants/{tenantKey}/observe/spans/search",
+    "POST /v1/tenants/{tenantKey}/observe/traces/search",
+    "POST /v1/tenants/{tenantKey}/observe/traces/summary",
+    "POST /v1/tenants/{tenantKey}/observe/traces/{trace_id}/spans",
+    "GET /v1/tenants/{tenantKey}/observe/traces/{trace_id}/spans/{span_id}",
+    "POST /v1/tenants/{tenantKey}/observe/values",
+    "POST /v1/tenants/{tenantKey}/short-links",
+    "GET /v1/tenants/{tenantKey}/short-links/{link_id}",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/group-members",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/inputs/{slot}",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}/text",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/review",
+    "POST /v1/tenants/{tenantKey}/verification/search",
+    "POST /v1/tenants/{tenantKey}/verification/summary",
+    "POST /v1/tenants/{tenantKey}/verification/values",
+];
+
 /// `/v1` paths that stay outside the tenant mount, each matching itself and
 /// its sub-paths: OTLP ingest, the GitHub App setup, OAuth callback and
 /// signed webhook, and the provider-compatible gateway ingress.
@@ -386,7 +422,7 @@ fn under_tenant_mount(operation: &str) -> String {
 }
 
 /// The served document holds exactly the pre-mount operations under the
-/// tenant mount, plus `GET /auth/tenant`.
+/// tenant mount, plus [`POST_TENANT_MOUNT_OPERATIONS`].
 ///
 /// Comparing every `(method, path)` pair, not selected paths, makes a dropped
 /// operation or method fail here as well as an unplanned addition. Live
@@ -412,17 +448,16 @@ async fn the_served_inventory_is_the_pre_mount_inventory_under_the_tenant_mount(
         })
         .collect();
 
-    let mut expected: BTreeSet<String> = PRE_TENANT_MOUNT_OPERATIONS
+    let expected: BTreeSet<String> = PRE_TENANT_MOUNT_OPERATIONS
         .lines()
         .map(under_tenant_mount)
+        .chain(POST_TENANT_MOUNT_OPERATIONS.map(str::to_owned))
         .collect();
-    expected.insert("GET /auth/tenant".to_owned());
-    expected.insert("GET /v1/access/permissions".to_owned());
 
     assert_eq!(
         served.difference(&expected).collect::<Vec<_>>(),
         Vec::<&String>::new(),
-        "served operations the mount change does not account for"
+        "served operations neither inventory accounts for"
     );
     assert_eq!(
         expected.difference(&served).collect::<Vec<_>>(),
@@ -1966,13 +2001,15 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// The Verification surface is exactly sixteen typed operations.
+/// The Verification surface is exactly the typed operations listed here.
 ///
 /// Binding status, evidence planning, deferred evidence publication, direct
 /// execution, enqueue, execution
 /// status, invocation and publication pages, publication read, download, and
-/// local content, cancellation, an approval decision, and reading and saving
-/// finding feedback publish their typed
+/// local content, cancellation, an approval decision, reading and saving
+/// finding feedback, the Verify search, summary and facet reads, and the input
+/// slot, group member, drift, review and publication text reads of one
+/// execution publish their typed
 /// request and response schemas; local content answers `application/octet-stream` bytes,
 /// enqueue answers `202 Accepted`, direct execution answers `200` with its
 /// compact result and documents its stable refusals, execution details are
@@ -2021,6 +2058,29 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
     assert_eq!(
         verification,
         BTreeSet::from([
+            ("/v1/tenants/{tenantKey}/verification/search", "post"),
+            ("/v1/tenants/{tenantKey}/verification/summary", "post"),
+            ("/v1/tenants/{tenantKey}/verification/values", "post"),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/inputs/{slot}",
+                "get"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/group-members",
+                "get"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift",
+                "get"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/review",
+                "get"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}/text",
+                "get"
+            ),
             (
                 "/v1/tenants/{tenantKey}/verification/bindings/{binding_id}",
                 "get"
@@ -2767,7 +2827,7 @@ async fn unauthenticated_requests_match_each_operation_declared_security() {
             let Some(operation) = item.get(method) else {
                 continue;
             };
-            let uri = template_to_uri(path);
+            let uri = browser_probe_uri(path);
             let response = server
                 .oneshot(
                     Request::builder()
@@ -2865,6 +2925,18 @@ fn refusal_code(body: &Value) -> String {
         .or_else(|| body["error"]["details"][0]["reason"].as_str())
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Address `path` at the workspace the probe's dead session cookie names.
+///
+/// A session cookie is read only for the workspace its request names, in the
+/// path or, outside the tenant mount, in the `tenant` query parameter.
+fn browser_probe_uri(path: &str) -> String {
+    let uri = template_to_uri(&path.replace("{tenantKey}", "test-tenant-1"));
+    if path == "/v1/access/permissions" {
+        return format!("{uri}?tenant=test-tenant-1");
+    }
+    uri
 }
 
 /// Replace every `{template}` segment with a probe value so the path routes.

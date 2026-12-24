@@ -24,17 +24,18 @@ pub fn short_links_router(state: AnalyticsState) -> OpenApiRouter<()> {
 /// Create one tenant-scoped short link for an explicit Share action.
 ///
 /// # Errors
-/// Returns a stable Wyrd error on invalid state, insufficient permissions, or
-/// storage failure.
+/// Returns a stable Wyrd error on invalid state, insufficient permissions, a
+/// missing or unreadable pinned asset, or storage failure.
 #[utoipa::path(
     post,
     path = "/short-links",
     request_body = CreateShortLinkRequest,
     responses(
         (status = 201, description = "Short link created", body = CreateShortLinkResponse),
-        (status = 400, description = "Invalid link state", body = WyrdProblem),
-        (status = 401, description = "Unauthenticated", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid link state (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 401, description = "Unauthenticated (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "No such pinned asset, or one the caller cannot read (WYRD_ANALYTICS_404_ASSET_NOT_FOUND)", body = WyrdProblem),
     ),
     tag = "ShortLinks"
 )]
@@ -53,17 +54,18 @@ async fn create_short_link(
 /// for the target investigation.
 ///
 /// # Errors
-/// Returns 404 when missing, expired, or belonging to another tenant, and 403
-/// when the caller lacks authority for the shared investigation.
+/// Returns 404 when missing, expired, belonging to another tenant, or pinned to
+/// an asset the caller cannot read, and 403 when the caller lacks authority for
+/// the shared investigation.
 #[utoipa::path(
     get,
     path = "/short-links/{link_id}",
     params(("link_id" = String, Path, description = "Opaque short link identifier")),
     responses(
         (status = 200, description = "Authorized short link state", body = ResolvedShortLink),
-        (status = 401, description = "Unauthenticated", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
-        (status = 404, description = "Short link not found or expired", body = WyrdProblem),
+        (status = 401, description = "Unauthenticated (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "Short link not found or expired, or its pinned asset is missing or unreadable (WYRD_SPEC_404_NOT_FOUND, WYRD_ANALYTICS_404_ASSET_NOT_FOUND)", body = WyrdProblem),
     ),
     tag = "ShortLinks"
 )]

@@ -90,16 +90,22 @@ export function plotRequests(search: Search, metric: string, metricType: string 
   return PERCENTILES.map((agg) => seriesRequest({ ...search, agg: agg === 'avg' ? undefined : agg }, metric));
 }
 
-/** `plotRequests` as queries. A metric linked by name alone has the type an earlier plot of it answered. */
+/**
+ * `plotRequests` as queries. A metric linked by name alone has the type this
+ * search's own reads answered: the same name under other filters, another
+ * window or another identity may be another instrument.
+ */
 export function plotQueries(client: QueryClient, tenant: string, viewer: string, search: Search) {
   const { metric, identity } = search;
   if (metric === undefined) return [];
+  const read = (request: ObserveMetricSeriesRequest) => observeMetricSeriesQueryOptions(tenant, viewer, request);
   const metricType =
     identity?.metric_type ??
-    client
-      .getQueriesData<ObserveMetricSeriesResponse>({ queryKey: ['tenant', tenant, viewer, 'observe', 'metrics', 'series'] })
-      .find(([, plot]) => plot?.metric_name === metric && plot.metric_type)?.[1]?.metric_type;
-  return plotRequests(search, metric, metricType).map((request) => observeMetricSeriesQueryOptions(tenant, viewer, request));
+    // The default read answers first. A grouped histogram then draws only p95, which keeps the type once the default is evicted.
+    [seriesRequest(search, metric), ...plotRequests(search, metric, 'histogram')]
+      .map((request) => client.getQueryData(read(request).queryKey)?.metric_type)
+      .find(Boolean);
+  return plotRequests(search, metric, metricType).map(read);
 }
 
 function namesRequest(search: Search, text: string): ObserveMetricNamesRequest {
@@ -336,6 +342,7 @@ export function MetricsView(props: PanelProps & { readonly query: PageRead<Obser
                 <EmptyState title="No points in window" description="No points matched the active window and filters." className="flex-1" />
               ) : (
                 <HoldRegion
+                  entryKey={investigation.entryKey}
                   listKey={investigation.listKey}
                   live={investigation.live.status}
                   onHold={investigation.hold}

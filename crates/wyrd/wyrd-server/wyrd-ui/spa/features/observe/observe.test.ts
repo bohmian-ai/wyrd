@@ -1,8 +1,10 @@
+import { QueryClient } from '@tanstack/react-query';
 import { expect, test } from 'vitest';
-import type { HomeServiceSummary } from '@spa/generated/contracts';
+import type { HomeServiceSummary, ObserveMetricSeriesRequest, ObserveMetricSeriesResponse } from '@spa/generated/contracts';
 import { pageRange, parseObserveSearch } from '@spa/lib/investigation';
-import { pagesBefore, rumTabOf, trendPoints } from './BrowserRumView';
-import { aggregationsFor, plotRequests, seriesSummary } from './MetricsView';
+import { observeMetricSeriesQueryOptions } from '@spa/lib/queries';
+import { pagesBefore, rumTabOf, trendIntervalMs, trendPoints } from './BrowserRumView';
+import { aggregationsFor, plotQueries, plotRequests, seriesRequest, seriesSummary } from './MetricsView';
 import { sortServices } from './OverviewView';
 import { fmtInterval } from './shared';
 
@@ -61,12 +63,20 @@ test('a page names its rows by position, or only counts them when its position i
 
 test('unmeasured trend buckets are gaps, not bridged lines', () => {
   const point = (at: string, p75: number) => ({ at, p75, measured_views: 1 });
-  const points = trendPoints(
-    [point('2025-01-01T00:10:00.000Z', 1), point('2025-01-01T00:20:00.000Z', 2), point('2025-01-01T00:40:00.000Z', 4)],
-    '2025-01-01T00:00:00.000Z',
-  );
-  expect(points.map(({ value }) => value)).toEqual([null, 1, 2, null, 4]);
-  expect(trendPoints([], '2025-01-01T00:00:00.000Z')).toEqual([]);
+  // Six hours are read in five-minute buckets, though these two points alone would suggest twenty.
+  const range = { from: '2025-01-01T00:00:00.000Z', to: '2025-01-01T06:00:00.000Z' };
+  const points = trendPoints([point('2025-01-01T00:20:00.000Z', 2), point('2025-01-01T00:40:00.000Z', 4)], range);
+  expect(points.map(({ value }) => value)).toEqual([null, null, null, null, 2, null, null, null, 4]);
+  expect(points[5]?.at).toBe('2025-01-01T00:25:00.000Z');
+  expect(trendPoints([], range)).toEqual([]);
+});
+
+test('a trend uses the finest server bucket that divides its window into at most 200 whole buckets', () => {
+  const start = Date.UTC(2025, 0, 1);
+  const width = (minutes: number) =>
+    trendIntervalMs({ from: new Date(start).toISOString(), to: new Date(start + minutes * 60_000).toISOString() }) / 60_000;
+  // A partial 201st bucket does not widen them, as in the server's whole-number division.
+  expect([60, 200.5, 201, 1_005, 3_015, 12_060, 72_360, 1_000_000].map(width)).toEqual([1, 1, 5, 15, 60, 360, 1_440, 1_440]);
 });
 
 test('a metric summary ignores intervals without samples', () => {
@@ -93,6 +103,35 @@ test('only an ungrouped histogram without a chosen measure reads every percentil
   expect(measures('histogram', { groupBy: ['service_name'], agg: 'avg' })).toEqual(['avg']);
   expect(measures('gauge')).toEqual([undefined]);
   expect(measures(undefined)).toEqual([undefined]);
+});
+
+test('a metric linked by name takes its type only from its own scope, whichever instrument was viewed first', () => {
+  const linked = { from: '2025-01-01T00:00:00Z', to: '2025-01-01T01:00:00Z', metric: 'latency' };
+  const percentiles = ['p95', 'p50', 'p99', undefined];
+  const histogram = { search: { ...linked, service: ['api'] }, metric_type: 'histogram', reads: percentiles };
+  const gauge = { search: { ...linked, service: ['worker'] }, metric_type: 'gauge', reads: [undefined] };
+  for (const order of [
+    [histogram, gauge],
+    [gauge, histogram],
+  ]) {
+    const client = new QueryClient();
+    const measures = (search: Parameters<typeof plotQueries>[3]) =>
+      plotQueries(client, 'acme', 'user', search).map(({ queryKey }) => (queryKey.at(-1) as ObserveMetricSeriesRequest).aggregation);
+    for (const { search, metric_type, reads } of order) {
+      // Until its own read answers, the type is unknown and only the default is read.
+      expect(measures(search)).toEqual([undefined]);
+      client.setQueryData(observeMetricSeriesQueryOptions('acme', 'user', seriesRequest(search, 'latency')).queryKey, {
+        metric_name: 'latency',
+        metric_type,
+      } as ObserveMetricSeriesResponse);
+      expect(measures(search)).toEqual(reads);
+      // Another window is another scope, and a chosen identity names its own type.
+      expect(measures({ ...search, to: '2025-01-01T02:00:00Z' })).toEqual([undefined]);
+      expect(measures({ ...search, identity: { metric_name: 'latency', metric_type: 'gauge' } })).toEqual([undefined]);
+      expect(measures({ ...search, identity: { metric_name: 'latency', metric_type: 'histogram' } })).toEqual(percentiles);
+    }
+    client.clear();
+  }
 });
 
 test('each list accepts only its own columns', () => {

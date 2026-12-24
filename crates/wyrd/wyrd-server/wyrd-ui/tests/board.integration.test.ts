@@ -2272,12 +2272,12 @@ test(
       await expect.poll(() => drawnGroups(j, metric)).toEqual(['p95', 'p50', 'p99', 'avg']);
       expect(measures()).toEqual(['avg', 'p50', 'p95', 'p99']);
       expect(await j.page.locator('table[aria-label="Series"] tbody tr').count()).toBe(4);
-      expect(await j.page.getByLabel('Metric aggregation').inputValue()).toBe('percentiles');
+      await waitVisible(button(j, 'Metric aggregation Percentiles'));
 
       const menu = await openGrouping(j);
       await groupKey(menu, region).click();
       await expect.poll(async () => (await drawnGroups(j, metric)).length).toBe(2);
-      expect(await j.page.getByLabel('Metric aggregation').inputValue()).toBe('p95');
+      await waitVisible(button(j, 'Metric aggregation p95'));
       expect(bodies.slice(4)).toMatchObject([{ aggregation: 'p95', group_by: [region] }]);
 
       // A link naming only the metric learns its type from the mean, which is not read twice.

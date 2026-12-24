@@ -970,7 +970,8 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
   const { applied } = options;
   const client = useQueryClient();
   const navigate = useNavigate();
-  const trail = cursorTrail(useLocation({ select: (location) => location.state }));
+  const entry = useLocation({ select: (location) => location.state });
+  const trail = cursorTrail(entry);
 
   const [pending, setPendingState] = useState<Pending<TSearch> | null>(null);
   const [live, setLiveState] = useState<LiveState<TRow>>({ status: 'paused' });
@@ -1257,6 +1258,8 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
     /** The committed search with the live window laid over it: what every observer reads. */
     view,
     draft,
+    /** Names the browser history entry on screen, which Back and reload return to. */
+    entryKey: entry.__TSR_key ?? '',
     /** Names the rows on screen by the read behind them, however the URL spells it. */
     listKey: hashKey(options.reads(view).population?.queryKey ?? []),
     /** Track an edited predicate; whatever was being applied no longer matches the editor. */

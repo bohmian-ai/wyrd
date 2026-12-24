@@ -507,21 +507,22 @@ export function PageControls({
   );
 }
 
-/** Where the reader left one list, kept for this browser tab. */
-const scrollKey = (listKey: string) => `wyrd-list-scroll:${hashText(listKey)}`;
+/** Where the reader left one list on one visit, kept for this browser tab. */
+const scrollKey = (entryKey: string, listKey: string) => `wyrd-list-scroll:${entryKey}:${hashText(listKey)}`;
 
-function savedScroll(listKey: string): number {
+/** Null when this visit has not shown the list yet. */
+function savedScroll(entryKey: string, listKey: string): number | null {
   try {
-    return Number(sessionStorage.getItem(scrollKey(listKey)));
+    const top = sessionStorage.getItem(scrollKey(entryKey, listKey));
+    return top === null ? null : Number(top);
   } catch {
-    return 0;
+    return null;
   }
 }
 
-function saveScroll(listKey: string, top: number): void {
+function saveScroll(entryKey: string, listKey: string, top: number): void {
   try {
-    if (top > 0) sessionStorage.setItem(scrollKey(listKey), String(top));
-    else sessionStorage.removeItem(scrollKey(listKey));
+    sessionStorage.setItem(scrollKey(entryKey, listKey), String(top));
   } catch {
     // Without storage the list opens at its top.
   }
@@ -529,16 +530,19 @@ function saveScroll(listKey: string, top: number): void {
 
 /**
  * A scrolling list whose live rows stay still while the reader points at,
- * focuses, or scrolls it, and which reopens where the reader left it.
+ * focuses, or scrolls it, and which Back and reload reopen where the reader left it.
  */
 export function HoldRegion({
+  entryKey,
   listKey,
   live,
   onHold,
   className,
   children,
 }: {
-  /** Names the rows listed. Every route back to one list gives the same key; other rows start at their own place. */
+  /** Names the visit: two history entries showing the same rows each keep their own place. */
+  readonly entryKey: string;
+  /** Names the rows listed; other rows start at their own place. */
   readonly listKey: string;
   readonly live: LiveState<unknown>['status'];
   readonly onHold: (source: HoldSource, on: boolean) => void;
@@ -550,9 +554,15 @@ export function HoldRegion({
   hold.current = onHold;
 
   // The rows are already laid out here, so the list never paints at the wrong place first.
+  const shownList = useRef<string>(undefined);
   useLayoutEffect(() => {
-    if (region.current) region.current.scrollTop = savedScroll(listKey);
-  }, [listKey]);
+    if (!region.current) return;
+    // Opening a record beside these rows adds a history entry without moving them.
+    const top = savedScroll(entryKey, listKey) ?? (shownList.current === listKey ? region.current.scrollTop : 0);
+    shownList.current = listKey;
+    region.current.scrollTop = top;
+    saveScroll(entryKey, listKey, top);
+  }, [entryKey, listKey]);
 
   // Resuming reveals the newest rows, which are at the top.
   useEffect(() => {
@@ -574,7 +584,7 @@ export function HoldRegion({
       onScroll={(event) => {
         if (event.target !== event.currentTarget) return;
         const { scrollTop } = event.currentTarget;
-        saveScroll(listKey, scrollTop);
+        saveScroll(entryKey, listKey, scrollTop);
         onHold('scroll', scrollTop > 0);
       }}
       onMouseEnter={() => onHold('hover', true)}

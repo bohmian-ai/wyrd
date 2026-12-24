@@ -325,6 +325,7 @@ export function TracesExplorerView({
               />
             ) : (
               <HoldRegion
+                entryKey={investigation.entryKey}
                 listKey={investigation.listKey}
                 live={live.status}
                 onHold={investigation.hold}

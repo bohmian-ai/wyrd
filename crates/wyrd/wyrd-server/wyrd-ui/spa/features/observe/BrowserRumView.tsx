@@ -125,8 +125,8 @@ interface TabProps extends PanelProps {
   readonly data: RumExplorer;
   /** `data` is the previous answer while the one asked for is read. */
   readonly updating: boolean;
-  /** The window `data` covers, which is the previous one while updating. */
-  readonly range: UtcRange;
+  /** The search `data` answers, which is the previous one while updating. */
+  readonly answered: Search;
   readonly go: Go;
   readonly dock: Dock;
   readonly onFlipDock: () => void;
@@ -220,11 +220,15 @@ function Pager({
   shown,
   current,
   next,
+  updating,
   onPage,
 }: {
   readonly shown: number;
+  /** The cursor the rows shown were read with. */
   readonly current: string | undefined;
   readonly next: string | null | undefined;
+  /** Another answer is being read, so the rows shown are about to be replaced. */
+  readonly updating: boolean;
   readonly onPage: (cursor: string | undefined) => void;
 }) {
   const [trail, setTrail] = useState<readonly string[]>([]);
@@ -234,14 +238,14 @@ function Pager({
       <span className="px-1.5 text-[var(--text)] tabular-nums">{pageRange(shown, before)}</span>
       <IconButton
         label={before === undefined ? 'First page' : 'Previous page'}
-        disabled={current === undefined}
+        disabled={updating || current === undefined}
         onClick={() => onPage(before === undefined ? undefined : trail[before - 2])}
       >
         <ArrowLeft size={16} aria-hidden="true" />
       </IconButton>
       <IconButton
         label="Next page"
-        disabled={!next}
+        disabled={updating || !next}
         onClick={() => {
           if (!next) return;
           if (before !== undefined) setTrail([...trail.slice(0, before), next]);
@@ -429,7 +433,7 @@ export function BrowserRumView({
     ...panel,
     data: shown,
     updating,
-    range: updating ? answered : view,
+    answered: updating ? answered : view,
     go,
     dock,
     onFlipDock: flipDock,
@@ -597,25 +601,35 @@ const VITALS: readonly VitalStyle[] = [
   },
 ];
 
+/** Widths in seconds of `BUCKETS` in `wyrd-spec/src/analytics.rs`, finest first. */
+const BUCKET_SECONDS = [60, 300, 900, 3_600, 21_600, 86_400] as const;
+
+/**
+ * The bucket width the server's `ResolvedRange::bucket` picks for a window: the
+ * finest that divides it into at most 200 whole buckets. The answer does not name it.
+ */
+export function trendIntervalMs({ from, to }: UtcRange): number {
+  const span = Math.trunc((Date.parse(to) - Date.parse(from)) / 1000);
+  return (BUCKET_SECONDS.find((width) => Math.trunc(span / width) <= 200) ?? 86_400) * 1000;
+}
+
 /**
  * Trend points with a null wherever a bucket was not measured, so no line
- * bridges it. The server leaves those buckets out and does not say how wide a
- * bucket is; all start a whole number of buckets after `from`, so the common
- * divisor of their offsets is the narrowest step the answer shows.
+ * bridges it. The server leaves those buckets out; every bucket starts a whole
+ * number of widths after `from`.
  */
-export function trendPoints(points: readonly RumVitalPoint[], from: string) {
-  const start = Date.parse(from);
+export function trendPoints(points: readonly RumVitalPoint[], range: UtcRange) {
+  const start = Date.parse(range.from);
+  const step = trendIntervalMs(range);
   const values = new Map(points.map(({ at, p75 }) => [Date.parse(at) - start, p75 ?? null]));
-  const divisor = (a: number, b: number): number => (b === 0 ? a : divisor(b, a % b));
-  const step = [...values.keys()].reduce(divisor, 0);
   const last = Math.max(...values.keys());
-  if (step > 0) for (let at = 0; at < last; at += step) if (!values.has(at)) values.set(at, null);
+  for (let at = 0; at < last; at += step) if (!values.has(at)) values.set(at, null);
   return [...values].sort(([a], [b]) => a - b).map(([at, value]) => ({ at: new Date(start + at).toISOString(), value }));
 }
 
 type Ranking = 'pages' | 'resources';
 
-function PerformanceTab({ data, updating, range, timeZone, investigation: { brush }, go }: TabProps) {
+function PerformanceTab({ data, updating, answered, timeZone, investigation: { brush }, go }: TabProps) {
   const [ranking, setRanking] = useState<Ranking>('pages');
   const { performance } = data;
   if (!performance) return <SectionProblem data={data} updating={updating} section="performance" />;
@@ -656,12 +670,12 @@ function PerformanceTab({ data, updating, range, timeZone, investigation: { brus
                     timeAxis={index === VITALS.length - 1}
                     legend={false}
                     plot={{
-                      from: range.from,
-                      to: range.to,
-                      intervalMs: null,
+                      from: answered.from,
+                      to: answered.to,
+                      intervalMs: trendIntervalMs(answered),
                       mark: 'line',
                       area: true,
-                      series: [{ id: name, label: `${name} p75`, quantity, points: trendPoints(points, range.from) }],
+                      series: [{ id: name, label: `${name} p75`, quantity, points: trendPoints(points, answered) }],
                     }}
                   />
                 ) : (
@@ -833,10 +847,10 @@ function eventText(event: RumEvent): readonly [title: string, detail: string] {
   }
 }
 
-function SessionsTab({ data, updating, range, base, timeZone, investigation: { view }, go, dock, onFlipDock, onOpenError }: TabProps) {
+function SessionsTab({ data, updating, answered, base, timeZone, investigation: { view }, go, dock, onFlipDock, onOpenError }: TabProps) {
   const { sessions, timeline } = data;
   const open = view.rumSession !== undefined;
-  const clock = rowClock(range, timeZone);
+  const clock = rowClock(answered, timeZone);
   const at = (iso: string) => <code className="text-[12px] text-[var(--muted)]">{clock.format(new Date(iso))}</code>;
   const listed = sessions?.sessions.find((each) => each.session_id === view.rumSession);
   const context = listed ?? timeline?.events[0];
@@ -857,8 +871,9 @@ function SessionsTab({ data, updating, range, base, timeZone, investigation: { v
         <span className="ml-auto" />
         <Pager
           shown={sessions.sessions.length}
-          current={view.rumCursor}
+          current={answered.rumCursor}
           next={sessions.next_cursor}
+          updating={updating}
           onPage={(rumCursor) => go({ rumCursor, rumSession: undefined, rumEventCursor: undefined })}
         />
       </div>
@@ -935,8 +950,9 @@ function SessionsTab({ data, updating, range, base, timeZone, investigation: { v
               <Pager
                 key={timeline.session_id}
                 shown={timeline.events.length}
-                current={view.rumEventCursor}
+                current={answered.rumEventCursor}
                 next={timeline.next_cursor}
+                updating={updating}
                 onPage={(rumEventCursor) => go({ rumEventCursor })}
               />
             </span>
@@ -992,7 +1008,7 @@ const OPEN = 'inline-flex shrink-0 items-center gap-1 text-[12px]';
 function ErrorsTab({
   data,
   updating,
-  range,
+  answered,
   tenant,
   viewer,
   timeZone,
@@ -1006,7 +1022,7 @@ function ErrorsTab({
   const { errors, occurrences } = data;
   const { rumError: message, rumErrorType: type } = view;
   const open = message !== undefined && type !== undefined;
-  const clock = rowClock(range, timeZone);
+  const clock = rowClock(answered, timeZone);
   const at = (iso: string) => <code className="text-[12px] text-[var(--muted)]">{clock.format(new Date(iso))}</code>;
   // An occurrence belongs to one group; Back to another group leaves it behind.
   const shown = occurrence && occurrence.type === type && occurrence.message === message ? occurrence : undefined;
@@ -1020,8 +1036,9 @@ function ErrorsTab({
         <span className={cn(NOTE, 'max-[740px]:hidden')}>Grouped by exact type and message</span>
         <Pager
           shown={errors.groups.length}
-          current={view.rumCursor}
+          current={answered.rumCursor}
           next={errors.next_cursor}
+          updating={updating}
           onPage={(rumCursor) => go({ ...NO_RUM_SELECTION, rumCursor })}
         />
       </div>
@@ -1075,8 +1092,9 @@ function ErrorsTab({
             <Pager
               key={JSON.stringify([type, message])}
               shown={occurrences.occurrences.length}
-              current={view.rumOccurrenceCursor}
+              current={answered.rumOccurrenceCursor}
               next={occurrences.next_cursor}
+              updating={updating}
               onPage={(rumOccurrenceCursor) => go({ rumOccurrenceCursor })}
             />
           </div>

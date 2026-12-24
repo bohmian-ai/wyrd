@@ -2,12 +2,15 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, test, vi } from 'vitest';
-import { QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { PasswordInput } from '@spa/components/settings/controls';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
 import { HoldRegion } from '@spa/components/FacetRail';
 import { Field, Input, SelectMenu } from '@spa/components/ui/core';
+import { BrowserRumView } from '@spa/features/observe/BrowserRumView';
+import type { PanelProps } from '@spa/features/observe/ObservePage';
+import type { RumExplorer } from '@spa/generated/contracts';
 import { credentialsQueryOptions, profileQueryOptions, queryKeys } from '@spa/lib/queries';
 import { SessionController } from '@spa/lib/session';
 import { createSpaRouter } from './router';
@@ -183,28 +186,113 @@ test('SelectMenu opens on its value, skips disabled options, and returns focus o
   }
 });
 
-test('HoldRegion reopens one list where it was left and starts another at its top', () => {
-  const list = (listKey: string) => (
-    <HoldRegion listKey={listKey} live="paused" onHold={() => {}}>
-      rows
-    </HoldRegion>
-  );
-  const region = (view: ReturnType<typeof render>) => view.container.firstElementChild as HTMLElement;
-  const first = render(list('traces'));
+const heldList = (entryKey: string, listKey: string) => (
+  <HoldRegion entryKey={entryKey} listKey={listKey} live="paused" onHold={() => {}}>
+    rows
+  </HoldRegion>
+);
+const heldRegion = (view: ReturnType<typeof render>) => view.container.firstElementChild as HTMLElement;
+const scrollHeld = (view: ReturnType<typeof render>, top: number) =>
   act(() => {
-    region(first).scrollTop = 240;
-    region(first).dispatchEvent(new Event('scroll'));
+    heldRegion(view).scrollTop = top;
+    heldRegion(view).dispatchEvent(new Event('scroll'));
   });
-  first.unmount();
 
-  const back = render(list('traces'));
+test('HoldRegion keeps a place for each visit to one list and starts another list at its top', () => {
+  const visits = [
+    ['first', 240],
+    ['second', 90],
+  ] as const;
   try {
-    expect(region(back).scrollTop).toBe(240);
-    back.rerender(list('logs'));
-    expect(region(back).scrollTop).toBe(0);
+    for (const [entry, top] of visits) {
+      const visit = render(heldList(entry, 'traces'));
+      expect(heldRegion(visit).scrollTop).toBe(0);
+      scrollHeld(visit, top);
+      visit.unmount();
+    }
+    for (const [entry, top] of visits) {
+      const back = render(heldList(entry, 'traces'));
+      expect(heldRegion(back).scrollTop).toBe(top);
+      back.rerender(heldList(entry, 'logs'));
+      expect(heldRegion(back).scrollTop).toBe(0);
+      back.unmount();
+    }
   } finally {
-    back.unmount();
     sessionStorage.clear();
+  }
+});
+
+test('HoldRegion stays put when a record opens beside its rows, and Back returns to the earlier place', () => {
+  const view = render(heldList('list', 'logs'));
+  try {
+    scrollHeld(view, 240);
+    view.rerender(heldList('record', 'logs'));
+    expect(heldRegion(view).scrollTop).toBe(240);
+    scrollHeld(view, 400);
+    view.rerender(heldList('list', 'logs'));
+    expect(heldRegion(view).scrollTop).toBe(240);
+  } finally {
+    view.unmount();
+    sessionStorage.clear();
+  }
+});
+
+test('Browser RUM names and turns only the page it shows while the next one is read', () => {
+  const page = (first: number, next_cursor: string | null): RumExplorer => ({
+    application: { name: 'shop' } as RumExplorer['application'],
+    problems: [],
+    sessions: {
+      next_cursor,
+      sessions: Array.from({ length: 50 }, (_, index) => ({
+        session_id: `session-${first + index}`,
+        first_seen: '2025-01-01T00:00:00Z',
+        last_seen: '2025-01-01T00:00:01Z',
+        environment: 'prod',
+        release: '1',
+        sample_rate: 1,
+        errors: 0,
+        events: 1,
+        views: 1,
+      })),
+    },
+  });
+  const apply = vi.fn();
+  const client = new QueryClient();
+  const rum = (data: RumExplorer, rumCursor: string | undefined, isPlaceholderData: boolean) => {
+    const search = { tab: 'rum', rumTab: 'sessions', from: '2025-01-01T00:00:00Z', to: '2025-01-01T01:00:00Z', rumCursor } as const;
+    return (
+      <QueryClientProvider client={client}>
+        <BrowserRumView
+          tenant="acme"
+          viewer="user"
+          base="/t/acme"
+          timeZone="utc"
+          investigation={{ view: search, apply, phase: { status: 'applied', applied: search } } as unknown as PanelProps['investigation']}
+          query={{ data, isPlaceholderData, error: null, isFetching: isPlaceholderData, refetch: vi.fn() } as never}
+          refresh={null}
+          onTimeZoneChange={() => {}}
+        />
+      </QueryClientProvider>
+    );
+  };
+  const view = render(rum(page(1, 'two'), undefined, false));
+  const turn = (label: string) => view.container.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement;
+  try {
+    expect(view.container.textContent).toContain('1–50');
+    act(() => turn('Next page').click());
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ rumCursor: 'two' }));
+
+    view.rerender(rum(page(1, 'two'), 'two', true));
+    expect(view.container.textContent).toContain('1–50');
+    expect(view.container.textContent).not.toContain('51–100');
+    expect([turn('Previous page').disabled, turn('Next page').disabled]).toEqual([true, true]);
+
+    view.rerender(rum(page(51, 'three'), 'two', false));
+    expect(view.container.textContent).toContain('51–100');
+    expect([turn('Previous page').disabled, turn('Next page').disabled]).toEqual([false, false]);
+  } finally {
+    view.unmount();
+    client.clear();
   }
 });
 

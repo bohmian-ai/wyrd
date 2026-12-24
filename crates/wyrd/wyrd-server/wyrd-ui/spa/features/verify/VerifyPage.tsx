@@ -576,6 +576,7 @@ function VerifyInvestigation({
               />
             ) : (
               <HoldRegion
+                entryKey={investigation.entryKey}
                 listKey={investigation.listKey}
                 live={live.status}
                 onHold={investigation.hold}

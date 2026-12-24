@@ -48,4 +48,11 @@ if [[ " ${cargo_args[*]} " == *" bifrost-oracle "* ]]; then
   cargo_args+=("--features" "bifrost-oracle/test-support")
 fi
 
+# Server crates enable wyrd-storage's `emulator` feature, which compiles its
+# object-store tests into this build. They need the emulators test:storage:matrix
+# starts, or real GCS, and that lane and the cloud lanes own them.
+if [[ " ${cargo_args[*]} " == *" wyrd-storage "* ]]; then
+  cargo_args+=("-E" "not (package(wyrd-storage) and binary(integration) and test(/^(integration_(azurite|gcs|rustfs)::|handle_crud::(azure|gcs|s3)_)/))")
+fi
+
 exec cargo nextest run --locked "${cargo_args[@]}"

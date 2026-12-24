@@ -276,7 +276,7 @@ run = [
   "scripts/postgres/with-test-postgres.sh -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_installed_cli_bootstrap[python]",
   "scripts/postgres/with-test-postgres.sh -- node scripts/check_ts_package.mjs mise exec -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_installed_cli_bootstrap[typescript]",
   "scripts/postgres/with-test-postgres.sh -- node scripts/check_ts_package.mjs mise exec -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_installed_cli_gateway_setup",
-  "scripts/postgres/with-test-postgres.sh -- node scripts/check_ts_package.mjs mise exec -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_guided_setup_prompt_surfaces tests/integration/test_local_development.py::test_guided_manual_setup",
+  "scripts/postgres/with-test-postgres.sh -- node scripts/check_ts_package.mjs mise exec -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_guided_setup_prompt_surfaces tests/integration/test_local_development.py::test_guided_manual_setup tests/integration/test_local_development.py::test_python_caller_must_run tests/integration/test_local_development.py::test_typescript_caller_must_run",
 ]
 
 [tasks."test:wyrdstate:journey"]
@@ -377,7 +377,7 @@ hide = true
 description = "Run the CLI and MCP gateway administration journeys with their lifecycle already provisioned"
 env = { WYRD_CLI_E2E = "1" }
 run = [
-  "cargo test --locked -p wyrd-cli --test cli -- --ignored gateway_server_journey:: --nocapture --test-threads=1",
+  "cargo nextest run --locked -p wyrd-cli --test cli -P journey --run-ignored=only --test-threads=1 -E 'test(/^gateway_server_journey::/)'",
   "cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(=gateway::pg_tests::agent_administers_redacted_gateway_configuration)'",
 ]
 
@@ -618,7 +618,7 @@ run = "python3 scripts/measure-bifrost-build.py"
 hide = true
 description = "Run Bifrost-facing unit tests in shared server, harness, SDK, and MCP owners."
 run = """
-cargo nextest run --locked -p wyrd-testing -p wyrd-server -p wyrd-server-bifrost -p wyrd-server-outbox -p wyrd-server-analytics -p wyrd-client --lib --features wyrd-server/test-support -E '(package(wyrd-testing) & (test(/^bifrost::/) | test(/^interleaving::/) | test(/^server::production_composition_tests::/))) | package(wyrd-server-bifrost) | package(wyrd-server-outbox) | (package(wyrd-server-analytics) & (test(/^bifrost::/) | test(/^query::/))) | (package(wyrd-server) & (test(/^grpc::(query|scribe_tail)::/) | test(/bifrost|oracle|scribe|forge/))) | (package(wyrd-client) & (test(/^bifrost::query::/) | test(/^bifrost::sdk::/)))'
+cargo nextest run --locked -p wyrd-testing -p wyrd-server -p wyrd-server-bifrost -p wyrd-server-outbox -p wyrd-server-analytics -p wyrd-client --lib --features wyrd-server/test-support -E '(package(wyrd-testing) & (test(/^bifrost::/) | test(/^interleaving::/) | test(/^server::production_composition_tests::/))) | package(wyrd-server-bifrost) | package(wyrd-server-outbox) | (package(wyrd-server-analytics) & (test(/^bifrost::/) | test(/^query::/))) | (package(wyrd-server) & (test(/^grpc::(query|scribe_tail)::/) | test(/bifrost|oracle|scribe|forge/))) | (package(wyrd-client) & test(/^bifrost::/))'
 """
 
 [tasks."test:bifrost:unit:typescript:inner"]
@@ -1073,10 +1073,13 @@ done <<< "$vortex_pins"
 
 if [[ -n "${WYRD_VORTEX_FORK_DIR:-}" ]]; then
   vortex_root="$WYRD_VORTEX_FORK_DIR"
-elif [[ "$vortex_url" == file://* ]]; then
-  vortex_root="${vortex_url#file://}"
 else
-  fail "vortex git pin is not a local file:// checkout ($vortex_url) and WYRD_VORTEX_FORK_DIR is unset"
+  # Cargo's own checkout of the pin, which every host that builds Wyrd has.
+  vortex_manifest=$(cargo metadata --locked --format-version 1 \
+    | jq -er '.packages[] | select(.name == "vortex") | .manifest_path') \
+    || fail "cannot locate Cargo's checkout of $vortex_url"
+  vortex_root=$(git -C "$(dirname "$vortex_manifest")" rev-parse --show-toplevel) \
+    || fail "Cargo's Vortex source is not a git checkout: $vortex_manifest"
 fi
 
 [[ -d "$vortex_root" ]] || fail "missing Vortex fork root: $vortex_root"

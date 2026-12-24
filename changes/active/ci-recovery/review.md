@@ -62,3 +62,17 @@ This review covered planning only. No CI execution or implementation was assesse
   - **F2 (closed):** Added rustdoc and `# Panics` to all modified migration/sibling/pool/tenant-conn tests and the new `tests` module in `postgres.rs`.
   - **F3 (closed):** Corrected the execution record split to 39 `PgFixture::start` + 1 `UnmigratedDatabase::create` and documented the `tenant_conn.rs` fix.
   - **CI governance repair (PASS, `gpt-6.3-astra` high):** Extracted migration login helpers into `crates/wyrd/wyrd-sql/tests/integration/logins.rs` to keep `pg_migration.rs` at 2,634 lines (`<= 2,643` base); `lint:workspace:governance` passed across all 15 changed `.rs` files with all 403 `test:sql` identities and rustdoc intact.
+
+## TASK-006 — Reconcile PR, push and nightly verification routes
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-006-verification-routes` (base `origin/main` `4052bd52c0`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 3: F1–F5 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, CI verification, and merge approval (separate from local PASS)
+- **Verified scope:** `.github/scripts/select-ci.py`, `.github/scripts/tests/test-detect-changes.sh`, `.github/workflows/lints-test.yml`, `TESTING.md`, `mise.toml`, `scripts/postgres/test-contract.sh`, `scripts/run-family-tests.sh`, `scripts/test-family-runner.sh`, `sdks/wyrd-sdk-python/tests/integration/test_local_development.py`, and `changes/active/ci-recovery/tasks/TASK-006-verification-routes.md`. Fixed seven CI route/lane defects (Bifrost SDK/spec codegen & static checks while preserving `verify:bifrost` and mixed-change full-gate fallback, Cargo-resolved `lint:bifrost:file-lines`, nextest fail-closed gateway CLI journey, all 61 `wyrd-client` Bifrost unit tests, `test:wyrd` emulator-only storage exclusion preserving library/local/sweeper tests via real nextest fixture test, `test:postgres:contract` Mailpit port stub, and fail-closed Python/TypeScript local-dev callers), verified all 18 completed image jobs and 6 Rocky artifact digests, and documented `TASK-008` workspace-build gap.
+- **Closed findings:**
+  - **F1 (closed):** Preserved `verify:bifrost` on SDK/spec Bifrost changes and full-gate fallback on mixed changes while adding missing codegen/contract/SDK checks, with regression tests in `test-detect-changes.sh`.
+  - **F2 (closed):** Hardened Python saved-config local-dev caller to fail closed on skipped/missing tests with regression coverage.
+  - **F3 (closed):** Recorded both PR head SHAs and tested merge commit SHAs (`2a701ec277`, `8a0c2a7ad3`, `e66229cb64`, `ca1f17e69c`).
+  - **F4 (closed):** Corrected shared-job execution counts, owner attribution, and line 205 `hosted_agent_tools::agent_writes_private_workspace_files` failure description (`k-list`/`k-write` same step/turn).
+  - **F5 (closed):** Narrowed `TASK-008` build handoff to the 53 Wyrd family test binaries and retained the workspace-build gap.

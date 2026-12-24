@@ -572,21 +572,54 @@ def installed_local_cli(
 
 
 def run_typescript(env: dict[str, str], name: str) -> None:
-    """Run the local-development TypeScript test ``name`` in a fresh Node process with ``env``."""
+    """Run the local-development TypeScript test ``name`` in a fresh Node process with ``env``.
+
+    Vitest exits 0 when ``-t`` matches nothing or its match is skipped, so its
+    report must show that ``name`` passed.
+    """
     root = Path(__file__).resolve().parents[4]
-    command = [
-        "mise",
-        "exec",
-        "--",
-        "pnpm",
-        "exec",
-        "vitest",
-        "run",
-        "tests/integration/local-development.test.ts",
-        "-t",
-        name,
-    ]
-    subprocess.run(command, cwd=root / "sdks/wyrd-sdk-ts/wyrd", env=env, check=True)
+    with tempfile.TemporaryDirectory() as reports:
+        report = Path(reports) / "vitest.json"
+        command = [
+            "mise",
+            "exec",
+            "--",
+            "pnpm",
+            "exec",
+            "vitest",
+            "run",
+            "tests/integration/local-development.test.ts",
+            "-t",
+            f"^{name}$",
+            "--reporter=default",
+            "--reporter=json",
+            f"--outputFile.json={report}",
+        ]
+        subprocess.run(command, cwd=root / "sdks/wyrd-sdk-ts/wyrd", env=env, check=True)
+        assert json.loads(report.read_text())["numPassedTests"] == 1, f"{name} did not run"
+
+
+@pytest.mark.local_dev
+@pytest.mark.parametrize(
+    ("name", "reported"),
+    [("test_no_such_caller", "not found"), ("test_cli_bootstrap_saved_config", "1 skipped")],
+)
+def test_python_caller_must_run(name: str, reported: str) -> None:
+    """A Python caller that no longer exists, or that skips without a saved login, fails."""
+    env = dict(os.environ)
+    env.pop("WYRD_LOCAL_DEV_CONFIG_HOME", None)
+    with pytest.raises(AssertionError, match=reported):
+        run_python(env, name)
+
+
+@pytest.mark.local_dev
+@pytest.mark.parametrize("name", ["no_such_caller", "cli_gateway_revoked"])
+def test_typescript_caller_must_run(name: str) -> None:
+    """A TypeScript caller that no longer exists, or that skips without a saved login, fails."""
+    env = dict(os.environ)
+    env.pop("WYRD_LOCAL_DEV_CONFIG_HOME", None)
+    with pytest.raises(AssertionError, match=f"{name} did not run"):
+        run_typescript(env, name)
 
 
 @pytest.mark.local_dev
@@ -628,16 +661,7 @@ def test_installed_cli_bootstrap(runtime: str) -> None:
                 ]
                 subprocess.run(command, cwd=root, env=env, check=True)
             elif runtime == "python":
-                command = [
-                    sys.executable,
-                    "-m",
-                    "pytest",
-                    "-q",
-                    "-m",
-                    "integration",
-                    "tests/integration/test_local_development.py::test_cli_bootstrap_saved_config",
-                ]
-                subprocess.run(command, cwd=root / "sdks/wyrd-sdk-python", env=env, check=True)
+                run_python(env, "test_cli_bootstrap_saved_config")
             elif runtime == "typescript":
                 run_typescript(env, "cli_bootstrap_saved_config")
         if not terminal:

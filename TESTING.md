@@ -285,8 +285,9 @@ Two independent axes decide where a test runs. They are often confused.
   is source organization only; mise does not interpret module names.
 
 Family lanes run every non-ignored default-feature test in their crates and
-provision Postgres where any owned crate needs it. Feature-specific and external
-service journeys keep explicit lanes.
+provision Postgres where any owned crate needs it. The Vala lane also enables
+`bifrost-oracle/test-support`, which that crate's integration target requires.
+Other feature-specific and external service journeys keep explicit lanes.
 
 Bifrost's own lanes pass `--include-ignored`, so an ignored test still runs
 there. Marking a test `#[ignore]` excludes it from the default family lane, not

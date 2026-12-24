@@ -41,4 +41,11 @@ if (( ${#cargo_args[@]} == 0 )); then
 fi
 
 echo "testing $family packages:${cargo_args[*]/#-p/}"
+
+# Cargo silently skips a test target whose required features are off, and
+# bifrost-oracle's `integration` target requires this one.
+if [[ " ${cargo_args[*]} " == *" bifrost-oracle "* ]]; then
+  cargo_args+=("--features" "bifrost-oracle/test-support")
+fi
+
 exec cargo nextest run --locked "${cargo_args[@]}"

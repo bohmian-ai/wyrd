@@ -1,7 +1,7 @@
 ---
 id: TASK-005B
 kind: implementation
-status: proposed
+status: superseded
 spec: SPEC-platform-console
 spec_revision: 6
 requirements: [WF-1, STORE-2, AC-3, AC-4, DATA-1, READ-1, READ-2, READ-3, PERF-2, AC-P]

@@ -1,18 +1,15 @@
 # Console rebuild delivery sequence
 
-The [finalized design](notes.md#rebuild-handoff) defines six outcomes in one console release. [Revision 6](../spec.md#approval-boundary) preserves the order through 004 and makes 005–011 ordered delivery groups. The sequence governs development only. Concurrent reads, cancellation and race tests remain mandatory.
+The [finalized design](remaining-tasks.md) replaces revision 6's serial
+sequence after 004. Keep this document as a reference for the original
+assignments, [study coverage](#study-coverage) and [connected journeys](#evidence-that-crosses-workstreams).
+Concurrent reads, cancellation and race tests remain mandatory.
 
 ## Spec-driven delivery and test-driven tasks
 
-Follow [SDD](../../../spec-driven-development.md#delivery-sequence) and the
-[task handoff](../acceptance.md#before-starting-a-task). After independent
-004 PASS, work one slice at a time. Exercise the first real consumer before
-extending a shared design. Verify the affected behavior, obtain independent
-PASS and commit the reviewed slice with its evidence when authorized.
-Verify integration before dependent work. If Git actions are outside scope,
-hand off the pending integration. Keep the order even where work could
-overlap so each review has a stable predecessor. The last slice proves the handoff with the actual
-predecessor outputs. Reuse earlier verdicts without another group review.
+Follow [repository delivery](../../../spec-driven-development.md#delivery-sequence)
+and the [packet handoff](../acceptance.md#before-starting-a-task).
+Exercise the first real consumer before extending a shared design.
 
 Apply [AC-P and AC-I](../spec.md#evidence) to the affected reads and interactions from the first test.
 Pin the inherited per-owner costs before recomposition. Use positive controls
@@ -26,11 +23,8 @@ requested by this packet.
 
 ## Execution target after approval
 
-Read down the table. AC numbers identify product outcomes. Plan each remaining
-group when its predecessor closes. The 006–011 links preserve scope and proof
-until then. Replace each group with executable slices in order, transferring
-every case to its first capable owner. Resolve the next group’s dependency to
-the last slice. The boundaries below guide planning within the approved scope.
+This table records the revision 6 assignments. Only the sequence through
+004 carries forward. AC numbers identify product outcomes.
 
 | Order | Assignment | Product evidence |
 | --- | --- | --- |
@@ -49,14 +43,6 @@ the last slice. The boundaries below guide planning within the approved scope.
 | 009 | [Measure usage, free space and adjust quota](../tasks/TASK-009-usage-capacity.md) — Historical storage versus current capacity · accepted ingress and replay · usage report · operator quotas · eligible cleanup · workspace overview | AC-5, AC-6. 010 consumes measured usage, coverage, acceptance times and policy revisions. |
 | 010 | [Manage simulated subscriptions and workspace recovery](../tasks/TASK-010-hosted-lifecycle.md) — One simulated operation through restart with local startup and CI discovery · plan selection across hosting modes · cycle charges and corrections · delinquency and recovery · voluntary deletion and undo | AC-6. 011 can exercise OSS, priced-only and simulated hosted installations. Follow the [billing order](new_style/usage/delivery-plan.md#7-delivery-order-and-exit-criteria). |
 | 011 | [Run the guides and release the Rust-hosted console](../tasks/TASK-011-onboarding-release.md) — Verification quickstart · Bifrost quickstart · telemetry quickstart · verify the single distribution and required image matrix · run the [four connected journeys](#evidence-that-crosses-workstreams) | AC-1–6 integrated. Final review reconciles the same candidate and evidence once. Product fixes return to the affected owner. |
-
-005A keeps registration, grant encodings and immutable dispatch fields atomic.
-Review the first working promotion and registration path before extending
-scheduling or provider behavior. 005D connects those bindings to delivery.
-006 consumes exact versions and bindings. 007 uses the same destination
-operations and delivery history. It proves browser behavior with the 005
-fixture. After 011, reconcile all journeys, transfers and release results
-against the same candidate once at change review.
 
 003B follows independent 003 PASS immediately and supersedes temporary host retention. It owns removal, adds no study and hands 004 the Rust-served SPA, generated wire contracts, shared Query lifecycle and Chromium harness. Require independent 003B PASS before 004. No intermediate release. Use the [assertion ledger](../acceptance.md#browser-assertion-transfer) for each task’s first available browser proof.
 

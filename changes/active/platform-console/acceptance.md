@@ -1,23 +1,19 @@
-# Console task handoff · revision 6
+# Console acceptance and evidence
 
 ## Before starting a task
 
-Follow the [approved order](design/delivery-sequence.md#execution-target-after-approval).
-001–003 retain their revision 4 instructions and evidence. 003B and 004 retain
-revision 5. From 005 onward, apply this handoff to one slice at a time.
+001–003 retain their revision 4 instructions and evidence. 003B and 004
+retain revision 5. For work after 004, see the [specification status](spec.md#approval-boundary)
+and [finalized design](design/remaining-tasks.md). The original task IDs
+below identify evidence and coverage. Use the [task plan](tasks/README.md) and [transfer assignments](design/remaining-tasks.md#transfer-the-open-browser-cases)
+for the remaining work.
 
-1. Check the slice against the spec, the design and the actual reviewed
-   predecessor. Start 005A only after independent 004 PASS and maintainer
-   instruction. A group scope is never an implementation assignment.
-2. Reuse or write a focused test at the required boundary. Seed through real
-   owners. Observe the expected failure where practical, implement, rerun and
-   refactor. Preserve negative cases and ceilings. Restore transferred browser
-   assertions with the first slice delivering the corresponding behavior.
-3. Record the covering checks, results, revision and limitations once in the
-   owning journey. Require independent PASS before the next slice. Follow the
-   [repository workflow](../../spec-driven-development.md#implementation-and-verification)
-   for verification and [remediation](../../spec-driven-development.md#review-and-remediation).
-   Reserve integrated review for the candidate after 011.
+For each authorized task, check the approved contract and landed inputs.
+Reuse or write a focused test at the real boundary. Observe the expected
+failure where practical, implement, rerun and refactor. Preserve negative
+cases and ceilings. Record each covering result, revision and limitation
+once. Follow the [repository workflow](../../spec-driven-development.md#implementation-and-verification)
+for verification and [remediation](../../spec-driven-development.md#review-and-remediation).
 
 ### Orchestrator handoff for 001–003
 
@@ -509,7 +505,7 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 
 ### Experiment browser selection
 
-For 006 select `tests/experiment.integration.test.ts` through the shared launcher with the SPA built and Chromium installed as in B. Until 006 restores the browser cases, the two journeys below are direct server proofs: a pass, whatever the environment sets, does not show that Chromium ran.
+014 restores `tests/experiment.integration.test.ts` and 026 restores `tests/usage.integration.test.ts` through the shared launcher with the SPA built and Chromium installed as in B. Select only the affected case during development. Until each browser phase returns, its server result alone cannot demonstrate Chromium coverage.
 
 ```sh
 mise run build:server

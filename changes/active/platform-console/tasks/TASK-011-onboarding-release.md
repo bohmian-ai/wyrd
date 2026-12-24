@@ -1,7 +1,7 @@
 ---
 id: TASK-011
 kind: delivery-group
-status: proposed
+status: superseded
 spec: SPEC-platform-console
 spec_revision: 6
 requirements: [RT-1, RT-2, RT-3, RT-4, RT-5, RT-7, VIS-1, STORE-2, AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]

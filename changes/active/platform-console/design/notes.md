@@ -2,9 +2,31 @@
 
 Status: finalized
 
+## Remaining delivery
+
+The maintainer chose dependency-based delivery after 004 and one integrated
+console for acceptance. The [21-task design](remaining-tasks.md) replaces
+005–011 as the basis for planning. The approved product design, work
+through 004, evidence, study coverage and single release stay intact.
+Keep one packet. Integrating a working capability on `main` neither enables
+hosted services on an unconfigured installation nor authorizes release.
+
+**Draft notification tests.** The maintainer requires workspace-scoped
+`destinations:write` and `destinations:invoke` plus `connections:use` on
+the selected connection for an unsaved target. A changed target is a draft
+even when the editor started from a saved destination. For the unchanged
+saved target, invoke on that destination suffices. Verify each missing
+grant stops the send before provider contact.
+
+The maintainer approved this design. [Revision 7](../spec.md#approval-boundary)
+is approved for [planning](../tasks/README.md). Retain the earlier tasks as
+references for coverage and evidence.
+
 ## Rebuild handoff
 
-Revision 6 keeps one release and the [approved delivery order](delivery-sequence.md#execution-target-after-approval). From 005 onward, review each working slice before extending it. This catches mistakes in shared behavior before dependent work builds on them. Keep incompatible encoding changes together and reuse accepted evidence across slices.
+Revision 6 records the [previous order](delivery-sequence.md#execution-target-after-approval).
+Review each working slice before extending it. Keep incompatible encoding
+changes together and reuse accepted evidence across slices.
 
 The maintainer approved the design across [all ten review groups](new_style/remaining-reviews.md).
 Use the [approved gallery](new_style/index.html) and
@@ -59,7 +81,7 @@ and trace behavior. Replace assertions tied to SSR request counts, browser SQL,
 API key browser entry, retired Card kinds and the external App bundle at the
 corresponding owner. No new endpoint or billing result has been measured here.
 
-No product choice remains in this design. The specification must name affected
+The specification must name affected
 persistent records, migration boundaries and read budgets before planning.
 Module names, private component boundaries and equivalent implementation
 details remain with implementers. Live prices, tax configuration and backup

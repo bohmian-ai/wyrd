@@ -1,7 +1,7 @@
 ---
 id: TASK-007
 kind: delivery-group
-status: proposed
+status: superseded
 spec: SPEC-platform-console
 spec_revision: 6
 requirements: [WF-1, WF-2, WF-3, REG-2, VIS-1, AC-4, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]

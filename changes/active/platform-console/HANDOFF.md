@@ -1,17 +1,15 @@
 # Platform console handoff
 
-[Approved revision 6](spec.md#approval-boundary) changes delivery from 005 onward.
-Use the [sequence](design/delivery-sequence.md#execution-target-after-approval)
-and [task handoff](acceptance.md#before-starting-a-task). Confirm independent
-004 PASS and maintainer instruction before starting [005A](tasks/TASK-005/TASK-005A-declaration-cutover.md).
-005A–D are proposed. [005C](tasks/TASK-005/TASK-005C-destination-management.md)
-needs a decision on unsaved test targets before implementation.
-006–011 retain scope pending decomposition.
+The maintainer finalized the [21-task design](design/remaining-tasks.md)
+for work after 004. [Revision 7](spec.md#approval-boundary) is approved. Use the
+[task plan](tasks/README.md) for dependencies and proof. Delivery requires
+separate authorization. The earlier 005–011 assignments retain coverage and
+evidence only. The [notification decision](design/notes.md#remaining-delivery)
+resolves the former 005C question.
 
-Use [review and remediation](../../spec-driven-development.md#review-and-remediation)
-for each slice. After two unsuccessful remediation rounds, record `BLOCKED`
-and stop for a maintainer decision. Reuse accepted slices at the single final
-change review.
+Preserve the [browser transfers](acceptance.md#browser-assertion-transfer)
+and earlier verdicts. Follow [repository delivery](../../spec-driven-development.md#delivery-sequence)
+for independent review and integration when authorized.
 
 ## Historical handoff through TASK-004
 

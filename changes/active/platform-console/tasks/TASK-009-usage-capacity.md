@@ -1,7 +1,7 @@
 ---
 id: TASK-009
 kind: delivery-group
-status: proposed
+status: superseded
 spec: SPEC-platform-console
 spec_revision: 6
 requirements: [BILL-1, BILL-2, ADM-2, STORE-1, STORE-2, VIS-1, AC-5, AC-6, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]

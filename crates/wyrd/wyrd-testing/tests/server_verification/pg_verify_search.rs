@@ -817,7 +817,7 @@ async fn verify_search_summary_values_and_progressive_reads() {
             Some(json!({
                 "verifier_card_uid": direct_verifier_uid,
                 "card_uid": svc_a.as_str(),
-                "inputs": { "score": { "kind": "json", "value": if i % 4 == 0 { 0 } else { 1 } } }
+                "inputs": { "score": { "kind": "json", "value": i32::from(i % 4 != 0) } }
             })),
         )
         .await;
@@ -1948,6 +1948,10 @@ async fn verify_statements_bound_every_scan_and_sort() {
     .await;
 }
 
+/// One broken statement: the [`PlanCase`] label it starts from, the SQL edit,
+/// and the only violation that edit may cause.
+type PlanMutation = (&'static str, fn(&str) -> String, &'static str);
+
 /// Break one production statement at a time and prove [`violations`] reports
 /// that break, and only that break.
 ///
@@ -1960,7 +1964,7 @@ async fn verify_plan_mutations(server: &WyrdTestServer, caller: &Caller, cases: 
         assert_eq!(sql.matches(from).count(), 1, "`{from}` in {sql}");
         sql.replace(from, to)
     }
-    let mutations: [(&str, fn(&str) -> String, &str); 6] = [
+    let mutations: [PlanMutation; 6] = [
         (
             "list",
             |sql| replaced(sql, "i.recorded_at >= $1::timestamptz AND ", ""),

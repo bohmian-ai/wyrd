@@ -192,7 +192,9 @@ and fail naming the missing setting. CI runs them on pushes to `main` in
 `kms-integration-cloud.yml`.
 
 `test:rust` is the broad Rust aggregate. Capability work uses its capability
-lane instead; Bifrost-only pull requests run `verify:bifrost`.
+lane instead; Bifrost-only pull requests run `verify:bifrost`. Those that touch
+Bifrost `wyrd-spec` or SDK files also take the ordinary selection, because that
+gate runs no codegen, contract, or SDK static checks.
 
 Performance is measured by opt-in benchmark experiments, never by a test lane,
 `gate`, or CI: `mise run benchmark:l1:<category>` and
@@ -321,6 +323,8 @@ Two independent axes decide where a test runs. They are often confused.
 Family lanes run every non-ignored default-feature test in their crates and
 provision Postgres where any owned crate needs it. The Vala lane also enables
 `bifrost-oracle/test-support`, which that crate's integration target requires.
+The Wyrd lane leaves out `wyrd-storage`'s object-store tests, which
+`test:storage:matrix` and the cloud storage lanes run against their services.
 Other feature-specific and external service journeys keep explicit lanes.
 
 Bifrost's own lanes pass `--include-ignored`, so an ignored test still runs

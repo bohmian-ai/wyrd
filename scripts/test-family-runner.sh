@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Regression test for scripts/run-family-tests.sh. The real workspace metadata
-# decides each family's packages; only `cargo nextest` is replaced, by a stub
-# that records its arguments one per line, so nothing is built or tested and a
-# wrongly joined argument is visible.
+# decides each family's packages; `cargo nextest` is replaced by a stub that
+# records its arguments one per line, so no workspace crate is built or tested
+# and a wrongly joined argument is visible. The storage case runs real nextest
+# over a fixture crate.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -81,6 +82,35 @@ for member in wyrd:wyrd-spec skald:wyrd-skald-runtime shared:wyrd-client; do
   expect_args "scoped $family ignores a selected Oracle" \
     "$family" "$package bifrost-oracle" nextest run --locked -p "$package"
 done
+
+# Real nextest runs a stand-in wyrd-storage whose emulator tests fail, as they do
+# without their services, so the lane passes only by leaving them out.
+fixture="$work/storage"
+crate="$fixture/crates/wyrd/wyrd-storage"
+mkdir -p "$crate/src" "$crate/tests"
+printf '[workspace]\nmembers = ["crates/wyrd/wyrd-storage"]\nresolver = "2"\n' >"$fixture/Cargo.toml"
+printf '[package]\nname = "wyrd-storage"\nversion = "0.0.0"\nedition = "2021"\n' >"$crate/Cargo.toml"
+touch "$crate/src/lib.rs"
+cat >"$crate/tests/integration.rs" <<'EOF'
+mod handle_crud {
+    #[test] fn local_handle_crud() {}
+    #[test] fn azure_handle_crud() { panic!("needs Azurite") }
+    #[test] fn gcs_handle_crud() { panic!("needs GCS") }
+    #[test] fn s3_handle_crud() { panic!("needs RustFS") }
+}
+mod integration_azurite { #[test] fn round_trip() { panic!("needs Azurite") } }
+mod integration_gcs { #[test] fn round_trip() { panic!("needs GCS") } }
+mod integration_rustfs { #[test] fn round_trip() { panic!("needs RustFS") } }
+mod pg_sweeper { #[test] fn sweeps() {} }
+EOF
+status=0
+args='run by real nextest'
+(cd "$fixture" && cargo generate-lockfile --offline &&
+  WYRD_TEST_PACKAGES='' bash "$root/scripts/run-family-tests.sh" wyrd) >"$work/out" 2>&1 || status=$?
+result=0
+[[ "$status" -eq 0 ]] && grep -q 'handle_crud::local_handle_crud' "$work/out" &&
+  grep -q 'pg_sweeper::sweeps' "$work/out" || result=1
+check 'wyrd runs the ordinary storage tests and leaves the emulator tests out' "$result"
 
 run_family vala 'wyrd-server'
 result=0

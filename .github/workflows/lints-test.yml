@@ -62,7 +62,7 @@ jobs:
 
   # The full gate's shards already run every Linux lane, so a full-gate change
   # runs the SDK platform jobs on macOS only; a selected change runs them on
-  # both. Main pushes add the older supported Python versions on Linux.
+  # both. Pull requests add Python 3.14 on Linux.
   matrix-plan:
     name: matrix plan
     needs: changes

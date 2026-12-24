@@ -153,6 +153,26 @@ check_selection "Bifrost-only runs the capability gate" \
 check_selection "Bifrost cross-crate change stays Bifrost-only" "bifrost_only=true full_gate=false" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/wyrd/wyrd-server-bifrost/src/oracle/peer_service.rs"
+check_selection "Bifrost error catalog adds codegen and the wire contract's tests to the Bifrost gate" \
+  "bifrost_only=false full_gate=false rust_packages~wyrd-spec ci_lanes~verify:bifrost ci_lanes!test:bifrost:gate ci_lanes~codegen:check ci_lanes~test:wyrd" \
+  "crates/wyrd-spec/src/vala/error.rs"
+check_selection "Python Bifrost stubs and typing fixtures add the Python checks to the Bifrost gate" \
+  "bifrost_only=false full_gate=false python=true ci_lanes~verify:bifrost ci_lanes~codegen:check ci_lanes~py:test:integration" \
+  "sdks/wyrd-sdk-python/python/wyrd/bifrost/__init__.pyi" \
+  "sdks/wyrd-sdk-python/tests/typecheck/bifrost_contracts.py"
+check_selection "TypeScript Bifrost tests add the TypeScript checks to the Bifrost gate" \
+  "bifrost_only=false full_gate=false typescript=true ci_lanes~verify:bifrost ci_lanes~codegen:check ci_lanes~ts:format:check ci_lanes~ts:lints ci_lanes~ts:test:integration" \
+  "sdks/wyrd-sdk-ts/wyrd/tests/unit/bifrost-query.test.ts"
+check_selection "a Bifrost SDK change beside Bifrost Rust keeps the Bifrost gate" \
+  "bifrost_only=false full_gate=false python=true ci_lanes~verify:bifrost" \
+  "crates/vala/bifrost-forge/src/forge/worker.rs" \
+  "sdks/wyrd-sdk-python/python/wyrd/bifrost/__init__.pyi"
+for contract in crates/wyrd-spec/src/vala/error.rs \
+  sdks/wyrd-sdk-python/python/wyrd/bifrost/__init__.pyi \
+  sdks/wyrd-sdk-ts/wyrd/tests/unit/bifrost-query.test.ts; do
+  check_selection "mixed $contract and unrelated Rust takes the full gate" \
+    "bifrost_only=false full_gate=true ci_lanes=" "$contract" "crates/wyrd/wyrd/src/lib.rs"
+done
 check_selection "mixed Bifrost and Rust takes the full gate" "bifrost_only=false full_gate=true rust_packages= ci_lanes=" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/skald/skald-agent/src/lib.rs"
@@ -280,7 +300,7 @@ rust:journeys: test:identity:journey test:identity:ui (cache journeys-typescript
 
 expect_jobs "TypeScript SDK change runs its lanes, then protocol identity journey alone (no SPA identity suite), in one RunsOn job" \
   "checks: check check:deps codegen:check (cache clippy, saves cache)
-typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey (cache journeys-typescript, saves cache, on RunsOn)" \
+typescript+rust:journeys: ts:napi:check ts:format:check ts:lints ts:test:integration test:identity:journey (cache journeys-typescript, saves cache, on RunsOn)" \
   "$(jobs_for sdks/wyrd-sdk-ts/wyrd/src/index.ts)"
 
 expect_jobs "server change runs hosted shard jobs, one RunsOn job, and one writer per cache" \
@@ -383,6 +403,41 @@ then
   ok "test:identity:journey:suite stays decoupled from SPA identity suite while gate:rust:journeys includes both"
 else
   fail "test:identity:journey:suite must not invoke test:identity:ui and gate:rust:journeys must include test:identity:ui"
+fi
+# `cargo test` exits 0 when its filter matches nothing; nextest fails. No task
+# the complete or Bifrost gate reaches may select tests through it.
+if python3 - "$SCRIPT_DIR/../../../mise.toml" <<'PY'
+import re, sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    tasks = tomllib.load(f)["tasks"]
+pending, reached = ["gate", "verify:bifrost"], set()
+while pending:
+    name = pending.pop()
+    if name in reached or name not in tasks:
+        continue
+    reached.add(name)
+    run = str(tasks[name].get("run", ""))
+    assert "cargo test " not in run, f"{name} runs cargo test: {run}"
+    pending += [*tasks[name].get("depends", []), *re.findall(r"mise run ([\w:-]+)", run)]
+assert "test:gateway:journey:surfaces:inner" in reached
+PY
+then
+  ok "gate lanes fail when a Rust test selection is empty"
+else
+  fail "gate lanes must select Rust tests with cargo nextest, not cargo test"
+fi
+# A Bifrost-only change runs this lint on hosts that hold no fork checkout of
+# their own. Whether a file exceeds the ceiling is the lint's own result.
+file_lines="$(WYRD_VORTEX_FORK_DIR='' mise run lint:bifrost:file-lines 2>&1 || true)"
+if grep -qE 'file-lines: (OK|.*exceed the)' <<< "$file_lines"; then
+  ok "the Bifrost line lint finds the pinned Vortex source without a local fork"
+else
+  fail "the Bifrost line lint must find the pinned Vortex source: $file_lines"
+fi
+if grep -q 'test:postgres:contract test:postgres:concurrency test:postgres:inventory' <<< "$(job nightly.yml postgres)"; then
+  ok "nightly runs the isolated Postgres checks"
+else
+  fail "nightly must run the Postgres contract, concurrency, and inventory checks"
 fi
 # Verify mixed build script + TypeScript native change produces a non-empty wyrd family intersection.
 mixed_files="$(mktemp)"

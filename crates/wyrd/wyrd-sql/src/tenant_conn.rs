@@ -180,6 +180,8 @@ mod tests {
 mod pg_tests {
     use super::{TenantConn, begin_bound};
     use crate::SqlError;
+    use crate::dsn::ResolvedDsns;
+    use secrecy::ExposeSecret;
     use sqlx::postgres::PgPoolOptions;
     use wyrd_spec::DataTenantId;
 
@@ -188,14 +190,14 @@ mod pg_tests {
     /// is visible inside it and gone after commit.
     ///
     /// # Panics
-    /// Panics when `WYRD_DATABASE_URL` is unset (`mise run test:sql` sets it)
-    /// or when any step of the transaction round trip fails.
+    /// Panics when the database DSNs are unset or malformed (`mise run
+    /// test:sql` sets them) or any step of the transaction round trip fails.
     #[tokio::test]
     async fn failed_bind_rolls_back_and_the_connection_stays_usable() {
-        let url = std::env::var("WYRD_DATABASE_URL").expect("test:sql sets WYRD_DATABASE_URL");
+        let dsns = ResolvedDsns::from_env().expect("pg_tests require configured database DSNs");
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect(&url)
+            .connect(dsns.app.expose_secret())
             .await
             .expect("app pool connects");
 

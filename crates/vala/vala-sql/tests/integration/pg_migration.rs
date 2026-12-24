@@ -1,8 +1,8 @@
 mod pg_tests {
     //! Live Postgres Vala migration integration test.
     //!
-    //! Skipped automatically when Wyrd database env vars are unset so the default
-    //! test suite remains credential-free.
+    //! `pg_` placement keeps these cases out of the credential-free lanes;
+    //! missing or malformed Wyrd database DSNs fail them.
 
     use secrecy::ExposeSecret;
     use wyrd_dev_fixtures::pg::PgFixture;

@@ -24,3 +24,15 @@ This review covered planning only. No CI execution or implementation was assesse
 - **Closed findings:**
   - **F1 (closed):** Added clean locked `2026.12.15` `mise run gate:checks` startup proof and base reproduction of the two `pg_verify_search.rs` Clippy errors in [TASK-001](tasks/TASK-001-locked-startup.md); lockfile hashes remained unchanged.
   - **CI Rocky PATH repair (PASS, `gpt-6.3-astra` high):** PR #253 run `51507344942` job `159180378161` (`rocky bundle (amd64)`) installed all five mise tools cleanly and then failed before `scripts/build.sh bundle` started (`exec: "sh": executable file not found in $PATH`) because `rockylinux:9` omits `PATH` from `Config.Env`. Seeding system directories into `GITHUB_PATH` at the end of `Install Rocky build packages` in `.github/workflows/lints-test.yml` and `.github/workflows/release.yml` passed independent review (`PASS`, verified against `actions/runner` v2.339.1 prepend ordering); hosted Rocky bundle start confirmation follows on the updated PR run.
+
+## TASK-004 — Fail selected SQL tests when Postgres is unavailable
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-004-database-prerequisites` (base `origin/main` `dc99bf229a6952bd959072d6c7dd22d461656811`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 2: F1–F3 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, CI verification, and merge approval (separate from local PASS)
+- **Verified scope:** Removed 40 early returns and 6 redundant URL helpers across `wyrd-sql` and `vala-sql` tests (reusing `ResolvedDsns::from_env()` and `PgFixture::start` / `UnmigratedDatabase::create`), moved the 3 live pool tests into `mod pg_tests` (recording the 4 identity changes for `TASK-009`), proved 283/283 `pg_` cases fail with DB env unset, 43/43 fail with `WYRD_DATABASE_URL` unset, 110/110 credential-free unit tests pass, zero credential disclosure on malformed/non-UTF-8 DSNs, and 289+7+104+3 live SQL cases pass under `mise run test:sql` alongside `fmt:check`, Clippy `--all-targets -D warnings`, and `check:tenant-isolation`.
+- **Closed findings:**
+  - **F1 (closed):** Switched `crates/wyrd/wyrd-sql/src/tenant_conn.rs` test DSN read to `ResolvedDsns::from_env()` so non-UTF-8 DSNs cannot disclose credentials.
+  - **F2 (closed):** Added rustdoc and `# Panics` to all modified migration/sibling/pool/tenant-conn tests and the new `tests` module in `postgres.rs`.
+  - **F3 (closed):** Corrected the execution record split to 39 `PgFixture::start` + 1 `UnmigratedDatabase::create` and documented the `tenant_conn.rs` fix.

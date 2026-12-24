@@ -339,8 +339,9 @@ impl WyrdPostgres {
     }
 }
 
+/// Postgres-backed pool telemetry tests, skipped by the fast lanes.
 #[cfg(test)]
-mod telemetry_tests {
+mod pg_tests {
     use std::collections::HashMap;
     use std::future::Future;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -348,9 +349,11 @@ mod telemetry_tests {
     use std::task::{Context, Poll};
 
     use metrics::{Counter, Gauge, Histogram, HistogramFn, Key, Metadata, Recorder};
+    use secrecy::ExposeSecret;
     use sqlx::postgres::PgPoolOptions;
 
     use super::WyrdPostgres;
+    use crate::dsn::ResolvedDsns;
 
     /// Isolated exact recorder for the SQL owner lifecycle.
     #[derive(Default)]
@@ -459,17 +462,20 @@ mod telemetry_tests {
     }
 
     /// The real Wyrd owner reconciles success, closed failure, and pending cancellation.
+    ///
+    /// # Panics
+    /// Panics when the database DSNs are unset or malformed, a pool cannot
+    /// connect, or an acquisition outcome is not recorded exactly once.
     #[tokio::test(flavor = "current_thread")]
     async fn wyrd_pool_acquire_owner_reconciles_all_terminals() {
-        let Some(url) = std::env::var("WYRD_DATABASE_URL").ok() else {
-            return;
-        };
+        let dsns = ResolvedDsns::from_env().expect("pg_tests require configured database DSNs");
+        let url = dsns.app.expose_secret();
         let recorder = TestRecorder::default();
         let _guard = metrics::set_default_local_recorder(&recorder);
 
         let success_pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect(&url)
+            .connect(url)
             .await
             .expect("test pool");
         let success_owner = WyrdPostgres::from_pools(success_pool.clone(), None);
@@ -481,7 +487,7 @@ mod telemetry_tests {
 
         let failed_pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect(&url)
+            .connect(url)
             .await
             .expect("failure pool");
         failed_pool.close().await;
@@ -493,7 +499,7 @@ mod telemetry_tests {
 
         let pending_pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect(&url)
+            .connect(url)
             .await
             .expect("pending pool");
         let held = pending_pool.acquire().await.expect("held connection");
@@ -521,9 +527,22 @@ mod telemetry_tests {
             );
         }
     }
+}
+
+/// Handle behavior that must hold before any database IO, so it runs in the
+/// credential-free lanes.
+#[cfg(test)]
+mod tests {
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::WyrdPostgres;
 
     /// Without a platform-admin operator pool, slug resolution fails closed
     /// before any IO rather than falling back to the RLS app pool.
+    ///
+    /// # Panics
+    /// Panics when resolution succeeds or fails with anything but insufficient
+    /// privilege.
     #[tokio::test(flavor = "current_thread")]
     async fn resolve_tenant_slug_without_operator_pool_fails_closed() {
         let app = PgPoolOptions::new()

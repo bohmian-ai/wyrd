@@ -1,8 +1,8 @@
 mod pg_tests {
     //! Live Postgres migration integration test.
     //!
-    //! Skipped automatically when env vars are unset so the default test suite
-    //! remains credential-free. Run with:
+    //! `pg_` placement keeps these cases out of the credential-free lanes; a
+    //! missing or malformed DSN fails the case rather than passing it. Run with:
     //!   scripts/postgres/with-test-postgres.sh -- \
     //!   cargo nextest run -p wyrd-sql --all-features --test integration
 
@@ -67,11 +67,13 @@ mod pg_tests {
     /// bound and fails with a conflict instead of entering any stage; once the
     /// holder fails (its session ends) or releases normally, a retry acquires
     /// the lease and migrates.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a competitor acquires the held
+    /// lease or waits beyond its bound, or a retry cannot acquire the freed
+    /// lease and migrate.
     #[tokio::test]
     async fn migration_lease_serializes_and_bounds_competing_migrators() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = wyrd_dev_fixtures::pg::PgFixture::start()
             .await
             .expect("fixture starts");
@@ -120,11 +122,13 @@ mod pg_tests {
     /// owner post-migration check `wyrd-server migrate` runs and the serving
     /// validation boot runs must both refuse it, and both pass once the
     /// approved `data_tenant_id` expression is restored.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, the policy cannot be rewritten,
+    /// either check accepts the wrong column, or either refuses the restored
+    /// policy.
     #[tokio::test]
     async fn tenant_policy_on_another_column_fails_readiness() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = wyrd_dev_fixtures::pg::PgFixture::start()
             .await
             .expect("fixture starts");
@@ -180,16 +184,25 @@ mod pg_tests {
     /// serving alone is refused. With the separate tenant login, readiness
     /// passes, and a tenant transaction that sets `app.operator` still sees
     /// only its own tenant's rows.
+    ///
+    /// # Panics
+    /// Panics when the tenant, platform, or superuser login is missing or
+    /// malformed, a database step fails, readiness accepts an unmigrated
+    /// database or a superuser serving alone, or a tenant sees another tenant's
+    /// rows.
     #[tokio::test]
     async fn single_url_boot_and_separate_url_regression() {
-        let (Some(admin_url), Some(tenant_url)) = (
-            std::env::var("WYRD_TEST_DATABASE_ADMIN_URL").ok(),
-            app_database_url(),
-        ) else {
-            return;
+        let dsns = test_dsns();
+        let tenant_url = dsns.app.expose_secret();
+        let platform_url = dsns
+            .platform_admin
+            .as_ref()
+            .expect("WYRD_PLATFORM_DATABASE_URL names a separate platform login")
+            .expose_secret();
+        // `VarError` can carry the raw value, so only its absence is reported.
+        let Ok(admin_url) = std::env::var("WYRD_TEST_DATABASE_ADMIN_URL") else {
+            panic!("WYRD_TEST_DATABASE_ADMIN_URL must name the superuser login");
         };
-        let platform_url =
-            std::env::var("WYRD_PLATFORM_DATABASE_URL").expect("test platform URL is set");
         let database = UnmigratedDatabase::create()
             .await
             .expect("fresh database creates");
@@ -214,7 +227,7 @@ mod pg_tests {
                 .await
         };
 
-        let shared = resolve(&platform_url, None);
+        let shared = resolve(platform_url, None);
         assert!(shared.shares_login());
         assert!(
             matches!(
@@ -286,7 +299,7 @@ mod pg_tests {
             "a superuser serving alone must be refused"
         );
 
-        let separate = WyrdPostgres::connect_from_dsns(&resolve(&tenant_url, Some(&platform_url)))
+        let separate = WyrdPostgres::connect_from_dsns(&resolve(tenant_url, Some(platform_url)))
             .await
             .expect("two-login pools build");
         separate
@@ -312,11 +325,13 @@ mod pg_tests {
     }
 
     /// The system-owner seed is exact, repeatable, and rejects ambiguous ownership.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, the seeded row differs, a
+    /// compatible replay fails, or the migration accepts or overwrites a
+    /// conflicting owner.
     #[tokio::test]
     async fn system_owner_seed_migration_is_strict_and_idempotent() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = wyrd_dev_fixtures::pg::PgFixture::start()
             .await
             .expect("fixture starts with fresh migration");
@@ -460,13 +475,10 @@ mod pg_tests {
     /// tenant principal.
     ///
     /// # Panics
-    /// Panics when a migration or provisioning step fails or a SYSTEM row
-    /// carries another creator pair.
+    /// Panics when the database cannot be created, a migration or provisioning
+    /// step fails, or a SYSTEM row carries another creator pair.
     #[tokio::test]
     async fn system_creation_uses_explicit_creator_or_sentinel() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let sentinel = Attribution::unresolved();
         let sentinel = (
             sentinel.sub_principal_id.as_uuid(),
@@ -715,9 +727,6 @@ mod pg_tests {
     /// refresh row is not left live and unbound.
     #[tokio::test]
     async fn human_connection_upgrade_preflight() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let secret: &[u8] = b"sealed-legacy-client-secret";
 
         // (a) A valid upgrade.
@@ -939,15 +948,14 @@ mod pg_tests {
     ///
     /// # Panics
     ///
-    /// Panics when the owner pool cannot connect, either migration run fails, a
-    /// required relation is missing or a retired one exists, or the platform
-    /// resolver, `current_tenant` parallel safety, or `auth_%`, `github_%`,
+    /// Panics when a database DSN is missing or malformed, the owner pool
+    /// cannot connect, either migration run fails, a required relation is
+    /// missing or a retired one exists, or the platform resolver,
+    /// `current_tenant` parallel safety, or `auth_%`, `github_%`,
     /// `code_review_%`, and `gateway_batch%` RLS metadata differ from the
     /// baseline.
     async fn migrations_apply_and_are_idempotent() {
-        let Some(url) = database_url() else {
-            return;
-        };
+        let url = database_url();
 
         let store = owner_pool(&url).await.expect("connects to postgres");
 
@@ -1041,11 +1049,15 @@ mod pg_tests {
         .await;
     }
 
+    /// Migrations leave a unique index on refresh-token hashes that includes
+    /// the tenant, so one tenant's stored hash never blocks another's.
+    ///
+    /// # Panics
+    /// Panics when a database DSN is missing or malformed, Postgres or the
+    /// migrations fail, or the unique index is absent.
     #[tokio::test]
     async fn refresh_token_hash_unique_constraint_exists() {
-        let Some(url) = database_url() else {
-            return;
-        };
+        let url = database_url();
 
         let store = owner_pool(&url).await.expect("connects to postgres");
         migrate_under_lease(store.pool())
@@ -1073,11 +1085,16 @@ mod pg_tests {
         );
     }
 
+    /// Refresh-token hash uniqueness is enforced per tenant: a second token
+    /// with the same hash is refused in its own tenant and accepted in another.
+    ///
+    /// # Panics
+    /// Panics when a database DSN is missing or malformed, Postgres or the
+    /// migrations fail, a fixture row cannot be written or removed, the same-
+    /// tenant duplicate is accepted, or the other tenant's token is refused.
     #[tokio::test]
     async fn duplicate_refresh_token_hash_rejected_within_tenant_only() {
-        let Some(url) = database_url() else {
-            return;
-        };
+        let url = database_url();
 
         let store = owner_pool(&url).await.expect("connects to postgres");
         migrate_under_lease(store.pool())
@@ -1120,14 +1137,17 @@ mod pg_tests {
             .expect("test rows clean up");
     }
 
+    /// An OIDC user whose provider supplies no email is stored without one, and
+    /// an email set later reads back, all through the tenant login.
+    ///
+    /// # Panics
+    /// Panics when a database DSN is missing or malformed, Postgres or the
+    /// migrations fail, a write or read fails, or the stored email differs from
+    /// what was written.
     #[tokio::test]
     async fn nullable_oidc_user_email_roundtrips() {
-        let Some(migrator_url) = database_url() else {
-            return;
-        };
-        let Some(app_url) = app_database_url() else {
-            return;
-        };
+        let migrator_url = database_url();
+        let app_url = app_database_url();
 
         let store = owner_pool(&migrator_url).await.expect("migrator connects");
         migrate_under_lease(store.pool())
@@ -1188,14 +1208,17 @@ mod pg_tests {
             .expect("test rows clean up");
     }
 
+    /// A federated identity resolves to the user it was linked to, and one
+    /// tenant cannot link an identity to another tenant's user.
+    ///
+    /// # Panics
+    /// Panics when a database DSN is missing or malformed, Postgres or the
+    /// migrations fail, a write or read fails, the identity resolves to another
+    /// user, or the cross-tenant link is not refused by a database error.
     #[tokio::test]
     async fn federated_identity_roundtrips_and_rejects_cross_tenant_user_id() {
-        let Some(migrator_url) = database_url() else {
-            return;
-        };
-        let Some(app_url) = app_database_url() else {
-            return;
-        };
+        let migrator_url = database_url();
+        let app_url = app_database_url();
 
         let store = owner_pool(&migrator_url).await.expect("migrator connects");
         migrate_under_lease(store.pool())
@@ -1265,11 +1288,17 @@ mod pg_tests {
             .expect("test rows clean up");
     }
 
+    /// `platform.resolve_tenant_by_slug` returns the tenant of an active slug
+    /// and NULL for a suspended or unknown one, so routing cannot tell the two
+    /// apart.
+    ///
+    /// # Panics
+    /// Panics when a database DSN is missing or malformed, Postgres or the
+    /// migrations fail, a fixture row cannot be written or removed, or any slug
+    /// resolves differently.
     #[tokio::test]
     async fn resolve_tenant_by_slug_behavioral_contract() {
-        let Some(url) = database_url() else {
-            return;
-        };
+        let url = database_url();
 
         let store = owner_pool(&url).await.expect("connects to postgres");
         migrate_under_lease(store.pool())
@@ -1338,14 +1367,17 @@ mod pg_tests {
             .expect("resolver test tenant cleanup succeeds");
     }
 
+    /// Forced row-level security confines the tenant login: an unfiltered read
+    /// of `wyrd.auth_users` returns only the bound tenant's rows.
+    ///
+    /// # Panics
+    /// Panics when a database DSN is missing or malformed, Postgres or the
+    /// migrations fail, a fixture row cannot be written or removed, or a tenant
+    /// sees another's user or misses its own.
     #[tokio::test]
     async fn cross_tenant_rls_filters_row_by_tenant() {
-        let Some(migrator_url) = database_url() else {
-            return;
-        };
-        let Some(app_url) = app_database_url() else {
-            return;
-        };
+        let migrator_url = database_url();
+        let app_url = app_database_url();
 
         let store = owner_pool(&migrator_url).await.expect("migrator connects");
         migrate_under_lease(store.pool())
@@ -1402,12 +1434,8 @@ mod pg_tests {
     /// row differs from what was written.
     #[tokio::test]
     async fn storage_queries_round_trip_under_tenant_conn() {
-        let Some(migrator_url) = database_url() else {
-            return;
-        };
-        let Some(app_url) = app_database_url() else {
-            return;
-        };
+        let migrator_url = database_url();
+        let app_url = app_database_url();
 
         let store = owner_pool(&migrator_url).await.expect("migrator connects");
         migrate_under_lease(store.pool())
@@ -1526,7 +1554,7 @@ mod pg_tests {
     /// missing.
     #[tokio::test]
     async fn fresh_install_has_no_postgres_object_inventory() {
-        let url = database_url().expect("the fresh-install proof requires database DSNs");
+        let url = database_url();
         let store = owner_pool(&url).await.expect("migrator connects");
         migrate_under_lease(store.pool())
             .await
@@ -1553,9 +1581,7 @@ mod pg_tests {
     /// upload is not selected with its owner or is still completable.
     #[tokio::test]
     async fn storage_admin_queries_find_and_abort_expired_uploads() {
-        let Some(url) = database_url() else {
-            return;
-        };
+        let url = database_url();
 
         let store = owner_pool(&url).await.expect("connects to postgres");
         migrate_under_lease(store.pool())
@@ -1625,11 +1651,16 @@ mod pg_tests {
     // Cloud-issuer behavioral contract tests
     // ---------------------------------------------------------------------------
 
+    /// Migrations leave tenant-scoped unique indexes on trusted issuers and on
+    /// workload bindings, the keys that identity lookups rely on being
+    /// unambiguous.
+    ///
+    /// # Panics
+    /// Panics when a database DSN is missing or malformed, Postgres or the
+    /// migrations fail, or either unique index is absent.
     #[tokio::test]
     async fn cloud_issuer_unique_constraints_exist() {
-        let Some(url) = database_url() else {
-            return;
-        };
+        let url = database_url();
 
         let store = owner_pool(&url).await.expect("connects to postgres");
         migrate_under_lease(store.pool())
@@ -1687,9 +1718,7 @@ mod pg_tests {
     /// fail with a database error.
     #[tokio::test]
     async fn cloud_issuer_fk_rejects_delete_with_live_binding() {
-        let Some(url) = database_url() else {
-            return;
-        };
+        let url = database_url();
 
         let store = owner_pool(&url).await.expect("connects to postgres");
         migrate_under_lease(store.pool())
@@ -1758,9 +1787,7 @@ mod pg_tests {
     /// account or a workload UID, or a binding survives its account's deletion.
     #[tokio::test]
     async fn cloud_issuer_binding_maps_a_stable_account() {
-        let Some(url) = database_url() else {
-            return;
-        };
+        let url = database_url();
 
         let store = owner_pool(&url).await.expect("connects to postgres");
         migrate_under_lease(store.pool())
@@ -1821,14 +1848,19 @@ mod pg_tests {
             .expect("tenant cleanup succeeds");
     }
 
+    /// Trusted issuers are private to a tenant: row-level security hides
+    /// another tenant's issuer, two tenants may trust the same URL, and one
+    /// tenant cannot register it twice.
+    ///
+    /// # Panics
+    /// Panics when a database DSN is missing or malformed, Postgres or the
+    /// migrations fail, a fixture row cannot be written or removed, a tenant
+    /// sees the wrong issuers, the shared URL is refused, or the same-tenant
+    /// duplicate is accepted.
     #[tokio::test]
     async fn cloud_issuer_cross_tenant_rls_and_unique_constraints() {
-        let Some(migrator_url) = database_url() else {
-            return;
-        };
-        let Some(app_url) = app_database_url() else {
-            return;
-        };
+        let migrator_url = database_url();
+        let app_url = app_database_url();
 
         let store = owner_pool(&migrator_url).await.expect("migrator connects");
         migrate_under_lease(store.pool())
@@ -1911,12 +1943,8 @@ mod pg_tests {
     /// binding.
     #[tokio::test]
     async fn cloud_issuer_read_path_roundtrips_and_rls() {
-        let Some(migrator_url) = database_url() else {
-            return;
-        };
-        let Some(app_url) = app_database_url() else {
-            return;
-        };
+        let migrator_url = database_url();
+        let app_url = app_database_url();
 
         let store = owner_pool(&migrator_url).await.expect("migrator connects");
         migrate_under_lease(store.pool())
@@ -2070,12 +2098,8 @@ mod pg_tests {
     /// delete reports another row count, or a row survives the cascade.
     #[tokio::test]
     async fn cloud_issuer_crud_write_path_conflict_and_cascade() {
-        let Some(migrator_url) = database_url() else {
-            return;
-        };
-        let Some(app_url) = app_database_url() else {
-            return;
-        };
+        let migrator_url = database_url();
+        let app_url = app_database_url();
 
         let store = owner_pool(&migrator_url).await.expect("migrator connects");
         migrate_under_lease(store.pool())
@@ -2382,18 +2406,30 @@ mod pg_tests {
         .expect("legacy workload binding inserts");
     }
 
-    /// Platform-login operator DSN that runs migrations and owns every object,
-    /// as `wyrd-server migrate` does; `None` when the test environment is unset.
-    fn database_url() -> Option<String> {
-        ResolvedDsns::from_env()
-            .ok()
-            .map(|dsns| dsns.platform().expose_secret().to_owned())
+    /// Serving DSNs of the test environment.
+    ///
+    /// # Panics
+    /// Panics when the tenant login is unset or either DSN is malformed. The
+    /// message names the variable and never its value.
+    fn test_dsns() -> ResolvedDsns {
+        ResolvedDsns::from_env().expect("pg_tests require configured Wyrd database DSNs")
     }
 
-    /// Tenant-login DSN that serving tenant pools connect with; `None` when
-    /// the test environment is unset.
-    fn app_database_url() -> Option<String> {
-        std::env::var("WYRD_DATABASE_URL").ok()
+    /// Platform-login operator DSN that runs migrations and owns every object,
+    /// as `wyrd-server migrate` does; the tenant login when it serves alone.
+    ///
+    /// # Panics
+    /// Panics as [`test_dsns`] does.
+    fn database_url() -> String {
+        test_dsns().platform().expose_secret().to_owned()
+    }
+
+    /// Tenant-login DSN that serving tenant pools connect with.
+    ///
+    /// # Panics
+    /// Panics as [`test_dsns`] does.
+    fn app_database_url() -> String {
+        test_dsns().app.expose_secret().to_owned()
     }
 
     async fn assert_regclass_exists(pool: &PgPool, name: &str, expected: bool) {

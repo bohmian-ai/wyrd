@@ -3,7 +3,7 @@ mod pg_tests {
     //! expected-revision writes from both sources, refresh claim fencing,
     //! the member limit, pricing scheduling and tenant deletion.
     //!
-    //! Skipped automatically when the database environment is unset.
+    //! Without a database these cases fail at fixture start rather than pass.
 
     use std::num::NonZeroU32;
     use std::num::NonZeroU64;
@@ -24,11 +24,6 @@ mod pg_tests {
         self, IngressBudgetWrite, ResourceWrite, TenantPolicyEntryRow, TenantPolicyRow,
         TenantStorageSummaryRow,
     };
-
-    /// Skip when no database is configured, matching the sibling suites.
-    fn database_url() -> Option<String> {
-        std::env::var("WYRD_DATABASE_URL").ok()
-    }
 
     /// Rules with a tracking ingress budget.
     fn tracking_budget() -> TenantResourcePolicyV1 {
@@ -142,9 +137,6 @@ mod pg_tests {
     /// measurement assertions fail.
     #[tokio::test]
     async fn tenant_creation_inserts_default_policy_row() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = seed(&fixture, "policy-create").await;
 
@@ -166,11 +158,14 @@ mod pg_tests {
     /// Both sources evaluate into one revision: each write preserves the other
     /// source, has_budget covers either, a stale write changes nothing, and a
     /// tenant session cannot change the operator source or another tenant.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, a write
+    /// drops the other source or misreports `has_budget`, a stale write takes
+    /// effect, or a tenant session changes the operator source or another
+    /// tenant.
     #[tokio::test]
     async fn resource_writes_preserve_sources_and_reject_stale_revisions() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = seed(&fixture, "policy-sources").await;
         let other = seed(&fixture, "policy-other").await;
@@ -260,11 +255,12 @@ mod pg_tests {
     }
 
     /// Two writers holding the same expected revision: exactly one wins.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write fails, or the two writers
+    /// do not produce exactly one winner.
     #[tokio::test]
     async fn concurrent_writes_with_one_expected_revision_admit_one() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = seed(&fixture, "policy-race").await;
         let expected = policy(&fixture, tenant).await.revision;
@@ -287,11 +283,12 @@ mod pg_tests {
 
     /// The smaller of both sources' member limits refuses one more
     /// non-deleted member; deleted members do not count.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, the larger
+    /// limit applies, or a deleted member counts.
     #[tokio::test]
     async fn member_limit_refuses_the_member_past_the_smaller_limit() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = seed(&fixture, "policy-members").await;
         let created = policy(&fixture, tenant).await;
@@ -341,11 +338,13 @@ mod pg_tests {
 
     /// Pricing takes effect at the next UTC month start, one revision per
     /// month; tenants read it but cannot write it.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, pricing
+    /// takes effect at another time or keeps two revisions for one month, or a
+    /// tenant can write it.
     #[tokio::test]
     async fn pricing_schedules_next_month_and_is_operator_written() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = seed(&fixture, "policy-pricing").await;
         let document = |fee: &str| {
@@ -390,11 +389,12 @@ mod pg_tests {
     /// SYSTEM principal: a revision written two months ago prices that
     /// month and this one, an edit made now prices only next month, a month
     /// before any revision has none, and another tenant reads none of it.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, a month
+    /// reports another revision, or a tenant reads another's pricing.
     #[tokio::test]
     async fn the_report_reads_the_revision_pinned_to_its_month() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant = seed(&fixture, "policy-pinned").await;
         let other = seed(&fixture, "policy-unpriced").await;
@@ -504,9 +504,6 @@ mod pg_tests {
     /// tenant-deletion cascade assertion fails.
     #[tokio::test]
     async fn changes_notify_and_tenant_deletion_cascades() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let superuser = fixture.superuser_pool().expect("superuser pool");
         let tenant = DataTenantId::new_v7();

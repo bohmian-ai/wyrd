@@ -8,11 +8,6 @@ mod pg_tests {
         put_social_provider, social_provider, stamp_social_provider_tested,
     };
 
-    /// Skip when no database is configured, matching the sibling suites.
-    fn database_url() -> Option<String> {
-        std::env::var("WYRD_DATABASE_URL").ok()
-    }
-
     /// Store `client_id` as Google's client and return the new revision.
     async fn configure(fixture: &PgFixture, client_id: &str) -> i64 {
         let mut conn = fixture
@@ -29,11 +24,13 @@ mod pg_tests {
 
     /// Replacing a client advances the revision, clears its test, and a test
     /// of the replaced revision certifies nothing.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, the
+    /// revision does not advance untested and disabled, or a stale test
+    /// certifies it.
     #[tokio::test]
     async fn a_test_of_a_replaced_revision_certifies_nothing() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let first = configure(&fixture, "client-1").await;
@@ -62,11 +59,12 @@ mod pg_tests {
     }
 
     /// The tenant runtime role reads no shared provider and writes none.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a tenant connection cannot open,
+    /// or a tenant session sees a provider or changes login settings.
     #[tokio::test]
     async fn the_tenant_role_cannot_reach_shared_providers() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         configure(&fixture, "client-1").await;
         let mut conn = fixture.tenant_conn().await.expect("tenant conn opens");

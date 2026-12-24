@@ -6,8 +6,8 @@ mod pg_tests {
     //! workload restrictions, credential ownership, and lifecycle — rather than
     //! of Rust code that could be asserted in isolation.
     //!
-    //! Skipped automatically when the database environment is unset so the
-    //! default suite stays credential-free.
+    //! `pg_` placement keeps these cases out of the credential-free lanes;
+    //! without a database they fail at fixture start rather than pass.
 
     use chrono::{DateTime, Duration, Utc};
     use sqlx::Row;
@@ -42,11 +42,6 @@ mod pg_tests {
     use wyrd_sql::queries::platform::principals::{
         insert_platform_principal, platform_principal_by_id,
     };
-
-    /// Skip when no database is configured, matching the sibling Postgres suites.
-    fn database_url() -> Option<String> {
-        std::env::var("WYRD_DATABASE_URL").ok()
-    }
 
     /// Insert one credential on its own committed transaction.
     ///
@@ -112,11 +107,12 @@ mod pg_tests {
 
     /// A principal is durable on its own: it exists, reads back, and holds its
     /// grant with no credential anywhere in the store.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, or the
+    /// principal or its grant does not read back without a credential.
     #[tokio::test]
     async fn principal_persists_and_is_authorized_without_any_credential() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let id = Uuid::now_v7();
@@ -153,11 +149,12 @@ mod pg_tests {
     /// A platform principal cannot be given a tenant, because the table has no
     /// tenant column to give it. The constraint is structural rather than
     /// checked, so no write path can violate it.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, the column query fails, the table
+    /// is missing, or a column names a tenant.
     #[tokio::test]
     async fn platform_principals_have_no_tenant_column() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
 
         let columns: Vec<String> = sqlx::query(
@@ -180,11 +177,12 @@ mod pg_tests {
 
     /// A tenant-scope kind cannot be stored at platform scope, so the two
     /// control planes cannot be conflated by a write.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, the store accepts the tenant-scope
+    /// kind, or such a row exists afterwards.
     #[tokio::test]
     async fn platform_store_rejects_a_tenant_scope_kind() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
 
         let result = insert_platform_principal(
@@ -214,11 +212,14 @@ mod pg_tests {
     /// One principal holds several live credentials at once, which is what makes
     /// rotation an overlap rather than a gap, and revoking one leaves the others
     /// authenticating and the principal's authority untouched.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, either
+    /// credential is unusable before rotation, the revoked one stays usable, or
+    /// its revocation affects the other credential, the principal, or its
+    /// grant.
     #[tokio::test]
     async fn credentials_are_independent_of_each_other_and_of_authority() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let principal = Uuid::now_v7();
@@ -293,11 +294,12 @@ mod pg_tests {
 
     /// Revocation records when authority actually ended and does not rewrite it
     /// on a repeated call.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, the repeat
+    /// revocation reports a change, or the recorded time moves.
     #[tokio::test]
     async fn revocation_is_idempotent_and_preserves_the_first_time() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let principal = Uuid::now_v7();
@@ -328,11 +330,12 @@ mod pg_tests {
 
     /// Expiry, revocation, principal suspension, and an unknown prefix all end
     /// in the same place: the credential is not usable.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or lookup fails, or any
+    /// invalid condition yields a usable credential.
     #[tokio::test]
     async fn every_invalid_condition_yields_an_unusable_credential() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
 
@@ -400,9 +403,6 @@ mod pg_tests {
     /// Panics when the fixture, inserts, or status assertions fail.
     #[tokio::test]
     async fn tenant_api_key_status_and_relative_expiry_use_database_time() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let principal = Uuid::now_v7();
         let mut conn = fixture
@@ -533,11 +533,12 @@ mod pg_tests {
 
     /// Listing exposes only non-secret metadata, and the stored verifier is
     /// never the plaintext that was issued.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, the listed
+    /// metadata differs, or the stored value is not an Argon2id verifier.
     #[tokio::test]
     async fn listing_returns_metadata_and_never_plaintext() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let principal = Uuid::now_v7();
@@ -585,9 +586,6 @@ mod pg_tests {
     /// row carries a restriction kind or name.
     #[tokio::test]
     async fn tenant_admin_principal_persists_without_a_card() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let mut conn = fixture.tenant_conn().await.expect("tenant conn opens");
         let principal = Uuid::now_v7();
@@ -625,9 +623,6 @@ mod pg_tests {
     /// Postgres accepts a `tenant_admin` row restricted to a Service family.
     #[tokio::test]
     async fn tenant_admin_principal_cannot_carry_a_workload_restriction() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let mut conn = fixture.tenant_conn().await.expect("tenant conn opens");
 
@@ -654,13 +649,10 @@ mod pg_tests {
     /// idempotent, and releasing or deleting the holder frees the family.
     ///
     /// # Panics
-    /// Panics when a duplicate family is accepted, a replacement misreports
-    /// its row, or the family account lookup diverges.
+    /// Panics when the fixture cannot start, a duplicate family is accepted, a
+    /// replacement misreports its row, or the family account lookup diverges.
     #[tokio::test]
     async fn family_restriction_is_unique_and_replaceable() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let mut conn = fixture.tenant_conn().await.expect("tenant conn opens");
         let family = WorkloadFamily {
@@ -761,11 +753,12 @@ mod pg_tests {
     /// ownership of A's credential.
     ///
     /// [`TenantConn`]: wyrd_sql::TenantConn
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, tenant A
+    /// cannot use its own rows, or either tenant reaches the other's.
     #[tokio::test]
     async fn tenant_principal_queries_are_confined_by_row_level_security() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant_a = fixture.data_tenant_id();
         let tenant_b = fixture
@@ -891,13 +884,11 @@ mod pg_tests {
     /// role-free, and credential-free, and each tenant gets its own.
     ///
     /// # Panics
-    /// Panics when provisioning diverges between calls, yields a non-v7 id or a
-    /// second row, attaches a Card, role, or credential, or crosses tenants.
+    /// Panics when the fixture cannot start, provisioning diverges between
+    /// calls, yields a non-v7 id or a second row, attaches a Card, role, or
+    /// credential, or crosses tenants.
     #[tokio::test]
     async fn system_principal_provisioning_is_idempotent_and_stable() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant_b = fixture
             .seed_additional_tenant(&format!("system-b-{}", Uuid::now_v7()))
@@ -970,13 +961,11 @@ mod pg_tests {
     /// it a lifecycle, a workload restriction, a second row, or a refresh session.
     ///
     /// # Panics
-    /// Panics when any public lookup resolves the writer, a lifecycle write
-    /// changes it, or the store accepts a forbidden shape.
+    /// Panics when the fixture cannot start, any public lookup resolves the
+    /// writer, a lifecycle write changes it, or the store accepts a forbidden
+    /// shape.
     #[tokio::test]
     async fn system_principal_is_absent_from_public_principal_paths() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let mut conn = fixture.tenant_conn().await.expect("tenant opens");
         let writer = provision_system_principal(&mut conn, Attribution::unresolved())
@@ -1060,13 +1049,11 @@ mod pg_tests {
     /// later migration may reshape the table it writes.
     ///
     /// # Panics
-    /// Panics when the replayed migration fails, leaves the tenant without a
-    /// writer, replaces or duplicates it, or provisions the sentinel tenant.
+    /// Panics when the database cannot be created, the replayed migration
+    /// fails, leaves the tenant without a writer, replaces or duplicates it, or
+    /// provisions the sentinel tenant.
     #[tokio::test]
     async fn system_principal_upgrade_backfills_existing_tenants_idempotently() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let database = UnmigratedDatabase::create()
             .await
             .expect("empty database creates");
@@ -1165,12 +1152,10 @@ mod pg_tests {
     /// it, and its own names never appear in this tenant's directory.
     ///
     /// # Panics
-    /// Panics when a stored name differs or crosses tenants.
+    /// Panics when the fixture cannot start, or a stored name differs or
+    /// crosses tenants.
     #[tokio::test]
     async fn display_names_are_nullable_refreshed_and_tenant_confined() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant_b = fixture
             .seed_additional_tenant(&format!("names-b-{}", Uuid::now_v7()))
@@ -1265,12 +1250,10 @@ mod pg_tests {
     /// never count.
     ///
     /// # Panics
-    /// Panics when a page, count, Role assignment or description differs.
+    /// Panics when the fixture cannot start, or a page, count, Role assignment
+    /// or description differs.
     #[tokio::test]
     async fn role_holders_filter_count_and_member_count_alike() {
-        let Some(_) = database_url() else {
-            return;
-        };
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant_b = fixture
             .seed_additional_tenant(&format!("holders-b-{}", Uuid::now_v7()))

@@ -1,0 +1,26 @@
+# CI recovery review
+
+## Task readiness
+
+**READY** for all nine [proposed tasks](tasks/) against [SPEC-ci-recovery revision 2](spec.md)
+on base `2ac4f085e099f3456d08d1164362aa9f3c0034ae`. No open findings.
+
+[TASK-010](tasks/TASK-010-case-evidence.md#L31) covers standalone UI Vitest
+cases separately from Chromium journeys. [TASK-009](tasks/TASK-009-nightly-and-recovery-exit.md#L26)
+checks the full PR comparison before nightly activation, which still requires
+maintainer authorization. The independent reviewer verified both revisions.
+
+The reviewed task digest was `9cfae1a2ac74afc8a2c7552f96953ec2a1f94098b5057bc1815c6c6068abd517`
+using `sha256sum changes/active/ci-recovery/tasks/* | sha256sum` from the repository root.
+This review covered planning only. No CI execution or implementation was assessed.
+
+## TASK-001 — Restore locked startup from a clean checkout
+
+- **Candidate:** Working tree on `change/test-gate-runtime` (`HEAD` `b31ba8827b8a166e724b34a914cde5ee7b3023c0`, base `origin/main` `2ac4f085e099f3456d08d1164362aa9f3c0034ae`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (F1 closed on Round 2 re-review; no open local findings)
+- **CI / human approval:** Pending PR publication, full PR GitHub Actions run, and maintainer merge approval (separate from local PASS)
+- **Verified scope:** Single pinned mise setup (`.github/actions/setup-mise/action.yml`, `jdx/mise-action@v5.6.2`, mise `2026.12.15`) across all eight workflows, offline `mise lock --check` before selection in `lints-test.yml`, regenerated CMake checksums in `mise.lock`, checked-in `.mise/locks/npm-pnpm/11.4.0/*` matching the lock digest, and clean locked startup proof including `mise run gate:checks` (reaching base Clippy errors in `pg_verify_search.rs:820,1963`), UI (`mise run ui:check`, reaching base `boundaries.test.ts:441`), Rocky 9 bundle build, and release/docs callers (including `protoc` alone).
+- **Closed findings:**
+  - **F1 (closed):** Added clean locked `2026.12.15` `mise run gate:checks` startup proof and base reproduction of the two `pg_verify_search.rs` Clippy errors in [TASK-001](tasks/TASK-001-locked-startup.md); lockfile hashes remained unchanged.
+  - **CI Rocky PATH repair (PASS, `gpt-6.3-astra` high):** PR #253 run `51507344942` job `159180378161` (`rocky bundle (amd64)`) installed all five mise tools cleanly and then failed before `scripts/build.sh bundle` started (`exec: "sh": executable file not found in $PATH`) because `rockylinux:9` omits `PATH` from `Config.Env`. Seeding system directories into `GITHUB_PATH` at the end of `Install Rocky build packages` in `.github/workflows/lints-test.yml` and `.github/workflows/release.yml` passed independent review (`PASS`, verified against `actions/runner` v2.339.1 prepend ordering); hosted Rocky bundle start confirmation follows on the updated PR run.

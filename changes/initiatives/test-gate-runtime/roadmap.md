@@ -4,7 +4,7 @@ Status: finalized
 
 **[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification.
 
-**[CI recovery](../../active/ci-recovery/design/notes.md) is the next change.** Its design is exploring. PR 2 restores [locked startup](../../active/ci-recovery/design/notes.md#locked-startup) from the merged baseline. Subsequent recovery PRs use the same packet until normal PR and nightly verification are trustworthy.
+**[CI recovery](../../active/ci-recovery/design/notes.md) is the next change.** The [recovery specification](../../active/ci-recovery/spec.md) retains five requirements. The [revised tasks](../../active/ci-recovery/tasks/) are proposed. The first repair restores [locked startup](../../active/ci-recovery/design/notes.md#locked-startup) from the merged baseline. Subsequent recovery PRs use the same packet until normal PR and nightly verification are trustworthy.
 
 ## How to use this roadmap
 

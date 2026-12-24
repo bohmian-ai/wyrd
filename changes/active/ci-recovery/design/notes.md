@@ -1,111 +1,135 @@
 # Recover trustworthy CI on the current codebase
 
-Status: exploring
+Status: finalized
+
+This is the recovery stage of the [initiative roadmap](../../../initiatives/test-gate-runtime/roadmap.md).
+The outcome is a working CI baseline with trustworthy coverage and timings.
+Performance qualification follows in later stages.
 
 ## Outcome
 
-A contributor can submit a change and see which checks ran on its revision,
-what failed and how much time and runner capacity they used. A maintainer
-can verify that the full suite covers its intended cases and that nightly
-runs the additional checks. This is one [recovery change](../../../initiatives/test-gate-runtime/roadmap.md#1-recovery)
-with one spec and multiple independently reviewed PRs.
+A contributor can see which checks ran on a revision, where a failure
+occurred and what consumed the time. A maintainer can confirm that normal
+PR verification and nightly exercise the required behavior on current
+`main`. [Recovery](../../../initiatives/test-gate-runtime/roadmap.md#1-recovery)
+is one change across several PRs. Preserve [revision 2](../../../initiatives/test-gate-runtime/requirements.md)
+and establish coverage before reducing work.
 
-## From startup to verified coverage
-
-Use the [workflow ownership table](../../../initiatives/test-gate-runtime/design.md#workflow-ownership)
-to reconcile all eight workflows with current `main`. Follow each event
-through checkout, installation and its actual commands to packages, targets,
-features, services and results. Preserve the existing trigger, credential
-and publication boundaries. Verify the commands against their owners even
-when the latest run stopped before reaching them.
-
-Collect [time and cost evidence](../../../initiatives/test-gate-runtime/design.md#restore-ci-against-the-current-codebase)
-from the first working runs. Keep broad verification in place. Compare
-collected and executed cases with independent lane and journey expectations
-under [revision 2](../../../initiatives/test-gate-runtime/requirements.md#scope-and-elapsed-time).
-In particular, restore ordinary Oracle discovery with `test-support` while
-retaining the ignored and standalone paths. Missing prerequisites or empty
-required selections must fail visibly.
-
-Once normal PR CI passes, obtain maintainer authorization to restore nightly.
-Confirm the full shards and isolated Postgres checks on the tested revision.
-Record the [recovery exit evidence](../../../initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy)
-on the roadmap. Keep the approved runtime qualification and later selection,
-compilation, execution and Merge Queue work on the initiative roadmap.
+Start from current `main` with the [delivery baseline](https://github.com/bohmian-ai/wyrd/pull/251) merged.
+Keep branch protection, runner capacity and broad verification in place.
+Improved selection, build reuse, test reduction, runtime qualification and
+Merge Queue belong to later stages. No product rollout or release is needed.
 
 ## Locked startup
 
-A clean checkout reaches its assigned command through shared Rust, UI and Rocky
-bundle setup with locked installation and checksum verification enabled.
-This establishes the fresh install obligation in [REQ-13](../../../initiatives/test-gate-runtime/requirements.md#monorepo-and-ci-workflow).
+The first useful result is a clean checkout reaching its assigned command
+with `MISE_LOCKED=true` and checksum verification intact. On [main at `2ac4f085e`](https://github.com/bohmian-ai/wyrd/actions/runs/51460394497),
+[CMake](../../../../mise.lock#L38) lacks checksums on all three configured
+platforms. The [pnpm graph](../../../../mise.lock#L74) at
+`.mise/locks/npm-pnpm/11.4.0` is missing from that commit. UI needs the graph.
+The [Rust family job](https://github.com/bohmian-ai/wyrd/actions/runs/51460394497/job/159024224694)
+and [Rocky bundle](https://github.com/bohmian-ai/wyrd/actions/runs/51460394497/job/159024224721)
+failed on both inputs. The [UI job](https://github.com/bohmian-ai/wyrd/actions/runs/51460394497/job/159024224525)
+failed on pnpm. These results establish the startup failure only.
 
-At `a02f50470`, [CMake](../../../../mise.lock#L38) has download URLs without
-checksums for all three supported platforms. The [pnpm entry](../../../../mise.lock#L74)
-references `.mise/locks/npm-pnpm/11.4.0`, absent from the commit. Repairing
-CMake alone leaves all three paths without pnpm. Repairing pnpm alone leaves
-the full and bundle installs without CMake verification.
+Keep the [configured tool versions and platforms](../../../../mise.toml#L19).
+Pin one compatible mise release for lock generation, detection and installs.
+Share only the [mise setup step](../../../../.github/actions/setup-rust-ci/action.yml#L72).
+Keep tool selection and cache policy with each caller, and disk, swap and
+Rust cache setup with the Rust action.
 
-### Installation flow
+In [PR and push detection](../../../../.github/workflows/lints-test.yml#L20),
+bootstrap mise without installing project tools. Run its
+[offline lock check](https://mise.jdx.dev/dev-tools/mise-lock.html#checking-the-lockfile)
+before dispatching builds. Land the pin, regenerated lock, referenced files
+and check together so detection and installation agree on a fresh checkout.
+CI never rewrites the lock. No separate parser or job is needed.
 
-1. Keep the [tool versions and platforms](../../../../mise.toml#L19). Use one
-   pinned mise release to regenerate the affected lock entries and pnpm
-   dependency files. Review and land the generated files together so a fresh
-   checkout contains the graph matching the recorded digest.
-2. In [PR and push detection](../../../../.github/workflows/lints-test.yml#L20),
-   bootstrap only mise and use its [offline lock check](https://mise.jdx.dev/dev-tools/mise-lock.html#checking-the-lockfile)
-   before dispatching builds. A missing checksum or missing or altered pnpm
-   graph must fail detection with the affected input identified. Keep the
-   selector responsible for job selection. Avoid a second lock parser or job.
-3. Use the same [mise version input](https://github.com/jdx/mise-action/blob/v5/action.yml)
-   for detection and installs. Share only the mise step across callers.
-   The full Rust action also manages disk, swap and Rust caches, which the UI
-   and Rocky jobs do not need. Preserve each caller’s tool selection, cache
-   policy and `MISE_LOCKED=true`. Never repair the lock during CI.
+Select the exact pin by proving that a missing checksum and a missing or
+modified pnpm graph each stop detection with the offending input identified.
+Verify downloads on the supported platforms with empty tool and download
+caches. The lock and referenced files must remain unchanged.
 
-### Startup proof
+| Installation | Required observation |
+|---|---|
+| [Shared Rust](../../../../.github/actions/setup-rust-ci/action.yml#L72) | All configured tools install and a selected mise lane starts. |
+| [UI](../../../../.github/workflows/lints-test.yml#L292) | Node and pnpm install and `mise run ui:check` starts. |
+| [Rocky Linux 9](../../../../.github/workflows/lints-test.yml#L353) | Rust, protoc, CMake, Node and pnpm install and the bundle build starts in the container. |
 
-Use clean checkouts with empty tool data and download caches. Confirm each
-install verifies its inputs, leaves the lock and dependency files unchanged
-and reaches the existing command.
+Check distinct release and docs install paths, including protoc alone,
+without publishing or deploying. Reuse equivalent shared setup evidence.
 
-| Path | Tools | Observable result |
-|---|---|---|
-| [Shared Rust](../../../../.github/actions/setup-rust-ci/action.yml#L72) | All configured tools | A [selected lane](../../../../.github/workflows/lints-test.yml#L130) starts through mise. |
-| [UI](../../../../.github/workflows/lints-test.yml#L292) | Node and pnpm | `mise run ui:check` starts. |
-| [Rocky Linux 9](../../../../.github/workflows/lints-test.yml#L339) | Rust, protoc, CMake, Node and pnpm | The existing bundle build starts in the container. |
+Run the full selected workflow. The [temporary recovery policy](../../../initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy)
+allows only demonstrated downstream failures outside the repair. For example,
+a started lane may reference a package already absent on the base. Link the
+base command, workspace and failure in the PR. An install failure, wrong
+version, missing startup proof, regression or unexplained failure blocks
+the repair. Confirm startup on `main` before relying on downstream results.
 
-Check [release](../../../../.github/workflows/release.yml) and
-[docs](../../../../.github/workflows/publish-docs.yml#L54) at installation only,
-including the protoc-only selection. Reuse equivalent shared setup evidence
-across other workflows. No publishing, deployment or live credentials.
-Verify detection rejects each missing input before workers start. A passing
-static check alone cannot prove a downloaded artifact matches the lock.
+## Reconcile the eight workflows
 
-The installed mise `2026.9.14` does not list `lock --check`. Choose the exact
-pin during implementation by proving both rejection and clean installation
-on the supported platforms. Keep the existing verification policy intact.
+Follow the [event ownership table](../../../initiatives/test-gate-runtime/design.md#workflow-ownership)
+from each trigger through checkout to the actual result. GitHub Actions owns
+events and runners. The [selector](../../../../.github/scripts/select-ci.py)
+chooses work. [mise](../../../../mise.toml) owns how verification runs.
+Check package names, targets, features, services and artifacts against the
+tested revision, including commands an earlier setup failure hid.
 
-## Delivery
+- **PR and push.** Check existing routes with [`check:ci-selection`](../../../../mise.toml#L1562)
+  and compare real jobs with expected lanes, SDK platforms and image journeys.
+  The [aggregator](../../../../.github/scripts/verify-required-jobs.sh) accepts
+  skipped jobs. A green summary alone cannot establish coverage.
+- **Storage and KMS.** Keep live cloud checks on trusted pushes to `main`.
+  Preserve local pre-merge checks and keep credentials out of PRs.
+- **Release and docs.** Correct [the testing guide](../../../../TESTING.md#what-ci-selects)
+  to match [release builds](../../../../.github/workflows/release.yml). Pushes
+  to `main` build all deliverables. Publishing requires the release event,
+  approval and matching [artifacts](../../../../architecture/operations/deployment-and-release.md#release-evidence).
+  Check docs inputs against the Pages filters and preserve deployment permissions.
+- **Performance and diagnosis.** Preserve weekly and manual qualification.
+  Retire [ci-debug](../../../../.github/workflows/ci-debug.yml), its mise task
+  and recorder together once normal CI proves those builds and no caller remains.
+- **Nightly.** Use the same [full gate plan](../../../../.github/scripts/select-ci.py#L232)
+  as full PRs, plus the isolated Postgres checks below.
 
-PR 1 lands these notes with the delivery baseline. After approval of the
-recovery spec, plan the recovery tasks together. Start implementation from
-the merged baseline. PR 2 restores locked startup. Its lock, generated
-dependency files, pinned installer and detection check land together so
-detection never rejects every build against an incomplete lock.
+Record the event, tested SHA and observed result. Report independent workflow
+failures to their owners. Leave unobserved paths explicitly unverified.
 
-Apply the [temporary CI recovery policy](../../../initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy).
-Run the full selected workflow. Merge once the startup proof above passes,
-independent review and repository approvals are complete, and any remaining
-red result is accounted for under that policy. Confirm startup on `main`
-before relying on downstream verification.
+## Prove coverage and measure cost
 
-For example, a lane may start and request a retired package. If the base
-already selects that package and its workspace lacks it, link both facts
-and the failing command in the PR. Route the defect to workflow reconciliation.
-An install failure, a tool version mismatch, a required command that never
-starts or an unexplained new failure blocks this repair.
+Derive expected cases from [lane ownership](../../../../TESTING.md#which-lane-do-i-run),
+required journeys and prior case identities independently of the selector.
+Compare collection and execution by package, target, case, surface and
+environment. Empty required selections and missing required databases,
+services or in-repository fixtures must fail the owning lane.
 
-Keep the packet open after PR 2. Continue with workflow reconciliation,
-coverage and reporting under the same approved spec. Use the merged outputs
-for dependent tasks and verify recovery once across the integrated result.
-No product rollout or release is needed.
+The [Oracle integration target](../../../../crates/vala/bifrost-oracle/Cargo.toml#L17)
+requires `test-support`. Enable it when the [Vala family](../../../../scripts/run-family-tests.sh)
+selects Oracle. The [audit](../../../initiatives/test-gate-runtime/research/bifrost.md#establish-what-runs-first)
+found 57 ordinary declarations missing from the gate. Verify their identities
+or reviewed replacements at execution. Ordinary cases run in the family and
+ignored cases in the [Bifrost gate](../../../../mise.toml#L582), each once per
+intended environment. Preserve both groups in standalone Bifrost verification.
+
+From the first recovered runs, use existing job timestamps and summaries.
+Separate queue time, checkout, tool and service setup, cache outcomes,
+compilation and linking, tests, cleanup and reporting. Include skips, retries
+and failures. Measure elapsed time from workflow creation to the last required
+finish. Sum occupied runner time across jobs and attempts for runner-minutes.
+Report scoped PRs, full PRs and nightly separately. Leave unavailable timings
+unknown. Keep existing resource limits.
+
+## Recommission nightly and close recovery
+
+GitHub reported [nightly](../../../../.github/workflows/nightly.yml) manually
+disabled at design review. After normal PR CI passes, confirm its state and
+obtain maintainer authorization before re-enabling it. Verify an actual run
+on the identified `main` revision covers all gate shards plus Postgres
+contract, concurrency and inventory checks. A failed, cancelled or incomplete
+run leaves recovery open.
+
+Link the green normal PR and complete green nightly runs, coverage comparison
+and timing evidence in the [roadmap](../../../initiatives/test-gate-runtime/roadmap.md#1-recovery).
+Confirm the integrated repairs on `main`. The temporary exception ends here.
+The later [performance targets](../../../initiatives/test-gate-runtime/requirements.md#scope-and-elapsed-time)
+remain separate from this recovery decision.

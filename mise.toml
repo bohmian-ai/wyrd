@@ -1567,9 +1567,10 @@ run = "bash scripts/checks/storage-drift.sh"
 
 [tasks."check:ci-selection"]
 hide = true
-description = "Self-tests for pull-request lane selection, required-job aggregation, lane and run timing reports, and case evidence"
+description = "Self-tests for pull-request lane selection, the family runner's package and feature selection, required-job aggregation, lane and run timing reports, and case evidence"
 run = """
 bash .github/scripts/tests/test-detect-changes.sh
+bash scripts/test-family-runner.sh
 bash .github/scripts/tests/test-verify-required-jobs.sh
 python3 .github/scripts/tests/test_ci_report.py
 uv run --no-project --with pytest==8.4.2 python .github/scripts/tests/test_ci_cases.py

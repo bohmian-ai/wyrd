@@ -39,6 +39,30 @@ This review covered planning only. No CI execution or implementation was assesse
   - **F4 (closed):** Rejected malformed/falsy non-list `steps` and boolean IDs/attempts with `ValueError`.
   - **F5 (closed):** Kept omitted/null job names empty internally so distinct unnamed jobs with identical timestamps are never collapsed while named rerun deduplication stays intact.
 
+## TASK-003 — Restore ordinary Oracle integration coverage
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-003-oracle-coverage` (base `origin/main` `dc99bf229a6952bd959072d6c7dd22d461656811`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 2: F1–F2 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, CI verification, and merge approval (separate from local PASS)
+- **Verified scope:** `scripts/run-family-tests.sh` enables `--features bifrost-oracle/test-support` only when `bifrost-oracle` is selected in `vala`, 10-case `scripts/test-family-runner.sh` wired into `mise run check:ci-selection` (109 total checks passing), `TESTING.md` updated, `mise run test:postgres:inventory` passing, and all 88 `bifrost-oracle` integration cases reconciled by exact identity (57 ordinary passed in `test:vala`, 31 ignored passed in `test:bifrost:gate`, all 88 passed in `test:bifrost:integration:oracle`).
+- **Closed findings:**
+  - **F1 (closed):** Added scoped `wyrd`, `skald`, and `shared` test cases with `bifrost-oracle` present in `WYRD_TEST_PACKAGES` to reject feature/package leakage.
+  - **F2 (closed):** Recorded one argv entry per line in `scripts/test-family-runner.sh` and asserted adjacent `-p`/package and `--features`/value boundaries.
+
+## TASK-004 — Fail selected SQL tests when Postgres is unavailable
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-004-database-prerequisites` (base `origin/main` `dc99bf229a6952bd959072d6c7dd22d461656811`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 2: F1–F3 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, CI verification, and merge approval (separate from local PASS)
+- **Verified scope:** Removed 40 early returns and 6 redundant URL helpers across `wyrd-sql` and `vala-sql` tests (reusing `ResolvedDsns::from_env()` and `PgFixture::start` / `UnmigratedDatabase::create`), moved the 3 live pool tests into `mod pg_tests` (recording the 4 identity changes for `TASK-009`), proved 283/283 `pg_` cases fail with DB env unset, 43/43 fail with `WYRD_DATABASE_URL` unset, 110/110 credential-free unit tests pass, zero credential disclosure on malformed/non-UTF-8 DSNs, and 289+7+104+3 live SQL cases pass under `mise run test:sql` alongside `fmt:check`, Clippy `--all-targets -D warnings`, and `check:tenant-isolation`.
+- **Closed findings:**
+  - **F1 (closed):** Switched `crates/wyrd/wyrd-sql/src/tenant_conn.rs` test DSN read to `ResolvedDsns::from_env()` so non-UTF-8 DSNs cannot disclose credentials.
+  - **F2 (closed):** Added rustdoc and `# Panics` to all modified migration/sibling/pool/tenant-conn tests and the new `tests` module in `postgres.rs`.
+  - **F3 (closed):** Corrected the execution record split to 39 `PgFixture::start` + 1 `UnmigratedDatabase::create` and documented the `tenant_conn.rs` fix.
+  - **CI governance repair (PASS, `gpt-6.3-astra` high):** Extracted migration login helpers into `crates/wyrd/wyrd-sql/tests/integration/logins.rs` to keep `pg_migration.rs` at 2,634 lines (`<= 2,643` base); `lint:workspace:governance` passed across all 15 changed `.rs` files with all 403 `test:sql` identities and rustdoc intact.
+
 ## TASK-010 — Make collected cases and outcomes visible before recovery sign-off
 
 - **Candidate:** Working tree on `task/ci-recovery/TASK-010-case-evidence` (base `origin/main` `fdeb11ce41`)

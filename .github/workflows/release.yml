@@ -106,7 +106,7 @@ jobs:
       - run: pip install "twine>=6.1.0" "packaging>=24.2"
 
       # protoc at the version mise.toml pins.
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: protoc
           cache: true
@@ -222,7 +222,7 @@ jobs:
       - run: pip install "twine>=6.1.0" "packaging>=24.2"
 
       # protoc at the version mise.toml pins.
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: protoc
           cache: true
@@ -387,7 +387,7 @@ jobs:
           cache-dependency-path: sdks/wyrd-sdk-ts/pnpm-lock.yaml
 
       # protoc at the version mise.toml pins.
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: protoc
           cache: true
@@ -457,7 +457,7 @@ jobs:
           retention-days: 1
 
   # Every runner packs the same root facade; the x64 Linux one is published
-  # after the four platform addons it optionally depends on.
+  # after the three platform addons it optionally depends on.
   publish-npm:
     name: publish typescript
     if: *publish-if
@@ -544,6 +544,10 @@ jobs:
           dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make perl perl-Digest-SHA \
             git tar gzip xz pkgconf-pkg-config openssl-devel libcurl-devel libatomic
           dnf clean all
+          # This image declares no PATH, so once setup-mise extends GITHUB_PATH the
+          # runner starts later steps with only those entries. Added first, the
+          # system directories stay behind mise's tools.
+          echo "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> "$GITHUB_PATH"
 
       - name: Install Ubuntu build packages
         if: runner.os == 'Linux' && !matrix.container
@@ -551,7 +555,7 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: rust protoc cmake node npm:pnpm
           cache: true
@@ -796,7 +800,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install: true
           cache: true
@@ -857,7 +861,7 @@ jobs:
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev pkg-config
 
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install: true
           cache: true

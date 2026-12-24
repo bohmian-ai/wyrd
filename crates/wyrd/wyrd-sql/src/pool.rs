@@ -253,59 +253,7 @@ fn parse_bool(value: Option<String>) -> Option<bool> {
 mod tests {
     use std::time::Duration;
 
-    use sqlx::postgres::PgPoolOptions;
-
-    use super::{PoolConfig, VALIDATE_IDLE_AFTER, connect_pool};
-    use crate::dsn::APP_DSN_ENV;
-
-    /// A connection killed while idle past the threshold is replaced, not
-    /// handed out.
-    ///
-    /// The single pooled backend is terminated from a second pool, then left
-    /// idle beyond [`VALIDATE_IDLE_AFTER`]. The next acquire must ping it,
-    /// discard it, and answer from a fresh backend; without the idle-gated
-    /// validation the query would fail on the dead socket. Skipped when no
-    /// Postgres DSN is configured.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a pool cannot connect, a query fails, or the acquire
-    /// returns the terminated backend.
-    #[tokio::test(flavor = "current_thread")]
-    async fn idle_dead_connection_is_replaced_before_acquire() {
-        let Ok(url) = std::env::var(APP_DSN_ENV) else {
-            return;
-        };
-        let config = PoolConfig {
-            max_connections: 1,
-            min_connections: 0,
-            ..PoolConfig::app_defaults()
-        };
-        let pool = connect_pool(&url, config).await.expect("validated pool");
-        let backend_pid = "SELECT pg_backend_pid()";
-        let victim: i32 = sqlx::query_scalar(backend_pid)
-            .fetch_one(&pool)
-            .await
-            .expect("first backend");
-        let killer = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .expect("killer pool");
-        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
-            .bind(victim)
-            .fetch_one(&killer)
-            .await
-            .expect("terminate backend");
-        assert!(terminated, "the pooled backend is terminated");
-        // Elapses the idle threshold the validation keys on; not a synchronization wait.
-        tokio::time::sleep(VALIDATE_IDLE_AFTER + Duration::from_millis(200)).await;
-        let replacement: i32 = sqlx::query_scalar(backend_pid)
-            .fetch_one(&pool)
-            .await
-            .expect("an idle dead connection is replaced before acquire");
-        assert_ne!(replacement, victim);
-    }
+    use super::PoolConfig;
 
     #[test]
     fn pool_defaults_match_locked_values() {
@@ -490,5 +438,64 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .and_then(|(_, value)| value.map(str::to_owned))
         })
+    }
+}
+
+/// Postgres-backed pool tests, skipped by the fast lanes.
+#[cfg(test)]
+mod pg_tests {
+    use std::time::Duration;
+
+    use secrecy::ExposeSecret;
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::{PoolConfig, VALIDATE_IDLE_AFTER, connect_pool};
+    use crate::dsn::ResolvedDsns;
+
+    /// A connection killed while idle past the threshold is replaced, not
+    /// handed out.
+    ///
+    /// The single pooled backend is terminated from a second pool, then left
+    /// idle beyond [`VALIDATE_IDLE_AFTER`]. The next acquire must ping it,
+    /// discard it, and answer from a fresh backend; without the idle-gated
+    /// validation the query would fail on the dead socket.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the database DSNs are unset or malformed, a pool cannot
+    /// connect, a query fails, or the acquire returns the terminated backend.
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_dead_connection_is_replaced_before_acquire() {
+        let dsns = ResolvedDsns::from_env().expect("pg_tests require configured database DSNs");
+        let url = dsns.app.expose_secret();
+        let config = PoolConfig {
+            max_connections: 1,
+            min_connections: 0,
+            ..PoolConfig::app_defaults()
+        };
+        let pool = connect_pool(url, config).await.expect("validated pool");
+        let backend_pid = "SELECT pg_backend_pid()";
+        let victim: i32 = sqlx::query_scalar(backend_pid)
+            .fetch_one(&pool)
+            .await
+            .expect("first backend");
+        let killer = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(url)
+            .await
+            .expect("killer pool");
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(victim)
+            .fetch_one(&killer)
+            .await
+            .expect("terminate backend");
+        assert!(terminated, "the pooled backend is terminated");
+        // Elapses the idle threshold the validation keys on; not a synchronization wait.
+        tokio::time::sleep(VALIDATE_IDLE_AFTER + Duration::from_millis(200)).await;
+        let replacement: i32 = sqlx::query_scalar(backend_pid)
+            .fetch_one(&pool)
+            .await
+            .expect("an idle dead connection is replaced before acquire");
+        assert_ne!(replacement, victim);
     }
 }

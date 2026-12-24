@@ -39,10 +39,7 @@ GLOBAL = re.compile(
     r"^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|mise\.toml|\.github/)"
 )
 # Paths that select no verification of their own.
-UNVERIFIED = re.compile(
-    r"^(changes/|architecture/|[^/]+\.md$"
-    r"|\.agents/skills/wyrd-[a-z-]+/(SKILL\.md|agents/openai\.yaml|references/[^/]+\.md)$)"
-)
+UNVERIFIED = re.compile(r"^(changes/|architecture/|\.agents/skills/wyrd-advise/references/|[^/]+\.md$)")
 # The docs diagram test reads the wyrd-spec contract bundle, and the error
 # reference is generated from every `#[wyrd_error]` under crate and SDK `src/`
 # trees (docs/scripts/generate_api_docs.py), so those sources are docs inputs
@@ -108,6 +105,9 @@ BIFROST_ONLY = re.compile(
     r"|sdks/wyrd-sdk-python/(python/wyrd/bifrost/|tests/typecheck/bifrost_contracts\.py|tests/integration/(bifrost/|test_query_bifrost\.py))"
     r"|sdks/wyrd-sdk-ts/wyrd/(tests/unit/bifrost-query\.test\.ts|tests/integration/query-bifrost\.test\.ts))"
 )
+# The Bifrost paths whose generated contracts, wyrd-spec tests, or SDK static
+# checks verify:bifrost does not run. They take the ordinary selection as well.
+BIFROST_CONTRACT = re.compile(r"^(crates/wyrd-spec/|sdks/)")
 # Trees whose every file must be owned by a workspace package.
 PACKAGE_TREES = re.compile(
     r"^(crates/|sdks/[^/]+/(src|native|native-testing)/|examples/)"
@@ -248,9 +248,7 @@ def ci_jobs(sel, outputs, root):
     if outputs.get("bifrost_only"):
         return plan_jobs([("verify:bifrost", "bifrost", ["verify:bifrost"])])
     lanes = list(sel.lanes)
-    # UI inputs have a dedicated type and component job. Browser journeys
-    # build the embedded server, but no Rust sources changed in a UI-only diff.
-    if lanes and not outputs.get("ui_only"):
+    if lanes:
         lanes = ["check", "check:deps", *lanes]
     if sel.flags.get("identity"):
         lanes.append("test:identity:journey")
@@ -363,7 +361,7 @@ class Selection:
             self.notes.append(f"full gate: {reason}")
 
 
-def select(paths, root):
+def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
     """Classify paths and return (selection, outputs)."""
     sel = Selection()
     outputs = {"changed_packages": "", "rust_packages": ""}
@@ -374,11 +372,9 @@ def select(paths, root):
         if GLOBAL.match(path):
             sel.full_gate(f"global input {path}")
     bifrost = [p for p in paths if BIFROST_ONLY.match(p)]
-    bifrost_only = bool(bifrost) and len(bifrost) == len(paths)
-    # A task's review notes do not turn a UI edit into a Rust change.
-    outputs["ui_only"] = not bifrost and all(
-        UI.match(path) or UNVERIFIED.match(path) for path in paths
-    )
+    bifrost_gate = bool(bifrost) and len(bifrost) == len(paths)
+    contracts = [p for p in bifrost if BIFROST_CONTRACT.match(p)]
+    bifrost_only = bifrost_gate and not contracts
 
     try:
         workspace = Workspace(read_metadata(root))
@@ -508,6 +504,9 @@ def select(paths, root):
         sel.lane("ts:napi:check", why)
         sel.lane("ts:test:integration", why)
         sel.flag("identity", why)
+    if typescript:
+        sel.lane("ts:format:check", why)
+        sel.lane("ts:lints", why)
     if hits := sorted(shipped & CODEGEN_PACKAGES) or typescript:
         sel.lane("codegen:check", f"generated contracts derive from {hits[0]}")
     if "wyrd-spec" in shipped:
@@ -519,7 +518,10 @@ def select(paths, root):
         sel.flag("package_server", "wyrd-cli owns server bundle verification")
         sel.flag("package_server_debian", "wyrd-cli owns server bundle verification")
         sel.flag("package_server_rocky", "wyrd-cli owns server bundle verification")
-    if hits := sorted(affected.keys() & BIFROST_JOURNEY):
+    if bifrost_gate:
+        # Its journeys include every test:bifrost:gate test.
+        sel.lane("verify:bifrost", f"Bifrost contract input {contracts[0]}")
+    elif hits := sorted(affected.keys() & BIFROST_JOURNEY):
         sel.lane("test:bifrost:gate", f"Bifrost journeys exercise {hits[0]}")
     if hits := sorted(affected.keys() & GATEWAY_JOURNEY):
         sel.lane("test:gateway:gate", f"gateway journeys exercise {hits[0]}")
@@ -551,8 +553,7 @@ def write_outputs(result):
     with open(
         os.environ.get("GITHUB_OUTPUT", "/dev/stdout"), "a", encoding="utf-8"
     ) as out:
-        for name, value in result.items():
-            out.write(f"{name}={value}\n")
+        out.writelines(f"{name}={value}\n" for name, value in result.items())
 
 
 def main():
@@ -565,9 +566,8 @@ def main():
     if sys.argv[1] == "--gate":
         write_outputs({"ci_jobs": json.dumps(gate_jobs(root), separators=(",", ":"))})
         return
-    paths = [
-        line.strip() for line in open(sys.argv[1], encoding="utf-8") if line.strip()
-    ]
+    with open(sys.argv[1], encoding="utf-8") as changed_files:
+        paths = [line.strip() for line in changed_files if line.strip()]
     sel, outputs = select(paths, root)
 
     full_gate = bool(sel.full_gate_reason)

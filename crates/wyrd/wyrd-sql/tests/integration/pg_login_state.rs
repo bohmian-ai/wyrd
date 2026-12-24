@@ -7,8 +7,8 @@ mod pg_tests {
     //! tenant's connection against the first tenant's row, and prove the one
     //! cross-tenant lookup the callback uses names only the owning tenant.
     //!
-    //! Skipped automatically when the database environment is unset so the
-    //! default suite stays credential-free.
+    //! `pg_` placement keeps these cases out of the credential-free lanes;
+    //! without a database they fail at fixture start rather than pass.
 
     use std::time::Duration;
 
@@ -19,11 +19,6 @@ mod pg_tests {
     use wyrd_spec::auth::{LoginInitiation, Sha256Hex};
     use wyrd_sql::queries::auth::{LoginState, consume_login_state, insert_login_state};
     use wyrd_sql::row_types::auth::HumanConnectionBinding;
-
-    /// Skip when no database is configured, matching the sibling suites.
-    fn database_url() -> Option<String> {
-        std::env::var("WYRD_DATABASE_URL").ok()
-    }
 
     /// A browser login state bound to the login-transaction digest `flow`, so
     /// each login is distinguishable.
@@ -122,13 +117,10 @@ mod pg_tests {
     /// `wyrd-ui` authorization-code profile is never consumed.
     ///
     /// # Panics
-    /// Panics when any cross-tenant transition takes effect, a valid one
-    /// fails or repeats, or the retired row is consumed.
+    /// Panics when the fixture cannot start, any cross-tenant transition takes
+    /// effect, a valid one fails or repeats, or the retired row is consumed.
     #[tokio::test]
     async fn login_state_transitions_are_confined_to_the_owning_tenant() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let tenant_a = fixture.data_tenant_id();
         let tenant_b = fixture
@@ -191,12 +183,9 @@ mod pg_tests {
     /// name none.
     ///
     /// # Panics
-    /// Panics when any lookup answers differently.
+    /// Panics when the fixture cannot start, or any lookup answers differently.
     #[tokio::test]
     async fn login_state_tenant_names_only_the_owner_of_a_pending_state() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let postgres = fixture.wyrd_postgres();
         let tenant_a = fixture.data_tenant_id();

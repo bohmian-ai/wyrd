@@ -42,7 +42,8 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/setup-rust-ci
+      - id: rust
+        uses: ./.github/actions/setup-rust-ci
         with:
           docker-images: "false"
           cache-key: ${{ matrix.job.cache }}
@@ -65,15 +66,19 @@ jobs:
       - name: Add wasm target
         run: rustup target add wasm32-unknown-unknown
 
-      - name: Run ${{ matrix.job.lanes }}
+      - name: Run lanes
         env:
           CI_LANES: ${{ matrix.job.lanes }}
-        run: |
-          for lane in $CI_LANES; do
-            echo "::group::mise run $lane"
-            mise run "$lane"
-            echo "::endgroup::"
-          done
+          CI_JOB_NAME: nightly ${{ matrix.job.name }}
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_RUST_CACHE_HIT: ${{ steps.rust.outputs.cache-hit }}
+        run: python3 .github/scripts/ci_report.py lanes $CI_LANES
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
       - name: Print Rust SDK journey log
         if: always() && hashFiles('.dev/ci-logs/rust-sdk-journeys.log') != ''
@@ -95,15 +100,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: ./.github/actions/setup-rust-ci
+      - id: rust
+        uses: ./.github/actions/setup-rust-ci
         with:
           docker-images: "false"
 
-      - name: Run isolated Postgres contract checks
-        run: mise run test:postgres:contract
-
-      - name: Run isolated Postgres concurrency checks
-        run: mise run test:postgres:concurrency
-
-      - name: Run isolated Postgres inventory checks
-        run: mise run test:postgres:inventory
+      - name: Run isolated Postgres checks
+        env:
+          CI_JOB_NAME: isolated Postgres checks
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_RUST_CACHE_HIT: ${{ steps.rust.outputs.cache-hit }}
+        run: >-
+          python3 .github/scripts/ci_report.py lanes
+          test:postgres:contract test:postgres:concurrency test:postgres:inventory

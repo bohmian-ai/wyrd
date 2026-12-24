@@ -28,7 +28,7 @@ expect() {
     case "$token" in
       *~*) name="${token%%~*}"; value="${token#*~}" ;;
       *!*) name="${token%%!*}"; value="${token#*!}" ;;
-      *) grep -Fqx -- "$token" "$outputs" || { echo "missing $token in: $(tr '\n' ' ' < "$outputs")"; return; }; continue ;;
+      *) grep -qx -- "$token" "$outputs" || { echo "missing $token in: $(tr '\n' ' ' < "$outputs")"; return; }; continue ;;
     esac
     got=" $(grep -m1 "^$name=" "$outputs" | cut -d= -f2-) "
     if [[ "$token" == *~* && "$got" != *" $value "* ]]; then
@@ -153,6 +153,26 @@ check_selection "Bifrost-only runs the capability gate" \
 check_selection "Bifrost cross-crate change stays Bifrost-only" "bifrost_only=true full_gate=false" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/wyrd/wyrd-server-bifrost/src/oracle/peer_service.rs"
+check_selection "Bifrost error catalog adds codegen and the wire contract's tests to the Bifrost gate" \
+  "bifrost_only=false full_gate=false rust_packages~wyrd-spec ci_lanes~verify:bifrost ci_lanes!test:bifrost:gate ci_lanes~codegen:check ci_lanes~test:wyrd" \
+  "crates/wyrd-spec/src/vala/error.rs"
+check_selection "Python Bifrost stubs and typing fixtures add the Python checks to the Bifrost gate" \
+  "bifrost_only=false full_gate=false python=true ci_lanes~verify:bifrost ci_lanes~codegen:check ci_lanes~py:test:integration" \
+  "sdks/wyrd-sdk-python/python/wyrd/bifrost/__init__.pyi" \
+  "sdks/wyrd-sdk-python/tests/typecheck/bifrost_contracts.py"
+check_selection "TypeScript Bifrost tests add the TypeScript checks to the Bifrost gate" \
+  "bifrost_only=false full_gate=false typescript=true ci_lanes~verify:bifrost ci_lanes~codegen:check ci_lanes~ts:format:check ci_lanes~ts:lints ci_lanes~ts:test:integration" \
+  "sdks/wyrd-sdk-ts/wyrd/tests/unit/bifrost-query.test.ts"
+check_selection "a Bifrost SDK change beside Bifrost Rust keeps the Bifrost gate" \
+  "bifrost_only=false full_gate=false python=true ci_lanes~verify:bifrost" \
+  "crates/vala/bifrost-forge/src/forge/worker.rs" \
+  "sdks/wyrd-sdk-python/python/wyrd/bifrost/__init__.pyi"
+for contract in crates/wyrd-spec/src/vala/error.rs \
+  sdks/wyrd-sdk-python/python/wyrd/bifrost/__init__.pyi \
+  sdks/wyrd-sdk-ts/wyrd/tests/unit/bifrost-query.test.ts; do
+  check_selection "mixed $contract and unrelated Rust takes the full gate" \
+    "bifrost_only=false full_gate=true ci_lanes=" "$contract" "crates/wyrd/wyrd/src/lib.rs"
+done
 check_selection "mixed Bifrost and Rust takes the full gate" "bifrost_only=false full_gate=true rust_packages= ci_lanes=" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/skald/skald-agent/src/lib.rs"
@@ -163,12 +183,6 @@ check_selection "unclassified path takes the full gate" "full_gate=true" \
 check_selection "planning-only change selects nothing" \
   "any=true full_gate=false ci_lanes= rust_client=false python=false typescript=false docs=false" \
   "changes/active/example/spec.md" "README.md"
-check_selection "skill instructions and metadata alone need no product jobs" \
-  "full_gate=false ci_jobs=[] ui=false package_server=false typescript=false python=false" \
-  ".agents/skills/wyrd-implement/SKILL.md" ".agents/skills/wyrd-ui/agents/openai.yaml" \
-  ".agents/skills/wyrd-ui/references/wyrd-testing-verification.md"
-check_selection "unknown skill tooling still takes the full gate" \
-  "full_gate=true" ".agents/skills/wyrd-implement/scripts/run.py"
 check_selection "docs-only change runs docs checks" \
   "full_gate=false docs=true ui=false ci_lanes= rust_client=false identity=false" \
   "docs/src/index.mdx"
@@ -274,14 +288,6 @@ expect_jobs "Bifrost-only change runs the Bifrost gate, which saves the test cac
   "bifrost: verify:bifrost (cache test, saves cache)" \
   "$(jobs_for crates/vala/bifrost-forge/src/forge/worker.rs)"
 
-expect_jobs "SPA edit with review notes keeps both browser suites without workspace Rust checks" \
-  "rust:journeys: test:identity:ui test:board:ui (cache journeys-typescript, saves cache, on RunsOn)" \
-  "$(jobs_for crates/wyrd/wyrd-server/wyrd-ui/spa/features/dashboards/DashboardPage.tsx changes/active/example/review.md)"
-expect_jobs "SPA plus Rust retains workspace checks and owning family" \
-  "checks: check check:deps (cache clippy, saves cache)
-rust:families: test:wyrd (cache test, saves cache)
-rust:journeys: test:identity:ui test:board:ui (cache journeys-typescript, saves cache, on RunsOn)" \
-  "$(jobs_for crates/wyrd/wyrd-server/wyrd-ui/spa/router.tsx crates/wyrd/wyrd/src/lib.rs)"
 expect_jobs "Rust-only leaf runs no RunsOn job" \
   "checks: check check:deps (cache clippy, saves cache)
 rust:families: test:wyrd (cache test, saves cache)" \
@@ -294,7 +300,7 @@ rust:journeys: test:identity:journey test:identity:ui (cache journeys-typescript
 
 expect_jobs "TypeScript SDK change runs its lanes, then protocol identity journey alone (no SPA identity suite), in one RunsOn job" \
   "checks: check check:deps codegen:check (cache clippy, saves cache)
-typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey (cache journeys-typescript, saves cache, on RunsOn)" \
+typescript+rust:journeys: ts:napi:check ts:format:check ts:lints ts:test:integration test:identity:journey (cache journeys-typescript, saves cache, on RunsOn)" \
   "$(jobs_for sdks/wyrd-sdk-ts/wyrd/src/index.ts)"
 
 expect_jobs "server change runs hosted shard jobs, one RunsOn job, and one writer per cache" \
@@ -356,7 +362,7 @@ job() {
 # on Linux and macOS, and the full gate also selects them.
 ci_job="$(job lints-test.yml ci)"
 if grep -q 'fromJSON(needs.changes.outputs.ci_jobs)' <<< "$ci_job" \
-  && grep -q "for lane in \$CI_LANES" <<< "$ci_job" \
+  && grep -q 'run: python3 .github/scripts/ci_report.py lanes \$CI_LANES$' <<< "$ci_job" \
   && grep -q 'WYRD_TEST_PACKAGES' <<< "$ci_job"; then
   ok "ci runs each selected job's lanes in parallel"
 else
@@ -368,7 +374,7 @@ for workflow in lints-test.yml:ci nightly.yml:gate; do
   block="$(job "${workflow%%:*}" "${workflow#*:}")"
   if grep -q "runs-on: \${{ matrix.job.runs_on && format('runs-on={0}/runner=8cpu-linux-x64/ram=16/volume=100gb/extras=s3-cache', github.run_id) || 'ubuntu-24.04' }}" <<< "$block" \
     && grep -q 'if: matrix.job.runs_on' <<< "$block" \
-    && grep -q "for lane in \$CI_LANES" <<< "$block"; then
+    && grep -q 'run: python3 .github/scripts/ci_report.py lanes \$CI_LANES$' <<< "$block"; then
     ok "$workflow runs only the planned RunsOn job on RunsOn, lane by lane"
   else
     fail "$workflow must run only the planned RunsOn job on RunsOn, lane by lane"
@@ -397,6 +403,41 @@ then
   ok "test:identity:journey:suite stays decoupled from SPA identity suite while gate:rust:journeys includes both"
 else
   fail "test:identity:journey:suite must not invoke test:identity:ui and gate:rust:journeys must include test:identity:ui"
+fi
+# `cargo test` exits 0 when its filter matches nothing; nextest fails. No task
+# the complete or Bifrost gate reaches may select tests through it.
+if python3 - "$SCRIPT_DIR/../../../mise.toml" <<'PY'
+import re, sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    tasks = tomllib.load(f)["tasks"]
+pending, reached = ["gate", "verify:bifrost"], set()
+while pending:
+    name = pending.pop()
+    if name in reached or name not in tasks:
+        continue
+    reached.add(name)
+    run = str(tasks[name].get("run", ""))
+    assert "cargo test " not in run, f"{name} runs cargo test: {run}"
+    pending += [*tasks[name].get("depends", []), *re.findall(r"mise run ([\w:-]+)", run)]
+assert "test:gateway:journey:surfaces:inner" in reached
+PY
+then
+  ok "gate lanes fail when a Rust test selection is empty"
+else
+  fail "gate lanes must select Rust tests with cargo nextest, not cargo test"
+fi
+# A Bifrost-only change runs this lint on hosts that hold no fork checkout of
+# their own. Whether a file exceeds the ceiling is the lint's own result.
+file_lines="$(WYRD_VORTEX_FORK_DIR='' mise run lint:bifrost:file-lines 2>&1 || true)"
+if grep -qE 'file-lines: (OK|.*exceed the)' <<< "$file_lines"; then
+  ok "the Bifrost line lint finds the pinned Vortex source without a local fork"
+else
+  fail "the Bifrost line lint must find the pinned Vortex source: $file_lines"
+fi
+if grep -q 'test:postgres:contract test:postgres:concurrency test:postgres:inventory' <<< "$(job nightly.yml postgres)"; then
+  ok "nightly runs the isolated Postgres checks"
+else
+  fail "nightly must run the Postgres contract, concurrency, and inventory checks"
 fi
 # Verify mixed build script + TypeScript native change produces a non-empty wyrd family intersection.
 mixed_files="$(mktemp)"
@@ -451,11 +492,11 @@ if ! grep -q "\\\${{ *secrets\\." "$WORKFLOWS/lints-test.yml"; then
 else
   fail "lints-test.yml must not reach secrets from pull-request code"
 fi
-if grep -q '^  push:' "$WORKFLOWS/storage-integration-cloud.yml" \
-  && ! grep -q 'pull_request' "$WORKFLOWS/storage-integration-cloud.yml"; then
-  ok "real-cloud storage stays push-to-main only"
+# Reads parsed YAML, so commented-out triggers, steps, and paths do not count.
+if uv run --quiet --script "$SCRIPT_DIR/check-workflow-contracts.py"; then
+  ok "cloud triggers, publisher evidence, and docs deploy paths hold"
 else
-  fail "real-cloud storage must stay push-to-main only"
+  fail "cloud triggers, publisher evidence, and docs deploy paths must hold"
 fi
 
 # --- Scenario 3: the server image lane follows the server binary -------------
@@ -484,18 +525,6 @@ check_selection "docs change leaves the server image alone" \
 check_selection "unknown impact builds the server image" \
   "package_server=true" \
   "scripts/postgres/with-test-postgres.sh"
-
-publish_ok=true
-for publish in publish-pypi publish-docker publish-binaries publish-crates; do
-  block="$(job release.yml "$publish")"
-  grep -q 'verify-release-artifacts.sh' <<< "$block" || publish_ok=false
-  grep -q 'actions/attest-build-provenance' <<< "$block" || publish_ok=false
-done
-if [[ "$publish_ok" == true ]]; then
-  ok "every publication is attested and verified"
-else
-  fail "every publish job must verify recorded digests and attest provenance"
-fi
 
 # verify-release-artifacts.sh accepts exactly the recorded, verified bytes.
 VERIFY_ARTIFACTS="$SCRIPT_DIR/../verify-release-artifacts.sh"

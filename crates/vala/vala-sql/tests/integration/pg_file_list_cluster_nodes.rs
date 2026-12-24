@@ -8,7 +8,7 @@ mod pg_tests {
     //! - TenantConn grants permit required operations
     //! - Duplicate stream range INSERT fails on unique constraint
     //!
-    //! Skipped when WYRD_DATABASE_URL is unset (credential-free default suite).
+    //! Without a database these cases fail at fixture start rather than pass.
 
     use sqlx::types::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;

@@ -16,6 +16,7 @@ on:
       # Pages embed tested examples and generate reference from these sources;
       # the same inputs select the docs check in .github/scripts/select-ci.py.
       - examples/**
+      - fixtures/cards/**
       - openapi.yaml
       - crates/**/src/**/*.rs
       - sdks/**/src/**/*.rs
@@ -51,7 +52,7 @@ jobs:
 
       # Toolchain (node, pnpm) comes from mise.toml — do not pin here.
       - name: Set up mise
-        uses: jdx/mise-action@v5
+        uses: ./.github/actions/setup-mise
         with:
           install: true
           cache: true

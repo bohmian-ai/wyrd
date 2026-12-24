@@ -157,7 +157,9 @@ each restart; the harness waits and registers the repository again.
 
 ## Contributing Changes
 
-1. Start a short-lived branch from current `main` for one independently
+1. For planned work, find the [packet](changes/spec-driven-development.md#change-artifact-lifecycle)
+   covering the outcome. Keep its design and approved spec across task PRs.
+   Start a short-lived branch from current `main` for one independently
    useful slice. Keep the branch focused on that outcome and its required
    callers, tests and documentation.
 2. Make sure the result will build and remain safe to deploy on its own.
@@ -168,9 +170,10 @@ each restart; the harness waits and registers the repository again.
    in the existing task evidence or PR description.
 4. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence).
    Obtain independent local review and PASS before pushing and opening
-   a PR to `main`. Verify and review repairs locally before updating the PR.
-   Merge only after the applicable checks and approvals pass for the final
-   revision.
+   a PR to `main`. Recheck the fix and affected behavior with an independent
+   reviewer before updating the PR. Follow the [escalation guidance](changes/spec-driven-development.md#record-the-verdict-before-handoff)
+   if a fix stalls. A maintainer can give [human approval](changes/spec-driven-development.md#merge-approval)
+   by personally merging the reviewed PR when repository protections allow it.
 5. Start dependent work from the merged result. Independent slices can
    proceed in separate branches. A feature may span several PRs before
    [integrated acceptance](changes/spec-driven-development.md#final-change-verification)

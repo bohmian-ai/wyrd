@@ -38,7 +38,7 @@ The maintainer agreed to [retire 37 whole tests and three parameter rows](retire
 
 ### 4. Monorepo best practices
 
-[Route by actual consumers](monorepo.md#routing-after-the-crate-split). Preserve full coverage and standalone commands. Share compatible build prerequisites, maintain one local Cargo owner and repair locked tool setup. Resolve the [Oracle feature gap](bifrost.md#establish-what-runs-first) and fail explicitly on missing required database connections or examples. A skipped case earns no time saving.
+[Route by actual consumers](monorepo.md#routing-after-the-crate-split). Preserve full coverage and standalone commands. Share compatible build prerequisites, maintain one local Cargo owner and repair locked tool setup. Resolve the [Oracle feature gap](bifrost.md#establish-what-runs-first) and fail explicitly on missing required database connections or fixtures. A skipped case earns no time saving.
 
 ### 5. CI workflow after the crate split
 

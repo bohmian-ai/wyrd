@@ -10,11 +10,11 @@ Wyrd should adopt target selection and output reuse while retaining its own requ
 
 ## One reviewed slice on main
 
-[Wyrd delivery](../../../.agents/skills/wyrd-deliver/SKILL.md) publishes after local independent review, updates the same PR for repairs and checks that the patch and evidence reached `main` before starting dependent work. The first optimization is to select the right work for the diff the agents actually publish. Adding one large shared build in front of all PRs would lengthen that wait.
+[Wyrd delivery](../../spec-driven-development.md#delivery-sequence) publishes after local independent review, updates the same PR for repairs and checks that the patch and evidence reached `main` before starting dependent work. The first optimization is to select the right work for the diff the agents actually publish. Adding one large shared build in front of all PRs would lengthen that wait.
 
 ### Keep review evidence neutral
 
-At `a66a0d43a` I passed the following path sets to [the current selector](../../../.github/scripts/select-ci.py#L366) with locked Cargo metadata. These are plans, not measured runs.
+The pre-merge experiment at `a66a0d43a` used locked Cargo metadata. The table records the plans it produced. It does not measure elapsed time or establish execution on merged `main`.
 
 | Changed inputs | Linux matrix | Additional selection |
 |---|---|---|
@@ -23,7 +23,7 @@ At `a66a0d43a` I passed the following path sets to [the current selector](../../
 | Same file plus a review, task or completion record | Six jobs spanning seven Rust packages | Rust, Python and TypeScript platform jobs and both image families |
 | Same file plus a Rust registry test | Full gate | Mixed product change remains conservative |
 
-The [Bifrost shortcut](../../../.github/scripts/select-ci.py#L377) counts every path, including delivery records. A record changes the branch of the selector even though it contributes no product input. The [UI route already accounts for review notes](../../../.github/scripts/tests/test-detect-changes.sh#L279).
+At `a02f50470` the [Bifrost shortcut](../../../.github/scripts/select-ci.py#L371) still counts every path, including delivery records. The merged [UI route](../../../.github/scripts/select-ci.py#L247) also adds common checks whenever it selects lanes. The earlier branch’s UI-only exemption did not land. Compare obligations against the merged owners before narrowing either route.
 
 **Agreed selection rule.** Retain the full path list in the summary. Classify record-only inputs before deciding whether product inputs are mixed. Compare each product plan with and without its delivery records, including closure deletions and renames. Do not drop real inputs that also match a general documentation rule, such as `architecture/bifrost-design.md`. Resolve actual consumers before accepting the shortcut as [REQ-17](requirements.md#ci-selection-and-scheduling-after-the-crate-split) requires. Identical obligations are the invariant. One Bifrost job is sufficient only if it covers those obligations. A fresh push that adds evidence to an open product PR still checks the cumulative product change on its new revision.
 
@@ -38,7 +38,7 @@ The [Bifrost shortcut](../../../.github/scripts/select-ci.py#L377) counts every 
 
 [DORA recommends short CI feedback](https://dora.dev/capabilities/continuous-integration/) and [small, frequent merges](https://dora.dev/capabilities/trunk-based-development/). The agreed Wyrd objective is for 90% of ordinary scoped product PR runs to deliver the required result within ten minutes of workflow creation, including queue time. Report by change class so record-only PRs cannot hide slow Rust or SDK work. This is a diagnostic target, separate from the approved full-run limit. Preserve required journeys even when they exceed it.
 
-Use existing timestamps to separate local implementation and review, PR opening to merge, queue and setup, first actionable failure and last required result. Include reruns and superseded runner-minutes when assessing cost. Track first-pass rate, repair rounds, merges, reversions and escaped defects together. A fast green check with a longer wait to land or more regressions does not establish improved delivery. No new gate, baseline run or agent quota.
+Use existing timestamps to separate local implementation and review, PR opening to merge, queue and setup, first actionable failure and last required result. Include reruns and superseded runner-minutes when assessing cost. Track first-pass rate, merges, reversions and escaped defects together. A fast green check with a longer wait to land or more regressions does not establish improved delivery. No new gate, baseline run or agent quota.
 
 ## One test file in a PR
 

@@ -192,7 +192,9 @@ and fail naming the missing setting. CI runs them on pushes to `main` in
 `kms-integration-cloud.yml`.
 
 `test:rust` is the broad Rust aggregate. Capability work uses its capability
-lane instead; Bifrost-only pull requests run `verify:bifrost`.
+lane instead; Bifrost-only pull requests run `verify:bifrost`. Those that touch
+Bifrost `wyrd-spec` or SDK files also take the ordinary selection, because that
+gate runs no codegen, contract, or SDK static checks.
 
 Performance is measured by opt-in benchmark experiments, never by a test lane,
 `gate`, or CI: `mise run benchmark:l1:<category>` and
@@ -205,22 +207,57 @@ how reviewed same-method references are qualified and promoted.
 
 ### What CI selects
 
-`.github/scripts/select-ci.py` maps changed packages to their consumers via
-`cargo metadata`. Rust changes select workspace checks and the affected family
-lanes, filtered by `WYRD_TEST_PACKAGES`, plus relevant codegen, SDK platform
-jobs and journeys. The selector writes its reasons to the job summary.
+`.github/scripts/select-ci.py` plans the `ci` jobs. It maps each changed file to its workspace package
+and expands it to that package's consumers via `cargo metadata`. A pull request
+runs `check`, the boundary checks, and the owning lanes of the affected
+packages. Those lanes cover the family lanes, filtered by `WYRD_TEST_PACKAGES`,
+along with codegen, the SDK platform jobs, and the Python, TypeScript,
+Bifrost, gateway, identity, and storage journeys that consume them. The selector writes
+every reason to the job summary. Any global, mixed, or unknown change, or a
+package it cannot place, takes `gate`, run as one job per `gate:*` shard, and
+the SDK platform jobs then run on macOS only because the shards cover Linux.
+Every pull request that selects the Python jobs adds Python 3.14 on Ubuntu, a
+job pushes to `main` do not run.
+`mise run check:ci-selection` pins every route, along with the cloud triggers,
+the publishers' artifact checks, and the docs deploy paths.
 
-Wyrd skill instructions, references and agent metadata alone select no product
-jobs. An isolated UI change selects the dedicated UI job and both required
-browser suites without workspace Rust checks. Shipped SPA assets also select
-server packaging because the server embeds them. Mixed Rust and UI edits
-retain both sets of checks.
+A green pull request proves the lanes, SDK platforms, and image builds selected
+for its diff, and nothing else. A skipped job counts as unselected, not as
+passed. These checks belong to other events:
 
-Global inputs, Bifrost mixed with other Rust, unknown paths and unclassified
-packages trigger the complete gate. The SDK platform jobs then run on macOS
-only because the shards cover Linux. Main pushes build only the affected
-release packages. Releases build every package.
-`mise run check:ci-selection` pins every route.
+| Event | Workflow | What it covers |
+|---|---|---|
+| Push to `main` | `release.yml` | Builds and checks every deliverable on every platform, whatever changed. Publishes nothing. A newer push cancels an unfinished push run. |
+| Push to `main` | `storage-integration-cloud.yml`, `kms-integration-cloud.yml` | Live S3, GCS, and Azure storage; live AWS and Google Cloud KMS. Both environments admit only `main`, so pull requests never receive their credentials. |
+| Push to `main` touching docs inputs, or manual | `publish-docs.yml` | Builds and deploys the docs site. |
+| Published release | `release.yml` | Publishes after `release-approval`, using bytes that match the digests recorded when they were built and tested. Pushes never cancel it. |
+| Nightly or manual | `nightly.yml` | Every gate shard plus the isolated Postgres checks. |
+| Weekly or manual | `performance.yml` | Forge and Scribe production geometry and the benchmark-feature journeys. |
+
+A release reuses the commit's successful push build while its artifacts last
+(one day) and otherwise rebuilds. Digest and provenance checks are only part of
+the [release evidence](architecture/operations/deployment-and-release.md#release-evidence)
+a production release records.
+
+Each `ci` and nightly job's summary lists its lanes with status, duration, and
+the run, attempt, job, and tested SHA; a lane after a failure reads `unreached`.
+`ci complete` adds a partial timing report while it is itself still running.
+For final elapsed time, runner minutes, and phases of any run, including
+nightly, run `python3 .github/scripts/ci_report.py run <run-id>` after it ends.
+
+Every job that runs tests also keeps a `cases-<job-id>-<attempt>` artifact for 90
+days, with one file per lane naming each case by surface, package, target, and
+environment. The lane summary lists the cases that failed, were skipped, or were
+collected but `unreached`. Equal totals can hide a swapped, skipped, or missing
+case, so compare identities instead of counts:
+
+```bash
+gh run download <run-id> -p 'cases-*' -D <dir>
+python3 .github/scripts/ci_cases.py compare <expected.json> <dir> [<environment>...]
+```
+
+It exits 1 unless every required lane exited 0 and every expected case passed. No
+workflow runs the comparison.
 
 The selected `gate:typescript` and `gate:rust:journeys` lanes run in that
 order in one job on a RunsOn 8 CPU / 16 GiB x86_64 runner; every other job,
@@ -284,8 +321,11 @@ Two independent axes decide where a test runs. They are often confused.
   is source organization only; mise does not interpret module names.
 
 Family lanes run every non-ignored default-feature test in their crates and
-provision Postgres where any owned crate needs it. Feature-specific and external
-service journeys keep explicit lanes.
+provision Postgres where any owned crate needs it. The Vala lane also enables
+`bifrost-oracle/test-support`, which that crate's integration target requires.
+The Wyrd lane leaves out `wyrd-storage`'s object-store tests, which
+`test:storage:matrix` and the cloud storage lanes run against their services.
+Other feature-specific and external service journeys keep explicit lanes.
 
 Bifrost's own lanes pass `--include-ignored`, so an ignored test still runs
 there. Marking a test `#[ignore]` excludes it from the default family lane, not

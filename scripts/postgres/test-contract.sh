@@ -30,6 +30,9 @@ if [[ " $* " == *" exec "* ]]; then
   exit 0
 fi
 case "${*: -1}" in
+  1025|8025)
+    printf '127.0.0.1:%s\n' "${FAKE_POSTGRES_PORT:?}"
+    ;;
   5432)
     if [[ ${FAKE_DOCKER_BAD_ENDPOINT:-0} == 1 ]]; then
       printf 'not-a-loopback-endpoint\n'

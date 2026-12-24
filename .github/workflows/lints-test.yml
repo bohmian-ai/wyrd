@@ -15,6 +15,7 @@ concurrency:
 
 env:
   MISE_LOCKED: "true"
+  CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
 jobs:
   changes:
@@ -39,6 +40,16 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Later jobs install under MISE_LOCKED, so a lock they would reject stops
+      # here, before any build starts. The check is offline and installs nothing.
+      - uses: ./.github/actions/setup-mise
+        with:
+          install: false
+          cache: false
+
+      - name: Check the mise lockfile
+        run: mise lock --check
+
       - name: Detect changed areas
         id: filter
         shell: bash
@@ -51,7 +62,7 @@ jobs:
 
   # The full gate's shards already run every Linux lane, so a full-gate change
   # runs the SDK platform jobs on macOS only; a selected change runs them on
-  # both. Main pushes add the older supported Python versions on Linux.
+  # both. Pull requests add Python 3.14 on Linux.
   matrix-plan:
     name: matrix plan
     needs: changes
@@ -104,7 +115,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: ./.github/actions/setup-rust-ci
+      - id: rust
+        uses: ./.github/actions/setup-rust-ci
         with:
           docker-images: "false"
           cache-key: ${{ matrix.job.cache }}
@@ -133,15 +145,16 @@ jobs:
           WYRD_TEST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
           WYRD_CHANGE_BASE: ${{ needs.changes.outputs.change_base }}
           CI_LANES: ${{ matrix.job.lanes }}
-        run: |
-          printf '### Lane timings\n\n| lane | duration |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
-          for lane in $CI_LANES; do
-            started=$SECONDS
-            echo "::group::mise run $lane"
-            mise run "$lane"
-            echo "::endgroup::"
-            echo "| \`$lane\` | $((SECONDS - started))s |" >> "$GITHUB_STEP_SUMMARY"
-          done
+          CI_JOB_NAME: ci (${{ matrix.job.name }})
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_RUST_CACHE_HIT: ${{ steps.rust.outputs.cache-hit }}
+        run: python3 .github/scripts/ci_report.py lanes $CI_LANES
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
       - name: Print Rust SDK journey log
         if: always() && hashFiles('.dev/ci-logs/rust-sdk-journeys.log') != ''
@@ -174,9 +187,16 @@ jobs:
           save-cache: ${{ runner.os == 'macOS' && 'true' || 'false' }}
 
       - name: Run Rust client and SDK tests
-        run: |
-          mise run test:wyrd-sdk
-          mise exec -- cargo nextest run --locked -p wyrd-client --lib
+        env:
+          CI_JOB_NAME: rust client (${{ matrix.os }})
+          CI_JOB_ID: ${{ job.check_run_id }}
+        run: python3 .github/scripts/ci_report.py lanes test:wyrd-sdk test:wyrd-client
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   typescript:
     name: typescript (${{ matrix.os }})
@@ -197,9 +217,16 @@ jobs:
           save-cache: ${{ runner.os == 'macOS' && 'true' || 'false' }}
 
       - name: Run TypeScript SDK tests
-        run: |
-          mise run ts:typecheck
-          mise run ts:test:unit
+        env:
+          CI_JOB_NAME: typescript (${{ matrix.os }})
+          CI_JOB_ID: ${{ job.check_run_id }}
+        run: python3 .github/scripts/ci_report.py lanes ts:typecheck ts:test:unit
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   python:
     name: python (${{ matrix.os }} / py${{ matrix.python-version }})
@@ -241,14 +268,18 @@ jobs:
           UV_PYTHON: ${{ matrix.python-version }}
 
       - name: Python tests
-        run: mise run py:test:unit
+        run: python3 .github/scripts/ci_report.py lanes py:test:unit
         env:
+          CI_JOB_NAME: python (${{ matrix.os }} / py${{ matrix.python-version }})
+          CI_JOB_ID: ${{ job.check_run_id }}
           UV_PYTHON: ${{ matrix.python-version }}
 
       - name: TensorFlow Python tests
         if: matrix.python-version == '3.13'
-        run: mise run py:test:tensorflow
+        run: python3 .github/scripts/ci_report.py lanes py:test:tensorflow
         env:
+          CI_JOB_NAME: python (${{ matrix.os }} / py${{ matrix.python-version }})
+          CI_JOB_ID: ${{ job.check_run_id }}
           UV_PYTHON: ${{ matrix.python-version }}
 
       - name: Python examples
@@ -256,6 +287,12 @@ jobs:
         run: mise run examples:python:datacard
         env:
           UV_PYTHON: ${{ matrix.python-version }}
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   docs:
     name: docs
@@ -277,7 +314,16 @@ jobs:
           python-version: "3.13"
 
       - name: Check docs (includes docs:a11y)
-        run: mise run docs:check
+        env:
+          CI_JOB_NAME: docs
+          CI_JOB_ID: ${{ job.check_run_id }}
+        run: python3 .github/scripts/ci_report.py lanes docs:check
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   ui:
     name: ui
@@ -289,17 +335,27 @@ jobs:
       - uses: actions/checkout@v7
 
       # The SPA is pure browser TypeScript + Vite and has no wyrd-ai N-API addon dependency.
-      - uses: jdx/mise-action@v3
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: node npm:pnpm
           cache: true
 
       - name: Typecheck and test the SPA
-        run: mise run ui:check
+        env:
+          CI_JOB_NAME: ui
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_ENVIRONMENT: ui
+        run: python3 .github/scripts/ci_report.py lanes ui:check
 
       - name: Token drift lock
         working-directory: crates/wyrd/wyrd-server/wyrd-ui
         run: node brand/gen-theme.mjs --check
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   # The official debian image built once from this runner's bundle, then both
   # startup modes and the container identity journey against that exact ID.
@@ -326,11 +382,21 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev pkg-config lld
 
       - name: Build official image and run startup and container identity journeys
+        env:
+          CI_JOB_NAME: image (${{ matrix.os }})
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_ENVIRONMENT: image (${{ matrix.os }})
         run: |
           image_id="$(scripts/build.sh image debian wyrd:ci)"
           echo "Built official image: $image_id"
-          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
-          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
+          WYRD_STARTUP_IMAGE_ID="$image_id" python3 .github/scripts/ci_report.py lanes \
+            test:server:startup test:identity:ui:container
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   # Build the Rocky Linux 9 glibc-linked server bundle inside a Rocky 9 container,
   # then verify the official Rocky image on a Docker-enabled host.
@@ -347,10 +413,14 @@ jobs:
           dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make perl perl-Digest-SHA \
             git tar gzip xz pkgconf-pkg-config openssl-devel libcurl-devel libatomic
           dnf clean all
+          # This image declares no PATH, so once setup-mise extends GITHUB_PATH the
+          # runner starts later steps with only those entries. Added first, the
+          # system directories stay behind mise's tools.
+          echo "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@v7
 
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: rust protoc cmake node npm:pnpm
           cache: true
@@ -394,6 +464,10 @@ jobs:
           path: ./artifacts
 
       - name: Build official Rocky image and run startup and container identity journeys
+        env:
+          CI_JOB_NAME: image (rocky-9-amd64)
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_ENVIRONMENT: image (rocky-9-amd64)
         run: |
           mkdir -p release
           tar -xzf ./artifacts/wyrd-server-rocky.tar.gz -C release
@@ -401,8 +475,14 @@ jobs:
           image_id="$(docker build -q -f docker/official/rocky/Dockerfile \
             --label "org.opencontainers.image.revision=$revision" -t wyrd:ci-rocky .)"
           echo "Built official Rocky image: $image_id"
-          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
-          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
+          WYRD_STARTUP_IMAGE_ID="$image_id" python3 .github/scripts/ci_report.py lanes \
+            test:server:startup test:identity:ui:container
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   ci-complete:
     name: ci complete
@@ -412,6 +492,10 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Only this job lists the run's jobs, for the timing report.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
 
@@ -430,3 +514,13 @@ jobs:
           "${{ needs.image.result }}"
           "${{ needs.build-rocky-bundle.result }}"
           "${{ needs.image-rocky.result }}"
+
+      # This job is still running here, so the report is marked partial. It
+      # never changes the required result above.
+      - name: Report run timing
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/ci_report.py run "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY" \
+            || echo "Run timing: unknown (the report failed; see this step's log)" >> "$GITHUB_STEP_SUMMARY"

@@ -33,6 +33,7 @@ import {
 import { TimelineChart } from '@spa/components/Charts';
 import { DockSplitter } from '@spa/components/DockSplitter';
 import { HoldRegion, ReadState } from '@spa/components/FacetRail';
+import { ResetZoomButton } from '@spa/components/InvestigationBar';
 import { useDock, type Dock } from '@spa/components/dock';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
 import { JsonFields } from '@spa/components/ui/JsonFields';
@@ -53,11 +54,11 @@ import type {
   ObserveLogTimelineBucket,
 } from '@spa/generated/contracts';
 import { fmtNumber, fmtShortId } from '@spa/lib/format';
-import { LOG_COLUMNS, observeFilters, type LogColumn } from '@spa/lib/investigation';
+import { LOG_COLUMNS, observeFilters, pageRange, type LogColumn } from '@spa/lib/investigation';
 import { observeLogDetailQueryOptions, observeLogsTimelineQueryOptions } from '@spa/lib/queries';
-import type { TimeZoneMode, UtcRange } from '@spa/lib/time';
+import { MILLISECOND_CLOCK, spansDays, type TimeZoneMode, type UtcRange } from '@spa/lib/time';
 import type { LogsPanelProps } from './ObservePage';
-import { IconButton, ResetZoom, pageRange, spansDays, traceTarget } from './shared';
+import { IconButton, traceTarget } from './shared';
 
 /* ── Severity ──────────────────────────────────────────────────────────── */
 
@@ -142,7 +143,7 @@ function Volume({ tenant, viewer, timeZone, investigation }: LogsPanelProps) {
         <h1 className="m-0 text-[20px] font-bold tracking-[-0.035em] text-[var(--text)] max-[740px]:text-[17px]">
           {data ? `${fmtNumber(data.total)} ${data.total === 1 ? 'log' : 'logs'}` : 'Logs'}
         </h1>
-        <ResetZoom investigation={investigation} />
+        <ResetZoomButton investigation={investigation} />
         <ul
           aria-label="Severity"
           className="m-0 ml-auto flex list-none flex-wrap items-center gap-x-[18px] gap-y-1 p-0 text-[12px] text-[var(--muted)] max-[740px]:gap-x-2"
@@ -240,20 +241,12 @@ function downloadCsv(columns: readonly LogColumn[], rows: readonly ObserveLogRow
   URL.revokeObjectURL(url);
 }
 
-const CLOCK = {
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  fractionalSecondDigits: 3,
-  hourCycle: 'h23',
-} as const;
-
 /** One record's instant in full → "17 Dec 2026 · 14:59:46.328 UTC". */
 function fullTime(iso: string, timeZone: TimeZoneMode): string {
   const zone = timeZone === 'utc' ? 'UTC' : undefined;
   const at = new Date(iso);
   const day = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: zone });
-  const clock = new Intl.DateTimeFormat('en-US', { ...CLOCK, timeZone: zone });
+  const clock = new Intl.DateTimeFormat('en-US', { ...MILLISECOND_CLOCK, timeZone: zone });
   return `${day.format(at)} · ${clock.format(at)} ${timeZone === 'utc' ? 'UTC' : 'Local'}`;
 }
 
@@ -401,7 +394,12 @@ export function LogsView(props: LogsPanelProps) {
                   className="flex-1"
                 />
               ) : (
-                <HoldRegion live={live.status} onHold={investigation.hold} className="max-h-none min-h-0 flex-1">
+                <HoldRegion
+                  listKey={investigation.listKey}
+                  live={live.status}
+                  onHold={investigation.hold}
+                  className="max-h-none min-h-0 flex-1"
+                >
                   <LogsTable
                     base={base}
                     rows={rows}
@@ -480,7 +478,7 @@ function LogsTable({
   const [widths, setWidths] = useState<Partial<Record<LogColumn, number>>>({});
   const dated = spansDays(range, timeZone);
   const clock = new Intl.DateTimeFormat('en-US', {
-    ...CLOCK,
+    ...MILLISECOND_CLOCK,
     ...(dated && { month: 'short', day: 'numeric' }),
     timeZone: timeZone === 'utc' ? 'UTC' : undefined,
   });

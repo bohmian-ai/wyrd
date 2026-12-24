@@ -1,7 +1,7 @@
 /** The rows, trends and small controls the Observe views draw alike. */
 import type { ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
-import { ArrowDown, ArrowLeft, ArrowUp, ChevronsUpDown } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronsUpDown } from 'lucide-react';
 import { TimelineChart, type PlotSeries, type Quantity, type TimePlot } from '@spa/components/Charts';
 import { ReadState } from '@spa/components/FacetRail';
 import { Button, FOCUS, cn } from '@spa/components/ui/core';
@@ -19,16 +19,6 @@ export function traceTarget(base: string, traceId: string, spanId?: string | nul
     to: `${base}/observe/traces/${encodeURIComponent(traceId)}` as never,
     search: { ...(spanId && { span: spanId }), ...(origin && { origin }) } as never,
   };
-}
-
-const PAGE_SIZE = 50;
-
-/** Where the page sits in the results → "51–100"; a page linked partway through has no known position. */
-export function pageRange(shown: number, pagesBefore: number | undefined): string {
-  if (shown === 0) return '0';
-  if (pagesBefore === undefined) return `${shown} rows`;
-  const before = pagesBefore * PAGE_SIZE;
-  return `${fmtNumber(before + 1)}–${fmtNumber(before + shown)}`;
 }
 
 export function IconButton({
@@ -60,46 +50,7 @@ export function IconButton({
   );
 }
 
-/** Undoes the last brushed range; absent until there is one. */
-export function ResetZoom({
-  investigation: { canResetZoom, resetZoom },
-}: {
-  readonly investigation: { readonly canResetZoom: boolean; readonly resetZoom: () => void };
-}) {
-  if (!canResetZoom) return null;
-  return (
-    <Button
-      type="button"
-      size="xs"
-      variant="ghost"
-      onClick={resetZoom}
-      className="h-6 bg-[var(--declare-soft)] text-[12px] text-[var(--declare)]"
-    >
-      <ArrowLeft size={13} aria-hidden="true" />
-      Reset zoom
-    </Button>
-  );
-}
-
 /* ── Rows ──────────────────────────────────────────────────────────────── */
-
-/** Whether row times need a date: the window touches more than one day in the viewer's zone. */
-export function spansDays(range: UtcRange, timeZone: TimeZoneMode): boolean {
-  const day = new Intl.DateTimeFormat('en-US', { dateStyle: 'short', timeZone: timeZone === 'utc' ? 'UTC' : undefined });
-  return day.format(new Date(range.from)) !== day.format(new Date(range.to));
-}
-
-/** Row times to the second → "14:59:53", or "Dec 17, 14:59:53" when the window spans days. */
-export function rowClock(range: UtcRange, timeZone: TimeZoneMode): Intl.DateTimeFormat {
-  return new Intl.DateTimeFormat('en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-    ...(spansDays(range, timeZone) && { month: 'short', day: 'numeric' }),
-    timeZone: timeZone === 'utc' ? 'UTC' : undefined,
-  });
-}
 
 /** A column heading that sorts. `dir` is set only on the column in effect; `hint` marks the others as sortable. */
 export function SortHeader({

@@ -31,7 +31,7 @@ import type {
 import { putUpdateAnalyticsAsset } from '@spa/lib/http';
 import { COLUMNS, GAP, NARROW, place, readingOrder, rowsHeight, type Layout } from '@spa/lib/layout';
 import { useLayoutEdit } from '@spa/lib/layout-edit';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { SpaHttpError, localFailureDisplay, shownProblem } from '@spa/lib/problems';
 import {
   analyticsAssetQueryOptions,
   dashboardExecQueryOptions,
@@ -52,10 +52,6 @@ const FALLBACK_RANGE_MS = 6 * 60 * 60_000;
 const UNIT_MS: Readonly<Record<string, number>> = { m: 60_000, h: 60 * 60_000, d: 24 * 60 * 60_000 };
 /** Refusals that withdraw a dashboard already on screen; any other failed refresh keeps it. */
 const WITHDRAWN = [401, 403, 404];
-
-function shownProblem(cause: unknown): ShownProblem {
-  return cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network');
-}
 
 /** A dashboard's own range as absolute bounds at `nowMs`. */
 function resolveRange(spec: RangeSpec, nowMs: number): UtcRange {

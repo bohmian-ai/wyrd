@@ -6,11 +6,12 @@
  * list. Choosing columns reads nothing. The page's chrome (filters, range,
  * Share) belongs to `ObservePage`.
  */
-import { useRef, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, ArrowRight, CircleX, Columns2 } from 'lucide-react';
 import { HoldRegion, ReadState } from '@spa/components/FacetRail';
+import { ResetZoomButton } from '@spa/components/InvestigationBar';
 import { Checkbox, Dropdown, EmptyState, FOCUS, TableHead, TableRow, Tabs, cn } from '@spa/components/ui/core';
 import type {
   ObserveSpanRow,
@@ -21,30 +22,35 @@ import type {
   ObserveTracesSummaryResponse,
 } from '@spa/generated/contracts';
 import { fmtNumber } from '@spa/lib/format';
-import { SPAN_COLUMNS, TRACE_COLUMNS, observeFilters, traceOrigin, type SpanColumn, type TraceColumn } from '@spa/lib/investigation';
+import {
+  SPAN_COLUMNS,
+  TRACE_COLUMNS,
+  observeFilters,
+  pageRange,
+  traceOrigin,
+  type SpanColumn,
+  type TraceColumn,
+} from '@spa/lib/investigation';
 import { observeTracesSummaryQueryOptions } from '@spa/lib/queries';
+import { rowClock } from '@spa/lib/time';
 import {
   SpanStatusMark,
   Swatch,
   fmtSpanTime,
   isError,
-  serviceColors,
+  serviceColor,
   serviceLabel,
   spanKind,
   spanSymbol,
-  type ColorOf,
 } from '@spa/features/trace/SpanInspector';
 import type { PanelProps } from './ObservePage';
 import {
   IconButton,
   Meter,
-  ResetZoom,
   SortHeader,
   Trend,
   bucketSeries,
   fmtInterval,
-  pageRange,
-  rowClock,
   traceTarget,
   type PageRead,
   type TrendFrame,
@@ -57,7 +63,6 @@ type Target = ReturnType<typeof traceTarget>;
 /** What a cell needs beyond its own row. */
 interface RowContext {
   readonly clock: Intl.DateTimeFormat;
-  readonly colorOf: ColorOf;
   /** The longest duration listed, which the duration bars are measured against. */
   readonly longest: number;
   readonly target: Target;
@@ -81,10 +86,10 @@ function Start({ at, clock }: { readonly at: string; readonly clock: Intl.DateTi
   );
 }
 
-function Service({ name, colorOf }: { readonly name: string | null | undefined; readonly colorOf: ColorOf }) {
+function Service({ name }: { readonly name: string | null | undefined }) {
   return (
     <span className="inline-flex max-w-[220px] items-center gap-[7px] align-middle">
-      <Swatch color={colorOf(name)} />
+      <Swatch color={serviceColor(name)} />
       <span title={serviceLabel(name)} className="truncate pr-1">
         {serviceLabel(name)}
       </span>
@@ -137,7 +142,7 @@ const traceService = (trace: ObserveTraceRow) => trace.root_service ?? trace.ser
 
 const TRACES: Readonly<Record<TraceColumn, Column<ObserveTraceRow>>> = {
   start: { label: 'Start', sort: 'start_time', cell: (trace, { clock }) => <Start at={trace.start_time} clock={clock} /> },
-  service: { label: 'Root service', cell: (trace, { colorOf }) => <Service name={traceService(trace)} colorOf={colorOf} /> },
+  service: { label: 'Root service', cell: (trace) => <Service name={traceService(trace)} /> },
   operation: {
     label: 'Root operation',
     cell: (trace, { target }) => (
@@ -172,14 +177,14 @@ const TRACES: Readonly<Record<TraceColumn, Column<ObserveTraceRow>>> = {
 
 const SPANS: Readonly<Record<SpanColumn, Column<ObserveSpanRow>>> = {
   start: { label: 'Start', sort: 'start_time', cell: (span, { clock }) => <Start at={span.start_time} clock={clock} /> },
-  service: { label: 'Service', cell: (span, { colorOf }) => <Service name={span.service_name} colorOf={colorOf} /> },
+  service: { label: 'Service', cell: (span) => <Service name={span.service_name} /> },
   operation: {
     label: 'Operation',
-    cell: (span, { colorOf, target }) => {
+    cell: (span, { target }) => {
       const [Icon, meaning] = spanSymbol(span);
       return (
         <span className="flex max-w-[360px] items-center gap-[7px]">
-          <span title={meaning} className="shrink-0" style={{ color: isError(span) ? 'var(--danger-text)' : colorOf(span.service_name) }}>
+          <span title={meaning} className="shrink-0" style={{ color: isError(span) ? 'var(--danger-text)' : serviceColor(span.service_name) }}>
             <Icon size={14} role="img" aria-label={meaning} />
           </span>
           <OperationLink name={span.name} target={target} />
@@ -219,12 +224,6 @@ export function TracesExplorerView({
   const spanRows = (held as readonly ObserveSpanRow[] | undefined) ?? spans.data?.items ?? [];
   const rows = tab === 'traces' ? traceRows : spanRows;
 
-  // Kept in order of appearance while the explorer is open, so paging, sorting and changing tabs never recolor a service.
-  const services = useRef<string[]>([]);
-  const listed = tab === 'traces' ? traceRows.map(traceService) : spanRows.map((span) => span.service_name);
-  for (const name of listed) if (!services.current.includes(name ?? '')) services.current.push(name ?? '');
-  const colorOf = serviceColors(services.current);
-
   const all: readonly (TraceColumn | SpanColumn)[] = tab === 'traces' ? TRACE_COLUMNS : SPAN_COLUMNS;
   const defs: Readonly<Partial<Record<string, { readonly label: string; readonly optional?: true }>>> =
     tab === 'traces' ? TRACES : SPANS;
@@ -234,7 +233,7 @@ export function TracesExplorerView({
     show({ cols: next.length === all.length ? undefined : next });
   }
 
-  const table = { investigation, colorOf, clock: rowClock(view, timeZone) };
+  const table = { investigation, clock: rowClock(view, timeZone) };
   const origin = traceOrigin(view, tab);
   const { data } = summary;
   const count = (id: ExplorerTab, total: number | undefined) =>
@@ -267,7 +266,7 @@ export function TracesExplorerView({
           ]}
           className="mr-auto gap-[15px] self-stretch border-b-0 max-[740px]:gap-2.5 [&>button]:h-[45px]"
         />
-        <ResetZoom investigation={investigation} />
+        <ResetZoomButton investigation={investigation} />
         {data && (
           <span className="px-1.5 text-[var(--muted)] max-[740px]:hidden">{fmtInterval(data.interval_ms)} buckets</span>
         )}
@@ -325,7 +324,12 @@ export function TracesExplorerView({
                 className="flex-1"
               />
             ) : (
-              <HoldRegion live={live.status} onHold={investigation.hold} className="max-h-none min-h-0 flex-1">
+              <HoldRegion
+                listKey={investigation.listKey}
+                live={live.status}
+                onHold={investigation.hold}
+                className="max-h-none min-h-0 flex-1"
+              >
                 {tab === 'traces' ? (
                   <ResultsTable
                     {...table}
@@ -428,11 +432,10 @@ function ResultsTable<TRow extends ObserveTraceRow | ObserveSpanRow>({
   rowProps,
   failed,
   target,
-  colorOf,
   clock,
   investigation: { view, apply },
 }: Pick<PanelProps, 'investigation'> &
-  Pick<RowContext, 'colorOf' | 'clock'> & {
+  Pick<RowContext, 'clock'> & {
     readonly label: string;
     readonly columns: readonly Column<TRow>[];
     readonly rows: readonly TRow[];
@@ -473,7 +476,7 @@ function ResultsTable<TRow extends ObserveTraceRow | ObserveSpanRow>({
       </TableHead>
       <tbody>
         {rows.map((row) => {
-          const context: RowContext = { clock, colorOf, longest, target: target(row) };
+          const context: RowContext = { clock, longest, target: target(row) };
           const identity = rowProps(row);
           return (
             <TableRow

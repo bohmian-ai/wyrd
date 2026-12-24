@@ -6,7 +6,8 @@ import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { PasswordInput } from '@spa/components/settings/controls';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
-import { Field, Input } from '@spa/components/ui/core';
+import { HoldRegion } from '@spa/components/FacetRail';
+import { Field, Input, SelectMenu } from '@spa/components/ui/core';
 import { credentialsQueryOptions, profileQueryOptions, queryKeys } from '@spa/lib/queries';
 import { SessionController } from '@spa/lib/session';
 import { createSpaRouter } from './router';
@@ -69,6 +70,141 @@ test('Field programmatically associates labels with Input and PasswordInput with
     expect(view.container.querySelector('[role="alert"]')?.textContent).toBe('Required');
   } finally {
     view.unmount();
+  }
+});
+
+/**
+ * jsdom has neither `showPopover` nor layout, so showing is recorded and each `observe` reports one size.
+ * Its stylesheet does hide every `[popover]`, and nothing hidden takes focus, so showing also sets `display`.
+ */
+function stubPopovers() {
+  const prototype = HTMLElement.prototype;
+  Object.assign(prototype, {
+    showPopover(this: HTMLElement) {
+      this.dataset.shown = 'true';
+      this.style.display = 'block';
+    },
+    hidePopover(this: HTMLElement) {
+      delete this.dataset.shown;
+      this.style.removeProperty('display');
+    },
+  });
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(private readonly report: () => void) {}
+      observe() {
+        this.report();
+      }
+      disconnect() {}
+    },
+  );
+  return () => {
+    Reflect.deleteProperty(prototype, 'showPopover');
+    Reflect.deleteProperty(prototype, 'hidePopover');
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  };
+}
+
+test('an open menu leaves its clipping ancestors, flips above a low button, and stays inside the window', () => {
+  const restore = stubPopovers();
+  vi.spyOn(document.documentElement, 'clientWidth', 'get').mockReturnValue(390);
+  vi.spyOn(document.documentElement, 'clientHeight', 'get').mockReturnValue(800);
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(200);
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(260);
+  const button = vi.spyOn(HTMLButtonElement.prototype, 'getBoundingClientRect');
+  const view = render(<SelectMenu ariaLabel="Mark" value="line" options={[{ value: 'line', label: 'Line' }]} onChange={() => {}} />);
+  try {
+    button.mockReturnValue(new DOMRect(20, 100, 80, 32));
+    act(() => view.container.querySelector('button')?.click());
+    const panel = view.container.querySelector('[role="dialog"]') as HTMLElement;
+    expect(panel.getAttribute('popover')).toBe('manual');
+    expect(panel.dataset.shown).toBe('true');
+    expect([panel.style.left, panel.style.top]).toEqual(['20px', '138px']);
+
+    button.mockReturnValue(new DOMRect(300, 700, 80, 32));
+    window.dispatchEvent(new Event('resize'));
+    expect([panel.style.left, panel.style.top]).toEqual(['182px', '434px']);
+  } finally {
+    view.unmount();
+    restore();
+  }
+});
+
+test('SelectMenu opens on its value, skips disabled options, and returns focus on a pick or Escape', () => {
+  const restore = stubPopovers();
+  const onChange = vi.fn();
+  const outerKey = vi.fn();
+  window.addEventListener('keydown', outerKey);
+  const view = render(
+    <SelectMenu
+      ariaLabel="Aggregation"
+      prefix="View"
+      value="avg"
+      options={[
+        { value: 'avg', label: 'Average' },
+        { value: 'sum', label: 'Sum', disabled: true },
+        { value: 'max', label: 'Max' },
+      ]}
+      onChange={onChange}
+    />,
+  );
+  const press = (key: string) =>
+    act(() => {
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+  try {
+    const trigger = view.container.querySelector('button') as HTMLButtonElement;
+    expect(trigger.textContent).toBe('ViewAverage');
+    act(() => trigger.click());
+    expect(document.activeElement?.textContent).toBe('Average');
+    expect(document.activeElement?.getAttribute('aria-selected')).toBe('true');
+
+    press('ArrowDown');
+    expect(document.activeElement?.textContent).toBe('Max');
+    outerKey.mockClear();
+    press('Escape');
+    // One Escape closes the menu only, not the record or dialog around it.
+    expect(outerKey).not.toHaveBeenCalled();
+    expect(view.container.querySelector('[role="listbox"]')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(onChange).not.toHaveBeenCalled();
+
+    act(() => trigger.click());
+    act(() => [...view.container.querySelectorAll<HTMLButtonElement>('[role="option"]')][2].click());
+    expect(onChange.mock.calls).toEqual([['max']]);
+    expect(view.container.querySelector('[role="listbox"]')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  } finally {
+    window.removeEventListener('keydown', outerKey);
+    view.unmount();
+    restore();
+  }
+});
+
+test('HoldRegion reopens one list where it was left and starts another at its top', () => {
+  const list = (listKey: string) => (
+    <HoldRegion listKey={listKey} live="paused" onHold={() => {}}>
+      rows
+    </HoldRegion>
+  );
+  const region = (view: ReturnType<typeof render>) => view.container.firstElementChild as HTMLElement;
+  const first = render(list('traces'));
+  act(() => {
+    region(first).scrollTop = 240;
+    region(first).dispatchEvent(new Event('scroll'));
+  });
+  first.unmount();
+
+  const back = render(list('traces'));
+  try {
+    expect(region(back).scrollTop).toBe(240);
+    back.rerender(list('logs'));
+    expect(region(back).scrollTop).toBe(0);
+  } finally {
+    back.unmount();
+    sessionStorage.clear();
   }
 });
 

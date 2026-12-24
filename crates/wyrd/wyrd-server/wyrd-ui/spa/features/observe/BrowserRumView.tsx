@@ -8,7 +8,7 @@
  */
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, type UseQueryResult } from '@tanstack/react-query';
 import {
   Activity,
   AppWindow,
@@ -29,10 +29,23 @@ import {
 import { TimelineChart, type Quantity } from '@spa/components/Charts';
 import { DockSplitter } from '@spa/components/DockSplitter';
 import { PhaseNotice, ReadState } from '@spa/components/FacetRail';
-import { InvestigationBar } from '@spa/components/InvestigationBar';
+import { InvestigationBar, ResetZoomButton } from '@spa/components/InvestigationBar';
 import { useDock, type Dock } from '@spa/components/dock';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
-import { Chip, Dropdown, EmptyState, FOCUS, LINK, ProblemNotice, TableHead, TableRow, Tabs, cn } from '@spa/components/ui/core';
+import {
+  Chip,
+  Dropdown,
+  EmptyState,
+  FOCUS,
+  LINK,
+  MENU_ROW,
+  MENU_ROW_ACTIVE,
+  ProblemNotice,
+  TableHead,
+  TableRow,
+  Tabs,
+  cn,
+} from '@spa/components/ui/core';
 import type {
   RumErrorDetail,
   RumEvent,
@@ -49,13 +62,13 @@ import type {
   RumVitalName,
   RumVitalPoint,
 } from '@spa/generated/contracts';
-import { fmtNumber, fmtShortId } from '@spa/lib/format';
-import { RUM_TABS, type ObserveSearch } from '@spa/lib/investigation';
+import { fmtCode, fmtNumber, fmtShortId } from '@spa/lib/format';
+import { RUM_TABS, pageRange, type ObserveSearch } from '@spa/lib/investigation';
 import { rumExplorerQueryOptions } from '@spa/lib/queries';
-import { fmtTimestamp, type TimeZoneMode, type UtcRange } from '@spa/lib/time';
+import { fmtTimestamp, rowClock, type TimeZoneMode, type UtcRange } from '@spa/lib/time';
 import { fmtSpanTime } from '@spa/features/trace/SpanInspector';
 import type { PanelProps } from './ObservePage';
-import { IconButton, Meter, ResetZoom, pageRange, rowClock, traceTarget, type PageRead } from './shared';
+import { IconButton, Meter, traceTarget, type PageRead } from './shared';
 
 /* ── Request ───────────────────────────────────────────────────────────── */
 
@@ -110,6 +123,10 @@ interface Occurrence {
 /** What each tab needs to draw its section and move within it. */
 interface TabProps extends PanelProps {
   readonly data: RumExplorer;
+  /** `data` is the previous answer while the one asked for is read. */
+  readonly updating: boolean;
+  /** The window `data` covers, which is the previous one while updating. */
+  readonly range: UtcRange;
   readonly go: Go;
   readonly dock: Dock;
   readonly onFlipDock: () => void;
@@ -237,13 +254,24 @@ function Pager({
   );
 }
 
-/** Why one section is missing, or nothing when it was not refused. */
-function SectionProblem({ data, section }: { readonly data: RumExplorer; readonly section: RumExplorerSection }) {
+/** Why one section is missing: still being read, refused, or nothing when it was not asked for. */
+function SectionProblem({
+  data,
+  updating,
+  section,
+}: Pick<TabProps, 'data' | 'updating'> & { readonly section: RumExplorerSection }) {
+  if (updating) {
+    return (
+      <p role="status" className="m-0 p-4 text-[12.5px] text-[var(--muted)]">
+        Loading…
+      </p>
+    );
+  }
   const problem = data.problems.find((each) => each.section === section)?.problem;
   return (
     problem && (
       <div className="p-4">
-        <ProblemNotice problem={problem} title={`${section.charAt(0).toUpperCase()}${section.slice(1)} unavailable`} />
+        <ProblemNotice problem={problem} title={`${fmtCode(section)} unavailable`} />
       </div>
     )
   );
@@ -363,17 +391,21 @@ export function BrowserRumView({
   onTimeZoneChange,
   ...panel
 }: PanelProps & {
-  readonly query: PageRead<RumExplorer>;
+  readonly query: PageRead<RumExplorer> & Pick<UseQueryResult, 'isPlaceholderData'>;
   /** The page's Refresh control. */
   readonly refresh: ReactNode;
   readonly onTimeZoneChange: (next: TimeZoneMode) => void;
 }) {
   const { tenant, timeZone, investigation } = panel;
   const { view, apply } = investigation;
-  const { data } = query;
+  const { data, isPlaceholderData: updating } = query;
   const tab = rumTabOf(view);
   const [dock, flipDock] = useDock();
   const [occurrence, setOccurrence] = useState<Occurrence>();
+
+  // Neither the window nor the open error group is named in an answer, so remember the search it was for.
+  const [answered, setAnswered] = useState<Search>(view);
+  if (data && !updating && JSON.stringify(answered) !== JSON.stringify(view)) setAnswered(view);
 
   // Every move names its tab, so clearing a selection never falls back to the default one.
   const go: Go = (patch) => apply({ rumTab: tab, ...patch });
@@ -383,7 +415,26 @@ export function BrowserRumView({
   }
 
   const sampling = data?.performance?.sampling && samplingLabel(data.performance.sampling);
-  const tabProps = data && { ...panel, data, go, dock, onFlipDock: flipDock, onOpenError: openError };
+  // While the next answer is read the lists stay, but no record shows under another one's heading.
+  const sameGroup = answered.rumError === view.rumError && answered.rumErrorType === view.rumErrorType;
+  const shown =
+    data && updating
+      ? {
+          ...data,
+          timeline: data.timeline?.session_id === view.rumSession ? data.timeline : null,
+          occurrences: sameGroup ? data.occurrences : null,
+        }
+      : data;
+  const tabProps = shown && {
+    ...panel,
+    data: shown,
+    updating,
+    range: updating ? answered : view,
+    go,
+    dock,
+    onFlipDock: flipDock,
+    onOpenError: openError,
+  };
   return (
     <div className="flex h-full flex-col">
       <h1 className="sr-only">Browser RUM</h1>
@@ -403,7 +454,7 @@ export function BrowserRumView({
             {fmtTimestamp(view.from, timeZone)} – {fmtTimestamp(view.to, timeZone)}
           </span>
           {/* Only Performance is brushed, and it holds no selection an older window would invalidate. */}
-          {tab === 'performance' && <ResetZoom investigation={investigation} />}
+          {tab === 'performance' && <ResetZoomButton investigation={investigation} />}
           <span className="ml-auto">{refresh}</span>
         </div>
         <div className="mt-2 empty:hidden">
@@ -419,6 +470,11 @@ export function BrowserRumView({
           tabs={RUM_TABS.map((id) => ({ id, label: TAB_LABELS[id] }))}
           className="mr-auto border-b-0 [&>button]:h-11"
         />
+        {updating && (
+          <span role="status" className={NOTE}>
+            Updating…
+          </span>
+        )}
         {sampling && <span className="rounded-[5px] bg-[var(--surface-2)] px-2 py-0.5 text-[12px] text-[var(--muted)]">{sampling}</span>}
       </div>
 
@@ -487,12 +543,7 @@ function ApplicationMenu({
                 close();
                 if (name !== current) onSelect(name);
               }}
-              className={cn(
-                'flex h-8 w-full cursor-pointer items-center rounded-md border-0 bg-transparent px-2.5 text-left text-[13px] text-[var(--text)] hover:bg-[var(--declare-soft)] hover:text-[var(--declare)]',
-                name === current && 'bg-[var(--declare-soft)] font-medium text-[var(--declare)]',
-                FOCUS,
-                'focus-visible:-outline-offset-2',
-              )}
+              className={cn(MENU_ROW, name === current && MENU_ROW_ACTIVE)}
             >
               <span className="truncate">{name}</span>
             </button>
@@ -564,10 +615,10 @@ export function trendPoints(points: readonly RumVitalPoint[], from: string) {
 
 type Ranking = 'pages' | 'resources';
 
-function PerformanceTab({ data, timeZone, investigation: { view, brush }, go }: TabProps) {
+function PerformanceTab({ data, updating, range, timeZone, investigation: { brush }, go }: TabProps) {
   const [ranking, setRanking] = useState<Ranking>('pages');
   const { performance } = data;
-  if (!performance) return <SectionProblem data={data} section="performance" />;
+  if (!performance) return <SectionProblem data={data} updating={updating} section="performance" />;
   return (
     <>
       <section
@@ -605,12 +656,12 @@ function PerformanceTab({ data, timeZone, investigation: { view, brush }, go }: 
                     timeAxis={index === VITALS.length - 1}
                     legend={false}
                     plot={{
-                      from: view.from,
-                      to: view.to,
+                      from: range.from,
+                      to: range.to,
                       intervalMs: null,
                       mark: 'line',
                       area: true,
-                      series: [{ id: name, label: `${name} p75`, quantity, points: trendPoints(points, view.from) }],
+                      series: [{ id: name, label: `${name} p75`, quantity, points: trendPoints(points, range.from) }],
                     }}
                   />
                 ) : (
@@ -782,10 +833,10 @@ function eventText(event: RumEvent): readonly [title: string, detail: string] {
   }
 }
 
-function SessionsTab({ data, base, timeZone, investigation: { view }, go, dock, onFlipDock, onOpenError }: TabProps) {
+function SessionsTab({ data, updating, range, base, timeZone, investigation: { view }, go, dock, onFlipDock, onOpenError }: TabProps) {
   const { sessions, timeline } = data;
   const open = view.rumSession !== undefined;
-  const clock = rowClock(view, timeZone);
+  const clock = rowClock(range, timeZone);
   const at = (iso: string) => <code className="text-[12px] text-[var(--muted)]">{clock.format(new Date(iso))}</code>;
   const listed = sessions?.sessions.find((each) => each.session_id === view.rumSession);
   const context = listed ?? timeline?.events[0];
@@ -793,7 +844,7 @@ function SessionsTab({ data, base, timeZone, investigation: { view }, go, dock, 
   const compact = open && dock === 'right';
 
   const list = !sessions ? (
-    <SectionProblem data={data} section="sessions" />
+    <SectionProblem data={data} updating={updating} section="sessions" />
   ) : (
     <>
       <div className={HEAD_ROW}>
@@ -893,7 +944,7 @@ function SessionsTab({ data, base, timeZone, investigation: { view }, go, dock, 
         </>
       }
     >
-      <SectionProblem data={data} section="timeline" />
+      {!timeline && <SectionProblem data={data} updating={updating} section="timeline" />}
       {timeline?.events.length === 0 && <EmptyState title="No events for this session in this window" />}
       <ol aria-label="Events" className="m-0 list-none px-[18px] pb-4">
         {timeline?.events.map(({ event }) => {
@@ -940,6 +991,8 @@ const OPEN = 'inline-flex shrink-0 items-center gap-1 text-[12px]';
 
 function ErrorsTab({
   data,
+  updating,
+  range,
   tenant,
   viewer,
   timeZone,
@@ -953,13 +1006,13 @@ function ErrorsTab({
   const { errors, occurrences } = data;
   const { rumError: message, rumErrorType: type } = view;
   const open = message !== undefined && type !== undefined;
-  const clock = rowClock(view, timeZone);
+  const clock = rowClock(range, timeZone);
   const at = (iso: string) => <code className="text-[12px] text-[var(--muted)]">{clock.format(new Date(iso))}</code>;
   // An occurrence belongs to one group; Back to another group leaves it behind.
   const shown = occurrence && occurrence.type === type && occurrence.message === message ? occurrence : undefined;
 
   const list = !errors ? (
-    <SectionProblem data={data} section="errors" />
+    <SectionProblem data={data} updating={updating} section="errors" />
   ) : (
     <>
       <div className={HEAD_ROW}>
@@ -1014,7 +1067,7 @@ function ErrorsTab({
       list={list}
       meta={<code className="[overflow-wrap:anywhere]">{message || '(no message)'}</code>}
     >
-      <SectionProblem data={data} section="occurrences" />
+      {!occurrences && <SectionProblem data={data} updating={updating} section="occurrences" />}
       {occurrences && (
         <>
           <div className="flex min-h-11 items-center gap-2 px-[18px]">

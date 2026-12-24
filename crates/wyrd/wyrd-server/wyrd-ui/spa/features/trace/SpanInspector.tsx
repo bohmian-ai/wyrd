@@ -24,20 +24,21 @@ import {
   Terminal,
   type LucideIcon,
 } from 'lucide-react';
-import { ReadState, readProblem } from '@spa/components/FacetRail';
+import { ReadState } from '@spa/components/FacetRail';
 import type { Dock } from '@spa/components/dock';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
 import { JsonFields } from '@spa/components/ui/JsonFields';
 import { Badge, Button, EmptyState, LINK, ProblemNotice, Tabs, cn } from '@spa/components/ui/core';
 import type { JsonValue, TraceSpanDetailResponse, TraceSpanSummary } from '@spa/generated/contracts';
-import { fmtNumber, parseInstant } from '@spa/lib/format';
+import { fmtCode, fmtNumber, hashText, parseInstant } from '@spa/lib/format';
 import type { TraceSearch, TraceSelection } from '@spa/lib/investigation';
+import { shownProblem } from '@spa/lib/problems';
 import {
   observeLogDetailQueryOptions,
   observeLogsSearchQueryOptions,
   traceSpanDetailQueryOptions,
 } from '@spa/lib/queries';
-import { fmtTimestamp, unixNanoRange, type TimeZoneMode, type UtcRange } from '@spa/lib/time';
+import { MILLISECOND_CLOCK, fmtTimestamp, unixNanoRange,type TimeZoneMode, type UtcRange } from '@spa/lib/time';
 
 /* ── One span ──────────────────────────────────────────────────────────── */
 
@@ -76,16 +77,9 @@ export function fmtSpanTime(ms: number): string {
   return ms < 100_000 ? `${(ms / 1000).toFixed(2)} s` : `${fmtNumber(Math.round(ms / 1000))} s`;
 }
 
-const CLOCK = {
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  fractionalSecondDigits: 3,
-  hourCycle: 'h23',
-} as const;
 const CLOCKS: Readonly<Record<TimeZoneMode, Intl.DateTimeFormat>> = {
-  utc: new Intl.DateTimeFormat('en-US', { ...CLOCK, timeZone: 'UTC' }),
-  local: new Intl.DateTimeFormat('en-US', CLOCK),
+  utc: new Intl.DateTimeFormat('en-US', { ...MILLISECOND_CLOCK, timeZone: 'UTC' }),
+  local: new Intl.DateTimeFormat('en-US', MILLISECOND_CLOCK),
 };
 
 /** Recorded epoch nanoseconds as a clock time → "14:59:46.147". */
@@ -123,12 +117,12 @@ const SERVICE_COLORS = [
   'var(--series-5)',
 ] as const;
 
-export type ColorOf = (service: string | null | undefined) => string;
-
-/** Colors by position, so services added to the end never recolor the ones before them. */
-export function serviceColors(services: readonly string[]): ColorOf {
-  const colors = new Map(services.map((name, index) => [name, SERVICE_COLORS[index % SERVICE_COLORS.length]]));
-  return (service) => colors.get(service ?? '') ?? 'var(--muted)';
+/**
+ * A service's color, from its name alone, so it is the same in every list and trace.
+ * ponytail: six colors, so two services can share one; the name is always written beside it.
+ */
+export function serviceColor(name: string | null | undefined): string {
+  return name ? SERVICE_COLORS[hashText(name) % SERVICE_COLORS.length] : 'var(--muted)';
 }
 
 /* ── Recorded payloads ─────────────────────────────────────────────────── */
@@ -419,7 +413,7 @@ function Messages({
         <div key={index} className={cn('min-w-0', index > 0 && 'mt-2.5 border-t border-[var(--border-soft)] pt-2.5')}>
           {role && (
             <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-[12px] font-medium text-[var(--muted)]">
-              <span>{role.charAt(0).toUpperCase() + role.slice(1)}</span>
+              <span>{fmtCode(role)}</span>
               {finishReason && <span className="font-mono font-normal [overflow-wrap:anywhere]">{finishReason}</span>}
             </div>
           )}
@@ -729,7 +723,6 @@ export function SpanInspector({
   selection,
   listed,
   traceRange,
-  colorOf,
   layout,
   share,
   onFlipDock,
@@ -743,7 +736,6 @@ export function SpanInspector({
   /** The selected span among those loaded; a linked one may be on a later page. */
   readonly listed: TraceSpanSummary | undefined;
   readonly traceRange: UtcRange | null;
-  readonly colorOf: ColorOf;
   readonly layout: Dock | 'stacked';
   readonly share: number;
   readonly onFlipDock: () => void;
@@ -806,7 +798,7 @@ export function SpanInspector({
       )}
     >
       {summary ? (
-        <SpanHeader summary={summary} color={colorOf(summary.service_name)} below={below} actions={actions} />
+        <SpanHeader summary={summary} color={serviceColor(summary.service_name)} below={below} actions={actions} />
       ) : (
         <div className="flex min-h-[44px] items-center px-[19px] pt-2 text-[14px] font-semibold">
           Span
@@ -1031,7 +1023,7 @@ function CorrelatedLogs({
         )}
       </div>
       {bySpan && spanDetail.error ? (
-        <ProblemNotice problem={readProblem(spanDetail.error)} />
+        <ProblemNotice problem={shownProblem(spanDetail.error)} />
       ) : (
         <ReadState query={logs} loading="Loading correlated logs…">
           {(page) => (

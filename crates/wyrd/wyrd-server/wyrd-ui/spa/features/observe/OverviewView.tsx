@@ -9,7 +9,7 @@ import { useState, type ReactNode } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowUpRight, CircleX, FileText, Server, Waypoints, type LucideIcon } from 'lucide-react';
-import { ReadState, readProblem } from '@spa/components/FacetRail';
+import { ReadState } from '@spa/components/FacetRail';
 import { EmptyState, FOCUS, LINK, TableHead, TableRow, cn } from '@spa/components/ui/core';
 import type {
   HomeServiceSummary,
@@ -19,11 +19,12 @@ import type {
 } from '@spa/generated/contracts';
 import { fmtNumber } from '@spa/lib/format';
 import { observeFilters, traceOrigin, type ObserveSearch } from '@spa/lib/investigation';
+import { shownProblem } from '@spa/lib/problems';
 import { observeOverviewSectionQueryOptions } from '@spa/lib/queries';
-import type { UtcRange } from '@spa/lib/time';
+import { rowClock, type UtcRange } from '@spa/lib/time';
 import { fmtSpanTime, serviceLabel } from '@spa/features/trace/SpanInspector';
 import type { PanelProps } from './ObservePage';
-import { Meter, SortHeader, Trend, bucketSeries, fmtInterval, rowClock, traceTarget, type PageRead, type TrendFrame } from './shared';
+import { Meter, SortHeader, Trend, bucketSeries, fmtInterval, traceTarget, type PageRead, type TrendFrame } from './shared';
 
 /** The sections on screen, each read on its own. */
 export const OVERVIEW_SECTIONS = [
@@ -254,7 +255,7 @@ function Total<T>({
       {query.data !== undefined ? (
         <span>{children(query.data)}</span>
       ) : query.error ? (
-        <span role="alert" title={readProblem(query.error).title}>
+        <span role="alert" title={shownProblem(query.error).title}>
           {noun} unavailable{' '}
           <button
             type="button"

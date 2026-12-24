@@ -15,7 +15,7 @@ import { Entry } from '@spa/components/onboarding';
 import { Button, CONTROL, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
 import { WorkspaceShell } from '@spa/components/WorkspaceShell';
 import type { BrowserSessionView } from '@spa/generated/contracts';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { SpaHttpError, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { profileQueryOptions, queryKeys, selectedSessionQueryOptions } from '@spa/lib/queries';
 import { consumePendingProviderLogin, type RecentEntry, type SessionController } from '@spa/lib/session';
 import { isValidTenantKey } from '@spa/lib/tenant';
@@ -38,6 +38,11 @@ export function TopBarActions({ children }: { children: ReactNode }) {
 export function SidebarExtra({ children }: { children: ReactNode }) {
   const { sidebar } = use(ShellSlotsContext);
   return sidebar && createPortal(children, sidebar);
+}
+
+/** Whether what a page puts in the sidebar is on screen: the desktop sidebar or the navigation drawer is open. */
+export function useSidebarVisible(): boolean {
+  return use(ShellSlotsContext).sidebar !== null;
 }
 
 /**
@@ -174,7 +179,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
         }
         // Keep private content hidden while offering manual retry.
         controller.hideUntilReconciled();
-        setReconcileProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+        setReconcileProblem(shownProblem(cause));
       } finally {
         if (activeRef.current) setReconciling(false);
       }

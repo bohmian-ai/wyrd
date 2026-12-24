@@ -1051,6 +1051,11 @@ export function rumExplorerQueryOptions(tenantKey: string, viewerId: string, que
   return queryOptions({
     queryKey: queryKeys.rumExplorer(tenantKey, viewerId, query),
     queryFn: ({ signal }): Promise<RumExplorer> => getRumExplorer(tenantKey, query, signal),
+    // Another session, error or tab of one application keeps the page up; another tenant, viewer or application never shows here.
+    placeholderData: (previous: RumExplorer | undefined, previousQuery) => {
+      const [, tenant, viewer, , , last] = previousQuery?.queryKey ?? [];
+      return tenant === tenantKey && viewer === viewerId && last?.app === query.app ? previous : undefined;
+    },
     ...CACHE_TIERS.analytical,
   });
 }

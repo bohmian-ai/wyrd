@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { HomeServiceSummary } from '@spa/generated/contracts';
-import { parseObserveSearch } from '@spa/lib/investigation';
+import { pageRange, parseObserveSearch } from '@spa/lib/investigation';
 import { pagesBefore, rumTabOf, trendPoints } from './BrowserRumView';
 import { aggregationsFor, plotRequests, seriesSummary } from './MetricsView';
 import { sortServices } from './OverviewView';
@@ -50,6 +50,13 @@ test('a page knows its position only when its cursor was followed', () => {
   expect(pagesBefore([], undefined)).toBe(0);
   expect(pagesBefore(['a', 'b'], 'b')).toBe(2);
   expect(pagesBefore(['a'], 'linked')).toBeUndefined();
+});
+
+test('a page names its rows by position, or only counts them when its position is unknown', () => {
+  expect(pageRange(31, 1, 81)).toBe('51–81 of 81');
+  expect(pageRange(50, 0)).toBe('1–50');
+  expect(pageRange(12, undefined)).toBe('12 rows');
+  expect(pageRange(0, 0, 0)).toBe('0 of 0');
 });
 
 test('unmeasured trend buckets are gaps, not bridged lines', () => {

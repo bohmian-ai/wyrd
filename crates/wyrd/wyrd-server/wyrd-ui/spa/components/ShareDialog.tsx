@@ -9,7 +9,7 @@ import { Share2 } from 'lucide-react';
 import { Button, CopyButton, Input, Modal, Notice, ProblemNotice } from '@spa/components/ui/core';
 import type { ShortLinkTarget } from '@spa/generated/contracts';
 import { postCreateShortLink } from '@spa/lib/http';
-import { SpaHttpError, localFailureDisplay } from '@spa/lib/problems';
+import { shownProblem } from '@spa/lib/problems';
 
 export interface ShareDialogProps {
   readonly tenantKey: string;
@@ -111,11 +111,7 @@ export function ShareDialog({
             <Notice tone="warn" title="Nothing to share" detail="This view is not ready to share yet." />
           )}
           {create.isError && (
-            <ProblemNotice
-              problem={
-                create.error instanceof SpaHttpError ? create.error.problem : localFailureDisplay('network')
-              }
-            />
+            <ProblemNotice problem={shownProblem(create.error)} />
           )}
           {url && (
             <div className="grid gap-2">

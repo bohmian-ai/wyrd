@@ -44,6 +44,11 @@ const verifyIds = (j: Journey) => attributes(verifyRows(j), 'data-execution-id')
 const logRows = (j: Journey) => j.page.locator('tbody tr[data-log-id]');
 const alertWith = (j: Journey, text: string | RegExp) => j.page.getByRole('alert').filter({ hasText: text });
 const button = (j: Journey, name: string) => j.page.getByRole('button', { name, exact: true });
+/** Pick `option` from the menu whose button is named `menu` followed by its current value. */
+async function pick(j: Journey, menu: string, option: string): Promise<void> {
+  await j.page.getByRole('button', { name: new RegExp(`^${menu} `) }).click();
+  await j.page.getByRole('option', { name: option, exact: true }).click();
+}
 const facet = (j: Journey, field: string) => j.page.locator(`[data-facet-field="${field}"]`);
 const editor = (j: Journey, label: string) => j.page.locator(`textarea[aria-label="${label}"]`);
 const plot = (j: Journey, label: string) => j.page.locator(`[role="img"][aria-label="${label}"]`);
@@ -788,7 +793,6 @@ test(
 
     await journey(fixture, async (j) => {
       const execute = `/dashboards/${id}/execute`;
-      const preset = j.page.getByLabel('Time range preset');
       await j.signIn(admin.username, consolePath(api.tenant.key, `/dashboards/${id}`));
       await panelShows(j, 'p1', 42);
       await panelShows(j, 'p2', 99);
@@ -810,7 +814,7 @@ test(
       await panelShows(j, 'p1', 42);
 
       const pending = await holdResponse(j.page, requestTo('POST', execute));
-      await preset.selectOption('1h');
+      await pick(j, 'Time range preset', 'Last 1h');
       expect((await pending.fetched).status).toBe(200);
       j.recorder.reset();
       await saveLayout(j, 'Shift+ArrowDown', 3);
@@ -820,7 +824,7 @@ test(
       await panelShows(j, 'p1', 42);
 
       const failure = await intercept(j.page, requestTo('POST', execute), answerProblem(400, 'WYRD_VALA_400_QUERY_INVALID_SQL'));
-      await preset.selectOption('7d');
+      await pick(j, 'Time range preset', 'Last 7d');
       await waitVisible(j.page.getByText('WYRD_VALA_400_QUERY_INVALID_SQL'));
       expect(failure.hits()).toBe(1);
       j.recorder.reset();
@@ -899,11 +903,10 @@ test(
 
       // One request covers every panel, and the last chosen range wins over a held older one.
       j.recorder.reset();
-      const preset = j.page.getByLabel('Time range preset');
       const stale = await holdResponse(j.page, requestTo('POST', execute));
-      await preset.selectOption('1h');
+      await pick(j, 'Time range preset', 'Last 1h');
       expect((await stale.fetched).status).toBe(200);
-      await preset.selectOption('24h');
+      await pick(j, 'Time range preset', 'Last 24h');
       await expect.poll(() => j.requests('POST', execute).length).toBe(2);
       stale.release();
       expect(await stale.outcome).toBe('aborted');
@@ -1627,15 +1630,19 @@ test(
       // Presentation lives in the URL and reads nothing.
       await j.recorder.waitForSettled();
       j.recorder.reset();
+      const headings = j.page.locator('thead th');
+      expect(await headings.allTextContents()).toEqual(['Time', 'Level', 'Service', 'Message', 'Trace']);
+      await button(j, 'Columns').click();
       await button(j, 'Flip columns').click();
       await expect.poll(() => j.param('cols')).toBe('["trace","body","service","severity","time"]');
-      expect(await j.page.locator('thead th').allTextContents()).toEqual(['trace', 'body', 'service', 'severity', 'time']);
+      await expect.poll(() => headings.allTextContents()).toEqual(['Trace', 'Message', 'Service', 'Level', 'Time']);
+      await j.page.keyboard.press('Escape');
       await button(j, 'Wrap').click();
       await expect.poll(() => j.param('wrap')).toBe('1');
       expect(j.analytical()).toEqual([]);
 
       // One selected record opens from its row, its URL, Back and Forward.
-      const drawer = j.page.getByRole('dialog', { name: 'Log record' });
+      const drawer = j.page.locator('aside[aria-label="Log record"]');
       await logRows(j).nth(7).click();
       await waitVisible(drawer.getByText(`${service} line 7`));
       const selected = JSON.parse(j.param('log') ?? 'null') as { row_id: string } | null;
@@ -2589,7 +2596,7 @@ test(
       // A delivery that breaks without an abort is reported as a failure, not as a cancellation.
       j.recorder.reset();
       await intercept(j.page, requestTo('POST', seriesPath), (route) => route.abort('failed'), 1);
-      await j.page.getByLabel('Metric aggregation').selectOption('max');
+      await pick(j, 'Metric aggregation', 'Max');
       await expect.poll(() => j.requests('POST', seriesPath).map((each) => [each.failed, each.cancelled])).toContainEqual([true, false]);
       await expect.poll(() => drawnValues(j, metric)).toEqual([20]);
     });
@@ -2730,7 +2737,7 @@ test(
       await j.follow(path);
       await expect.poll(() => drawnGroups(j, metric)).toEqual([{}]);
       const held = await holdResponse(j.page, requestTo('POST', seriesPath, '"aggregation":"max"'));
-      await j.page.getByLabel('Metric aggregation').selectOption('max');
+      await pick(j, 'Metric aggregation', 'Max');
       expect((await held.fetched).status).toBe(200);
 
       const second = await j.context.newPage();

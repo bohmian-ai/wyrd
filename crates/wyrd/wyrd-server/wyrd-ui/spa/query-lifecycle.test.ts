@@ -11,6 +11,7 @@ import {
   observeMetricSeriesQueryOptions,
   profileQueryOptions,
   publishSavedAsset,
+  rumExplorerQueryOptions,
 } from './lib/queries';
 import {
   clearPendingProviderLogin,
@@ -323,6 +324,48 @@ test('pending provider login marker requires fixed return, clears on abandonment
   // Stale marker (>10 min) never emits a false login notification.
   markPendingProviderLogin('board-a', 1_000);
   expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 1_000 + 11 * 60 * 1000 })).toBe(false);
+});
+
+test('Browser RUM keeps the last answer up within one application, never across tenant, viewer or application', async () => {
+  const fetchMock = vi.fn<typeof fetch>(() => new Promise<Response>(() => {}));
+  fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ problems: [] }), { status: 200 }));
+  vi.stubGlobal('fetch', fetchMock);
+  const client = createSessionQueryClient();
+  const view = {
+    app: 'shop',
+    applications: true,
+    tab: 'sessions',
+    from: '2026-12-23T00:00:00Z',
+    to: '2026-12-23T01:00:00Z',
+    session: null,
+    error: null,
+    error_type: null,
+    message: null,
+    page: null,
+    cursor: null,
+    occurrence_cursor: null,
+    event_cursor: null,
+  } as const;
+  const answered = rumExplorerQueryOptions('acme', 'user-1', view);
+  await client.prefetchQuery(answered);
+  const shownAfter = (next: typeof answered) => {
+    const observer = new QueryObserver(client, answered);
+    const unsubscribe = observer.subscribe(() => {});
+    observer.setOptions(next);
+    const { data, isPlaceholderData } = observer.getCurrentResult();
+    unsubscribe();
+    return data === undefined ? 'nothing' : isPlaceholderData ? 'previous' : 'own';
+  };
+  try {
+    expect(shownAfter(answered)).toBe('own');
+    expect(shownAfter(rumExplorerQueryOptions('acme', 'user-1', { ...view, session: 's1' }))).toBe('previous');
+    expect(shownAfter(rumExplorerQueryOptions('acme', 'user-1', { ...view, app: 'admin' }))).toBe('nothing');
+    expect(shownAfter(rumExplorerQueryOptions('acme', 'user-2', view))).toBe('nothing');
+    expect(shownAfter(rumExplorerQueryOptions('globex', 'user-1', view))).toBe('nothing');
+  } finally {
+    client.clear();
+    vi.unstubAllGlobals();
+  }
 });
 
 test('same-tenant navigation guard keeps cumulative selected-session fetches at 1', async () => {

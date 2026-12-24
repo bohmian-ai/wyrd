@@ -42,7 +42,7 @@ import {
   cn,
 } from '@spa/components/ui/core';
 import { postPasswordChange } from '@spa/lib/http';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { SpaHttpError, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import {
   credentialsQueryOptions,
   issueViewerCredential,
@@ -188,7 +188,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
         handleExpired();
         return;
       }
-      setCreateProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setCreateProblem(shownProblem(cause));
     } finally {
       setCreateBusy(false);
     }
@@ -207,7 +207,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
         handleExpired();
         return;
       }
-      setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setActionProblem(shownProblem(cause));
       setRevokeTarget(null);
     } finally {
       setRevokeBusy(false);
@@ -235,7 +235,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
         return;
       }
       setPasswordBusy(false);
-      setPasswordProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setPasswordProblem(shownProblem(cause));
     }
   }
 
@@ -259,7 +259,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
         window.location.assign(targetLogin);
         return;
       }
-      setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setActionProblem(shownProblem(cause));
     }
   }
 

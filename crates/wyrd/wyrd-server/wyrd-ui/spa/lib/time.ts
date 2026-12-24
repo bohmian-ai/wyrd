@@ -189,6 +189,33 @@ export function fmtTimestamp(isoOrMs: string | number | null | undefined, mode: 
   }).format(d);
 }
 
+/** Clock options down to the millisecond → "14:59:46.147". */
+export const MILLISECOND_CLOCK = {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  fractionalSecondDigits: 3,
+  hourCycle: 'h23',
+} as const satisfies Intl.DateTimeFormatOptions;
+
+/** Whether row times need a date: the window touches more than one day in the viewer's zone. */
+export function spansDays(range: UtcRange, timeZone: TimeZoneMode): boolean {
+  const day = new Intl.DateTimeFormat('en-US', { dateStyle: 'short', timeZone: timeZone === 'utc' ? 'UTC' : undefined });
+  return day.format(new Date(range.from)) !== day.format(new Date(range.to));
+}
+
+/** Row times to the second → "14:59:53", or "Dec 17, 14:59:53" when the window spans days. */
+export function rowClock(range: UtcRange, timeZone: TimeZoneMode): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+    ...(spansDays(range, timeZone) && { month: 'short', day: 'numeric' }),
+    timeZone: timeZone === 'utc' ? 'UTC' : undefined,
+  });
+}
+
 /** Convert an ISO UTC string to an HTML `datetime-local` input value in the active mode. */
 export function toDateTimeInput(iso: string, mode: TimeZoneMode): string {
   const ms = Date.parse(iso);

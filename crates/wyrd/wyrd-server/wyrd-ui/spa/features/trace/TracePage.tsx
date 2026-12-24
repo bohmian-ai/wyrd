@@ -23,7 +23,6 @@ import { useInfiniteQuery } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowLeft, ChevronDown, ChevronRight, Link2, Search } from 'lucide-react';
 import { DockSplitter } from '@spa/components/DockSplitter';
-import { readProblem } from '@spa/components/FacetRail';
 import { ShareDialog } from '@spa/components/ShareDialog';
 import { useDock, type Dock } from '@spa/components/dock';
 import {
@@ -47,6 +46,7 @@ import {
   type TraceSearch,
   type TraceSelection,
 } from '@spa/lib/investigation';
+import { shownProblem } from '@spa/lib/problems';
 import { traceSpansInfiniteQueryOptions } from '@spa/lib/queries';
 import { readTimeZoneMode, unixNanoRange, type TimeZoneMode } from '@spa/lib/time';
 import { TopBarActions, useRecordRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
@@ -56,12 +56,11 @@ import {
   clockTime,
   fmtSpanTime,
   isError,
-  serviceColors,
+  serviceColor,
   serviceLabel,
   spanKind,
   spanStatus,
   spanSymbol,
-  type ColorOf,
 } from './SpanInspector';
 
 const ROW_HEIGHT = 26;
@@ -283,9 +282,7 @@ function TraceInspector({
     const { ordered, edges } = buildSpanHierarchy(allSpans);
     return { rows: spanRows(ordered), edges };
   }, [allSpans]);
-  // Spans arrive in start order, so a later page never recolors a service.
   const services = useMemo(() => [...new Set(allSpans.map((span) => span.service_name ?? ''))], [allSpans]);
-  const colorOf = useMemo(() => serviceColors(services), [services]);
   const errors = useMemo(() => allSpans.filter(isError).length, [allSpans]);
 
   const hasSpans = allSpans.length > 0;
@@ -365,7 +362,7 @@ function TraceInspector({
   }
 
   const root = allSpans.find((span) => !span.parent_span_id) ?? allSpans[0];
-  const plot = { rows: visible, found, colorOf, selectedId, orphansKnown: allPagesLoaded, stacked: narrow, onSelect: selectSpan };
+  const plot = { rows: visible, found, selectedId, orphansKnown:allPagesLoaded, stacked: narrow, onSelect: selectSpan };
 
   return (
     <div className={cn('flex flex-col', narrow ? 'min-h-full' : 'h-full min-h-0')}>
@@ -491,7 +488,7 @@ function TraceInspector({
         <section aria-label="Trace plot" className="flex min-h-0 min-w-0 flex-1 flex-col">
           {spansQuery.error && (
             <div className="grid shrink-0 gap-2 p-4">
-              <ProblemNotice problem={readProblem(spansQuery.error)} />
+              <ProblemNotice problem={shownProblem(spansQuery.error)} />
               <div>
                 {hasSpans ? (
                   <Button
@@ -557,7 +554,6 @@ function TraceInspector({
             selection={{ ...selection, span: spanId }}
             listed={selectedRow?.span}
             traceRange={traceStart && traceEnd ? unixNanoRange(traceStart, traceEnd) : null}
-            colorOf={colorOf}
             layout={layout}
             share={shares[dock]}
             onFlipDock={flipDock}
@@ -574,7 +570,7 @@ function TraceInspector({
         >
           {services.map((name) => (
             <li key={name} className="inline-flex min-w-0 items-center gap-1.5">
-              <Swatch color={colorOf(name)} />
+              <Swatch color={serviceColor(name)} />
               <span className="truncate">{serviceLabel(name)}</span>
             </li>
           ))}
@@ -604,7 +600,6 @@ interface PlotProps {
   readonly rows: readonly SpanRow[];
   /** Spans matching the search on this page, or else the one the trace was opened from. */
   readonly found: ReadonlySet<string>;
-  readonly colorOf: ColorOf;
   readonly selectedId: string | undefined;
   /** Whether a missing parent is really missing rather than on a page not loaded yet. */
   readonly orphansKnown: boolean;
@@ -617,7 +612,7 @@ function placement(span: TraceSpanSummary, bounds: TraceBounds): Zoom {
   return { lo, hi: lo + span.duration_nano / bounds.length };
 }
 
-const paintOf = (span: TraceSpanSummary, colorOf: ColorOf) => (isError(span) ? 'var(--danger)' : colorOf(span.service_name));
+const paintOf = (span: TraceSpanSummary) => (isError(span) ? 'var(--danger)' : serviceColor(span.service_name));
 
 function HierarchyBadges({ row, orphansKnown }: { readonly row: SpanRow; readonly orphansKnown: boolean }) {
   return (
@@ -640,7 +635,6 @@ function HierarchyBadges({ row, orphansKnown }: { readonly row: SpanRow; readonl
 function SpanLanes({
   rows,
   found,
-  colorOf,
   selectedId,
   orphansKnown,
   stacked,
@@ -743,7 +737,7 @@ function SpanLanes({
                 <span>Operation</span>
                 <span className="tabular-nums">{plural(spans.length, 'span')}</span>
               </div>
-              <Minimap track={track} spans={spans} bounds={bounds} colorOf={colorOf} zoom={zoom} onZoom={onZoom} />
+              <Minimap track={track} spans={spans} bounds={bounds} zoom={zoom} onZoom={onZoom} />
             </div>
             <div className={cn(columns, 'h-[29px] border-b border-[var(--border-soft)]')}>
               <div className="flex items-center px-3.5">
@@ -813,7 +807,7 @@ function SpanLanes({
                       size={14}
                       aria-label={`${symbol} span`}
                       className="shrink-0"
-                      style={{ color: failed ? 'var(--danger-text)' : colorOf(span.service_name) }}
+                      style={{ color: failed ? 'var(--danger-text)' : serviceColor(span.service_name) }}
                     />
                     <span
                       title={span.name}
@@ -827,7 +821,7 @@ function SpanLanes({
                     </span>
                     {(!row.parent || row.parent.span.service_name !== span.service_name) && (
                       <span className="inline-flex max-w-[45%] shrink-0 items-center gap-[5px] text-[12px] text-[var(--muted)]">
-                        <Swatch color={colorOf(span.service_name)} />
+                        <Swatch color={serviceColor(span.service_name)} />
                         <span className="truncate">{serviceLabel(span.service_name)}</span>
                       </span>
                     )}
@@ -844,7 +838,7 @@ function SpanLanes({
                       span={span}
                       bounds={bounds}
                       zoom={zoom}
-                      paint={paintOf(span, colorOf)}
+                      paint={paintOf(span)}
                       capped={row.childCount > 0 && open}
                       active={active}
                       timeZone={timeZone}
@@ -959,14 +953,12 @@ function Minimap({
   track,
   spans,
   bounds,
-  colorOf,
   zoom,
   onZoom,
 }: {
   readonly track: RefObject<HTMLDivElement | null>;
   readonly spans: readonly TraceSpanSummary[];
   readonly bounds: TraceBounds;
-  readonly colorOf: ColorOf;
   readonly zoom: Zoom;
   readonly onZoom: (zoom: Zoom) => void;
 }) {
@@ -977,13 +969,13 @@ function Minimap({
     const byColor = new Map<string, string>();
     spans.forEach((span, index) => {
       const { lo, hi } = placement(span, bounds);
-      const paint = paintOf(span, colorOf);
+      const paint = paintOf(span);
       const x = Math.min(996, lo * 1000);
       const width = Math.max(4, Math.min(1000 - x, (hi - lo) * 1000));
       byColor.set(paint, `${byColor.get(paint) ?? ''}M${x.toFixed(1)} ${(3 + index * step).toFixed(1)}h${width.toFixed(1)}`);
     });
     return [...byColor];
-  }, [spans, bounds, colorOf]);
+  }, [spans, bounds]);
 
   function fractionAt(event: PointerEvent<HTMLDivElement>) {
     const box = event.currentTarget.getBoundingClientRect();
@@ -1040,7 +1032,6 @@ const nodeY = (index: number) => 14 + index * 55;
 function SpanGraph({
   rows,
   found,
-  colorOf,
   selectedId,
   orphansKnown,
   stacked,
@@ -1128,7 +1119,7 @@ function SpanGraph({
               aria-current={active ? 'true' : undefined}
               title={span.name}
               onClick={() => onSelect(span.span_id)}
-              style={{ left: nodeX(row), top: nodeY(index), ...NODE, borderLeftColor: paintOf(span, colorOf) }}
+              style={{ left: nodeX(row), top: nodeY(index), ...NODE, borderLeftColor: paintOf(span) }}
               className={cn(
                 'absolute grid cursor-pointer content-center gap-px rounded-[3px] border border-l-[3px] border-[var(--border)] px-2 py-[3px] text-left text-[13px] text-[var(--text)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--declare)]',
                 active
@@ -1149,7 +1140,7 @@ function SpanGraph({
                 <HierarchyBadges row={row} orphansKnown={orphansKnown} />
               </span>
               <span className="flex min-w-0 items-center gap-[5px] text-[12px] leading-[16px] text-[var(--muted)]">
-                <Swatch color={colorOf(span.service_name)} />
+                <Swatch color={serviceColor(span.service_name)} />
                 {/* The padding keeps the clip edge off the last letter when the canvas is scaled down. */}
                 <span className="truncate pr-1">{serviceLabel(span.service_name)}</span>
                 <span className="ml-[3px] shrink-0 tabular-nums">{fmtSpanTime(span.duration_ms)}</span>

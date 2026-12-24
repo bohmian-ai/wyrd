@@ -7,14 +7,14 @@
  * field never hides its siblings, and a selected value stays listed even when
  * the page of values does not contain it.
  */
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { hashKey, useQueries, type UseQueryResult } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, Maximize2, Minimize2, Play, Search, X } from 'lucide-react';
 import { Button, Checkbox, FOCUS, Input, ProblemNotice, cn } from '@spa/components/ui/core';
 import { SqlEditor } from '@spa/components/SqlEditor';
-import { fmtNumber } from '@spa/lib/format';
+import { fmtNumber, hashText } from '@spa/lib/format';
 import { useSettled, type HoldSource, type InvestigationPhase, type LiveState } from '@spa/lib/investigation';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { shownProblem } from '@spa/lib/problems';
 import { facetFieldQueryOptions, type FacetKeyInput, type FacetSection } from '@spa/lib/queries';
 
 export interface FacetRailField<TField extends string> {
@@ -256,7 +256,7 @@ function FacetValues({
       })}
       {last?.error ? (
         <div className="grid gap-1.5">
-          <ProblemNotice problem={readProblem(last.error)} />
+          <ProblemNotice problem={shownProblem(last.error)} />
           <Button type="button" size="xs" disabled={last.isFetching} onClick={() => void last.refetch()}>
             Retry
           </Button>
@@ -282,10 +282,6 @@ function FacetValues({
   );
 }
 
-export function readProblem(error: Error): ShownProblem {
-  return error instanceof SpaHttpError ? error.problem : localFailureDisplay('network');
-}
-
 /** One read on its own: its data as soon as it has any, otherwise its own loading or problem. */
 export function ReadState<T>({
   query,
@@ -300,7 +296,7 @@ export function ReadState<T>({
     <>
       {query.error && (
         <div className="grid gap-3 p-4">
-          <ProblemNotice problem={readProblem(query.error)} />
+          <ProblemNotice problem={shownProblem(query.error)} />
           <div>
             <Button type="button" size="xs" disabled={query.isFetching} onClick={() => void query.refetch()}>
               Retry
@@ -511,13 +507,39 @@ export function PageControls({
   );
 }
 
-/** A scrolling list whose live rows stay still while the reader points at, focuses, or scrolls it. */
+/** Where the reader left one list, kept for this browser tab. */
+const scrollKey = (listKey: string) => `wyrd-list-scroll:${hashText(listKey)}`;
+
+function savedScroll(listKey: string): number {
+  try {
+    return Number(sessionStorage.getItem(scrollKey(listKey)));
+  } catch {
+    return 0;
+  }
+}
+
+function saveScroll(listKey: string, top: number): void {
+  try {
+    if (top > 0) sessionStorage.setItem(scrollKey(listKey), String(top));
+    else sessionStorage.removeItem(scrollKey(listKey));
+  } catch {
+    // Without storage the list opens at its top.
+  }
+}
+
+/**
+ * A scrolling list whose live rows stay still while the reader points at,
+ * focuses, or scrolls it, and which reopens where the reader left it.
+ */
 export function HoldRegion({
+  listKey,
   live,
   onHold,
   className,
   children,
 }: {
+  /** Names the rows listed. Every route back to one list gives the same key; other rows start at their own place. */
+  readonly listKey: string;
   readonly live: LiveState<unknown>['status'];
   readonly onHold: (source: HoldSource, on: boolean) => void;
   readonly className?: string;
@@ -526,6 +548,11 @@ export function HoldRegion({
   const region = useRef<HTMLDivElement>(null);
   const hold = useRef(onHold);
   hold.current = onHold;
+
+  // The rows are already laid out here, so the list never paints at the wrong place first.
+  useLayoutEffect(() => {
+    if (region.current) region.current.scrollTop = savedScroll(listKey);
+  }, [listKey]);
 
   // Resuming reveals the newest rows, which are at the top.
   useEffect(() => {
@@ -545,7 +572,10 @@ export function HoldRegion({
       ref={region}
       className={cn('max-h-[640px] overflow-auto', className)}
       onScroll={(event) => {
-        if (event.target === event.currentTarget) onHold('scroll', event.currentTarget.scrollTop > 0);
+        if (event.target !== event.currentTarget) return;
+        const { scrollTop } = event.currentTarget;
+        saveScroll(listKey, scrollTop);
+        onHold('scroll', scrollTop > 0);
       }}
       onMouseEnter={() => onHold('hover', true)}
       onMouseLeave={() => onHold('hover', false)}

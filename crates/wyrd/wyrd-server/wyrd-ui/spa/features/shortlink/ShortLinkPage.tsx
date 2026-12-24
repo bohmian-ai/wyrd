@@ -11,7 +11,7 @@ import { useNavigate, useParams } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { Button, PageHeader, ProblemNotice } from '@spa/components/ui/core';
 import type { ShortLinkTarget } from '@spa/generated/contracts';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { shortLinkQueryOptions } from '@spa/lib/queries';
 import { useTenantSession } from '@spa/routes/tenant/TenantLayout';
 
@@ -88,8 +88,7 @@ export default function ShortLinkPage() {
   });
 
   if (query.isError) {
-    const problem = query.error instanceof SpaHttpError ? query.error.problem : localFailureDisplay('network');
-    return <Unavailable linkId={linkId} problem={problem} />;
+    return <Unavailable linkId={linkId} problem={shownProblem(query.error)} />;
   }
   if (!query.data) return <Loading label="Resolving shared link…" />;
   return (

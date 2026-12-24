@@ -33,7 +33,7 @@ import {
   Notice,
   ProblemNotice,
   Section,
-  Select,
+  SelectMenu,
   cn,
 } from '@spa/components/ui/core';
 import type {
@@ -53,7 +53,7 @@ import {
   putAnalyticsHome,
   putUpdateAnalyticsAsset,
 } from '@spa/lib/http';
-import { SpaHttpError, localFailureDisplay, problemGuidance, type ShownProblem } from '@spa/lib/problems';
+import { SpaHttpError, localFailureDisplay, problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import {
   analyticsAssetQueryOptions,
   analyticsAssetsQueryOptions,
@@ -110,10 +110,6 @@ interface HomeRouteSearch {
   readonly to?: string;
   readonly dashboard?: string;
   readonly revision?: string | number;
-}
-
-function shownProblem(cause: unknown): ShownProblem {
-  return cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network');
 }
 
 function Refusal({ error, onRetry }: { readonly error: unknown; readonly onRetry: () => void }) {
@@ -434,26 +430,18 @@ function RangeSelect({ range, onChange }: { readonly range: UtcRange | null; rea
   const durationMs = range ? Date.parse(range.to) - Date.parse(range.from) : null;
   const shown = TIME_PRESETS.find((preset) => preset.durationMs === durationMs)?.id ?? '';
   return (
-    <Select
-      aria-label="Time range"
+    <SelectMenu
+      ariaLabel="Time range"
+      placeholder="Custom"
+      align="end"
       value={shown}
-      className="h-7 w-auto px-1.5 text-[13px]"
-      onChange={(event) => {
-        const preset = TIME_PRESETS.find(({ id }) => id === event.currentTarget.value);
+      options={TIME_PRESETS.map(({ id, label }) => ({ value: id, label }))}
+      onChange={(id) => {
+        const preset = TIME_PRESETS.find((each) => each.id === id);
         if (preset) onChange(presetRange(preset.durationMs));
       }}
-    >
-      {shown === '' && (
-        <option value="" disabled>
-          Custom
-        </option>
-      )}
-      {TIME_PRESETS.map((preset) => (
-        <option key={preset.id} value={preset.id}>
-          {preset.label}
-        </option>
-      ))}
-    </Select>
+      triggerClassName="h-7 px-2 text-[13px]"
+    />
   );
 }
 
@@ -1178,18 +1166,14 @@ function DashboardPicker({ onClose }: { readonly onClose: () => void }) {
         ) : dashboards.isPending ? (
           <p className="m-0 text-[12.5px] text-[var(--muted)]">Loading dashboards…</p>
         ) : (
-          <Select
-            aria-label="Saved dashboard"
+          <SelectMenu
+            ariaLabel="Saved dashboard"
+            placeholder="Choose a dashboard…"
             value={picked}
-            onChange={(event) => setPicked(event.currentTarget.value)}
-          >
-            <option value="">Choose a dashboard…</option>
-            {dashboards.data.assets.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.title}
-              </option>
-            ))}
-          </Select>
+            options={dashboards.data.assets.map(({ id, title }) => ({ value: id, label: title }))}
+            onChange={setPicked}
+            triggerClassName="w-full justify-between"
+          />
         )}
       </div>
     </Modal>

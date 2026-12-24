@@ -11,6 +11,7 @@ import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstac
 import { ArrowLeft, ArrowRight, ChevronDown, Search } from 'lucide-react';
 import { Sparkline, TimelineChart, formatQuantity, type PlotSeries, type Quantity } from '@spa/components/Charts';
 import { HoldRegion, ReadState } from '@spa/components/FacetRail';
+import { ResetZoomButton } from '@spa/components/InvestigationBar';
 import {
   Checkbox,
   Dropdown,
@@ -18,7 +19,7 @@ import {
   FOCUS,
   Input,
   Notice,
-  Select,
+  SelectMenu,
   TableHead,
   TableRow,
   Tabs,
@@ -35,8 +36,8 @@ import type {
   ObserveMetricSeriesRequest,
   ObserveMetricSeriesResponse,
 } from '@spa/generated/contracts';
-import { fmtCount, fmtNumber } from '@spa/lib/format';
-import { METRIC_AGGREGATIONS, observeFilters, useSettled, type ObserveSearch } from '@spa/lib/investigation';
+import { fmtCode, fmtCount, fmtNumber } from '@spa/lib/format';
+import { METRIC_AGGREGATIONS, observeFilters, pageRange, useSettled, type ObserveSearch } from '@spa/lib/investigation';
 import {
   observeMetricGroupKeysQueryOptions,
   observeMetricNamesQueryOptions,
@@ -45,7 +46,7 @@ import {
 import { fmtTimestamp, type UtcRange } from '@spa/lib/time';
 import { SidebarExtra } from '@spa/routes/tenant/TenantLayout';
 import type { PanelProps } from './ObservePage';
-import { IconButton, ResetZoom, fmtInterval, pageRange, type PageRead } from './shared';
+import { IconButton, fmtInterval, type PageRead } from './shared';
 
 /* ── Requests ──────────────────────────────────────────────────────────── */
 
@@ -127,8 +128,7 @@ type Instrument = Pick<ObserveMetricIdentity, 'metric_type' | 'unit' | 'temporal
 
 /** What was recorded → "Exponential histogram · s". */
 function instrumentLabel({ metric_type, unit }: Instrument): string {
-  const type = metric_type.replaceAll('_', ' ');
-  return [type.charAt(0).toUpperCase() + type.slice(1), unit].filter(Boolean).join(' · ');
+  return [fmtCode(metric_type), unit].filter(Boolean).join(' · ');
 }
 
 /** Everything that tells two metrics of one name apart. */
@@ -335,7 +335,12 @@ export function MetricsView(props: PanelProps & { readonly query: PageRead<Obser
               points.length === 0 ? (
                 <EmptyState title="No points in window" description="No points matched the active window and filters." className="flex-1" />
               ) : (
-                <HoldRegion live={investigation.live.status} onHold={investigation.hold} className="max-h-none min-h-0 flex-1">
+                <HoldRegion
+                  listKey={investigation.listKey}
+                  live={investigation.live.status}
+                  onHold={investigation.hold}
+                  className="max-h-none min-h-0 flex-1"
+                >
                   <PointsTable
                     {...props}
                     points={points}
@@ -432,9 +437,6 @@ function MetricPicker({
 
 /* ── Queryline ─────────────────────────────────────────────────────────── */
 
-const FIELD = 'relative inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border)] pl-2.5 text-[13px] text-[var(--muted)]';
-const FIELD_SELECT = 'h-full w-auto appearance-none rounded-l-none border-0 bg-transparent pr-7 pl-0 text-[13px] font-medium';
-
 /** Which metric is plotted, and how its points are combined. */
 function Queryline(props: PanelProps & { readonly data: ObserveMetricSeriesResponse | undefined }) {
   const { tenant, viewer, investigation, data } = props;
@@ -467,54 +469,42 @@ function Queryline(props: PanelProps & { readonly data: ObserveMetricSeriesRespo
       {view.metric && (
         <>
           {identities.length > 1 ? (
-            <Select
-              aria-label="Metric identity"
+            <SelectMenu
+              ariaLabel="Metric identity"
+              placeholder={view.identity ? identityDetail(view.identity) : 'Choose an instrument'}
               value={view.identity ? identityKey(view.identity) : ''}
-              onChange={(event) => {
-                const next = identities.find((each) => identityKey(each) === event.currentTarget.value);
+              options={identities.map((each) => ({ value: identityKey(each), label: identityDetail(each) }))}
+              onChange={(key) => {
+                const next = identities.find((each) => identityKey(each) === key);
                 if (next) apply({ identity: identityOf(next), agg: undefined, groupBy: undefined });
               }}
-              className="w-auto text-[12px]"
-            >
-              {!identities.some((each) => view.identity && identityKey(view.identity) === identityKey(each)) && (
-                <option value={view.identity ? identityKey(view.identity) : ''}>
-                  {view.identity ? identityDetail(view.identity) : 'Choose an instrument'}
-                </option>
-              )}
-              {identities.map((each) => (
-                <option key={identityKey(each)} value={identityKey(each)}>
-                  {identityDetail(each)}
-                </option>
-              ))}
-            </Select>
+              triggerClassName="max-w-[min(420px,calc(100vw-24px))] px-2.5 text-[12px]"
+            />
           ) : (
             instrument?.metric_type && <span className="text-[12px] text-[var(--muted)]">{instrumentLabel(instrument)}</span>
           )}
           <div className="ml-auto flex flex-wrap items-center gap-2 max-[740px]:ml-0">
-            <label className={FIELD}>
-              {histogram && view.groupBy ? 'Measure' : 'View'}
-              <Select
-                aria-label="Metric aggregation"
-                value={percentiles && !view.agg ? 'percentiles' : aggregation}
-                onChange={(event) => apply({ agg: METRIC_AGGREGATIONS.find((each) => each === event.currentTarget.value) })}
-                className={FIELD_SELECT}
-              >
-                {percentiles && <option value="percentiles">Percentiles</option>}
-                {/* A linked aggregation this metric does not support stays named beside the refusal it caused. */}
-                {(aggregations.includes(aggregation) ? aggregations : [aggregation, ...aggregations]).map((each) => (
-                  <option key={each} value={each}>
-                    {AGGREGATION_LABELS[each]}
-                  </option>
-                ))}
-              </Select>
-              <ChevronDown size={13} aria-hidden="true" className="pointer-events-none absolute right-2.5" />
-            </label>
+            <SelectMenu<ObserveMetricAggregation | 'percentiles'>
+              ariaLabel="Metric aggregation"
+              prefix={histogram && view.groupBy ? 'Measure' : 'View'}
+              value={percentiles && !view.agg ? 'percentiles' : aggregation}
+              options={[
+                ...(percentiles ? [{ value: 'percentiles' as const, label: 'Percentiles' }] : []),
+                // A linked aggregation this metric does not support stays named beside the refusal it caused.
+                ...(aggregations.includes(aggregation) ? aggregations : [aggregation, ...aggregations]).map((each) => ({
+                  value: each,
+                  label: AGGREGATION_LABELS[each],
+                })),
+              ]}
+              onChange={(next) => apply({ agg: next === 'percentiles' ? undefined : next })}
+              triggerClassName="px-2.5 text-[13px]"
+            />
             <Dropdown
               align="end"
               panelLabel="Group metric series by"
               triggerLabel={`Group by ${view.groupBy?.join(', ') ?? 'None'}`}
               triggerClassName="gap-1.5 px-2.5 text-[13px]"
-              className="max-h-[360px] w-[260px] overflow-y-auto max-[740px]:right-auto max-[740px]:left-0"
+              className="max-h-[360px] w-[260px]"
               trigger={
                 <>
                   <span className="font-normal text-[var(--muted)]">Group by</span>
@@ -649,7 +639,7 @@ function MetricPlot({
                   {[percentiles ? 'Percentiles' : AGGREGATION_LABELS[aggregation], data.unit].filter(Boolean).join(' · ')}
                 </b>
                 <span className="ml-auto" />
-                <ResetZoom investigation={investigation} />
+                <ResetZoomButton investigation={investigation} />
                 <span>{fmtInterval(data.interval_ms)} intervals</span>
               </div>
               {data.truncated && (

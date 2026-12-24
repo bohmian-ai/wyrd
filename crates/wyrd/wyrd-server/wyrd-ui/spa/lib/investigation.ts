@@ -39,7 +39,8 @@ import type {
   VerifySortDirection,
   VerifySortField,
 } from '@spa/generated/contracts';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from './problems';
+import { fmtNumber } from './format';
+import { shownProblem, type ShownProblem } from './problems';
 import { parseInstantNanos, presetRange, slideRangeToNow, validateUtcRange, type UtcRange } from './time';
 
 /* ── Parsing primitives ────────────────────────────────────────────────── */
@@ -865,6 +866,20 @@ export function parseShortLinkRoute(params: RawSearch, raw: RawSearch): SearchRe
   });
 }
 
+/** Rows on one page of an investigation list. */
+export const LIST_PAGE_ROWS = 50;
+
+/** Where the page sits in the results → "51–81 of 81"; a page linked partway through has no known position. */
+export function pageRange(shown: number, pagesBefore: number | undefined, total?: number | null): string {
+  let range = `${shown} rows`;
+  if (shown === 0) range = '0';
+  else if (pagesBefore !== undefined) {
+    const before = pagesBefore * LIST_PAGE_ROWS;
+    range = `${fmtNumber(before + 1)}–${fmtNumber(before + shown)}`;
+  }
+  return typeof total === 'number' ? `${range} of ${fmtNumber(total)}` : range;
+}
+
 /** `value` once it has stopped changing for 300ms, so typing sends one search. */
 export function useSettled(value: string): string {
   const [settled, setSettled] = useState(value);
@@ -932,10 +947,6 @@ function withoutCursors(search: object): object {
 
 function readKeys({ population, support }: InvestigationReads): QueryKey[] {
   return [...(population ? [population] : []), ...support].map((read) => read.queryKey);
-}
-
-function shownProblem(cause: unknown): ShownProblem {
-  return cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network');
 }
 
 /** Cursors of the pages passed on the way here, kept on the history entry so Back and reload restore them. */
@@ -1246,6 +1257,8 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
     /** The committed search with the live window laid over it: what every observer reads. */
     view,
     draft,
+    /** Names the rows on screen by the read behind them, however the URL spells it. */
+    listKey: hashKey(options.reads(view).population?.queryKey ?? []),
     /** Track an edited predicate; whatever was being applied no longer matches the editor. */
     setDraft(value: string) {
       // The editor echoes programmatic updates, which are not edits.

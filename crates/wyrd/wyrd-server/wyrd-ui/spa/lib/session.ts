@@ -14,7 +14,7 @@ import type {
   SocialProvider,
 } from '@spa/generated/contracts';
 import { postBrowserLogout } from './http';
-import { localFailureDisplay, SpaHttpError, type ShownProblem } from './problems';
+import { SpaHttpError, shownProblem, type ShownProblem } from './problems';
 import { createSessionQueryClient } from './query';
 import { TENANT_KEY_PATTERN, isValidTenantKey, tenantKeyOf } from './tenant';
 import { safeNextPath } from './tenant-navigation';
@@ -358,10 +358,7 @@ export class SessionController {
       await postBrowserLogout({ tenant: tenantKey });
     } catch (cause) {
       if (!(cause instanceof SpaHttpError && cause.kind === 'unauthenticated')) {
-        return {
-          ok: false,
-          problem: cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'),
-        };
+        return { ok: false, problem: shownProblem(cause) };
       }
     }
     this.resetForIdentityChange({ tenant: tenantKey, event: 'logout', broadcast: true });

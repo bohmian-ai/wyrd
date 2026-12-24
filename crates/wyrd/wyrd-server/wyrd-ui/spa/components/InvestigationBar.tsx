@@ -5,9 +5,9 @@
  */
 import { useState, type ReactNode } from 'react';
 import { Link } from '@tanstack/react-router';
-import { Calendar, ChevronDown, Clock, ExternalLink, Pause, Play, Radio, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Calendar, ChevronDown, Clock, ExternalLink, Pause, Play, Radio, RotateCcw } from 'lucide-react';
 import { ShareDialog } from '@spa/components/ShareDialog';
-import { Badge, Button, Dropdown, FOCUS, Input, Modal, Notice, Select, cn } from '@spa/components/ui/core';
+import { Badge, Button, Dropdown, FOCUS, Input, MENU_ROW, Modal, Notice, SelectMenu, cn } from '@spa/components/ui/core';
 import type { QueryParam, ScalarType, ShortLinkTarget } from '@spa/generated/contracts';
 import {
   TIME_PRESETS,
@@ -109,10 +109,26 @@ function rangeLabel(range: UtcRange, timeZone: TimeZoneMode): string {
   return `${text} ${timeZone === 'utc' ? 'UTC' : 'Local'}`;
 }
 
-const RANGE_ITEM = cn(
-  'flex h-8 w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-2.5 text-left text-[13px] text-[var(--text)] hover:bg-[var(--declare-soft)] hover:text-[var(--declare)]',
-  FOCUS,
-);
+/** Undoes the last brushed range; absent until there is one. */
+export function ResetZoomButton({
+  investigation: { canResetZoom, resetZoom },
+}: {
+  readonly investigation: { readonly canResetZoom: boolean; readonly resetZoom: () => void };
+}) {
+  if (!canResetZoom) return null;
+  return (
+    <Button
+      type="button"
+      size="xs"
+      variant="ghost"
+      onClick={resetZoom}
+      className="h-6 bg-[var(--declare-soft)] text-[12px] text-[var(--declare)]"
+    >
+      <ArrowLeft size={13} aria-hidden="true" />
+      Reset zoom
+    </Button>
+  );
+}
 
 export interface InvestigationBarProps {
   readonly tenantKey: string;
@@ -280,7 +296,7 @@ export function InvestigationBar({
                   <button
                     key={preset.id}
                     type="button"
-                    className={RANGE_ITEM}
+                    className={MENU_ROW}
                     onClick={() => {
                       close();
                       onRangeChange(presetRange(preset.durationMs));
@@ -294,7 +310,7 @@ export function InvestigationBar({
                 <button
                   type="button"
                   aria-label="Custom time range"
-                  className={RANGE_ITEM}
+                  className={MENU_ROW}
                   onClick={() => {
                     close();
                     openCustom();
@@ -306,7 +322,7 @@ export function InvestigationBar({
                 <button
                   type="button"
                   aria-label={`Timezone ${timeZone.toUpperCase()}`}
-                  className={RANGE_ITEM}
+                  className={MENU_ROW}
                   onClick={() => onTimeZoneChange(timeZone === 'utc' ? 'local' : 'utc')}
                 >
                   <Clock size={14} aria-hidden="true" />
@@ -327,24 +343,17 @@ export function InvestigationBar({
   return (
     <div className="flex flex-wrap items-center gap-2">
       <div className="inline-flex items-center gap-1">
-        <Select
-          aria-label="Time range preset"
+        <SelectMenu
+          ariaLabel="Time range preset"
+          placeholder="Range presets"
           value=""
-          onChange={(event) => {
-            const preset = TIME_PRESETS.find((p) => p.id === event.currentTarget.value);
+          options={TIME_PRESETS.map(({ id, label }) => ({ value: id, label }))}
+          onChange={(id) => {
+            const preset = TIME_PRESETS.find((each) => each.id === id);
             if (preset) onRangeChange(presetRange(preset.durationMs));
           }}
-          className="h-8 w-auto min-w-[108px] text-[12px]"
-        >
-          <option value="" disabled>
-            Range presets
-          </option>
-          {TIME_PRESETS.map((preset) => (
-            <option key={preset.id} value={preset.id}>
-              {preset.label}
-            </option>
-          ))}
-        </Select>
+          triggerClassName="px-2.5 text-[12px]"
+        />
 
         <Button
           type="button"
@@ -437,19 +446,24 @@ export function VariableControl({
 
   return (
     <div className="inline-flex items-center gap-1.5 text-[12px]">
-      <label className="inline-flex items-center gap-1.5">
-        <span className="font-mono text-[var(--muted)]">{name}</span>
-        {valueType === 'boolean' ? (
-          <Select
+      {valueType === 'boolean' ? (
+        <>
+          <span className="font-mono text-[var(--muted)]">{name}</span>
+          <SelectMenu
+            ariaLabel={name}
             value={value === undefined || value === null ? '' : String(value)}
-            onChange={(event) => onCommit(parseScalar(event.currentTarget.value, valueType))}
-            className="h-8 w-auto text-[12px]"
-          >
-            <option value="">{placeholder}</option>
-            <option value="true">true</option>
-            <option value="false">false</option>
-          </Select>
-        ) : (
+            options={[
+              { value: '', label: placeholder },
+              { value: 'true', label: 'true' },
+              { value: 'false', label: 'false' },
+            ]}
+            onChange={(next) => onCommit(parseScalar(next, valueType))}
+            triggerClassName="px-2.5 text-[12px]"
+          />
+        </>
+      ) : (
+        <label className="inline-flex items-center gap-1.5">
+          <span className="font-mono text-[var(--muted)]">{name}</span>
           <Input
             value={text}
             placeholder={value === undefined ? placeholder : '""'}
@@ -464,8 +478,8 @@ export function VariableControl({
             }}
             className="w-[150px] font-mono text-[12px]"
           />
-        )}
-      </label>
+        </label>
+      )}
       {value !== undefined && valueType !== 'boolean' && (
         <Button
           type="button"

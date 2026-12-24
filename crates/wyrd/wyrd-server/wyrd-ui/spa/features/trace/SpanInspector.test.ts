@@ -3,9 +3,22 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, test } from 'vitest';
 import type { JsonValue } from '@spa/generated/contracts';
-import { Conversation, readMessages, readPart, readToolDefinitions, toolCallNames } from './SpanInspector';
+import { Conversation, readMessages, readPart, readToolDefinitions, serviceColor, toolCallNames } from './SpanInspector';
 
 const NO_CALLS = new Map<string, string>();
+
+test('every service name lands on one of the six service colors, and a missing name on none', () => {
+  const used = new Set(Array.from({ length: 200 }, (_, index) => serviceColor(`service-${index}`)));
+  expect([...used].sort()).toEqual([
+    'var(--series-4)',
+    'var(--series-5)',
+    'var(--service-0)',
+    'var(--service-1)',
+    'var(--service-2)',
+    'var(--service-3)',
+  ]);
+  expect([null, undefined, ''].map(serviceColor)).toEqual(Array(3).fill('var(--muted)'));
+});
 
 test('recorded messages keep their order and every part, whatever shape the instrumentation wrote', () => {
   const call = { type: 'tool_call', name: 'lookup', arguments: { id: 7 } };

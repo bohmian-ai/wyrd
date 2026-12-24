@@ -32,6 +32,7 @@ const ROLES = {
   '--ok-text': ['#14603c', '#a9dfb6'],
   '--warn-text': ['#94500d', '#ffc07d'],
   '--danger-text': ['#a32630', '#ff968d'],
+  '--info-text': ['#336094', '#8bbafe'],
   '--code-bg': ['#f7f1ed', '#151219'],
   '--code-text': ['#131014', '#faf5f6'],
   '--code-muted': ['#6b6169', '#bab0be'],

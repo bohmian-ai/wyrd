@@ -2,10 +2,9 @@
  * Browser-safe React UI primitives shared by both the legacy SSR host and the
  * TanStack SPA. Zero `react-router`, server, or Node SDK imports.
  */
-import { createContext, use, useEffect, useId, useRef, useState } from 'react';
-import type { ComponentProps, ReactNode } from 'react';
+import { createContext, use, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import type { ComponentProps, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import * as RSelect from '@radix-ui/react-select';
 import * as RTabs from '@radix-ui/react-tabs';
 import { Check, ChevronDown, CircleCheck, CircleDashed, CircleX, Info, TriangleAlert, X } from 'lucide-react';
 import { clsx } from 'clsx';
@@ -281,10 +280,17 @@ export function Chip({
   );
 }
 
+/** One choice in a menu. */
+export const MENU_ROW = cn(
+  'flex h-8 w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-2.5 text-left text-[13px] text-[var(--text)] hover:bg-[var(--declare-soft)] hover:text-[var(--declare)] disabled:pointer-events-none disabled:opacity-50',
+  FOCUS,
+  'focus-visible:-outline-offset-2',
+);
+export const MENU_ROW_ACTIVE = 'bg-[var(--declare-soft)] font-medium text-[var(--declare)]';
+
 /**
  * Button that opens a small non-modal panel beneath itself. Closes on Escape
- * (returning focus to the button) and on a press outside.
- * ponytail: positioned in flow, so an `overflow-hidden` ancestor clips it; portal it if a caller needs that.
+ * or on a press outside; Escape and `close` return focus to the button.
  */
 export function Dropdown({
   trigger,
@@ -293,6 +299,8 @@ export function Dropdown({
   triggerClassName,
   panelLabel,
   align = 'start',
+  id,
+  disabled,
   className,
   children,
 }: {
@@ -302,12 +310,19 @@ export function Dropdown({
   triggerClassName?: string;
   panelLabel: string;
   align?: 'start' | 'end';
+  id?: string;
+  disabled?: boolean;
   className?: string;
   children: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+
+  function close() {
+    setOpen(false);
+    triggerRef.current?.focus();
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -316,22 +331,25 @@ export function Dropdown({
     }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== 'Escape') return;
-      setOpen(false);
-      triggerRef.current?.focus();
+      // Captured first, so one Escape closes the menu and not the dialog or record around it.
+      event.stopPropagation();
+      close();
     }
     document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [open]);
 
   return (
-    <div ref={rootRef} className="relative shrink-0">
+    <div ref={rootRef} className="shrink-0">
       <Button
         ref={triggerRef}
+        id={id}
         type="button"
+        disabled={disabled}
         variant={triggerVariant}
         aria-label={triggerLabel}
         aria-haspopup="dialog"
@@ -342,18 +360,215 @@ export function Dropdown({
         {trigger}
       </Button>
       {open && (
-        <div
-          role="dialog"
-          aria-label={panelLabel}
-          className={cn(
-            'absolute top-full z-50 mt-1.5 min-w-[220px] rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1 shadow-[var(--overlay-shadow)]',
-            align === 'end' ? 'right-0' : 'left-0',
-            className,
-          )}
-        >
-          {children(() => setOpen(false))}
-        </div>
+        <DropdownPanel trigger={triggerRef} label={panelLabel} align={align} className={className}>
+          {children(close)}
+        </DropdownPanel>
       )}
+    </div>
+  );
+}
+
+/** Pixels between a panel and the window's edge, and between a panel and its button. */
+const PANEL_EDGE = 8;
+const PANEL_GAP = 6;
+
+/**
+ * An open panel in the browser's top layer, so no scrolling or clipping
+ * ancestor cuts it off. It sits below its button, or above when only that
+ * side has room, and always inside the window.
+ */
+function DropdownPanel({
+  trigger,
+  label,
+  align,
+  className,
+  children,
+}: {
+  trigger: RefObject<HTMLButtonElement | null>;
+  label: string;
+  align: 'start' | 'end';
+  className?: string;
+  children: ReactNode;
+}) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  // Content mounts once the panel is shown, because a hidden field cannot take focus.
+  const [shown, setShown] = useState(false);
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    const button = trigger.current;
+    if (!panel || !button) return;
+    const place = () => {
+      const box = button.getBoundingClientRect();
+      const { clientWidth, clientHeight } = document.documentElement;
+      panel.style.setProperty('--trigger-width', `${box.width}px`);
+      // Measured from the left edge, where the window does not squeeze it.
+      panel.style.left = '0px';
+      const { offsetWidth: width, offsetHeight: height } = panel;
+      const left = align === 'end' ? box.right - width : box.left;
+      const below = box.bottom + PANEL_GAP;
+      const above = box.top - PANEL_GAP - height;
+      const top = below + height > clientHeight - PANEL_EDGE && above >= PANEL_EDGE ? above : below;
+      const inside = (at: number, size: number, room: number) => Math.max(PANEL_EDGE, Math.min(at, room - size - PANEL_EDGE));
+      panel.style.left = `${inside(left, width, clientWidth)}px`;
+      panel.style.top = `${inside(top, height, clientHeight)}px`;
+    };
+    const onScroll = (event: Event) => {
+      if (!panel.contains(event.target as Node)) place();
+    };
+    panel.showPopover();
+    setShown(true);
+    // Also reports the first size, so the panel is placed before it is painted.
+    const sizes = new ResizeObserver(place);
+    sizes.observe(panel);
+    sizes.observe(button);
+    window.addEventListener('resize', place);
+    document.addEventListener('scroll', onScroll, true);
+    return () => {
+      sizes.disconnect();
+      window.removeEventListener('resize', place);
+      document.removeEventListener('scroll', onScroll, true);
+      panel.hidePopover();
+    };
+  }, [trigger, align]);
+
+  return (
+    <div
+      ref={panelRef}
+      popover="manual"
+      role="dialog"
+      aria-label={label}
+      className={cn(
+        'fixed inset-auto m-0 max-h-[calc(100dvh-16px)] max-w-[calc(100vw-16px)] min-w-[220px] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1 text-[var(--text)] shadow-[var(--overlay-shadow)]',
+        className,
+      )}
+    >
+      {shown && children}
+    </div>
+  );
+}
+
+export interface MenuOption<T extends string> {
+  readonly value: T;
+  readonly label: string;
+  readonly disabled?: boolean;
+}
+
+/** Choose one of a few named values. `placeholder` stands in while `value` is none of them. */
+export function SelectMenu<T extends string>({
+  options,
+  value,
+  onChange,
+  prefix,
+  placeholder = '',
+  triggerVariant,
+  triggerClassName,
+  align,
+  ariaLabel,
+  id,
+  disabled,
+}: {
+  options: readonly MenuOption<T>[];
+  value: string;
+  onChange: (value: T) => void;
+  /** What the value is, written before it inside the button. */
+  prefix?: string;
+  placeholder?: string;
+  triggerVariant?: ButtonVariant;
+  triggerClassName?: string;
+  align?: 'start' | 'end';
+  ariaLabel?: string;
+  id?: string;
+  disabled?: boolean;
+}) {
+  const label = options.find((option) => option.value === value)?.label ?? placeholder;
+  const name = ariaLabel ?? prefix ?? 'Options';
+  return (
+    <Dropdown
+      id={id}
+      disabled={disabled}
+      align={align}
+      panelLabel={name}
+      triggerLabel={`${name} ${label}`}
+      triggerVariant={triggerVariant}
+      triggerClassName={cn('gap-1.5', triggerClassName)}
+      className="max-h-[260px] w-max min-w-[max(var(--trigger-width),150px)]"
+      trigger={
+        <>
+          {prefix && <span className="font-normal text-[var(--muted)]">{prefix}</span>}
+          <span className="min-w-0 truncate">{label}</span>
+          <ChevronDown size={13} aria-hidden="true" className="shrink-0 text-[var(--muted)]" />
+        </>
+      }
+    >
+      {(close) => (
+        <MenuOptions
+          label={name}
+          options={options}
+          value={value}
+          onClose={close}
+          onPick={(next) => {
+            close();
+            if (next !== value) onChange(next);
+          }}
+        />
+      )}
+    </Dropdown>
+  );
+}
+
+/** The open list. Focus starts on the chosen option, and the arrow keys, Home and End move it. */
+function MenuOptions<T extends string>({
+  label,
+  options,
+  value,
+  onPick,
+  onClose,
+}: {
+  label: string;
+  options: readonly MenuOption<T>[];
+  value: string;
+  onPick: (value: T) => void;
+  onClose: () => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const enabled = () => [...(list.current?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? [])];
+  useEffect(() => {
+    const items = enabled();
+    (items.find((item) => item.getAttribute('aria-selected') === 'true') ?? items[0])?.focus();
+  }, []);
+
+  function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    // Focus returns to the button first, so Tab continues from there.
+    if (event.key === 'Tab') return onClose();
+    const items = enabled();
+    const at = items.findIndex((item) => item === document.activeElement);
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    items[Math.max(0, Math.min(items.length - 1, next))]?.focus();
+  }
+
+  return (
+    <div ref={list} role="listbox" aria-label={label} onKeyDown={onKeyDown}>
+      {options.map((option) => {
+        const active = option.value === value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="option"
+            tabIndex={-1}
+            aria-selected={active}
+            disabled={option.disabled}
+            onClick={() => onPick(option.value)}
+            className={cn(MENU_ROW, active && MENU_ROW_ACTIVE)}
+          >
+            <span className="min-w-0 flex-1 truncate">{option.label}</span>
+            {active && <Check size={14} aria-hidden="true" className="shrink-0" />}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -520,9 +735,9 @@ type FieldWiring = { id: string; 'aria-describedby'?: string; 'aria-invalid'?: t
 const FieldContext = createContext<FieldWiring | undefined>(undefined);
 
 /**
- * Label, hint, and error around one control. `Input`, `Textarea`, `Select`,
- * `PasswordInput`, and `RadixSelect` inside automatically pick up `id` and
- * aria wiring so `<label>` always associates programmatically.
+ * Label, hint, and error around one control. `Input`, `Textarea`, and
+ * `PasswordInput` inside automatically pick up `id` and aria wiring so
+ * `<label>` always associates programmatically.
  */
 export function Field({
   id: explicitId,
@@ -579,11 +794,6 @@ export function Textarea({ className, ...props }: ComponentProps<'textarea'>) {
   return <textarea {...use(FieldContext)} {...props} className={cn(INPUT_CONTROL, 'h-auto min-h-20 py-2', className)} />;
 }
 
-/** Native select: submits with plain HTML forms and `FormData`. Children are `<option>`s. */
-export function Select({ className, ...props }: ComponentProps<'select'>) {
-  return <select {...use(FieldContext)} {...props} className={cn(INPUT_CONTROL, 'cursor-pointer', className)} />;
-}
-
 type LabelledProps = { label: ReactNode; hint?: ReactNode; error?: ReactNode; fieldClassName?: string };
 
 /** `Input` with its label, hint, and error. */
@@ -591,15 +801,6 @@ export function TextInput({ label, hint, error, fieldClassName, id, required, ..
   return (
     <Field id={id} label={label} hint={hint} error={error} required={required} className={fieldClassName}>
       <Input required={required} {...props} />
-    </Field>
-  );
-}
-
-/** Native `Select` with its label, hint, and error. */
-export function SelectField({ label, hint, error, fieldClassName, id, required, ...props }: ComponentProps<'select'> & LabelledProps) {
-  return (
-    <Field id={id} label={label} hint={hint} error={error} required={required} className={fieldClassName}>
-      <Select required={required} {...props} />
     </Field>
   );
 }
@@ -615,61 +816,6 @@ export function Checkbox({ label, className, ...props }: Omit<ComponentProps<'in
       />
       {label}
     </label>
-  );
-}
-
-/**
- * Radix select for rich option labels. `name` still submits through `FormData`.
- * Radix reserves the empty string, so no option may use `value: ''`.
- */
-export function RadixSelect({
-  options,
-  placeholder,
-  className,
-  'aria-label': ariaLabel,
-  ...root
-}: Omit<ComponentProps<typeof RSelect.Root>, 'children'> & {
-  options: readonly { value: string; label: ReactNode; disabled?: boolean }[];
-  placeholder?: string;
-  className?: string;
-  'aria-label'?: string;
-}) {
-  return (
-    <RSelect.Root {...root}>
-      <RSelect.Trigger
-        {...use(FieldContext)}
-        aria-label={ariaLabel}
-        className={cn(INPUT_CONTROL, 'inline-flex cursor-pointer items-center justify-between gap-2 data-[placeholder]:text-[var(--muted)]', className)}
-      >
-        <RSelect.Value placeholder={placeholder} />
-        <RSelect.Icon>
-          <ChevronDown className="h-3.5 w-3.5 text-[var(--muted)]" />
-        </RSelect.Icon>
-      </RSelect.Trigger>
-      <RSelect.Portal>
-        <RSelect.Content
-          position="popper"
-          sideOffset={4}
-          className="z-[60] max-h-[var(--radix-select-content-available-height)] min-w-[var(--radix-select-trigger-width)] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1 shadow-[var(--overlay-shadow)]"
-        >
-          <RSelect.Viewport>
-            {options.map((option) => (
-              <RSelect.Item
-                key={option.value}
-                value={option.value}
-                disabled={option.disabled}
-                className="flex h-8 cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-[14px] text-[var(--text)] outline-none select-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50 data-[highlighted]:bg-[var(--surface-hover)] data-[state=checked]:bg-[var(--selected)]"
-              >
-                <RSelect.ItemText>{option.label}</RSelect.ItemText>
-                <RSelect.ItemIndicator>
-                  <Check className="h-3.5 w-3.5 text-[var(--declare)]" />
-                </RSelect.ItemIndicator>
-              </RSelect.Item>
-            ))}
-          </RSelect.Viewport>
-        </RSelect.Content>
-      </RSelect.Portal>
-    </RSelect.Root>
   );
 }
 

@@ -82,7 +82,7 @@ import type {
   VerifierSpec,
   VerifySearchResponse,
 } from '@spa/generated/contracts';
-import { fmtBytes, fmtDuration, fmtShortId } from '@spa/lib/format';
+import { fmtBytes, fmtCode, fmtDuration, fmtShortId } from '@spa/lib/format';
 import { languageOfPath, quoteRanges } from '@spa/lib/highlight';
 import {
   narrowVerifierSpec,
@@ -90,7 +90,7 @@ import {
   postDecideApproval,
   postExecutionPublicationDownload,
 } from '@spa/lib/http';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { SpaHttpError, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import {
   cardByUidQueryOptions,
   executionDetailsQueryOptions,
@@ -1049,7 +1049,7 @@ export default function ExecutionPage({
       const getUrl = init.plan.get_url;
       window.open(getUrl, '_blank', 'noopener,noreferrer');
     } catch (cause) {
-      setDownloadProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
+      setDownloadProblem(shownProblem(cause));
     } finally {
       setDownloadBusyKey(null);
     }
@@ -1087,6 +1087,10 @@ export default function ExecutionPage({
   }
   const selected = resolveSelected();
   const selectedRow = selected?.kind === 'requirement' ? rows[selected.index] : undefined;
+  /** A fanout step judges one requirement ID many times, so the ID alone would not reach them all. */
+  const repeats = (id: string | undefined) => rows.filter((row) => row.id === id).length > 1;
+  const repeatedAt =
+    tab === 'overview' && selected?.kind === 'requirement' && repeats(selectedRow?.id) ? selected.index : undefined;
 
   function select(next: Selected) {
     const patch: Partial<ExecutionRouteSearch> = {
@@ -1097,8 +1101,7 @@ export default function ExecutionPage({
     if (next.kind === 'requirement') {
       const id = rows[next.index]?.id;
       patch.requirement = id;
-      // A fanout step judges one requirement ID many times, so the ID alone would not reach them all.
-      if (rows.filter((row) => row.id === id).length > 1) patch.reqAt = String(next.index);
+      if (repeats(id)) patch.reqAt = String(next.index);
     } else if (next.kind === 'step') {
       patch.invStep = next.id;
       patch.invAttempt = String(Math.max(1, steps.find((step) => step.id === next.id)?.recorded?.attempts ?? 1));
@@ -1136,7 +1139,7 @@ export default function ExecutionPage({
       <>
         <PageHeader title="Execution unavailable" eyebrow={`execution · ${executionId}`} />
         <div className="p-6">
-          <ProblemNotice problem={problemOf(stateQuery.error)} />
+          <ProblemNotice problem={shownProblem(stateQuery.error)} />
         </div>
       </>
     );
@@ -1176,7 +1179,7 @@ export default function ExecutionPage({
 
   const facts: readonly { readonly label: string; readonly value: ReactNode }[] = [
     ...(subject ? [{ label: 'Subject', value: `${subject.name} v${subject.version}` }] : []),
-    { label: 'Status', value: titled(exec.status) },
+    { label: 'Status', value: fmtCode(exec.status) },
     ...(typeof listedRow?.duration_ms === 'number'
       ? [{ label: 'Duration', value: fmtDuration(Math.round(listedRow.duration_ms)) }]
       : []),
@@ -1224,11 +1227,17 @@ export default function ExecutionPage({
     ...(tab === 'overview' && selectedRow ? { requirement: selectedRow.id } : {}),
   };
 
+  const shareReason =
+    repeatedAt === undefined
+      ? undefined
+      : 'Several judgments share this requirement ID, and a short link cannot name one of them yet. Copy link keeps the exact judgment.';
+
   function judgmentUrl(): string {
     const link: ExecutionRouteSearch = {
       ...search,
       ...(pinned.resultId ? { result_id: pinned.resultId } : {}),
       ...(pinned.requirement ? { requirement: pinned.requirement } : {}),
+      ...(repeatedAt === undefined ? {} : { reqAt: String(repeatedAt) }),
     };
     const query = new URLSearchParams();
     for (const [name, value] of Object.entries(link)) if (value !== undefined) query.set(name, String(value));
@@ -1284,7 +1293,7 @@ export default function ExecutionPage({
 
   const detailsProblem = needsDetails && detailsQuery.isError && (
     <div className="border-b border-[var(--border-soft)] p-3">
-      <ProblemNotice title="Step and evidence details unavailable" problem={problemOf(detailsQuery.error)} />
+      <ProblemNotice title="Step and evidence details unavailable" problem={shownProblem(detailsQuery.error)} />
     </div>
   );
 
@@ -1506,7 +1515,7 @@ export default function ExecutionPage({
         <p className={EMPTY_ROW}>Ran directly, so no separate attempts were recorded</p>
       ) : invocationsQuery.isError ? (
         <div className="p-4">
-          <ProblemNotice problem={problemOf(invocationsQuery.error)} />
+          <ProblemNotice problem={shownProblem(invocationsQuery.error)} />
         </div>
       ) : invocationsQuery.isPending ? (
         <p className={EMPTY_ROW}>Loading invocations…</p>
@@ -1559,7 +1568,7 @@ export default function ExecutionPage({
                       {inv.producer.item_index ?? '—'} / {inv.producer.iteration_index ?? '—'}
                     </td>
                     <td className="px-3 font-mono">{inv.producer.attempt}</td>
-                    <td className="px-3 text-[var(--muted)]">{titled(inv.state)}</td>
+                    <td className="px-3 text-[var(--muted)]">{fmtCode(inv.state)}</td>
                     <td className="px-3">
                       {outcome ? (
                         <Outcome value={outcome} />
@@ -1620,7 +1629,7 @@ export default function ExecutionPage({
         <p className={EMPTY_ROW}>No published outputs</p>
       ) : publicationsQuery.isError ? (
         <div className="p-3">
-          <ProblemNotice problem={problemOf(publicationsQuery.error)} />
+          <ProblemNotice problem={shownProblem(publicationsQuery.error)} />
         </div>
       ) : publicationsQuery.isPending ? (
         <p className={EMPTY_ROW}>Loading publications…</p>
@@ -1714,7 +1723,7 @@ export default function ExecutionPage({
       </Byline>
       <div className="mt-4 border-t border-[var(--border)] pt-4">
         {publicationQuery.isError ? (
-          <ProblemNotice problem={problemOf(publicationQuery.error)} />
+          <ProblemNotice problem={shownProblem(publicationQuery.error)} />
         ) : publicationQuery.isPending ? (
           <p className={PENDING}>Loading publication…</p>
         ) : publicationQuery.data.kind === 'json' ? (
@@ -1753,7 +1762,7 @@ export default function ExecutionPage({
             </ul>
           </div>
         ) : pubTextQuery.isError ? (
-          <ProblemNotice problem={problemOf(pubTextQuery.error)} />
+          <ProblemNotice problem={shownProblem(pubTextQuery.error)} />
         ) : pubTextQuery.isPending ? (
           <p className={PENDING}>Loading text preview…</p>
         ) : (
@@ -1799,10 +1808,14 @@ export default function ExecutionPage({
             )}
           />
         </span>
-        <ShareDialog
-          tenantKey={tenant}
-          buildTarget={() => ({ route_kind: 'execution', ...selectionToShortLinkState(pinned) })}
-        />
+        {/* The bar has no room for the reason, so it becomes the tooltip and stays in the accessible description. */}
+        <span title={shareReason} className="inline-flex [&>span]:sr-only">
+          <ShareDialog
+            tenantKey={tenant}
+            disabledReason={shareReason}
+            buildTarget={() => ({ route_kind: 'execution', ...selectionToShortLinkState(pinned) })}
+          />
+        </span>
       </TopBarActions>
       <SidebarExtra>
         <nav aria-label="Related">
@@ -2031,7 +2044,7 @@ export default function ExecutionPage({
             ))}
           </div>
           {activeGroupSlot && groupMembersQuery.isError && (
-            <ProblemNotice problem={problemOf(groupMembersQuery.error)} />
+            <ProblemNotice problem={shownProblem(groupMembersQuery.error)} />
           )}
           {activeGroupSlot && groupMembersQuery.isPending && <p className={PENDING}>Loading group members…</p>}
           {activeGroupSlot && groupMembersQuery.data && (
@@ -2111,7 +2124,7 @@ export default function ExecutionPage({
           {!activeDriftReq ? (
             <p className={PENDING}>Choose a requirement to read its drift history.</p>
           ) : driftQuery.isError ? (
-            <ProblemNotice problem={problemOf(driftQuery.error)} />
+            <ProblemNotice problem={shownProblem(driftQuery.error)} />
           ) : driftQuery.isPending ? (
             <p className={PENDING}>Loading drift history…</p>
           ) : driftQuery.data.history.length === 0 ? (
@@ -2139,7 +2152,7 @@ export default function ExecutionPage({
         <div className={PLAIN_BODY}>
           <h2 className={cn(HEADING, 'mb-3')}>Pull request review association</h2>
           {reviewQuery.isError ? (
-            <ProblemNotice problem={problemOf(reviewQuery.error)} />
+            <ProblemNotice problem={shownProblem(reviewQuery.error)} />
           ) : reviewQuery.isPending ? (
             <p className={PENDING}>Loading review association…</p>
           ) : (
@@ -2281,9 +2294,6 @@ function stepRows(recorded: readonly StepResult[] | undefined, spec: VerifierSpe
 
 const isDrift = (row: RequirementRow) => row.check?.kind === 'drift' || Boolean(row.recorded?.detail);
 
-const problemOf = (error: unknown): ShownProblem =>
-  error instanceof SpaHttpError ? error.problem : localFailureDisplay('network');
-
 /**
  * Whether a progress read failed only because `exec` ran directly. A direct
  * execution settles without a queued state, so the server answers its
@@ -2298,14 +2308,8 @@ const ranDirectly = (exec: VerificationExecutionState | undefined, error: unknow
 const indexParam = (index: number | null | undefined) =>
   index === null || index === undefined ? undefined : String(index);
 
-/** A stored code as words → "Timed out". */
-function titled(code: string): string {
-  const words = code.replaceAll('_', ' ');
-  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
-}
-
 /** A stable identifier as a label → "Refund window". The exact ID is always shown beside it. */
-const readable = (id: string) => titled(id.replaceAll('-', '_'));
+const readable = (id: string) => fmtCode(id.replaceAll('-', '_'));
 
 function requirementLabel(row: RequirementRow): string {
   const { item_index: item, iteration_index: iteration } = row.recorded ?? {};
@@ -2351,7 +2355,7 @@ function Outcome({
   return (
     <span className={cn('inline-flex shrink-0 items-center gap-1.5 text-[13px] font-medium whitespace-nowrap', ink, className)}>
       <Icon size={16} aria-hidden="true" className="shrink-0" />
-      {label ?? titled(value)}
+      {label ?? fmtCode(value)}
     </span>
   );
 }
@@ -2543,7 +2547,7 @@ function InputValue({
   readonly quotes?: readonly string[];
 }) {
   const query = useQuery(executionInputSlotQueryOptions(reader.tenant, reader.viewer, reader.executionId, slot));
-  if (query.isError) return <ProblemNotice problem={problemOf(query.error)} />;
+  if (query.isError) return <ProblemNotice problem={shownProblem(query.error)} />;
   if (query.isPending) return <p className={PENDING}>Loading {slot}…</p>;
   return <Value value={query.data.value} quotes={quotes} />;
 }
@@ -2646,7 +2650,7 @@ function provenanceText(provenance: CallProvenance | null | undefined): readonly
         ...(provenance.route.kind === 'wyrd_gateway' ? [`via ${provenance.route.deployment}`] : []),
       ];
     case 'code':
-      return [`${titled(String(provenance.runtime))} code`];
+      return [`${fmtCode(String(provenance.runtime))} code`];
     case 'extract':
       return [`Extractor ${provenance.version}`];
     case 'drift':
@@ -2938,7 +2942,7 @@ function ResultReport({
   const judged = exec.result && rows.length > 0;
   return (
     <div>
-      <ReaderTitle title={judged ? verdictSummary(rows) : titled(exec.status)} />
+      <ReaderTitle title={judged ? verdictSummary(rows) : fmtCode(exec.status)} />
       {exec.error && <Notice tone="danger" title={exec.error.message} code={exec.error.code} className="mt-4" />}
       {judged && (
         <Block title="Requirements" rule>
@@ -2977,7 +2981,7 @@ function FindingDetail({
   readonly onNextPage: (cursor: string) => void;
   readonly stepper: ReactNode;
 }) {
-  if (details.error) return <ProblemNotice problem={problemOf(details.error)} />;
+  if (details.error) return <ProblemNotice problem={shownProblem(details.error)} />;
   if (details.isPending) return <p className={PENDING}>Loading pinned report details…</p>;
   if (!known) {
     return (
@@ -3000,7 +3004,7 @@ function FindingDetail({
       )}
       <Block title="Feedback" rule>
         {feedback.isError ? (
-          <ProblemNotice problem={problemOf(feedback.error)} />
+          <ProblemNotice problem={shownProblem(feedback.error)} />
         ) : feedback.isPending ? (
           <p className={PENDING}>Loading finding feedback…</p>
         ) : (
@@ -3099,7 +3103,7 @@ function StepTimeline({
             <span className="flex min-w-0 items-center gap-1.5">
               <Icon size={15} aria-hidden="true" className={cn('shrink-0', ink)} />
               <span className="truncate">{id}</span>
-              <span className="sr-only">{step ? titled(step.status) : 'No finished record'}</span>
+              <span className="sr-only">{step ? fmtCode(step.status) : 'No finished record'}</span>
             </span>
             <span
               aria-hidden="true"

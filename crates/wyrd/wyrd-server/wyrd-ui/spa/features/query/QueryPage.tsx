@@ -21,7 +21,7 @@ import {
   PageHeader,
   ProblemNotice,
   Section,
-  Select,
+  SelectMenu,
   Textarea,
   cn,
 } from '@spa/components/ui/core';
@@ -40,7 +40,7 @@ import type {
   Visualization,
 } from '@spa/generated/contracts';
 import { postCreateAnalyticsAsset, putUpdateAnalyticsAsset } from '@spa/lib/http';
-import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { SpaHttpError, localFailureDisplay, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import {
   analyticsAssetQueryOptions,
   analyticsAssetsQueryOptions,
@@ -93,10 +93,6 @@ type WorkbenchState =
       /** The pinned query a saved-reference chart draws; null when the SQL is its own. */
       readonly referenced: QueryDefinition | null;
     };
-
-function shownProblem(cause: unknown): ShownProblem {
-  return cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network');
-}
 
 function isQueryParam(value: unknown): value is QueryParam {
   return value === null || ['string', 'number', 'boolean'].includes(typeof value);
@@ -772,7 +768,12 @@ function ParameterList({
   );
 }
 
-const VISUALIZATION_TYPES = ['timeseries', 'bar', 'stat', 'table'] as const;
+const VISUALIZATION_TYPES = [
+  { value: 'timeseries', label: 'Time series' },
+  { value: 'bar', label: 'Bar' },
+  { value: 'stat', label: 'Stat' },
+  { value: 'table', label: 'Table' },
+] as const satisfies readonly { readonly value: Visualization['type']; readonly label: string }[];
 
 /** The same columns drawn as another type. */
 function visualizationOfType(type: Visualization['type'], previous: Visualization | null): Visualization {
@@ -807,8 +808,7 @@ function VisualizationEditor({
   const visualization = chart?.visualization ?? null;
   const plotted = visualization?.type === 'timeseries' || visualization?.type === 'bar' ? visualization : null;
 
-  function setType(value: string) {
-    const type = VISUALIZATION_TYPES.find((each) => each === value);
+  function setType(type: Visualization['type'] | '') {
     const inline = ownQuery(definition);
     if (!type) {
       if (inline) onChange({ kind: 'query', spec: inline });
@@ -826,16 +826,16 @@ function VisualizationEditor({
   return (
     <Section title="Visualization">
       <div className="flex flex-wrap items-start gap-3 text-[12px]">
-        <label className="grid gap-1">
+        <div className="grid gap-1">
           Type
-          <Select value={visualization?.type ?? ''} onChange={(event) => setType(event.currentTarget.value)}>
-            {mayOmit && <option value="">No chart</option>}
-            <option value="timeseries">Time series</option>
-            <option value="bar">Bar</option>
-            <option value="stat">Stat</option>
-            <option value="table">Table</option>
-          </Select>
-        </label>
+          <SelectMenu<Visualization['type'] | ''>
+            ariaLabel="Chart type"
+            value={visualization?.type ?? ''}
+            options={[...(mayOmit ? [{ value: '' as const, label: 'No chart' }] : []), ...VISUALIZATION_TYPES]}
+            onChange={setType}
+            triggerClassName="min-w-[130px] justify-between px-2.5"
+          />
+        </div>
         {plotted && (
           <>
             <label className="grid gap-1">
@@ -871,18 +871,19 @@ function VisualizationEditor({
                 className="font-mono text-[12px]"
               />
             </label>
-            <label className="grid gap-1">
+            <div className="grid gap-1">
               Mark
-              <Select
+              <SelectMenu
+                ariaLabel="Mark"
                 value={visualization.mark ?? 'line'}
-                onChange={(event) =>
-                  draw({ ...visualization, mark: event.currentTarget.value === 'bar' ? 'bar' : 'line' })
-                }
-              >
-                <option value="line">Line</option>
-                <option value="bar">Stacked bar</option>
-              </Select>
-            </label>
+                options={[
+                  { value: 'line', label: 'Line' },
+                  { value: 'bar', label: 'Stacked bar' },
+                ]}
+                onChange={(mark) => draw({ ...visualization, mark })}
+                triggerClassName="min-w-[130px] justify-between px-2.5"
+              />
+            </div>
           </>
         )}
         {visualization?.type === 'stat' && (

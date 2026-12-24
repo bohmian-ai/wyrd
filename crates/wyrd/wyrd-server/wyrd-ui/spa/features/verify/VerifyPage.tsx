@@ -33,7 +33,7 @@ import {
   ReadState,
   type FacetRailProps,
 } from '@spa/components/FacetRail';
-import { InvestigationBar, InvestigationLinks } from '@spa/components/InvestigationBar';
+import { InvestigationBar, InvestigationLinks, ResetZoomButton } from '@spa/components/InvestigationBar';
 import {
   Button,
   Checkbox,
@@ -43,7 +43,7 @@ import {
   EmptyState,
   FOCUS,
   ProblemNotice,
-  Select,
+  SelectMenu,
   TableHead,
   TableRow,
   cn,
@@ -59,16 +59,19 @@ import type {
   VerifySummaryRequest,
   VerifySummaryResponse,
 } from '@spa/generated/contracts';
-import { fmtDuration, fmtNumber, fmtShortId } from '@spa/lib/format';
+import { fmtCode, fmtDuration, fmtNumber, fmtShortId } from '@spa/lib/format';
 import {
+  LIST_PAGE_ROWS,
   VERIFY_DEFAULT_RANGE_MS,
   VERIFY_FACETS,
   VERIFY_GROUPS,
+  pageRange,
   parseVerifySearch,
   useInvestigationLifecycle,
   verifyFilters,
   verifySearchFromLink,
   withDefaultRange,
+  type InvestigationLifecycle,
   type InvestigationReads,
   type VerifySearch,
   type VerifySelectionKey,
@@ -83,11 +86,12 @@ import {
 import {
   fmtTimestamp,
   readTimeZoneMode,
+  rowClock,
   writeTimeZoneMode,
   type TimeZoneMode,
   type UtcRange,
 } from '@spa/lib/time';
-import { SidebarExtra, TopBarActions, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { SidebarExtra, TopBarActions, useSidebarVisible, useTenantSession } from '@spa/routes/tenant/TenantLayout';
 
 type AppliedVerifySearch = VerifySearch & UtcRange;
 
@@ -113,8 +117,6 @@ const GROUPS: Readonly<Record<VerifyGroupBy, { readonly label: string; readonly 
   pull_request: { label: 'Pull Request', missing: 'No PR' },
 };
 
-const PAGE_SIZE = 50;
-
 const parseSearch = (raw: object) =>
   withDefaultRange(parseVerifySearch({ ...raw }), VERIFY_DEFAULT_RANGE_MS);
 
@@ -126,7 +128,7 @@ function searchRequest(search: AppliedVerifySearch): VerifySearchRequest {
     sort: search.sort ?? 'recorded_at',
     direction: search.dir ?? 'desc',
     ...(search.groupBy ? { group_by: search.groupBy } : {}),
-    limit: PAGE_SIZE,
+    limit: LIST_PAGE_ROWS,
     ...(search.cursor ? { cursor: search.cursor } : {}),
     include_labels: true,
   };
@@ -154,8 +156,14 @@ function facetInput(search: AppliedVerifySearch, field: VerifyFacetField): Facet
   };
 }
 
-function pageReads(tenant: string, viewer: string, search: AppliedVerifySearch): InvestigationReads {
-  const facets = search.facetOpen === 0 ? [] : (search.facets ?? DEFAULT_FACETS);
+/** What one search reads. Facets are part of it only while they are on screen. */
+function pageReads(
+  tenant: string,
+  viewer: string,
+  search: AppliedVerifySearch,
+  facetsShown: boolean,
+): InvestigationReads {
+  const facets = facetsShown ? (search.facets ?? DEFAULT_FACETS) : [];
   return {
     population: verifySearchQueryOptions(tenant, viewer, searchRequest(search)),
     support: [
@@ -212,18 +220,12 @@ const VERDICTS: readonly VerdictStyle[] = [
   { value: NO_VERDICT, label: 'No verdict', Icon: CircleDashed, ink: 'text-[var(--muted)]', color: 'var(--muted)' },
 ];
 
-/** A stored code as a word → "Timed out". */
-function titled(code: string): string {
-  const words = code.replaceAll('_', ' ');
-  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
-}
-
 function verdictStyle(verdict: string | null | undefined): VerdictStyle {
   const value = verdict ?? NO_VERDICT;
   return (
     VERDICTS.find((each) => each.value === value) ?? {
       value,
-      label: titled(value),
+      label: fmtCode(value),
       Icon: CircleDashed,
       ink: 'text-[var(--muted)]',
       color: 'var(--muted)',
@@ -270,36 +272,6 @@ const CELL = 'h-9 truncate py-0 text-[14px] max-[521px]:h-[42px]';
 const ID_LINK =
   'rounded-sm font-mono text-[13px] tracking-[-0.035em] text-[var(--declare)] no-underline hover:underline focus-visible:-outline-offset-2';
 
-/** The search contract has no `subject_version` yet; the Card column shows it once the server sends it. */
-type ExecutionRow = VerifyExecutionRow & { readonly subject_version?: string | null };
-
-/** Row times in the viewer's zone: the clock alone while the window stays within one day, otherwise dated. */
-function rowClock(range: UtcRange, timeZone: TimeZoneMode): (iso: string) => string {
-  const zone = timeZone === 'utc' ? 'UTC' : undefined;
-  const day = new Intl.DateTimeFormat('en-US', { dateStyle: 'short', timeZone: zone });
-  const oneDay = day.format(new Date(range.from)) === day.format(new Date(range.to));
-  const clock = new Intl.DateTimeFormat('en-US', {
-    ...(!oneDay && { month: 'short', day: 'numeric' }),
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-    timeZone: zone,
-  });
-  return (iso) => clock.format(new Date(iso));
-}
-
-/** Where the page sits in the results → "51–81 of 81"; a page linked partway through has no known position. */
-function pageRange(shown: number, pagesBefore: number | undefined, total: number | null | undefined): string {
-  let range = `${shown} rows`;
-  if (shown === 0) range = '0';
-  else if (pagesBefore !== undefined) {
-    const before = pagesBefore * PAGE_SIZE;
-    range = `${fmtNumber(before + 1)}–${fmtNumber(before + shown)}`;
-  }
-  return typeof total === 'number' ? `${range} of ${fmtNumber(total)}` : range;
-}
-
 export default function VerifyPage({
   search,
   shortLinkOverride,
@@ -345,18 +317,18 @@ function VerifyInvestigation({
   const queryClient = useQueryClient();
   const base = `/t/${encodeURIComponent(tenant)}`;
   const [timeZone, setTimeZone] = useState<TimeZoneMode>(readTimeZoneMode);
-  /** Mounted only while the shell shows its sidebar; otherwise filters open in a drawer. */
-  const [sidebar, setSidebar] = useState<HTMLDivElement | null>(null);
+  /** Without the sidebar, filters open in a drawer of their own. */
+  const sidebar = useSidebarVisible();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [hidden, setHidden] = useState<readonly ColumnId[]>(['service', 'execution']);
   const investigation = useInvestigationLifecycle<AppliedVerifySearch, VerifyExecutionRow>({
     applied,
     path: `${base}/verify`,
     parse: parseSearch,
-    reads: (search) => pageReads(tenant, viewer, search),
+    reads: (search) => pageReads(tenant, viewer, search, sidebar ? search.facetOpen !== 0 : drawerOpen),
     rowIdentity: (row) => row.execution_id,
   });
-  const { view, live, apply, show, brush } = investigation;
+  const { view, live, apply, show } = investigation;
 
   const listQuery = useQuery(verifySearchQueryOptions(tenant, viewer, searchRequest(view)));
   const summaryQuery = useQuery(verifySummaryQueryOptions(tenant, viewer, summaryRequest(view)));
@@ -371,7 +343,7 @@ function VerifyInvestigation({
   const clock = rowClock(view, timeZone);
   const columns = COLUMNS.filter(({ id }) => !hidden.includes(id));
   const page = listQuery.data;
-  const rows: readonly ExecutionRow[] = live.status === 'held' ? live.rows : (page?.items ?? []);
+  const rows: readonly VerifyExecutionRow[] = live.status === 'held' ? live.rows : (page?.items ?? []);
 
   function toggleColumn({ id, sort: field }: Column) {
     const hiding = !hidden.includes(id);
@@ -390,7 +362,7 @@ function VerifyInvestigation({
 
   function valueLabel(field: VerifyFacetField, value: string): string | undefined {
     if (field === 'verdict') return verdictStyle(value).label;
-    if (field === 'status') return titled(value);
+    if (field === 'status') return fmtCode(value);
     return field === 'verifier_card_uid' ? verifierNames.get(value) : undefined;
   }
 
@@ -455,9 +427,7 @@ function VerifyInvestigation({
         />
       </TopBarActions>
       <SidebarExtra>
-        <div ref={setSidebar}>
-          <FacetRail {...facetRail} variant="sidebar" />
-        </div>
+        <FacetRail {...facetRail} variant="sidebar" />
       </SidebarExtra>
       <Drawer open={drawerOpen && !sidebar} onOpenChange={setDrawerOpen} title="Filters" className="w-[320px]">
         <FacetRail {...facetRail} open variant="drawer" />
@@ -507,10 +477,8 @@ function VerifyInvestigation({
 
       <SummaryBand
         query={summaryQuery}
-        view={view}
+        investigation={investigation}
         timeZone={timeZone}
-        onBrush={brush}
-        onResetZoom={investigation.canResetZoom ? investigation.resetZoom : undefined}
         onToggleVerifier={(uid) => toggleValue('verifier_card_uid', uid)}
       />
 
@@ -522,23 +490,21 @@ function VerifyInvestigation({
             <span className={cn('ml-2 font-normal text-[var(--muted)]', WIDE_ONLY)}>{fmtNumber(total)}</span>
           )}
         </h2>
-        <Select
-          aria-label="Group executions by"
-          value={groupBy ?? ''}
-          onChange={(event) => apply({ groupBy: VERIFY_GROUPS.find((each) => each === event.currentTarget.value) })}
-          className={cn(
-            'h-7 w-auto border-transparent bg-transparent px-1.5 text-[13px] text-[var(--muted)]',
-            // A linked grouping can still be cleared on a phone.
-            !groupBy && WIDE_ONLY,
-          )}
-        >
-          <option value="">No grouping</option>
-          {VERIFY_GROUPS.map((group) => (
-            <option key={group} value={group}>
-              Group by {GROUPS[group].label}
-            </option>
-          ))}
-        </Select>
+        {/* A linked grouping can still be cleared on a phone. */}
+        <div className={cn(!groupBy && WIDE_ONLY)}>
+          <SelectMenu<VerifyGroupBy | ''>
+            ariaLabel="Group executions by"
+            align="end"
+            value={groupBy ?? ''}
+            options={[
+              { value: '', label: 'No grouping' },
+              ...VERIFY_GROUPS.map((group) => ({ value: group, label: `Group by ${GROUPS[group].label}` })),
+            ]}
+            onChange={(group) => apply({ groupBy: group || undefined })}
+            triggerVariant="ghost"
+            triggerClassName="h-7 px-2 text-[13px]"
+          />
+        </div>
         <div className={WIDE_ONLY}>
           <Dropdown
             align="end"
@@ -609,7 +575,12 @@ function VerifyInvestigation({
                 className="flex-1"
               />
             ) : (
-              <HoldRegion live={live.status} onHold={investigation.hold} className="max-h-none min-h-0 flex-1">
+              <HoldRegion
+                listKey={investigation.listKey}
+                live={live.status}
+                onHold={investigation.hold}
+                className="max-h-none min-h-0 flex-1"
+              >
                 <ExecutionsTable
                   columns={columns}
                   rows={rows}
@@ -642,20 +613,17 @@ const MAX_RANKED = 5;
 /** The window at a glance: total, verdicts, timeline lanes and the busiest Verifiers, all from one summary read. */
 function SummaryBand({
   query,
-  view,
+  investigation,
   timeZone,
-  onBrush,
-  onResetZoom,
   onToggleVerifier,
 }: {
   readonly query: Pick<UseQueryResult<VerifySummaryResponse, Error>, 'data' | 'error' | 'isFetching' | 'refetch'>;
-  readonly view: AppliedVerifySearch;
+  readonly investigation: InvestigationLifecycle<AppliedVerifySearch, VerifyExecutionRow>;
   readonly timeZone: TimeZoneMode;
-  readonly onBrush: (from: string, to: string) => void;
-  readonly onResetZoom?: () => void;
   readonly onToggleVerifier: (uid: string) => void;
 }) {
   const [open, setOpen] = useState(true);
+  const { view, brush } = investigation;
   const summary = query.data;
   const total = summary?.total_executions;
   const toggleLabel = open ? 'Hide charts' : 'Show charts';
@@ -671,18 +639,7 @@ function SummaryBand({
           </span>
         )}
         <span className="flex-1" />
-        {onResetZoom && (
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            onClick={onResetZoom}
-            className="h-6 bg-[var(--declare-soft)] text-[12px] text-[var(--declare)]"
-          >
-            <ArrowLeft size={13} aria-hidden="true" />
-            Reset zoom
-          </Button>
-        )}
+        <ResetZoomButton investigation={investigation} />
         {summary && !summary.verdicts_problem && (
           <ul
             aria-label="Verdicts"
@@ -726,7 +683,7 @@ function SummaryBand({
                   {data.buckets_problem ? (
                     <ProblemNotice problem={data.buckets_problem} />
                   ) : (
-                    <Lanes summary={data} view={view} timeZone={timeZone} onBrush={onBrush} />
+                    <Lanes summary={data} view={view} timeZone={timeZone} onBrush={brush} />
                   )}
                 </div>
                 <RankedVerifiers summary={data} selected={view.verifier} onToggle={onToggleVerifier} />
@@ -879,10 +836,10 @@ function toggledFacet(expanded: readonly VerifyFacetField[], field: VerifyFacetF
 }
 
 function groupRows(
-  rows: readonly ExecutionRow[],
+  rows: readonly VerifyExecutionRow[],
   groupBy: VerifyGroupBy | undefined,
-): Map<string | undefined, ExecutionRow[]> {
-  const groups = new Map<string | undefined, ExecutionRow[]>();
+): Map<string | undefined, VerifyExecutionRow[]> {
+  const groups = new Map<string | undefined, VerifyExecutionRow[]>();
   for (const row of rows) {
     const label = groupBy ? (row[groupBy] ?? GROUPS[groupBy].missing) : undefined;
     const members = groups.get(label);
@@ -896,8 +853,8 @@ interface RowContext {
   readonly columns: readonly Column[];
   readonly base: string;
   readonly timeZone: TimeZoneMode;
-  readonly clock: (iso: string) => string;
-  readonly onPrefetch: (row: ExecutionRow) => void;
+  readonly clock: Intl.DateTimeFormat;
+  readonly onPrefetch: (row: VerifyExecutionRow) => void;
 }
 
 /** One page of executions under sticky headings. Column widths stay with this table and are never shared. */
@@ -909,7 +866,7 @@ function ExecutionsTable({
   onSort,
   ...context
 }: RowContext & {
-  readonly rows: readonly ExecutionRow[];
+  readonly rows: readonly VerifyExecutionRow[];
   readonly groupBy: VerifyGroupBy | undefined;
   readonly sort: VerifySortField;
   readonly dir: 'asc' | 'desc';
@@ -1040,7 +997,7 @@ function GroupBlock({
   groupLabel,
   rows,
   ...context
-}: RowContext & { readonly groupLabel?: string; readonly rows: readonly ExecutionRow[] }) {
+}: RowContext & { readonly groupLabel?: string; readonly rows: readonly VerifyExecutionRow[] }) {
   const { columns } = context;
   return (
     <>
@@ -1067,7 +1024,7 @@ function ExecutionTableRow({
   timeZone,
   clock,
   onPrefetch,
-}: RowContext & { readonly row: ExecutionRow }) {
+}: RowContext & { readonly row: VerifyExecutionRow }) {
   const navigate = useNavigate();
   const failed = row.verdict === 'failed';
   const target = {
@@ -1122,20 +1079,16 @@ function ExecutionTableRow({
           </td>
         );
       }
-      case 'card': {
-        const version = row.subject_version ? `@${row.subject_version}` : '';
+      case 'card':
         return (
           <td
             key={id}
-            title={row.subject_kind && row.subject_name ? `${row.subject_kind}/${row.subject_name}${version}` : undefined}
+            title={row.subject_kind && row.subject_name ? `${row.subject_kind}/${row.subject_name}` : undefined}
             className={cn(CELL, PAD, WIDE_ONLY)}
           >
-            <Versioned version={row.subject_name ? row.subject_version : undefined}>
-              <span className="truncate">{row.subject_name ?? '—'}</span>
-            </Versioned>
+            {row.subject_name ?? '—'}
           </td>
         );
-      }
       case 'time':
         return (
           <td
@@ -1147,7 +1100,7 @@ function ExecutionTableRow({
               'font-mono text-[13px] tracking-[-0.03em] text-[var(--muted)] tabular-nums max-[521px]:text-[12px] max-[521px]:leading-[16px]',
             )}
           >
-            {clock(row.recorded_at)}
+            {clock.format(new Date(row.recorded_at))}
           </td>
         );
       case 'duration':
@@ -1158,8 +1111,8 @@ function ExecutionTableRow({
         );
       case 'status':
         return (
-          <td key={id} title={titled(row.status)} className={cn(CELL, PAD, WIDE_ONLY, 'text-[13px] text-[var(--muted)]')}>
-            {titled(row.status)}
+          <td key={id} title={fmtCode(row.status)} className={cn(CELL, PAD, WIDE_ONLY, 'text-[13px] text-[var(--muted)]')}>
+            {fmtCode(row.status)}
           </td>
         );
       case 'run':

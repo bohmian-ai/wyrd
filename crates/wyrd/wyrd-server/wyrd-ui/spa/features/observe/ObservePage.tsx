@@ -17,7 +17,7 @@ import {
   type FacetRailField,
   type FacetRailProps,
 } from '@spa/components/FacetRail';
-import { InvestigationBar, InvestigationLinks } from '@spa/components/InvestigationBar';
+import { InvestigationBar, InvestigationLinks, ResetZoomButton } from '@spa/components/InvestigationBar';
 import {
   Button,
   Checkbox,
@@ -77,14 +77,14 @@ import {
   type TimeZoneMode,
   type UtcRange,
 } from '@spa/lib/time';
-import { SidebarExtra, TopBarActions, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { SidebarExtra, TopBarActions, useSidebarVisible, useTenantSession } from '@spa/routes/tenant/TenantLayout';
 import { SpanStatusMark, spanKind, spanStatus } from '@spa/features/trace/SpanInspector';
 import { BrowserRumView, rumRequest } from './BrowserRumView';
 import { LogsView, SeverityMark } from './LogsView';
 import { MetricsView, plotQueries, pointsRequest } from './MetricsView';
 import { OVERVIEW_SECTIONS, OverviewView, overviewSectionOptions } from './OverviewView';
 import { TracesExplorerView } from './TracesExplorerView';
-import { ResetZoom, type PageRead } from './shared';
+import type { PageRead } from './shared';
 
 type AppliedObserveSearch = ObserveSearch & UtcRange;
 /** One row of whichever live list is on screen; each view knows its own. */
@@ -188,14 +188,21 @@ function facetInput(search: AppliedObserveSearch, tab: FacetTab, field: ObserveF
   };
 }
 
-function pageReads(client: QueryClient, tenant: string, viewer: string, search: AppliedObserveSearch): InvestigationReads {
+/** What one search reads. Facets are part of it only while they are on screen. */
+function pageReads(
+  client: QueryClient,
+  tenant: string,
+  viewer: string,
+  search: AppliedObserveSearch,
+  facetsShown: boolean,
+): InvestigationReads {
   const tab = search.tab ?? 'overview';
   const facets = (signal: FacetTab) =>
-    search.facetOpen === 0
-      ? []
-      : expandedFacets(search, signal).map((field) =>
+    facetsShown
+      ? expandedFacets(search, signal).map((field) =>
           facetFieldQueryOptions(tenant, viewer, facetInput(search, signal, field)),
-        );
+        )
+      : [];
   switch (tab) {
     case 'overview':
       return {
@@ -346,11 +353,15 @@ function ObserveWorkbench({
   const base = `/t/${encodeURIComponent(tenant)}`;
   const [timeZone, setTimeZone] = useState<TimeZoneMode>(readTimeZoneMode);
   const queryClient = useQueryClient();
+  /** Without the sidebar, an explorer's filters open in a drawer of their own. */
+  const sidebar = useSidebarVisible();
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const investigation = useInvestigationLifecycle<AppliedObserveSearch, ObserveRow>({
     applied,
     path: `${base}/observe`,
     parse: parseSearch,
-    reads: (search) => pageReads(queryClient, tenant, viewer, search),
+    reads: (search) =>
+      pageReads(queryClient, tenant, viewer, search, sidebar ? search.facetOpen !== 0 : drawerOpen),
     rowIdentity,
   });
   const { view, hold } = investigation;
@@ -385,6 +396,7 @@ function ObserveWorkbench({
   }, [detailOpen]);
 
   const panel: PanelProps = { tenant, viewer, base, timeZone, investigation };
+  const filters = { sidebar, drawerOpen, onDrawerOpen: setDrawerOpen };
   function changeTimeZone(next: TimeZoneMode) {
     setTimeZone(next);
     writeTimeZoneMode(next);
@@ -393,7 +405,7 @@ function ObserveWorkbench({
   if (tab === 'overview') return <OverviewPanel {...panel} onTimeZoneChange={changeTimeZone} />;
   if (tab === 'logs') {
     return (
-      <ExplorerPanel {...panel} tab={tab} query={logsQuery} onTimeZoneChange={changeTimeZone}>
+      <ExplorerPanel {...panel} {...filters} tab={tab} query={logsQuery} onTimeZoneChange={changeTimeZone}>
         <LogsView {...panel} query={logsQuery} />
       </ExplorerPanel>
     );
@@ -402,6 +414,7 @@ function ObserveWorkbench({
     return (
       <ExplorerPanel
         {...panel}
+        {...filters}
         tab={tab}
         query={tab === 'traces' ? tracesQuery : spansQuery}
         onTimeZoneChange={changeTimeZone}
@@ -453,7 +466,7 @@ function AttributePicker(props: PanelProps & { readonly signal: ObserveSignalKin
       triggerVariant="ghost"
       triggerClassName="px-2 text-[13px]"
       align="end"
-      className="w-[320px] p-2 max-[900px]:top-auto max-[900px]:right-auto max-[900px]:left-3"
+      className="w-[320px] p-2"
     >
       {(close) => <AttributeKeys {...props} onPicked={close} />}
     </Dropdown>
@@ -591,7 +604,8 @@ function RefreshButton({
 }: PanelProps & { readonly refreshing: boolean; readonly className?: string }) {
   const queryClient = useQueryClient();
   function refresh() {
-    const { population, support } = pageReads(queryClient, tenant, viewer, view);
+    // Facets out of sight are marked stale too; only what is on screen reads again.
+    const { population, support } = pageReads(queryClient, tenant, viewer, view, true);
     for (const read of population ? [population, ...support] : support) {
       void queryClient.invalidateQueries({ queryKey: read.queryKey, exact: true });
     }
@@ -663,7 +677,7 @@ function OverviewPanel(props: PanelProps & { readonly onTimeZoneChange: (next: T
             timeZone={timeZone}
             onTimeZoneChange={onTimeZoneChange}
           />
-          <ResetZoom investigation={investigation} />
+          <ResetZoomButton investigation={investigation} />
           <RefreshButton {...props} refreshing={refreshing} className="ml-auto" />
         </div>
         <div className="mt-2 empty:hidden">
@@ -772,19 +786,23 @@ function SearchToolbar({
 function ExplorerPanel({
   tab,
   query,
+  sidebar,
+  drawerOpen,
+  onDrawerOpen,
   onTimeZoneChange,
   children,
   ...panel
 }: PanelProps & {
   readonly tab: FacetTab;
   readonly query: PageRead<ExecutedSql>;
+  /** Whether the shell shows its sidebar, which then holds the filters instead of the drawer. */
+  readonly sidebar: boolean;
+  readonly drawerOpen: boolean;
+  readonly onDrawerOpen: (open: boolean) => void;
   readonly onTimeZoneChange: (next: TimeZoneMode) => void;
   readonly children: ReactNode;
 }) {
   const { view, apply } = panel.investigation;
-  /** Mounted only while the shell shows its sidebar; otherwise filters open in a drawer. */
-  const [sidebar, setSidebar] = useState<HTMLDivElement | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
   const facetRail = facetRailProps(panel, tab);
 
   // Service and Environment already show their selection on their own menus.
@@ -812,11 +830,9 @@ function ExplorerPanel({
         <RefreshButton {...panel} refreshing={query.isFetching} />
       </PageLinks>
       <SidebarExtra>
-        <div ref={setSidebar}>
-          <FacetRail {...facetRail} variant="sidebar" />
-        </div>
+        <FacetRail {...facetRail} variant="sidebar" />
       </SidebarExtra>
-      <Drawer open={drawerOpen && !sidebar} onOpenChange={setDrawerOpen} title="Filters" className="w-[320px]">
+      <Drawer open={drawerOpen && !sidebar} onOpenChange={onDrawerOpen} title="Filters" className="w-[320px]">
         <FacetRail {...facetRail} open variant="drawer" />
       </Drawer>
 
@@ -840,7 +856,7 @@ function ExplorerPanel({
           type="button"
           variant="ghost"
           aria-expanded={sidebar ? view.facetOpen !== 0 : drawerOpen}
-          onClick={sidebar ? facetRail.onToggleOpen : () => setDrawerOpen(true)}
+          onClick={sidebar ? facetRail.onToggleOpen : () => onDrawerOpen(true)}
           className="px-2 text-[13px]"
         >
           <Filter size={14} aria-hidden="true" />

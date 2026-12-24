@@ -111,6 +111,11 @@ export function localFailureDisplay(kind: 'aborted' | 'network' | 'malformed'): 
   }
 }
 
+/** What to show for a failed request: the server's own problem, or that Wyrd could not be reached. */
+export function shownProblem(cause: unknown): ShownProblem {
+  return cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network');
+}
+
 /** Return whether `cause` represents a cancelled fetch or aborted `SpaHttpError`. */
 export function isAbortError(cause: unknown): boolean {
   if (cause instanceof SpaHttpError) return cause.kind === 'aborted';

@@ -56,6 +56,19 @@ export function fmtAgo(ms: number, now = Date.now()): string {
   return `${Math.floor(minutes / (24 * 60))}d ago`;
 }
 
+/** A stored code as words → "Timed out". */
+export function fmtCode(code: string): string {
+  const words = code.replaceAll('_', ' ');
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
+
+/** A stable 32-bit FNV-1a hash of `text`. It spreads values; it protects nothing. */
+export function hashText(text: string): number {
+  let hash = 0x811c9dc5;
+  for (let at = 0; at < text.length; at += 1) hash = Math.imul(hash ^ text.charCodeAt(at), 0x01000193);
+  return hash >>> 0;
+}
+
 /** A long id shortened for a list cell, keeping both ends → "01a2f7c1…4be20". */
 export function fmtShortId(id: string): string {
   return id.length > 15 ? `${id.slice(0, 8)}…${id.slice(-5)}` : id;

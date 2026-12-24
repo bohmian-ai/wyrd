@@ -10,7 +10,7 @@ depends_on: []
 
 # Use one checkpoint decoder for reclaim and inspection
 
-[Design](../design/notes.md#behavior-through-the-extraction) · [Spec](../spec.md) · [Checks](README.md#how-to-verify-a-slice) · 100–200 handwritten lines
+[Design](../design/notes.md#behavior-through-the-extraction) · [Spec](../spec.md) · [Checks](README.md#how-to-verify-a-slice)
 
 Introduce `vala-verify-history` at [the current writer](../../../../crates/wyrd/wyrd-server-verification/src/state.rs#L498)
 and [accepted state](../../../../crates/wyrd/wyrd-server-verification/src/state.rs#L615). Move logical value conversion using

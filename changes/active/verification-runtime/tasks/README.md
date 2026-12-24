@@ -1,57 +1,60 @@
-# Verification runtime tasks
+# Verification runtime delivery
 
-[Approved revision 1](../spec.md) preserves caller behavior and today's
-checkpoint protocol. Follow [initiative preparation](../../../initiatives/verification-engine/design.md#integration-activation-and-release)
-in the separate combined worktree. Record the remediated console and
-latest committed Vortex revisions and combined tree. Land actual prerequisites
-through their owners. Deliver each slice from current `main`.
+[Revision 1](../spec.md) preserves caller behavior and the current
+checkpoint protocol. Deliver each PR to `verification-engine` from its
+current integrated tip under the maintainer's branch instruction. Use
+this branch for predecessor checks and combined review. It combines
+`spike/platform-console` at `6a024cf58` and `wyrd-vortex` at `293fa6c8a`
+in `34f80d56c`, with remote fork pins through `dee7875d7`. Confirm the
+[preparation checks](../../../initiatives/verification-engine/design.md#integration-activation-and-release)
+before relying on this combination. Keep each merge usable. Integration
+into `main`, confirmation there and packet retirement remain separate.
 
-Start with 001 and verify it on trunk before rollout. The table lists
-only implementation inputs. Independent work can be prepared alongside
-001. Confirm merged predecessors before starting their consumers.
-Serialize changes to shared interfaces, fixtures, manifests and generated
-files. Parallelize only disjoint work in isolated worktrees. Keep one live owner at every step.
+## Dispatch
 
-| PR | Outcome | Uses |
+Start with 001. Verify the direct path on the integration branch before
+dependent rollout. Independent work can be prepared alongside it. Each
+row is one proposed PR. The table lists required predecessor merges.
+
+| PR | Result | Requires |
 |---|---|---|
-| [001](TASK-001-direct-assert.md) | Run a direct Assert through one engine in both hosts | — |
-| [002](TASK-002-provider-counting.md) | Move token estimation to Skald providers | — |
-| [003](TASK-003-checkpoint-values.md) | Use one checkpoint decoder for reclaim and inspection | — |
-| [004](TASK-004-block-accounting.md) | Share one attempt ledger across the graph and executors | — |
-| [005](TASK-005-direct-custody.md) | Reserve and transfer the direct recording once | 001 |
-| [006](TASK-006-manual-submission.md) | Hand off a manual submission after its own receipt | 001 |
-| [007](TASK-007-scheduled-handoff.md) | Submit schedule and group occurrences through the engine | 006 |
-| [008](TASK-008-pull-request-handoff.md) | Preserve pull request reservations through submission | 006 |
-| [009](TASK-009-native-judgment.md) | Use the evaluator for native assertions and operators | 004 |
-| [010](TASK-010-drift-judgment.md) | Judge Drift without putting Arrow in evaluation | 004 |
-| [011](TASK-011-evidence-access.md) | Validate citations against the admitted originals | 004 |
-| [012](TASK-012-checkpoint-callbacks.md) | Apply graph transitions without awaiting storage | 004 |
-| [013](TASK-013-graph-walk.md) | Run both modes through the isolated graph | 009, 010, 011, 012 |
-| [014](TASK-014-agent-binding.md) | Construct the Agent on first use inside Vala | 001, 009, 011 |
-| [015](TASK-015-execution-dispatch.md) | Use one scoped dispatcher for direct and queued work | 010, 014 |
-| [016](TASK-016-live-state.md) | Keep each claim’s live transitions in Vala | 003, 012 |
-| [017](TASK-017-session-recovery.md) | Resume Agent turns from the accepted compaction | 014, 016 |
-| [018](TASK-018-snapshot-drain.md) | Coalesce progress behind one acknowledged snapshot | 016 |
-| [019](TASK-019-claim-recovery.md) | Choose the starting state for a claimed execution | 016 |
-| [020](TASK-020-retry-decision.md) | Classify graph failures and spend retries once | 004 |
-| [021](TASK-021-wait-resumption.md) | Resume a parked execution without losing a wake | 016, 020 |
-| [022](TASK-022-terminal-replay.md) | Deliver a recorded outcome without judging again | 018, 019 |
-| [023](TASK-023-claim-operation.md) | Run the hosted claim through one Vala operation | 006, 013, 015, 017, 021, 022 |
-| [024](TASK-024-host-worker.md) | Supervise the Vala worker with the existing host loop | 023 |
-| [025](TASK-025-in-memory-restart.md) | Resume queued work with only stored values | 024 |
+| [001](TASK-001-direct-execution.md) | Direct execution and recording in both hosts | — |
+| [002](TASK-002-provider-counting.md) | Skald provider estimation | — |
+| [003](TASK-003-checkpoint-values.md) | Shared checkpoint conversion | — |
+| [004](TASK-004-evaluation-contracts.md) | Block contracts, accounting and pure checks | — |
+| [005](TASK-005-drift-judgment.md) | Typed Drift judgment | 004 |
+| [006](TASK-006-graph-walk.md) | Isolated graph walk | 004, 005 |
+| [007](TASK-007-queued-admission.md) | Acknowledged submission for every origin | 001 |
+| [008](TASK-008-claim-state.md) | Live claim state and snapshot drain | 001, 003, 004 |
+| [009](TASK-009-scoped-dispatch.md) | Scoped dispatch and lazy Agent binding | 001, 004, 005 |
+| [010](TASK-010-session-recovery.md) | Agent session recovery | 008, 009 |
+| [011](TASK-011-claim-decisions.md) | Recovery, retry and waiting decisions | 008 |
+| [012](TASK-012-claim-operation.md) | One claim through fenced settlement | 006, 007, 010, 011 |
+| [013](TASK-013-worker-restart.md) | Supervision and fresh-worker restart | 012 |
+
+- **First assignments.** Pair 001 with 002 if writes are disjoint. 003
+  can proceed independently when the workspace files are free. Prefer
+  004 once 001 releases the graph and executor imports. Coordinate 003,
+  004 and 009 on Cargo manifests, lockfile and Hakari output.
+- **Longest chain.** Prioritize 004 → 005 → 009 → 010 → 012 → 013.
+  After 005, 006 can move the walk independently of 009's dispatch
+  if their module exports, fixtures and manifests are disjoint.
+- **Other work.** 007 can run alongside evaluator work. 008 can run
+  alongside Drift scoring. Serialize extensions of the same engine or
+  recording contract and edits to shared fixtures. After 008, 011 can
+  progress during 010 if the runner and session changes stay separate.
+  012 brings the paths together. 013 adds worker supervision and proves
+  restart without a second implementation of claim processing.
+- Use [delivery scheduling](../../../spec-driven-development.md#delivery-sequence)
+  as capacity opens. Recheck actual overlap before assigning work.
+  Shared Cargo targets and hosted fixtures need exclusive use. A conflict
+  delays only the affected work. All rows, including 002, must land.
 
 ## How to verify a slice
 
-Aim for 30 minutes including the focused check with a warm build. Ranges
-estimate handwritten changes, excluding moves. The graph move (013) and
-fresh worker proof (025) carry the most timing uncertainty. Keep the
-owner, its first caller and the observation together. If a smaller safe
-outcome emerges during delivery, return that scope to planning.
-
-Use [the smallest covering check](../../../../TESTING.md#which-lane-do-i-run).
-Each acceptance list describes observations. Reuse equivalent evidence,
-including a covering run. Add only the missing observation where it can
-fail. Do not create a test for a source move or a second copy of a journey.
+Use the observations as checkpoints within the PR. Select [the smallest
+covering check](../../../../TESTING.md#which-lane-do-i-run). Reuse valid evidence
+and cover related observations in one run. Add only missing proof. Do not create a test for a source move or a second copy of a journey.
 Run affected journeys when their behavior changes. No skipped or empty
 selections, simulated successful journeys or missing services.
 
@@ -67,7 +70,7 @@ selections, simulated successful journeys or missing services.
   in the actual target after moves. Links identify the original owner.
 - **Changed dependencies** — Check the affected normal tree against
   REQ-009 with `mise exec -- cargo tree --locked -p <package> -e normal`.
-  For 003 and 004 add only the new package to Hakari's `[final-excludes]`
+  In 003 and 004 add only the respective new package to Hakari's `[final-excludes]`
   workspace members. Preserve traversal and all other settings. Regenerate
   with Hakari and run `mise run check:workspace-hack` on affected manifests.
   Use `check:deps` for changed edges and `lint:workspace:governance` for
@@ -83,14 +86,15 @@ selections, simulated successful journeys or missing services.
 - **Every merge** — REQ-010 applies throughout. Update Rust consumers
   and fixtures with each move. Add every operation to both the hosted and
   in-memory implementations with its first consumer. No stubs. Remove
-  the old path. No aliases, dual execution, storage changes, new public behavior or activation flag.
+  the old path. No aliases, dual execution, storage changes, new public
+  behavior or activation flag.
 
 ## Integrated review
 
-On merged `main` after all branches land, reconcile the following evidence
-once. Reuse covered results where inputs and execution conditions still
-match. These checks require the combined result. They create no additional
-implementation dependencies or test-only PRs.
+After all slices land on `verification-engine`, reconcile the following
+evidence once. At final review on `main`, check intervening changes.
+Reuse covered results where inputs and execution conditions still match.
+Keep these checks with integrated review, without test-only PRs.
 
 **Build isolation (REQ-008, REQ-009).** Verify all four normal trees and
 the two isolated test graphs against the spec. With provider, evaluation

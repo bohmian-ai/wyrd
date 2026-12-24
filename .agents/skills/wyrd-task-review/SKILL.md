@@ -14,8 +14,12 @@ delegating. The caller records the verdict.
 
 - **Requested readiness review.** Check proposed tasks together against the
   [task contract](../../../changes/spec-driven-development.md#task-contract).
-  Check dependencies, safe PR boundaries, available proof and unnecessary
-  work. Return the workflow’s readiness result and stop. No candidate needed.
+  Verify dependency outputs required by each task, safe intermediate states
+  and available proof. Trace the longest chain and check proposed
+  parallel work against shared writes. Flag avoidable merge waits,
+  repeated setup or proof and changes too broad to review safely.
+  State the impact on the affected tasks. Return the workflow’s
+  readiness result and stop. No candidate needed.
 - **First candidate.** One independent reviewer checks the slice. Bring in
   a specialist only for a specific risk.
 - **Fix.** Verify the finding, changed behavior and affected consumers.

@@ -10,7 +10,7 @@ depends_on: []
 
 # Move token estimation to Skald providers
 
-[Design](../design/notes.md#compilation-and-cost) · [Spec](../spec.md) · [Checks](README.md#how-to-verify-a-slice) · 100–220 handwritten lines
+[Design](../design/notes.md#compilation-and-cost) · [Spec](../spec.md) · [Checks](README.md#how-to-verify-a-slice)
 
 Move the [estimator and tables](../../../../crates/skald/skald-spec/src/context.rs#L191)
 and [request calculations](../../../../crates/skald/skald-spec/src/request.rs#L270)
@@ -29,5 +29,5 @@ policy in Agent. No verification crate is needed for this PR.
    Request serialization stays unchanged. Run the existing compaction
    caller only if its behavior or invocation changes.
 2. **REQ-008, REQ-009** Inspect the normal contract tree and changed callers for a
-   reverse edge or leftover estimator. The four-package rebuild observation
+   reverse edge or leftover estimator. The estimator-only rebuild observation
    belongs to [integrated review](README.md#integrated-review).

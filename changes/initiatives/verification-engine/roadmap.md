@@ -34,12 +34,13 @@ evaluate against the measured bottleneck.
 ## From design to acceptance
 
 - Prepare and check the [combined source](design.md#integration-activation-and-release)
-  separately. Deliver each safe slice from current `main` back to `main`.
+  separately. For runtime, target `verification-engine` as specified in the
+  [task plan](../../active/verification-runtime/tasks/README.md). Integrate into `main` later.
 - Open only the selected change. Start its [design, spec and plan](../../spec-driven-development.md#change-artifact-lifecycle)
-  from the shared decisions and current owners. Aim for about 30 minutes
-  of active work per task. Name the input, observable checkpoint, failure
+  from the shared decisions and current owners. Use [coherent PRs](../../spec-driven-development.md#task-contract).
+  Name the input, observable checkpoint, failure
   it detects and smallest checks covering the affected behavior. Reuse
-  existing proof. Verify the first working slice on trunk before rollout.
+  existing proof. Verify the first working slice on the target branch before rollout.
 - Prepare the storage adapters and consumers against the same isolated
   records. Land safe prerequisites first. Switch production readers and
   writers together where required to preserve one selected continuation.

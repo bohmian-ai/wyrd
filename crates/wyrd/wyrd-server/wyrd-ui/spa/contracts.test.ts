@@ -4,10 +4,12 @@ import {
   PROBLEM_EXAMPLES,
   type BrowserCredential,
   type BrowserSessionView,
+  type CodeReviewReport,
   type CredentialListResponse,
   type CredentialMetadata,
   type CurrentUserProfile,
   type IssuedCredential,
+  type JsonValue,
   type WyrdErrorCode,
   type WyrdProblem,
 } from '@spa/generated/contracts';
@@ -23,6 +25,7 @@ import {
   getCurrentUserProfile,
   getLoginMethods,
   listPrincipalCredentials,
+  narrowCodeReviewReport,
   postPasswordLogin,
 } from '@spa/lib/http';
 import { fetchSignupProof, PROBLEMS, refusal } from '@spa/lib/onboarding';
@@ -446,5 +449,105 @@ test('issueViewerCredential and revokeViewerCredential invalidate only the chang
     unsub();
   } finally {
     client.clear();
+  }
+});
+
+test('narrowCodeReviewReport accepts complete reports and returns null for any malformed member', () => {
+  const anchor = { path: 'src/lib.rs', commit: 'a'.repeat(40), start_line: 3, end_line: 5 };
+  const finding = {
+    id: 'finding-1',
+    severity: 'high',
+    confidence: 'medium',
+    title: 'Unchecked input',
+    explanation: 'The value reaches the query unvalidated.',
+    locations: [anchor],
+    evidence: [anchor],
+    remediation: { explanation: 'Validate it.', suggested_edit: { location: anchor, replacement: 'checked' } },
+  } as const;
+  const report = {
+    format: 'code_review',
+    version: 1,
+    summary: 'One finding.',
+    coverage: { complete: false, limitations: ['Generated files skipped.'] },
+    findings: [finding],
+  } as const satisfies CodeReviewReport;
+  const without = (value: object, key: string): JsonValue =>
+    Object.fromEntries(Object.entries(value).filter(([name]) => name !== key));
+
+  const other = { ...finding, id: 'finding-2' };
+  const edit = other.remediation.suggested_edit;
+  const withFinding = (value: JsonValue): JsonValue => ({ ...report, findings: [finding, value] });
+  const withAnchor = (value: JsonValue): JsonValue => withFinding({ ...other, locations: [value] });
+
+  const accepted: Record<string, JsonValue> = {
+    complete: report,
+    'two distinct findings': withFinding(other),
+    'no findings': { ...report, findings: [] },
+    'no locations or remediation': withFinding({ ...other, locations: [], evidence: [], remediation: null }),
+    'no suggested edit': withFinding({ ...other, remediation: { ...other.remediation, suggested_edit: null } }),
+    'one line at the u32 limit': withAnchor({ ...anchor, start_line: 4_294_967_295, end_line: 4_294_967_295 }),
+    'sha-256 commit': withAnchor({ ...anchor, commit: '0f'.repeat(32) }),
+    'dotfile path': withAnchor({ ...anchor, path: '.github/a..b.yml' }),
+  };
+  for (const [name, value] of Object.entries(accepted)) {
+    expect(narrowCodeReviewReport(value), name).toBe(value);
+  }
+
+  const refused: Record<string, JsonValue | undefined> = {
+    absent: undefined,
+    null: null,
+    list: [report],
+    'other format': { ...report, format: 'verdict' },
+    'other version': { ...report, version: 2 },
+    'coverage null': { ...report, coverage: null },
+    'coverage without complete': { ...report, coverage: { limitations: [] } },
+    'coverage without limitations': { ...report, coverage: { complete: true } },
+    'coverage limitation not text': { ...report, coverage: { complete: true, limitations: [1] } },
+    'findings not a list': { ...report, findings: {} },
+    'only a null finding': { ...report, findings: [null] },
+    'null finding after a valid one': withFinding(null),
+    'text finding': withFinding('finding-2'),
+    'empty finding id': withFinding({ ...other, id: '' }),
+    'duplicate finding id': withFinding({ ...other, id: finding.id }),
+    'unknown severity': withFinding({ ...other, severity: 'blocker' }),
+    'unknown confidence': withFinding({ ...other, confidence: 'certain' }),
+    'null location': withAnchor(null),
+    'malformed evidence': withFinding({ ...other, evidence: [{ ...anchor, start_line: 0 }] }),
+    'remediation without suggested_edit': withFinding({ ...other, remediation: { explanation: 'x' } }),
+    'edit without location': withFinding({
+      ...other,
+      remediation: { ...other.remediation, suggested_edit: { replacement: 'y' } },
+    }),
+    'edit with a malformed location': withFinding({
+      ...other,
+      remediation: { ...other.remediation, suggested_edit: { ...edit, location: { ...anchor, end_line: 2 } } },
+    }),
+    'extra report member': { ...report, extra: true },
+    'extra coverage member': { ...report, coverage: { ...report.coverage, extra: true } },
+    'extra finding member': withFinding({ ...other, extra: true }),
+    'extra location member': withAnchor({ ...anchor, extra: true }),
+    'extra remediation member': withFinding({ ...other, remediation: { ...other.remediation, extra: true } }),
+    'extra suggested edit member': withFinding({
+      ...other,
+      remediation: { ...other.remediation, suggested_edit: { ...edit, extra: true } },
+    }),
+    'both lines past u32': withAnchor({ ...anchor, start_line: 4_294_967_296, end_line: 4_294_967_296 }),
+    'inverted range': withAnchor({ ...anchor, start_line: 9 }),
+  };
+  for (const line of [0, -1, 3.5, 4_294_967_296, '3', null]) {
+    refused[`start_line ${JSON.stringify(line)}`] = withAnchor({ ...anchor, start_line: line, end_line: 4_294_967_295 });
+    refused[`end_line ${JSON.stringify(line)}`] = withAnchor({ ...anchor, end_line: line });
+  }
+  for (const path of ['', '/abs', '../x', 'src/./x', 'src//x', 'src/', 'src\\x']) {
+    refused[`path ${JSON.stringify(path)}`] = withAnchor({ ...anchor, path });
+  }
+  for (const commit of ['', 'HEAD', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), 'g'.repeat(40)]) {
+    refused[`commit ${JSON.stringify(commit)}`] = withAnchor({ ...anchor, commit });
+  }
+  for (const key of Object.keys(report)) refused[`report without ${key}`] = without(report, key);
+  for (const key of Object.keys(other)) refused[`finding without ${key}`] = withFinding(without(other, key));
+  for (const key of Object.keys(anchor)) refused[`location without ${key}`] = withAnchor(without(anchor, key));
+  for (const [name, value] of Object.entries(refused)) {
+    expect(narrowCodeReviewReport(value), name).toBeNull();
   }
 });

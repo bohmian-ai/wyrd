@@ -44,6 +44,7 @@ import type {
 } from '@spa/generated/contracts';
 import { fmtShortId } from '@spa/lib/format';
 import {
+  narrowCodeReviewReport,
   narrowVerifierSpec,
   postCancelExecution,
   postDecideApproval,
@@ -432,7 +433,7 @@ function resolveSelectedReport(
 ): {
   readonly state: ReviewInspection['state'] | 'absent';
   readonly source?: { readonly step: string; readonly item?: number | null };
-  readonly report?: CodeReviewReport;
+  readonly report?: CodeReviewReport | null;
   readonly findingIds: readonly string[];
   readonly detail?: string;
 } {
@@ -451,27 +452,13 @@ function resolveSelectedReport(
   if (review.source.item !== null && review.source.item !== undefined && Array.isArray(output)) {
     output = output[review.source.item];
   }
-  const report = parseCodeReviewReport(output);
+  const report = narrowCodeReviewReport(output);
   return {
     state: 'selected',
     source: review.source,
     report,
     findingIds: review.findings.map((f) => f.id),
   };
-}
-
-function parseCodeReviewReport(value: JsonValue | undefined): CodeReviewReport | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const obj = value as Record<string, unknown>;
-  if (
-    obj.format === 'code_review' &&
-    obj.version === 1 &&
-    typeof obj.summary === 'string' &&
-    Array.isArray(obj.findings)
-  ) {
-    return value as unknown as CodeReviewReport;
-  }
-  return undefined;
 }
 
 function lifecycleStatusDisplay(exec: VerificationExecutionState): string {

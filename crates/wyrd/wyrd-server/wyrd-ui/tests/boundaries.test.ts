@@ -246,7 +246,9 @@ function analyzeSpaBoundaries(
     visitContracts(contractsSource);
   }
 
-  for (const file of [...new Set([...rootFiles, ...overrides.keys()])]) {
+  // A probe is judged by its own file: the unmodified tree has its own test, and
+  // a violation elsewhere must not satisfy a probe.
+  for (const file of overrides.size > 0 ? overrides.keys() : rootFiles) {
     const abs = resolve(file);
     if (abs === CONTRACTS_FILE) continue;
     const source = program.getSourceFile(abs);

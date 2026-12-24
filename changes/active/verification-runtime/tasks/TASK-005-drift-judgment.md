@@ -1,5 +1,5 @@
 ---
-id: TASK-010
+id: TASK-005
 kind: implementation
 status: proposed
 spec: SPEC-verification-runtime
@@ -8,14 +8,15 @@ requirements: [REQ-001, REQ-006, REQ-007, REQ-009, REQ-010]
 depends_on: [TASK-004]
 ---
 
-# Judge Drift without putting Arrow in evaluation
+# Keep Arrow and scoring outside evaluation
 
-[Design](../design/notes.md#execution-boundaries) · [Spec](../spec.md) · [Checks](README.md#how-to-verify-a-slice) · 130–240 handwritten lines
+[Design](../design/notes.md#execution-boundaries) · [Spec](../spec.md) · [Checks](README.md#how-to-verify-a-slice)
 
-Use 004's check output in [DriftChecks](../../../../crates/vala/vala-verify/src/blocks/drift.rs).
-The host supplies authorized windows. Keep fitted state, batches and
-scoring in `vala-drift`. Evaluation consumes the existing typed report
-or missing-data reason with provenance. Keep fitting and selection intact.
+Use 004's check output at [DriftChecks](../../../../crates/vala/vala-verify/src/blocks/drift.rs).
+Move the batch and fitted-state scoring path to `vala-drift`. The host
+supplies authorized windows. Evaluation consumes the existing [typed report](../../../../crates/wyrd-spec/src/verification.rs#L330-L350)
+or missing-data reason with provenance. Update the current graph to
+use this boundary before moving the walk. Leave fitting and selection intact.
 
 ## Acceptance
 

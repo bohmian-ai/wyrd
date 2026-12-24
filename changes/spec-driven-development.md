@@ -98,7 +98,8 @@ interpretation. Reuse an existing independent reader when possible.
 
 Ask the reader to explain the change, tradeoffs, invariants, evidence and
 approval decision from the text. Could a broken result pass? For tasks,
-ask where a smaller safe PR, existing proof or narrower lane would suffice.
+ask which handoffs could be combined, where a split would isolate risk,
+and where existing proof or a narrower lane would suffice.
 Report ambiguity and unsupported obligations without redesigning the work.
 
 Check findings against the actual owners. Correct the affected wording and
@@ -117,12 +118,12 @@ Check existing packets before opening another. Use only the levels needed.
 | Initiative | Which changes share direction and sequencing? | Improve delivery throughput |
 | Feature | What can the user do? A feature may fit one change or span several. | Investigate verification results |
 | Change | What belongs in one design, one approved spec and one integrated acceptance decision? | Restore trustworthy CI on the current codebase |
-| Task | What is the smallest useful slice that can safely merge into `main` in one PR? | Restore locked tool installation |
+| Task | What coherent result can one writer deliver and a reviewer safely assess in one PR? | Restore locked tool installation |
 
 Group work by the outcome and the evidence that establishes it. Split
 packets when outcomes need separate approval and acceptance. Different
-owners, dependencies, branches or PRs alone are reasons to consider separate
-tasks within the same packet. A change may take one task when that task
+owners or dependencies can affect the [task boundaries](#task-contract)
+within a packet. A change may take one task when that task
 delivers the whole outcome.
 
 For example, successful installation lets a runner start its command.
@@ -231,10 +232,15 @@ at evidence handoff. Report pending actions when authority ends.
    merged and [final verification](#final-change-verification) passes.
    Release and deployment remain separate decisions.
 
-Parallelize only independent slices with disjoint owners, contracts and
-write sets, independent fixtures and checks, and isolated worktrees. Each
-gets its own PR. Serialize coupled changes, shared packet updates and Cargo
-commands sharing a target. Re-evaluate dependencies as other PRs land.
+As capacity opens, start eligible work while other slices await review,
+CI or approval. Favor work that unblocks the longest remaining chain.
+Bound concurrency by available writers, review and build capacity. Check
+actual write sets, contracts, fixtures and test resources against active
+work. Run writers in parallel only for disjoint owners, contracts and
+write sets with independent fixtures and checks in isolated worktrees.
+Serialize coupled changes, shared packet edits and Cargo commands sharing
+a checkout or target. Recheck eligibility after each merge or blocker.
+Independent work need not wait for a whole group of PRs to finish.
 
 Stop the affected slice and its dependents at missing authority, unresolved
 dependencies or a required maintainer decision. Continue other
@@ -242,11 +248,12 @@ independent work within the authorized scope. Explain the failed assumption,
 evidence and options before changing approach. A new design needs maintainer
 direction and any material spec change needs renewed approval. Never self-approve.
 
-To assess delivery, use existing PR, review, Git and CI timestamps to track
-first commit to PR, PR to merge, check duration, first-pass rate
-and merge frequency alongside reversions and escaped defects. Keep
-unmeasured time unknown. Use these signals to improve the workflow without
-creating quotas or new gates.
+Assess elapsed time from implementation start to integrated acceptance.
+Use existing task, Git, review and CI evidence to distinguish dependency,
+review and CI waits from active work and rework. Compare similar changes
+alongside first-pass rates, reversions and escaped defects. Leave unknown
+durations unknown. PR counts and dependency depth alone cannot establish
+a speedup. Use these observations without adding quotas or gates.
 
 ### Merge approval
 
@@ -307,22 +314,26 @@ defined in Scope discipline; it need not settle ordinary implementation choices.
 
 ## Task contract
 
-`wyrd-plan` maps the entire approved revision to one dependency-ordered
-plan in the existing packet. Give each task a safe merge boundary and
-identify which promises require evidence across several merged tasks.
-Split tasks when one outcome can be implemented, tested and merged safely
-before another, even within one owner or release. Keep the contracts,
-callers and proof needed to make each slice work. Put a first working path
-before dependent rollout.
+Plan for the time to deliver the whole approved change safely. Group
+work that shares an owner, implementation context and verification.
+Keep the contract, first real consumer and proof together. Land a working
+path before dependent rollout. Each task must leave a usable, deployable
+revision that one writer can implement and one reviewer can assess.
 
-Estimate the handwritten change against a target of 300–800 lines. Smaller
-tasks are fine. For a larger estimate, split the work unless a smaller
-working slice would leave an invalid intermediate state. In that case,
-explain in the task which invariant would break and what must land together.
-For example, a writer and its reader may need to change together to keep
-persisted data readable. That coupling does not extend to every feature
-using those records. Never split mechanically by layer, file or line count.
-Return changes in agreed release scope to design.
+Split when separate delivery unlocks useful work, isolates a meaningful
+risk or makes the change substantially easier to review. Weigh that gain
+against repeated investigation, builds, review, CI and merge waits. A
+safe intermediate state alone is insufficient reason to open another PR.
+Use checkpoints within one task for closely coupled steps. Judge scope by
+complexity and risk without line, time or task-count quotas. Respect
+explicit maintainer limits and return release scope changes to design.
+
+For multiple tasks, use the existing plan to show what each dependency
+supplies, which shared writes or resources constrain parallel work and
+which checks need the combined result. Keep scheduling conflicts separate
+from implementation dependencies. Inspect long dependency chains and
+shared bottlenecks for avoidable handoffs. Explain non-obvious boundaries
+briefly where they matter. Reference shared decisions and proof once.
 
 Use compact metadata for each task.
 
@@ -422,7 +433,9 @@ without editing the candidate or delegating.
 
 An optional readiness review checks the [task contract](#task-contract)
 before implementation. Return `READY` or `REVISE_TASKS` for the proposed
-scope, dependencies and proof. Flag missing inputs or material contract
+scope, dependencies and proof. Challenge avoidable handoffs, hidden write
+conflicts, repeated checks and tasks too broad for safe review. Cite the
+affected tasks and consequence. Flag missing inputs or material contract
 decisions separately. Readiness grants no implementation or merge authority.
 
 Block only on a concrete defect, material contract or authority violation,

@@ -286,9 +286,12 @@ object storage and Vault wait to its owning contract.
 `spike/platform-console` revision with the latest committed `wyrd-vortex`.
 Record both revisions and the resolved tree. Check the locked dependency
 graph, benchmark features and storage registrations on that combination.
-Deliver prerequisites through their owners and each safe verification
-slice by a short-lived PR from current `main`. Confirm each dependency on
-trunk before relying on it. Keep unrelated UI work out of verification PRs.
+Deliver prerequisites through their owners. For `verification-runtime`,
+use short-lived PRs from and to the combined `verification-engine` branch.
+Confirm each dependency there before relying on it. Keep unrelated UI
+work out of verification PRs. Integrate into `main` separately and confirm
+the accepted result there before retirement. Later changes follow the
+[standard delivery sequence](../../spec-driven-development.md#delivery-sequence).
 
 **Activation.** First use the extracted engine with the existing storage
 protocol. Exercise the new history protocol through the same engine with

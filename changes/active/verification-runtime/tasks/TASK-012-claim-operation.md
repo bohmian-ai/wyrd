@@ -25,20 +25,26 @@ and downstream dispatch in the host.
 
 ## Acceptance
 
-1. **REQ-001, REQ-004, REQ-005** Use real PostgreSQL and Scribe in the [redelivery](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L3078)
-   and [last-attempt](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L2288) cases.
-   Reuse the [result hold](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L1409)
-   to rule out completion before acknowledgement. On lost reply or
-   restart compare ID, times and detail to
-   the original and count actual judgments. No second judgment, including
-   on the exhausted attempt. A recorded failure remains terminal.
+1. **REQ-001, REQ-004, REQ-005** Reuse the hosted cases with real PostgreSQL
+   and Scribe. The [result hold](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L1409)
+   rules out early completion. For [acknowledgement lost after acceptance](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L1498-L1553),
+   preserve identical batch IDs and sealed bytes and exactly one durable
+   summary and output. On [restart](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L3078)
+   and [final-attempt reclaim](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L2288),
+   preserve the selected ID, times and detail. Recorded failures stay terminal.
+   For the judgment count, exercise real dispatch and observe one initial
+   judgment and zero additional judgments on redelivery. Extend the existing
+   cases where needed. [Scripted outcomes](../../../../crates/wyrd/wyrd-server-verification/src/runner.rs#L793-L798)
+   can prove settlement behavior but bypass execution.
 2. **REQ-005, REQ-007, REQ-010** Started work drains before compute
    is released. Reuse [claim capacity under pressure](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L2549)
    for pending delivery. Cover the remaining interval after receipt by
-   holding settlement before the database write. With all permits held,
-   observe renewal of the same token and no extra claim. Release the hold
-   and verify one committed outcome. Reuse 008 for the checkpoint barrier.
-   The result path adds no request wait.
+   holding settlement before the database write. Keep another eligible
+   execution pending with all permits held. Observe renewal of the same
+   token while that execution remains unclaimed. Release settlement and
+   verify one committed outcome and the waiting execution claimed once
+   capacity frees. Reuse 008 for the checkpoint barrier. The result path
+   adds no request wait.
 3. **REQ-001, REQ-004, REQ-005, REQ-007, REQ-010** Use the [file readiness journey](../../../../crates/wyrd/wyrd-testing/tests/server_verification/pg_verification_runtime.rs#L1606)
    for real input preparation. Missing inventory exhausts retries with
    the correct error. Completing the upload during retry lets that

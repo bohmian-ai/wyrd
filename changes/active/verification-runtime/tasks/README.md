@@ -5,9 +5,9 @@ checkpoint protocol. Deliver each PR to `verification-engine` from its
 current integrated tip under the maintainer's branch instruction. Use
 this branch for predecessor checks and combined review. It combines
 `spike/platform-console` at `6a024cf58` and `wyrd-vortex` at `293fa6c8a`
-in `34f80d56c`, with remote fork pins through `dee7875d7`. Confirm the
-[preparation checks](../../../initiatives/verification-engine/design.md#integration-activation-and-release)
-before relying on this combination. Keep each merge usable. Integration
+in `34f80d56c`, with remote fork pins through `dee7875d7`. Reuse the
+[combined source checks](../review.md#combined-source-checks) while the
+relevant inputs remain unchanged. Keep each merge usable. Integration
 into `main`, confirmation there and packet retirement remain separate.
 
 ## Dispatch
@@ -26,7 +26,7 @@ row is one proposed PR. The table lists required predecessor merges.
 | [006](TASK-006-graph-walk.md) | Isolated graph walk | 004, 005 |
 | [007](TASK-007-queued-admission.md) | Acknowledged submission for every origin | 001 |
 | [008](TASK-008-claim-state.md) | Live claim state and snapshot drain | 001, 003, 004 |
-| [009](TASK-009-scoped-dispatch.md) | Scoped dispatch and lazy Agent binding | 001, 004, 005 |
+| [009](TASK-009-scoped-dispatch.md) | Scoped dispatch and lazy Agent binding | 001, 004, 005, 006 |
 | [010](TASK-010-session-recovery.md) | Agent session recovery | 008, 009 |
 | [011](TASK-011-claim-decisions.md) | Recovery, retry and waiting decisions | 008 |
 | [012](TASK-012-claim-operation.md) | One claim through fenced settlement | 006, 007, 010, 011 |
@@ -36,9 +36,10 @@ row is one proposed PR. The table lists required predecessor merges.
   can proceed independently when the workspace files are free. Prefer
   004 once 001 releases the graph and executor imports. Coordinate 003,
   004 and 009 on Cargo manifests, lockfile and Hakari output.
-- **Longest chain.** Prioritize 004 → 005 → 009 → 010 → 012 → 013.
-  After 005, 006 can move the walk independently of 009's dispatch
-  if their module exports, fixtures and manifests are disjoint.
+- **Longest chain.** Prioritize 004 → 005 → 006 → 009 → 010 → 012 → 013.
+  While 006 moves the graph, disjoint preparation for 009 can proceed.
+  Start 009 against the merged evaluator so its Agent tests can use the
+  graph and trace source without importing lifecycle.
 - **Other work.** 007 can run alongside evaluator work. 008 can run
   alongside Drift scoring. Serialize extensions of the same engine or
   recording contract and edits to shared fixtures. After 008, 011 can
@@ -47,8 +48,8 @@ row is one proposed PR. The table lists required predecessor merges.
   restart without a second implementation of claim processing.
 - Use [delivery scheduling](../../../spec-driven-development.md#delivery-sequence)
   as capacity opens. Recheck actual overlap before assigning work.
-  Shared Cargo targets and hosted fixtures need exclusive use. A conflict
-  delays only the affected work. All rows, including 002, must land.
+  Serialize only the commands contending for a shared Cargo target or
+  hosted fixture. All rows, including 002, must land.
 
 ## How to verify a slice
 

@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Plan"
-  short_description: "Plan one approved change across small PRs"
+  short_description: "Plan cohesive, independently mergeable work"
   default_prompt: "Use $wyrd-plan to map the approved spec to independently mergeable tasks in one packet with dependencies and focused proof."

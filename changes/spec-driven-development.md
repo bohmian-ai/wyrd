@@ -236,11 +236,12 @@ As capacity opens, start eligible work while other slices await review,
 CI or approval. Favor work that unblocks the longest remaining chain.
 Bound concurrency by available writers, review and build capacity. Check
 actual write sets, contracts, fixtures and test resources against active
-work. Run writers in parallel only for disjoint owners, contracts and
-write sets with independent fixtures and checks in isolated worktrees.
-Serialize coupled changes, shared packet edits and Cargo commands sharing
-a checkout or target. Recheck eligibility after each merge or blocker.
-Independent work need not wait for a whole group of PRs to finish.
+work. Run independent writers in isolated worktrees with disjoint owners,
+contracts and write sets. Serialize coupled changes and shared packet edits.
+If only a test fixture or build resource is shared, serialize just the
+operations using it. In particular, run Cargo commands sharing a checkout
+or target one at a time. Writers can continue independent edits meanwhile.
+Recheck eligibility after each merge or blocker.
 
 Stop the affected slice and its dependents at missing authority, unresolved
 dependencies or a required maintainer decision. Continue other

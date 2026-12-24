@@ -15,7 +15,8 @@ depends_on: [TASK-004, TASK-005]
 With 004's block contracts and 005's typed Drift results, the remaining
 [walk](../../../../crates/vala/vala-verify/src/blocks/engine.rs#L375) can move
 without pulling in Skald or Arrow. Move its private scope, readiness,
-fanout, attempts, approval waits, trace and ordered judgment together.
+fanout, attempts, approval waits, trace (including [InMemoryTraceSource](../../../../crates/vala/vala-verify/src/trace_source.rs#L70))
+and ordered judgment together.
 Both modes use one evaluation implementation. Update the [metrics consumer](../../../../crates/wyrd/wyrd-server-foundation/src/metrics.rs#L90)
 and fixtures with the move. Lifecycle still decides when to run the graph.
 

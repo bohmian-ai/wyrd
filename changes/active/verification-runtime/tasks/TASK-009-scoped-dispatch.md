@@ -5,7 +5,7 @@ status: proposed
 spec: SPEC-verification-runtime
 spec_revision: 1
 requirements: [REQ-001, REQ-006, REQ-007, REQ-009, REQ-010]
-depends_on: [TASK-001, TASK-004, TASK-005]
+depends_on: [TASK-001, TASK-004, TASK-005, TASK-006]
 ---
 
 # Select and bind scoped executors in Vala
@@ -37,7 +37,9 @@ and current session access. It keeps enforcement and all resource pools.
    Code and Agent use one prepared conversion for a valid verdict and
    malformed response. Keep the media charge through use. Compile both
    callers and affected fixtures. Group the oversized Skald test file
-   by behavior under the Agent owner within the new-path limit.
+   by behavior under the Agent owner within the new-path limit. Use
+   006's evaluator for the [real graph and in-memory trace source](../../../../crates/vala/vala-verify/tests/integration/blocks_agent.rs#L1244-L1249)
+   in the moved cases. Keep lifecycle out of the adapter's test graph.
    Only the Agent adapter imports Skald directly among the verification
    crates. The server no longer constructs the Agent. The adapter builds
    without lifecycle or history.

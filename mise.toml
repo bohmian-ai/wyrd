@@ -249,6 +249,8 @@ run = "cargo test --locked -p wyrd-cli --test cli -- --nocapture --test-threads=
 description = "Installed CLI bootstrap, guided setup, CLI gateway setup, and fresh saved-config Rust, Python, TypeScript, and MCP callers"
 depends = ["py:setup", "ts:build:dev", "ts:build:testing", "ui:build:spa"]
 run = [
+  # On CI, earlier lanes' finished test binaries leave too little disk for the two server builds below.
+  "if [ \"${GITHUB_ACTIONS:-}\" = true ]; then python3 scripts/rust-disk.py clean-test-binaries; fi",
   # Build a real unembedded wyrd-server fixture first (into the same target dir)
   # so installer tests verify real signed unembedded rejection alongside embedded installation.
   """
@@ -257,7 +259,7 @@ run = [
   trap 'rm -rf "$empty_spa"' EXIT
   env -u WYRD_REQUIRE_SPA WYRD_SPA_DIST_DIR="$empty_spa" cargo build --locked -p wyrd-server --bin wyrd-server --tests
   mkdir -p target/test-fixtures
-  cp "${CARGO_TARGET_DIR:-target}/debug/wyrd-server" target/test-fixtures/wyrd-server-unembedded
+  mv "${CARGO_TARGET_DIR:-target}/debug/wyrd-server" target/test-fixtures/wyrd-server-unembedded
   """,
   # --tests puts the dev-only workspace-hack in the graph, so these binaries
   # share the test builds' third-party artifacts instead of rebuilding them.
@@ -1570,10 +1572,11 @@ run = "bash scripts/checks/storage-drift.sh"
 
 [tasks."check:ci-selection"]
 hide = true
-description = "Self-tests for pull-request lane selection, the family runner's package and feature selection, workflow trigger, publisher and docs deploy boundaries, required-job aggregation, lane and run timing reports, and case evidence"
+description = "Self-tests for pull-request lane selection, the family runner's package and feature selection, Rust disk cleanup, workflow trigger, publisher and docs deploy boundaries, required-job aggregation, lane and run timing reports, and case evidence"
 run = """
 bash .github/scripts/tests/test-detect-changes.sh
 bash scripts/test-family-runner.sh
+python3 scripts/test-rust-disk.py
 bash .github/scripts/tests/test-verify-required-jobs.sh
 python3 .github/scripts/tests/test_ci_report.py
 uv run --no-project --with pytest==8.4.2 python .github/scripts/tests/test_ci_cases.py

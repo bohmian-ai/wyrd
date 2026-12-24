@@ -96,6 +96,46 @@ def main() -> int:
         assert (target_fast / "aarch64-unknown-linux-gnu" / "debug" / "cross.rlib").is_file(), "nonhost triple must survive clean-fast"
         assert (target_fast / "debug" / "deps" / "keep.rlib").is_file(), "debug must survive clean-fast"
 
+        # 4. clean-test-binaries removes only unshared hashed executables, and nothing while Cargo runs.
+        target_tests = root / "target-tests"
+        deps = target_tests / "debug" / "deps"
+        deps.mkdir(parents=True)
+        digest = "0123456789abcdef"
+        test_binaries = {f"integration-{digest}", f"wyrd_server-{digest}"}
+        kept_executables = {
+            f"wyrd-{digest}",  # hardlinked into debug/ below
+            f"libmacros-{digest}.so",
+            f"libwyrd-{digest}.rlib",
+            f"libwyrd-{digest}.rmeta",
+            f"wyrd-{digest}.d",
+            f"wyrd-{digest}.unit.rcgu.o",
+            "short-0123456789abcde",
+            "unhashed",
+        }
+        for name in test_binaries | kept_executables:
+            (deps / name).write_bytes(b"x" * 1024)
+            (deps / name).chmod(0o755)
+        os.link(deps / f"wyrd-{digest}", target_tests / "debug" / "wyrd")
+        plain = f"plain-{digest}"
+        (deps / plain).write_bytes(b"data")
+        (deps / plain).chmod(0o644)
+        link = f"link-{digest}"
+        (deps / link).symlink_to(deps / "unhashed")
+        directory = f"directory-{digest}"
+        (deps / directory).mkdir()
+        kept = kept_executables | {plain, link, directory}
+
+        res = _run("clean-test-binaries", target_tests, {"WYRD_RUST_DISK_PS_BIN": str(active_ps)})
+        assert res.returncode != 0, "clean-test-binaries must refuse while Cargo is active"
+        assert {p.name for p in deps.iterdir()} == kept | test_binaries, "a refused cleanup must delete nothing"
+
+        res = _run("clean-test-binaries", target_tests, {"WYRD_RUST_DISK_PS_BIN": str(idle_ps)})
+        assert res.returncode == 0, res.stderr
+        assert {p.name for p in deps.iterdir()} == kept, "only unshared hashed executables may be removed"
+        assert (target_tests / "debug" / "wyrd").is_file(), "the uplifted binary must survive"
+        assert "removed 2 test binaries, reclaimed 2.00 KiB, " in res.stdout, res.stdout
+        assert res.stdout.rstrip().endswith(" free"), res.stdout
+
         print("rust-disk regression tests: PASS")
     return 0
 

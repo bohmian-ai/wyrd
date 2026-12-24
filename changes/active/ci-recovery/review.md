@@ -62,3 +62,17 @@ This review covered planning only. No CI execution or implementation was assesse
   - **F2 (closed):** Added rustdoc and `# Panics` to all modified migration/sibling/pool/tenant-conn tests and the new `tests` module in `postgres.rs`.
   - **F3 (closed):** Corrected the execution record split to 39 `PgFixture::start` + 1 `UnmigratedDatabase::create` and documented the `tenant_conn.rs` fix.
   - **CI governance repair (PASS, `gpt-6.3-astra` high):** Extracted migration login helpers into `crates/wyrd/wyrd-sql/tests/integration/logins.rs` to keep `pg_migration.rs` at 2,634 lines (`<= 2,643` base); `lint:workspace:governance` passed across all 15 changed `.rs` files with all 403 `test:sql` identities and rustdoc intact.
+
+## TASK-007 — Verify Wyrd release, docs, cloud and performance workflows
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-007-workflow-boundaries` (base `origin/main` `4052bd52c0`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 3: F1–F5 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, CI verification, and merge approval (separate from local PASS)
+- **Verified scope:** `.github/scripts/tests/check-workflow-contracts.py` (typed frozen-dataclass contract checker with 250 independent publisher assertions and parsed-YAML mutation self-tests wired into `mise run check:ci-selection`), `.github/scripts/tests/test-detect-changes.sh`, `.github/workflows/publish-docs.yml` (adds `fixtures/cards/**` covering all 14 card fixtures), `.github/workflows/release.yml`, `TESTING.md`, `mise.toml`, `changes/active/ci-recovery/tasks/TASK-007-workflow-boundaries.md`, and live GitHub environment branch restrictions on `storage-integration` (policy `72451153`, `main` only) and `kms-integration` (policy `72451154`, `main` only).
+- **Closed findings:**
+  - **F1 (closed):** Applied and verified `main`-only custom branch policies on GitHub environments `storage-integration` and `kms-integration` with maintainer authorization.
+  - **F2 (closed):** Hardened `.github/scripts/tests/check-workflow-contracts.py` against commented-out/`|| true` verification commands, conditional `if`, explicit `shell`, and inherited workflow/job `defaults.run.shell` (rejecting unsafe overrides and malformed `defaults` shapes), with full mutation self-tests across all five publishers.
+  - **F3 (closed):** Verified release artifact and checksum/digest verification contracts across all five publishers.
+  - **F4 (closed):** Recorded both `storage-integration-cloud.yml` runs (`51529230746` and `51552487025`), the cold S3 success in 18m38s, and the intermittent three-provider 20-minute cold-compile timeout diagnosis.
+  - **F5 (closed):** Switched self-test mutations from literal text substitution to parsed YAML dict mutation so inline and block-style branch lists both pass cleanly.

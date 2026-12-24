@@ -1478,8 +1478,8 @@ impl WyrdTestServer {
     /// Flushes accepted rows (which directly emits `usage_hourly` on
     /// publication), runs one [`StorageReconciler`] pass into
     /// `bifrost.system.storage_hourly` and `wyrd.tenant_storage_summary`,
-    /// syncs real-time ingress budget totals and the Scribe watermark, and
-    /// flushes the emitted usage/storage rows to published visibility.
+    /// flushes the emitted usage/storage rows to published visibility, and then
+    /// syncs ingress budget totals and the Scribe watermark past those rows.
     ///
     /// # Errors
     /// Returns flush or sync errors when the pod has no operator pool or
@@ -1495,6 +1495,7 @@ impl WyrdTestServer {
         StorageReconciler::new(self.inner.state.registry().clone(), operator.clone())
             .tick()
             .await;
+        self.flush_bifrost().await?;
         let local_scribe = self
             .inner
             .state
@@ -1508,8 +1509,7 @@ impl WyrdTestServer {
             .ingress_budget()
             .sync_once(&operator, Some(&operator), scribe_ref)
             .await
-            .map_err(WyrdTestServerError::Flush)?;
-        self.flush_bifrost().await
+            .map_err(WyrdTestServerError::Flush)
     }
 
     /// Freeze every writable generation into an immutable staged member.

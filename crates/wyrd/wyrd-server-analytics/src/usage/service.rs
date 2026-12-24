@@ -158,7 +158,8 @@ impl<'s> UsageReports<'s> {
             )?;
         let accounting_start = accounting_state.accounting_start;
         let ingress_watermark = accounting_state.oldest_unemitted_usage_at;
-        let storage_reconciled_through = storage_summary.as_ref().map(|s| s.reconciled_through);
+        let storage_reconciled_through =
+            storage_summary.as_ref().and_then(|s| s.reconciled_through);
         let storage = summary_to_usage_storage(storage_summary.as_ref(), now);
         let (standalone_time, reconciled_hours) = fold_storage_hourly(&storage_batches)?;
         let expected_storage_hours = u64::try_from(

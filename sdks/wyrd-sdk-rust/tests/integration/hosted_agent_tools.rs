@@ -469,14 +469,13 @@ fn reply(request: &Request, script: &Script) -> ResponseTemplate {
     }
     if prompt.contains("PEEK:") {
         return match turn {
-            0 => calls(&[
-                ("k-list", "fs.list", json!({ "path": "/work" })),
-                (
-                    "k-write",
-                    "fs.write",
-                    json!({ "path": "/work/mine.md", "content": "mine" }),
-                ),
-            ]),
+            // Calls in one turn run concurrently, so the listing gets its own.
+            0 => calls(&[("k-list", "fs.list", json!({ "path": "/work" }))]),
+            1 => calls(&[(
+                "k-write",
+                "fs.write",
+                json!({ "path": "/work/mine.md", "content": "mine" }),
+            )]),
             _ => done(),
         };
     }

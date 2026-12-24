@@ -7,6 +7,7 @@ Usage: ci_report.py lanes <mise-task>...   run lanes in order, stop at a failure
 `lanes` keeps one block in $GITHUB_STEP_SUMMARY current as lanes start and
 finish, so a failed or killed worker still shows what ran, for how long, and
 which lanes were never reached. It exits with the failing lane's status.
+Each lane's test cases go to .dev/ci-cases and the summary (see ci_cases.py).
 
 `run` reads the run and all of its job attempts through `gh api` and prints
 Markdown. A run that still has unfinished jobs is reported as partial; run it
@@ -27,6 +28,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+
+from ci_cases import LaneRecorder, LaneReport
 
 # First match wins. Cargo builds, service startup, and tests that share one step
 # have no timestamps of their own, so such a step is `undivided`. An unlisted
@@ -301,32 +304,44 @@ def run_lanes(names: Sequence[str]) -> int:
     """Run each lane with mise until one fails; return the exit status."""
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     lanes = [LaneOutcome(name) for name in names]
+    recorders = [LaneRecorder(Path(".dev/ci-cases"), name) for name in names]
     published = ""
 
     def publish() -> None:
         # Lanes append to the same file, so replace only this block.
         nonlocal published
+        if not summary:
+            return
         block = lane_block(lanes)
-        if summary:
-            path = Path(summary)
+        path = Path(summary)
+        try:
             text = path.read_text(encoding="utf-8") if path.exists() else ""
             if published and published in text:
                 text = text.replace(published, block, 1)
             else:
                 text += block
             path.write_text(text, encoding="utf-8")
-        published = block
+            published = block
+        except (OSError, UnicodeError) as error:
+            # The summary only describes the lanes; it never decides their result.
+            print(f"lane summary not written: {error}", file=sys.stderr, flush=True)
 
     for index, name in enumerate(names):
         lanes[index] = LaneOutcome.started(name)
         publish()
         print(f"::group::mise run {name}", flush=True)
         started = time.monotonic()
-        code = subprocess.run(["mise", "run", name], check=False).returncode
-        code = code if code >= 0 else 128 - code
+        code = recorders[index].run(["mise", "run", name])
         print("::endgroup::", flush=True)
         lanes[index] = LaneOutcome.finished(name, code, time.monotonic() - started)
         publish()
+        try:
+            cases = LaneReport.read(recorders[index].path)
+            if summary and cases.cases:
+                with Path(summary).open("a", encoding="utf-8") as output:
+                    output.write(cases.summary())
+        except (OSError, ValueError) as error:
+            print(f"cases of {name} are unknown: {error}", flush=True)
         if code:
             return code
     return 0

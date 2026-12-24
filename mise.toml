@@ -377,7 +377,7 @@ hide = true
 description = "Run the CLI and MCP gateway administration journeys with their lifecycle already provisioned"
 env = { WYRD_CLI_E2E = "1" }
 run = [
-  "cargo test --locked -p wyrd-cli --test cli -- --ignored gateway_server_journey:: --nocapture --test-threads=1",
+  "cargo nextest run --locked -p wyrd-cli --test cli --run-ignored=only --test-threads=1 -E 'test(/^gateway_server_journey::/)'",
   "cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all -E 'test(=gateway::pg_tests::agent_administers_redacted_gateway_configuration)'",
 ]
 
@@ -538,6 +538,11 @@ run = "bash scripts/run-family-tests.sh shared"
 hide = true
 description = "Run the Rust SDK projection unit tests"
 run = "cargo nextest run --locked -p wyrd-ai --lib"
+
+[tasks."test:wyrd-client"]
+hide = true
+description = "Run the shared SDK client unit tests"
+run = "cargo nextest run --locked -p wyrd-client --lib"
 
 [tasks."prepare:bifrost"]
 hide = true
@@ -1562,12 +1567,13 @@ run = "bash scripts/checks/storage-drift.sh"
 
 [tasks."check:ci-selection"]
 hide = true
-description = "Self-tests for pull-request lane selection, the family runner's package and feature selection, workflow trigger, publisher and docs deploy boundaries, required-job aggregation, and lane and run timing reports"
+description = "Self-tests for pull-request lane selection, the family runner's package and feature selection, workflow trigger, publisher and docs deploy boundaries, required-job aggregation, lane and run timing reports, and case evidence"
 run = """
 bash .github/scripts/tests/test-detect-changes.sh
 bash scripts/test-family-runner.sh
 bash .github/scripts/tests/test-verify-required-jobs.sh
 python3 .github/scripts/tests/test_ci_report.py
+uv run --no-project --with pytest==8.4.2 python .github/scripts/tests/test_ci_cases.py
 """
 
 [tasks."ci:diagnose-build"]

@@ -217,6 +217,12 @@ the SDK platform jobs then run on macOS only because the shards cover Linux. Mai
 release packages; releases build every package.
 `mise run check:ci-selection` pins every route.
 
+Each `ci` and nightly job's summary lists its lanes with status, duration, and
+the run, attempt, job, and tested SHA; a lane after a failure reads `unreached`.
+`ci complete` adds a partial timing report while it is itself still running.
+For final elapsed time, runner minutes, and phases of any run, including
+nightly, run `python3 .github/scripts/ci_report.py run <run-id>` after it ends.
+
 The selected `gate:typescript` and `gate:rust:journeys` lanes run in that
 order in one job on a RunsOn 8 CPU / 16 GiB x86_64 runner; every other job,
 including the image and SDK platform jobs, runs on GitHub-hosted runners. A

@@ -1562,10 +1562,11 @@ run = "bash scripts/checks/storage-drift.sh"
 
 [tasks."check:ci-selection"]
 hide = true
-description = "Self-tests for pull-request lane selection and required-job aggregation"
+description = "Self-tests for pull-request lane selection, required-job aggregation, and lane and run timing reports"
 run = """
 bash .github/scripts/tests/test-detect-changes.sh
 bash .github/scripts/tests/test-verify-required-jobs.sh
+python3 .github/scripts/tests/test_ci_report.py
 """
 
 [tasks."ci:diagnose-build"]

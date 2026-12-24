@@ -52,6 +52,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { ObserveTab, QueryTab } from '../lib/investigation';
+import { initials } from '../lib/format';
 import type { RecentEntry } from '../lib/session';
 import {
   MAX_SIDEBAR_WIDTH,
@@ -179,19 +180,14 @@ function pageCrumb(product: RailProduct | undefined, section: ShellSection | und
 
 const DESKTOP = '(min-width: 1280px)';
 
-function subscribeDesktop(listener: () => void): () => void {
+export function subscribeDesktop(listener: () => void): () => void {
   if (typeof window.matchMedia !== 'function') return () => {};
   const query = window.matchMedia(DESKTOP);
   query.addEventListener('change', listener);
   return () => query.removeEventListener('change', listener);
 }
 
-const readDesktop = () => typeof window.matchMedia !== 'function' || window.matchMedia(DESKTOP).matches;
-
-function initials(name: string): string {
-  const words = (name.split('@')[0] ?? '').split(/[\s._-]+/).filter(Boolean);
-  return words.slice(0, 2).map((word) => [...word][0]).join('').toUpperCase();
-}
+export const readDesktop = () => typeof window.matchMedia !== 'function' || window.matchMedia(DESKTOP).matches;
 
 const SIDEBAR_HEADING = 'm-0 mx-[9px] mt-5 mb-1.5 text-[13px] font-semibold text-[var(--muted)]';
 const SIDEBAR_LINK = cn(

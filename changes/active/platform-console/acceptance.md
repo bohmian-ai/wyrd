@@ -437,7 +437,7 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 
 | Original line and case | Server | First task | Required observations | Completed browser proof |
 | --- | --- | --- | --- | --- |
-| 185 · `a platform operator signs in to the console and navigates it by route data` | Plat | 008 | Sign in as operator, navigate platform pages and verify platform-only isolation. | Open |
+| 185 · `a platform operator signs in to the console and navigates it by route data` | Plat | 008 | Sign in as operator, navigate platform pages and verify platform-only isolation. | PASS (TASK-021) — `tests/platform.integration.test.ts` (`a platform operator signs in to the console and navigates it by route data`) via `mise run test:identity:ui` |
 | 215 · `the root page offers creation and discovery only when they are usable` | Mail | 003B | Hide unusable creation and discovery, retain workspace input and disabled signup guidance, expose both links when enabled. | PASS (`2c090fced6+003B`) — `tests/onboarding.integration.test.ts` via `mise run test:identity:ui` |
 | 239 · `an emailed proof creates a workspace whose administrator signs in with a passphrase` | Mail | 003B | Clear proof fragment, suggest slug, refuse reserved name, retry on same proof without another email and sign back in as administrator. | PASS (`2c090fced6+003B`) — `tests/onboarding.integration.test.ts` via `mise run test:identity:ui` |
 | 295 · `at the owned-workspace limit the page replaces creation with the way back` | Mail | 003B | Cap refusal removes submit, links back and creates no second tenant. | PASS (`2c090fced6+003B`) — `tests/onboarding.integration.test.ts` via `mise run test:identity:ui` |

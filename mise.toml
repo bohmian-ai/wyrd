@@ -1340,7 +1340,7 @@ set -e
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec playwright install --only-shell chromium
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build
-WYRD_REQUIRE_SPA=1 cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all --no-capture -E 'test(=identity_ui_e2e::production_ui_journey) | test(=identity_ui_e2e::onboarding_ui_journey) | test(=identity_ui_e2e::usage_ui_journey)'
+WYRD_REQUIRE_SPA=1 cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all --no-capture -E 'test(=identity_ui_e2e::production_ui_journey) | test(=identity_ui_e2e::onboarding_ui_journey) | test(=identity_ui_e2e::platform_ui_journey) | test(=identity_ui_e2e::usage_ui_journey)'
 WYRD_REQUIRE_SPA=1 WYRD_UI_BOARD_SUITE=providers cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all --no-capture -E 'test(=identity_ui_e2e::board_ui_journey)'
 """
 [tasks."test:board:ui"]

@@ -205,3 +205,9 @@ export function diffLines(from: string | undefined, to: string | undefined): Dif
   flushSame();
   return lines;
 }
+
+/** The first letters of a name's first two words. */
+export function initials(name: string): string {
+  const words = (name.split('@')[0] ?? '').split(/[\s._-]+/).filter(Boolean);
+  return words.slice(0, 2).map((word) => [...word][0]).join('').toUpperCase();
+}

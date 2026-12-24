@@ -23,7 +23,7 @@ mod pg_tests {
     };
     use wyrd_sql::queries::platform::principal_grants::set_platform_grant;
     use wyrd_sql::queries::platform::principals::{
-        StatusChange, insert_platform_principal, list_platform_principals,
+        PlatformPrincipalFilter, StatusChange, insert_platform_principal, list_platform_principals,
         platform_principal_by_id, set_platform_principal_status,
     };
 
@@ -602,7 +602,7 @@ mod pg_tests {
         conn.commit().await.expect("pin commits");
         set_status(&fixture, principal, "suspended").await;
 
-        let listed = list_platform_principals(pool, None, true, None)
+        let listed = list_platform_principals(pool, None, None, PlatformPrincipalFilter::default())
             .await
             .expect("listing reads");
         let row = listed

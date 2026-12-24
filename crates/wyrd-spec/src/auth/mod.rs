@@ -67,9 +67,9 @@ pub use platform_identity::{
     ConfigurePlatformOidcRequest, IssuePlatformCredentialRequest, PlatformBrowserMethod,
     PlatformBrowserSessionView, PlatformCallbackRequest, PlatformClientAuth, PlatformLoginRequest,
     PlatformOidcConnectionView, PlatformPasswordLoginRequest, PlatformPasswordReauthRequest,
-    PlatformPrincipalListResponse, PlatformPrincipalQuery, PlatformPrincipalSummary,
-    PlatformSignInMethods, RegisterPlatformAdminRequest, RegisterPlatformAdminResponse,
-    SetPlatformPasswordRequest, SetPlatformPrincipalStatusRequest,
+    PlatformPrincipalListResponse, PlatformPrincipalQuery, PlatformPrincipalStatusFilter,
+    PlatformPrincipalSummary, PlatformSignInMethods, RegisterPlatformAdminRequest,
+    RegisterPlatformAdminResponse, SetPlatformPasswordRequest, SetPlatformPrincipalStatusRequest,
 };
 pub use principal_id::{PLATFORM_AUDIT_PRINCIPAL, PrincipalId};
 pub use principal_kind::PrincipalKindTag;
@@ -83,9 +83,10 @@ pub use social::{
     SocialProviderTestResponse, SocialProviderView, SocialProvidersResponse,
 };
 pub use tenant_admin::{
-    CreateTenantRequest, CreateTenantResponse, PlatformOverview, ProvisionedHumanAdmin,
-    ProvisionedTenant, ProvisionedTenantAdmin, RecoverTenantAdminRequest, SetTenantStatusRequest,
-    TenantHumanAdmin, TenantListQuery, TenantListResponse,
+    CreateTenantRequest, CreateTenantResponse, OwnerInvitationView, PlatformOverview,
+    ProvisionedHumanAdmin, ProvisionedTenant, ProvisionedTenantAdmin, RecoverTenantAdminRequest,
+    ReplaceOwnerInvitationRequest, ReserveTenantRequest, ReservedTenant, SetTenantStatusRequest,
+    TenantHumanAdmin, TenantListQuery, TenantListResponse, TenantStatusFilter,
 };
 pub use tenant_principals::{
     AccountAuthentication, CREDENTIAL_CURSOR_MAX_BYTES, CREDENTIAL_PAGE_DEFAULT,

@@ -180,40 +180,65 @@ pub struct PlatformPrincipalListRow {
     pub match_claim: Option<String>,
     /// Subject pinned at first login, once one has happened.
     pub subject: Option<String>,
+    /// Whether a platform-user password is set.
+    pub has_password: bool,
 }
 
 /// Platform principals newest first before `$1`, with deleted ones only when
-/// `$2`, at most `$3` rows (all when `NULL`), on the primary key.
+/// `$2`, at most `$3` rows (all when `NULL`), whose name or matching claim
+/// contains `$4` in any case and whose status is `$5`, each when given, on
+/// the primary key.
+///
+/// Both filters are substring tests so the planner keeps walking the primary
+/// key and stops at the limit; no status label contains another.
+// ponytail: a filter matching almost nothing walks the whole key; platform
+// administrators are few, so no search index.
 const LIST_PLATFORM_PRINCIPALS_SQL: &str = "
     SELECT p.id, p.principal_kind, p.name, p.status,
-           i.match_claim, i.subject
+           i.match_claim, i.subject, p.password_hash IS NOT NULL AS has_password
       FROM platform.principals p
       LEFT JOIN platform.principal_identities i ON i.principal_id = p.id
      WHERE ($1::uuid IS NULL OR p.id < $1)
        AND ($2 OR p.status <> 'deleted')
+       AND ($4::text IS NULL
+            OR strpos(lower(p.name || ' ' || coalesce(i.match_claim, '')), lower($4)) > 0)
+       AND ($5::text IS NULL OR strpos(p.status, $5) > 0)
      ORDER BY p.id DESC
      LIMIT $3";
+
+/// Which platform principals [`list_platform_principals`] reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlatformPrincipalFilter<'a> {
+    /// Whether deleted principals are listed.
+    pub include_deleted: bool,
+    /// Text the name or matching claim contains, ignoring case.
+    pub search: Option<&'a str>,
+    /// The lifecycle status to keep.
+    pub status: Option<&'a str>,
+}
 
 /// List platform principals newest first, after `after`, up to `limit` rows
 /// or all of them when `None`, on the primary key.
 ///
-/// Includes suspended principals always and deleted ones when
-/// `include_deleted`: an operator reviewing who holds platform authority
-/// needs to see that a revoked administrator really is revoked, which a
-/// listing of only live rows could not tell them.
+/// `filter` applies before the limit. It includes suspended principals unless
+/// it names a status, and deleted ones when it asks: an operator reviewing who
+/// holds platform authority needs to see that a revoked administrator really
+/// is revoked, which a listing of only live rows could not tell them.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when the read fails.
 pub async fn list_platform_principals(
     pool: &OperatorPool,
     after: Option<Uuid>,
-    include_deleted: bool,
     limit: Option<i64>,
+    filter: PlatformPrincipalFilter<'_>,
 ) -> Result<Vec<PlatformPrincipalListRow>, SqlError> {
     sqlx::query_as::<_, PlatformPrincipalListRow>(LIST_PLATFORM_PRINCIPALS_SQL)
         .bind(after)
-        .bind(include_deleted)
+        .bind(filter.include_deleted)
         .bind(limit)
+        .bind(filter.search)
+        .bind(filter.status)
         .fetch_all(pool.pool())
         .await
         .map_err(SqlError::from)
@@ -389,7 +414,7 @@ mod pg_tests {
 
     /// On the operator session, with 20,000 analyzed platform principals each
     /// holding an identity, an administrator page, first or continued,
-    /// live-only or not, reads principals newest first on the primary key and
+    /// live-only or not, searched or filtered by status, reads principals newest first on the primary key and
     /// each identity by its principal: no sequential scan and no sort.
     ///
     /// # Panics
@@ -436,13 +461,20 @@ mod pg_tests {
             .acquire()
             .await
             .expect("operator conn");
-        for (after, include_deleted) in [(None, true), (Some(middle), false)] {
+        for (after, include_deleted, search, status) in [
+            (None, true, None, None),
+            (Some(middle), false, None, None),
+            (Some(middle), false, Some("admin-7"), Some("active")),
+            (None, false, None, Some("suspended")),
+        ] {
             let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
                 "EXPLAIN (FORMAT JSON) {LIST_PLATFORM_PRINCIPALS_SQL}"
             )))
             .bind(after)
             .bind(include_deleted)
             .bind(101_i64)
+            .bind(search)
+            .bind(status)
             .fetch_one(&mut *conn)
             .await
             .expect("administrator page explains");

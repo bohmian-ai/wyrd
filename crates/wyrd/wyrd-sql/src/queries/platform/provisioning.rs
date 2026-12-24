@@ -44,7 +44,9 @@ pub async fn insert_provisioning_tenant(
     // moving, are genuine collisions and still conflict. So is any claim a
     // public signup made: only its own attempt may resume it, through
     // `claim_signup_tenant`, and its creator key marks it after the attempt
-    // is purged.
+    // is purged. A reservation waiting for its invited first administrator is
+    // complete, not interrupted, however long it waits; revoking that
+    // invitation fails the row, which releases the slug here.
     let adopted = sqlx::query_scalar::<_, uuid::Uuid>(
         "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
          VALUES ($1, $2, $3, 'provisioning')
@@ -53,10 +55,12 @@ pub async fn insert_provisioning_tenant(
                 display_name              = EXCLUDED.display_name,
                 status                    = 'provisioning',
                 provisioning_failed_reason = NULL,
+                owner_attempt_id          = NULL,
                 updated_at                = now()
           WHERE platform.tenants.signup_creator_key IS NULL
             AND (platform.tenants.status = 'failed'
                  OR (platform.tenants.status = 'provisioning'
+                     AND platform.tenants.owner_attempt_id IS NULL
                      AND platform.tenants.updated_at < now() - interval '15 minutes'))
          RETURNING data_tenant_id",
     )
@@ -201,8 +205,9 @@ impl TenantClaim {
 ///
 /// Only a tenant still in the provisioning state is promoted, so a retry that
 /// races a completed attempt promotes nothing rather than resurrecting a
-/// suspended or failed tenant. Returns whether this call performed the
-/// promotion.
+/// suspended or failed tenant. A tenant reserved for an invited first
+/// administrator is never promoted here: only that enrollment activates it.
+/// Returns whether this call performed the promotion.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when the update fails.
@@ -213,7 +218,8 @@ pub async fn mark_tenant_active(
     let result = sqlx::query(
         "UPDATE platform.tenants
             SET status = 'active', updated_at = now()
-          WHERE data_tenant_id = $1 AND status = 'provisioning'",
+          WHERE data_tenant_id = $1 AND status = 'provisioning'
+            AND owner_attempt_id IS NULL",
     )
     .bind(data_tenant_id.as_uuid())
     .execute(pool.pool())
@@ -226,7 +232,8 @@ pub async fn mark_tenant_active(
 ///
 /// Leaves the tenant visibly incomplete with the reason attached, so an
 /// operator can see why it never became usable and a retry knows it is resuming
-/// rather than starting fresh.
+/// rather than starting fresh. A completed reservation is left alone, so a
+/// stalled attempt cannot retire the one that took over its slug.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when the update fails.
@@ -238,7 +245,8 @@ pub async fn mark_tenant_failed(
     sqlx::query(
         "UPDATE platform.tenants
             SET status = 'failed', provisioning_failed_reason = $2, updated_at = now()
-          WHERE data_tenant_id = $1 AND status = 'provisioning'",
+          WHERE data_tenant_id = $1 AND status = 'provisioning'
+            AND owner_attempt_id IS NULL",
     )
     .bind(data_tenant_id.as_uuid())
     .bind(reason)

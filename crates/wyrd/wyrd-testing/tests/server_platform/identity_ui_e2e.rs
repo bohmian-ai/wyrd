@@ -3,6 +3,7 @@
 //! Owns [`run_ui_vitest`], the single crate-visible Vitest invocation owner
 //! shared across browser journey tests, together with real-server fixtures for
 //! Account (`board_ui_journey`), onboarding (`onboarding_ui_journey`),
+//! the platform console (`platform_ui_journey`),
 //! multi-replica SSO (`production_ui_journey`), direct container identity
 //! (`production_ui_container_journey`), and direct Rust usage verification
 //! (`usage_ui_journey`). Zero Node BFF or bundled NGINX is started.
@@ -122,6 +123,8 @@ pub(crate) enum ActiveUiSuite {
     Board,
     /// Mailpit and Google/Turnstile onboarding journeys (`tests/onboarding.integration.test.ts`).
     Onboarding,
+    /// Platform console journeys (`tests/platform.integration.test.ts`).
+    Platform,
     /// Multi-replica Rust SSO and credential journeys (`tests/production-auth.integration.test.ts`).
     ProductionAuth,
 }
@@ -133,6 +136,7 @@ impl ActiveUiSuite {
             Self::Account => "tests/account.integration.test.ts",
             Self::Board => "tests/board.integration.test.ts",
             Self::Onboarding => "tests/onboarding.integration.test.ts",
+            Self::Platform => "tests/platform.integration.test.ts",
             Self::ProductionAuth => "tests/production-auth.integration.test.ts",
         }
     }
@@ -142,6 +146,7 @@ impl ActiveUiSuite {
         match self {
             Self::Account | Self::Board => "WYRD_UI_BOARD",
             Self::Onboarding => "WYRD_UI_ONBOARDING",
+            Self::Platform => "WYRD_UI_PLATFORM",
             Self::ProductionAuth => "WYRD_UI_JOURNEY",
         }
     }
@@ -255,6 +260,17 @@ const PRODUCTION_AUTH_CASES: &[&str] = &[
     "OIDC-off credential UI",
     "production multi-provider tenant switch",
     "production SSO account settings",
+];
+
+/// Active platform console Chromium cases in `tests/platform.integration.test.ts`.
+const PLATFORM_CASES: &[&str] = &[
+    "a platform operator signs in to the console and navigates it by route data",
+    "a password administrator confirms the pending change or keeps the draft",
+    "a platform SSO administrator confirms only as themselves and only while the change is pending",
+    "an operator hands over, replaces, mails and resends a first administrator's invitation",
+    "platform directories page, filter and administer from one bounded read",
+    "a shared provider is offered only after its exact revision is tested and turned on",
+    "platform pages fit the approved studies in both themes and at every width",
 ];
 
 /// Active onboarding Chromium cases in `tests/onboarding.integration.test.ts`.
@@ -962,6 +978,7 @@ async fn production_ui_journey() {
     let mut identity_family = Vec::new();
     identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
     identity_family.extend_from_slice(ONBOARDING_CASES);
+    identity_family.extend_from_slice(PLATFORM_CASES);
     identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
     let selected =
         resolve_family_selection(&identity_family, PRODUCTION_AUTH_CASES, filter.as_deref())
@@ -1912,6 +1929,7 @@ async fn board_ui_journey() {
     if matches!(selection, BoardSuiteSelection::Providers) {
         family_cases.extend_from_slice(PRODUCTION_AUTH_CASES);
         family_cases.extend_from_slice(ONBOARDING_CASES);
+        family_cases.extend_from_slice(PLATFORM_CASES);
     }
     let selected = resolve_family_selection(&family_cases, &suite_cases, user_filter.as_deref())
         .expect("Account UI case selection is valid");
@@ -2034,6 +2052,118 @@ async fn board_ui_journey() {
     board_result.expect("Board investigation UI journey passes");
 }
 
+/// Serve `POST /age/{what}` on `listener`: move every live platform browser
+/// session's proof (`proof`) or whole lifetime (`session`) into the past, so a
+/// browser meets the server's real five-minute and expiry rules without
+/// waiting for them. Loopback and test-only.
+fn serve_platform_clock(listener: tokio::net::TcpListener, pool: sqlx::PgPool) {
+    let age = move |axum::extract::Path(what): axum::extract::Path<String>| async move {
+        let statement = match what.as_str() {
+            "proof" => {
+                "UPDATE platform.browser_sessions SET fresh_at = fresh_at - interval '6 minutes'"
+            }
+            "session" => {
+                "UPDATE platform.browser_sessions
+                    SET created_at = created_at - interval '9 hours',
+                        last_active_at = last_active_at - interval '9 hours',
+                        fresh_at = fresh_at - interval '9 hours',
+                        idle_expires_at = idle_expires_at - interval '9 hours',
+                        expires_at = expires_at - interval '9 hours'"
+            }
+            other => panic!("unknown platform clock step {other:?}"),
+        };
+        let aged = sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("platform sessions age");
+        assert!(aged.rows_affected() > 0, "a platform session exists to age");
+        axum::http::StatusCode::NO_CONTENT
+    };
+    let app = axum::Router::new().route("/age/{what}", axum::routing::post(age));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+}
+
+/// Embedded SPA platform console journey directly against one bound Rust
+/// server, with Mailpit as the relay and one loopback provider standing in for
+/// both the platform OIDC issuer and Google.
+///
+/// # Panics
+/// Panics when provisioning, server binding, or Vitest execution fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Chromium and Mailpit; run through mise run test:identity:ui"]
+async fn platform_ui_journey() {
+    let smtp = std::env::var("WYRD_TEST_MAILPIT_SMTP")
+        .expect("WYRD_TEST_MAILPIT_SMTP is set by scripts/postgres/with-test-postgres.sh");
+    let mail_api = std::env::var("WYRD_TEST_MAILPIT_API").expect("WYRD_TEST_MAILPIT_API is set");
+    let (smtp_host, smtp_port) = smtp.rsplit_once(':').expect("Mailpit SMTP is host:port");
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let origin = format!("http://{http_addr}");
+    let google = format!("http://127.0.0.1:{}", free_port());
+    let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
+        .with_public_url_for_test(&origin)
+        .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
+            google_issuer: Some(google.clone()),
+            ..Default::default()
+        })
+        .start_bound()
+        .await
+        .expect("server starts");
+    let clock = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("the platform clock binds");
+    let clock_url = format!(
+        "http://{}",
+        clock
+            .local_addr()
+            .expect("the platform clock has an address")
+    );
+    serve_platform_clock(clock, srv.operator_pool().pool().clone());
+    let operator = operator_token(&srv, &origin).await;
+    let fixture = json!({
+        "origin": origin,
+        "operator": operator,
+        "google": google,
+        "clock": clock_url,
+        "tenant": SSO_TENANT,
+        "mail": {
+            "host": smtp_host,
+            "port": smtp_port.parse::<u16>().expect("Mailpit SMTP port"),
+            "api": mail_api,
+        },
+    });
+    let filter = std::env::var("WYRD_UI_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let mut identity_family = Vec::new();
+    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
+    identity_family.extend_from_slice(ONBOARDING_CASES);
+    identity_family.extend_from_slice(PLATFORM_CASES);
+    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let selected = resolve_family_selection(&identity_family, PLATFORM_CASES, filter.as_deref())
+        .expect("platform UI case selection is valid");
+    let result = if selected.is_empty() {
+        Ok(UiVitestOutcome {
+            passed: Vec::new(),
+            failed: Vec::new(),
+            skipped: Vec::new(),
+        })
+    } else {
+        let exact = exact_case_filter(&selected);
+        run_ui_vitest(UiVitestRequest {
+            suite: ActiveUiSuite::Platform,
+            verify_origins: &[&origin],
+            fixture,
+            filter: Some(&exact),
+            required_cases: &selected,
+        })
+        .await
+    };
+    srv.shutdown().await.expect("server shuts down");
+    result.expect("platform UI journey passes");
+}
+
 /// Embedded SPA onboarding journey directly against one bound Rust
 /// `WyrdTestServer` with Mailpit, fake Google, and fake Siteverify. Zero BFF.
 ///
@@ -2082,6 +2212,7 @@ async fn onboarding_ui_journey() {
     let mut identity_family = Vec::new();
     identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
     identity_family.extend_from_slice(ONBOARDING_CASES);
+    identity_family.extend_from_slice(PLATFORM_CASES);
     identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
     let selected = resolve_family_selection(&identity_family, ONBOARDING_CASES, filter.as_deref())
         .expect("onboarding UI case selection is valid");

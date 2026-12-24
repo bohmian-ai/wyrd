@@ -9,6 +9,9 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use wyrd_testing::WyrdTestServer;
 
+/// Workspace reservation and administrator registration journeys.
+mod provisioning;
+
 use super::{SOCIAL_HOST, initialize_platform_root, platform_session, social_call, social_request};
 
 /// The trusted ingress every journey here sits behind.
@@ -288,7 +291,10 @@ async fn a_registered_operator_signs_in_with_a_platform_password() {
     )
     .await;
     assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{}", foreign.body);
-    let created = browser(
+
+    // That creation answers with a tenant credential, so even fresh proof from
+    // this origin leaves it to the headless platform credential.
+    let disclosed = browser(
         &srv,
         Method::POST,
         "/platform/tenants",
@@ -297,7 +303,19 @@ async fn a_registered_operator_signs_in_with_a_platform_password() {
         Some(&create),
     )
     .await;
-    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(
+        disclosed.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        disclosed.body
+    );
+    assert_eq!(disclosed.body["details"]["reason"], "headless_only");
+    let (status, created) = social_call(
+        &srv,
+        social_request(Method::POST, "/platform/tenants", Some(&api), Some(create)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
 
     // 5. Neither plane accepts the other's cookie.
     let tenant_login = browser(

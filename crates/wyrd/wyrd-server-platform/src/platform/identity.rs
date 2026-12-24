@@ -33,9 +33,10 @@ use wyrd_server_outbox::ScribeOutbox;
 use wyrd_spec::auth::{
     ConfigurePlatformOidcRequest, IssuerUrl, LoginInitResponse, PlatformCallbackRequest,
     PlatformClientAuth, PlatformLoginRequest, PlatformOidcConnectionView,
-    PlatformPrincipalListResponse, PlatformPrincipalQuery, PlatformPrincipalSummary, PrincipalId,
-    PrincipalKindTag, RegisterPlatformAdminRequest, RegisterPlatformAdminResponse,
-    SetPlatformPasswordRequest, SetPlatformPrincipalStatusRequest, TokenResponse,
+    PlatformPrincipalListResponse, PlatformPrincipalQuery, PlatformPrincipalStatusFilter,
+    PlatformPrincipalSummary, PrincipalId, PrincipalKindTag, RegisterPlatformAdminRequest,
+    RegisterPlatformAdminResponse, SetPlatformPasswordRequest, SetPlatformPrincipalStatusRequest,
+    TokenResponse,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::request_id::RequestId;
@@ -45,7 +46,7 @@ use wyrd_sql::queries::platform::identity::{
     swap_platform_sealed_secret_tx, upsert_platform_oidc_connection,
 };
 use wyrd_sql::queries::platform::principals::{
-    StatusChange, insert_platform_principal_tx, list_platform_principals,
+    PlatformPrincipalFilter, StatusChange, insert_platform_principal_tx, list_platform_principals,
     set_platform_principal_status,
 };
 use wyrd_sql::{OperatorPool, SqlError, TenantConn};
@@ -58,7 +59,7 @@ use wyrd_sql::queries::platform::principal_grants::set_platform_grant_tx;
 use crate::state::PlatformState;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-use wyrd_server_http::DirectoryLimit;
+use wyrd_server_http::{DirectoryLimit, directory_search};
 use wyrd_server_http::{WyrdErrorResponse, internal_failure, path_rejection, query_rejection};
 
 /// Claim mapping the platform connection uses.
@@ -425,8 +426,8 @@ async fn read_connection(
 /// # Errors
 /// Returns a `404` when no connection is configured, a `409` when it holds no
 /// client secret or changed during the renewal, a `503` when the key service
-/// is unavailable, and a stable Wyrd error when the caller is unauthorized or
-/// the write fails.
+/// is unavailable, and a stable Wyrd error when the caller is a browser session
+/// or is unauthorized, or the write fails.
 #[utoipa::path(
     post,
     path = "/platform/oidc/connection/renew-encryption",
@@ -455,6 +456,7 @@ async fn renew_connection_encryption(
     State(state): State<PlatformState>,
     wyrd_server_http::HttpPlatformCaller(caller): wyrd_server_http::HttpPlatformCaller,
 ) -> Result<Json<PlatformOidcConnectionView>, WyrdErrorResponse> {
+    caller.require_headless()?;
     let pool = operator(&state)?;
     // The handle must outlive the transaction it lends out.
     let authz =
@@ -581,18 +583,21 @@ async fn remove_connection(
 
 /// Pre-register a human platform administrator.
 ///
-/// The principal is created with no credential at all: this human will
-/// authenticate by federated identity, and their subject is pinned on first
-/// login. Only a caller who already holds platform authority reaches here,
-/// which is what stops a login from manufacturing platform authority.
+/// The human signs in through the platform OIDC connection, matched by
+/// `match_claim` and pinned to their subject on first login, or with the
+/// platform-user `password`. Only a caller who already holds platform
+/// authority reaches here, which is what stops a login from manufacturing
+/// platform authority.
 ///
-/// The registration carries no grant. Authority is granted separately and
-/// deliberately, so registering someone is never the same act as empowering
-/// them.
+/// The principal, its sign-in method and the ordinary administrator grant
+/// commit together, so a refusal or failure leaves nothing behind and the name
+/// free. The password is checked and derived before any permission is
+/// evaluated.
 ///
 /// # Errors
-/// Returns a stable Wyrd error when the caller is unauthorized, no connection
-/// is configured, the name or claim is already registered, or a write fails.
+/// Returns a stable Wyrd error when the caller lacks fresh proof or is
+/// unauthorized, the password fails policy, no connection is configured for a
+/// matching claim, the name or claim is already registered, or a write fails.
 #[utoipa::path(
     post,
     path = "/platform/admins",
@@ -600,11 +605,11 @@ async fn remove_connection(
     responses(
         (status = 200, description = "Administrator registered, awaiting first login",
          body = RegisterPlatformAdminResponse),
-        (status = 400, description = "No platform OIDC connection is configured, so the \
-          administrator could never sign in (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 400, description = "The password fails policy, or a matching claim is given \
+          while no platform OIDC connection is configured (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "Platform session required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
-        (status = 403, description = "Platform identity administration required \
-          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 403, description = "Platform identity administration or fresh proof required \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_RECENT_LOGIN_REQUIRED)", body = WyrdProblem),
         (status = 409, description = "Name or matching claim already registered \
           (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
         (status = 500, description = "A platform store read or write failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
@@ -617,6 +622,14 @@ async fn register_admin(
     wyrd_server_http::HttpPlatformCaller(caller): wyrd_server_http::HttpPlatformCaller,
     Json(request): Json<RegisterPlatformAdminRequest>,
 ) -> Result<Json<RegisterPlatformAdminResponse>, WyrdErrorResponse> {
+    caller.require_recent_proof()?;
+    let verifier = match request.password {
+        Some(password) => {
+            let password = new_password(&password.into_secret_string(), "password")?;
+            Some(hash_password(password).await?)
+        }
+        None => None,
+    };
     let pool = operator(&state)?;
 
     // The allowance, the principal, and its identity commit together. Splitting
@@ -644,7 +657,7 @@ async fn register_admin(
     // that way. That refusal is a stable outcome of an evaluated permission,
     // so the decision commits alone before it; a failed read commits nothing.
     // Without a claim the principal signs in with a platform-user password
-    // set next, and needs no connection.
+    // and needs no connection.
     let connection = match &request.match_claim {
         Some(claim) => {
             let Some(connection) = platform_oidc_connection(&pool).await.map_err(store_error)?
@@ -674,6 +687,11 @@ async fn register_admin(
         insert_platform_identity_tx(&mut decision, principal_id, &connection.issuer_url, claim)
             .await
             .map_err(taken_or_store)?;
+    }
+    if let Some(verifier) = verifier {
+        set_platform_password_tx(&mut decision, principal_id, &verifier)
+            .await
+            .map_err(store_error)?;
     }
 
     // Authority comes with registration, in the same transaction. A registered
@@ -733,6 +751,7 @@ async fn list_platform_admins(
 ) -> Result<Json<PlatformPrincipalListResponse>, WyrdErrorResponse> {
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     let limit = DirectoryLimit::new(query.limit)?;
+    let search = directory_search(query.q.as_deref())?;
     let pool = operator(&state)?;
     authorize_read(
         &pool,
@@ -746,8 +765,12 @@ async fn list_platform_admins(
     let mut rows = list_platform_principals(
         &pool,
         query.after.map(|id| id.as_uuid()),
-        query.include_deleted.unwrap_or(true),
         limit.fetch(),
+        PlatformPrincipalFilter {
+            include_deleted: query.include_deleted.unwrap_or(true),
+            search,
+            status: query.status.map(PlatformPrincipalStatusFilter::as_str),
+        },
     )
     .await
     .map_err(store_error)?;
@@ -763,6 +786,7 @@ async fn list_platform_admins(
                 status: row.status,
                 match_claim: row.match_claim,
                 subject: row.subject,
+                has_password: row.has_password,
             })
             .collect(),
     }))
@@ -1104,30 +1128,46 @@ fn store_error(error: SqlError) -> WyrdErrorResponse {
     WyrdErrorResponse::from(internal_failure("platform identity store failed", &error))
 }
 
-/// Postgres-backed proofs for the bounded platform administrator directory.
-/// Complete set of permissions granted to a built-in platform administrator.
+/// The permissions granted to a registered human platform administrator.
+///
+/// It leaves out tenant administrator recovery and platform credential
+/// administration, which [`platform_root_grant`] keeps for the deployment
+/// root, so no ordinary administrator can recover a tenant or mint a
+/// credential that could.
 #[must_use]
 pub fn platform_administrator_grant() -> wyrd_runtime::permission::PermissionSet {
     let mut grant = wyrd_runtime::permission::PermissionSet::new();
     grant.insert(wyrd_runtime::Permission::tenant_create());
     grant.insert(wyrd_runtime::Permission::tenant_read());
     grant.insert(wyrd_runtime::Permission::tenant_suspend());
-    grant.insert(wyrd_runtime::Permission::tenant_recover_admin());
     grant.insert(wyrd_runtime::Permission::platform_identity_read());
     grant.insert(wyrd_runtime::Permission::platform_identity_write());
     grant.insert(wyrd_runtime::Permission::platform_credential_read());
-    grant.insert(wyrd_runtime::Permission::platform_credential_write());
     grant.insert(wyrd_runtime::Permission::platform_telemetry_read());
     grant
 }
 
+/// The permissions granted to the deployment's administrative root: the
+/// ordinary administrator grant plus the emergency powers used only headless.
+#[must_use]
+pub fn platform_root_grant() -> wyrd_runtime::permission::PermissionSet {
+    let mut grant = platform_administrator_grant();
+    grant.insert(wyrd_runtime::Permission::tenant_recover_admin());
+    grant.insert(wyrd_runtime::Permission::platform_credential_write());
+    grant
+}
+
+/// Postgres-backed proofs for the bounded platform administrator directory.
 #[cfg(test)]
 mod pg_tests {
     use axum::Json;
     use axum::extract::{Query, State};
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_runtime::Permission;
-    use wyrd_spec::auth::{PlatformPrincipalListResponse, PlatformPrincipalQuery, PrincipalId};
+    use wyrd_spec::auth::{
+        PlatformPrincipalListResponse, PlatformPrincipalQuery, PlatformPrincipalStatusFilter,
+        PrincipalId,
+    };
     use wyrd_spec::error::WyrdError;
 
     use super::list_platform_admins;
@@ -1187,6 +1227,7 @@ mod pg_tests {
             limit: Some(limit),
             after,
             include_deleted: Some(false),
+            ..PlatformPrincipalQuery::default()
         };
 
         seed(&fixture, 1).await;
@@ -1221,6 +1262,41 @@ mod pg_tests {
             .map(|row| row.principal_id)
             .collect();
         assert_eq!(paged, expected);
+
+        // Filters apply before the page is cut and cost no further read: the
+        // one match is found however far down the directory it sits.
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let last = expected.last().expect("a live administrator").as_uuid();
+        sqlx::query(
+            "UPDATE platform.principals SET name = 'Zoë Search', status = 'suspended'
+              WHERE id = $1",
+        )
+        .bind(last)
+        .execute(&superuser)
+        .await
+        .expect("administrator renamed");
+        let filtered = |q: Option<&str>, status| PlatformPrincipalQuery {
+            limit: Some(1),
+            q: q.map(str::to_owned),
+            status,
+            ..PlatformPrincipalQuery::default()
+        };
+        for query in [
+            filtered(Some(" zoë s "), None),
+            filtered(None, Some(PlatformPrincipalStatusFilter::Suspended)),
+        ] {
+            let (found, reads) = page(&state, &read, query).await;
+            let found = found.expect("filtered page");
+            assert_eq!((found.next, reads), (None, 1));
+            assert_eq!(found.principals[0].principal_id.as_uuid(), last);
+        }
+        let (none, reads) = page(
+            &state,
+            &read,
+            filtered(Some("zoë"), Some(PlatformPrincipalStatusFilter::Active)),
+        )
+        .await;
+        assert_eq!((none.expect("empty page").principals.len(), reads), (0, 1));
 
         for limit in [0, 201] {
             let (refused, reads) = page(&state, &read, live(limit, None)).await;

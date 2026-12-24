@@ -22,6 +22,9 @@
 //! `stored_secrets` runs the explicit wrapping-key maintenance pass over
 //! every recoverable stored secret.
 //!
+//! `reservations` lets an operator reserve a workspace for an invited first
+//! administrator without receiving a credential or joining it.
+//!
 //! `telemetry` serves fleet metrics and the deployment's own sampled server
 //! diagnostics to platform administrators, never tenant telemetry.
 //!
@@ -36,6 +39,7 @@ pub mod credentials;
 pub mod identity;
 pub mod provisioning;
 pub mod recovery;
+pub mod reservations;
 pub mod routes;
 pub mod social;
 pub mod stored_secrets;
@@ -44,6 +48,7 @@ pub mod telemetry;
 pub use console::platform_console_router;
 pub use credentials::platform_credentials_router;
 pub use identity::{platform_identity_router, platform_login_router};
+pub use reservations::platform_reservations_router;
 pub use routes::{platform_auth_router, platform_router};
 pub use social::platform_social_router;
 pub use stored_secrets::platform_stored_secrets_router;

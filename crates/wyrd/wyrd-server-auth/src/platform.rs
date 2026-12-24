@@ -22,6 +22,7 @@ use wyrd_auth::platform_sessions::{
     PlatformBrowserSession, PlatformSessionError, PlatformSessions,
 };
 use wyrd_runtime::{AuthContext, Permission, PermissionSet, PlatformPrincipal, PrincipalId};
+use wyrd_spec::auth::PrincipalKindTag;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
 use wyrd_sql::OperatorPool;
@@ -84,6 +85,27 @@ impl PlatformCaller {
         }
     }
 
+    /// Refuse a platform browser session an operation reserved for headless
+    /// administration: deployment key maintenance, tenant administrator
+    /// recovery, and anything that answers with a bootstrap credential.
+    ///
+    /// Fresh proof does not lift this. The operator uses the separately held
+    /// platform credential through the CLI or API instead.
+    ///
+    /// # Errors
+    /// Returns `WYRD_PERMISSION_403_DENIED_RBAC` for a browser session.
+    pub fn require_headless(&self) -> Result<(), WyrdError> {
+        if self.browser.is_none() {
+            return Ok(());
+        }
+        Err(WyrdError::PermissionDeniedRbac {
+            message: "this operation is not available to browser sessions; use the platform \
+                      credential through the CLI or API"
+                .to_owned(),
+            details: serde_json::json!({ "plane": "platform", "reason": "headless_only" }),
+        })
+    }
+
     /// Authenticate one platform-plane request from `headers` (bearer token or
     /// platform console cookie) and resolve its granted permissions.
     ///
@@ -144,7 +166,8 @@ impl PlatformCaller {
             }
         };
         let principal_id = session.principal_id;
-        let effective_permissions = resolve_grant(&pool, principal_id).await?;
+        let effective_permissions =
+            resolve_grant(&pool, principal_id, session.principal_kind).await?;
 
         Ok(Self {
             context: AuthContext::from(
@@ -191,7 +214,8 @@ async fn authenticate_browser(
             });
         }
     };
-    let effective_permissions = resolve_grant(pool, session.principal_id).await?;
+    let effective_permissions =
+        resolve_grant(pool, session.principal_id, session.principal_kind).await?;
     Ok(PlatformCaller {
         context: AuthContext::from(PlatformPrincipal::new(
             session.principal_id,
@@ -227,9 +251,19 @@ fn unauthenticated() -> WyrdError {
 }
 
 /// Resolve a verified platform principal's granted permissions.
+///
+/// Tenant administrator recovery and platform credential administration
+/// belong to the deployment root alone, so a human's stored grant is read
+/// without them: one persisted before they were withdrawn from the ordinary
+/// administrator grant confers neither. The kind only narrows a grant here;
+/// it never adds to one.
+///
+/// # Errors
+/// Returns [`WyrdError::Internal`] when the grant cannot be read or decoded.
 async fn resolve_grant(
     pool: &OperatorPool,
     principal_id: PrincipalId,
+    kind: PrincipalKindTag,
 ) -> Result<PermissionSet, WyrdError> {
     let stored = platform_grant_for_principal(pool, principal_id.as_uuid())
         .await
@@ -239,9 +273,15 @@ async fn resolve_grant(
     };
     let permissions: Vec<Permission> = serde_json::from_value(stored)
         .map_err(|error| internal_failure("platform grant permissions are corrupt", &error))?;
+    let withheld = [
+        Permission::tenant_recover_admin(),
+        Permission::platform_credential_write(),
+    ];
     let mut set = PermissionSet::new();
     for permission in permissions {
-        set.insert(permission);
+        if kind == PrincipalKindTag::GlobalAdmin || !withheld.contains(&permission) {
+            set.insert(permission);
+        }
     }
     Ok(set)
 }

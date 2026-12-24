@@ -6267,6 +6267,20 @@ Store both credentials in your secret manager. The platform credential creates a
 
 `setup` is safe to rerun. For an active tenant it prints `is already set up; nothing to do.` and discloses nothing. If a run was interrupted, rerun the same command: it finishes the tenant and keeps the administrator the first run created. To add another tenant later, set `WYRD_PLATFORM_CREDENTIAL` and rerun `setup` with the new slug.
 
+### Provision from the browser
+
+People who run the deployment can also work in the platform console at `https://wyrd.example.com/platform`. Only registered platform administrators can sign in there. Register the first one with the platform credential, which stays out of the browser. The administrator and their password are saved together or not at all:
+
+```bash
+curl -X POST https://wyrd.example.com/platform/admins \
+  -H "X-Wyrd-Access-Token: Bearer $PLATFORM_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"jordan","password":"a passphrase of 15 to 128 characters"}'
+```
+
+In the console, open **Workspaces**, then **Create workspace**, and enter the first administrator's email. Wyrd reserves the workspace key and mails the invitation, or shows a setup link to hand over when [no mail relay](/wyrd/operate/add-people/#email-invitations) is configured or the relay refuses. The link works once, for 24 hours. The workspace activates when that person finishes setup, and until then the operator can issue a new link or revoke the invitation. Creating a workspace does not make the operator a member of it.
+
+The console asks for a fresh sign-in before a sensitive change. Recovering a tenant's administrator and rotating stored secrets need the platform credential and are not available in the browser.
+
 ## 5. Decide who can create a workspace
 
 A new deployment is private. Nobody can create a workspace from the sign-in page, and the root page offers only sign-in to a workspace someone already knows. People join a workspace with an invitation from its administrator, which is a different step from creating one: [Add people](/wyrd/operate/add-people/) covers joining.

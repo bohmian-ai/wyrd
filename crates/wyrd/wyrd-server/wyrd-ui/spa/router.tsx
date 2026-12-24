@@ -38,6 +38,7 @@ import {
   type SearchResult,
   type VerifySearch,
 } from './lib/investigation';
+import { parseDirectorySearch } from './features/platform/directory-search';
 import { selectedSessionQueryOptions } from './lib/queries';
 import { isValidTenantKey, type SessionController } from './lib/session';
 import { presetRange, type UtcRange } from './lib/time';
@@ -438,7 +439,62 @@ export function createSpaRouter(controller: SessionController) {
       component: () => placeholderEntry.render({ title }),
     });
 
+  // The platform console: its own sign-in, session and shell, never a workspace's.
+  const platformLoginEntry = createGuardedLoader(() => import('./features/platform/LoginPage'), getRouter);
+  const platformLoginRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/platform/ui/login',
+    validateSearch: (search: Record<string, unknown>): { ended?: true; refused?: true } => ({
+      ended: search.ended === true || undefined,
+      refused: search.refused === true || undefined,
+    }),
+    beforeLoad: platformLoginEntry.guard,
+    component: () => platformLoginEntry.render({}),
+  });
+  const platformCallbackEntry = createGuardedLoader(() => import('./features/platform/CallbackPage'), getRouter);
+  const platformCallbackRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/platform/ui/callback',
+    beforeLoad: platformCallbackEntry.guard,
+    component: () => platformCallbackEntry.render({}),
+  });
+  const platformEntryRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/platform',
+    beforeLoad: () => {
+      throw redirect({ to: '/platform/ui', replace: true });
+    },
+  });
+  const platformLayoutEntry = createGuardedLoader(() => import('./features/platform/PlatformLayout'), getRouter);
+  const platformLayoutRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/platform/ui',
+    beforeLoad: platformLayoutEntry.guard,
+    component: () => platformLayoutEntry.render({}),
+  });
+  const platformPage = (path: string, importer: () => Promise<{ default: ComponentType }>) => {
+    const entry = createGuardedLoader(importer, getRouter);
+    return { getParentRoute: () => platformLayoutRoute, path, beforeLoad: entry.guard, component: () => entry.render({}) };
+  };
+  const platformRoutes = [
+    createRoute(platformPage('/', () => import('./features/platform/OverviewPage'))),
+    createRoute({
+      ...platformPage('/tenants', () => import('./features/platform/WorkspacesPage')),
+      validateSearch: parseDirectorySearch,
+    }),
+    createRoute({
+      ...platformPage('/admins', () => import('./features/platform/AdminsPage')),
+      validateSearch: parseDirectorySearch,
+    }),
+    createRoute(platformPage('/providers', () => import('./features/platform/ProvidersPage'))),
+    createRoute(platformPage('/mail', () => import('./features/platform/MailPage'))),
+  ];
+
   const routeTree = rootRoute.addChildren([
+    platformEntryRoute,
+    platformLoginRoute,
+    platformCallbackRoute,
+    platformLayoutRoute.addChildren(platformRoutes),
     indexRoute,
     signupRoute,
     signupVerifyRoute,

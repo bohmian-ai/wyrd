@@ -1,4 +1,4 @@
-/** Where a record inspector docks, remembered in this browser and shared by Logs and Trace detail. */
+/** Where a record inspector docks, remembered in this browser and shared by Logs, Trace detail and Browser RUM. */
 import { useState } from 'react';
 
 export type Dock = 'right' | 'bottom';

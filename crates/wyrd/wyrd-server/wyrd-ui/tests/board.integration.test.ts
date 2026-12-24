@@ -1930,40 +1930,50 @@ test(
         const received = await response;
         return { asked: new URL(received.url()).searchParams, data: (await received.json()) as Explorer };
       };
-      const section = (title: string | RegExp) =>
-        j.page.locator('section').filter({ has: j.page.getByRole('heading', { name: title }) });
+      const list = (name: string) => j.page.getByRole('table', { name, exact: true }).locator('tbody tr');
+      const dock = (name: string) => j.page.getByRole('complementary', { name, exact: true });
       const ids = (data: Explorer) => (data.sessions?.sessions ?? []).map((each) => each.session_id);
 
-      const first = await answer(() =>
+      const fresh = await answer(() =>
         j.signIn(admin.username, consolePath(tenant, '/observe', { ...bounds, tab: 'rum', rumApp: app })),
       );
-      await waitVisible(j.page.getByText('50 sessions shown', { exact: true }));
-      const second = await answer(() => section('Sessions').getByRole('button', { name: 'Next page' }).click());
+      expect(fresh.asked.get('tab')).toBe('performance');
+      const first = await answer(() => button(j, 'Sessions').click());
+      await waitVisible(j.page.getByText('1–50', { exact: true }));
+      const second = await answer(() => button(j, 'Next page').click());
       expect(second.asked.get('cursor')).toBe(first.data.sessions?.next_cursor);
+      await waitVisible(j.page.getByText('51–51', { exact: true }));
       expect(j.param('rumCursor')).toBe(first.data.sessions?.next_cursor);
-      await waitVisible(j.page.getByText('1 sessions shown', { exact: true }));
       expect(new Set([...ids(first.data), ...ids(second.data)])).toEqual(new Set(sessions));
+      // A reloaded page keeps its rows but not its position.
       await j.page.reload();
-      await waitVisible(j.page.getByText('1 sessions shown', { exact: true }));
-      await section('Sessions').getByRole('button', { name: 'First page' }).click();
-      await waitVisible(j.page.getByText('50 sessions shown', { exact: true }));
+      await waitVisible(j.page.getByText('1 rows', { exact: true }));
+      await button(j, 'First page').click();
+      await waitVisible(j.page.getByText('1–50', { exact: true }));
       expect(j.param('rumCursor')).toBeNull();
 
       const events = await answer(() =>
         j.open(consolePath(tenant, '/observe', { ...bounds, tab: 'rum', rumApp: app, rumSession: busiest })),
       );
-      await waitVisible(j.page.getByText('50 events shown', { exact: true }));
-      const moreEvents = await answer(() => section(/^Session /).getByRole('button', { name: 'Next page' }).click());
+      const timeline = dock('Session timeline');
+      await waitVisible(timeline.getByText('1–50', { exact: true }));
+      const moreEvents = await answer(() => timeline.getByRole('button', { name: 'Next page' }).click());
       expect(moreEvents.asked.get('event_cursor')).toBe(events.data.timeline?.next_cursor);
       expect(moreEvents.asked.get('session')).toBe(busiest);
-      await waitVisible(j.page.getByText('1 events shown', { exact: true }));
+      await waitVisible(timeline.getByText('51–51', { exact: true }));
       // Turning the event page keeps the session page beside it.
-      await waitVisible(j.page.getByText('50 sessions shown', { exact: true }));
+      expect(await list('Sessions').count()).toBe(50);
+      await timeline.getByRole('button', { name: 'Close inspector' }).click();
+      await expect.poll(() => timeline.count()).toBe(0);
+      expect(await list('Sessions').count()).toBe(50);
 
       await button(j, 'Errors').click();
-      await waitVisible(j.page.getByText('1 error groups shown', { exact: true }));
-      await button(j, 'TypeError: checkout failed').click();
-      await waitVisible(j.page.getByText('50 occurrences shown', { exact: true }));
+      await list('Error groups').filter({ hasText: 'checkout failed' }).click();
+      const occurrences = dock('Error occurrences');
+      await waitVisible(occurrences.getByText('1–50', { exact: true }));
+      const occurrence = await answer(() => list('Occurrences').first().locator('td').first().click());
+      expect(occurrence.asked.get('error')).toEqual(expect.any(String));
+      await waitVisible(occurrences.getByRole('heading', { name: 'Stack trace' }));
     });
   },
   CASE_TIMEOUT,
@@ -2124,8 +2134,17 @@ const seriesPath = '/observe/metrics/series';
 
 /** The group values of every drawn series. */
 const drawnGroups = async (j: Journey, metric: string) =>
-  (await legendKeys(metricChart(j, metric))).map((key) => JSON.parse(key) as unknown);
+  (
+    await attributes(metricChart(j, metric).locator('xpath=ancestor::section[1]').locator('[data-legend-series]'), 'data-legend-series')
+  ).map((key) => JSON.parse(key) as unknown);
 const drawnValues = (j: Journey, metric: string) => drawnNumbers(metricChart(j, metric));
+
+/** Opens the grouping menu, which stays open while keys are chosen. */
+async function openGrouping(j: Journey): Promise<Locator> {
+  await j.page.getByRole('button', { name: /^Group by / }).click();
+  return j.page.getByRole('dialog', { name: 'Group metric series by' });
+}
+const groupKey = (menu: Locator, key: string) => menu.getByRole('checkbox', { name: key, exact: true });
 
 async function metricReadable(api: TenantApi, bounds: Bounds, service: string, metric: string, points: number): Promise<void> {
   await expect
@@ -2174,13 +2193,12 @@ test(
       await j.signIn(admin.username, metricsPath(tenant, { ...bounds, service: [service], metric }));
       await expect.poll(() => drawnGroups(j, metric)).toEqual([{}]);
       expect(j.requests('POST', '/observe/metrics/group-keys')).toEqual([]);
-      await button(j, 'Group by…').click();
-      const select = j.page.getByLabel('Group metric series by');
-      await expect.poll(() => attributes(select.locator('option'), 'value')).toEqual(expect.arrayContaining(['', region, runtime]));
+      const menu = await openGrouping(j);
+      for (const key of [region, runtime]) await waitVisible(groupKey(menu, key));
       expect(j.requests('POST', '/observe/metrics/group-keys')).toHaveLength(1);
-      await select.selectOption(region);
+      await groupKey(menu, region).click();
       await expect.poll(async () => (await drawnGroups(j, metric)).length).toBe(3);
-      await select.selectOption(runtime);
+      await groupKey(menu, runtime).click();
       await expect.poll(async () => (await drawnGroups(j, metric)).length).toBe(4);
       expect(j.param('groupBy')).toBe(JSON.stringify([region, runtime]));
       expect(bodies.at(-1)?.group_by).toEqual([region, runtime]);
@@ -2198,8 +2216,18 @@ test(
       await waitVisible(j.page.getByText(`${region}: ∅ (null) · ${runtime}: node`));
       await waitVisible(j.page.getByText(`${region}: (none) · ${runtime}: node`));
       expect(await j.page.getByText('Not every series is shown').count()).toBe(0);
-      await j.page.getByRole('button', { name: `Remove grouping ${region}` }).click();
+      await groupKey(menu, region).click();
       await expect.poll(() => drawnGroups(j, metric)).toHaveLength(2);
+
+      // Hiding a series is presentation: its line goes, its legend entry stays, and nothing is read.
+      const read = bodies.length;
+      const shownBefore = await drawnValues(j, metric);
+      const python = j.page.locator('[data-legend-series]', { hasText: 'python' });
+      await python.click();
+      expect(await python.getAttribute('aria-pressed')).toBe('false');
+      await expect.poll(async () => (await drawnValues(j, metric)).length).toBe(shownBefore.length - 1);
+      expect(await drawnGroups(j, metric)).toHaveLength(2);
+      expect(bodies).toHaveLength(read);
 
       await j.open(metricsPath(tenant, { ...bounds, service: [service], metric: crowded, groupBy: [region] }));
       await waitVisible(j.page.getByText('Not every series is shown'));
@@ -2207,6 +2235,49 @@ test(
       const shown = await drawnGroups(j, crowded);
       expect(shown).toHaveLength(10);
       expect(shown).toEqual(expect.arrayContaining(expected));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Metric values histogram percentiles',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const bounds = recentBounds();
+    const [service, metric, region] = [unique('histogram-service'), unique('request.duration'), 'attributes.region'];
+    const atMs = Date.now() - 60_000;
+    await api.histogram(service, metric, [
+      { atMs, value: 0.05, attributes: { region: 'us-east' } },
+      { atMs, value: 0.7, attributes: { region: 'eu-west' } },
+    ]);
+    await metricReadable(api, bounds, service, metric, 2);
+    const admin = await api.user('histogram-admin');
+
+    await journey(fixture, async (j) => {
+      const bodies = j.bodies<{ aggregation?: string }>(seriesPath);
+      const measures = () => bodies.map(({ aggregation }) => aggregation ?? 'avg').toSorted();
+      await j.signIn(admin.username, metricsPath(api.tenant.key, { ...bounds, service: [service] }));
+
+      // With nothing selected, a recorded point selects its own metric.
+      await j.page.getByRole('table', { name: 'Recorded points' }).getByRole('button', { name: metric }).first().click();
+      await expect.poll(() => drawnGroups(j, metric)).toEqual(['p95', 'p50', 'p99', 'avg']);
+      expect(measures()).toEqual(['avg', 'p50', 'p95', 'p99']);
+      expect(await j.page.locator('table[aria-label="Series"] tbody tr').count()).toBe(4);
+      expect(await j.page.getByLabel('Metric aggregation').inputValue()).toBe('percentiles');
+
+      const menu = await openGrouping(j);
+      await groupKey(menu, region).click();
+      await expect.poll(async () => (await drawnGroups(j, metric)).length).toBe(2);
+      expect(await j.page.getByLabel('Metric aggregation').inputValue()).toBe('p95');
+      expect(bodies.slice(4)).toMatchObject([{ aggregation: 'p95', group_by: [region] }]);
+
+      // A link naming only the metric learns its type from the mean, which is not read twice.
+      const read = bodies.length;
+      await j.open(metricsPath(api.tenant.key, { ...bounds, service: [service], metric }));
+      await expect.poll(() => drawnGroups(j, metric)).toEqual(['p95', 'p50', 'p99', 'avg']);
+      expect(bodies).toHaveLength(read + 4);
     });
   },
   CASE_TIMEOUT,
@@ -2245,7 +2316,8 @@ test(
       await j.signIn(admin.username, metricsPath(tenant, { ...bounds, service: [service], metric: outside }));
       await waitVisible(j.page.getByText('Selected; not in this list'));
       await expect.poll(() => drawnValues(j, outside)).toEqual([1]);
-      await j.page.getByLabel('Time range preset').selectOption('6h');
+      await j.page.getByRole('button', { name: /^Time range / }).click();
+      await button(j, 'Last 6h').click();
       await expect.poll(() => series.length).toBe(2);
       await expect.poll(() => drawnValues(j, outside)).toEqual([1]);
       expect(points.length).toBeGreaterThan(1);
@@ -2255,17 +2327,19 @@ test(
       expect(await metricButton(j, outside).getAttribute('aria-pressed')).toBe('true');
       expect(await j.page.getByText('Selected; not in this list').count()).toBe(0);
 
-      const pointValues = async () => (await j.page.locator('tbody tr td:nth-child(4)').allTextContents()).map(Number);
+      const pointValues = async () =>
+        (await j.page.locator('table[aria-label="Recorded points"] tbody tr td:nth-child(4)').allTextContents()).map(Number);
       await j.open(
         metricsPath(tenant, { ...bounds, service: [pagedService], metric: paged, agg: 'max', groupBy: ['attributes.region'] }),
       );
-      await waitVisible(j.page.getByText('50 points', { exact: true }));
+      await button(j, 'Recorded points').click();
+      await waitVisible(j.page.getByText('1–50', { exact: true }));
       const firstPage = await pointValues();
       await button(j, 'Older').click();
-      await waitVisible(j.page.getByText('10 points', { exact: true }));
+      await waitVisible(j.page.getByText('51–60', { exact: true }));
       expect(new Set([...firstPage, ...(await pointValues())])).toEqual(new Set(Array.from({ length: 60 }, (_, index) => index)));
       await button(j, 'Newer').click();
-      await waitVisible(j.page.getByText('50 points', { exact: true }));
+      await waitVisible(j.page.getByText('1–50', { exact: true }));
       expect(await pointValues()).toEqual(firstPage);
 
       // Another metric starts from its own defaults.
@@ -2412,10 +2486,9 @@ async function openRegional(j: Journey, username: string, tenant: string, bounds
   await j.signIn(username, metricsPath(tenant, { ...bounds, service: [service] }));
   await metricButton(j, metric).click();
   await expect.poll(() => drawnGroups(j, metric)).toEqual([{}]);
-  await button(j, 'Group by…').click();
-  const select = j.page.getByLabel('Group metric series by');
-  await expect.poll(() => attributes(select.locator('option'), 'value')).toContain(REGION);
-  return select;
+  const menu = await openGrouping(j);
+  await waitVisible(groupKey(menu, REGION));
+  return menu;
 }
 
 function regionsIn(body: string | null): unknown[] {
@@ -2437,13 +2510,13 @@ test(
         path: api.path(seriesPath),
         bodyParts: [`"metric_name":"${metric}"`, `"${REGION}"`],
       });
-      const select = await openRegional(j, admin.username, api.tenant.key, bounds, service, metric);
+      const menu = await openRegional(j, admin.username, api.tenant.key, bounds, service, metric);
       const sameDocument = await j.markDocument();
       const ungrouped = await drawnValues(j, metric);
       j.recorder.reset();
 
       // Chromium receives and reads the whole genuine answer; only the page's parser is still waiting.
-      await select.selectOption(REGION);
+      await groupKey(menu, REGION).click();
       await expect.poll(async () => (await gate.state()).body, { timeout: 15_000 }).not.toBeNull();
       const consumed = await gate.state();
       expect(consumed).toMatchObject({ matched: 1, status: 200, abortedAtBody: false, error: null, released: false, parsed: false });
@@ -2493,17 +2566,17 @@ test(
         path: api.path(seriesPath),
         bodyParts: [`"metric_name":"${metric}"`, `"${REGION}"`],
       });
-      const select = await openRegional(j, admin.username, api.tenant.key, bounds, service, metric);
+      const menu = await openRegional(j, admin.username, api.tenant.key, bounds, service, metric);
       const sameDocument = await j.markDocument();
       const hold = await holdResponse(j.page, requestTo('POST', seriesPath, `"${REGION}"`));
       j.recorder.reset();
-      await select.selectOption(REGION);
+      await groupKey(menu, REGION).click();
       const answer = await hold.fetched;
       expect(answer.status).toBe(200);
       expect(regionsIn(answer.body)).toEqual(['eu-west', 'us-east']);
       expect((await probe.state()).signalAborted).toBe(false);
 
-      await select.selectOption('');
+      await menu.getByRole('button', { name: 'None' }).click();
       // Chromium's own events and the page's signal both report the abort before the answer is released.
       expect(await hold.outcome).toBe('aborted');
       expect(await probe.state()).toMatchObject({ matched: 1, signalAborted: true, error: 'AbortError', status: null, body: null });
@@ -2548,10 +2621,7 @@ test(
       await j.follow(metricsPath(apiA.tenant.key, { ...bounds, service: [regional.service], metric: regional.metric }));
       await expect.poll(() => drawnGroups(j, regional.metric)).toEqual([{}]);
       const seriesA = await holdResponse(j.page, requestTo('POST', seriesPath, `"${REGION}"`));
-      await button(j, 'Group by…').click();
-      const select = j.page.getByLabel('Group metric series by');
-      await expect.poll(() => attributes(select.locator('option'), 'value')).toContain(REGION);
-      await select.selectOption(REGION);
+      await groupKey(await openGrouping(j), REGION).click();
       expect(regionsIn((await seriesA.fetched).body)).toEqual(['eu-west', 'us-east']);
 
       const sameDocument = await j.markDocument();

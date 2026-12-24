@@ -1,31 +1,32 @@
 //! `dev-seed`: development-only seeder that appends realistic multi-hour
-//! historical verification executions into a running `mise run dev:full`
-//! instance without restarting `wyrd-server` or acquiring `.wyrd/bifrost/.lock`.
+//! historical verification executions and Browser RUM events into a running
+//! `mise run dev:full` instance without restarting `wyrd-server` or acquiring
+//! `.wyrd/bifrost/.lock`.
 //!
 //! Connects directly to the running PostgreSQL database (via `--database-url`,
 //! `WYRD_DATABASE_URL`, or auto-discovery of the newest running
 //! `wyrd-test-*-postgres-1` container), resolves the target tenant's real
 //! registered Verifier, Subject, and Service Cards (including each Verifier's
-//! full [`VerifierSpec`]), fetches real trace IDs from the running server when
-//! available, builds canonical rows via [`ResultPayloadBuilder`] with every
-//! declared input slot, every declared step, and every declared top-level and
-//! step-level requirement, stamps Bifrost managed columns and Iceberg field
-//! IDs, writes immutable Vortex data files into the local Iceberg warehouse,
-//! commits atomic Iceberg `fast_append` snapshots to
-//! `bifrost.verification.execution_inputs`,
-//! `bifrost.verification.execution_outputs`, and
-//! `bifrost.verification.results`, and emits `NOTIFY bifrost_cut` so the
-//! running server's Oracle immediately serves the new historical data.
+//! full [`VerifierSpec`]) plus the registered `storefront` RUM application,
+//! fetches real trace IDs from the running server when available, builds
+//! canonical rows via [`ResultPayloadBuilder`] and canonical `bifrost.rum.events`
+//! rows with per-row historical `wyrd_ingested_at` timestamps, stamps Bifrost
+//! managed columns and Iceberg field IDs, writes immutable Vortex data files
+//! into the local Iceberg warehouse, commits atomic Iceberg `fast_append`
+//! snapshots to `bifrost.verification.execution_inputs`,
+//! `bifrost.verification.execution_outputs`, `bifrost.verification.results`,
+//! and `bifrost.rum.events`, and emits `NOTIFY bifrost_cut` so the running
+//! server's Oracle immediately serves the new historical data.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt32Array};
+use arrow::array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array};
 use arrow::compute::{SortColumn, SortOptions, lexsort_to_indices, take_record_batch};
-use arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use bifrost_oracle::catalog::{
     BifrostCatalog, NullOrder, PhysicalPartition, SortDirection, TableDefinition, TableRef,
     TenantTableBinding,
@@ -34,9 +35,10 @@ use bifrost_oracle::contracts::StampedAttribution;
 use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::scribe::execution_lanes::{DecodeContext, stamp_correlation_columns};
 use bifrost_oracle::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
-use bifrost_oracle::tables::staged::StagedRow;
+use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use bifrost_oracle::tables::{
-    CardDescriptor, FrameDimensions, builtin_table, stamp_registered_field_ids,
+    CardDescriptor, DomainTable as _, FrameDimensions, RumEventsTable, builtin_table,
+    stamp_registered_field_ids,
 };
 use bifrost_oracle::vortex::evidence::iceberg_data_file;
 use bifrost_oracle::vortex::{BifrostVortexWriter, VORTEX_EXTENSION, VortexWriterOptions};
@@ -52,6 +54,7 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use vala_sql::ValaPostgres;
 use vala_sql::queries::oracle_reader_authority::{BifrostTableMaintenanceAuthority, CutTableRef};
+use wyrd_queue::variant::EncodedVariant;
 use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{CardPermissionScope, PrincipalId, Sha256Hex};
@@ -63,7 +66,14 @@ use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::{CardName, CardUid, ExecutionId, SlotName};
 use wyrd_spec::reference::InlineableRef;
 use wyrd_spec::request_id::RequestId;
+use wyrd_spec::rum::{
+    RumError, RumErrorSource, RumEvent, RumEventBody, RumInitiator, RumLoadingType, RumResource,
+    RumResourceOutcome, RumView, RumVital, RumVitalName, RumVitalSupport, RumVitalUnit,
+};
 use wyrd_spec::vala::ids::{RunId, TraceId};
+use wyrd_spec::vala::managed_columns::{
+    RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID, WYRD_INGESTED_AT,
+};
 use wyrd_spec::vala::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID};
 use wyrd_spec::verification::execution::{
     CallProvenance, Citation, ExecutedOutcome, ExecutedRequirement, InputDeclaration, Locator,
@@ -73,6 +83,7 @@ use wyrd_spec::verification::{TaskId, VerificationVerdict};
 use wyrd_sql::WyrdPostgres;
 use wyrd_sql::dsn::ResolvedDsns;
 use wyrd_sql::queries::platform::tenants::list_tenants;
+use wyrd_sql::queries::rum::{RumApplicationRow, rum_application};
 use wyrd_storage::BackendConfig;
 
 /// Unified boxed error type for this CLI binary.
@@ -206,6 +217,62 @@ struct SeedBatchSet {
     featured_policy_review: Option<(ExecutionId, String)>,
 }
 
+/// Default Browser RUM application name seeded by `scripts/dev/seed-history.py`.
+const DEFAULT_RUM_APP_NAME: &str = "storefront";
+
+/// Session sample rate stamped onto seeded Browser RUM events (matching `c-light.png`).
+const RUM_SAMPLE_RATE: f64 = 0.25;
+
+/// Staged row schema for `bifrost.rum.events`: the table's authored fields plus
+/// the workload, subject, and run columns Scribe attributes rows by.
+static RUM_EVENT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+    let mut fields = RumEventsTable::arrow_fields();
+    fields.extend(
+        [WORKLOAD_CARD_UID, SUBJECT_CARD_UID, RUN_ID]
+            .map(|name| Field::new(name, DataType::Utf8, true)),
+    );
+    Arc::new(Schema::new(fields))
+});
+
+/// Registered Browser RUM application and its active owning Service Card.
+struct RumAppContext {
+    /// Stored `wyrd.rum_applications` row for `storefront`.
+    application: RumApplicationRow,
+    /// Active Service Card matching `application.service_name`.
+    service_card: CardRecord,
+}
+
+/// One live trace (and optional root span id) fetched from the running server.
+#[derive(Debug, Clone)]
+struct LiveTrace {
+    /// W3C trace identifier.
+    trace_id: TraceId,
+    /// Optional 16-hex root span identifier from Observe search.
+    span_id: Option<String>,
+}
+
+/// Container for staged rows and per-row historical ingestion timestamps for
+/// `bifrost.rum.events`.
+#[derive(Default)]
+struct RumSeedBatch {
+    /// Rows destined for `bifrost.rum.events`.
+    rows: Vec<StagedRow>,
+    /// Historical `wyrd_ingested_at` microseconds corresponding 1-to-1 with `rows`.
+    ingested_micros: Vec<i64>,
+    /// Number of synthetic browser sessions generated.
+    sessions: usize,
+    /// Number of browser error events generated.
+    errors: usize,
+}
+
+/// How `wyrd_ingested_at` is stamped onto a seeded table batch.
+enum IngestedAt<'a> {
+    /// Stamp every row with a single receipt timestamp (verification tables).
+    Uniform(i64),
+    /// Stamp each row with its own historical timestamp (Browser RUM trends).
+    PerRow(&'a [i64]),
+}
+
 /// Resolved tenant context read from PostgreSQL.
 struct TenantContext {
     /// Active tenant identifier.
@@ -216,8 +283,10 @@ struct TenantContext {
     warehouse_root: PathBuf,
     /// Realistic scenarios built from active Cards in the tenant.
     scenarios: Vec<SeedScenario>,
-    /// Shared-dimension descriptors for every Card referenced by `scenarios`.
+    /// Shared-dimension descriptors for every Card referenced by `scenarios` and `rum_app`.
     dimensions: FrameDimensions,
+    /// Registered `storefront` Browser RUM application, when present.
+    rum_app: Option<RumAppContext>,
 }
 
 /// Owner of Iceberg Vortex appends and Oracle cut notifications for `dev-seed`.
@@ -273,30 +342,51 @@ impl BifrostAppender {
     }
 
     /// Stamp, partition, sort, write Vortex objects, fast-append to Iceberg,
-    /// and announce `NOTIFY bifrost_cut` for one verification table.
+    /// and announce `NOTIFY bifrost_cut` for one built-in table.
+    ///
+    /// When `skip_if_missing` is `true` and the physical Iceberg table has not
+    /// been created yet, logs a skip notice and returns `Ok(0)`.
     ///
     /// # Errors
     /// Returns an error when batch projection, stamping, Vortex encoding,
     /// object writes, Iceberg commit, or cut announcement fails.
     async fn append_table(
         &self,
+        namespace: BifrostNamespace,
         table_name: &str,
         staged_rows: &[StagedRow],
-        receipt_micros: i64,
+        ingested_at: IngestedAt<'_>,
+        skip_if_missing: bool,
     ) -> Result<usize, Failure> {
         if staged_rows.is_empty() {
             return Ok(0);
         }
-        let table_ref = TableRef::new(BifrostNamespace::Verification, table_name);
+        let table_ref = TableRef::new(namespace, table_name);
         let fqn = table_ref.fqn();
         let binding = TenantTableBinding::resolve((self.tenant, table_ref))?;
+        if skip_if_missing
+            && !self
+                .catalog
+                .iceberg_catalog()
+                .table_exists(&binding.table_ident())
+                .await?
+        {
+            println!(
+                "dev-seed     skipping {fqn}: table not yet registered in Iceberg catalog (run scripts/dev/seed-history.py first)"
+            );
+            return Ok(0);
+        }
         let physical = self
             .catalog
             .iceberg_catalog()
             .load_table(&binding.table_ident())
             .await?;
         let table_def = TableDefinition::of_metadata(&fqn, physical.metadata())?;
-        let builtin = builtin_table("verification", table_name)
+        let namespace_segment = namespace
+            .as_str()
+            .strip_prefix("bifrost.")
+            .unwrap_or_else(|| namespace.as_str());
+        let builtin = builtin_table(namespace_segment, table_name)
             .ok_or_else(|| format!("missing built-in table definition for {fqn}"))?;
 
         let raw_batch = StagedRow::project(staged_rows)?;
@@ -308,6 +398,13 @@ impl BifrostAppender {
             .map(|(uid, _)| uid.clone())
             .collect();
         let request_id = RequestId::now_v7();
+        let receipt_micros = match ingested_at {
+            IngestedAt::Uniform(micros) => micros,
+            IngestedAt::PerRow(micros) => micros
+                .first()
+                .copied()
+                .unwrap_or_else(|| Utc::now().timestamp_micros()),
+        };
         let decode_ctx = DecodeContext {
             attribution: StampedAttribution::Rows,
             workload: None,
@@ -321,6 +418,10 @@ impl BifrostAppender {
             conform: None,
         };
         let stamped = stamp_correlation_columns(&attributed, &decode_ctx)?;
+        let stamped = match ingested_at {
+            IngestedAt::Uniform(_) => stamped,
+            IngestedAt::PerRow(per_row_micros) => replace_ingested_at(&stamped, per_row_micros)?,
+        };
         let stamped = stamp_registered_field_ids(&stamped, &table_def.schema)?;
         let partitions = split_by_partition(&stamped, &table_def)?;
 
@@ -642,11 +743,11 @@ fn load_dev_api_key() -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Fetch real recent [`TraceId`]s from the running `wyrd-server`'s Observe
-/// trace search endpoint so seeded executions link directly to real traces
-/// (`Open trace ->`). Falls back gracefully to an empty list when the server
-/// or credentials are unavailable.
-async fn fetch_live_trace_ids(server_url: &str, tenant_slug: &str, hours: f64) -> Vec<TraceId> {
+/// Fetch real recent [`LiveTrace`] references from the running `wyrd-server`'s
+/// Observe trace search endpoint so seeded executions and Browser RUM resources
+/// link directly to real traces (`Open trace ->`). Falls back gracefully to an
+/// empty list when the server or credentials are unavailable.
+async fn fetch_live_traces(server_url: &str, tenant_slug: &str, hours: f64) -> Vec<LiveTrace> {
     let Some(api_key) = load_dev_api_key() else {
         return Vec::new();
     };
@@ -713,8 +814,21 @@ async fn fetch_live_trace_ids(server_url: &str, tenant_slug: &str, hours: f64) -
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|item| item.get("trace_id").and_then(Value::as_str))
-        .filter_map(|hex| TraceId::from_hex(hex).ok())
+        .filter_map(|item| {
+            let hex = item.get("trace_id").and_then(Value::as_str)?;
+            let trace_id = TraceId::from_hex(hex).ok()?;
+            let span_id = item
+                .get("root_span_id")
+                .or_else(|| item.get("span_id"))
+                .and_then(Value::as_str)
+                .filter(|raw| {
+                    raw.len() == 16
+                        && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        && raw.bytes().any(|b| b != b'0')
+                })
+                .map(str::to_owned);
+            Some(LiveTrace { trace_id, span_id })
+        })
         .collect()
 }
 
@@ -760,6 +874,7 @@ async fn load_tenant_context(
     )
     .fetch_all(&mut **conn.transaction())
     .await?;
+    let storefront_row = rum_application(&mut conn, DEFAULT_RUM_APP_NAME).await?;
     conn.commit().await?;
 
     let mut latest_cards: BTreeMap<(String, String), CardRecord> = BTreeMap::new();
@@ -787,7 +902,27 @@ async fn load_tenant_context(
     }
     let cards: Vec<CardRecord> = latest_cards.into_values().collect();
     let warehouse_root = resolve_warehouse_root(&operator, tenant, bifrost_dir).await?;
-    let (scenarios, dimensions) = build_scenarios(&cards)?;
+    let (scenarios, mut dimensions) = build_scenarios(&cards)?;
+
+    let rum_app = storefront_row.and_then(|application| {
+        let service_card = cards
+            .iter()
+            .find(|card| card.kind == CardKind::Service && card.name == application.service_name)
+            .cloned()?;
+        if !dimensions
+            .cards
+            .iter()
+            .any(|(uid, _)| uid == &service_card.uid)
+        {
+            dimensions
+                .cards
+                .push((service_card.uid.clone(), service_card.descriptor()));
+        }
+        Some(RumAppContext {
+            application,
+            service_card,
+        })
+    });
 
     Ok(TenantContext {
         tenant,
@@ -795,6 +930,7 @@ async fn load_tenant_context(
         warehouse_root,
         scenarios,
         dimensions,
+        rum_app,
     })
 }
 
@@ -2151,6 +2287,570 @@ fn relativize_uri(warehouse_prefix: &str, uri: &str) -> Result<String, Failure> 
         .ok_or_else(|| format!("object URI {uri} is outside warehouse {trimmed}").into())
 }
 
+/// Replace the stamped `wyrd_ingested_at` column in `batch` with per-row
+/// historical UTC microsecond timestamps while preserving the exact Arrow
+/// schema and field metadata.
+///
+/// # Errors
+/// Returns an error when `micros.len()` disagrees with `batch.num_rows()`,
+/// `wyrd_ingested_at` is missing, or Arrow batch reconstruction fails.
+fn replace_ingested_at(batch: &RecordBatch, micros: &[i64]) -> Result<RecordBatch, Failure> {
+    if micros.len() != batch.num_rows() {
+        return Err(format!(
+            "wyrd_ingested_at override length {} != batch row count {}",
+            micros.len(),
+            batch.num_rows()
+        )
+        .into());
+    }
+    let schema = batch.schema();
+    let col_idx = schema.index_of(WYRD_INGESTED_AT)?;
+    let mut columns = batch.columns().to_vec();
+    columns[col_idx] = Arc::new(
+        TimestampMicrosecondArray::from(micros.to_vec())
+            .with_timezone(iceberg::arrow::UTC_TIME_ZONE),
+    );
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+/// Static baseline profile for one storefront route seeded into `bifrost.rum.events`.
+struct RumRouteProfile {
+    /// Normalized browser route name.
+    path: &'static str,
+    /// Baseline Largest Contentful Paint in milliseconds.
+    base_lcp_ms: f64,
+    /// Baseline Interaction to Next Paint in milliseconds.
+    base_inp_ms: f64,
+    /// Baseline Cumulative Layout Shift score.
+    base_cls: f64,
+    /// Upper-case HTTP method of the route's primary API call.
+    method: &'static str,
+    /// Normalized API URL of the route's primary call.
+    api_url: &'static str,
+    /// Baseline API request duration in milliseconds.
+    base_api_ms: f64,
+}
+
+/// Storefront routes ordered from slowest to fastest so `Slowest pages` and
+/// `Slowest requests` match the design reference (`c-light.png`).
+const RUM_ROUTES: [RumRouteProfile; 7] = [
+    RumRouteProfile {
+        path: "/checkout",
+        base_lcp_ms: 3_420.0,
+        base_inp_ms: 265.0,
+        base_cls: 0.165,
+        method: "POST",
+        api_url: "/api/checkout",
+        base_api_ms: 480.0,
+    },
+    RumRouteProfile {
+        path: "/cart",
+        base_lcp_ms: 2_950.0,
+        base_inp_ms: 210.0,
+        base_cls: 0.112,
+        method: "GET",
+        api_url: "/api/cart",
+        base_api_ms: 310.0,
+    },
+    RumRouteProfile {
+        path: "/products/:id",
+        base_lcp_ms: 2_480.0,
+        base_inp_ms: 182.0,
+        base_cls: 0.078,
+        method: "GET",
+        api_url: "/api/products/:id",
+        base_api_ms: 220.0,
+    },
+    RumRouteProfile {
+        path: "/search",
+        base_lcp_ms: 2_180.0,
+        base_inp_ms: 148.0,
+        base_cls: 0.068,
+        method: "POST",
+        api_url: "/api/search",
+        base_api_ms: 260.0,
+    },
+    RumRouteProfile {
+        path: "/orders/:id",
+        base_lcp_ms: 1_980.0,
+        base_inp_ms: 124.0,
+        base_cls: 0.049,
+        method: "GET",
+        api_url: "/api/orders/:id",
+        base_api_ms: 195.0,
+    },
+    RumRouteProfile {
+        path: "/account",
+        base_lcp_ms: 1_840.0,
+        base_inp_ms: 118.0,
+        base_cls: 0.042,
+        method: "GET",
+        api_url: "/api/profile",
+        base_api_ms: 145.0,
+    },
+    RumRouteProfile {
+        path: "/",
+        base_lcp_ms: 1_420.0,
+        base_inp_ms: 88.0,
+        base_cls: 0.021,
+        method: "GET",
+        api_url: "/api/featured",
+        base_api_ms: 110.0,
+    },
+];
+
+/// Generate multi-hour Browser RUM sessions across `hours` / `buckets` — with
+/// 5-minute-or-finer coverage across the full window and 30-second-dense points
+/// in the final hour so `Last 1h`, `Last 6h`, and `Last 24h` Browser RUM
+/// Performance vitals charts (`LCP`, `INP`, `CLS`) render smooth, gap-free
+/// curves with a realistic surge around 70% through the window.
+///
+/// # Errors
+/// Returns an error when any generated [`RumEvent`] fails contract validation
+/// or Variant / [`StagedRow`] encoding.
+fn build_historical_rum_events(
+    rum_app: &RumAppContext,
+    traces: &[LiveTrace],
+    hours: f64,
+    buckets: usize,
+    now: DateTime<Utc>,
+) -> Result<RumSeedBatch, Failure> {
+    if !hours.is_finite() || hours <= 0.0 {
+        return Err("--hours must be a positive finite number".into());
+    }
+    if buckets == 0 {
+        return Err("--buckets must be at least 1".into());
+    }
+    let window_secs = (hours * 3600.0).round();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded dev lookback window in seconds fits i64"
+    )]
+    let total_secs = (window_secs as i64).max(60);
+    let end_time = now - ChronoDuration::seconds(20);
+    let start_time = end_time - ChronoDuration::seconds(total_secs);
+    let final_hour_start = (end_time - ChronoDuration::hours(1)).max(start_time);
+
+    let mut session_times: Vec<DateTime<Utc>> = Vec::new();
+    let earlier_secs = (final_hour_start - start_time).num_seconds();
+    if earlier_secs > 0 {
+        // Keep step <= 300s (5m) so `Last 6h` (`5 minutes` bins) has zero gaps,
+        // and emit two sessions per step so each bin has 4 views spanning routes.
+        let step_secs = (total_secs / i64::try_from(buckets)?).clamp(60, 300);
+        let half_step = (step_secs / 2).max(15);
+        let mut cursor = start_time + ChronoDuration::seconds(10);
+        while cursor < final_hour_start {
+            session_times.push(cursor);
+            let second = cursor + ChronoDuration::seconds(half_step);
+            if second < final_hour_start {
+                session_times.push(second);
+            }
+            cursor += ChronoDuration::seconds(step_secs);
+        }
+    }
+    // Dense 30-second cadence across the final hour so `Last 1h` (`1 minute`
+    // bins) gets 2 sessions (4 views) per minute for smooth vitals curves.
+    let mut dense_cursor = final_hour_start + ChronoDuration::seconds(5);
+    while dense_cursor < end_time - ChronoDuration::seconds(15) {
+        session_times.push(dense_cursor);
+        dense_cursor += ChronoDuration::seconds(30);
+    }
+
+    let release = rum_app.service_card.version.as_str();
+    let environment = rum_app
+        .application
+        .environments
+        .iter()
+        .find(|env| env.as_str() == "production")
+        .or_else(|| rum_app.application.environments.first())
+        .map_or("production", String::as_str);
+    let card_uid = rum_app.service_card.uid.as_str();
+
+    let mut batch = RumSeedBatch::default();
+    let total_span_f = total_secs as f64;
+
+    for (s_idx, session_time) in session_times.into_iter().enumerate() {
+        let session_id = Uuid::now_v7();
+        let batch_id = Uuid::now_v7();
+        let progress =
+            ((session_time - start_time).num_seconds() as f64 / total_span_f).clamp(0.0, 1.0);
+
+        // Main latency/CLS surge ~70% through the window (matching `c-light.png`),
+        // plus a gentler secondary ripple in the final hour so `Last 1h` isn't flat.
+        let main_dist = (progress - 0.70) / 0.085;
+        let main_surge = (-main_dist * main_dist).exp();
+        let recent_dist = (progress - 0.92) / 0.028;
+        let recent_bump = (-recent_dist * recent_dist).exp();
+        let wave = 1.0 + 0.08 * (progress * 26.0).sin() + 0.04 * (progress * 61.0).cos();
+
+        let lcp_mult = wave * (1.0 + 0.62 * main_surge + 0.20 * recent_bump);
+        let inp_mult = wave * (1.0 + 0.68 * main_surge + 0.22 * recent_bump);
+        let cls_mult = wave * (1.0 + 0.58 * main_surge + 0.18 * recent_bump);
+        let api_mult = wave * (1.0 + 0.85 * main_surge + 0.25 * recent_bump);
+
+        let mut seq: u64 = 1;
+        // Visit 2 complementary routes per session (one slower, one faster) so
+        // every bin's p75 curve stays smooth while each route keeps its own rank.
+        let slow_idx = s_idx % 4;
+        let fast_idx = 3 + ((s_idx + 1) % 4);
+        let route_indices = [slow_idx, fast_idx];
+
+        for (hop, r_idx) in route_indices.into_iter().enumerate() {
+            let route = &RUM_ROUTES[r_idx];
+            let view_id = Uuid::now_v7();
+            let view_time = (session_time + ChronoDuration::seconds(i64::try_from(hop)? * 6))
+                .min(end_time - ChronoDuration::seconds(4));
+            let jitter = 0.88 + 0.24 * deterministic_unit(s_idx + 13, hop + 7);
+
+            let view_event = RumEvent {
+                event_id: Uuid::now_v7(),
+                session_id,
+                view_id: Some(view_id),
+                sequence: seq,
+                client_time: view_time,
+                user_id: None,
+                body: RumEventBody::View {
+                    view: RumView {
+                        name: route.path.to_owned(),
+                        loading_type: if hop == 0 {
+                            RumLoadingType::Initial
+                        } else {
+                            RumLoadingType::RouteChange
+                        },
+                        vital_support: RumVitalSupport {
+                            lcp: true,
+                            inp: true,
+                            cls: true,
+                        },
+                    },
+                },
+            };
+            push_rum_event(
+                &mut batch,
+                &rum_app.application,
+                batch_id,
+                release,
+                environment,
+                card_uid,
+                &view_event,
+            )?;
+            seq += 1;
+
+            let vitals = [
+                (
+                    RumVitalName::Lcp,
+                    ((route.base_lcp_ms * lcp_mult * jitter) * 10.0).round() / 10.0,
+                    RumVitalUnit::Ms,
+                ),
+                (
+                    RumVitalName::Inp,
+                    ((route.base_inp_ms * inp_mult * jitter) * 10.0).round() / 10.0,
+                    RumVitalUnit::Ms,
+                ),
+                (
+                    RumVitalName::Cls,
+                    ((route.base_cls * cls_mult * jitter) * 1_000.0).round() / 1_000.0,
+                    RumVitalUnit::Unitless,
+                ),
+            ];
+            for (v_idx, (vital_name, value, unit)) in vitals.into_iter().enumerate() {
+                let vital_time =
+                    view_time + ChronoDuration::milliseconds(150 + i64::try_from(v_idx)? * 180);
+                let vital_event = RumEvent {
+                    event_id: Uuid::now_v7(),
+                    session_id,
+                    view_id: Some(view_id),
+                    sequence: seq,
+                    client_time: vital_time,
+                    user_id: None,
+                    body: RumEventBody::Vital {
+                        vital: RumVital {
+                            name: vital_name,
+                            value,
+                            unit,
+                            metric_id: format!(
+                                "{}-{s_idx}-{hop}",
+                                vital_name.as_str().to_ascii_lowercase()
+                            ),
+                        },
+                    },
+                };
+                push_rum_event(
+                    &mut batch,
+                    &rum_app.application,
+                    batch_id,
+                    release,
+                    environment,
+                    card_uid,
+                    &vital_event,
+                )?;
+                seq += 1;
+            }
+
+            let res_time = view_time + ChronoDuration::milliseconds(900);
+            let fail_chance = deterministic_unit(s_idx + 41, hop + 19);
+            let failed_req = (route.path == "/checkout" && fail_chance < 0.14 + 0.22 * main_surge)
+                || (route.path == "/cart" && fail_chance < 0.05 + 0.12 * main_surge);
+            let (trace_id_hex, span_id_hex) = pick_rum_trace_link(traces, s_idx, hop);
+            let api_dur_ms =
+                ((route.base_api_ms * api_mult * jitter * if failed_req { 1.75 } else { 1.0 })
+                    * 10.0)
+                    .round()
+                    / 10.0;
+            let resource_event = RumEvent {
+                event_id: Uuid::now_v7(),
+                session_id,
+                view_id: Some(view_id),
+                sequence: seq,
+                client_time: res_time,
+                user_id: None,
+                body: RumEventBody::Resource {
+                    resource: RumResource {
+                        initiator: RumInitiator::Fetch,
+                        method: route.method.to_owned(),
+                        url: route.api_url.to_owned(),
+                        status_code: Some(if failed_req { 502 } else { 200 }),
+                        duration_ms: api_dur_ms,
+                        outcome: if failed_req {
+                            RumResourceOutcome::Error
+                        } else {
+                            RumResourceOutcome::Ok
+                        },
+                        trace_id: Some(trace_id_hex),
+                        span_id: Some(span_id_hex),
+                    },
+                },
+            };
+            push_rum_event(
+                &mut batch,
+                &rum_app.application,
+                batch_id,
+                release,
+                environment,
+                card_uid,
+                &resource_event,
+            )?;
+            seq += 1;
+
+            let err_chance = deterministic_unit(s_idx + 97, hop + 53);
+            let emit_checkout_err =
+                route.path == "/checkout" && err_chance < 0.18 + 0.25 * main_surge;
+            let emit_cart_err = route.path == "/cart" && err_chance < 0.12 + 0.18 * main_surge;
+            if emit_checkout_err || emit_cart_err {
+                let err_time = view_time + ChronoDuration::milliseconds(1_350);
+                let is_checkout = emit_checkout_err;
+                let error_event = RumEvent {
+                    event_id: Uuid::now_v7(),
+                    session_id,
+                    view_id: Some(view_id),
+                    sequence: seq,
+                    client_time: err_time,
+                    user_id: None,
+                    body: RumEventBody::Error {
+                        error: RumError {
+                            source: if is_checkout {
+                                RumErrorSource::Error
+                            } else {
+                                RumErrorSource::UnhandledRejection
+                            },
+                            error_type: if is_checkout {
+                                "TypeError".to_owned()
+                            } else {
+                                "CheckoutError".to_owned()
+                            },
+                            message: if is_checkout {
+                                "Cannot read properties of undefined (reading 'formattedTotal')"
+                                    .to_owned()
+                            } else {
+                                "Cart summary quote expired before confirmation".to_owned()
+                            },
+                            stack: Some(if is_checkout {
+                                "TypeError: Cannot read properties of undefined (reading 'formattedTotal')\n\
+                                    at renderSummary (https://storefront.wyrd.local/assets/checkout.js:142:28)\n\
+                                    at CheckoutTotals (https://storefront.wyrd.local/assets/checkout.js:88:12)"
+                                    .to_owned()
+                            } else {
+                                "CheckoutError: Cart summary quote expired before confirmation\n\
+                                    at submitCart (https://storefront.wyrd.local/assets/cart.js:61:15)\n\
+                                    at onCheckoutClick (https://storefront.wyrd.local/assets/cart.js:34:9)"
+                                    .to_owned()
+                            }),
+                            debug_ids: BTreeMap::new(),
+                        },
+                    },
+                };
+                push_rum_event(
+                    &mut batch,
+                    &rum_app.application,
+                    batch_id,
+                    release,
+                    environment,
+                    card_uid,
+                    &error_event,
+                )?;
+                batch.errors += 1;
+                seq += 1;
+            }
+        }
+
+        batch.sessions += 1;
+    }
+
+    Ok(batch)
+}
+
+/// Pick a `(trace_id, span_id)` pair for a Browser RUM resource event,
+/// preferring live trace IDs discovered from the running server and falling
+/// back to deterministic non-zero lowercase hex identifiers.
+fn pick_rum_trace_link(traces: &[LiveTrace], session_idx: usize, hop: usize) -> (String, String) {
+    let fallback_span = |seed: &str| {
+        let digest = Sha256::digest(seed.as_bytes());
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        if bytes == [0u8; 8] {
+            bytes[7] = 1;
+        }
+        hex::encode(bytes)
+    };
+    if !traces.is_empty() {
+        let chosen = &traces[(session_idx * 5 + hop * 3) % traces.len()];
+        let span_hex = chosen.span_id.clone().unwrap_or_else(|| {
+            fallback_span(&format!("wyrd-dev-seed-rum-span:{session_idx}:{hop}"))
+        });
+        return (chosen.trace_id.to_hex(), span_hex);
+    }
+    let digest = Sha256::digest(format!("wyrd-dev-seed-rum-trace:{session_idx}:{hop}").as_bytes());
+    let mut trace_bytes = [0u8; 16];
+    trace_bytes.copy_from_slice(&digest[..16]);
+    if trace_bytes == [0u8; 16] {
+        trace_bytes[15] = 1;
+    }
+    let span_hex = fallback_span(&format!("wyrd-dev-seed-rum-span:{session_idx}:{hop}"));
+    (hex::encode(trace_bytes), span_hex)
+}
+
+/// Validate `event`, encode it into the canonical `bifrost.rum.events`
+/// [`StagedRow`] layout (matching `wyrd-server-analytics`'s `RowContext::row`),
+/// and append both the row and its historical `wyrd_ingested_at` timestamp
+/// (matching `event.client_time`) to `batch`.
+///
+/// # Errors
+/// Returns an error when `event` fails [`RumEvent::validate`], JSON/Variant
+/// encoding fails, or [`StagedRow::new`] rejects the cells.
+fn push_rum_event(
+    batch: &mut RumSeedBatch,
+    application: &RumApplicationRow,
+    batch_id: Uuid,
+    release: &str,
+    environment: &str,
+    card_uid: &str,
+    event: &RumEvent,
+) -> Result<(), Failure> {
+    event
+        .validate(0)
+        .map_err(|err| format!("invalid seeded RUM event: {err}"))?;
+    let document = serde_json::to_value(event)?;
+    let variant = EncodedVariant::from_json(&document)
+        .map_err(|err| format!("RUM Variant encoding failed: {err:?}"))?;
+
+    let (mut name, mut method, mut status, mut duration, mut outcome) =
+        (None, None, None, None, None);
+    let (mut trace, mut span, mut error_type, mut message, mut value) =
+        (None, None, None, None, None);
+    let mut vital_support: Option<String> = None;
+    match &event.body {
+        RumEventBody::View { view } => {
+            name = Some(view.name.as_str());
+            let support = view.vital_support;
+            vital_support = Some(
+                [
+                    (support.lcp, "LCP"),
+                    (support.inp, "INP"),
+                    (support.cls, "CLS"),
+                ]
+                .into_iter()
+                .filter_map(|(supported, vital)| supported.then_some(vital))
+                .collect::<Vec<_>>()
+                .join(","),
+            );
+        }
+        RumEventBody::Resource { resource } => {
+            name = Some(resource.url.as_str());
+            method = Some(resource.method.as_str());
+            status = resource.status_code.map(i64::from);
+            duration = Some(resource.duration_ms);
+            outcome = Some(match resource.outcome {
+                RumResourceOutcome::Ok => "ok",
+                RumResourceOutcome::Error => "error",
+                RumResourceOutcome::Aborted => "aborted",
+            });
+            trace = resource.trace_id.as_deref();
+            span = resource.span_id.as_deref();
+        }
+        RumEventBody::Error { error } => {
+            error_type = Some(error.error_type.as_str());
+            message = Some(error.message.as_str());
+        }
+        RumEventBody::Action { action } => {
+            name = Some(action.name.as_str());
+            duration = action.duration_ms;
+        }
+        RumEventBody::LongTask { long_task } => duration = Some(long_task.duration_ms),
+        RumEventBody::Vital { vital } => {
+            name = Some(vital.name.as_str());
+            value = Some(vital.value);
+        }
+    }
+
+    let application_id = application.application_id.to_string();
+    let event_id = event.event_id.to_string();
+    let batch_id_str = batch_id.to_string();
+    let session_id = event.session_id.to_string();
+    let view_id = event.view_id.map(|id| id.to_string());
+    let client_micros = event.client_time.timestamp_micros();
+
+    let mut variant = Some(variant);
+    let cells = RUM_EVENT_SCHEMA
+        .fields()
+        .iter()
+        .map(|field| match field.name().as_str() {
+            "application" => Cell::text(Some(application.name.as_str())),
+            "application_id" => Cell::text(Some(application_id.as_str())),
+            "event_id" => Cell::text(Some(event_id.as_str())),
+            "batch_id" => Cell::text(Some(batch_id_str.as_str())),
+            "session_id" => Cell::text(Some(session_id.as_str())),
+            "view_id" => Cell::text(view_id.as_deref()),
+            "sequence" => Cell::Int(Some(i64::try_from(event.sequence).unwrap_or(i64::MAX))),
+            "kind" => Cell::text(Some(event.body.kind())),
+            "client_time" => Cell::Micros(Some(client_micros)),
+            "release" | "service_version" | "subject_version" => Cell::text(Some(release)),
+            "environment" | "deployment_environment" => Cell::text(Some(environment)),
+            "sample_rate" => Cell::Float(Some(RUM_SAMPLE_RATE)),
+            "user_id" => Cell::text(event.user_id.as_deref()),
+            "name" => Cell::text(name),
+            "method" => Cell::text(method),
+            "status_code" => Cell::Int(status),
+            "duration_ms" => Cell::Float(duration),
+            "outcome" => Cell::text(outcome),
+            "trace_id" => Cell::text(trace),
+            "span_id" => Cell::text(span),
+            "error_type" => Cell::text(error_type),
+            "message" => Cell::text(message),
+            "value" => Cell::Float(value),
+            "vital_support" => Cell::text(vital_support.as_deref()),
+            "event" => Cell::Variant(variant.take()),
+            "service_name" | "subject_name" => Cell::text(Some(application.service_name.as_str())),
+            "subject_kind" => Cell::text(Some(CardKind::Service.wire_name())),
+            WORKLOAD_CARD_UID | SUBJECT_CARD_UID => Cell::text(Some(card_uid)),
+            _ => Cell::text(None::<&str>),
+        })
+        .collect();
+    let row = StagedRow::new(Arc::clone(&RUM_EVENT_SCHEMA), cells)?;
+    batch.rows.push(row);
+    batch.ingested_micros.push(client_micros);
+    Ok(())
+}
+
 /// Execute the full seeding workflow.
 ///
 /// # Errors
@@ -2160,14 +2860,15 @@ async fn run(args: SeedArgs) -> Result<(), Failure> {
     let wyrd_pg = WyrdPostgres::connect_from_dsns(&dsns).await?;
     let vala_pg = ValaPostgres::connect_from_dsns(&dsns).await?;
     let ctx = load_tenant_context(&wyrd_pg, &args.tenant, &args.bifrost_dir).await?;
-    let trace_ids = fetch_live_trace_ids(&args.server, &args.tenant, args.hours).await;
-    if !trace_ids.is_empty() {
+    let live_traces = fetch_live_traces(&args.server, &args.tenant, args.hours).await;
+    if !live_traces.is_empty() {
         println!(
             "dev-seed     linked {} live trace IDs from {}",
-            trace_ids.len(),
+            live_traces.len(),
             args.server
         );
     }
+    let trace_ids: Vec<TraceId> = live_traces.iter().map(|t| t.trace_id).collect();
 
     let now = Utc::now();
     let set =
@@ -2176,14 +2877,57 @@ async fn run(args: SeedArgs) -> Result<(), Failure> {
 
     let appender = BifrostAppender::open(&dsns, vala_pg, &ctx).await?;
     let inputs_written = appender
-        .append_table("execution_inputs", &set.inputs, receipt_micros)
+        .append_table(
+            BifrostNamespace::Verification,
+            "execution_inputs",
+            &set.inputs,
+            IngestedAt::Uniform(receipt_micros),
+            false,
+        )
         .await?;
     let outputs_written = appender
-        .append_table("execution_outputs", &set.outputs, receipt_micros)
+        .append_table(
+            BifrostNamespace::Verification,
+            "execution_outputs",
+            &set.outputs,
+            IngestedAt::Uniform(receipt_micros),
+            false,
+        )
         .await?;
     let results_written = appender
-        .append_table("results", &set.results, receipt_micros)
+        .append_table(
+            BifrostNamespace::Verification,
+            "results",
+            &set.results,
+            IngestedAt::Uniform(receipt_micros),
+            false,
+        )
         .await?;
+
+    let rum_summary = if let Some(rum_app) = &ctx.rum_app {
+        let rum_batch =
+            build_historical_rum_events(rum_app, &live_traces, args.hours, args.buckets, now)?;
+        let rum_written = appender
+            .append_table(
+                BifrostNamespace::Rum,
+                "events",
+                &rum_batch.rows,
+                IngestedAt::PerRow(&rum_batch.ingested_micros),
+                true,
+            )
+            .await?;
+        Some((
+            rum_app.application.name.as_str(),
+            rum_written,
+            rum_batch.sessions,
+            rum_batch.errors,
+        ))
+    } else {
+        println!(
+            "dev-seed     skipping Browser RUM seed: application '{DEFAULT_RUM_APP_NAME}' (or its active Service Card) not found"
+        );
+        None
+    };
 
     println!(
         "Seeded {} buckets over {}h for tenant '{}' ({} scenarios, warehouse {}): \
@@ -2202,6 +2946,12 @@ async fn run(args: SeedArgs) -> Result<(), Failure> {
         outputs_written,
         results_written,
     );
+    if let Some((app_name, rum_events, rum_sessions, rum_errors)) = rum_summary {
+        println!(
+            "dev-seed     seeded Browser RUM app '{app_name}': \
+             {rum_events} events across {rum_sessions} sessions ({rum_errors} errors) into bifrost.rum.events."
+        );
+    }
     if let Some((exec_id, result_id)) = set.featured_policy_review {
         println!(
             "dev-seed     featured failed policy-review execution_id={exec_id} result_id={result_id}"

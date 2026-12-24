@@ -308,26 +308,43 @@ export class TenantApi {
   }
 
   async gauges(service: string, metrics: Readonly<Record<string, readonly PointSeed[]>>): Promise<void> {
-    await this.otlp('metrics', {
-      resourceMetrics: [
-        {
-          resource: this.resource(service, 'prod'),
-          scopeMetrics: [
-            {
-              metrics: Object.entries(metrics).map(([name, points]) => ({
-                name,
-                gauge: {
-                  dataPoints: points.map((point) => ({
-                    timeUnixNano: nanos(point.atMs),
-                    asDouble: point.value,
-                    attributes: otlpAttributes(point.attributes ?? {}),
-                  })),
-                },
-              })),
-            },
-          ],
+    await this.metrics(
+      service,
+      Object.entries(metrics).map(([name, points]) => ({
+        name,
+        gauge: {
+          dataPoints: points.map((point) => ({
+            timeUnixNano: nanos(point.atMs),
+            asDouble: point.value,
+            attributes: otlpAttributes(point.attributes ?? {}),
+          })),
         },
-      ],
+      })),
+    );
+  }
+
+  /** One delta histogram in seconds; each point is one interval holding a single sample. */
+  async histogram(service: string, name: string, points: readonly PointSeed[]): Promise<void> {
+    const explicitBounds = [0.1, 0.5, 1];
+    const dataPoints = points.map((point) => {
+      const above = explicitBounds.findIndex((bound) => point.value <= bound);
+      const bucket = above === -1 ? explicitBounds.length : above;
+      return {
+        startTimeUnixNano: nanos(point.atMs - 1_000),
+        timeUnixNano: nanos(point.atMs),
+        count: '1',
+        sum: point.value,
+        explicitBounds,
+        bucketCounts: Array.from({ length: explicitBounds.length + 1 }, (_, index) => (index === bucket ? '1' : '0')),
+        attributes: otlpAttributes(point.attributes ?? {}),
+      };
+    });
+    await this.metrics(service, [{ name, unit: 's', histogram: { aggregationTemporality: 1, dataPoints } }]);
+  }
+
+  private async metrics(service: string, metrics: readonly unknown[]): Promise<void> {
+    await this.otlp('metrics', {
+      resourceMetrics: [{ resource: this.resource(service, 'prod'), scopeMetrics: [{ metrics }] }],
     });
   }
 

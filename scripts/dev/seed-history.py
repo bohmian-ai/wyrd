@@ -10,6 +10,7 @@ multi-hour time series without restarting dev:full.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import math
@@ -19,7 +20,9 @@ import sys
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from typing import Any
 
 SERVICES: list[dict[str, Any]] = [
@@ -682,7 +685,129 @@ def build_bucket(
             if not placed:
                 counts[-1] += 1
 
-        point_ts = str(bucket_start_ns + step_ns // 2)
+        # Emit dense sub-bucket metric points (~1/min across 6h, 30s in the final hour) so
+        # 30s, 1m, and 5m interval charts render smooth continuous curves with zero gaps.
+        sub_steps = 20 if bucket_idx >= buckets - 6 else 10
+        sub_step_ns = max(1, step_ns // sub_steps)
+        http_dps: list[dict[str, Any]] = []
+        genai_dur_dps: list[dict[str, Any]] = []
+        token_in_dps: list[dict[str, Any]] = []
+        token_out_dps: list[dict[str, Any]] = []
+        queue_dps: list[dict[str, Any]] = []
+        route_path = svc["route"].split(" ", 1)[1]
+
+        for sub in range(sub_steps):
+            dp_start_ns = bucket_start_ns + sub * sub_step_ns
+            dp_end_ns = dp_start_ns + sub_step_ns
+            phase = bucket_idx + sub / sub_steps
+            local_inc = math.exp(-((phase - buckets * 0.72) / 2.4) ** 2)
+            local_wave = 0.85 + 0.22 * math.sin(phase * 1.9 + s_idx * 0.9) + 0.12 * math.cos(phase * 4.3)
+            scale = local_wave * (1.0 + 1.9 * local_inc)
+
+            # Build a realistic spread of 12 samples so p50 < Mean < p95 < p99 separate cleanly.
+            sub_durs = [
+                max(12.0, svc["base_ms"] * scale * mult)
+                for mult in (0.42, 0.55, 0.68, 0.78, 0.88, 0.96, 1.08, 1.24, 1.48, 1.85, 2.35, 3.10)
+            ]
+            sub_counts = [0] * (len(bounds) + 1)
+            for d in sub_durs:
+                placed = False
+                for idx, b in enumerate(bounds):
+                    if d <= b:
+                        sub_counts[idx] += 1
+                        placed = True
+                        break
+                if not placed:
+                    sub_counts[-1] += 1
+
+            http_dps.append(
+                {
+                    "startTimeUnixNano": str(dp_start_ns),
+                    "timeUnixNano": str(dp_end_ns),
+                    "count": str(len(sub_durs)),
+                    "sum": round(sum(sub_durs), 2),
+                    "min": round(min(sub_durs), 2),
+                    "max": round(max(sub_durs), 2),
+                    "explicitBounds": bounds,
+                    "bucketCounts": [str(c) for c in sub_counts],
+                    "attributes": [str_attr("http.route", route_path)],
+                }
+            )
+
+            # GenAI operation duration histogram (ms)
+            ai_durs = [d * 1.35 for d in sub_durs]
+            ai_counts = [0] * (len(bounds) + 1)
+            for d in ai_durs:
+                placed = False
+                for idx, b in enumerate(bounds):
+                    if d <= b:
+                        ai_counts[idx] += 1
+                        placed = True
+                        break
+                if not placed:
+                    ai_counts[-1] += 1
+            genai_dur_dps.append(
+                {
+                    "startTimeUnixNano": str(dp_start_ns),
+                    "timeUnixNano": str(dp_end_ns),
+                    "count": str(len(ai_durs)),
+                    "sum": round(sum(ai_durs), 2),
+                    "min": round(min(ai_durs), 2),
+                    "max": round(max(ai_durs), 2),
+                    "explicitBounds": bounds,
+                    "bucketCounts": [str(c) for c in ai_counts],
+                    "attributes": [str_attr("gen_ai.request.model", svc["model"])],
+                }
+            )
+
+            # Token usage split by gen_ai.token.type = input / output (matching metrics/ai.png)
+            tok_bounds = [100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]
+            in_samples = [
+                max(80.0, (420.0 + s_idx * 90.0) * scale * m)
+                for m in (0.65, 0.80, 0.95, 1.15, 1.40, 1.85)
+            ]
+            out_samples = [
+                max(40.0, (190.0 + s_idx * 40.0) * scale * m)
+                for m in (0.65, 0.80, 0.95, 1.15, 1.40, 1.85)
+            ]
+            for samples, tok_type, target_list in (
+                (in_samples, "input", token_in_dps),
+                (out_samples, "output", token_out_dps),
+            ):
+                t_counts = [0] * (len(tok_bounds) + 1)
+                for v in samples:
+                    placed = False
+                    for idx, b in enumerate(tok_bounds):
+                        if v <= b:
+                            t_counts[idx] += 1
+                            placed = True
+                            break
+                    if not placed:
+                        t_counts[-1] += 1
+                target_list.append(
+                    {
+                        "startTimeUnixNano": str(dp_start_ns),
+                        "timeUnixNano": str(dp_end_ns),
+                        "count": str(len(samples)),
+                        "sum": round(sum(samples), 2),
+                        "min": round(min(samples), 2),
+                        "max": round(max(samples), 2),
+                        "explicitBounds": tok_bounds,
+                        "bucketCounts": [str(c) for c in t_counts],
+                        "attributes": [
+                            str_attr("gen_ai.token.type", tok_type),
+                            str_attr("gen_ai.request.model", svc["model"]),
+                        ],
+                    }
+                )
+
+            queue_dps.append(
+                {
+                    "timeUnixNano": str(dp_end_ns),
+                    "asDouble": round(4.0 + 18.0 * local_inc + 3.5 * math.sin(phase * 2.1 + s_idx), 1),
+                }
+            )
+
         resource_metrics.append(
             {
                 "resource": resource,
@@ -695,47 +820,30 @@ def build_bucket(
                                 "unit": "ms",
                                 "histogram": {
                                     "aggregationTemporality": 1,
-                                    "dataPoints": [
-                                        {
-                                            "startTimeUnixNano": str(bucket_start_ns),
-                                            "timeUnixNano": point_ts,
-                                            "count": str(len(durations_ms)),
-                                            "sum": round(sum(durations_ms), 2),
-                                            "min": round(min(durations_ms), 2),
-                                            "max": round(max(durations_ms), 2),
-                                            "explicitBounds": bounds,
-                                            "bucketCounts": [str(c) for c in counts],
-                                            "attributes": [str_attr("http.route", svc["route"].split(" ", 1)[1])],
-                                        }
-                                    ],
+                                    "dataPoints": http_dps,
+                                },
+                            },
+                            {
+                                "name": "gen_ai.client.operation.duration",
+                                "unit": "ms",
+                                "histogram": {
+                                    "aggregationTemporality": 1,
+                                    "dataPoints": genai_dur_dps,
                                 },
                             },
                             {
                                 "name": "gen_ai.client.token.usage",
                                 "unit": "{token}",
-                                "sum": {
+                                "histogram": {
                                     "aggregationTemporality": 1,
-                                    "isMonotonic": True,
-                                    "dataPoints": [
-                                        {
-                                            "startTimeUnixNano": str(bucket_start_ns),
-                                            "timeUnixNano": point_ts,
-                                            "asInt": str(total_tokens),
-                                            "attributes": [str_attr("gen_ai.request.model", svc["model"])],
-                                        }
-                                    ],
+                                    "dataPoints": token_in_dps + token_out_dps,
                                 },
                             },
                             {
                                 "name": "wyrd.queue.depth",
                                 "unit": "1",
                                 "gauge": {
-                                    "dataPoints": [
-                                        {
-                                            "timeUnixNano": point_ts,
-                                            "asDouble": round(4.0 + 18.0 * incident + (bucket_idx + s_idx) % 7, 1),
-                                        }
-                                    ]
+                                    "dataPoints": queue_dps,
                                 },
                             },
                         ],
@@ -743,7 +851,7 @@ def build_bucket(
                 ],
             }
         )
-        metric_count += 3
+        metric_count += len(http_dps) + len(genai_dur_dps) + len(token_in_dps) + len(token_out_dps) + len(queue_dps)
 
     return (
         {"resourceSpans": resource_spans},
@@ -755,8 +863,213 @@ def build_bucket(
     )
 
 
+def uuidv7(ts_ms: int, seed: str) -> str:
+    """Build a deterministic RFC 9562 UUIDv7 from a millisecond timestamp and seed."""
+    digest = hashlib.sha256(f"{ts_ms}:{seed}".encode("utf-8")).digest()
+    ts_bytes = (ts_ms & ((1 << 48) - 1)).to_bytes(6, "big")
+    rand_a = ((0x70 << 8) | ((digest[0] & 0x0F) << 8) | digest[1]).to_bytes(2, "big")
+    rand_b_hi = bytes([(digest[2] & 0x3F) | 0x80]) + digest[3:10]
+    return str(uuid.UUID(bytes=ts_bytes + rand_a + rand_b_hi))
+
+
+def exchange_access_token(base_url: str, api_key: str) -> str:
+    body = urllib.parse.urlencode(
+        {
+            "client_id": "wyrd-cli",
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token": api_key,
+            "subject_token_type": "urn:wyrd:oauth:token-type:api_key",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/auth/token",
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return str(data["access_token"])
+
+
+def seed_rum(base_url: str, api_key: str, run_salt: str, sample_trace_ids: list[tuple[str, str]]) -> int:
+    """Register the `storefront` RUM app and seed realistic vitals, pages, requests, sessions, and JS errors."""
+    try:
+        token = exchange_access_token(base_url, api_key)
+    except Exception as exc:
+        print(f"Skipping Browser RUM seed (token exchange failed): {exc}", file=sys.stderr)
+        return 0
+
+    auth_headers = {
+        "Content-Type": "application/json",
+        "X-Wyrd-Access-Token": f"Bearer {token}",
+    }
+    app_req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/tenants/dev/rum/applications/storefront",
+        data=json.dumps({"service": "support-desk", "environments": ["production", "staging"]}).encode("utf-8"),
+        method="PUT",
+        headers=auth_headers,
+    )
+    try:
+        with urllib.request.urlopen(app_req, timeout=15) as resp:
+            _ = resp.read()
+    except urllib.error.HTTPError as err:
+        print(f"Skipping Browser RUM seed (PUT app failed {err.code}): {err.read().decode('utf-8', 'replace')}", file=sys.stderr)
+        return 0
+
+    routes = [
+        ("/checkout", 3420.0, 265.0, 0.165, "POST", "/api/checkout", 480.0),
+        ("/cart", 2950.0, 210.0, 0.112, "GET", "/api/cart", 310.0),
+        ("/products/:id", 2480.0, 182.0, 0.078, "GET", "/api/products/:id", 220.0),
+        ("/search", 2180.0, 148.0, 0.068, "POST", "/api/search", 260.0),
+        ("/orders/:id", 1980.0, 124.0, 0.049, "GET", "/api/orders/:id", 195.0),
+        ("/account", 1840.0, 118.0, 0.042, "GET", "/api/profile", 145.0),
+        ("/", 1420.0, 88.0, 0.021, "GET", "/api/featured", 110.0),
+    ]
+    now_ms = int(time.time() * 1000)
+    total_events = 0
+
+    for s_idx in range(18):
+        session_ms = now_ms - (18 - s_idx) * 180_000
+        session_id = uuidv7(session_ms, f"{run_salt}:sess:{s_idx}")
+        events: list[dict[str, Any]] = []
+        seq = 1
+        # Visit 2 routes per session so session timelines show realistic multi-view journeys.
+        for hop in range(2):
+            r_idx = (s_idx + hop * 2) % len(routes)
+            path, base_lcp, base_inp, base_cls, method, api_url, base_dur = routes[r_idx]
+            view_ms = session_ms + hop * 14_000
+            view_id = uuidv7(view_ms, f"{run_salt}:view:{s_idx}:{hop}")
+            jitter = 0.8 + ((s_idx * 17 + hop * 29) % 45) / 100.0
+            ts_iso = lambda ms: datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+            events.append(
+                {
+                    "event_id": uuidv7(view_ms, f"{run_salt}:ev:{s_idx}:{seq}"),
+                    "session_id": session_id,
+                    "view_id": view_id,
+                    "sequence": seq,
+                    "client_time": ts_iso(view_ms),
+                    "kind": "view",
+                    "view": {
+                        "name": path,
+                        "loading_type": "initial" if hop == 0 else "route_change",
+                        "vital_support": {"lcp": True, "inp": True, "cls": True},
+                    },
+                }
+            )
+            seq += 1
+
+            for vital_name, val, unit in (
+                ("LCP", round(base_lcp * jitter, 1), "ms"),
+                ("INP", round(base_inp * jitter, 1), "ms"),
+                ("CLS", round(base_cls * jitter, 3), "unitless"),
+            ):
+                v_ms = view_ms + seq * 120
+                events.append(
+                    {
+                        "event_id": uuidv7(v_ms, f"{run_salt}:ev:{s_idx}:{seq}"),
+                        "session_id": session_id,
+                        "view_id": view_id,
+                        "sequence": seq,
+                        "client_time": ts_iso(v_ms),
+                        "kind": "vital",
+                        "vital": {
+                            "name": vital_name,
+                            "value": val,
+                            "unit": unit,
+                            "metric_id": f"{vital_name.lower()}-{s_idx}-{hop}",
+                        },
+                    }
+                )
+                seq += 1
+
+            res_ms = view_ms + 900
+            linked = sample_trace_ids[(s_idx + hop) % len(sample_trace_ids)] if sample_trace_ids else None
+            failed_req = path == "/checkout" and s_idx % 4 == 0
+            resource_obj: dict[str, Any] = {
+                "initiator": "fetch",
+                "method": method,
+                "url": api_url,
+                "status_code": 502 if failed_req else 200,
+                "duration_ms": round(base_dur * jitter * (1.8 if failed_req else 1.0), 1),
+                "outcome": "error" if failed_req else "ok",
+            }
+            if linked is not None:
+                resource_obj["trace_id"] = linked[0]
+                resource_obj["span_id"] = linked[1]
+            events.append(
+                {
+                    "event_id": uuidv7(res_ms, f"{run_salt}:ev:{s_idx}:{seq}"),
+                    "session_id": session_id,
+                    "view_id": view_id,
+                    "sequence": seq,
+                    "client_time": ts_iso(res_ms),
+                    "kind": "resource",
+                    "resource": resource_obj,
+                }
+            )
+            seq += 1
+
+            if (path == "/checkout" and s_idx % 3 == 0) or (path == "/cart" and s_idx % 5 == 0):
+                err_ms = view_ms + 1400
+                is_type_err = path == "/checkout"
+                events.append(
+                    {
+                        "event_id": uuidv7(err_ms, f"{run_salt}:ev:{s_idx}:{seq}"),
+                        "session_id": session_id,
+                        "view_id": view_id,
+                        "sequence": seq,
+                        "client_time": ts_iso(err_ms),
+                        "kind": "error",
+                        "error": {
+                            "source": "error" if is_type_err else "unhandled_rejection",
+                            "type": "TypeError" if is_type_err else "CheckoutError",
+                            "message": (
+                                "Cannot read properties of undefined (reading 'formattedTotal')"
+                                if is_type_err
+                                else "Cart summary quote expired before confirmation"
+                            ),
+                            "stack": (
+                                "TypeError: Cannot read properties of undefined (reading 'formattedTotal')\n"
+                                "    at renderSummary (https://storefront.wyrd.local/assets/checkout.js:142:28)\n"
+                                "    at CheckoutTotals (https://storefront.wyrd.local/assets/checkout.js:88:12)"
+                                if is_type_err
+                                else "CheckoutError: Cart summary quote expired before confirmation\n"
+                                "    at submitCart (https://storefront.wyrd.local/assets/cart.js:61:15)"
+                            ),
+                        },
+                    }
+                )
+                seq += 1
+
+        batch = {
+            "batch_id": uuidv7(session_ms + 30_000, f"{run_salt}:batch:{s_idx}"),
+            "release": "1.1.0",
+            "environment": "production",
+            "sample_rate": 0.25,
+            "sdk": {"name": "@wyrd/rum-browser", "version": "0.4.2"},
+            "events": events,
+        }
+        batch_req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/v1/tenants/dev/rum/applications/storefront/batches",
+            data=json.dumps(batch, separators=(",", ":")).encode("utf-8"),
+            method="POST",
+            headers=auth_headers,
+        )
+        try:
+            with urllib.request.urlopen(batch_req, timeout=15) as resp:
+                _ = resp.read()
+                total_events += len(events)
+        except urllib.error.HTTPError as err:
+            print(f"RUM batch {s_idx} failed ({err.code}): {err.read().decode('utf-8', 'replace')}", file=sys.stderr)
+            break
+
+    return total_events
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Seed multi-hour OTLP traces, logs, and metrics into dev:full.")
+    parser = argparse.ArgumentParser(description="Seed multi-hour OTLP traces, logs, metrics, and RUM into dev:full.")
     parser.add_argument("--hours", type=float, default=6.0, help="Lookback window in hours (default: 6)")
     parser.add_argument("--buckets", type=int, default=36, help="Number of time buckets across the window (default: 36)")
     parser.add_argument(
@@ -776,12 +1089,18 @@ def main() -> int:
     total_spans = 0
     total_logs = 0
     total_metrics = 0
+    sample_trace_ids: list[tuple[str, str]] = []
 
     for i in range(args.buckets):
         bucket_start = start_window_ns + i * step_ns
         traces_payload, logs_payload, metrics_payload, s, l, m = build_bucket(
             i, args.buckets, bucket_start, step_ns, run_salt
         )
+        for rs in traces_payload.get("resourceSpans", []):
+            for ss in rs.get("scopeSpans", []):
+                for sp in ss.get("spans", []):
+                    if not sp.get("parentSpanId") and len(sample_trace_ids) < 24:
+                        sample_trace_ids.append((sp["traceId"], sp["spanId"]))
         post_otlp(args.server, "/v1/traces", api_key, traces_payload)
         post_otlp(args.server, "/v1/logs", api_key, logs_payload)
         post_otlp(args.server, "/v1/metrics", api_key, metrics_payload)
@@ -789,9 +1108,10 @@ def main() -> int:
         total_logs += l
         total_metrics += m
 
+    total_rum = seed_rum(args.server, api_key, run_salt, sample_trace_ids)
     print(
         f"Seeded {args.buckets} buckets over {args.hours:g}h into {args.server}: "
-        f"{total_spans} spans, {total_logs} logs, {total_metrics} metric points."
+        f"{total_spans} spans, {total_logs} logs, {total_metrics} metric points, {total_rum} RUM events."
     )
     return 0
 

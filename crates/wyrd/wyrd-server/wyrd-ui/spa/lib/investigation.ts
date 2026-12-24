@@ -424,7 +424,7 @@ export const METRIC_AGGREGATIONS = [
   'p99',
 ] as const satisfies readonly ObserveMetricAggregation[];
 
-export const RUM_TABS = ['sessions', 'errors', 'performance'] as const satisfies readonly RumExplorerTab[];
+export const RUM_TABS = ['performance', 'sessions', 'errors'] as const satisfies readonly RumExplorerTab[];
 
 /** Facet values are codes, so a linked name selects the same value as its code. */
 const STATUS_CODES = { UNSET: '0', OK: '1', ERROR: '2', '0': '0', '1': '1', '2': '2' };
@@ -467,6 +467,8 @@ export interface ObserveSearch
   log?: ObserveLogDetailRequest;
   rumApp?: string;
   rumTab?: RumExplorerTab;
+  /** Only sessions that viewed this page; short links cannot carry it. */
+  rumPage?: string;
   rumSession?: string;
   rumError?: string;
   rumErrorType?: string;
@@ -533,6 +535,7 @@ function rumSelection(raw: RawSearch) {
   const rum = {
     rumApp: text(raw, 'rumApp'),
     rumTab: oneOf(raw, 'rumTab', RUM_TABS),
+    rumPage: text(raw, 'rumPage'),
     rumSession: text(raw, 'rumSession'),
     rumError: rawText(raw, 'rumError'),
     rumErrorType: rawText(raw, 'rumErrorType'),
@@ -543,6 +546,7 @@ function rumSelection(raw: RawSearch) {
   if (rum.rumCursor !== undefined && rum.rumTab === 'performance') {
     refuse('rumCursor', 'continues only sessions or errors.');
   }
+  if (rum.rumPage !== undefined && rum.rumTab !== 'sessions') refuse('rumPage', 'needs `rumTab=sessions`.');
   if (rum.rumEventCursor !== undefined && rum.rumSession === undefined) {
     refuse('rumEventCursor', 'needs `rumSession`.');
   }

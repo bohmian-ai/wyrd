@@ -292,7 +292,7 @@ export function ReadState<T>({
   loading,
   children,
 }: {
-  readonly query: Pick<UseQueryResult<T, Error>, 'data' | 'error' | 'isFetching' | 'refetch'>;
+  readonly query: Pick<UseQueryResult<T, Error>, 'data' | 'error' | 'isFetching'> & { readonly refetch: () => unknown };
   readonly loading: string;
   readonly children: (data: T) => ReactNode;
 }) {

@@ -51,6 +51,8 @@ export interface PlotSeries {
   readonly label: string;
   readonly quantity: Quantity;
   readonly points: readonly PlotPoint[];
+  /** Position that picks the line's dash, so a line keeps it while others are hidden; by default its place in the plot. */
+  readonly dash?: number;
 }
 
 /** Series over `[from, to)`. `intervalMs` is the server's bucket width, or null when it is not known. */
@@ -61,6 +63,8 @@ export interface TimePlot {
   readonly series: readonly PlotSeries[];
   readonly mark: 'line' | 'bar';
   readonly stacked?: boolean;
+  /** Tints the area under each line. */
+  readonly area?: boolean;
 }
 
 /** One executed result, positional by column. */
@@ -461,7 +465,8 @@ function lineSeries(
       symbolSize: compact ? 3 : 5,
       connectNulls: false,
       itemStyle: { color },
-      lineStyle: { color, width: compact ? 1.5 : 2, type: compact ? 'solid' : DASHES[index % DASHES.length] },
+      lineStyle: { color, width: compact ? 1.5 : 2, type: compact ? 'solid' : DASHES[(series.dash ?? index) % DASHES.length] },
+      ...(plot.area && { areaStyle: { color, opacity: 0.08 } }),
       data: points.map(({ atMs, value }, at) => ({
         value: [xOf(atMs), value],
         ...(symbols && !alone[at] && { symbol: 'none' }),
@@ -746,13 +751,24 @@ export function MultiSeriesChart({ plot, onBrush, height = 132, ariaLabel, timeZ
 }
 
 /** One line per series, small enough for a table cell. Pointing at it reads the nearest sample. */
-export function Sparkline({ plot, ariaLabel }: { readonly plot: TimePlot; readonly ariaLabel: string }) {
+export function Sparkline({
+  plot,
+  ariaLabel,
+  colors = SERIES_COLORS,
+  className,
+}: {
+  readonly plot: TimePlot;
+  readonly ariaLabel: string;
+  /** Series colors as `var(--token)` references. */
+  readonly colors?: readonly string[];
+  readonly className?: string;
+}) {
   return (
-    <div className="inline-block w-[70px] align-middle">
+    <div className={cn('inline-block w-[70px] align-middle', className)}>
       {plot.series.length > 0 && (
         <TimeCanvas
           plot={plot}
-          colors={SERIES_COLORS}
+          colors={colors}
           height={24}
           ariaLabel={ariaLabel}
           timeZone={readTimeZoneMode()}

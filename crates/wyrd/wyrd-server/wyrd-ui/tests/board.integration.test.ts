@@ -1753,7 +1753,7 @@ test(
       await j.recorder.waitForSettled();
       expect(j.analytical()).toEqual([]);
 
-      await j.page.getByRole('link', { name: 'Back to Spans' }).click();
+      await j.page.getByRole('link', { name: 'Back to results' }).click();
       await expect.poll(() => j.location().pathname).toBe(originUrl.pathname);
       expect(Object.fromEntries(j.location().searchParams)).toMatchObject(Object.fromEntries(originUrl.searchParams));
 
@@ -1767,7 +1767,7 @@ test(
       await expect.poll(() => spans.count()).toBe(5);
       const inspector = j.page.locator('aside[aria-label="Span inspector"]');
       await waitVisible(inspector.getByText('child-d'));
-      await inspector.getByRole('button', { name: 'Correlated logs' }).click();
+      await inspector.getByRole('button', { name: 'Logs', exact: true }).click();
       const logs = inspector.locator('button[aria-pressed]', { hasText: service });
       const logNames = async () => (await logs.allTextContents()).map((text) => /(own-\d|sibling|foreign)/.exec(text)?.[1]).toSorted();
       await expect.poll(logNames).toEqual(['own-1', 'own-2']);
@@ -1851,7 +1851,7 @@ test(
       await waitVisible(j.page.getByText(/10000 spans loaded \(more available\)/));
       await fault.stop();
       await button(j, 'Retry load more').click();
-      await waitVisible(j.page.getByText(/10001 spans loaded ·/), 30_000);
+      await waitVisible(j.page.getByText(/10,001 spans/), 30_000);
       await list.evaluate((element) => {
         element.scrollTop = element.scrollHeight;
       });

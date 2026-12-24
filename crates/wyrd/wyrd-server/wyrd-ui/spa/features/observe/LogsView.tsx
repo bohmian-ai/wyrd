@@ -6,15 +6,7 @@
  * a record is one read; wrapping, docking, column choices and inspector tabs
  * read nothing.
  */
-import {
-  useEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
-  type ReactNode,
-} from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -39,23 +31,23 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { TimelineChart } from '@spa/components/Charts';
+import { DockSplitter } from '@spa/components/DockSplitter';
 import { HoldRegion, ReadState } from '@spa/components/FacetRail';
 import { useDock, type Dock } from '@spa/components/dock';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
+import { JsonFields } from '@spa/components/ui/JsonFields';
 import {
   Button,
   Checkbox,
   Dropdown,
   EmptyState,
   FOCUS,
-  KeyValueList,
   TableHead,
   TableRow,
   Tabs,
   cn,
 } from '@spa/components/ui/core';
 import type {
-  JsonValue,
   ObserveLogDetailRequest,
   ObserveLogRow,
   ObserveLogTimelineBucket,
@@ -339,26 +331,6 @@ export function LogsView(props: LogsPanelProps) {
     if (selectedId) work.current?.querySelector('tr[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
   }, [selectedId, dock, loaded]);
 
-  function resize(share: number) {
-    setShares((now) => ({ ...now, [dock]: Math.max(28, Math.min(68, share)) }));
-  }
-
-  function resizeByPointer(event: ReactPointerEvent) {
-    const box = work.current?.getBoundingClientRect();
-    if (!box || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-    resize(
-      100 *
-        (dock === 'right' ? (box.right - event.clientX) / box.width : (box.bottom - event.clientY) / box.height),
-    );
-  }
-
-  function resizeByKey(event: ReactKeyboardEvent) {
-    const step = { ArrowLeft: 3, ArrowUp: 3, ArrowRight: -3, ArrowDown: -3 }[event.key];
-    if (step === undefined) return;
-    event.preventDefault();
-    resize(shares[dock] + step);
-  }
-
   function toggleColumn(column: LogColumn) {
     const next = LOG_COLUMNS.filter((each) => (each === column ? !columns.includes(each) : columns.includes(each)));
     show({ cols: next.length === LOG_COLUMNS.length ? undefined : next });
@@ -483,23 +455,15 @@ export function LogsView(props: LogsPanelProps) {
 
         {log && (
           <>
-            <div
-              role="separator"
-              tabIndex={0}
-              aria-label="Resize log record"
-              aria-orientation={dock === 'right' ? 'vertical' : 'horizontal'}
-              aria-valuemin={28}
-              aria-valuemax={68}
-              aria-valuenow={Math.round(shares[dock])}
-              onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)}
-              onPointerMove={resizeByPointer}
-              onKeyDown={resizeByKey}
-              className={cn(
-                'relative z-[2] shrink-0 touch-none bg-[var(--border)] select-none after:absolute hover:bg-[var(--declare)] focus-visible:bg-[var(--declare)] focus-visible:outline-none max-[900px]:hidden',
-                dock === 'right'
-                  ? 'w-px cursor-col-resize after:-inset-x-1 after:inset-y-0'
-                  : 'h-px cursor-row-resize after:inset-x-0 after:-inset-y-1',
-              )}
+            <DockSplitter
+              dock={dock}
+              label="Resize log record"
+              work={work}
+              share={shares[dock]}
+              min={28}
+              max={68}
+              onResize={(share) => setShares((now) => ({ ...now, [dock]: share }))}
+              className="max-[900px]:hidden"
             />
             <LogInspector
               tenant={tenant}
@@ -872,7 +836,7 @@ function LogInspector({
                 tab === 'raw' ? (
                   <CodeBlock code={JSON.stringify(record, null, 2)} language="json" copyable />
                 ) : (
-                  <Fields
+                  <JsonFields
                     value={tab === 'attributes' ? record.attributes : record.resource_attributes}
                     empty={tab === 'attributes' ? 'No attributes recorded.' : 'No resource attributes recorded.'}
                   />
@@ -918,24 +882,5 @@ function LogInspector({
         </div>
       </div>
     </aside>
-  );
-}
-
-/** A JSON object as one row per key; any other shape is shown as recorded. */
-function Fields({ value, empty }: { readonly value: JsonValue | undefined; readonly empty: string }) {
-  if (value === undefined || value === null) return <p className="m-0 text-[13px] text-[var(--muted)]">{empty}</p>;
-  if (typeof value !== 'object' || Array.isArray(value)) {
-    return <CodeBlock code={JSON.stringify(value, null, 2)} language="json" copyable />;
-  }
-  const entries = Object.entries(value);
-  if (entries.length === 0) return <p className="m-0 text-[13px] text-[var(--muted)]">{empty}</p>;
-  return (
-    <KeyValueList
-      items={entries.map(([key, field]) => ({
-        label: <span className="[overflow-wrap:anywhere]">{key}</span>,
-        value: typeof field === 'string' ? field || '""' : JSON.stringify(field),
-      }))}
-      className="gap-y-[9px] font-mono text-[12px] leading-[1.5] [&>div]:grid-cols-[minmax(96px,42%)_minmax(0,1fr)]"
-    />
   );
 }

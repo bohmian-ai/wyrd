@@ -159,7 +159,6 @@ function sectionAt(product: RailProduct | undefined, path: string, tab: unknown)
 function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
   if (!product) return 'Shared link';
   if (under(path, '/verify/executions')) return 'Execution';
-  if (under(path, '/observe/traces')) return 'Trace';
   if (under(path, '/dashboards')) return 'Dashboard';
   return section?.crumb ?? section?.label;
 }
@@ -225,6 +224,7 @@ export function WorkspaceShell({
   const onHome = product?.id === 'home';
   const section = sectionAt(product, path, (search as { tab?: unknown }).tab);
   const crumb = pageCrumb(product, section, path);
+  const traceId = under(path, '/observe/traces') ? path.split('/')[3] : undefined;
 
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, () => true);
   const [dark, setDark] = useState(isDarkTheme);
@@ -572,12 +572,33 @@ export function WorkspaceShell({
               </Button>
               <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
                 <ol className="m-0 flex list-none items-center gap-[7px] p-0 text-[14px]">
-                  <li className="min-w-0 truncate text-[var(--muted)]">{product && !onHome ? product.label : tenantName}</li>
-                  {crumb && (
-                    <li className="flex shrink-0 items-center gap-[7px] font-semibold" aria-current="page">
-                      <ChevronRight size={16} aria-hidden="true" className="text-[var(--muted)]" />
-                      {crumb}
-                    </li>
+                  <li className={cn('min-w-0 truncate', !traceId && 'text-[var(--muted)]')}>{product && !onHome ? product.label : tenantName}</li>
+                  {traceId ? (
+                    <>
+                      <li className="flex shrink-0 items-center gap-[7px]">
+                        <ChevronRight size={16} aria-hidden="true" className="text-[var(--muted)]" />
+                        <Link
+                          to={`${base}/observe`}
+                          search={{ tab: 'traces' } as never}
+                          className={cn('rounded-sm text-[var(--text)] no-underline hover:text-[var(--declare)]', FOCUS)}
+                        >
+                          {crumb}
+                        </Link>
+                      </li>
+                      <li className="flex min-w-0 items-center gap-[7px]" aria-current="page">
+                        <ChevronRight size={16} aria-hidden="true" className="shrink-0 text-[var(--muted)]" />
+                        <code title={traceId} className="truncate text-[13px] font-normal">
+                          {traceId.slice(0, 12)}…
+                        </code>
+                      </li>
+                    </>
+                  ) : (
+                    crumb && (
+                      <li className="flex shrink-0 items-center gap-[7px] font-semibold" aria-current="page">
+                        <ChevronRight size={16} aria-hidden="true" className="text-[var(--muted)]" />
+                        {crumb}
+                      </li>
+                    )
                   )}
                 </ol>
               </nav>

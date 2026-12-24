@@ -180,40 +180,252 @@ def build_bucket(
             llm_start_ns = start_ns + db_dur_ns + 4_000_000
             llm_dur_ns = max(10_000_000, int(dur_ns * 0.64))
 
-            spans.append(
-                {
+            # Build rich multi-service nested traces for support-desk (GenAI + agent + tool)
+            # and checkout (OTel retry + timeout exception) so Trace detail exercises every approved state.
+            if svc["name"] == "support-desk" and op % 4 == 0:
+                agent_span = hex_id(f"{run_salt}:ag:{bucket_idx}:{s_idx}:{op}", 16)
+                tool_span = hex_id(f"{run_salt}:tl:{bucket_idx}:{s_idx}:{op}", 16)
+                policy_span = hex_id(f"{run_salt}:pl:{bucket_idx}:{s_idx}:{op}", 16)
+                gw_span = hex_id(f"{run_salt}:gw:{bucket_idx}:{s_idx}:{op}", 16)
+
+                sys_prompt = "Use the current return policy. Ask a supervisor before approving exceptions."
+                user_msg = f"My order #{88000 + op} arrived 45 days ago and the zipper broke. Can I still get a refund?"
+                asst_msg = (
+                    f"I am sorry about the zipper. I have gone ahead and approved a full refund for order #{88000 + op}."
+                    if not failed
+                    else "Upstream provider timed out before generating a response."
+                )
+
+                spans.append(
+                    {
+                        "traceId": trace_id,
+                        "spanId": root_span,
+                        "name": "POST /support",
+                        "kind": 2,  # SERVER
+                        "startTimeUnixNano": str(start_ns),
+                        "endTimeUnixNano": str(start_ns + dur_ns),
+                        "attributes": [
+                            str_attr("http.request.method", "POST"),
+                            str_attr("http.route", "/support"),
+                            int_attr("http.response.status_code", 502 if failed else 200),
+                        ],
+                        "status": {"code": 2, "message": "upstream provider timeout"} if failed else {"code": 1},
+                    }
+                )
+                spans.append(
+                    {
+                        "traceId": trace_id,
+                        "spanId": db_span,
+                        "parentSpanId": root_span,
+                        "name": "SELECT orders",
+                        "kind": 3,  # CLIENT
+                        "startTimeUnixNano": str(start_ns + 4_000_000),
+                        "endTimeUnixNano": str(start_ns + 4_000_000 + db_dur_ns // 2),
+                        "attributes": [
+                            str_attr("db.system", "postgresql"),
+                            str_attr("db.system.name", "postgresql"),
+                            str_attr("db.namespace", "orders"),
+                            str_attr("db.operation.name", "SELECT"),
+                        ],
+                        "status": {"code": 0},
+                    }
+                )
+                agent_start = start_ns + db_dur_ns // 2 + 8_000_000
+                agent_end = start_ns + dur_ns - 6_000_000
+                tool_start = agent_start + 5_000_000
+                tool_end = tool_start + max(12_000_000, int(dur_ns * 0.12))
+                gw_start = tool_end + 4_000_000
+                gw_end = max(gw_start + 15_000_000, agent_end - 4_000_000)
+                chat_start = gw_start + 5_000_000
+                chat_end = max(chat_start + 10_000_000, gw_end - 3_000_000)
+
+                resource_spans.append(
+                    {
+                        "resource": {
+                            "attributes": [
+                                str_attr("service.name", "support-agent"),
+                                str_attr("service.version", "1.4.0"),
+                                str_attr("deployment.environment", svc["env"]),
+                            ]
+                        },
+                        "scopeSpans": [
+                            {
+                                "scope": {"name": "wyrd.seed"},
+                                "spans": [
+                                    {
+                                        "traceId": trace_id,
+                                        "spanId": agent_span,
+                                        "parentSpanId": root_span,
+                                        "name": "invoke_agent support",
+                                        "kind": 1,  # INTERNAL
+                                        "startTimeUnixNano": str(agent_start),
+                                        "endTimeUnixNano": str(agent_end),
+                                        "attributes": [
+                                            str_attr("gen_ai.operation.name", "invoke_agent"),
+                                            str_attr("gen_ai.agent.name", "support"),
+                                        ],
+                                        "status": {"code": 0},
+                                    },
+                                    {
+                                        "traceId": trace_id,
+                                        "spanId": tool_span,
+                                        "parentSpanId": agent_span,
+                                        "name": "execute_tool policy",
+                                        "kind": 1,  # INTERNAL
+                                        "startTimeUnixNano": str(tool_start),
+                                        "endTimeUnixNano": str(tool_end),
+                                        "attributes": [
+                                            str_attr("gen_ai.operation.name", "execute_tool"),
+                                            str_attr("gen_ai.tool.name", "policy"),
+                                            str_attr("gen_ai.tool.call.id", f"call_{op:04d}"),
+                                        ],
+                                        "status": {"code": 0},
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                )
+                resource_spans.append(
+                    {
+                        "resource": {
+                            "attributes": [
+                                str_attr("service.name", "policy-api"),
+                                str_attr("service.version", "2.1.0"),
+                                str_attr("deployment.environment", svc["env"]),
+                            ]
+                        },
+                        "scopeSpans": [
+                            {
+                                "scope": {"name": "wyrd.seed"},
+                                "spans": [
+                                    {
+                                        "traceId": trace_id,
+                                        "spanId": policy_span,
+                                        "parentSpanId": tool_span,
+                                        "name": "GET /policy",
+                                        "kind": 2,  # SERVER
+                                        "startTimeUnixNano": str(tool_start + 2_000_000),
+                                        "endTimeUnixNano": str(max(tool_start + 6_000_000, tool_end - 2_000_000)),
+                                        "attributes": [
+                                            str_attr("http.request.method", "GET"),
+                                            str_attr("http.route", "/policy"),
+                                            int_attr("http.response.status_code", 200),
+                                        ],
+                                        "status": {"code": 0},
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                )
+                chat_span_obj: dict[str, Any] = {
                     "traceId": trace_id,
-                    "spanId": root_span,
-                    "name": svc["route"],
-                    "kind": 2,  # SERVER
-                    "startTimeUnixNano": str(start_ns),
-                    "endTimeUnixNano": str(start_ns + dur_ns),
-                    "attributes": [
-                        str_attr("http.request.method", "POST"),
-                        str_attr("http.route", svc["route"].split(" ", 1)[1]),
-                        int_attr("http.response.status_code", 502 if failed else 200),
-                    ],
-                    "status": {"code": 2, "message": "upstream provider timeout"} if failed else {"code": 1},
-                }
-            )
-            spans.append(
-                {
-                    "traceId": trace_id,
-                    "spanId": db_span,
-                    "parentSpanId": root_span,
-                    "name": "vector.search",
+                    "spanId": llm_span,
+                    "parentSpanId": gw_span,
+                    "name": f"chat {svc['model']}",
                     "kind": 3,  # CLIENT
-                    "startTimeUnixNano": str(start_ns + 2_000_000),
-                    "endTimeUnixNano": str(start_ns + 2_000_000 + db_dur_ns),
+                    "startTimeUnixNano": str(chat_start),
+                    "endTimeUnixNano": str(chat_end),
                     "attributes": [
-                        str_attr("db.system", "bifrost"),
-                        int_attr("retrieval.matches", 4 + (op % 6)),
+                        str_attr("gen_ai.operation.name", "chat"),
+                        str_attr("gen_ai.provider.name", "openai"),
+                        str_attr("gen_ai.system", "openai"),
+                        str_attr("gen_ai.request.model", svc["model"]),
+                        str_attr("gen_ai.response.model", f"{svc['model']}-2025-04-14"),
+                        int_attr("gen_ai.usage.input_tokens", in_tok),
+                        int_attr("gen_ai.usage.output_tokens", out_tok),
+                        str_attr(
+                            "gen_ai.system_instructions",
+                            json.dumps([{"type": "text", "content": sys_prompt}]),
+                        ),
+                        str_attr(
+                            "gen_ai.input.messages",
+                            json.dumps([{"role": "user", "parts": [{"type": "text", "content": user_msg}]}]),
+                        ),
+                        str_attr(
+                            "gen_ai.output.messages",
+                            json.dumps([{"role": "assistant", "parts": [{"type": "text", "content": asst_msg}]}]),
+                        ),
                     ],
-                    "status": {"code": 1},
+                    "status": {"code": 2, "message": "provider deadline exceeded"} if failed else {"code": 1},
                 }
-            )
-            spans.append(
-                {
+                if failed:
+                    chat_span_obj["events"] = [
+                        {
+                            "timeUnixNano": str(chat_end - 1_000_000),
+                            "name": "exception",
+                            "attributes": [
+                                str_attr("exception.type", "TimeoutError"),
+                                str_attr("exception.message", "No response from api.openai.com within deadline."),
+                            ],
+                        }
+                    ]
+                resource_spans.append(
+                    {
+                        "resource": {
+                            "attributes": [
+                                str_attr("service.name", "wyrd-gateway"),
+                                str_attr("service.version", "1.9.0"),
+                                str_attr("deployment.environment", svc["env"]),
+                            ]
+                        },
+                        "scopeSpans": [
+                            {
+                                "scope": {"name": "wyrd.seed"},
+                                "spans": [
+                                    {
+                                        "traceId": trace_id,
+                                        "spanId": gw_span,
+                                        "parentSpanId": agent_span,
+                                        "name": "gateway.invoke",
+                                        "kind": 1,  # INTERNAL
+                                        "startTimeUnixNano": str(gw_start),
+                                        "endTimeUnixNano": str(gw_end),
+                                        "attributes": [str_attr("server.address", "api.openai.com")],
+                                        "status": {"code": 0},
+                                    },
+                                    chat_span_obj,
+                                ],
+                            }
+                        ],
+                    }
+                )
+                span_count += 7
+            else:
+                spans.append(
+                    {
+                        "traceId": trace_id,
+                        "spanId": root_span,
+                        "name": svc["route"],
+                        "kind": 2,  # SERVER
+                        "startTimeUnixNano": str(start_ns),
+                        "endTimeUnixNano": str(start_ns + dur_ns),
+                        "attributes": [
+                            str_attr("http.request.method", "POST"),
+                            str_attr("http.route", svc["route"].split(" ", 1)[1]),
+                            int_attr("http.response.status_code", 502 if failed else 200),
+                        ],
+                        "status": {"code": 2, "message": "upstream provider timeout"} if failed else {"code": 1},
+                    }
+                )
+                spans.append(
+                    {
+                        "traceId": trace_id,
+                        "spanId": db_span,
+                        "parentSpanId": root_span,
+                        "name": "vector.search",
+                        "kind": 3,  # CLIENT
+                        "startTimeUnixNano": str(start_ns + 2_000_000),
+                        "endTimeUnixNano": str(start_ns + 2_000_000 + db_dur_ns),
+                        "attributes": [
+                            str_attr("db.system", "bifrost"),
+                            int_attr("retrieval.matches", 4 + (op % 6)),
+                        ],
+                        "status": {"code": 1},
+                    }
+                )
+                llm_span_obj: dict[str, Any] = {
                     "traceId": trace_id,
                     "spanId": llm_span,
                     "parentSpanId": root_span,
@@ -223,6 +435,7 @@ def build_bucket(
                     "endTimeUnixNano": str(min(start_ns + dur_ns - 2_000_000, llm_start_ns + llm_dur_ns)),
                     "attributes": [
                         str_attr("gen_ai.operation.name", "chat"),
+                        str_attr("gen_ai.provider.name", "openai"),
                         str_attr("gen_ai.system", "openai"),
                         str_attr("gen_ai.request.model", svc["model"]),
                         str_attr("gen_ai.response.model", svc["model"]),
@@ -231,8 +444,19 @@ def build_bucket(
                     ],
                     "status": {"code": 2, "message": "provider deadline exceeded"} if failed else {"code": 1},
                 }
-            )
-            span_count += 3
+                if failed:
+                    llm_span_obj["events"] = [
+                        {
+                            "timeUnixNano": str(min(start_ns + dur_ns - 3_000_000, llm_start_ns + llm_dur_ns)),
+                            "name": "exception",
+                            "attributes": [
+                                str_attr("exception.type", "TimeoutError"),
+                                str_attr("exception.message", f"No response from {svc['name']}.internal within {dur_ms:.0f} ms."),
+                            ],
+                        }
+                    ]
+                spans.append(llm_span_obj)
+                span_count += 3
 
             if failed or op % 2 == 0:
                 order_id = str(88000 + ((bucket_idx * 97 + s_idx * 31 + op * 7) % 900))

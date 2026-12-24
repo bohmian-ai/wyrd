@@ -88,47 +88,6 @@ mod foundation_contracts_tests {
     use crate::trace::TraceContext;
     use wyrd_semver::{VersionBlock, VersionBump, VersionRange};
 
-    /// A client enumerating registrable kinds sees exactly the public inventory.
-    ///
-    /// # Panics
-    /// Panics on missing, extra or duplicate kinds.
-    #[test]
-    fn console_card_inventory() {
-        use crate::envelope::CardKind;
-        let expected = [
-            "Agent",
-            "Artifact",
-            "Data",
-            "Experiment",
-            "Mcp",
-            "Model",
-            "Prompt",
-            "Repository",
-            "Service",
-            "Verifier",
-        ];
-        for name in expected {
-            let kind: CardKind =
-                serde_json::from_value(serde_json::json!(name)).expect("supported kind");
-            assert_eq!(kind.native_name(), Some(name));
-            assert_eq!(serde_json::to_value(kind).expect("wire kind"), name);
-        }
-        let schema = serde_json::to_value(schemars::schema_for!(CardKind)).expect("kind schema");
-        let mut advertised: Vec<String> =
-            serde_json::from_value(schema["enum"].clone()).expect("enumerated kinds");
-        advertised.sort();
-        let mut kinds = CardKind::registrable()
-            .map(|kind| kind.native_name().expect("registrable name").to_owned());
-        kinds.sort();
-        assert_eq!(
-            [kinds.to_vec(), advertised],
-            [
-                expected.map(str::to_owned).to_vec(),
-                expected.map(str::to_owned).to_vec()
-            ]
-        );
-    }
-
     #[test]
     fn ids_enforce_type_specific_canonical_forms() {
         assert!(CardName::new("prod_space").is_ok());

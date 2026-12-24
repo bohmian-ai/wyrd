@@ -29,8 +29,8 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use skald_agent::{
-    CompactionMethod, Journal, JournalError, JournalEvent, Role, SessionId, SessionMemory,
-    SessionTurn, WyrdGatewayCall, WyrdGatewayCaller,
+    CompactionMethod, Journal, JournalEvent, Role, SessionId, SessionMemory, SessionTurn,
+    WyrdGatewayCall, WyrdGatewayCaller,
 };
 use skald_prompt::{
     OpenAiChatOptions, OpenAiResponsesOptions, Prompt, openai_chat, openai_responses,
@@ -98,7 +98,10 @@ use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
 use crate::pg_hosted_artifacts::user as caller_with;
+use recording_journal::RecordingJournal;
 use wyrd_testing::server_journeys::{roomy, worker, workspaces};
+
+mod recording_journal;
 
 /// How long a Bifrost read may take to reflect an acknowledged Experiment Run.
 const VISIBLE: Duration = Duration::from_secs(60);
@@ -273,35 +276,6 @@ async fn wait_visible(experiments: &Experiments, run_id: &RunId) -> RunRecord {
             "run {run_id} did not become visible within {VISIBLE:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// In-memory [`Journal`] capturing shared Skald Agent events.
-#[derive(Default)]
-struct RecordingJournal {
-    /// Captured journal events in append order.
-    events: Mutex<Vec<JournalEvent>>,
-}
-
-impl RecordingJournal {
-    /// Return a cloned snapshot of all recorded journal events.
-    ///
-    /// # Panics
-    /// Panics if the mutex is poisoned.
-    fn snapshot(&self) -> Vec<JournalEvent> {
-        self.events.lock().expect("unpoisoned").clone()
-    }
-}
-
-#[async_trait]
-impl Journal for RecordingJournal {
-    /// Append `event` to the in-memory log.
-    ///
-    /// # Errors
-    /// Never fails.
-    async fn append(&self, event: JournalEvent) -> Result<(), JournalError> {
-        self.events.lock().expect("unpoisoned").push(event);
-        Ok(())
     }
 }
 
@@ -2342,7 +2316,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     );
     let auth_run_state = recover_run_state(
         &server,
-        auth_state_row,
+        auth_state_row.clone(),
         CancellationToken::new(),
         &query_caller,
     )
@@ -2355,10 +2329,6 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     let journal = Arc::new(RecordingJournal::default());
     let deployment = ProviderDeploymentName::new("auth-dep").expect("deployment");
 
-    let spans_denied = Arc::new(AtomicUsize::new(0));
-    let logs_succeeded = Arc::new(AtomicUsize::new(0));
-    let spans_denied_cb = Arc::clone(&spans_denied);
-    let logs_succeeded_cb = Arc::clone(&logs_succeeded);
     let mut auth_step = 0_usize;
 
     let auth_gateway = Arc::new(DynamicGateway::new(
@@ -2393,22 +2363,6 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                     ),
                 ]))
             } else {
-                for (call_id, val) in extract_tool_outputs(req) {
-                    let rendered = val.to_string();
-                    if call_id == "c_logs"
-                        && !rendered.contains("DENIED")
-                        && !rendered.contains("error")
-                    {
-                        logs_succeeded_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                    if call_id == "c_spans"
-                        && (rendered.contains("DENIED")
-                            || rendered.contains("denied")
-                            || rendered.contains("error"))
-                    {
-                        spans_denied_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
                 Ok(chat_text("authority-preserved", 90, 10))
             }
         },
@@ -2453,9 +2407,9 @@ async fn hosted_authority_grant_and_external_source_revocation() {
             tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec {
                 max_iterations: Some(6),
-                max_context_tokens: Some(1_800),
+                max_context_tokens: Some(2_000),
                 context_overflow: Some(ContextOverflow::Compact),
-                compact_at_percent: Some(75),
+                compact_at_percent: Some(73),
                 ..AgentRunConfigSpec::default()
             },
             verified_by: Vec::new(),
@@ -2480,14 +2434,23 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect("accepted run completes with captured authority");
     assert_eq!(run1.output, json!("authority-preserved"));
-    assert!(
-        logs_succeeded.load(Ordering::SeqCst) >= 1,
+    let spans_forbidden = Err("WYRD_VALA_403_QUERY_FORBIDDEN".to_owned());
+    assert_eq!(
+        journal.outcome("c_logs"),
+        Ok(()),
         "logs.records must succeed under accepted authority"
     );
-    assert!(
-        spans_denied.load(Ordering::SeqCst) >= 1,
+    assert_eq!(
+        journal.outcome("c_spans"),
+        spans_forbidden,
         "traces.spans must remain denied under accepted authority"
     );
+    let auth_session_id =
+        SessionId::new(format!("{auth_scope}:step:{}:-:-", auth_step_id.as_str()));
+    auth_run_state
+        .persisted()
+        .await
+        .expect("accepted run's checkpoint persists to Bifrost");
 
     // Revoke the role in Postgres mid-flight and wait for live authority propagation.
     server
@@ -2504,15 +2467,36 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         "revoked role must disappear from live principal resolution"
     );
 
-    // In-flight recovered attempt under the SAME accepted authority still keeps
-    // its accepted scope (logs.records allowed, traces.spans still denied).
-    let in_flight_logs_ok = Arc::new(AtomicUsize::new(0));
-    let in_flight_spans_denied = Arc::new(AtomicUsize::new(0));
-    let in_flight_logs_cb = Arc::clone(&in_flight_logs_ok);
-    let in_flight_spans_cb = Arc::clone(&in_flight_spans_denied);
+    // In-flight attempt, recovered from durable state alone, under the SAME accepted
+    // authority still keeps its accepted scope (logs.records allowed, traces.spans
+    // still denied).
+    let recovered_auth_session = Arc::new(HostedSessionStore::for_run_state(
+        recover_run_state(
+            &server,
+            auth_state_row,
+            CancellationToken::new(),
+            &query_caller,
+        )
+        .await,
+    ));
+    assert!(
+        recovered_auth_session
+            .recent(&auth_session_id, 50)
+            .await
+            .expect("recovered session reads")
+            .iter()
+            .any(|turn| turn.compaction.is_some()),
+        "the accepted run's compaction checkpoint must be recovered from durable storage"
+    );
+    let recovery_journal = Arc::new(RecordingJournal::default());
     let mut recover_step = 0_usize;
     let recover_gateway = Arc::new(DynamicGateway::new(
         move |req: &ProviderRequest| {
+            if let ProviderRequest::OpenAiChatCompletion(chat) = req
+                && chat.tools.as_ref().is_none_or(Vec::is_empty)
+            {
+                return Ok(chat_text("Summary: accepted scope re-read.", 300, 20));
+            }
             recover_step += 1;
             if recover_step == 1 {
                 Ok(chat_tool_calls(&[
@@ -2534,22 +2518,6 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                     ),
                 ]))
             } else {
-                for (call_id, val) in extract_tool_outputs(req) {
-                    let rendered = val.to_string();
-                    if call_id == "c_logs_r"
-                        && !rendered.contains("DENIED")
-                        && !rendered.contains("error")
-                    {
-                        in_flight_logs_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                    if call_id == "c_spans_r"
-                        && (rendered.contains("DENIED")
-                            || rendered.contains("denied")
-                            || rendered.contains("error"))
-                    {
-                        in_flight_spans_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
                 Ok(chat_text("in-flight-authority-stable", 90, 10))
             }
         },
@@ -2562,8 +2530,9 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     )
     .with_toolset(build_hosted_tools(&server, accepted_caller).await)
     .with_wyrd_gateway(Arc::clone(&recover_gateway) as Arc<dyn WyrdGatewayCaller>)
+    .with_journal(Arc::clone(&recovery_journal) as Arc<dyn Journal>)
     .with_session(
-        Arc::clone(&auth_session) as Arc<dyn SessionMemory>,
+        Arc::clone(&recovered_auth_session) as Arc<dyn SessionMemory>,
         auth_scope.clone(),
     );
     let in_flight_out = recovered_in_flight
@@ -2582,22 +2551,22 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .await
         .expect("in-flight recovered attempt continues under accepted authority");
     assert_eq!(in_flight_out.output, json!("in-flight-authority-stable"));
-    assert!(
-        in_flight_logs_ok.load(Ordering::SeqCst) >= 1,
+    assert_eq!(
+        recovery_journal.outcome("c_logs_r"),
+        Ok(()),
         "in-flight accepted authority must keep reading logs.records after mid-run revocation"
     );
-    assert!(
-        in_flight_spans_denied.load(Ordering::SeqCst) >= 1,
+    assert_eq!(
+        recovery_journal.outcome("c_spans_r"),
+        spans_forbidden,
         "in-flight accepted authority must never widen to traces.spans after recovery"
     );
 
     // Ensure no credentials or KMS material appear in any journal event or persisted session turn.
-    let journal_json = serde_json::to_string(&journal.snapshot()).expect("journal serializes");
-    let persisted_auth_turns = auth_session
-        .recent(
-            &SessionId::new(format!("{auth_scope}:step:{}:-:-", auth_step_id.as_str())),
-            50,
-        )
+    let journal_json = serde_json::to_string(&[journal.snapshot(), recovery_journal.snapshot()])
+        .expect("journals serialize");
+    let persisted_auth_turns = recovered_auth_session
+        .recent(&auth_session_id, 50)
         .await
         .expect("persisted auth session reads");
     let session_json = serde_json::to_string(&persisted_auth_turns).expect("session serializes");
@@ -2630,11 +2599,8 @@ async fn hosted_authority_grant_and_external_source_revocation() {
                 )]))
             } else {
                 for (call_id, val) in extract_tool_outputs(req) {
-                    let rendered = val.to_string();
                     if call_id == "c_logs_revoked"
-                        && (rendered.contains("DENIED")
-                            || rendered.contains("denied")
-                            || rendered.contains("error"))
+                        && val["code"] == "WYRD_PERMISSION_403_DENIED_RBAC"
                     {
                         subsequent_denied_cb.fetch_add(1, Ordering::SeqCst);
                     }
@@ -2867,9 +2833,9 @@ async fn hosted_authority_grant_and_external_source_revocation() {
             }],
             run_config: AgentRunConfigSpec {
                 max_iterations: Some(8),
-                max_context_tokens: Some(2_400),
+                max_context_tokens: Some(2_600),
                 context_overflow: Some(ContextOverflow::Compact),
-                compact_at_percent: Some(68),
+                compact_at_percent: Some(72),
                 ..AgentRunConfigSpec::default()
             },
             verified_by: Vec::new(),

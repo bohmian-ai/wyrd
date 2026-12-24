@@ -1948,6 +1948,10 @@ async fn verify_statements_bound_every_scan_and_sort() {
     .await;
 }
 
+/// One broken statement: the [`PlanCase`] label it starts from, the SQL edit,
+/// and the only violation that edit may cause.
+type PlanMutation = (&'static str, fn(&str) -> String, &'static str);
+
 /// Break one production statement at a time and prove [`violations`] reports
 /// that break, and only that break.
 ///
@@ -1960,7 +1964,6 @@ async fn verify_plan_mutations(server: &WyrdTestServer, caller: &Caller, cases: 
         assert_eq!(sql.matches(from).count(), 1, "`{from}` in {sql}");
         sql.replace(from, to)
     }
-    type PlanMutation = (&'static str, fn(&str) -> String, &'static str);
     let mutations: [PlanMutation; 6] = [
         (
             "list",

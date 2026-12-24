@@ -657,8 +657,8 @@ description = "Run explicit server journey targets that exercise Bifrost serving
 depends = ["build:server"]
 env = { WYRD_REQUIRE_SPA = "1" }
 run = """
-cargo nextest run --locked -p wyrd-testing --test server_transport --test-threads=1 -E 'test(/^(pg_bifrost_bulk_load_journeys|pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke)::/) and not test(=pg_router_smoke::console_configured_origin)'
-WYRD_PUBLIC_URL=https://console.example.test:8443 cargo nextest run --locked -p wyrd-testing --test server_transport --test-threads=1 -E 'test(=pg_router_smoke::console_configured_origin)'
+cargo nextest run --locked -p wyrd-testing --test server_transport --test-threads=1 -E 'test(/^(pg_bifrost_bulk_load_journeys|pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke)::/)'
+WYRD_PUBLIC_URL=https://console.example.test:8443 cargo nextest run --locked -p wyrd-testing --test server_transport --test-threads=1 --run-ignored=only -E 'test(=pg_router_smoke::console_configured_origin)'
 cargo nextest run --locked -p wyrd-testing --test server_registry --test-threads=1 -E 'test(/^pg_experiment_tracking::/)'
 cargo nextest run --locked -p wyrd-testing --test server_verification --test-threads=1 -E 'test(/^pg_verification_runtime::/)'
 """

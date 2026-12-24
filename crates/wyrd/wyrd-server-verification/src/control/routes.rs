@@ -1036,8 +1036,8 @@ async fn get_execution_details(
     request_body = VerifySearchRequest,
     responses(
         (status = 200, description = "Verify search page", body = VerifySearchResponse),
-        (status = 400, description = "Invalid predicate or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Verification"
 )]
@@ -1065,9 +1065,8 @@ async fn verify_search(
     path = "/verification/summary",
     request_body = VerifySummaryRequest,
     responses(
-        (status = 200, description = "Verify summary", body = VerifySummaryResponse),
-        (status = 400, description = "Invalid predicate or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 200, description = "Verify summary; a section whose query fails or is denied carries its own problem", body = VerifySummaryResponse),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
     ),
     tag = "Verification"
 )]
@@ -1095,9 +1094,8 @@ async fn verify_summary(
     path = "/verification/values",
     request_body = VerifyValuesRequest,
     responses(
-        (status = 200, description = "Verify facet values", body = VerifyValuesResponse),
-        (status = 400, description = "Invalid predicate or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 200, description = "Verify facet values; a field whose query fails or is denied carries its own `problem`", body = VerifyValuesResponse),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
     ),
     tag = "Verification"
 )]
@@ -1129,8 +1127,8 @@ async fn verify_values(
     ),
     responses(
         (status = 200, description = "Accepted input slot value", body = ExecutionInputSlotResponse),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
-        (status = 404, description = "Execution or input slot not found", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
+        (status = 404, description = "Execution or input slot not found (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND, WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
     ),
     tag = "Verification"
 )]
@@ -1164,8 +1162,8 @@ async fn get_execution_input_slot(
     ),
     responses(
         (status = 200, description = "Group member page", body = ExecutionGroupMemberPage),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
-        (status = 404, description = "Execution not found", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
+        (status = 404, description = "Execution or input slot not found (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND, WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
     ),
     tag = "Verification"
 )]
@@ -1201,8 +1199,8 @@ async fn get_execution_group_members(
     ),
     responses(
         (status = 200, description = "Drift history", body = ExecutionDriftHistoryResponse),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
-        (status = 404, description = "Execution not found", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
+        (status = 404, description = "Execution or requirement not found (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND, WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
     ),
     tag = "Verification"
 )]
@@ -1235,8 +1233,8 @@ async fn get_execution_drift(
     params(("execution_id" = ExecutionId, Path, description = "Execution ID")),
     responses(
         (status = 200, description = "Pull request review association", body = ExecutionReviewAssociationResponse),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
-        (status = 404, description = "Execution or review association not found", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
+        (status = 404, description = "Execution or review association not found (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND, WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
     ),
     tag = "Verification"
 )]
@@ -1272,9 +1270,9 @@ async fn get_execution_review(
     ),
     responses(
         (status = 200, description = "Bounded UTF-8 text preview", body = ExecutionPublicationTextResponse),
-        (status = 400, description = "Binary or exceeds 65,536-byte preview cap", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
-        (status = 404, description = "Execution or publication not found", body = WyrdProblem),
+        (status = 400, description = "Binary or exceeds 65,536-byte preview cap (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "Execution, publication, or stored object not found (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND, WYRD_VERIFICATION_404_PUBLICATION_NOT_FOUND, WYRD_STORAGE_404_OBJECT_NOT_FOUND)", body = WyrdProblem),
     ),
     tag = "Verification"
 )]

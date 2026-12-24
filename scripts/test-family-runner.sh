@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Regression test for scripts/run-family-tests.sh. The real workspace metadata
 # decides each family's packages; `cargo nextest` is replaced by a stub that
-# records its arguments one per line, so no workspace crate is built or tested
-# and a wrongly joined argument is visible. The storage case runs real nextest
-# over a fixture crate.
+# records each call's public origin, if set, and its arguments one per line, so
+# no workspace crate is built or tested and a wrongly joined argument is
+# visible. The storage case runs real nextest over a fixture crate.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,7 +15,7 @@ mkdir "$work/bin"
 cat >"$work/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$1" == nextest ]]; then
-  printf '%s\n' "$@" >"$FAKE_CARGO_LOG"
+  printf '%s\n' ${WYRD_PUBLIC_URL:+"WYRD_PUBLIC_URL=$WYRD_PUBLIC_URL"} "$@" >>"$FAKE_CARGO_LOG"
 else
   exec "$REAL_CARGO" "$@"
 fi
@@ -23,6 +23,7 @@ EOF
 chmod +x "$work/bin/cargo"
 REAL_CARGO="$(command -v cargo)"
 export REAL_CARGO FAKE_CARGO_LOG="$work/nextest.log"
+unset WYRD_PUBLIC_URL
 
 failures=0
 
@@ -69,6 +70,13 @@ expect_args 'scoped vala with Oracle enables its target and adds no package' \
   nextest run --locked -p bifrost-oracle --features bifrost-oracle/test-support
 expect_args 'scoped vala without Oracle stays unchanged' \
   vala 'vala-sql wyrd-server' nextest run --locked -p vala-sql
+
+expect_args 'wyrd with wyrd-testing also runs the configured-origin case' \
+  wyrd 'wyrd-testing' \
+  nextest run --locked -p wyrd-testing \
+  WYRD_PUBLIC_URL=https://console.example.test:8443 \
+  nextest run --locked -p wyrd-testing --test server_transport --test-threads=1 \
+  --run-ignored=only -E 'test(=pg_router_smoke::console_configured_origin)'
 
 # A mixed change selects Oracle alongside another family's members.
 for member in wyrd:wyrd-spec skald:wyrd-skald-runtime shared:wyrd-client; do

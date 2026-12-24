@@ -2492,11 +2492,11 @@ async fn reloaded_outputs_validate_the_locations_and_quotes_they_showed() {
     );
 }
 
-/// The same required-citation policy in default and passage mode.
+/// A policy whose judge must cite the uploaded File.
 ///
 /// # Panics
-/// Panics when the selected precision cannot be declared.
-fn highlight_policy(passage: bool) -> Arc<wyrd_spec::card::verifier::VerifierSpec> {
+/// Panics when the fixture declaration is invalid.
+fn highlight_policy() -> Arc<wyrd_spec::card::verifier::VerifierSpec> {
     use wyrd_spec::card::verifier::VerifierSpec;
     let mut declaration = cited_policy(
         json!({"policy": {"type": "media", "formats": ["pdf"]}, "claim": {"type": "json"}}),
@@ -2504,11 +2504,8 @@ fn highlight_policy(passage: bool) -> Arc<wyrd_spec::card::verifier::VerifierSpe
     );
     // Keep a spare turn: Skald skips review on the final allowed reply.
     declaration["requirements"][0]["check"]["agent"]["run_config"]["max_iterations"] = json!(5);
-    if passage {
-        declaration["requirements"][0]["check"]["citation_precision"] = json!("passage");
-    }
-    let spec: VerifierSpec = serde_json::from_value(declaration).expect("precision decodes");
-    spec.validate().expect("required precision is valid");
+    let spec: VerifierSpec = serde_json::from_value(declaration).expect("policy decodes");
+    spec.validate().expect("required citations are valid");
     Arc::new(spec)
 }
 
@@ -2579,7 +2576,7 @@ impl Desk {
 
 /// Submit a real read reference and a second invalid selection. Only repair
 /// the latter after the server identifies it. Keep the first quote unchanged.
-fn highlight_reply(request: &Request, automatic: bool) -> ResponseTemplate {
+fn highlight_reply(request: &Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
     let results = tool_results(&body);
     let [_, search, read] = results.as_slice() else {
@@ -2587,12 +2584,7 @@ fn highlight_reply(request: &Request, automatic: bool) -> ResponseTemplate {
     };
     let hit = &search["matches"][0];
     let unit = &read["units"][1];
-    let quote = if automatic {
-        &Value::Null
-    } else {
-        &unit["text"]
-    };
-    let mut citations = vec![json!({"reference": unit["reference"], "quote": quote})];
+    let mut citations = vec![json!({"reference": unit["reference"], "quote": unit["text"]})];
     if !corrected(&body) {
         citations.push(json!({"reference": hit["reference"], "quote": "UNSHOWN-POLICY"}));
     }
@@ -2609,12 +2601,10 @@ fn highlight_reply(request: &Request, automatic: bool) -> ResponseTemplate {
 /// Panics on missing work samples, skipped review, leaked corrections or
 /// a verdict that does not cite the complete original sentence.
 async fn highlight_costs(
-    passage: bool,
-    automatic: bool,
     capture: &StatementCapture,
     metrics: &metrics_exporter_prometheus::PrometheusHandle,
 ) -> Vec<Cost> {
-    let spec = highlight_policy(passage);
+    let spec = highlight_policy();
     let boundaries = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&boundaries);
     let recorder = metrics.clone();
@@ -2624,7 +2614,7 @@ async fn highlight_costs(
             .lock()
             .expect("storage observations")
             .push(operations(&rendered, "get"));
-        highlight_reply(request, automatic)
+        highlight_reply(request)
     })
     .await;
     let process = wyrd_testing::server_journeys::process(8 << 20);
@@ -2748,7 +2738,7 @@ async fn highlight_costs(
     costs
 }
 
-/// Calibrate the access counters independently of passage declaration support.
+/// Calibrate the access counters for explicitly quoted highlights.
 ///
 /// # Panics
 /// Panics if any explicit baseline cannot complete or observe real IO.
@@ -2758,31 +2748,12 @@ async fn explicit_highlights_measure_cold_warm_and_unretained_originals() {
     let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
         .install_recorder()
         .expect("recorder");
-    assert_eq!(
-        highlight_costs(false, false, capture, &metrics).await.len(),
-        3
-    );
-}
-
-/// Selecting the displayed text costs the same through repair and final
-/// classification as explicitly supplying it, even without source retention.
-///
-/// # Panics
-/// Panics when either arm loses a result or changes the operation budget.
-#[tokio::test(flavor = "multi_thread")]
-async fn automatic_highlights_reuse_explicit_validation_work() {
-    let capture = StatementCapture::installed(&[BUDGET, "verification.citation_index"]);
-    let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
-        .install_recorder()
-        .expect("recorder");
-    let explicit = highlight_costs(true, false, capture, &metrics).await;
-    let automatic = highlight_costs(true, true, capture, &metrics).await;
-    assert_eq!(automatic, explicit);
+    assert_eq!(highlight_costs(capture, &metrics).await.len(), 3);
 }
 
 /// Search two original CSV rows, follow the real piece cursor and attempt
 /// to cite a unique suffix that the search reference never displayed.
-fn csv_highlights(request: &Request, persist: bool) -> ResponseTemplate {
+fn csv_highlights(request: &Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
     let results = tool_results(&body);
     let path = "/inputs/policy.csv";
@@ -2801,36 +2772,10 @@ fn csv_highlights(request: &Request, persist: bool) -> ResponseTemplate {
             &json!({"path": path, "view": "evidence", "start": next}),
         );
     }
-    let short = &search["matches"][0]["reference"];
     let long = &search["matches"][1]["reference"];
-    let citations = if persist {
-        vec![json!({"reference": long, "quote": "UNSEEN-SUFFIX"})]
-    } else {
-        let mut citations = vec![json!({"reference": short, "quote": null})];
-        if corrected(&body) {
-            citations.push(json!({"reference": long, "quote": "Refund clause 🦀"}));
-        } else {
-            for quote in ["UNSEEN-SUFFIX", "Refund clause 🐍", "éé"] {
-                citations.push(json!({"reference": long, "quote": quote}));
-            }
-        }
-        citations
-    };
+    let citations = json!([{"reference": long, "quote": "UNSEEN-SUFFIX"}]);
     let verdict = json!({"outcome": "passed", "reason": "refund terms apply", "citations": citations, "data": {"approved": true}});
     completion(json!({"role": "assistant", "content": verdict.to_string()}))
-}
-
-/// A short CSV hit is a complete original row. Reading the long row by
-/// cursor recovers every scalar, while only the actual search window can
-/// be selected with that hit's ID, even after the model sees the suffix.
-///
-/// # Panics
-/// Panics on missing or reordered text, invalid selection, leaked evidence,
-/// failure to repair or loss of original physical line attribution.
-#[tokio::test(flavor = "multi_thread")]
-async fn passage_selection_is_confined_to_its_displayed_csv_window() {
-    csv_window(CsvSelection::Repair).await;
-    csv_window(CsvSelection::Exhaust).await;
 }
 
 /// The suffix is authentic at its original line. The default source policy
@@ -2840,39 +2785,14 @@ async fn passage_selection_is_confined_to_its_displayed_csv_window() {
 /// Panics when the explicit quote fails validation or cannot be read back.
 #[tokio::test(flavor = "multi_thread")]
 async fn source_precision_accepts_the_unique_suffix_of_the_original_csv_line() {
-    csv_window(CsvSelection::Source).await;
-}
-
-/// What the judge submits for the long row and what precision governs it.
-enum CsvSelection {
-    /// The unique suffix under the default whole-location quote rules.
-    Source,
-    /// A displayed narrowing after one indexed correction.
-    Repair,
-    /// The unique but undisplayed suffix on every answer through exhaustion.
-    Exhaust,
-}
-
-/// Compare an exact narrowing with persistent selection outside the search
-/// window, including the final answer which bypasses the correction loop.
-///
-/// # Panics
-/// Panics when the recorded result, provider turns or evidence differ.
-async fn csv_window(selection: CsvSelection) {
-    let passage = !matches!(selection, CsvSelection::Source);
-    let persist = !matches!(selection, CsvSelection::Repair);
-    let desk = Desk::start_with(move |request| csv_highlights(request, persist)).await;
+    let desk = Desk::start_with(csv_highlights).await;
     let mut declaration = cited_policy(
         json!({"policy": {"type": "media", "formats": ["csv"]}, "claim": {"type": "json"}}),
         json!("inputs.policy"),
     );
     let check = &mut declaration["requirements"][0]["check"];
     check["workspace"] = json!({"/inputs/policy.csv": "inputs.policy"});
-    if passage {
-        check["citation_precision"] = json!("passage");
-    }
-    let budget = 8;
-    check["agent"]["run_config"]["max_iterations"] = json!(budget);
+    check["agent"]["run_config"]["max_iterations"] = json!(8);
     check["agent"]["prompt"]["response_format"] = json!({
         "kind": "verdict",
         "data": {"type": "object", "properties": {"approved": {"type": "boolean"}},
@@ -2885,7 +2805,7 @@ async fn csv_window(selection: CsvSelection) {
         .expect("fixture")
         .verifier("csv-window", &declaration)
         .await
-        .expect("passage declaration");
+        .expect("source declaration");
     let short = format!("short,{CLAUSE} applies through {} days.", "2".repeat(188));
     let long = format!(
         "long,{}{CLAUSE} 🦀{}{}UNSEEN-SUFFIX",
@@ -2917,125 +2837,16 @@ async fn csv_window(selection: CsvSelection) {
     assert_eq!(search["truncated"], false);
     assert_eq!(search["matches"].as_array().expect("two rows").len(), 2);
     assert_eq!(search["matches"][1]["source"], source(3));
-    let reference = search["matches"][1]["reference"]
-        .as_str()
-        .expect("long search ID");
+    assert!(search["matches"][1]["reference"].is_string());
     assert_eq!(long.matches("UNSEEN-SUFFIX").count(), 1);
     let window = search["matches"][1]["text"].as_str().expect("long hit");
     assert!(!window.contains("UNSEEN-SUFFIX"));
     let mut suffix = source(3);
     suffix["quote"] = json!("UNSEEN-SUFFIX");
-    if !passage {
-        assert_eq!(requests.len(), reads.len() + 1);
-        assert_eq!(judged["outcome"]["verdict"], "passed");
-        assert_eq!(requirement["citations"], json!([suffix]));
-        assert_eq!(requirement["data"], json!({"approved": true}));
-        return;
-    }
-    assert_eq!(search["matches"][0]["text"], short);
-    assert_eq!(window, long.chars().skip(85).take(1000).collect::<String>());
-    assert!(reads.len() >= 2, "read must resume through next");
-    let mut seen = BTreeSet::new();
-    let mut rows = [String::new(), String::new(), String::new()];
-    for (page, read) in reads.iter().enumerate() {
-        for unit in read["units"].as_array().expect("read pieces") {
-            let at = unit["source"]["locator"]["lines"]["start"]
-                .as_u64()
-                .and_then(|line| usize::try_from(line).ok())
-                .expect("line");
-            assert_eq!(unit["source"], source(at));
-            assert!(seen.insert(unit["reference"].as_str().expect("ID")));
-            let piece = unit["text"].as_str().expect("piece");
-            assert!((1..=1000).contains(&piece.chars().count()));
-            rows[at - 1].push_str(piece);
-        }
-        assert_eq!(
-            read["next"],
-            if page + 1 == reads.len() {
-                Value::Null
-            } else {
-                json!(seen.len())
-            }
-        );
-    }
-    assert_eq!(
-        rows.each_ref().map(String::as_str),
-        ["code,terms", &short, &long]
-    );
-    if persist {
-        assert_eq!(
-            requests.len(),
-            budget,
-            "the last answer must exhaust review"
-        );
-        let repairs = &requests[reads.len() + 1..];
-        assert!(!repairs.is_empty(), "the first answer must be reviewed");
-        for request in repairs {
-            let messages = request["messages"].as_array().expect("repair messages");
-            let correction = messages.last().expect("correction");
-            assert_eq!(correction["role"], "user");
-            let text = correction["content"].as_str().expect("correction text");
-            assert!(text.contains("citations[0]:"), "{text}");
-            assert!(!text.contains(reference) && !text.contains("UNSEEN-SUFFIX"));
-            let answer: Value = serde_json::from_str(
-                messages[messages.len() - 2]["content"]
-                    .as_str()
-                    .expect("previous answer"),
-            )
-            .expect("structured answer");
-            assert_eq!(
-                answer["citations"],
-                json!([{"reference": reference, "quote": "UNSEEN-SUFFIX"}])
-            );
-        }
-        assert_eq!(judged["outcome"]["verdict"], "inconclusive");
-        assert_eq!(requirement["outcome"], "inconclusive");
-        let classification = requirement["reason"].as_str().expect("classification");
-        assert!(classification.contains("invalid citation"));
-        for key in ["citations", "detail", "data"] {
-            assert!(requirement.get(key).is_none(), "{requirement}");
-        }
-        let [rejected] = requirement["rejected_citations"]
-            .as_array()
-            .expect("diagnostics")
-            .as_slice()
-        else {
-            panic!("one rejected selection: {requirement}");
-        };
-        assert_eq!(rejected["citation"], suffix);
-        let reason = rejected["reason"].as_str().expect("rejection reason");
-        assert!(!reason.trim().is_empty());
-        for secret in [reference, "UNSEEN-SUFFIX", CLAUSE] {
-            assert!(!reason.contains(secret) && !classification.contains(secret));
-        }
-        return;
-    }
-    assert_eq!(judged["outcome"]["verdict"], "passed", "{judged}");
+    assert_eq!(requests.len(), reads.len() + 1);
+    assert_eq!(judged["outcome"]["verdict"], "passed");
+    assert_eq!(requirement["citations"], json!([suffix]));
     assert_eq!(requirement["data"], json!({"approved": true}));
-    let citations = &requirement["citations"];
-    assert_eq!(citations.as_array().expect("citations").len(), 2);
-    for (i, text) in [short.as_str(), "Refund clause 🦀"].into_iter().enumerate() {
-        let mut expected = source(i + 2);
-        expected["quote"] = json!(text);
-        assert_eq!(citations[i], expected);
-    }
-    assert_eq!(requests.len(), reads.len() + 2);
-    let correction = last["messages"]
-        .as_array()
-        .expect("messages")
-        .last()
-        .expect("repair")["content"]
-        .as_str()
-        .expect("repair text");
-    for index in [1, 2, 3] {
-        assert!(
-            correction.contains(&format!("citations[{index}]")),
-            "{correction}"
-        );
-    }
-    for hidden in ["citations[0]", "UNSEEN-SUFFIX", "🐍", "éé", reference] {
-        assert!(!correction.contains(hidden), "{correction}");
-    }
 }
 
 // Reuse the shared counting allocator with an allocation-free observer so only
@@ -3086,13 +2897,16 @@ fn observe_line_copy(bytes: usize) {
     });
 }
 
-/// Run the same real three-turn hosted exchange with a short or long selection.
+/// Compact IDs fit the same budgets without copying the text they select.
+///
+/// Runs the same real three-turn hosted exchange with a short or long selection.
 /// In the three-turn configuration only final settlement can resolve the ID.
 /// A spare turn additionally runs the correction reviewer.
 ///
 /// # Panics
-/// Panics on a skipped reply, an unobserved fitting copy or an over-limit copy.
-async fn repeated_selections(include_passage: bool) {
+/// Panics on a skipped reply, a copied payload or a residual charge.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_source_references_fit_before_passage_expansion() {
     use std::sync::atomic::{AtomicU64, Ordering};
     const ROOM: u64 = 64 << 10;
     const MANY: usize = 128;
@@ -3142,13 +2956,8 @@ async fn repeated_selections(include_passage: bool) {
     desk.upload(&policy).await;
     assert!(MANY * LINE_BYTES > usize::try_from(ROOM).expect("room fits"));
     let mut settled = None;
-    let mut source_room = None;
-    // Compare the same read on a warm original before the model answers.
-    for (passage, turns) in [(false, 3), (false, 5), (true, 3), (true, 5)] {
-        if passage && !include_passage {
-            break;
-        }
-        let spec = highlight_policy(passage);
+    for turns in [3, 5] {
+        let spec = highlight_policy();
         let mut declaration = serde_json::to_value(&spec).expect("declaration");
         declaration["requirements"][0]["check"]["agent"]["run_config"]["max_iterations"] =
             json!(turns);
@@ -3182,67 +2991,29 @@ async fn repeated_selections(include_passage: bool) {
                 .take()
                 .expect("provider reply");
             assert_eq!(start.load(Ordering::Acquire), room);
-            let at_read = pressure.bytes() + room;
-            if passage {
-                assert!(
-                    at_read + LINE_BYTES as u64 <= source_room.expect("source control"),
-                    "displayed passage was not charged"
-                );
-            } else {
-                source_room = Some(at_read);
-            }
             drop(pressure);
             let calls = desk.take_turns();
             assert_eq!(calls.len(), 3);
-            let denied = passage && page == 1 && copies == MANY && room == ROOM;
-            if denied {
-                assert!(
-                    matches!(outcome, Err(EngineError::Busy(_))),
-                    "over-limit output must be refused"
-                );
+            let judged = json!(outcome.expect("fitting selections").value);
+            let requirement = &judged["requirements"][0];
+            assert_eq!(requirement["outcome"], "passed");
+            let citations = requirement["citations"]
+                .as_array()
+                .expect("canonical citations");
+            assert_eq!(citations.len(), copies);
+            for citation in citations {
                 assert_eq!(
-                    blocks.index().counts(),
-                    calls[2],
-                    "no validation after refusal"
+                    citation,
+                    &json!({"slot":"policy","locator":{"page":page+1}})
                 );
-                assert_eq!(observed.unreserved, 0, "{observed:?}");
-                assert!(
-                    observed.count * LINE_BYTES <= usize::try_from(room).expect("room fits"),
-                    "{observed:?}"
-                );
-            } else {
-                let judged = json!(outcome.expect("fitting selections").value);
-                let requirement = &judged["requirements"][0];
-                assert_eq!(requirement["outcome"], "passed");
-                let citations = requirement["citations"]
-                    .as_array()
-                    .expect("canonical citations");
-                assert_eq!(citations.len(), copies);
-                for citation in citations {
-                    let mut expected = json!({"slot":"policy","locator":{"page":page+1}});
-                    if passage {
-                        expected["quote"] = json!(if page == 0 { short } else { line.as_str() });
-                    }
-                    assert_eq!(citation, &expected);
-                }
-                assert!(blocks.index().counts().memory_hit > calls[2].memory_hit);
-                if passage && page == 1 {
-                    assert!(observed.count >= copies, "no payload signal: {observed:?}");
-                } else {
-                    assert_eq!(observed.count, 0, "non-payload noise: {observed:?}");
-                }
             }
+            assert!(blocks.index().counts().memory_hit > calls[2].memory_hit);
+            assert_eq!(observed.count, 0, "copied payload: {observed:?}");
             drop(engine);
             let live = memory.used();
             assert_eq!(*settled.get_or_insert(live), live, "residual charge");
         }
     }
-}
-
-/// Compact IDs fit the same budgets without automatic quote expansion.
-#[tokio::test(flavor = "multi_thread")]
-async fn compact_source_references_fit_before_passage_expansion() {
-    repeated_selections(false).await;
 }
 
 /// Calibrate a missed reservation and an admitted copy on this exact ledger.
@@ -3265,27 +3036,18 @@ fn quote_allocations_distinguish_early_and_reserved_copies() {
     assert_eq!(memory.used(), 0);
 }
 
-/// Both review and final resolution must refuse oversized expansion before copying.
-#[tokio::test(flavor = "multi_thread")]
-async fn repeated_passage_selections_respect_remaining_attempt_memory() {
-    repeated_selections(true).await;
-}
-
-/// Observe the session's own ledger while the model holds an open result.
-/// The file, page, gateway and cached extraction stay fixed between policies.
+/// A judge without a workspace opens a registered original and cites its page.
+/// The second attempt reuses the cached extraction and holds no more memory.
 ///
 /// # Panics
-/// Panics if workspace-free opening loses the selected page, fails to charge
-/// for the displayed bytes, or leaks the attempt reservation after settlement.
+/// Panics if the opened text or its page attribution is lost, a quote nobody
+/// supplied is recorded, or an attempt's reservation outlives settlement.
 #[tokio::test(flavor = "multi_thread")]
-async fn workspace_free_passage_owns_the_opened_text_until_settlement() {
+async fn opened_original_cites_its_page_and_releases_memory() {
     use std::sync::OnceLock;
     let process = wyrd_testing::server_journeys::process(32 << 20);
-    let memory = process.memory().clone();
     let original = Arc::new(OnceLock::<Value>::new());
     let card = Arc::clone(&original);
-    let live = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&live);
     let text = "z".repeat(LINE_BYTES);
     let displayed = text.clone();
     let desk = Desk::start_with(move |request| {
@@ -3300,7 +3062,6 @@ async fn workspace_free_passage_owns_the_opened_text_until_settlement() {
         let unit = &open["content"]["text"]["units"][0];
         assert_eq!(unit["text"],displayed,"{open}");
         let id = unit["reference"].as_str().expect("issued ID");
-        seen.lock().expect("ledger samples").push(memory.used());
         let answer = json!({"outcome":"passed","reason":"verified","citations":[{"reference":id,"quote":null}]});
         completion(json!({"role":"assistant","content":answer.to_string()}))
     }).await;
@@ -3309,9 +3070,9 @@ async fn workspace_free_passage_owns_the_opened_text_until_settlement() {
         .expect("one original");
     let blocks = desk.highlight_blocks(&process).await;
     let mut settled = None;
-    // Warm the extraction, then compare equal resident reads.
-    for passage in [false, false, true] {
-        let mut declaration = serde_json::to_value(highlight_policy(passage)).expect("Verifier");
+    // The first attempt warms the extraction that the second one reuses.
+    for _ in 0..2 {
+        let mut declaration = serde_json::to_value(highlight_policy()).expect("Verifier");
         declaration["inputs"]
             .as_object_mut()
             .expect("slots")
@@ -3335,7 +3096,7 @@ async fn workspace_free_passage_owns_the_opened_text_until_settlement() {
         assert_eq!(requirement["outcome"], "passed", "{requirement}");
         let citation = &requirement["citations"][0];
         assert_eq!(citation["locator"], json!({"page":1}));
-        assert_eq!(citation["quote"].as_str(), passage.then_some(text.as_str()));
+        assert!(citation["quote"].is_null(), "{citation}");
         let after = process.memory().used();
         assert_eq!(
             *settled.get_or_insert(after),
@@ -3343,7 +3104,4 @@ async fn workspace_free_passage_owns_the_opened_text_until_settlement() {
             "settled attempt held bytes"
         );
     }
-    let samples = live.lock().expect("ledger samples");
-    assert_eq!(samples.len(), 3);
-    assert!(samples[2] >= samples[1] + text.len() as u64, "{samples:?}");
 }

@@ -1,0 +1,84 @@
+//! Operation inventories on either side of the tenant mount.
+
+/// Every `METHOD path` operation the server served before tenant product
+/// routes moved under `/v1/tenants/{tenantKey}`, captured from the served
+/// document at that commit, one per line.
+pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
+    include_str!("../pre_tenant_mount_operations.txt");
+
+/// Every operation added since the tenant mount, as it is served: tenant
+/// discovery and permissions, the Home, Observe and Verify reads, short links,
+/// and Bifrost bulk load.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 30] = [
+    "GET /auth/tenant",
+    "GET /v1/access/permissions",
+    "POST /v1/tenants/{tenantKey}/analytics/home/services",
+    "POST /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/bulk-load",
+    "POST /v1/tenants/{tenantKey}/observe/attributes",
+    "POST /v1/tenants/{tenantKey}/observe/logs/detail",
+    "POST /v1/tenants/{tenantKey}/observe/logs/search",
+    "POST /v1/tenants/{tenantKey}/observe/logs/timeline",
+    "POST /v1/tenants/{tenantKey}/observe/metrics/group-keys",
+    "POST /v1/tenants/{tenantKey}/observe/metrics/names",
+    "POST /v1/tenants/{tenantKey}/observe/metrics/points",
+    "POST /v1/tenants/{tenantKey}/observe/metrics/series",
+    "POST /v1/tenants/{tenantKey}/observe/overview/section",
+    "POST /v1/tenants/{tenantKey}/observe/overview/selectors",
+    "POST /v1/tenants/{tenantKey}/observe/spans/search",
+    "POST /v1/tenants/{tenantKey}/observe/traces/search",
+    "POST /v1/tenants/{tenantKey}/observe/traces/summary",
+    "POST /v1/tenants/{tenantKey}/observe/traces/{trace_id}/spans",
+    "GET /v1/tenants/{tenantKey}/observe/traces/{trace_id}/spans/{span_id}",
+    "POST /v1/tenants/{tenantKey}/observe/values",
+    "POST /v1/tenants/{tenantKey}/short-links",
+    "GET /v1/tenants/{tenantKey}/short-links/{link_id}",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/group-members",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/inputs/{slot}",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}/text",
+    "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/review",
+    "POST /v1/tenants/{tenantKey}/verification/search",
+    "POST /v1/tenants/{tenantKey}/verification/summary",
+    "POST /v1/tenants/{tenantKey}/verification/values",
+];
+
+/// `/v1` paths that stay outside the tenant mount, each matching itself and
+/// its sub-paths: OTLP ingest, the GitHub App setup, OAuth callback and
+/// signed webhook, and the provider-compatible gateway ingress.
+const UNSCOPED_V1_PATHS: [&str; 17] = [
+    "/v1/traces",
+    "/v1/metrics",
+    "/v1/logs",
+    "/v1/integrations/github/setup",
+    "/v1/integrations/github/callback",
+    "/v1/integrations/github/webhook",
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/systemone",
+    "/v1/decisions",
+    "/v1/embeddings",
+    "/v1/responses",
+    "/v1/models",
+    "/v1/audio",
+    "/v1/images",
+    "/v1/batches",
+    "/v1/files",
+];
+
+/// Move one pre-mount operation to where the tenant mount serves it: a `/v1`
+/// tenant product path gains the `/v1/tenants/{tenantKey}` prefix; every
+/// other path is unchanged.
+///
+/// # Panics
+/// Panics when the line is not `METHOD path`.
+pub(super) fn under_tenant_mount(operation: &str) -> String {
+    let (method, path) = operation.split_once(' ').expect("METHOD path");
+    let unscoped = UNSCOPED_V1_PATHS.iter().any(|kept| {
+        path.strip_prefix(kept)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    match path.strip_prefix("/v1/") {
+        Some(resource) if !unscoped => format!("{method} /v1/tenants/{{tenantKey}}/{resource}"),
+        _ => operation.to_owned(),
+    }
+}

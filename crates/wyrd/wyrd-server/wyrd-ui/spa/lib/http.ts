@@ -23,8 +23,11 @@ import type {
   BrowserSessionsResponse,
   CancelExecutionResponse,
   CardInventoryResponse,
+  CodeReviewReport,
+  Confidence,
   ContactRequest,
   ContactVerifyRequest,
+  Coverage,
   CreateAnalyticsAssetRequest,
   CreateShortLinkRequest,
   CreateShortLinkResponse,
@@ -51,6 +54,7 @@ import type {
   ExecutionPageQuery,
   ExecutionPublicationTextResponse,
   ExecutionReviewAssociationResponse,
+  Finding,
   FindingFeedbackPage,
   FindingFeedbackQuery,
   GetCardResponse,
@@ -58,6 +62,7 @@ import type {
   HomeServicesResponse,
   InvocationPage,
   IssuedCredential,
+  JsonValue,
   LoginMethodsQuery,
   ListAnalyticsAssetsQuery,
   LoginMethodsResponse,
@@ -98,16 +103,20 @@ import type {
   Publication,
   PublicationPage,
   PublicationSelector,
+  Remediation,
   ResolvedShortLink,
   RumExplorer,
   RumExplorerQuery,
   SelectAnalyticsHomeRequest,
+  Severity,
   SignupBeginRequestEmail,
   SignupBeginRequestSocial,
   SignupCompleteRequest,
   SignupCompleteResponse,
   SignupProofResponse,
   SignupVerifyRequest,
+  SourceAnchor,
+  SuggestedEdit,
   TraceSpanDetailResponse,
   TraceSpansPageRequest,
   TraceSpansPageResponse,
@@ -1422,6 +1431,110 @@ export async function describeBifrostTable(
 export function narrowVerifierSpec(card: GetCardResponse['card']): VerifierSpec | null {
   if (card.kind !== 'Verifier' || !isRecord(card.spec)) return null;
   return card.spec as unknown as VerifierSpec;
+}
+
+const SEVERITIES: readonly unknown[] = ['critical', 'high', 'medium', 'low'] satisfies Severity[];
+const CONFIDENCES: readonly unknown[] = ['high', 'medium', 'low'] satisfies Confidence[];
+
+const MAX_U32 = 0xffff_ffff;
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** An object with exactly the members of `T`: report objects are closed and omit nothing. */
+function isClosed<T>(value: unknown, members: readonly (keyof T & string)[]): value is Record<keyof T, unknown> {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === members.length &&
+    members.every((name) => Object.hasOwn(value, name))
+  );
+}
+
+function isLineNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_U32;
+}
+
+/** A canonical repository-relative path: no backslash and no empty or dot segment. */
+function isCanonicalPath(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    !value.includes('\\') &&
+    value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..')
+  );
+}
+
+function isSourceAnchor(value: unknown): boolean {
+  return (
+    isClosed<SourceAnchor>(value, ['path', 'commit', 'start_line', 'end_line']) &&
+    isCanonicalPath(value.path) &&
+    typeof value.commit === 'string' &&
+    COMMIT_ID.test(value.commit) &&
+    isLineNumber(value.start_line) &&
+    isLineNumber(value.end_line) &&
+    value.end_line >= value.start_line
+  );
+}
+
+function isSuggestedEdit(value: unknown): boolean {
+  return (
+    isClosed<SuggestedEdit>(value, ['location', 'replacement']) &&
+    isSourceAnchor(value.location) &&
+    typeof value.replacement === 'string'
+  );
+}
+
+function isRemediation(value: unknown): boolean {
+  return (
+    isClosed<Remediation>(value, ['explanation', 'suggested_edit']) &&
+    typeof value.explanation === 'string' &&
+    (value.suggested_edit === null || isSuggestedEdit(value.suggested_edit))
+  );
+}
+
+function isFinding(value: unknown): value is Finding {
+  return (
+    isClosed<Finding>(value, [
+      'id',
+      'severity',
+      'confidence',
+      'title',
+      'explanation',
+      'locations',
+      'evidence',
+      'remediation',
+    ]) &&
+    typeof value.id === 'string' &&
+    value.id !== '' &&
+    typeof value.title === 'string' &&
+    typeof value.explanation === 'string' &&
+    SEVERITIES.includes(value.severity) &&
+    CONFIDENCES.includes(value.confidence) &&
+    Array.isArray(value.locations) &&
+    value.locations.every(isSourceAnchor) &&
+    Array.isArray(value.evidence) &&
+    value.evidence.every(isSourceAnchor) &&
+    (value.remediation === null || isRemediation(value.remediation))
+  );
+}
+
+/**
+ * Narrow a recorded step output to a `CodeReviewReport` that satisfies the
+ * server's report contract; any other output is `null`.
+ */
+export function narrowCodeReviewReport(output: JsonValue | undefined): CodeReviewReport | null {
+  if (
+    !isClosed<CodeReviewReport>(output, ['format', 'version', 'summary', 'coverage', 'findings']) ||
+    output.format !== 'code_review' ||
+    output.version !== 1 ||
+    typeof output.summary !== 'string' ||
+    !isClosed<Coverage>(output.coverage, ['complete', 'limitations']) ||
+    typeof output.coverage.complete !== 'boolean' ||
+    !isStringArray(output.coverage.limitations) ||
+    !Array.isArray(output.findings) ||
+    !output.findings.every(isFinding) ||
+    new Set(output.findings.map((finding) => finding.id)).size !== output.findings.length
+  ) {
+    return null;
+  }
+  return output as unknown as CodeReviewReport;
 }
 
 /** `GET /v1/tenants/{tenantKey}/cards/by-uid/{kind}/{cardUid}` (200). */

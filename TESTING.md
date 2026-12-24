@@ -116,6 +116,11 @@ mise exec -- cargo nextest run --locked -p <crate> --test <target> \
   -E 'test(=test_name)'
 ```
 
+Always pass `--lib` or `--test <target>` during iteration on multi-binary
+integration crates such as `wyrd-testing`. Running `-p wyrd-testing --tests`
+or unfiltered `-p wyrd-testing` compiles and links every integration binary
+even when `-E` selects one test.
+
 Confirm target and test names from source or `mise exec -- cargo nextest list`.
 For new tests, planning identifies the test owner, tier, existing runner and
 needed setup without inventing names or selectors. After adding a test, the
@@ -325,6 +330,8 @@ provision Postgres where any owned crate needs it. The Vala lane also enables
 `bifrost-oracle/test-support`, which that crate's integration target requires.
 The Wyrd lane leaves out `wyrd-storage`'s object-store tests, which
 `test:storage:matrix` and the cloud storage lanes run against their services.
+When it selects `wyrd-testing`, it also runs the ignored
+`pg_router_smoke::console_configured_origin` with `WYRD_PUBLIC_URL` set.
 Other feature-specific and external service journeys keep explicit lanes.
 
 Bifrost's own lanes pass `--include-ignored`, so an ignored test still runs

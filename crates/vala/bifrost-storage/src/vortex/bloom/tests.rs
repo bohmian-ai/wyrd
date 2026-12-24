@@ -1068,3 +1068,64 @@ async fn test_bloom_v2_truncated_segment_fails_open() -> VortexResult<()> {
     );
     Ok(())
 }
+
+/// An `OR` over two nullable Bloom columns joins both columns' exclusions, so it returns the rows
+/// either side matches, whether Bloom keeps or excludes the other side.
+///
+/// # Errors
+///
+/// Returns a Vortex error when the columns cannot be written or scanned.
+///
+/// # Panics
+///
+/// Panics when a scan returns other rows than those either side matches.
+#[tokio::test]
+async fn test_bloom_v2_or_across_nullable_columns_returns_matches_of_either() -> VortexResult<()> {
+    use vortex::array::arrays::StructArray;
+    use vortex::expr::get_item;
+    use vortex::layout::layouts::table::TableStrategy;
+
+    let session = new_session();
+    let rows = StructArray::from_fields(&[
+        ("a", column(Family::Utf8, &[Some(1), None, Some(3)])?),
+        ("b", column(Family::Utf8, &[None, Some(20), Some(30)])?),
+    ])?
+    .into_array();
+    let flat: Arc<dyn LayoutStrategy> =
+        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+    let bloom = Arc::new(WyrdBloomStrategy::new(7, 0.01, Arc::clone(&flat))?);
+    let segments = TestSegments::default();
+    let (ptr, eof) = SequenceId::root().split();
+    let layout = TableStrategy::new(flat, bloom)
+        .write_stream(
+            ArrayContext::empty().into(),
+            Arc::new(segments.clone()),
+            rows.to_array_stream().sequenced(ptr),
+            eof,
+            &session,
+        )
+        .await?;
+
+    for (a, b, expected) in [
+        ("absent", "v20", 1..2),
+        ("v3", "absent", 2..3),
+        ("absent", "absent", 0..0),
+    ] {
+        let found = scan_v2_column(
+            &session,
+            &layout,
+            Arc::new(segments.clone()),
+            Some(or(
+                eq(get_item("a", root()), lit(a)),
+                eq(get_item("b", root()), lit(b)),
+            )),
+        )
+        .await?;
+        assert_arrays_eq(
+            &found,
+            &rows.slice(expected)?,
+            &mut session.create_execution_ctx(),
+        );
+    }
+    Ok(())
+}

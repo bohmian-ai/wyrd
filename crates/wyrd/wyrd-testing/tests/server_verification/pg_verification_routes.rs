@@ -33,6 +33,10 @@ use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
+use wrong_target::{assert_wrong_target_http, assert_wrong_target_mcp, mcp_call};
+
+mod wrong_target;
+
 /// How long an acknowledged submission may take to become readable.
 const VISIBLE: Duration = Duration::from_secs(10);
 
@@ -773,9 +777,11 @@ async fn enqueue_refusals_fail_before_staging() {
 /// never authorizes. Holding `verifier:run` on exactly the selected Verifier,
 /// the subject family's runtime account rooted at the subject, an unrelated
 /// Service rooted at its own Card, an editor Service acting on that Service's
-/// behalf, and an editor user are each accepted. A Service granted
-/// `verifier:run` only on another Verifier is refused with one audited denial
-/// before anything is staged.
+/// behalf, and an editor user are each accepted. The Services hold no
+/// `executions:read`, so enqueue cannot come to depend on it; a separate
+/// reader observes each execution. A Service granted `verifier:run` only on
+/// another Verifier is refused with one audited denial before anything is
+/// staged.
 ///
 /// # Panics
 /// Panics when the server fails to start, a fixture write fails, a route fails
@@ -789,6 +795,10 @@ async fn enqueue_is_authorized_by_rbac_alone() {
     let body = fixture.request(&fixture.assertion, json!(1));
     server
         .seed_role("vq_cards", &[Permission::card_read()])
+        .await
+        .expect("role seeds");
+    server
+        .seed_role("vq_executions", &[Permission::executions_read_any()])
         .await
         .expect("role seeds");
     server
@@ -821,10 +831,20 @@ async fn enqueue_is_authorized_by_rbac_alone() {
         .await
         .expect("editor acts on the unrelated Service's behalf");
     let (_, editor_jwt) = user(&server, "vq-editor", &["editor"]).await;
+    let (_, reader_jwt) = user(&server, "vq-reader", &["vq_executions"]).await;
+    let mut executions = Vec::new();
     for jwt in [&owner_jwt, &foreign_jwt, &delegated, &editor_jwt] {
         let (status, accepted) = enqueue(&server, jwt, &body, None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
-        visible_execution(&server, jwt, execution_id(&accepted)).await;
+        let execution = execution_id(&accepted);
+        visible_execution(&server, &reader_jwt, execution).await;
+        executions.push(execution);
+    }
+    for (jwt, execution) in [&owner_jwt, &foreign_jwt].into_iter().zip(executions) {
+        let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
+        let (status, problem) = get(&server, jwt, &uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
     }
     assert_eq!(
         decisions(&server, "verification.enqueue", owner.id().as_uuid()).await,
@@ -3733,78 +3753,6 @@ async fn details_preserve_visibility_and_read_authority() {
         "{problem}"
     );
     server.shutdown().await.expect("test server shuts down");
-}
-
-/// Call one `/mcp` tool as `jwt` and return its JSON-RPC answer.
-///
-/// # Panics
-/// Panics when the request cannot be built, the transport does not answer
-/// `200 OK`, or the answer is not JSON.
-async fn mcp_call(server: &WyrdTestServer, jwt: &str, tool: &str, arguments: &Value) -> Value {
-    let version = "2026-07-28";
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": tool,
-            "arguments": arguments,
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": version,
-                "io.modelcontextprotocol/clientInfo": {"name": "target-journey", "version": "1"},
-                "io.modelcontextprotocol/clientCapabilities": {},
-            },
-        },
-    });
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("/mcp")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("mcp-protocol-version", version)
-        .header("mcp-method", "tools/call")
-        .header("mcp-name", tool)
-        .body(Body::from(body.to_string()))
-        .expect("MCP request builds");
-    let response = server
-        .oneshot_authenticated(jwt, request)
-        .await
-        .expect("MCP responds");
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 1 << 22)
-        .await
-        .expect("body reads");
-    let text = String::from_utf8_lossy(&bytes);
-    assert_eq!(status, StatusCode::OK, "{text}");
-    let message = text
-        .lines()
-        .find_map(|line| line.strip_prefix("data:"))
-        .unwrap_or(&text);
-    serde_json::from_str(message.trim()).expect("JSON-RPC answer")
-}
-
-/// Assert an HTTP answer is the wrong-target refusal naming `target`.
-///
-/// # Panics
-/// Panics when the status, code, or named target differs.
-fn assert_wrong_target_http(target: &str, (status, body): &(StatusCode, Value)) {
-    assert_eq!(*status, StatusCode::MISDIRECTED_REQUEST, "{body}");
-    assert_eq!(body["code"], "WYRD_VERIFICATION_421_WRONG_TARGET", "{body}");
-    assert_eq!(body["details"]["target"], target, "{body}");
-}
-
-/// Assert an MCP answer is the wrong-target refusal naming `target`.
-///
-/// # Panics
-/// Panics when the answer is not a JSON-RPC error carrying that refusal.
-fn assert_wrong_target_mcp(target: &str, answer: &Value) {
-    let problem = &answer["error"]["data"];
-    assert_eq!(
-        problem["code"], "WYRD_VERIFICATION_421_WRONG_TARGET",
-        "{answer}"
-    );
-    assert_eq!(problem["details"]["target"], target, "{answer}");
 }
 
 /// A `direct` server judges synchronous `verify` over HTTP and MCP and

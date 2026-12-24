@@ -1130,6 +1130,8 @@ test(
         const refusals: ReadonlyArray<readonly [string, string, RegExp]> = [
           ['revision', consolePath(tenant, `/dashboards/${crypto.randomUUID()}`, { revision: '0' }), /Invalid link parameter/],
           ['enum', consolePath(tenant, '/verify', { ...bounds, sort: 'mood' }), /Invalid link parameter/],
+          ['unknown Verify parameter', consolePath(tenant, '/verify', { q: 'alpha' }), /Invalid link parameter/],
+          ['unknown Observe parameter', consolePath(tenant, '/observe', { ...bounds, q: 'alpha' }), /Invalid link parameter/],
           ['tuple', consolePath(tenant, '/observe', { ...bounds, tab: 'logs', log: { row_id: 'only-half' } }), /Invalid link parameter/],
           ['comma list', consolePath(tenant, '/verify', { ...bounds, facets: 'verdict,status' }), /Invalid link parameter/],
           ['reversed bounds', consolePath(tenant, '/verify', { from: bounds.to, to: bounds.from }), /Invalid time range/],

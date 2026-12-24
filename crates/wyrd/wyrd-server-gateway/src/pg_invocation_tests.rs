@@ -1,7 +1,7 @@
 //! Postgres-backed proofs for governed gateway invocation, cross-replica
 //! admission, and ledger settlement.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs::Permissions;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::PermissionsExt as _;
@@ -26,7 +26,6 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -69,6 +68,10 @@ use wyrd_server_http::WyrdErrorResponse;
 use wyrd_server_http::middleware::body_limit::BodyCustody;
 use wyrd_server_outbox::capture::object_path;
 use wyrd_server_outbox::recording::RecordingScribe;
+
+use observers::{SeriesRecorder, TraceBuffer};
+
+mod observers;
 
 /// Dispatch recording the CPU lane context each attempt runs in, then
 /// waiting until released, as an attempt waits on its provider.
@@ -3971,30 +3974,32 @@ async fn gateway_capture_records_metadata_under_every_policy_and_never_affects_t
     drain_gateway(&unavailable).await;
 }
 
-/// Saturated capture cannot refuse a provider call or lose its budget charge.
-/// Bound and metadata-only calls still complete. A later payload is captured
-/// once capacity returns.
+/// Proves a standalone payload-capturing call waits for a Scribe outbox
+/// capture slot during admission instead of having its capture shed, while a
+/// bound verification call, and any call recording metadata alone, never
+/// waits for one.
 ///
-/// A 100 input and 50 output token answer costs USD 0.0006 at the seeded rates.
+/// While every reservable slot is held, a payload-capturing call with a
+/// short deadline is refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`
+/// after waiting out that deadline, before any provider sees it. A call
+/// bound to its own deadline, as a verification lane's call is, is
+/// dispatched at once and answers well before that bound. A standalone call
+/// admitted while the slots are held waits, is admitted once they are
+/// released, answers, and its capture row is written. Under the `Metadata`
+/// policy a call with the same short deadline answers at once while every
+/// slot is held, and its row is still written.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_capture_pressure_preserves_dispatch_and_spend() {
+async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
     let (state, scribe) = crate::state::test_support::attach_recording_scribe(
         replica(&fixture, dispatch.clone()).await,
     );
-    configure(
-        &state,
-        tenant,
-        json!([]),
-        daily_budget("1"),
-        "allow_unpriced",
-    )
-    .await;
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
     GatewayAdministration::new(&state)
         .put_capture(
             &admin(tenant),
@@ -4014,20 +4019,25 @@ async fn console_capture_pressure_preserves_dispatch_and_spend() {
         .reserve(reservable)
         .expect("every reservable slot is held");
 
-    dispatch.push(Step::Return(completed(100, 50)));
-    let answer = GatewayInvocation::new(&state)
+    let started = tokio::time::Instant::now();
+    let refused = GatewayInvocation::new(&state)
         .invoke(
             &caller,
-            request("dep-a/a", Some((1000, 500)), Duration::from_secs(2)),
+            request("dep-a/a", Some((1000, 500)), Duration::from_millis(200)),
         )
         .await
-        .expect("capture pressure cannot refuse a provider call");
-    assert_eq!(answer.status, 200);
-    assert_eq!(dispatch.seen(), ["dep-a"]);
-    drain_gateway(&state).await;
-    assert_eq!(
-        day_spend(&fixture, tenant).await,
-        GatewayCost::parse("0.0006").expect("cost")
+        .expect_err("no capture slot frees before the deadline");
+    assert!(
+        matches!(refused, WyrdError::GatewayCaptureStagingFull { .. }),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "the call waited for its deadline before refusing"
+    );
+    assert!(
+        dispatch.seen().is_empty(),
+        "a refused call reaches no provider"
     );
 
     // A bound call never waits for a capture slot: it is dispatched while
@@ -4051,11 +4061,14 @@ async fn console_capture_pressure_preserves_dispatch_and_spend() {
     );
     assert_eq!(
         dispatch.seen().len(),
-        2,
+        1,
         "the bound call reached its provider"
     );
 
-    drop(held);
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+    });
     dispatch.push(Step::Return(completed(100, 50)));
     let answered = GatewayInvocation::new(&state)
         .invoke(
@@ -4063,7 +4076,8 @@ async fn console_capture_pressure_preserves_dispatch_and_spend() {
             request("dep-a/a", Some((1000, 500)), Duration::from_secs(10)),
         )
         .await
-        .expect("a call after capacity returns is admitted");
+        .expect("a call waiting for a freed slot is admitted");
+    release.await.expect("release task");
     assert_eq!(answered.status, 200);
     drain_gateway(&state).await;
     captured(&scribe, answered.call_id);
@@ -5295,128 +5309,6 @@ async fn gateway_capture_policy_change_affects_only_later_admissions() {
         metadata.as_u64().expect("a version") < disabled.as_u64().expect("a version"),
         "the in-flight call keeps the earlier Metadata version"
     );
-}
-
-/// Recorder keeping every registered metric series and each gauge's value.
-#[derive(Default)]
-struct SeriesRecorder {
-    /// Every registered series rendered as `name{label=value,...}`.
-    series: Mutex<BTreeSet<String>>,
-    /// Gauge values by rendered series.
-    gauges: Mutex<HashMap<String, Arc<metrics::atomics::AtomicU64>>>,
-}
-
-impl SeriesRecorder {
-    /// Records `key` and returns its rendered series.
-    fn register(&self, key: &metrics::Key) -> String {
-        let mut labels = key
-            .labels()
-            .map(|label| format!("{}={}", label.key(), label.value()))
-            .collect::<Vec<_>>();
-        labels.sort();
-        let rendered = format!("{}{{{}}}", key.name(), labels.join(","));
-        self.series.lock().expect("series").insert(rendered.clone());
-        rendered
-    }
-
-    /// Current value of the gauge `series`, or zero when never registered.
-    fn gauge(&self, series: &str) -> f64 {
-        self.gauges
-            .lock()
-            .expect("gauges")
-            .get(series)
-            .map_or(0.0, |value| {
-                f64::from_bits(value.load(std::sync::atomic::Ordering::Relaxed))
-            })
-    }
-}
-
-impl metrics::Recorder for SeriesRecorder {
-    /// Ignores descriptions.
-    fn describe_counter(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-    /// Ignores descriptions.
-    fn describe_gauge(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-    /// Ignores descriptions.
-    fn describe_histogram(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-    /// Records the series of a counter.
-    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
-        self.register(key);
-        metrics::Counter::noop()
-    }
-    /// Records the series of a gauge and tracks its value.
-    fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
-        let series = self.register(key);
-        metrics::Gauge::from_arc(Arc::clone(
-            self.gauges
-                .lock()
-                .expect("gauges")
-                .entry(series)
-                .or_default(),
-        ))
-    }
-    /// Records the series of a histogram.
-    fn register_histogram(
-        &self,
-        key: &metrics::Key,
-        _: &metrics::Metadata<'_>,
-    ) -> metrics::Histogram {
-        self.register(key);
-        metrics::Histogram::noop()
-    }
-}
-
-/// Shared buffer receiving formatted trace output.
-#[derive(Clone, Default)]
-struct TraceBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl TraceBuffer {
-    /// Everything written so far.
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().expect("trace buffer")).into_owned()
-    }
-}
-
-impl std::io::Write for TraceBuffer {
-    /// Appends formatted trace output.
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("trace buffer")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    /// Nothing is buffered outside the shared vector.
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for TraceBuffer {
-    type Writer = Self;
-
-    /// Hands out a handle to the shared buffer.
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
 }
 
 /// Integrated security and observability proof over a real provider adapter

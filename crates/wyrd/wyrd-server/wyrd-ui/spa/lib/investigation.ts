@@ -3,10 +3,11 @@
  * route, and the one lifecycle that applies filter edits and refreshes a live
  * window.
  *
- * A parser never drops or repairs a malformed parameter. It returns the problem
- * instead, so a page refuses to read anything rather than reading a different
- * population than the link names. Parsed values are canonical and JSON-safe:
- * parsing a parsed value returns it unchanged.
+ * A parser never drops or repairs a malformed parameter, and Verify and Observe
+ * refuse one they do not define. It returns the problem instead, so a page
+ * refuses to read anything rather than reading a different population than the
+ * link names. Parsed values are canonical and JSON-safe: parsing a parsed value
+ * returns it unchanged.
  */
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from '@tanstack/react-router';
@@ -234,6 +235,16 @@ function present<T extends object>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, member]) => member !== undefined)) as T;
 }
 
+/**
+ * The parsed members of a route's whole search, refusing a parameter the route
+ * does not define: ignoring one would open a wider population than the link names.
+ */
+function closed<T extends object>(raw: RawSearch, value: T): T {
+  const unknown = Object.keys(raw).find((key) => raw[key] !== undefined && !Object.hasOwn(value, key));
+  if (unknown !== undefined) return refuse(unknown, 'is not a known parameter.');
+  return present(value);
+}
+
 /** A nested object from the URL, refusing members it does not define. */
 function nested(raw: RawSearch, name: string, members: readonly string[]): RawSearch | undefined {
   const value = raw[name];
@@ -320,7 +331,7 @@ export interface VerifySearch extends Partial<UtcRange>, Partial<Record<VerifySe
 
 export function parseVerifySearch(raw: RawSearch): SearchResult<VerifySearch> {
   return attempt(() =>
-    present<VerifySearch>({
+    closed<VerifySearch>(raw, {
       ...range(raw),
       where: predicate(raw, 'where'),
       service: selection(raw, 'service'),
@@ -573,7 +584,7 @@ export function parseObserveSearch(raw: RawSearch): SearchResult<ObserveSearch> 
     const groupBy = orderedList(raw, 'groupBy');
     const facets: readonly ObserveFacet[] =
       tab === 'logs' ? LOG_FACETS : tab === 'traces' || tab === 'spans' ? TRACE_FACETS : OBSERVE_FACETS;
-    return present<ObserveSearch>({
+    return closed<ObserveSearch>(raw, {
       tab,
       ...range(raw),
       ...observeSelections(raw),

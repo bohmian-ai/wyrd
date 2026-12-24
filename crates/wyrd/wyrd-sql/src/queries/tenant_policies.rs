@@ -153,6 +153,23 @@ SELECT p.data_tenant_id, p.revision, p.has_budget, p.resources, p.operator_resou
    AND s.data_tenant_id = ANY($1)
  WHERE p.data_tenant_id = ANY($1)";
 
+/// Most tenants one [`budget_measurement_page`] statement reads.
+const MEASUREMENT_PAGE: i64 = 256;
+
+/// One keyset page of tenants, each with whether its budget is unmeasured.
+/// The page is keyed on `platform.tenants`, whose row policy keeps the planner
+/// on the primary key, and computes the state per row rather than filtering on
+/// it, so its work is bounded however few tenants have a budget.
+const MEASUREMENT_PAGE_SQL: &str = "
+SELECT t.data_tenant_id,
+       COALESCE(p.has_budget, false) AND s.data_tenant_id IS NULL AS unmeasured
+  FROM platform.tenants t
+  LEFT JOIN wyrd.tenant_policies p ON p.data_tenant_id = t.data_tenant_id
+  LEFT JOIN wyrd.tenant_storage_summary s ON s.data_tenant_id = t.data_tenant_id
+ WHERE t.data_tenant_id > $1
+ ORDER BY t.data_tenant_id
+ LIMIT $2";
+
 /// Schedules a new pricing revision from the start of the next UTC month,
 /// so a month already begun keeps the revision it started with.
 const PUT_PRICING_SQL: &str = "
@@ -383,8 +400,10 @@ pub struct TenantStorageSummaryRow {
     pub stored_bytes: i64,
     /// When the summary was measured.
     pub measured_at: DateTime<Utc>,
-    /// Exclusive end of the latest reconciled storage hour.
-    pub reconciled_through: DateTime<Utc>,
+    /// Exclusive end of the latest reconciled storage hour; `None` when only
+    /// current capacity was measured. The `NOT NULL` column stores `None` as
+    /// `epoch`, which reads map back.
+    pub reconciled_through: Option<DateTime<Utc>>,
 }
 
 /// One server's current-period ingress byte total for `wyrd.tenant_ingress_budget_usage`.
@@ -552,13 +571,47 @@ pub async fn upsert_tenant_storage_summary(
         "INSERT INTO wyrd.tenant_storage_summary
                 (data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
                  measured_at, reconciled_through)
-         VALUES ($1, $2, $3, $4, $5, $6)
+         VALUES ($1, $2, $3, $4, $5, COALESCE($6, 'epoch'::timestamptz))
          ON CONFLICT (data_tenant_id) DO UPDATE SET
              standalone_bytes   = EXCLUDED.standalone_bytes,
              bifrost_bytes      = EXCLUDED.bifrost_bytes,
              stored_bytes       = EXCLUDED.stored_bytes,
              measured_at        = EXCLUDED.measured_at,
              reconciled_through = EXCLUDED.reconciled_through",
+    )
+    .bind(summary.data_tenant_id)
+    .bind(summary.standalone_bytes)
+    .bind(summary.bifrost_bytes)
+    .bind(summary.stored_bytes)
+    .bind(summary.measured_at)
+    .bind(summary.reconciled_through)
+    .execute(operator.pool())
+    .await?;
+    Ok(())
+}
+
+/// Inserts `summary` as the storage reconciler's startup pass, when its tenant
+/// still has a budget and no summary.
+///
+/// Both are rechecked by the insert itself, so a budget disabled or a summary
+/// written since the pass listed the tenant leaves the table unchanged and
+/// hints no replica.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write.
+// tenant-isolation: cross-tenant OperatorPool
+pub async fn insert_tenant_storage_summary(
+    operator: &OperatorPool,
+    summary: &TenantStorageSummaryRow,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO wyrd.tenant_storage_summary
+                (data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
+                 measured_at, reconciled_through)
+         SELECT p.data_tenant_id, $2, $3, $4, $5, COALESCE($6, 'epoch'::timestamptz)
+           FROM wyrd.tenant_policies p
+          WHERE p.data_tenant_id = $1 AND p.has_budget
+         ON CONFLICT (data_tenant_id) DO NOTHING",
     )
     .bind(summary.data_tenant_id)
     .bind(summary.standalone_bytes)
@@ -581,7 +634,7 @@ pub async fn read_tenant_storage_summary(
 ) -> Result<Option<TenantStorageSummaryRow>, Error> {
     sqlx::query_as::<_, TenantStorageSummaryRow>(
         "SELECT data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
-                measured_at, reconciled_through
+                measured_at, NULLIF(reconciled_through, 'epoch') AS reconciled_through
            FROM wyrd.tenant_storage_summary
           WHERE data_tenant_id = $1",
     )
@@ -601,7 +654,7 @@ pub async fn read_tenant_storage_summary_operator(
 ) -> Result<Option<TenantStorageSummaryRow>, Error> {
     sqlx::query_as::<_, TenantStorageSummaryRow>(
         "SELECT data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
-                measured_at, reconciled_through
+                measured_at, NULLIF(reconciled_through, 'epoch') AS reconciled_through
            FROM wyrd.tenant_storage_summary
           WHERE data_tenant_id = $1",
     )
@@ -633,6 +686,51 @@ pub async fn list_reconcilable_tenants(
         .collect())
 }
 
+/// One page of tenants for the storage reconciler's startup pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetMeasurementPage {
+    /// Non-system tenants on this page with a budget but no storage summary.
+    pub unmeasured: Vec<DataTenantId>,
+    /// Where the next page starts; `None` when this page ends the listing.
+    pub next: Option<Uuid>,
+}
+
+/// One tenant of a [`budget_measurement_page`] read.
+#[derive(sqlx::FromRow)]
+struct MeasurementRow {
+    /// The tenant.
+    data_tenant_id: Uuid,
+    /// Whether it has a budget and no storage summary.
+    unmeasured: bool,
+}
+
+/// Reads the page of tenants after `after`, in tenant order, and reports
+/// which budgeted tenants have no storage summary yet.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+// tenant-isolation: cross-tenant OperatorPool
+pub async fn budget_measurement_page(
+    operator: &OperatorPool,
+    after: Option<Uuid>,
+) -> Result<BudgetMeasurementPage, Error> {
+    let rows: Vec<MeasurementRow> = sqlx::query_as(MEASUREMENT_PAGE_SQL)
+        .bind(after.unwrap_or_else(Uuid::nil))
+        .bind(MEASUREMENT_PAGE)
+        .fetch_all(operator.pool())
+        .await?;
+    let full = i64::try_from(rows.len()).is_ok_and(|read| read == MEASUREMENT_PAGE);
+    Ok(BudgetMeasurementPage {
+        next: rows.last().filter(|_| full).map(|row| row.data_tenant_id),
+        unmeasured: rows
+            .into_iter()
+            .filter(|row| row.unmeasured)
+            .filter_map(|row| DataTenantId::new(row.data_tenant_id).ok())
+            .filter(|tenant| *tenant != DataTenantId::SYSTEM_OWNER)
+            .collect(),
+    })
+}
+
 #[cfg(test)]
 mod pg_tests {
     use serde_json::Value;
@@ -640,7 +738,9 @@ mod pg_tests {
     use sqlx::types::Json;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{ENTRIES_SQL, POLICY_SQL, USAGE_REPORT_SQL};
+    use super::{
+        ENTRIES_SQL, MEASUREMENT_PAGE, MEASUREMENT_PAGE_SQL, POLICY_SQL, USAGE_REPORT_SQL,
+    };
 
     /// Tenants seeded so a scan would show; few of them carry a budget.
     const TENANTS: i32 = 5_000;
@@ -828,6 +928,72 @@ mod pg_tests {
                 .any(|node| node
                     .ends_with("usage_pricing_revisions_data_tenant_id_effective_from_key")),
             "reads pricing through its tenant and month key: {nodes:?}"
+        );
+    }
+
+    /// The startup listing seeks its keys without a sequential scan or sort
+    /// when few of many tenants carry a budget.
+    ///
+    /// # Panics
+    /// Panics when seeding or `EXPLAIN` fails, or the plan scans or sorts.
+    #[tokio::test]
+    async fn budget_measurement_page_seeks_its_keys() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenants: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT wyrd.uuid_v7(), 'unmeasured-' || g, 'Unmeasured', 'active'
+               FROM generate_series(1, $1) g
+             RETURNING data_tenant_id",
+        )
+        .bind(TENANTS)
+        .fetch_all(&superuser)
+        .await
+        .expect("tenants seed");
+        sqlx::query(
+            "UPDATE wyrd.tenant_policies
+                SET resources = '{\"object_storage\": {\"bytes\": 1000}}'
+              WHERE data_tenant_id = ANY($1)",
+        )
+        .bind(&tenants[..50])
+        .execute(&superuser)
+        .await
+        .expect("budgets seed");
+        sqlx::query(
+            "INSERT INTO wyrd.tenant_storage_summary
+                    (data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
+                     measured_at, reconciled_through)
+             SELECT t, 100, 0, 100, statement_timestamp(), statement_timestamp()
+               FROM unnest($1::uuid[]) AS t",
+        )
+        .bind(&tenants[25..])
+        .execute(&superuser)
+        .await
+        .expect("storage summary seeds");
+        sqlx::query("ANALYZE platform.tenants, wyrd.tenant_policies, wyrd.tenant_storage_summary")
+            .execute(&superuser)
+            .await
+            .expect("analyzes");
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {MEASUREMENT_PAGE_SQL}"
+        )))
+        .bind(uuid::Uuid::nil())
+        .bind(MEASUREMENT_PAGE)
+        .fetch_one(fixture.operator_pool().pool())
+        .await
+        .expect("listing explains");
+        let nodes = nodes(&plan);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| !node.starts_with("Seq Scan") && !node.starts_with("Sort")),
+            "no scan or sort: {nodes:?}"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.ends_with(" tenants tenants_pkey")),
+            "pages through the primary key: {nodes:?}"
         );
     }
 

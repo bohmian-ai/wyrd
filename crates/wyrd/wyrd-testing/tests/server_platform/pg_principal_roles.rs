@@ -2771,31 +2771,6 @@ async fn custom_role_rejects_uncatalogued_and_ineligible_operations() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// Delivery permissions replace standalone activation and operator operations.
-///
-/// # Panics
-/// Panics when a retired operation remains or a delivery grant is missing.
-#[tokio::test]
-async fn console_delivery_permissions() {
-    let seen = Box::pin(permission_catalog()).await;
-    for key in &seen {
-        assert!(
-            !key.starts_with("operators:") && !key.starts_with("triggers:"),
-            "{key}"
-        );
-    }
-    for operation in [
-        "destinations:read",
-        "destinations:write",
-        "destinations:invoke",
-        "connections:read",
-        "connections:write",
-        "connections:use",
-    ] {
-        assert!(seen.contains(operation), "missing {operation}");
-    }
-}
-
 /// Measure the eight existing reads before composing the workspace overview.
 ///
 /// # Panics

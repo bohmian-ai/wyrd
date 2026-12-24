@@ -44,7 +44,7 @@ sqlx = { workspace = true, features = ["postgres", "uuid", "json"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
-wyrd-dev-fixtures = { workspace = true, features = ["pg"] }
+wyrd-dev-fixtures = { workspace = true, features = ["pg", "tracing"] }
 
 [lints]
 workspace = true

@@ -213,7 +213,7 @@ impl AgentToolset for FixedToolset {
 /// Panics when the static Prompt is invalid.
 fn text_prompt() -> Prompt {
     openai_chat(
-        "gpt-test",
+        "gpt-4o",
         OpenAiChatOptions {
             messages: vec!["Summarize: {{document}}".to_owned()],
             ..OpenAiChatOptions::default()
@@ -1923,17 +1923,14 @@ fn last_user_turn(request: &ProviderRequest) -> String {
         .unwrap_or_default()
 }
 
-/// Decode the policy through the same wire form as a registered Agent check.
+/// Require citations through the same wire form as a registered Agent check.
 ///
 /// # Panics
 /// Panics if the policy or the inline judge fails to round-trip.
-fn required_judge(call: &AgentCall, precision: &str) -> Check {
+fn required_judge(call: &AgentCall) -> Check {
     let mut check = json!(Check::Agent(call.clone().into()));
     check["citations_required"] = json!(true);
-    if precision != "source" {
-        check["citation_precision"] = json!(precision);
-    }
-    serde_json::from_value(check).expect("a required Agent check accepts this precision")
+    serde_json::from_value(check).expect("a required Agent check decodes")
 }
 
 /// One complete provider answer, with a distinct reason to identify the turn.
@@ -1941,84 +1938,6 @@ fn cited_answer(reason: &str, citations: Value) -> ProviderResponse {
     openai_text_response(
         &json!({"outcome": "passed", "reason": reason, "citations": citations}).to_string(),
     )
-}
-
-/// Reuse one prepared Prompt across precision changes. A direct citation
-/// supplies its own quote even with tool references enabled.
-///
-/// # Panics
-/// Panics if the stored Prompt changes, guidance crosses calls, or a
-/// direct citation needs a repair despite an exact passage.
-#[tokio::test(flavor = "multi_thread")]
-async fn precision_guidance_is_invocation_local() {
-    let call = reading(named_judge(json!("verdict")));
-    let sequence = ["source", "passage", "location", "passage", "source"];
-    let citation = json!({"slot": "deck", "locator": {"page": 3}, "quote": "revenue is 42"});
-    let (executor, provider) = recording(
-        sequence
-            .iter()
-            .map(|_| cited_answer("direct", json!([citation])))
-            .collect(),
-    );
-    let executor = executor.with_toolset(Arc::new(FixedToolset));
-    for (at, precision) in sequence.into_iter().enumerate() {
-        let check = required_judge(&call, precision);
-        let stored = json!(check);
-        let output = execute_workspace(&executor, &check, from_deck(json!("revenue is 42")), 1)
-            .await
-            .expect("the direct passage validates");
-        assert_eq!(json!(output.verdict.citations), json!([citation]));
-        assert_eq!(json!(check), stored);
-        let requests = provider.requests.lock().expect("unpoisoned");
-        assert_eq!(requests.len(), at + 1);
-        let schema = &json!(requests[at])["body"]["response_format"]["json_schema"]["schema"];
-        let reference = schema["$defs"]["Citation"]["anyOf"]
-            .as_array()
-            .expect("citation alternatives")
-            .iter()
-            .find(|variant| variant["properties"].get("reference").is_some())
-            .expect("reference citation");
-        for (members, expected) in [
-            (
-                &reference["properties"]["quote"]["type"],
-                ["string", "null"],
-            ),
-            (&reference["required"], ["reference", "quote"]),
-        ] {
-            let members = members.as_array().expect("schema members");
-            assert_eq!(members.len(), expected.len(), "{members:?}");
-            for name in expected {
-                assert!(
-                    members.iter().any(|item| item == name),
-                    "missing {name} in {members:?}"
-                );
-            }
-        }
-        let guidance = [
-            &schema["properties"]["citations"]["description"],
-            &schema["$defs"]["Citation"]["description"],
-            &reference["description"],
-            &reference["properties"]["quote"]["description"],
-        ]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-        let selects = guidance.contains("null")
-            && ["shown", "displayed", "returned"]
-                .iter()
-                .any(|word| guidance.contains(word));
-        assert_eq!(selects, precision == "passage", "{precision}: {guidance}");
-        if selects {
-            assert!(
-                ["substring", "narrow", "part of", "portion"]
-                    .iter()
-                    .any(|word| guidance.contains(word)),
-                "{guidance}"
-            );
-        }
-    }
 }
 
 /// Issue a page reference in a separate attempt's registry.
@@ -2048,7 +1967,7 @@ fn deck_read() -> ReferencedToolset {
 /// # Panics
 /// Panics on cross-attempt resolution, leaked evidence, or extra turns.
 #[tokio::test(flavor = "multi_thread")]
-async fn precision_reference_scope_survives_repair_and_exhaustion() {
+async fn reference_scope_survives_repair_and_exhaustion() {
     let call = iterations(reading(named_judge(json!("verdict"))), 3);
     let old = deck_read();
     let stale = old.id.clone();
@@ -2056,7 +1975,7 @@ async fn precision_reference_scope_survives_repair_and_exhaustion() {
     let (executor, _) = recording(vec![read_call(), cited_answer("first", valid(&stale))]);
     let first = execute_workspace(
         &executor.with_toolset(Arc::new(old)),
-        &required_judge(&call, "source"),
+        &required_judge(&call),
         from_deck(json!("report")),
         1,
     )
@@ -2065,88 +1984,76 @@ async fn precision_reference_scope_survives_repair_and_exhaustion() {
     assert_eq!(first.verdict.citations[0].locator, Some(Locator::Page(3)));
 
     let foreign = deck_read();
-    for precision in ["source", "passage"] {
-        for exhaust in [false, true] {
-            let current = deck_read();
-            let bad = json!([
-                {"slot": "deck", "locator": {"page": 3}, "quote": "revenue is 42"},
-                {"reference": stale, "quote": "secret-quote"},
-                {"reference": foreign.id, "quote": null},
-                {"reference": "ref-never-issued", "quote": null},
-            ]);
-            let fixed = if exhaust {
-                bad.clone()
-            } else if precision == "source" {
-                valid(&current.id)
-            } else {
-                json!([bad[0]])
+    for exhaust in [false, true] {
+        let current = deck_read();
+        let bad = json!([
+            {"slot": "deck", "locator": {"page": 3}, "quote": "revenue is 42"},
+            {"reference": stale, "quote": "secret-quote"},
+            {"reference": foreign.id, "quote": null},
+            {"reference": "ref-never-issued", "quote": null},
+        ]);
+        let fixed = if exhaust {
+            bad.clone()
+        } else {
+            valid(&current.id)
+        };
+        let (executor, provider) = recording(vec![
+            read_call(),
+            cited_answer("invalid", bad),
+            cited_answer("last", fixed),
+        ]);
+        let id = current.id.clone();
+        let result = execute_workspace(
+            &executor.with_toolset(Arc::new(current)),
+            &required_judge(&call),
+            from_deck(json!("revenue is 42")),
+            2,
+        )
+        .await;
+        let requests = provider.requests.lock().expect("unpoisoned");
+        assert_eq!(requests.len(), 3);
+        let correction = last_user_turn(&requests[2]);
+        assert!(!correction.contains("citations[0]"), "{correction}");
+        for at in 1..=3 {
+            assert!(
+                correction.contains(&format!("citations[{at}]: ")),
+                "{correction}"
+            );
+        }
+        for secret in [
+            &stale[..],
+            &foreign.id,
+            &id,
+            "secret-quote",
+            "revenue is 42",
+            "ref-never-issued",
+        ] {
+            assert!(!correction.contains(secret), "{correction}");
+        }
+        if exhaust {
+            let Err(BlockError::Terminal { reason }) = result else {
+                panic!("expected invalid output, got {result:?}")
             };
-            let (executor, provider) = recording(vec![
-                read_call(),
-                cited_answer("invalid", bad),
-                cited_answer("last", fixed),
-            ]);
-            let id = current.id.clone();
-            let result = execute_workspace(
-                &executor.with_toolset(Arc::new(current)),
-                &required_judge(&call, precision),
-                from_deck(json!("revenue is 42")),
-                2,
-            )
-            .await;
-            let requests = provider.requests.lock().expect("unpoisoned");
-            assert_eq!(requests.len(), 3);
-            let correction = last_user_turn(&requests[2]);
-            assert!(!correction.contains("citations[0]"), "{correction}");
-            for at in 1..=3 {
-                assert!(
-                    correction.contains(&format!("citations[{at}]: ")),
-                    "{correction}"
-                );
-            }
-            for secret in [
-                &stale[..],
-                &foreign.id,
-                &id,
-                "secret-quote",
-                "revenue is 42",
-                "ref-never-issued",
-            ] {
-                assert!(!correction.contains(secret), "{correction}");
-            }
-            if exhaust {
-                let Err(BlockError::Terminal { reason }) = result else {
-                    panic!("expected invalid output, got {result:?}")
-                };
-                assert!(
-                    reason.contains("reference")
-                        && !reason.contains(&stale)
-                        && !reason.contains(&foreign.id),
-                    "{reason}"
-                );
-            } else {
-                let output = result.expect("corrected judgment");
-                assert_eq!(output.verdict.reason, "last");
-                assert_eq!(output.verdict.citations.len(), 1);
-                let citation = &output.verdict.citations[0];
-                assert_eq!(citation.slot.as_str(), "deck");
-                assert_eq!(citation.locator, Some(Locator::Page(3)));
-                assert_eq!(
-                    citation.quote.as_deref(),
-                    (precision == "passage").then_some("revenue is 42")
-                );
-            }
+            assert!(
+                reason.contains("reference")
+                    && !reason.contains(&stale)
+                    && !reason.contains(&foreign.id),
+                "{reason}"
+            );
+        } else {
+            let output = result.expect("corrected judgment");
+            assert_eq!(output.verdict.reason, "last");
+            assert_eq!(output.verdict.citations.len(), 1);
+            let citation = &output.verdict.citations[0];
+            assert_eq!(citation.slot.as_str(), "deck");
+            assert_eq!(citation.locator, Some(Locator::Page(3)));
+            assert!(citation.quote.is_none());
         }
     }
 }
 
-/// A reachable document whose original is available unless the first
-/// validation attempt encounters process pressure or a storage outage.
-#[derive(Default)]
-struct ReviewEvidence {
-    /// The first access failure, consumed exactly once.
-    fault: std::sync::Mutex<Option<BlockError>>,
-}
+/// A reachable document whose original is always available.
+struct ReviewEvidence;
 
 #[async_trait]
 impl EvidenceReader for ReviewEvidence {
@@ -2165,14 +2072,11 @@ impl EvidenceReader for ReviewEvidence {
     /// must still fail after a model exhausts the correction budget.
     ///
     /// # Errors
-    /// Returns the configured first validation failure.
+    /// Never fails.
     ///
     /// # Panics
-    /// Panics on a poisoned probe or if a pull request reaches this reader.
+    /// Panics if another slot reaches this reader.
     async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
-        if let Some(error) = self.fault.lock().expect("unpoisoned").take() {
-            return Err(error);
-        }
         Ok(citations
             .iter()
             .map(|c| {
@@ -2194,14 +2098,12 @@ impl EvidenceReader for ReviewEvidence {
 /// Run the Agent loop and its final classification with the same reader.
 ///
 /// # Errors
-/// Propagates engine failures including capacity refusal.
+/// Propagates engine failures.
 ///
 /// # Panics
 /// Panics on an invalid fixture.
 async fn reviewed_document(
-    precision: &str,
     responses: Vec<ProviderResponse>,
-    evidence: Arc<ReviewEvidence>,
 ) -> (
     Result<
         vala_verify::blocks::Retained<wyrd_spec::verification::execution::ExecutedOutcome>,
@@ -2210,8 +2112,9 @@ async fn reviewed_document(
     Recording,
 ) {
     let call = iterations(reading(named_judge(json!("verdict"))), 2);
-    let check = bound(required_judge(&call, precision));
+    let check = bound(required_judge(&call));
     let (executor, provider) = recording(responses);
+    let evidence = Arc::new(ReviewEvidence);
     let spec = json!({
         "inputs": {"document": {"type": "json"}},
         "requirements": [{"id": "grounded", "statement": "Grounded", "check": check}]
@@ -2228,198 +2131,67 @@ async fn reviewed_document(
     (result, provider)
 }
 
-/// A genuine original, its root, a location and its highlight cross the
+/// A genuine original, its root, a location and its exact quote cross the
 /// same review and settlement sites. A final rejected citation keeps its
 /// diagnostic and cannot become an accepted judgment.
 ///
 /// # Panics
 /// Panics on a spurious or missing correction, or lost final diagnostics.
 #[tokio::test(flavor = "multi_thread")]
-async fn precision_direct_citations_repair_and_settle() {
+async fn direct_citations_repair_and_settle() {
     let cited =
         |locator: Value, quote: Value| json!({"slot":"document","locator":locator,"quote":quote});
     let location = json!({"json_pointer":"/text"});
     let exact = cited(location.clone(), json!("report"));
     let cases = [
-        (cited(Value::Null, Value::Null), 0),
-        (cited(json!({"json_pointer":""}), Value::Null), 0),
-        (cited(location.clone(), Value::Null), 1),
-        (exact.clone(), 2),
-        (cited(location, json!("private-alteration")), -1),
+        (cited(Value::Null, Value::Null), true),
+        (cited(json!({"json_pointer":""}), Value::Null), true),
+        (cited(location.clone(), Value::Null), true),
+        (exact.clone(), true),
+        (cited(location, json!("private-alteration")), false),
     ];
-    for (level, precision) in [(0, "source"), (1, "location"), (2, "passage")] {
-        for (initial, supported) in &cases {
-            let repair = *supported < level;
-            for exhaust in [false, true].into_iter().take(if repair { 2 } else { 1 }) {
-                let final_citation = if repair && !exhaust { &exact } else { initial };
-                let (result, provider) = reviewed_document(
-                    precision,
-                    vec![
-                        cited_answer("first", json!([initial])),
-                        cited_answer("last", json!([final_citation])),
-                    ],
-                    Arc::default(),
-                )
-                .await;
-                let result = result.expect("engine settles");
-                let judged = &result.requirements[0].result;
-                let requests = provider.requests.lock().expect("unpoisoned");
-                assert_eq!(
-                    requests.len(),
-                    if repair { 2 } else { 1 },
-                    "{precision}: {initial} {judged:?}"
-                );
-                if repair {
-                    let correction = last_user_turn(&requests[1]);
-                    assert!(
-                        correction.contains("citations[0]: ")
-                            && !correction.contains("private-alteration")
-                            && !correction.contains("report"),
-                        "{correction}"
-                    );
-                }
-                let expected: Citation =
-                    serde_json::from_value(final_citation.clone()).expect("citation");
-                if exhaust {
-                    assert_eq!(judged.outcome, RequirementOutcome::Inconclusive);
-                    assert!(
-                        judged.citations.is_empty()
-                            && judged.data.is_none()
-                            && judged.detail.is_none()
-                    );
-                    assert_eq!(judged.rejected_citations.len(), 1);
-                    assert_eq!(judged.rejected_citations[0].citation, expected);
-                    assert!(!judged.rejected_citations[0].reason.is_empty());
-                } else {
-                    assert_eq!(judged.outcome, RequirementOutcome::Passed);
-                    assert_eq!(judged.reason, if repair { "last" } else { "first" });
-                    assert_eq!(judged.citations, [expected]);
-                    assert!(judged.rejected_citations.is_empty());
-                }
-            }
-        }
-    }
-}
-
-/// A first-read outage cannot disappear behind a successful second read,
-/// turn into model feedback or gain a judgment.
-///
-/// # Panics
-/// Panics if the engine swallows or reclassifies a validation error.
-#[tokio::test(flavor = "multi_thread")]
-async fn precision_review_keeps_operational_failures() {
-    for error in [
-        BlockError::Busy {
-            reason: "capacity".into(),
-        },
-        BlockError::Retryable {
-            reason: "storage".into(),
-        },
-    ] {
-        let busy = matches!(error, BlockError::Busy { .. });
-        let evidence = Arc::new(ReviewEvidence {
-            fault: std::sync::Mutex::new(Some(error)),
-        });
-        let (result, provider) = reviewed_document(
-            "passage",
-            vec![cited_answer(
-                "first",
-                json!([{
-                    "slot":"document","locator":{"json_pointer":"/text"},"quote":"report"
-                }]),
-            )],
-            evidence.clone(),
-        )
-        .await;
-        assert!(evidence.fault.lock().expect("unpoisoned").is_none());
-        assert_eq!(provider.requests.lock().expect("unpoisoned").len(), 1);
-        if busy {
-            assert!(
-                matches!(result, Err(vala_verify::blocks::EngineError::Busy(reason)) if reason == "capacity")
-            );
-        } else {
-            let result = result.expect("check failure settles");
+    for (initial, supported) in &cases {
+        let repair = !*supported;
+        for exhaust in [false, true].into_iter().take(if repair { 2 } else { 1 }) {
+            let final_citation = if repair && !exhaust { &exact } else { initial };
+            let (result, provider) = reviewed_document(vec![
+                cited_answer("first", json!([initial])),
+                cited_answer("last", json!([final_citation])),
+            ])
+            .await;
+            let result = result.expect("engine settles");
             let judged = &result.requirements[0].result;
-            assert_eq!(judged.outcome, RequirementOutcome::Inconclusive);
-            assert_eq!(judged.reason, "storage");
-            assert!(
-                judged.citations.is_empty()
-                    && judged.rejected_citations.is_empty()
-                    && judged.detail.is_none()
+            let requests = provider.requests.lock().expect("unpoisoned");
+            assert_eq!(
+                requests.len(),
+                if repair { 2 } else { 1 },
+                "{initial} {judged:?}"
             );
-        }
-    }
-}
-
-/// Pull request quotes must wait for the engine's retained extraction,
-/// including a quote that will not match it.
-///
-/// # Panics
-/// Panics if review reads the document store or requests a correction.
-#[tokio::test(flavor = "multi_thread")]
-async fn precision_pull_request_waits_for_settlement() {
-    let call = reading(named_judge(json!("verdict")));
-    for quote in ["report", "mismatch"] {
-        let citation =
-            json!({"slot":"pull_request","locator":{"json_pointer":"/title"},"quote":quote});
-        let (executor, provider) = recording(vec![cited_answer("first", json!([citation]))]);
-        let executor = executor
-            .with_toolset(Arc::new(FixedToolset))
-            .with_evidence(Arc::new(ReviewEvidence::default()));
-        let output = execute_workspace(
-            &executor,
-            &required_judge(&call, "passage"),
-            sourced("report", &["pull_request"]),
-            1,
-        )
-        .await
-        .expect("defer judgment");
-        assert_eq!(provider.requests.lock().expect("unpoisoned").len(), 1);
-        assert_eq!(json!(output.verdict.citations), json!([citation]));
-    }
-}
-
-/// Waiving citations for an inconclusive answer still requires the
-/// declared data shape and never accepts a top-level server detail.
-///
-/// # Panics
-/// Panics on a leaked answer, rejected valid neighbor or accepted spoof.
-#[tokio::test(flavor = "multi_thread")]
-async fn precision_abstention_respects_the_stored_format() {
-    let format = json!({"kind": "verdict", "data": {
-        "type":"object", "properties":{"score":{"type":"number"}},
-        "required":["score"], "additionalProperties":false
-    }});
-    let call = once(reading(named_judge(format)));
-    let mut wire = json!(Check::Agent(call.into()));
-    wire["citations_required"] = json!(true);
-    wire["allow_uncited_inconclusive"] = json!(true);
-    wire["citation_precision"] = json!("passage");
-    let check = serde_json::from_value::<Check>(wire).expect("passage and abstention");
-    let valid = json!({"outcome":"inconclusive","reason":"missing context","citations":[],"data":{"score":0.5}});
-    let mut malformed = valid.clone();
-    malformed["data"]["score"] = json!("private-error");
-    let mut spoof = valid.clone();
-    spoof["detail"] = json!({"kind":"abstention","note":"private-error"});
-    for (answer, accepted) in [(&valid, true), (&malformed, false), (&spoof, false)] {
-        let (executor, provider) = recording(vec![openai_text_response(&answer.to_string())]);
-        let result = execute_workspace(
-            &executor.with_toolset(Arc::new(FixedToolset)),
-            &check,
-            from_deck(json!("report")),
-            1,
-        )
-        .await;
-        assert_eq!(provider.requests.lock().expect("unpoisoned").len(), 1);
-        if accepted {
-            let output = result.expect("schema-valid authored inconclusive");
-            assert_eq!(output.verdict.outcome, VerificationVerdict::Inconclusive);
-            assert_eq!(json!(output.verdict.data), valid["data"]);
-            assert_eq!(output.verdict.reason, "missing context");
-        } else {
-            assert!(
-                matches!(result, Err(BlockError::Terminal { reason }) if !reason.contains("private-error"))
-            );
+            if repair {
+                let correction = last_user_turn(&requests[1]);
+                assert!(
+                    correction.contains("citations[0]: ")
+                        && !correction.contains("private-alteration")
+                        && !correction.contains("report"),
+                    "{correction}"
+                );
+            }
+            let expected: Citation =
+                serde_json::from_value(final_citation.clone()).expect("citation");
+            if exhaust {
+                assert_eq!(judged.outcome, RequirementOutcome::Inconclusive);
+                assert!(
+                    judged.citations.is_empty() && judged.data.is_none() && judged.detail.is_none()
+                );
+                assert_eq!(judged.rejected_citations.len(), 1);
+                assert_eq!(judged.rejected_citations[0].citation, expected);
+                assert!(!judged.rejected_citations[0].reason.is_empty());
+            } else {
+                assert_eq!(judged.outcome, RequirementOutcome::Passed);
+                assert_eq!(judged.reason, if repair { "last" } else { "first" });
+                assert_eq!(judged.citations, [expected]);
+                assert!(judged.rejected_citations.is_empty());
+            }
         }
     }
 }
@@ -4926,7 +4698,7 @@ async fn bound_media_stays_held_until_the_agent_call_ends() {
             held: Arc::clone(&held),
         }));
         let prompt = openai_chat(
-            "gpt-test",
+            "gpt-4o",
             OpenAiChatOptions {
                 messages: vec!["Describe ${media:shot}".to_owned()],
                 ..OpenAiChatOptions::default()
@@ -5142,7 +4914,7 @@ async fn bound_media_holds_only_its_guard_through_the_call() {
     ] {
         let prompt = || {
             openai_chat(
-                "gpt-test",
+                "gpt-4o",
                 OpenAiChatOptions {
                     messages: messages.clone(),
                     ..OpenAiChatOptions::default()

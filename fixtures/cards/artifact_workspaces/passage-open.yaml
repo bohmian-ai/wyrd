@@ -1,6 +1,0 @@
-apiVersion: wyrd/v1
-kind: Service
-metadata: {name: passage-open, version: 1.0.0}
-spec:
-  verified_by:
-    - verifier: ./passage-open-check.yaml

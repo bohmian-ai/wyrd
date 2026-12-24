@@ -524,9 +524,9 @@ def judge_turn(messages: list[dict]) -> dict:
     reference of that tool result's match or unit, an ``artifacts.open``
     text unit, table row, or image included, or of a match a ``code.run``
     program printed as JSON, so it cites only what a tool actually returned;
-    with ``"quote": true`` it quotes that item's text verbatim, or it supplies
-    a literal string. On correction it repeats the verdict unless the
-    script supplies replacement citations under ``repair``.
+    with ``"quote": true`` it quotes that item's text verbatim. A citation
+    correction arrives as a later user message; the judge answers it with the
+    same verdict.
     """
     prompt = next(each["content"] for each in messages if each.get("role") == "user")
     judge = json.loads(prompt.split("FS JUDGE: ", 1)[1])
@@ -546,13 +546,12 @@ def judge_turn(messages: list[dict]) -> dict:
     ]
     returned = [json.loads(each) for each in raw]
     citations = []
-    corrected = sum(each.get("role") == "user" for each in messages) > 1
-    for cite in judge.get("repair", judge["cite"]) if corrected else judge["cite"]:
+    for cite in judge["cite"]:
         if "reference" in cite:
             citations.append({"reference": cite["reference"], "quote": None})
             continue
         if "slot" in cite:
-            citations.append({"locator": None, "quote": None, **cite})
+            citations.append({**cite, "quote": None})
             continue
         found = returned[cite["result"]]
         if "output" in found:
@@ -564,13 +563,10 @@ def judge_turn(messages: list[dict]) -> dict:
             or ([content["image"]] if "image" in content else [])
         )
         item = found.get("matches", found.get("units", opened))[cite["item"]]
-        quote = cite.get("quote")
-        if quote is True:
-            quote = item["text"]
+        quote = item["text"] if cite.get("quote") else None
         citations.append({"reference": item["reference"], "quote": quote})
     verdict = {
-        **judge.get("fields", {}),
-        "outcome": judge.get("outcome", "passed"),
+        "outcome": "passed",
         "reason": "the cited evidence supports the claim",
         "citations": citations,
     }
@@ -1026,8 +1022,6 @@ def completion(body: dict) -> tuple[int, dict]:
             else READ_HANDBOOK
         )
     elif "FS JUDGE: " in text:
-        if "PROVIDER-DOWN" in text:
-            return 500, {}
         message = judge_turn(body["messages"])
     elif "FS PROBE: " in text:
         message = probe_turn(body["messages"])

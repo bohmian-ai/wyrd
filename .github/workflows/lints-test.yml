@@ -15,6 +15,7 @@ concurrency:
 
 env:
   MISE_LOCKED: "true"
+  CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
 jobs:
   changes:
@@ -147,8 +148,13 @@ jobs:
           CI_JOB_NAME: ci (${{ matrix.job.name }})
           CI_JOB_ID: ${{ job.check_run_id }}
           CI_RUST_CACHE_HIT: ${{ steps.rust.outputs.cache-hit }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 .github/scripts/ci_report.py lanes $CI_LANES
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
       - name: Print Rust SDK journey log
         if: always() && hashFiles('.dev/ci-logs/rust-sdk-journeys.log') != ''
@@ -181,9 +187,16 @@ jobs:
           save-cache: ${{ runner.os == 'macOS' && 'true' || 'false' }}
 
       - name: Run Rust client and SDK tests
-        run: |
-          mise run test:wyrd-sdk
-          mise exec -- cargo nextest run --locked -p wyrd-client --lib
+        env:
+          CI_JOB_NAME: rust client (${{ matrix.os }})
+          CI_JOB_ID: ${{ job.check_run_id }}
+        run: python3 .github/scripts/ci_report.py lanes test:wyrd-sdk test:wyrd-client
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   typescript:
     name: typescript (${{ matrix.os }})
@@ -204,9 +217,16 @@ jobs:
           save-cache: ${{ runner.os == 'macOS' && 'true' || 'false' }}
 
       - name: Run TypeScript SDK tests
-        run: |
-          mise run ts:typecheck
-          mise run ts:test:unit
+        env:
+          CI_JOB_NAME: typescript (${{ matrix.os }})
+          CI_JOB_ID: ${{ job.check_run_id }}
+        run: python3 .github/scripts/ci_report.py lanes ts:typecheck ts:test:unit
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   python:
     name: python (${{ matrix.os }} / py${{ matrix.python-version }})
@@ -248,14 +268,18 @@ jobs:
           UV_PYTHON: ${{ matrix.python-version }}
 
       - name: Python tests
-        run: mise run py:test:unit
+        run: python3 .github/scripts/ci_report.py lanes py:test:unit
         env:
+          CI_JOB_NAME: python (${{ matrix.os }} / py${{ matrix.python-version }})
+          CI_JOB_ID: ${{ job.check_run_id }}
           UV_PYTHON: ${{ matrix.python-version }}
 
       - name: TensorFlow Python tests
         if: matrix.python-version == '3.13'
-        run: mise run py:test:tensorflow
+        run: python3 .github/scripts/ci_report.py lanes py:test:tensorflow
         env:
+          CI_JOB_NAME: python (${{ matrix.os }} / py${{ matrix.python-version }})
+          CI_JOB_ID: ${{ job.check_run_id }}
           UV_PYTHON: ${{ matrix.python-version }}
 
       - name: Python examples
@@ -263,6 +287,12 @@ jobs:
         run: mise run examples:python:datacard
         env:
           UV_PYTHON: ${{ matrix.python-version }}
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   docs:
     name: docs
@@ -284,7 +314,16 @@ jobs:
           python-version: "3.13"
 
       - name: Check docs (includes docs:a11y)
-        run: mise run docs:check
+        env:
+          CI_JOB_NAME: docs
+          CI_JOB_ID: ${{ job.check_run_id }}
+        run: python3 .github/scripts/ci_report.py lanes docs:check
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   ui:
     name: ui
@@ -302,11 +341,21 @@ jobs:
           cache: true
 
       - name: Typecheck and test the SPA
-        run: mise run ui:check
+        env:
+          CI_JOB_NAME: ui
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_ENVIRONMENT: ui
+        run: python3 .github/scripts/ci_report.py lanes ui:check
 
       - name: Token drift lock
         working-directory: crates/wyrd/wyrd-server/wyrd-ui
         run: node brand/gen-theme.mjs --check
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   # The official debian image built once from this runner's bundle, then both
   # startup modes and the container identity journey against that exact ID.
@@ -333,11 +382,21 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev pkg-config lld
 
       - name: Build official image and run startup and container identity journeys
+        env:
+          CI_JOB_NAME: image (${{ matrix.os }})
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_ENVIRONMENT: image (${{ matrix.os }})
         run: |
           image_id="$(scripts/build.sh image debian wyrd:ci)"
           echo "Built official image: $image_id"
-          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
-          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
+          WYRD_STARTUP_IMAGE_ID="$image_id" python3 .github/scripts/ci_report.py lanes \
+            test:server:startup test:identity:ui:container
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   # Build the Rocky Linux 9 glibc-linked server bundle inside a Rocky 9 container,
   # then verify the official Rocky image on a Docker-enabled host.
@@ -405,6 +464,10 @@ jobs:
           path: ./artifacts
 
       - name: Build official Rocky image and run startup and container identity journeys
+        env:
+          CI_JOB_NAME: image (rocky-9-amd64)
+          CI_JOB_ID: ${{ job.check_run_id }}
+          CI_ENVIRONMENT: image (rocky-9-amd64)
         run: |
           mkdir -p release
           tar -xzf ./artifacts/wyrd-server-rocky.tar.gz -C release
@@ -412,8 +475,14 @@ jobs:
           image_id="$(docker build -q -f docker/official/rocky/Dockerfile \
             --label "org.opencontainers.image.revision=$revision" -t wyrd:ci-rocky .)"
           echo "Built official Rocky image: $image_id"
-          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
-          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
+          WYRD_STARTUP_IMAGE_ID="$image_id" python3 .github/scripts/ci_report.py lanes \
+            test:server:startup test:identity:ui:container
+
+      - name: Upload case evidence
+        if: always()
+        uses: ./.github/actions/upload-cases
+        with:
+          job-id: ${{ job.check_run_id }}
 
   ci-complete:
     name: ci complete

@@ -4,6 +4,7 @@ import mdx from 'fumadocs-mdx/vite';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
+import { ciCases } from '../.github/scripts/case_reporters/ci-vitest-cases.mjs';
 import { BASE } from './site.js';
 import * as MdxConfig from './source.config';
 
@@ -23,7 +24,7 @@ export default defineConfig({
   base: `${BASE}/`,
   // The React Router plugin owns routing and prerendering; unit tests render
   // modules directly and do not need it.
-  plugins: [mdx(MdxConfig), tailwindcss(), !process.env.VITEST && reactRouter()],
+  plugins: [mdx(MdxConfig), tailwindcss(), !process.env.VITEST && reactRouter(), ciCases()],
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   define: { __WYRD_VERSION__: JSON.stringify(wyrdVersion()) },
   test: {

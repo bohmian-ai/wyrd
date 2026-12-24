@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { configDefaults, defineConfig } from 'vitest/config';
+import { ciCases } from '../../../../.github/scripts/case_reporters/ci-vitest-cases.mjs';
 
 export default defineConfig({
   resolve: {
@@ -7,6 +8,7 @@ export default defineConfig({
       '@spa': fileURLToPath(new URL('./spa', import.meta.url)),
     },
   },
+  plugins: [ciCases()],
   test: {
     environment: 'node',
     include: ['spa/**/*.test.{ts,tsx}', 'tests/**/*.test.{ts,tsx}'],

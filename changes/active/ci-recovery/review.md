@@ -76,3 +76,32 @@ This review covered planning only. No CI execution or implementation was assesse
   - **F3 (closed):** Recorded both PR head SHAs and tested merge commit SHAs (`2a701ec277`, `8a0c2a7ad3`, `e66229cb64`, `ca1f17e69c`).
   - **F4 (closed):** Corrected shared-job execution counts, owner attribution, and line 205 `hosted_agent_tools::agent_writes_private_workspace_files` failure description (`k-list`/`k-write` same step/turn).
   - **F5 (closed):** Narrowed `TASK-008` build handoff to the 53 Wyrd family test binaries and retained the workspace-build gap.
+
+## TASK-007 — Verify Wyrd release, docs, cloud and performance workflows
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-007-workflow-boundaries` (base `origin/main` `4052bd52c0`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 3: F1–F5 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, CI verification, and merge approval (separate from local PASS)
+- **Verified scope:** `.github/scripts/tests/check-workflow-contracts.py` (typed frozen-dataclass contract checker with 250 independent publisher assertions and parsed-YAML mutation self-tests wired into `mise run check:ci-selection`), `.github/scripts/tests/test-detect-changes.sh`, `.github/workflows/publish-docs.yml` (adds `fixtures/cards/**` covering all 14 card fixtures), `.github/workflows/release.yml`, `TESTING.md`, `mise.toml`, `changes/active/ci-recovery/tasks/TASK-007-workflow-boundaries.md`, and live GitHub environment branch restrictions on `storage-integration` (policy `72451153`, `main` only) and `kms-integration` (policy `72451154`, `main` only).
+- **Closed findings:**
+  - **F1 (closed):** Applied and verified `main`-only custom branch policies on GitHub environments `storage-integration` and `kms-integration` with maintainer authorization.
+  - **F2 (closed):** Hardened `.github/scripts/tests/check-workflow-contracts.py` against commented-out/`|| true` verification commands, conditional `if`, explicit `shell`, and inherited workflow/job `defaults.run.shell` (rejecting unsafe overrides and malformed `defaults` shapes), with full mutation self-tests across all five publishers.
+  - **F3 (closed):** Verified release artifact and checksum/digest verification contracts across all five publishers.
+  - **F4 (closed):** Recorded both `storage-integration-cloud.yml` runs (`51529230746` and `51552487025`), the cold S3 success in 18m38s, and the intermittent three-provider 20-minute cold-compile timeout diagnosis.
+  - **F5 (closed):** Switched self-test mutations from literal text substitution to parsed YAML dict mutation so inline and block-style branch lists both pass cleanly.
+
+## TASK-010 — Make collected cases and outcomes visible before recovery sign-off
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-010-case-evidence` (base `origin/main` `fdeb11ce41`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 3: F1–F6 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, hosted artifact observation, and merge approval (separate from local PASS)
+- **Verified scope:** `.github/scripts/ci_cases.py`, `.github/scripts/case_reporters/{ci_pytest_cases.py,ci-vitest-cases.mjs,ci-vitest-cases.d.mts}`, `.github/actions/upload-cases/action.yml`, wired into `ci_report.py`, `lints-test.yml`, `nightly.yml`, `mise.toml`, UI/SDK/docs Vitest configs, `TESTING.md`, `changes/active/ci-recovery/results/expected-cases.json` (991,596 bytes <= 1 MiB), and 15 case tests + 15 report tests passing under `mise run check:ci-selection` (92 + 7 + 15 + 15), `ty`, UI/docs typechecks, and docs production build.
+- **Closed findings:**
+  - **F1 (closed):** All 38 omitted cases added to `expected-cases.json` (991,596 bytes <= 1 MiB) with unresolved evidence retained in `unverified`.
+  - **F2 (closed):** `latest()` validates single run, single SHA, and numeric `job_id` (rejecting `""`, `"unknown"`, and non-numeric IDs) before deduplicating attempts.
+  - **F3 (closed):** Failed, interrupted, and missing required lanes invalidate `complete`.
+  - **F4 (closed):** Native collection wired across all three Vitest configs (`ciCases()`) and nextest (including redirected journeys) with interruption regressions for both.
+  - **F5 (closed):** Strict record ordering, single exit, required fields, and raw-byte trailing truncation validated.
+  - **F6 (closed):** `ci_report.py:publish()` guards summary I/O and preserves lane exit status.

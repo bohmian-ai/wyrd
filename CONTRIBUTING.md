@@ -21,11 +21,25 @@ Wyrd uses a Rust workspace, a React Router frontend, and a Python SDK. Tooling i
 
 ```console
 mise install
+mise run hooks:install
 mise run check
 ```
 
 If `mise install` fails, ensure mise itself is installed:
 <https://mise.jdx.dev>.
+
+### Publishing fork changes
+
+Run `mise run hooks:install` once per clone and again when the hook changes.
+Linked worktrees share the installed check. It requires Python 3.11 or newer
+and preserves unrelated pre-push hooks.
+
+Push the fork commit first. Pin the remote URL and full commit SHA in
+`Cargo.toml` and let Cargo update `Cargo.lock`. The hook checks each outgoing
+tip, including patches and the lockfile. Local Git URLs, paths outside the
+committed tree and floating Git dependencies block the push. It fetches
+each distinct pinned commit into an empty Git repository. If a remote
+cannot be reached, restore access before retrying.
 
 ### Local development stack
 

@@ -2117,6 +2117,19 @@ mise run check:workspace-hack
 mise run lints
 """
 
+[tasks."hooks:install"]
+description = "Install Wyrd's Cargo fork pre-push check once per clone"
+run = '''
+set -eu
+hook=$(git rev-parse --git-path hooks/pre-push)
+if [ -L "$hook" ] || { [ -e "$hook" ] && ! grep -Fq 'Wyrd pre-push hook.' "$hook"; }; then
+  echo "Existing hook at $hook. Preserve it and integrate scripts/checks/fork-pins.py." >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$hook")"
+install -m 755 scripts/checks/fork-pins.py "$hook"
+'''
+
 [tasks."check:file-size"]
 hide = true
 description = "Pre-commit hook: refuse staged files over 1 MiB, lockfiles exempt. Install once per clone: mise generate git-pre-commit --write --task=check:file-size"

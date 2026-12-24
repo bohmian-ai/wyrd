@@ -6,16 +6,11 @@ mod pg_tests {
     //! pool and never falls back to the RLS app pool; the fail-closed case
     //! without an operator pool is a unit test beside the owner.
     //!
-    //! Skipped automatically when the database environment is unset so the
-    //! default suite stays credential-free.
+    //! `pg_` placement keeps these cases out of the credential-free lanes;
+    //! without a database they fail at fixture start rather than pass.
 
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_spec::{DataTenantId, TenantSlug};
-
-    /// Skip when no database is configured, matching the sibling suites.
-    fn database_url() -> Option<String> {
-        std::env::var("WYRD_DATABASE_URL").ok()
-    }
 
     /// Parse a test slug.
     ///
@@ -27,11 +22,12 @@ mod pg_tests {
 
     /// An active slug resolves to its tenant; a suspended or missing slug
     /// resolves to nothing, so every caller renders its generic refusal.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a tenant cannot be seeded or
+    /// suspended, or any slug resolves differently.
     #[tokio::test]
     async fn resolver_answers_only_active_slugs() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let postgres = fixture.wyrd_postgres();
         let suspended_slug = format!("slug-sus-{}", DataTenantId::new_v7().as_uuid().simple());

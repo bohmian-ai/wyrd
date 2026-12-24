@@ -8,8 +8,8 @@ mod pg_tests {
     //! the federated login path safe, and none of them is observable from a
     //! provider-free HTTP journey.
     //!
-    //! Skipped automatically when the database environment is unset so the
-    //! default suite stays credential-free.
+    //! `pg_` placement keeps these cases out of the credential-free lanes;
+    //! without a database they fail at fixture start rather than pass.
 
     use serde_json::Value as JsonValue;
     use uuid::Uuid;
@@ -26,11 +26,6 @@ mod pg_tests {
         StatusChange, insert_platform_principal, list_platform_principals,
         platform_principal_by_id, set_platform_principal_status,
     };
-
-    /// Skip when no database is configured, matching the sibling suites.
-    fn database_url() -> Option<String> {
-        std::env::var("WYRD_DATABASE_URL").ok()
-    }
 
     /// The issuer every test in this module registers against.
     const ISSUER: &str = "https://idp.example.com/realms/platform";
@@ -144,11 +139,12 @@ mod pg_tests {
     /// This is what makes PKCE and the nonce load-bearing: if the row survived
     /// consumption, an intercepted authorization code could be replayed against
     /// the same state forever.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, the first
+    /// consumption does not return the stored state, or a second one succeeds.
     #[tokio::test]
     async fn login_state_is_consumed_exactly_once() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
 
@@ -184,11 +180,12 @@ mod pg_tests {
     }
 
     /// An expired login state is unusable, and says nothing different when it is.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, or an
+    /// expired or unknown state is returned.
     #[tokio::test]
     async fn an_expired_login_state_is_refused_like_an_unknown_one() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
 
@@ -225,11 +222,12 @@ mod pg_tests {
     }
 
     /// Purging expired state is housekeeping, never what makes it unusable.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, or the
+    /// purge removes anything but the one expired login.
     #[tokio::test]
     async fn purging_expired_state_removes_only_abandoned_logins() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
 
@@ -283,11 +281,13 @@ mod pg_tests {
     /// The `subject IS NULL` predicate is the whole safety property: after the
     /// first login the claim no longer matches, so a second subject presenting
     /// the same claim cannot take the principal over.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, the first
+    /// login does not pin its subject, or a second subject takes the principal
+    /// over.
     #[tokio::test]
     async fn a_subject_pins_once_and_cannot_be_taken_over() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let principal = register(&fixture, "ops-lead", "ops@example.com").await;
@@ -332,11 +332,12 @@ mod pg_tests {
     ///
     /// Two unpinned registrations sharing a claim would make the first login a
     /// race for which principal gets captured.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write fails, or a second
+    /// registration of the same claim is accepted.
     #[tokio::test]
     async fn one_claim_registers_at_most_one_principal() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         register(&fixture, "ops-lead", "ops@example.com").await;
@@ -359,11 +360,12 @@ mod pg_tests {
     }
 
     /// Suspension is what makes the active-status check a live guard.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, the
+    /// principal stays active, or a repeat suspension reports a change.
     #[tokio::test]
     async fn a_suspended_platform_principal_is_no_longer_active() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let principal = register(&fixture, "ops-lead", "ops@example.com").await;
@@ -405,11 +407,13 @@ mod pg_tests {
     /// none of them: a principal with no grant is not a way in, a granted
     /// principal with no credential and no pinned identity is not a way in
     /// either, and only the one that is both must be refused.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, or the
+    /// guard refuses an unusable administrator or permits suspending the last
+    /// usable one.
     #[tokio::test]
     async fn only_a_usable_administrator_is_protected_from_suspension() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         connect(&fixture, ISSUER).await;
 
@@ -478,11 +482,12 @@ mod pg_tests {
     /// Removal is an exposed route, and the deployment keeps its global
     /// credential afterwards. What it must not do is leave the guard counting
     /// administrators nothing can verify any more.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, or the
+    /// guard still counts an identity whose connection was removed.
     #[tokio::test]
     async fn a_removed_connection_stops_its_identities_counting() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         connect(&fixture, ISSUER).await;
@@ -543,11 +548,12 @@ mod pg_tests {
     /// Serialization is the whole guarantee: read-then-write without it lets
     /// both transactions see the other's subject still active and both commit,
     /// which is exactly the lockout the guard exists to prevent.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write fails, or the two
+    /// suspensions do not leave exactly one administrator active.
     #[tokio::test]
     async fn concurrent_suspensions_cannot_empty_the_platform() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
 
         connect(&fixture, ISSUER).await;
@@ -576,11 +582,13 @@ mod pg_tests {
     }
 
     /// A listing shows suspended principals, and their pinned identity.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, the
+    /// suspended principal is missing, or its listed status, claim, or subject
+    /// differs.
     #[tokio::test]
     async fn a_listing_shows_revoked_administrators_and_their_identity() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let principal = register(&fixture, "ops-lead", "ops@example.com").await;
@@ -612,11 +620,12 @@ mod pg_tests {
     }
 
     /// The connection is a singleton: configuring again replaces it.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, or the
+    /// second configuration is not the one stored.
     #[tokio::test]
     async fn configuring_the_connection_again_replaces_it() {
-        if database_url().is_none() {
-            return;
-        }
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool();
         let mapping = serde_json::json!({ "subject": "sub", "email": "email" });

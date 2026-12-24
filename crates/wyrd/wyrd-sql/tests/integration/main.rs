@@ -4,6 +4,8 @@
 //! crate's dependency cone is linked once. Each submodule owns one surface;
 //! nextest selects a surface with `-E 'test(/^<module>::/)'`.
 
+/// Test-environment database logins for cases that bypass `PgFixture`.
+mod logins;
 mod pg_admin_principals;
 /// Verified-contact revision history.
 mod pg_auth_contacts;

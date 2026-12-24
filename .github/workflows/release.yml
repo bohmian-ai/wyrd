@@ -544,6 +544,10 @@ jobs:
           dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make perl perl-Digest-SHA \
             git tar gzip xz pkgconf-pkg-config openssl-devel libcurl-devel libatomic
           dnf clean all
+          # This image declares no PATH, so once setup-mise extends GITHUB_PATH the
+          # runner starts later steps with only those entries. Added first, the
+          # system directories stay behind mise's tools.
+          echo "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> "$GITHUB_PATH"
 
       - name: Install Ubuntu build packages
         if: runner.os == 'Linux' && !matrix.container

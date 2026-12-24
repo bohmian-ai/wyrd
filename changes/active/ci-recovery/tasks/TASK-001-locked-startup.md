@@ -134,10 +134,21 @@ The digest covers `aube-lock.yaml`. An edited version in the adjacent
 
 ### Pending GitHub Actions evidence
 
-- The composite action running on a PR, with detection passing before dispatch.
-- Installs and first commands on `ubuntu-24.04-arm` and `macos-15`, and the
-  shared Rust, UI and Rocky jobs reaching their commands.
-- For TASK-002: first recovered run link, tested SHA, job attempts, cache
-  results and logs. The pinned version changes the mise cache key, so the first
-  run should miss that cache.
+- PR #253 initial run [`51507344942`](https://github.com/bohmian-ai/wyrd/actions/runs/51507344942)
+  on `aad240b93` confirmed `detect changes` (`mise lock --check`), `matrix plan`,
+  `ci (gate:rust:gateway)`, `rust client (macos-15)`, `typescript (macos-15)`,
+  and `python (ubuntu-24.04 / py3.14)` all passed, and all other runners
+  (including `ubuntu-24.04-arm` and `python (macos-15 / py3.13)`) passed
+  `setup-rust-ci` and started their assigned commands. `ui` and `ci (gate:checks)`
+  reproduced the base `boundaries.test.ts` and `pg_verify_search.rs` failures.
+- Job [`159180378161`](https://github.com/bohmian-ai/wyrd/actions/runs/51507344942/job/159180378161)
+  (`rocky bundle (amd64)`) installed all five mise tools cleanly in `rockylinux:9`
+  and then failed before `scripts/build.sh bundle` started (`exec: "sh": executable
+  file not found in $PATH`) because `rockylinux:9` declares no `PATH` in
+  `Config.Env`. Both `lints-test.yml` and `release.yml` now seed the standard
+  system `PATH` into `$GITHUB_PATH` at the end of `Install Rocky build packages`
+  before `setup-mise`.
+- Pending on the updated PR #253 run: complete run results including
+  `rocky bundle (amd64)` starting `scripts/build.sh bundle`, plus the full run
+  link, tested SHA, job attempts, cache results, and logs for TASK-002.
 - Release and docs paths run only after merge to `main`.

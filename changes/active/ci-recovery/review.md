@@ -36,3 +36,4 @@ This review covered planning only. No CI execution or implementation was assesse
   - **F1 (closed):** Switched `crates/wyrd/wyrd-sql/src/tenant_conn.rs` test DSN read to `ResolvedDsns::from_env()` so non-UTF-8 DSNs cannot disclose credentials.
   - **F2 (closed):** Added rustdoc and `# Panics` to all modified migration/sibling/pool/tenant-conn tests and the new `tests` module in `postgres.rs`.
   - **F3 (closed):** Corrected the execution record split to 39 `PgFixture::start` + 1 `UnmigratedDatabase::create` and documented the `tenant_conn.rs` fix.
+  - **CI governance repair (PASS, `gpt-6.3-astra` high):** Extracted migration login helpers into `crates/wyrd/wyrd-sql/tests/integration/logins.rs` to keep `pg_migration.rs` at 2,634 lines (`<= 2,643` base); `lint:workspace:governance` passed across all 15 changed `.rs` files with all 403 `test:sql` identities and rustdoc intact.

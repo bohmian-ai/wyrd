@@ -117,6 +117,11 @@ same results, including the `tenant_conn` case, as did the section 1 and 2 check
 `fmt:check`, `lint:crate` for both crates, Clippy on all targets,
 `check:tenant-isolation` and `git diff --check` passed.
 
+PR CI then failed `lint:workspace:governance` because `pg_migration.rs` grew from
+2643 to 2679 lines. Its login helpers moved to the private `logins` module,
+leaving 2634 lines. The section 1 and 2 checks that need no database and
+`test:sql` ran again with the same results and the same 403 case identities.
+
 For TASK-009, no case was added or removed. Four identities changed because
 three live cases sat outside `pg_tests`:
 

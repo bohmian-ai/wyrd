@@ -6,7 +6,6 @@ mod pg_tests {
     //!   scripts/postgres/with-test-postgres.sh -- \
     //!   cargo nextest run -p wyrd-sql --all-features --test integration
 
-    use secrecy::ExposeSecret;
     use serde_json::Value;
     use sqlx::PgPool;
     use sqlx::types::Uuid;
@@ -29,23 +28,13 @@ mod pg_tests {
     use wyrd_sql::queries::auth::insert_trusted_issuer as insert_trusted_issuer_query;
     use wyrd_sql::queries::auth::insert_workload_binding as insert_workload_binding_query;
     use wyrd_sql::queries::storage;
-    use wyrd_sql::{
-        MIGRATION_LEASE_WAIT, OperatorPool, PoolConfig, SqlError, TenantConn, WyrdPostgres,
+    use wyrd_sql::{MIGRATION_LEASE_WAIT, OperatorPool, SqlError, TenantConn, WyrdPostgres};
+
+    use crate::logins::{
+        admin_database_url, app_database_url, database_url, owner_pool, platform_database_url,
     };
 
     const SYSTEM_TENANT_MIGRATION_VERSION: i64 = 20_260_601_000_015;
-
-    /// Opens an owner-login [`OperatorPool`] on `url`, as the one-off
-    /// `wyrd-server migrate` does, so tests migrate and inspect through the
-    /// same handle and lease path.
-    ///
-    /// # Errors
-    /// Returns the pool construction or connection failure.
-    async fn owner_pool(url: &str) -> Result<OperatorPool, sqlx::Error> {
-        wyrd_sql::pool::build_pool(url, PoolConfig::migrator_defaults())
-            .await
-            .map(OperatorPool::from)
-    }
 
     /// Migrates Wyrd under a freshly acquired migration lease, as the one-off
     /// `wyrd-server migrate` does, releasing the lease whatever the outcome.
@@ -192,17 +181,9 @@ mod pg_tests {
     /// rows.
     #[tokio::test]
     async fn single_url_boot_and_separate_url_regression() {
-        let dsns = test_dsns();
-        let tenant_url = dsns.app.expose_secret();
-        let platform_url = dsns
-            .platform_admin
-            .as_ref()
-            .expect("WYRD_PLATFORM_DATABASE_URL names a separate platform login")
-            .expose_secret();
-        // `VarError` can carry the raw value, so only its absence is reported.
-        let Ok(admin_url) = std::env::var("WYRD_TEST_DATABASE_ADMIN_URL") else {
-            panic!("WYRD_TEST_DATABASE_ADMIN_URL must name the superuser login");
-        };
+        let tenant_url = app_database_url();
+        let platform_url = platform_database_url();
+        let admin_url = admin_database_url();
         let database = UnmigratedDatabase::create()
             .await
             .expect("fresh database creates");
@@ -227,7 +208,7 @@ mod pg_tests {
                 .await
         };
 
-        let shared = resolve(platform_url, None);
+        let shared = resolve(&platform_url, None);
         assert!(shared.shares_login());
         assert!(
             matches!(
@@ -299,7 +280,7 @@ mod pg_tests {
             "a superuser serving alone must be refused"
         );
 
-        let separate = WyrdPostgres::connect_from_dsns(&resolve(tenant_url, Some(platform_url)))
+        let separate = WyrdPostgres::connect_from_dsns(&resolve(&tenant_url, Some(&platform_url)))
             .await
             .expect("two-login pools build");
         separate
@@ -2404,32 +2385,6 @@ mod pg_tests {
         .execute(pool)
         .await
         .expect("legacy workload binding inserts");
-    }
-
-    /// Serving DSNs of the test environment.
-    ///
-    /// # Panics
-    /// Panics when the tenant login is unset or either DSN is malformed. The
-    /// message names the variable and never its value.
-    fn test_dsns() -> ResolvedDsns {
-        ResolvedDsns::from_env().expect("pg_tests require configured Wyrd database DSNs")
-    }
-
-    /// Platform-login operator DSN that runs migrations and owns every object,
-    /// as `wyrd-server migrate` does; the tenant login when it serves alone.
-    ///
-    /// # Panics
-    /// Panics as [`test_dsns`] does.
-    fn database_url() -> String {
-        test_dsns().platform().expose_secret().to_owned()
-    }
-
-    /// Tenant-login DSN that serving tenant pools connect with.
-    ///
-    /// # Panics
-    /// Panics as [`test_dsns`] does.
-    fn app_database_url() -> String {
-        test_dsns().app.expose_secret().to_owned()
     }
 
     async fn assert_regclass_exists(pool: &PgPool, name: &str, expected: bool) {

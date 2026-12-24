@@ -16,6 +16,7 @@ on:
       # Pages embed tested examples and generate reference from these sources;
       # the same inputs select the docs check in .github/scripts/select-ci.py.
       - examples/**
+      - fixtures/cards/**
       - openapi.yaml
       - crates/**/src/**/*.rs
       - sdks/**/src/**/*.rs

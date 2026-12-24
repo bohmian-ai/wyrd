@@ -1562,7 +1562,7 @@ run = "bash scripts/checks/storage-drift.sh"
 
 [tasks."check:ci-selection"]
 hide = true
-description = "Self-tests for pull-request lane selection, the family runner's package and feature selection, required-job aggregation, and lane and run timing reports"
+description = "Self-tests for pull-request lane selection, the family runner's package and feature selection, workflow trigger, publisher and docs deploy boundaries, required-job aggregation, and lane and run timing reports"
 run = """
 bash .github/scripts/tests/test-detect-changes.sh
 bash scripts/test-family-runner.sh

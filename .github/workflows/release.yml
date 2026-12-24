@@ -457,7 +457,7 @@ jobs:
           retention-days: 1
 
   # Every runner packs the same root facade; the x64 Linux one is published
-  # after the four platform addons it optionally depends on.
+  # after the three platform addons it optionally depends on.
   publish-npm:
     name: publish typescript
     if: *publish-if

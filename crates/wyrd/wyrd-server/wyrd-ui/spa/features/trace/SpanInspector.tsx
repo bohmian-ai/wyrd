@@ -157,6 +157,7 @@ function decoded(value: JsonValue): JsonValue {
 
 export interface Message {
   readonly role?: string;
+  readonly finishReason?: string;
   readonly parts: readonly JsonValue[];
 }
 
@@ -168,9 +169,12 @@ export function readMessages(recorded: JsonValue | undefined): Message[] {
     const message = asRecord(each);
     const role = asText(message?.role);
     if (!message || !role) return { parts: [each] };
-    const { role: _role, finish_reason: _finish, parts, content, ...rest } = message;
+    const { role: _role, finish_reason: finish, parts, content, ...others } = message;
+    const finishReason = asText(finish);
+    const rest = finishReason || !finish ? others : { finish_reason: finish, ...others };
     return {
       role,
+      ...(finishReason && { finishReason }),
       parts: [
         ...(Array.isArray(parts) ? parts : parts === undefined || parts === null ? [] : [parts]),
         ...(Array.isArray(content) ? content : content === undefined || content === null ? [] : [content]),
@@ -180,25 +184,340 @@ export function readMessages(recorded: JsonValue | undefined): Message[] {
   });
 }
 
-function Part({ part }: { readonly part: JsonValue }) {
-  const record = asRecord(part);
-  const text =
-    typeof part === 'string' ? part : record?.type === 'text' ? (asText(record.content) ?? asText(record.text)) : undefined;
-  if (text !== undefined) {
-    return <p className="m-0 mt-1 text-[14px] leading-[1.55] whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</p>;
-  }
-  return <CodeBlock code={JSON.stringify(part, null, 2)} language="json" copyable className="mt-1.5" />;
+export interface ToolDefinition {
+  readonly name: string;
+  readonly description?: string;
+  readonly parameters?: JsonValue;
 }
 
-function Messages({ messages }: { readonly messages: readonly Message[] }) {
-  return messages.map(({ role, parts }, index) => (
-    <div key={index} className="mt-2.5 first:mt-0">
-      {role && <div className="text-[13px] text-[var(--muted)]">{role.charAt(0).toUpperCase() + role.slice(1)}</div>}
-      {parts.map((part, at) => (
-        <Part key={at} part={part} />
-      ))}
+/** The recorded fields a typed view does not show, or undefined when it shows them all. */
+function leftover(record: JsonRecord, shown: readonly (string | undefined)[]): JsonRecord | undefined {
+  const rest = Object.entries(record).filter(([key, value]) => value !== null && !shown.includes(key));
+  return rest.length > 0 ? Object.fromEntries(rest) : undefined;
+}
+
+/** The tools a model was offered. A definition without a name is kept whole as its own parameters. */
+export function readToolDefinitions(recorded: JsonValue | undefined): ToolDefinition[] {
+  if (recorded === undefined || recorded === null || recorded === '') return [];
+  const value = decoded(recorded);
+  return (Array.isArray(value) ? value : [value]).map((each: JsonValue) => {
+    const definition = decoded(each);
+    const record = asRecord(definition);
+    // Some providers nest the definition under its type.
+    const tool = asRecord(record?.function) ?? record;
+    const name = asText(tool?.name);
+    if (!tool || !name) return { name: 'Unnamed tool', parameters: definition };
+    const description = asText(tool.description);
+    // A schema recorded under another key still shows, under that key.
+    const parameters = tool.parameters ?? leftover(tool, ['type', 'name', 'description']);
+    return { name, ...(description && { description }), ...(parameters !== undefined && { parameters }) };
+  });
+}
+
+/** Tool names by call id, because a recorded response usually carries only the id. */
+export function toolCallNames(messages: readonly Message[]): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  for (const part of messages.flatMap(({ parts }) => parts)) {
+    const record = asRecord(part);
+    const id = asText(record?.id);
+    const name = asText(record?.name);
+    if (record?.type === 'tool_call' && id && name) names.set(id, name);
+  }
+  return names;
+}
+
+/** An error the response states in its own fields; its prose proves nothing. */
+const statesError = (record: JsonRecord | undefined) =>
+  Boolean(record && (record.is_error === true || record.isError === true || record.error || record.status === 'error'));
+
+type MessagePart =
+  | { readonly kind: 'text' | 'reasoning'; readonly text: string; readonly rest?: JsonRecord }
+  | { readonly kind: 'call'; readonly name: string; readonly id?: string; readonly payload?: JsonValue; readonly rest?: JsonRecord }
+  | {
+      readonly kind: 'response';
+      readonly name?: string;
+      readonly id?: string;
+      readonly payload: JsonValue;
+      readonly failed: boolean;
+      readonly rest?: JsonRecord;
+    }
+  | { readonly kind: 'other'; readonly value: JsonValue };
+
+/** One recorded part as the view that fits it. Fields a view does not show stay in `rest`; an unfamiliar part stays whole. */
+export function readPart(part: JsonValue, toolNames: ReadonlyMap<string, string>): MessagePart {
+  if (typeof part === 'string') return { kind: 'text', text: part };
+  const record = asRecord(part);
+  if (!record) return { kind: 'other', value: part };
+  const id = asText(record.id);
+  const name = asText(record.name);
+  switch (record.type) {
+    case 'text':
+    case 'reasoning': {
+      const key = asText(record.content) ? 'content' : 'text';
+      const text = asText(record[key]);
+      if (text) return { kind: record.type, text, rest: leftover(record, ['type', key]) };
+      break;
+    }
+    case 'tool_call':
+      if (name) {
+        return {
+          kind: 'call',
+          name,
+          id,
+          payload: decoded(record.arguments ?? null) ?? undefined,
+          rest: leftover(record, ['type', 'name', 'arguments', id && 'id']),
+        };
+      }
+      break;
+    case 'tool_call_response': {
+      const key = ['response', 'result', 'content'].find((each) => (record[each] ?? null) !== null);
+      if (key) {
+        const payload = decoded(record[key]);
+        return {
+          kind: 'response',
+          name: name ?? toolNames.get(id ?? ''),
+          id,
+          payload,
+          failed: statesError(record) || statesError(asRecord(payload)),
+          rest: leftover(record, ['type', key, id && 'id', name && 'name']),
+        };
+      }
+      break;
+    }
+  }
+  return { kind: 'other', value: part };
+}
+
+/* ── Conversation ──────────────────────────────────────────────────────── */
+
+/** Code inside a flat block, whose own edge already frames it. */
+const FLUSH = 'rounded-none border-0 border-t';
+/** Goes last in `cn`, which drops a line height set before a text size. */
+const PROSE = 'leading-[1.55] whitespace-pre-wrap [overflow-wrap:anywhere]';
+
+/** A collapsed section. Its body renders only once opened, so a long history never highlights code nobody reads. */
+function Fold({
+  summary,
+  summaryClass,
+  className,
+  children,
+}: {
+  readonly summary: ReactNode;
+  readonly summaryClass?: string;
+  readonly className?: string;
+  readonly children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className={className} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className={cn('cursor-pointer text-[13px] text-[var(--muted)]', summaryClass)}>{summary}</summary>
+      {open && children}
+    </details>
+  );
+}
+
+function Json({ value, label, className }: { readonly value: JsonValue; readonly label?: string; readonly className?: string }) {
+  return (
+    <CodeBlock
+      code={JSON.stringify(value, null, 2)}
+      language="json"
+      label={label}
+      copyable
+      className={cn('mt-1.5 rounded-[2px]', className)}
+    />
+  );
+}
+
+/** What a tool was sent or returned. Anything longer than a glance starts collapsed. */
+function Payload({ value, noun }: { readonly value: JsonValue; readonly noun: 'arguments' | 'response' }) {
+  const plain = typeof value === 'string' && value !== '';
+  const text = plain ? value : JSON.stringify(value, null, 2);
+  const lines = text.split('\n').length;
+  const body = plain ? (
+    <p className={cn('m-0 border-t border-[var(--border)] px-2.5 py-2 font-mono text-[13px]', PROSE)}>{text}</p>
+  ) : (
+    <CodeBlock code={text} language="json" copyable className={FLUSH} />
+  );
+  // Plain text wraps, so a single long line can fill the inspector too.
+  if (lines <= 8 && !(plain && text.length > 600)) return body;
+  const size = lines > 8 ? `${fmtNumber(lines)} lines` : `${fmtNumber(text.length)} characters`;
+  return (
+    <Fold summary={`Show full ${noun} (${size})`} summaryClass="border-t border-[var(--border)] px-2.5 py-1.5">
+      {body}
+    </Fold>
+  );
+}
+
+function ToolBlock({ part }: { readonly part: Extract<MessagePart, { kind: 'call' | 'response' }> }) {
+  const call = part.kind === 'call';
+  const failed = !call && part.failed;
+  return (
+    <div
+      className={cn(
+        'mt-1.5 min-w-0 overflow-hidden rounded-[2px] border border-l-[2px] border-[var(--border)]',
+        call ? 'border-l-[var(--declare)] bg-[var(--surface-2)]' : 'border-l-[var(--service-2)] bg-[var(--code-bg)]',
+        failed && 'border-l-[var(--danger)]',
+      )}
+    >
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2.5 py-1.5 text-[12px] text-[var(--muted)]">
+        {call && <Terminal size={13} aria-hidden="true" className="shrink-0 text-[var(--declare)]" />}
+        {part.name && (
+          <span className="font-mono text-[13px] font-semibold text-[var(--text)] [overflow-wrap:anywhere]">{part.name}</span>
+        )}
+        {part.id && <span className="font-mono [overflow-wrap:anywhere]">{part.id}</span>}
+        <span className="ml-auto whitespace-nowrap">
+          {call ? 'Tool call' : 'Tool response'}
+          {failed && <span className="text-[var(--danger-text)]"> · Error</span>}
+        </span>
+      </div>
+      {part.payload !== undefined && <Payload value={part.payload} noun={call ? 'arguments' : 'response'} />}
+      {part.rest && <Json value={part.rest} label="Other recorded fields" className={cn('mt-0', FLUSH)} />}
     </div>
-  ));
+  );
+}
+
+function Part({ part, toolNames }: { readonly part: JsonValue; readonly toolNames: ReadonlyMap<string, string> }) {
+  const read = readPart(part, toolNames);
+  switch (read.kind) {
+    case 'text':
+      return (
+        <>
+          <p className={cn('m-0 mt-1 text-[14px]', PROSE)}>{read.text}</p>
+          {read.rest && <Json value={read.rest} label="Other recorded fields" />}
+        </>
+      );
+    case 'reasoning':
+      return (
+        <Fold summary="Reasoning" className="mt-1">
+          <div className="mt-1 border-l-2 border-[var(--border)] pl-3 text-[13px] text-[var(--muted)]">
+            <p className={cn('m-0', PROSE)}>{read.text}</p>
+            {read.rest && <Json value={read.rest} label="Other recorded fields" />}
+          </div>
+        </Fold>
+      );
+    case 'call':
+    case 'response':
+      return <ToolBlock part={read} />;
+    case 'other':
+      return <Json value={read.value} />;
+  }
+}
+
+/** Turns in recorded order. The first `hidden` are left out; the rest keep their keys, so opened parts stay open. */
+function Messages({
+  messages,
+  toolNames,
+  hidden = 0,
+}: {
+  readonly messages: readonly Message[];
+  readonly toolNames: ReadonlyMap<string, string>;
+  readonly hidden?: number;
+}) {
+  return messages.map(
+    ({ role, finishReason, parts }, index) =>
+      index >= hidden && (
+        <div key={index} className={cn('min-w-0', index > 0 && 'mt-2.5 border-t border-[var(--border-soft)] pt-2.5')}>
+          {role && (
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-[12px] font-medium text-[var(--muted)]">
+              <span>{role.charAt(0).toUpperCase() + role.slice(1)}</span>
+              {finishReason && <span className="font-mono font-normal [overflow-wrap:anywhere]">{finishReason}</span>}
+            </div>
+          )}
+          {parts.map((part, at) => (
+            <Part key={at} part={part} toolNames={toolNames} />
+          ))}
+        </div>
+      ),
+  );
+}
+
+/** How much the system instructions say, as a hint of what their collapsed section holds. */
+function characters(messages: readonly Message[]): number {
+  let total = 0;
+  for (const part of messages.flatMap(({ parts }) => parts)) {
+    const read = readPart(part, new Map());
+    total += ('text' in read ? read.text : JSON.stringify(part)).length;
+  }
+  return total;
+}
+
+function ToolDefinitions({ tools }: { readonly tools: readonly ToolDefinition[] }) {
+  return (
+    <Fold summary={`Tool definitions (${tools.length})`} className="mb-2.5">
+      <ul className="m-0 mt-1.5 list-none border-l-2 border-[var(--border)] p-0 pl-3">
+        {tools.map(({ name, description, parameters }, index) => (
+          <li key={index} className={cn('min-w-0', index > 0 && 'mt-2 border-t border-[var(--border-soft)] pt-2')}>
+            <div className="font-mono text-[13px] font-semibold [overflow-wrap:anywhere]">{name}</div>
+            {description && <p className={cn('m-0 mt-0.5 text-[13px] text-[var(--muted)]', PROSE)}>{description}</p>}
+            {parameters !== undefined && (
+              <Fold summary="Schema" summaryClass="text-[12px]" className="mt-0.5">
+                <Json value={parameters} />
+              </Fold>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Fold>
+  );
+}
+
+/** A longer input than this opens on its most recent turns. */
+const UNFOLDED_TURNS = 4;
+const RECENT_TURNS = 3;
+
+/** A model call's recorded input, with its earlier turns one click away, and its output. */
+export function Conversation({
+  system,
+  tools,
+  input,
+  output,
+  below,
+}: Pick<Detail, 'system' | 'tools' | 'input' | 'output'> & { readonly below: boolean }) {
+  const [showAll, setShowAll] = useState(false);
+  const toolNames = toolCallNames([...input, ...output]);
+  const earlier = input.length > UNFOLDED_TURNS ? input.length - RECENT_TURNS : 0;
+  return (
+    <Reading below={below}>
+      {system.length + tools.length + input.length > 0 && (
+        <section>
+          <h3 className={H3}>Input</h3>
+          {system.length > 0 && (
+            <Fold
+              className="mb-2.5"
+              summary={
+                <>
+                  System instructions <span className="text-[12px]">· {fmtNumber(characters(system))} characters</span>
+                </>
+              }
+            >
+              <div className="mt-1.5">
+                <Messages messages={system} toolNames={toolNames} />
+              </div>
+            </Fold>
+          )}
+          {tools.length > 0 && <ToolDefinitions tools={tools} />}
+          {earlier > 0 && (
+            <Button
+              type="button"
+              size="xs"
+              aria-expanded={showAll}
+              onClick={() => setShowAll(!showAll)}
+              className="mb-2.5 w-full rounded-[2px] text-[var(--muted)]"
+            >
+              {showAll ? 'Hide earlier turns' : `Show ${earlier} earlier turns`}
+            </Button>
+          )}
+          <Messages messages={input} toolNames={toolNames} hidden={showAll ? 0 : earlier} />
+        </section>
+      )}
+      {output.length > 0 && (
+        <section>
+          <h3 className={H3}>Output</h3>
+          <Messages messages={output} toolNames={toolNames} />
+        </section>
+      )}
+    </Reading>
+  );
 }
 
 /** What the inspector shows of a record, read from its untyped JSON once. */
@@ -214,6 +533,7 @@ function readDetail(detail: TraceSpanDetailResponse) {
     exceptions,
     links: asRecords(detail.links),
     system: readMessages(attributes['gen_ai.system_instructions']),
+    tools: readToolDefinitions(attributes['gen_ai.tool.definitions']),
     // Some instrumentations record one generic payload instead of role-labelled messages.
     input: input.length > 0 ? input : readMessages(attributes['input.value']),
     output: output.length > 0 ? output : readMessages(attributes['output.value']),
@@ -282,33 +602,14 @@ function Overview({
   readonly below: boolean;
   readonly timeZone: TimeZoneMode;
 }) {
-  const { system, input, output } = detail;
+  const { system, tools, input, output } = detail;
   if (system.length + input.length + output.length > 0) {
     return (
       <>
         <div className="mt-3.5 empty:hidden">
           <Failure summary={summary} detail={detail} />
         </div>
-        <Reading below={below}>
-          {system.length + input.length > 0 && (
-            <section>
-              <h3 className={H3}>Input</h3>
-              {system.length > 0 && (
-                <details className="mb-2.5">
-                  <summary className="cursor-pointer text-[13px] text-[var(--muted)]">System instructions</summary>
-                  <Messages messages={system} />
-                </details>
-              )}
-              <Messages messages={input} />
-            </section>
-          )}
-          {output.length > 0 && (
-            <section>
-              <h3 className={H3}>Output</h3>
-              <Messages messages={output} />
-            </section>
-          )}
-        </Reading>
+        <Conversation system={system} tools={tools} input={input} output={output} below={below} />
       </>
     );
   }
@@ -539,7 +840,14 @@ export function SpanInspector({
                   return (
                     <>
                       <Metrics metrics={read.metrics} below={below} />
-                      <Overview summary={record.summary} detail={read} below={below} timeZone={timeZone} />
+                      {/* Keyed, so what was opened on one span is not open on the next. */}
+                      <Overview
+                        key={record.summary.span_id}
+                        summary={record.summary}
+                        detail={read}
+                        below={below}
+                        timeZone={timeZone}
+                      />
                     </>
                   );
                 case 'attributes':

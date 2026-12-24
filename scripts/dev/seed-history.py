@@ -188,13 +188,136 @@ def build_bucket(
                 policy_span = hex_id(f"{run_salt}:pl:{bucket_idx}:{s_idx}:{op}", 16)
                 gw_span = hex_id(f"{run_salt}:gw:{bucket_idx}:{s_idx}:{op}", 16)
 
-                sys_prompt = "Use the current return policy. Ask a supervisor before approving exceptions."
-                user_msg = f"My order #{88000 + op} arrived 45 days ago and the zipper broke. Can I still get a refund?"
+                sys_prompt = (
+                    "Use the current return policy. Always verify order age via lookup_order and check return eligibility "
+                    "via lookup_policy before approving refunds. Ask a supervisor before approving exceptions past 30 days."
+                )
+                order_num = 88000 + op
+                call_order_id = f"call_ord_{bucket_idx:02d}{op:02d}"
+                call_policy_id = f"call_pol_{bucket_idx:02d}{op:02d}"
+                tool_defs = [
+                    {
+                        "type": "function",
+                        "name": "lookup_order",
+                        "description": "Fetch order metadata, item list, and delivery date by order ID.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"order_id": {"type": "string"}},
+                            "required": ["order_id"],
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "name": "lookup_policy",
+                        "description": "Retrieve return window rules and exception thresholds for an item category.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "category": {"type": "string"},
+                                "defect_reported": {"type": "boolean"},
+                            },
+                            "required": ["category"],
+                        },
+                    },
+                ]
+                input_msgs = [
+                    {
+                        "role": "user",
+                        "parts": [{"type": "text", "content": f"Hi, I need help with order #{order_num}."}],
+                    },
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            {
+                                "type": "tool_call",
+                                "id": call_order_id,
+                                "name": "lookup_order",
+                                "arguments": {"order_id": str(order_num)},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "parts": [
+                            {
+                                "type": "tool_call_response",
+                                "id": call_order_id,
+                                "response": {
+                                    "order_id": str(order_num),
+                                    "item": "Alpine Shell Jacket",
+                                    "category": "outerwear",
+                                    "delivered_days_ago": 45,
+                                    "total_usd": 248.0,
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            {
+                                "type": "text",
+                                "content": f"I found order #{order_num} (Alpine Shell Jacket, delivered 45 days ago). How can I help?",
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "type": "text",
+                                "content": "The main zipper broke yesterday. Can I still get a full refund?",
+                            }
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            {
+                                "type": "tool_call",
+                                "id": call_policy_id,
+                                "name": "lookup_policy",
+                                "arguments": {"category": "outerwear", "defect_reported": True},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "parts": [
+                            {
+                                "type": "tool_call_response",
+                                "id": call_policy_id,
+                                "response": {
+                                    "standard_window_days": 30,
+                                    "defect_exception_allowed": True,
+                                    "requires_supervisor_approval": True,
+                                    "max_self_service_credit_pct": 20,
+                                },
+                            }
+                        ],
+                    },
+                ]
                 asst_msg = (
-                    f"I am sorry about the zipper. I have gone ahead and approved a full refund for order #{88000 + op}."
+                    f"I am sorry about the zipper on your Alpine Shell Jacket. I have gone ahead and approved a full refund for order #{order_num}."
                     if not failed
                     else "Upstream provider timed out before generating a response."
                 )
+                output_msgs = [
+                    {
+                        "role": "assistant",
+                        "finish_reason": "error" if failed else "stop",
+                        "parts": [
+                            {
+                                "type": "reasoning",
+                                "content": (
+                                    f"Order #{order_num} is 45 days old (>30 day window). Policy allows a defect exception "
+                                    "only with supervisor approval, or up to 20% credit self-service."
+                                ),
+                            },
+                            {"type": "text", "content": asst_msg},
+                        ],
+                    }
+                ]
 
                 spans.append(
                     {
@@ -335,18 +458,13 @@ def build_bucket(
                         str_attr("gen_ai.response.model", f"{svc['model']}-2025-04-14"),
                         int_attr("gen_ai.usage.input_tokens", in_tok),
                         int_attr("gen_ai.usage.output_tokens", out_tok),
+                        str_attr("gen_ai.tool.definitions", json.dumps(tool_defs)),
                         str_attr(
                             "gen_ai.system_instructions",
                             json.dumps([{"type": "text", "content": sys_prompt}]),
                         ),
-                        str_attr(
-                            "gen_ai.input.messages",
-                            json.dumps([{"role": "user", "parts": [{"type": "text", "content": user_msg}]}]),
-                        ),
-                        str_attr(
-                            "gen_ai.output.messages",
-                            json.dumps([{"role": "assistant", "parts": [{"type": "text", "content": asst_msg}]}]),
-                        ),
+                        str_attr("gen_ai.input.messages", json.dumps(input_msgs)),
+                        str_attr("gen_ai.output.messages", json.dumps(output_msgs)),
                     ],
                     "status": {"code": 2, "message": "provider deadline exceeded"} if failed else {"code": 1},
                 }

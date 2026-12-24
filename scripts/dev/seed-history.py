@@ -1082,6 +1082,7 @@ def seed_saved_analytics(base_url: str, api_key: str) -> tuple[int, int, int]:
     }
 
     existing_titles: set[tuple[str, str]] = set()
+    existing_ids: dict[tuple[str, str], tuple[str, int]] = {}
     listed_kinds: set[str] = set()
     for kind in ("query", "chart", "dashboard"):
         cursor: str | None = None
@@ -1100,7 +1101,10 @@ def seed_saved_analytics(base_url: str, api_key: str) -> tuple[int, int, int]:
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     for item in data.get("assets", []):
-                        existing_titles.add((kind, str(item.get("title", ""))))
+                        title = str(item.get("title", ""))
+                        existing_titles.add((kind, title))
+                        if item.get("id") and item.get("archived_at") is None:
+                            existing_ids[(kind, title)] = (str(item["id"]), int(item.get("revision", 1)))
                     next_cursor = data.get("next_cursor")
                     if not next_cursor or next_cursor in seen_cursors:
                         break
@@ -1128,7 +1132,10 @@ def seed_saved_analytics(base_url: str, api_key: str) -> tuple[int, int, int]:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 created = json.loads(resp.read().decode("utf-8"))
                 existing_titles.add((kind, title))
-                return str(created.get("summary", {}).get("id") or created.get("id") or title)
+                summary = created.get("summary", {})
+                asset_id = str(summary.get("id") or created.get("id") or title)
+                existing_ids[(kind, title)] = (asset_id, int(summary.get("revision", 1)))
+                return asset_id
         except urllib.error.HTTPError as err:
             print(
                 f"Failed to seed {kind} '{title}' ({err.code}): {err.read().decode('utf-8', 'replace')}",
@@ -1465,7 +1472,419 @@ def seed_saved_analytics(base_url: str, api_key: str) -> tuple[int, int, int]:
 
     q_created = sum(1 for item in queries if create_asset(item))
     c_created = sum(1 for item in charts if create_asset(item))
-    return (q_created, c_created, 0)
+
+    dashboards: list[dict[str, Any]] = [
+        {
+            "title": "Support desk health",
+            "description": "Span volume, error spans, tail latency, and slowest operations for support-desk.",
+            "association": {"service_family": {"name": "support-desk"}},
+            "definition": {
+                "kind": "dashboard",
+                "spec": {
+                    "default_range": {"last": "6h"},
+                    "variables": [],
+                    "panels": [
+                        {
+                            "id": "requests",
+                            "title": "Spans",
+                            "layout": {"x": 0, "y": 0, "w": 4, "h": 3},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT count(*) AS spans\n"
+                                                "FROM bifrost.traces.spans\n"
+                                                "WHERE service_name = 'support-desk'\n"
+                                                "  AND start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "spans",
+                                    "visualization": {"type": "stat", "y": "spans"},
+                                }
+                            },
+                        },
+                        {
+                            "id": "error_rate",
+                            "title": "Error spans",
+                            "layout": {"x": 4, "y": 0, "w": 4, "h": 3},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT count(*) FILTER (WHERE status_code = 2) AS errors\n"
+                                                "FROM bifrost.traces.spans\n"
+                                                "WHERE service_name = 'support-desk'\n"
+                                                "  AND start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "errors",
+                                    "visualization": {"type": "stat", "y": "errors"},
+                                }
+                            },
+                        },
+                        {
+                            "id": "p95_latency",
+                            "title": "p95 latency",
+                            "layout": {"x": 8, "y": 0, "w": 4, "h": 3},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT round(approx_percentile_cont(duration_nano, 0.95) / 1e6, 1) AS p95_ms\n"
+                                                "FROM bifrost.traces.spans\n"
+                                                "WHERE service_name = 'support-desk'\n"
+                                                "  AND start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "ms",
+                                    "visualization": {"type": "stat", "y": "p95_ms"},
+                                }
+                            },
+                        },
+                        {
+                            "id": "request_latency",
+                            "title": "Span latency",
+                            "layout": {"x": 0, "y": 3, "w": 7, "h": 5},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT date_bin(INTERVAL '10 minutes', start_time_unix_nano, TIMESTAMP '1970-01-01 00:00:00Z') AS bucket,\n"
+                                                "  round(approx_percentile_cont(duration_nano, 0.95) / 1e6, 1) AS p95,\n"
+                                                "  round(approx_percentile_cont(duration_nano, 0.50) / 1e6, 1) AS p50\n"
+                                                "FROM bifrost.traces.spans\n"
+                                                "WHERE service_name = 'support-desk'\n"
+                                                "  AND start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                                "GROUP BY bucket\n"
+                                                "ORDER BY bucket ASC"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "ms",
+                                    "visualization": {"type": "timeseries", "x": "bucket", "y": ["p95", "p50"]},
+                                }
+                            },
+                        },
+                        {
+                            "id": "request_volume",
+                            "title": "Span volume",
+                            "layout": {"x": 7, "y": 3, "w": 5, "h": 5},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT date_bin(INTERVAL '10 minutes', start_time_unix_nano, TIMESTAMP '1970-01-01 00:00:00Z') AS bucket,\n"
+                                                "  count(*) AS volume\n"
+                                                "FROM bifrost.traces.spans\n"
+                                                "WHERE service_name = 'support-desk'\n"
+                                                "  AND start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                                "GROUP BY bucket\n"
+                                                "ORDER BY bucket ASC"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "spans",
+                                    "visualization": {"type": "timeseries", "x": "bucket", "y": ["volume"], "mark": "bar"},
+                                }
+                            },
+                        },
+                        {
+                            "id": "slowest_ops",
+                            "title": "Slowest operations",
+                            "layout": {"x": 0, "y": 8, "w": 7, "h": 5},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT name AS operation, count(*) AS spans,\n"
+                                                "  count(*) FILTER (WHERE status_code = 2) AS errors,\n"
+                                                "  round(approx_percentile_cont(duration_nano, 0.95) / 1e6, 1) AS p95_ms\n"
+                                                "FROM bifrost.traces.spans\n"
+                                                "WHERE service_name = 'support-desk'\n"
+                                                "  AND start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                                "GROUP BY name\n"
+                                                "ORDER BY p95_ms DESC\n"
+                                                "LIMIT 8"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "visualization": {"type": "table"},
+                                }
+                            },
+                        },
+                        {
+                            "id": "failed_requests",
+                            "title": "Error spans over time",
+                            "layout": {"x": 7, "y": 8, "w": 5, "h": 5},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT date_bin(INTERVAL '10 minutes', start_time_unix_nano, TIMESTAMP '1970-01-01 00:00:00Z') AS bucket,\n"
+                                                "  count(*) FILTER (WHERE status_code = 2) AS errors\n"
+                                                "FROM bifrost.traces.spans\n"
+                                                "WHERE service_name = 'support-desk'\n"
+                                                "  AND start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                                "GROUP BY bucket\n"
+                                                "ORDER BY bucket ASC"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "errors",
+                                    "visualization": {"type": "timeseries", "x": "bucket", "y": ["errors"]},
+                                }
+                            },
+                        },
+                    ],
+                },
+            },
+        },
+        {
+            "title": "Policy desk overview",
+            "description": "Log severity trends and service latency distribution.",
+            "association": {"service_family": {"name": "policy-desk"}},
+            "definition": {
+                "kind": "dashboard",
+                "spec": {
+                    "default_range": {"last": "6h"},
+                    "variables": [],
+                    "panels": [
+                        {
+                            "id": "log_volume",
+                            "title": "Log volume by severity",
+                            "layout": {"x": 0, "y": 0, "w": 7, "h": 5},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT date_bin(INTERVAL '15 minutes', time_unix_nano, TIMESTAMP '1970-01-01 00:00:00Z') AS bucket,\n"
+                                                "  severity_text, count(*) AS logs\n"
+                                                "FROM bifrost.logs.records\n"
+                                                "WHERE time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                                "GROUP BY bucket, severity_text\n"
+                                                "ORDER BY bucket ASC"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "logs",
+                                    "visualization": {
+                                        "type": "timeseries",
+                                        "x": "bucket",
+                                        "y": ["logs"],
+                                        "series": "severity_text",
+                                        "mark": "bar",
+                                    },
+                                }
+                            },
+                        },
+                        {
+                            "id": "p95_by_service",
+                            "title": "P95 latency by service",
+                            "layout": {"x": 7, "y": 0, "w": 5, "h": 5},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT service_name,\n"
+                                                "  round(approx_percentile_cont(duration_nano, 0.95) / 1e6, 1) AS p95_ms\n"
+                                                "FROM bifrost.traces.spans\n"
+                                                "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                                "GROUP BY service_name\n"
+                                                "ORDER BY p95_ms DESC"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "ms",
+                                    "visualization": {"type": "bar", "x": "service_name", "y": ["p95_ms"]},
+                                }
+                            },
+                        },
+                    ],
+                },
+            },
+        },
+        {
+            "title": "Browser storefront performance",
+            "description": "Storefront API latency and slow endpoints across sessions.",
+            "definition": {
+                "kind": "dashboard",
+                "spec": {
+                    "default_range": {"last": "6h"},
+                    "variables": [],
+                    "panels": [
+                        {
+                            "id": "rum_api_p75",
+                            "title": "Storefront API latency (p75)",
+                            "layout": {"x": 0, "y": 0, "w": 6, "h": 5},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT name AS endpoint,\n"
+                                                "  round(approx_percentile_cont(duration_ms, 0.75), 1) AS p75_ms\n"
+                                                "FROM bifrost.rum.events\n"
+                                                "WHERE kind = 'resource' AND duration_ms IS NOT NULL\n"
+                                                "  AND wyrd_ingested_at >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND wyrd_ingested_at < CAST($2 AS TIMESTAMP)\n"
+                                                "GROUP BY name\n"
+                                                "ORDER BY p75_ms DESC"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "unit": "ms",
+                                    "visualization": {"type": "bar", "x": "endpoint", "y": ["p75_ms"]},
+                                }
+                            },
+                        },
+                        {
+                            "id": "rum_endpoints",
+                            "title": "Slowest browser API requests",
+                            "layout": {"x": 6, "y": 0, "w": 6, "h": 5},
+                            "chart": {
+                                "inline": {
+                                    "query": {
+                                        "inline": {
+                                            "sql": (
+                                                "SELECT name AS endpoint, method, count(*) AS requests,\n"
+                                                "  round(approx_percentile_cont(duration_ms, 0.75), 1) AS p75_ms\n"
+                                                "FROM bifrost.rum.events\n"
+                                                "WHERE kind = 'resource' AND duration_ms IS NOT NULL\n"
+                                                "  AND wyrd_ingested_at >= CAST($1 AS TIMESTAMP)\n"
+                                                "  AND wyrd_ingested_at < CAST($2 AS TIMESTAMP)\n"
+                                                "GROUP BY name, method\n"
+                                                "ORDER BY p75_ms DESC\n"
+                                                "LIMIT 10"
+                                            ),
+                                            "parameters": [
+                                                {"binding": "range_start"},
+                                                {"binding": "range_end"},
+                                            ],
+                                        }
+                                    },
+                                    "visualization": {"type": "table"},
+                                }
+                            },
+                        },
+                    ],
+                },
+            },
+        },
+    ]
+
+    pinned_span_vol = existing_ids.get(("chart", "Span volume over time"))
+    if pinned_span_vol is not None:
+        dashboards.append(
+            {
+                "title": "Service traffic (pinned charts)",
+                "description": "Demonstrates pinned saved-chart revisions alongside inline panels.",
+                "association": {"service_family": {"name": "support-desk"}},
+                "definition": {
+                    "kind": "dashboard",
+                    "spec": {
+                        "default_range": {"last": "6h"},
+                        "variables": [],
+                        "panels": [
+                            {
+                                "id": "pinned_volume",
+                                "title": "Span volume over time",
+                                "layout": {"x": 0, "y": 0, "w": 8, "h": 5},
+                                "chart": {"saved": {"id": pinned_span_vol[0], "revision": pinned_span_vol[1]}},
+                            },
+                            {
+                                "id": "active_services",
+                                "title": "Active services",
+                                "layout": {"x": 8, "y": 0, "w": 4, "h": 5},
+                                "chart": {
+                                    "inline": {
+                                        "query": {
+                                            "inline": {
+                                                "sql": (
+                                                    "SELECT count(DISTINCT service_name) AS services\n"
+                                                    "FROM bifrost.traces.spans\n"
+                                                    "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                                    "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)"
+                                                ),
+                                                "parameters": [
+                                                    {"binding": "range_start"},
+                                                    {"binding": "range_end"},
+                                                ],
+                                            }
+                                        },
+                                        "unit": "services",
+                                        "visualization": {"type": "stat", "y": "services"},
+                                    }
+                                },
+                            },
+                        ],
+                    },
+                },
+            }
+        )
+
+    d_created = sum(1 for item in dashboards if create_asset(item))
+    return (q_created, c_created, d_created)
 
 
 def main() -> int:

@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { ArrowUpRight, ChevronDown, Maximize2, Plus, Table2 } from 'lucide-react';
 import { ReadState } from '@spa/components/FacetRail';
+import { HEADING } from '@spa/components/library';
 import { Button, Dropdown, FOCUS, cn } from '@spa/components/ui/core';
 import type { BifrostTableDescription } from '@spa/generated/contracts';
 import { useTenantSession } from '@spa/routes/tenant/TenantLayout';
@@ -14,7 +15,6 @@ import { useQuerySession } from './session';
 import {
   ColumnGroups,
   ColumnSearch,
-  HEADING,
   NoColumns,
   RecentlyOpened,
   TableBrowserList,

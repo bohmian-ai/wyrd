@@ -1,20 +1,25 @@
 /**
- * Saved dashboard view and layout editor (`/t/$tenantKey/dashboards/$dashboardId`).
+ * Saved dashboard view and panel editor (`/t/$tenantKey/dashboards/$dashboardId`).
  *
- * Results are keyed by what decides them: panel charts, variables, and
- * selections. Saving a layout therefore shows the new revision over the same
+ * Results are keyed by what decides them: the saved panels' charts, variables,
+ * and selections. Saving a layout therefore shows the new revision over the same
  * run, whether that run is loaded, pending or failed. Layout and titles always
- * come from the displayed revision, matched to results by panel id.
+ * come from the panels on screen, matched to results by panel id. An unsaved
+ * chart shows only its own preview, never the answer to the chart it replaced.
+ * Only a click on Preview runs one: a new range or a refresh runs the saved
+ * dashboard once and drops the previews.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearch } from '@tanstack/react-router';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Save } from 'lucide-react';
-import { OutcomeView } from '@spa/components/Charts';
-import { InvestigationBar, VariableControl } from '@spa/components/InvestigationBar';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Ellipsis, Plus, RefreshCw, SlidersHorizontal } from 'lucide-react';
+import { InvestigationBar, InvestigationLinks, ResetZoomButton, VariableControl } from '@spa/components/InvestigationBar';
 import {
   Button,
+  CopyButton,
+  Dropdown,
   EmptyState,
+  MENU_ROW,
   Notice,
   PageHeader,
   ProblemNotice,
@@ -25,15 +30,17 @@ import type {
   DashboardDefinition,
   DashboardPanel,
   DashboardShortLinkState,
+  ExecutionSelections,
   QueryParam,
   RangeSpec,
 } from '@spa/generated/contracts';
-import { putUpdateAnalyticsAsset } from '@spa/lib/http';
-import { COLUMNS, GAP, NARROW, place, readingOrder, rowsHeight, type Layout } from '@spa/lib/layout';
+import { postCreateAnalyticsAsset, putUpdateAnalyticsAsset } from '@spa/lib/http';
+import { NARROW, place } from '@spa/lib/layout';
 import { useLayoutEdit } from '@spa/lib/layout-edit';
 import { SpaHttpError, isWithdrawn, localFailureDisplay, shownProblem } from '@spa/lib/problems';
 import {
   analyticsAssetQueryOptions,
+  dashboardDefinitionExecutionQueryOptions,
   dashboardExecQueryOptions,
   evictAnalyticsAsset,
   publishSavedAsset,
@@ -47,7 +54,26 @@ import {
   writeTimeZoneMode,
   type UtcRange,
 } from '@spa/lib/time';
-import { useForgetRecent, useRecordRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import {
+  TopBarActions,
+  TopBarTitle,
+  useForgetRecent,
+  useRecordRecent,
+  useTenantSession,
+} from '@spa/routes/tenant/TenantLayout';
+import { AddPanel } from './AddPanel';
+import { ChartEditor, PanelInspector, editableQuery } from './PanelEditor';
+import { PanelGrid, type PanelRun } from './PanelGrid';
+import {
+  MAX_PANELS,
+  addPanel,
+  previewRequest,
+  readKey,
+  removePanel,
+  settled,
+  updatePanel,
+  type Panels,
+} from './panels';
 
 const FALLBACK_RANGE_MS = 6 * 60 * 60_000;
 const UNIT_MS: Readonly<Record<string, number>> = { m: 60_000, h: 60 * 60_000, d: 24 * 60 * 60_000 };
@@ -125,12 +151,22 @@ export default function DashboardPage({
   );
 }
 
-/** Unsaved panel bounds, with the revision they were made to and the route that showed it. */
-interface LayoutEdits {
+/** Unsaved panels, with the revision they were changed from and the route that showed it. */
+interface PanelEdits {
   readonly asset: AnalyticsAsset;
   readonly routeRevision: number | null;
-  readonly layouts: Readonly<Record<string, Layout>>;
+  readonly panels: Panels;
 }
+
+/** Why the server withdrew this dashboard, and the route revision it was refused at. */
+interface Refusal {
+  readonly revision: number | null;
+  readonly error: Error;
+}
+
+const NO_PANELS: Panels = [];
+/** Padding on both sides of the grid at the widths where it can be edited. */
+const CANVAS_PADDING = 32;
 
 /** The range chosen over the linked one: a picked base, then each brush into it. */
 interface RangeChoice {
@@ -160,6 +196,7 @@ function DashboardView({
   const session = useTenantSession();
   const recordRecent = useRecordRecent();
   const forgetRecent = useForgetRecent();
+  const navigate = useNavigate();
   const client = useQueryClient();
   const [tenant, viewer] = [session.tenant, session.principal_id];
 
@@ -167,9 +204,18 @@ function DashboardView({
   const [timeZone, setTimeZone] = useState(() => readTimeZoneMode());
   const [variables, setVariables] = useState<Readonly<Record<string, QueryParam>>>({});
   const [editing, setEditing] = useState(false);
-  const [edits, setEdits] = useState<LayoutEdits | null>(null);
+  const [edits, setEdits] = useState<PanelEdits | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  /** Whether the selected panel's chart editor covers the grid. */
+  const [charting, setCharting] = useState(false);
+  const [adding, setAdding] = useState(false);
+  /** The request each panel was last previewed with, by panel id. */
+  const [previewed, setPreviewed] = useState<Readonly<Record<string, string>>>({});
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
-  const [gridWidth, setGridWidth] = useState(1024);
+  const [refusal, setRefusal] = useState<Refusal | null>(null);
+  const refused = refusal?.revision === revision ? refusal : null;
+  const [canvas, setCanvas] = useState({ gridWidth: 1024, narrow: false });
+  const canvasRef = useRef<HTMLDivElement | null>(null);
   const activeScopeRef = useRef({ dashboardId, revision });
   activeScopeRef.current = { dashboardId, revision };
 
@@ -192,12 +238,21 @@ function DashboardView({
     }
   }
 
+  function leaveEditing() {
+    setEdits(null);
+    setEditing(false);
+    setSelectedId(null);
+    setCharting(false);
+    setAdding(false);
+    setPreviewed({});
+  }
+
   const assetQuery = useQuery({
     ...analyticsAssetQueryOptions(tenant, viewer, dashboardId, revision),
-    enabled: dashboardId !== '',
+    enabled: dashboardId !== '' && !refused,
   });
-  const activeEdits = edits?.routeRevision === revision ? edits : null;
-  const asset = activeEdits?.asset ?? assetQuery.data;
+  const activeEdits = !refused && edits?.routeRevision === revision ? edits : null;
+  const asset = refused ? undefined : (activeEdits?.asset ?? assetQuery.data);
   const definition: DashboardDefinition | null =
     asset?.definition.kind === 'dashboard' ? asset.definition.spec : null;
 
@@ -212,51 +267,92 @@ function DashboardView({
     });
   }, [recentId, recentTitle, recordRecent, tenant]);
 
-  const withdrawn = isWithdrawn(assetQuery.error);
-  useEffect(() => {
-    if (!withdrawn) return;
-    forgetRecent(`dashboard:${tenant}:${dashboardId}`);
-    evictAnalyticsAsset(client, tenant, viewer, dashboardId);
-    // Unsaved edits hold the whole dashboard, which a retry would otherwise show again.
-    setEdits(null);
-    setEditing(false);
-  }, [client, dashboardId, forgetRecent, tenant, viewer, withdrawn]);
-
   const linkedRange = validateUtcRange(from, to);
   const ownRange = definition ? resolveRange(definition.default_range, openedAt) : presetRange(FALLBACK_RANGE_MS, openedAt);
   const initialRange = from === undefined && to === undefined ? ownRange : linkedRange.ok ? linkedRange.range : null;
   const range = chosen.brushes.at(-1) ?? chosen.base ?? initialRange;
 
-  const panels: readonly DashboardPanel[] = definition?.panels ?? [];
+  // The server runs only what is saved, so unsaved panels never decide this request.
+  const savedPanels = definition?.panels ?? NO_PANELS;
+  const selections: ExecutionSelections = {
+    ...(range ? { range: { from: range.from, to: range.to } } : {}),
+    ...(Object.keys(variables).length > 0 ? { variables } : {}),
+  };
   const run: DashboardRunIdentity = {
     dashboardId,
-    panels,
+    panels: savedPanels,
     variables: definition?.variables,
-    selections: {
-      ...(range ? { range: { from: range.from, to: range.to } } : {}),
-      ...(Object.keys(variables).length > 0 ? { variables } : {}),
-    },
+    selections,
     variableText: {},
   };
   const execQuery = useQuery({
     ...dashboardExecQueryOptions(tenant, viewer, run, asset?.revision ?? 0),
-    enabled: range !== null && panels.length > 0,
+    enabled: range !== null && savedPanels.length > 0,
   });
 
-  const placed = useMemo(
-    () => place((definition?.panels ?? []).map((panel) => activeEdits?.layouts[panel.id] ?? panel.layout)),
-    [activeEdits, definition],
+  const panels = activeEdits?.panels ?? savedPanels;
+  const requestOf = (panel: DashboardPanel) =>
+    previewRequest(definition ?? { default_range: { last: '6h' }, panels: [] }, panel, selections);
+  const previewOptions = (panel: DashboardPanel) => ({
+    ...dashboardDefinitionExecutionQueryOptions(tenant, viewer, requestOf(panel)),
+    gcTime: 0,
+  });
+  // A preview stands only while its panel would still send the same request.
+  const previews = panels.filter(
+    (panel) => previewed[panel.id] !== undefined && previewed[panel.id] === JSON.stringify(requestOf(panel)),
   );
-  const narrow = gridWidth < NARROW;
+  // Disabled, so these only show what `previewPanel` fetched and never send a request themselves.
+  const previewQueries = useQueries({
+    queries: previews.map((panel) => ({ ...previewOptions(panel), enabled: false })),
+  });
 
-  // The grid mounts only once the dashboard is loaded, so it is measured from its own ref.
-  const measureGrid = useCallback((grid: HTMLDivElement | null) => {
-    if (!grid || typeof ResizeObserver === 'undefined') return;
+  /** A panel's own preview, else the dashboard's answer when the saved panel read the same thing. */
+  function runOf(panel: DashboardPanel): PanelRun {
+    const preview = previewQueries[previews.findIndex(({ id }) => id === panel.id)];
+    if (preview?.error) return { state: 'refused', error: preview.error };
+    const saved = savedPanels.find(({ id }) => id === panel.id);
+    const query = preview ?? (saved && readKey(saved.chart) === readKey(panel.chart) ? execQuery : null);
+    if (!query) return { state: 'unread' };
+    if (!query.data) return { state: query.isFetching ? 'loading' : preview ? 'unread' : 'none' };
+    const result = query.data.panels.find(({ id }) => id === panel.id);
+    if (!result) return { state: 'malformed' };
+    return {
+      state: 'answered',
+      outcome: result.outcome,
+      chart: 'inline' in panel.chart ? panel.chart.inline : result.chart,
+      range: query.data.range,
+    };
+  }
+
+  function previewPanel(panel: DashboardPanel) {
+    if (!definition || !range) return;
+    setPreviewed((held) => ({ ...held, [panel.id]: JSON.stringify(requestOf(panel)) }));
+    // `runOf` shows a failure from the query itself.
+    client.fetchQuery({ ...previewOptions(panel), staleTime: 0 }).catch(() => undefined);
+  }
+
+  /** Change the unsaved panels, starting from the revision on screen. */
+  function changePanels(edit: (panels: Panels) => Panels) {
+    if (!asset || !definition) return;
+    setEdits((previous) => {
+      const held = previous?.routeRevision === revision ? previous : null;
+      return { asset: held?.asset ?? asset, routeRevision: revision, panels: edit(held?.panels ?? definition.panels) };
+    });
+  }
+
+  const placed = useMemo(() => place(panels.map((panel) => panel.layout)), [panels]);
+  const { gridWidth, narrow } = canvas;
+
+  // The canvas mounts only once the dashboard is loaded, so it is measured from its own ref. Whether it is
+  // narrow ignores its scrollbar, which could otherwise turn editing off by appearing.
+  const measureCanvas = useCallback((element: HTMLDivElement | null) => {
+    canvasRef.current = element;
+    if (!element || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width;
-      if (width) setGridWidth(width);
+      if (width) setCanvas({ gridWidth: width, narrow: element.offsetWidth - CANVAS_PADDING < NARROW });
     });
-    observer.observe(grid);
+    observer.observe(element);
     return () => observer.disconnect();
   }, []);
 
@@ -266,10 +362,7 @@ function DashboardView({
       return spot ? { x: spot.x, y: spot.y, w: spot.w, h: spot.h } : { x: 0, y: 0, w: 6, h: 4 };
     },
     gridWidth,
-    (id, layout) => {
-      if (!asset) return;
-      setEdits({ asset, routeRevision: revision, layouts: { ...activeEdits?.layouts, [id]: layout } });
-    },
+    (id, layout) => changePanels((held) => updatePanel(held, id, { layout })),
   );
 
   const save = useMutation({
@@ -287,40 +380,74 @@ function DashboardView({
   });
   const conflict = save.error instanceof SpaHttpError && save.error.status === 409;
 
-  function saveLayout() {
-    if (!asset || !definition || save.isPending) return;
+  // Held until Retry: evicting what was refused also clears the error that says so.
+  const withdrawal = [assetQuery.error, execQuery.error, save.error].find(isWithdrawn);
+  if (withdrawal && !refused) setRefusal({ revision, error: withdrawal });
+  const resetSave = save.reset;
+  useEffect(() => {
+    if (!refused) return;
+    forgetRecent(`dashboard:${tenant}:${dashboardId}`);
+    evictAnalyticsAsset(client, tenant, viewer, dashboardId);
+    // Unsaved edits hold the whole dashboard, which a retry would otherwise show again.
+    leaveEditing();
+    resetSave();
+  }, [client, dashboardId, forgetRecent, refused, resetSave, tenant, viewer]);
+
+  const copy = useMutation({
+    mutationFn: async (input: { asset: AnalyticsAsset; spec: DashboardDefinition }): Promise<AnalyticsAsset> => {
+      const created = await postCreateAnalyticsAsset(tenant, {
+        title: `${input.asset.title.slice(0, 190)} (copy)`,
+        description: input.asset.description ?? null,
+        definition: { kind: 'dashboard', spec: input.spec },
+      });
+      publishSavedAsset(client, tenant, viewer, created);
+      return created;
+    },
+    retry: false,
+  });
+  const saving = save.isPending || copy.isPending;
+
+  /** Run `onSaved` only if this exact dashboard revision is still shown when the save finishes. */
+  function whileShown(onSaved: (saved: AnalyticsAsset) => void) {
     const initiated = { dashboardId, revision };
-    const spec: DashboardDefinition = {
-      ...definition,
-      panels: panels.map((panel, index) => {
-        const { x, y, w, h } = placed[index];
-        return { ...panel, layout: { x, y, w, h } };
-      }),
+    return (saved: AnalyticsAsset) => {
+      const shown = activeScopeRef.current;
+      if (shown.dashboardId === initiated.dashboardId && shown.revision === initiated.revision) onSaved(saved);
     };
-    // Only update presentation and navigation if this exact dashboard revision is still shown.
+  }
+
+  function saveDashboard() {
+    if (!asset || !definition || saving) return;
+    copy.reset();
     save.mutate(
-      { asset, spec },
+      { asset, spec: { ...definition, panels: settled(panels) } },
       {
-        onSuccess: (updated) => {
-          if (
-            activeScopeRef.current.dashboardId !== initiated.dashboardId ||
-            activeScopeRef.current.revision !== initiated.revision
-          ) {
-            return;
-          }
-          setEdits(null);
-          setEditing(false);
+        onSuccess: whileShown((updated) => {
+          leaveEditing();
           setSavedRevision(updated.revision);
           if (revision !== null) onMoveTo(updated.revision);
-        },
+        }),
+      },
+    );
+  }
+
+  function saveCopy() {
+    if (!asset || !definition || saving) return;
+    copy.mutate(
+      { asset, spec: { ...definition, panels: settled(panels) } },
+      {
+        onSuccess: whileShown(({ summary }) => {
+          discardEdits();
+          void navigate({ to: `/t/${encodeURIComponent(tenant)}/dashboards/${encodeURIComponent(summary.id)}` as never });
+        }),
       },
     );
   }
 
   function discardEdits() {
     save.reset();
-    setEdits(null);
-    setEditing(false);
+    copy.reset();
+    leaveEditing();
   }
 
   function reloadLatest() {
@@ -341,15 +468,14 @@ function DashboardView({
     });
   }
 
-  if ((assetQuery.isError && (!asset || withdrawn)) || (asset && !definition)) {
+  if (refused || (assetQuery.isError && !asset) || (asset && !definition)) {
+    const failure = refused?.error ?? assetQuery.error;
     return (
       <>
         <PageHeader title="Dashboard unavailable" eyebrow={`dashboard · ${dashboardId}`} />
         <div className="grid justify-items-start gap-3 p-6">
-          <ProblemNotice
-            problem={assetQuery.isError ? shownProblem(assetQuery.error) : localFailureDisplay('malformed')}
-          />
-          <Button type="button" size="xs" onClick={() => void assetQuery.refetch()}>
+          <ProblemNotice problem={failure ? shownProblem(failure) : localFailureDisplay('malformed')} />
+          <Button type="button" size="xs" onClick={() => (refused ? setRefusal(null) : void assetQuery.refetch())}>
             Retry
           </Button>
         </div>
@@ -369,37 +495,85 @@ function DashboardView({
 
   let shareReason: string | null = null;
   if (!range) shareReason = 'Choose a valid range before sharing.';
-  else if (activeEdits) shareReason = 'Save the layout before sharing.';
   else if (Object.keys(variables).length > 0) shareReason = 'A link cannot carry selected variables.';
 
-  const editable = editing && !narrow;
-  const order = narrow ? readingOrder(placed) : panels.map((_, index) => index);
+  // Panels hold still while a save is in flight, so no change can miss it.
+  const editable = editing && !narrow && !saving;
+  const selectedIndex = editable ? panels.findIndex(({ id }) => id === selectedId) : -1;
+  const selected = selectedIndex < 0 ? undefined : panels[selectedIndex];
+  const selectedQuery = selected ? editableQuery(selected) : null;
+
+  function brush(brushedFrom: string, brushedTo: string) {
+    const nextRange: UtcRange = { from: brushedFrom, to: brushedTo };
+    commitRangeChoice(
+      { linked, base: chosen.base ?? initialRange, brushes: [...chosen.brushes, nextRange] },
+      nextRange,
+    );
+  }
+
+  function resetZoom() {
+    const nextBrushes = chosen.brushes.slice(0, -1);
+    commitRangeChoice({ ...chosen, brushes: nextBrushes }, nextBrushes.at(-1) ?? chosen.base ?? initialRange);
+  }
+
+  function refresh() {
+    setPreviewed({});
+    void execQuery.refetch();
+  }
+
+  function startAdding() {
+    setEditing(true);
+    setAdding(true);
+  }
+
+  const editorProps = selected && {
+    panel: selected,
+    bounds: placed[selectedIndex],
+    run: runOf(selected),
+    timeZone,
+    onChange: (change: Partial<Omit<DashboardPanel, 'id'>>) =>
+      changePanels((held) => updatePanel(held, selected.id, change)),
+    onPreview: () => previewPanel(selected),
+    onRemove: () => {
+      setCharting(false);
+      setSelectedId(null);
+      changePanels((held) => removePanel(held, selected.id));
+    },
+  };
 
   return (
-    <div className="flex min-h-full flex-col">
-      <PageHeader
-        title={asset.title}
-        eyebrow={`dashboard · rev ${asset.revision}`}
-        description={asset.description ?? undefined}
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <InvestigationBar
+    <div className="flex h-full min-h-0 flex-col">
+      <TopBarTitle title={asset.title} version={`r${asset.revision}`} />
+      <TopBarActions>
+        {editing || activeEdits ? (
+          <>
+            <span role="status" className="text-[13px] font-normal whitespace-nowrap text-[var(--muted)] max-[900px]:sr-only">
+              {activeEdits ? 'Unsaved changes' : 'Editing'}
+            </span>
+            {editable && (
+              <Button
+                type="button"
+                disabled={panels.length >= MAX_PANELS}
+                title={panels.length >= MAX_PANELS ? `A dashboard holds at most ${MAX_PANELS} panels` : undefined}
+                onClick={startAdding}
+              >
+                <Plus size={15} aria-hidden="true" />
+                Add panel
+              </Button>
+            )}
+            <Button type="button" disabled={saving} onClick={discardEdits}>
+              Discard
+            </Button>
+            <Button type="button" variant="primary" disabled={!activeEdits || saving} onClick={saveDashboard}>
+              {save.isPending ? 'Saving…' : 'Save'}
+            </Button>
+          </>
+        ) : (
+          <>
+            <InvestigationLinks
               tenantKey={tenant}
               range={range ?? ownRange}
-              onRangeChange={(next) =>
-                commitRangeChoice({ linked, base: next, brushes: [] }, next)
-              }
-              canResetRange={chosen.brushes.length > 0}
-              onResetRange={() => {
-                const nextBrushes = chosen.brushes.slice(0, -1);
-                const restored = nextBrushes.at(-1) ?? chosen.base ?? initialRange;
-                commitRangeChoice({ ...chosen, brushes: nextBrushes }, restored);
-              }}
               timeZone={timeZone}
-              onTimeZoneChange={(next) => {
-                setTimeZone(next);
-                writeTimeZoneMode(next);
-              }}
               shareTarget={() =>
                 shareReason || !range
                   ? null
@@ -412,47 +586,69 @@ function DashboardView({
                     }
               }
               shareDisabledReason={shareReason}
+              shareTrigger={(share) => (
+                <Dropdown
+                  align="end"
+                  panelLabel="Dashboard actions"
+                  triggerLabel="More actions"
+                  triggerClassName="w-8 px-0"
+                  trigger={<Ellipsis size={16} aria-hidden="true" />}
+                >
+                  {(close) => (
+                    <>
+                      <button
+                        type="button"
+                        disabled={shareReason !== null}
+                        aria-describedby={shareReason ? 'share-reason' : undefined}
+                        onClick={() => {
+                          close();
+                          share();
+                        }}
+                        className={MENU_ROW}
+                      >
+                        Share link…
+                      </button>
+                      {shareReason && (
+                        <p id="share-reason" className="m-0 max-w-[240px] px-2.5 pb-1 text-[12px] text-[var(--muted)]">
+                          {shareReason}
+                        </p>
+                      )}
+                      <CopyButton text={() => window.location.href} label="Copy link" className={MENU_ROW} />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          close();
+                          reloadLatest();
+                        }}
+                        className={MENU_ROW}
+                      >
+                        Reload latest
+                      </button>
+                    </>
+                  )}
+                </Dropdown>
+              )}
             />
             {!narrow && asset.summary.access.edit && (
               <Button
                 type="button"
-                size="xs"
-                variant={editing ? 'primary' : 'default'}
-                onClick={() => setEditing((on) => !on)}
+                variant="primary"
+                onClick={() => {
+                  setSavedRevision(null);
+                  setEditing(true);
+                }}
               >
-                {editing ? 'Done editing' : 'Edit layout'}
+                <SlidersHorizontal size={14} aria-hidden="true" />
+                Edit
               </Button>
             )}
-            {activeEdits && (
-              <Button type="button" size="xs" disabled={save.isPending} onClick={discardEdits}>
-                Discard changes
-              </Button>
-            )}
-            {(editing || activeEdits) && (
-              <Button type="button" size="xs" variant="primary" disabled={save.isPending} onClick={saveLayout}>
-                <Save size={12} aria-hidden="true" />
-                {save.isPending ? 'Saving…' : 'Save layout'}
-              </Button>
-            )}
-          </div>
-        }
-      />
-
-      <div className="grid gap-4 p-6">
-        {!range && !linkedRange.ok && <ProblemNotice problem={linkedRange.problem} />}
-        {savedRevision === asset.revision && <Notice tone="ok" title={`Saved revision ${savedRevision}`} />}
-        {save.isError && (
-          <div className="grid justify-items-start gap-2">
-            <ProblemNotice problem={shownProblem(save.error)} />
-            {conflict && (
-              <Button type="button" size="xs" onClick={reloadLatest}>
-                Reload latest and discard changes
-              </Button>
-            )}
-          </div>
+          </>
         )}
+      </TopBarActions>
+
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--border)] px-4 py-2.5 max-[740px]:px-2.5">
         {(definition.variables?.length ?? 0) > 0 && (
-          <div role="group" aria-label="Dashboard variables" className="flex flex-wrap gap-3">
+          <div role="group" aria-label="Dashboard variables" className="flex min-w-0 flex-wrap gap-3">
             {definition.variables?.map((variable) => (
               <VariableControl
                 key={variable.name}
@@ -465,6 +661,57 @@ function DashboardView({
             ))}
           </div>
         )}
+        {asset.description && (
+          <p title={asset.description} className="m-0 min-w-0 max-w-[520px] truncate text-[13px] text-[var(--muted)]">
+            {asset.description}
+          </p>
+        )}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <ResetZoomButton investigation={{ canResetZoom: chosen.brushes.length > 0, resetZoom }} />
+          <InvestigationBar
+            variant="toolbar"
+            tenantKey={tenant}
+            range={range ?? ownRange}
+            onRangeChange={(next) => commitRangeChoice({ linked, base: next, brushes: [] }, next)}
+            timeZone={timeZone}
+            onTimeZoneChange={(next) => {
+              setTimeZone(next);
+              writeTimeZoneMode(next);
+            }}
+          />
+          <Button
+            type="button"
+            aria-label="Refresh"
+            title="Run every saved panel again over this range"
+            disabled={!range || savedPanels.length === 0 || execQuery.isFetching}
+            onClick={refresh}
+            className="w-8 px-0"
+          >
+            <RefreshCw size={14} aria-hidden="true" className={cn(execQuery.isFetching && 'motion-safe:animate-spin')} />
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid max-h-[50%] shrink-0 grid-cols-[minmax(0,1fr)] gap-2 overflow-y-auto border-b border-[var(--border)] px-4 py-2.5 empty:hidden max-[740px]:px-2.5">
+        {!range && !linkedRange.ok && <ProblemNotice problem={linkedRange.problem} />}
+        {savedRevision === asset.revision && <Notice tone="ok" title={`Saved revision ${savedRevision}`} className="py-2" />}
+        {save.isError && (
+          <div className="grid justify-items-start gap-2">
+            <ProblemNotice problem={shownProblem(save.error)} />
+            {conflict && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button type="button" size="xs" disabled={saving} onClick={reloadLatest}>
+                  Reload latest and discard changes
+                </Button>
+                <Button type="button" size="xs" disabled={saving} onClick={saveCopy}>
+                  {copy.isPending ? 'Saving copy…' : 'Save as copy'}
+                </Button>
+                <span className="text-[13px] text-[var(--muted)]">Your changes are still here.</span>
+              </div>
+            )}
+            {copy.isError && <ProblemNotice problem={shownProblem(copy.error)} />}
+          </div>
+        )}
         {execQuery.isError && (
           <div className="grid justify-items-start gap-2">
             <ProblemNotice problem={shownProblem(execQuery.error)} />
@@ -473,100 +720,75 @@ function DashboardView({
             </Button>
           </div>
         )}
+      </div>
 
-        {panels.length === 0 ? (
-          <EmptyState title="Empty dashboard" description="This dashboard has no panels yet." />
+      <div className="@container flex min-h-0 flex-1 flex-col">
+        {charting && editorProps && selectedQuery ? (
+          <ChartEditor key={editorProps.panel.id} {...editorProps} query={selectedQuery} onDone={() => setCharting(false)} />
         ) : (
-          <div
-            ref={measureGrid}
-            style={
-              narrow
-                ? undefined
-                : {
-                    display: 'grid',
-                    gridTemplateColumns: `repeat(${COLUMNS}, minmax(0, 1fr))`,
-                    gap: `${GAP}px`,
+          <div className="flex min-h-0 flex-1 flex-col @min-[1086px]:flex-row">
+            <div
+              ref={measureCanvas}
+              className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-[var(--nav-surface)] p-4 max-[740px]:p-2.5"
+            >
+              {panels.length === 0 ? (
+                <EmptyState
+                  title="Empty dashboard"
+                  description="This dashboard has no panels yet."
+                  action={
+                    !narrow &&
+                    !saving &&
+                    asset.summary.access.edit && (
+                      <Button type="button" onClick={startAdding}>
+                        <Plus size={14} aria-hidden="true" />
+                        Add a panel
+                      </Button>
+                    )
                   }
-            }
-            className={cn(narrow && 'grid gap-3')}
-          >
-            {order.map((index) => {
-              const panel = panels[index];
-              const title = panel.title ?? panel.id;
-              const moving = layoutEdit.draft?.id === panel.id ? layoutEdit.draft.layout : null;
-              const bounds = moving ?? placed[index];
-              const result = execQuery.data?.panels.find((each) => each.id === panel.id);
-              return (
-                <article
-                  key={panel.id}
-                  data-panel-id={panel.id}
-                  data-layout={`${bounds.x},${bounds.y},${bounds.w},${bounds.h}`}
-                  tabIndex={editable ? 0 : undefined}
-                  onKeyDown={editable ? (event) => layoutEdit.key(panel.id, event) : undefined}
-                  style={
-                    narrow
-                      ? undefined
-                      : {
-                          gridColumn: `${bounds.x + 1} / span ${bounds.w}`,
-                          gridRow: `${bounds.y + 1} / span ${bounds.h}`,
-                          minHeight: rowsHeight(bounds.h),
-                        }
-                  }
-                  className={cn(
-                    'relative flex flex-col rounded-[2px] border border-[var(--border)] bg-[var(--surface)] p-3',
-                    editable && 'focus-visible:outline-2 focus-visible:outline-[var(--declare)]',
-                    moving && 'border-[var(--declare)]',
-                  )}
-                >
-                  <header
-                    onPointerDown={editable ? (event) => layoutEdit.drag(panel.id, false, event) : undefined}
-                    className={cn('mb-2 flex items-center justify-between gap-2', editable && 'cursor-grab')}
-                  >
-                    <h2 className="m-0 text-[13.5px] font-semibold text-[var(--text)]">{title}</h2>
-                    {editable && (
-                      <span className="font-mono text-[11px] text-[var(--muted)]">
-                        {bounds.x},{bounds.y} · {bounds.w}×{bounds.h}
-                      </span>
-                    )}
-                  </header>
-                  <div className="min-h-0 flex-1 overflow-auto">
-                    {result && execQuery.data ? (
-                      <OutcomeView
-                        title={title}
-                        outcome={result.outcome}
-                        chart={result.chart}
-                        range={execQuery.data.range}
-                        timeZone={timeZone}
-                        onBrush={(brushedFrom, brushedTo) => {
-                          const baseRange = chosen.base ?? initialRange;
-                          const nextRange: UtcRange = { from: brushedFrom, to: brushedTo };
-                          commitRangeChoice(
-                            { linked, base: baseRange, brushes: [...chosen.brushes, nextRange] },
-                            nextRange,
-                          );
-                        }}
-                      />
-                    ) : execQuery.data ? (
-                      <ProblemNotice problem={localFailureDisplay('malformed')} />
-                    ) : (
-                      <p className="m-0 text-[12px] text-[var(--muted)]">
-                        {execQuery.isFetching ? 'Loading…' : 'No result'}
-                      </p>
-                    )}
-                  </div>
-                  {editable && (
-                    <div
-                      aria-label={`Resize ${title}`}
-                      onPointerDown={(event) => layoutEdit.drag(panel.id, true, event)}
-                      className="absolute right-1 bottom-1 h-3 w-3 cursor-nwse-resize rounded-[1px] bg-[var(--declare)]/50"
-                    />
-                  )}
-                </article>
-              );
-            })}
+                />
+              ) : (
+                <PanelGrid
+                  panels={panels}
+                  placed={placed}
+                  narrow={narrow}
+                  editable={editable}
+                  selectedId={selectedId}
+                  layoutEdit={layoutEdit}
+                  runOf={runOf}
+                  timeZone={timeZone}
+                  onBrush={brush}
+                  onSelect={setSelectedId}
+                  onPreview={previewPanel}
+                />
+              )}
+            </div>
+            {editorProps && (
+              <PanelInspector
+                key={editorProps.panel.id}
+                {...editorProps}
+                onExpand={() => setCharting(true)}
+                onDone={() => {
+                  setSelectedId(null);
+                  canvasRef.current?.querySelector<HTMLElement>(`[data-panel-id="${editorProps.panel.id}"]`)?.focus();
+                }}
+              />
+            )}
           </div>
         )}
       </div>
+
+      {adding && editable && (
+        <AddPanel
+          onClose={() => setAdding(false)}
+          onAdd={(title, chart) => {
+            const added = addPanel(panels, title, chart);
+            changePanels(() => added);
+            setSelectedId(added.at(-1)?.id ?? null);
+            setCharting(false);
+            setAdding(false);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -1,6 +1,6 @@
 /** What one run returned: its rows, a drawing of them, what ran, and how the read completed. */
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ChevronDown, CircleCheck, CircleX, Download, Maximize2, Minimize2, PanelBottom, PanelRight, Save, X } from 'lucide-react';
+import { CircleCheck, CircleX, Download, Maximize2, Minimize2, PanelBottom, PanelRight, Save, X } from 'lucide-react';
 import { OutcomeView, cellText, type PlotTable } from '@spa/components/Charts';
 import { DockSplitter } from '@spa/components/DockSplitter';
 import { useDock, type Dock } from '@spa/components/dock';
@@ -8,27 +8,24 @@ import { CodeBlock } from '@spa/components/ui/CodeBlock';
 import {
   Badge,
   Button,
-  Checkbox,
-  Dropdown,
   EmptyState,
   FOCUS,
-  Input,
   KeyValueList,
   Notice,
   ProblemNotice,
-  SelectMenu,
   TableHead,
   TableRow,
   Tabs,
   cn,
 } from '@spa/components/ui/core';
-import type { AnalyticsExecution, ChartDefinition, Visualization } from '@spa/generated/contracts';
+import type { AnalyticsExecution, ChartDefinition } from '@spa/generated/contracts';
 import { IconButton } from '@spa/features/observe/shared';
 import { downloadCsv } from '@spa/lib/csv';
 import { fmtNumber } from '@spa/lib/format';
 import { shownProblem } from '@spa/lib/problems';
 import { fmtTimestamp, type TimeZoneMode } from '@spa/lib/time';
-import { fullName, tablesIn, typeGroup, visualizationOfType, type ChartSketch } from './definition';
+import { ChartControls, chartIncomplete } from './ChartControls';
+import { fullName, tablesIn, typeGroup, type ChartSketch } from './definition';
 
 type ResultTab = 'results' | 'chart' | 'details' | 'profile';
 
@@ -372,126 +369,19 @@ function structuredValue(cell: unknown): object | null {
 
 /* ── Chart ─────────────────────────────────────────────────────────────── */
 
-const VISUALIZATION_TYPES = [
-  { value: 'timeseries', label: 'Time series' },
-  { value: 'bar', label: 'Bar' },
-  { value: 'stat', label: 'Stat' },
-  { value: 'table', label: 'Table' },
-] as const satisfies readonly { readonly value: Visualization['type']; readonly label: string }[];
-
-/** Every column that can be chosen, including a chosen one the result does not have. */
-function columnOptions(table: PlotTable | null, chosen: readonly (string | null | undefined)[]) {
-  const names = new Set([...(table?.columns.map(({ name }) => name) ?? []), ...chosen]);
-  return [...names].filter((name) => typeof name === 'string' && name !== '').map((name) => ({ value: String(name), label: String(name) }));
-}
-
 function ChartTab({ run, table, title, timeZone, chart, onChart, onSaveChart, onBrush }: ResultsPaneProps) {
-  const { visualization } = chart;
-  const unit = chart.unit ?? null;
-  const plotted = visualization.type === 'timeseries' || visualization.type === 'bar' ? visualization : null;
-  const incomplete = plotted !== null && (plotted.x === '' || plotted.y.length === 0);
-  const draw = (next: Visualization) => onChart({ visualization: next, unit });
+  const incomplete = chartIncomplete(chart.visualization);
   const execution = run?.execution;
 
-  function toggleY(name: string) {
-    if (!plotted) return;
-    draw({ ...plotted, y: plotted.y.includes(name) ? plotted.y.filter((each) => each !== name) : [...plotted.y, name] });
-  }
-
-  const trigger = 'max-w-[220px] px-2.5 text-[13px]';
   return (
     <>
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-5 py-2 max-[740px]:px-3">
-        <SelectMenu
-          ariaLabel="Chart type"
-          prefix="Type"
-          value={visualization.type}
-          options={VISUALIZATION_TYPES}
-          onChange={(type) => draw(visualizationOfType(type, visualization, table?.columns))}
-          triggerClassName={trigger}
+        <ChartControls
+          chart={chart}
+          columns={table?.columns}
+          onChange={onChart}
+          triggerClassName="max-w-[220px] px-2.5 text-[13px]"
         />
-        {plotted && (
-          <>
-            <SelectMenu
-              ariaLabel="X column"
-              prefix="X"
-              placeholder="Choose"
-              value={plotted.x}
-              options={columnOptions(table, [plotted.x])}
-              onChange={(x) => draw({ ...plotted, x })}
-              triggerClassName={trigger}
-            />
-            <Dropdown
-              panelLabel="Y columns"
-              triggerLabel={`Y columns ${plotted.y.join(', ') || 'none chosen'}`}
-              triggerClassName={cn(trigger, 'gap-1.5')}
-              trigger={
-                <>
-                  <span className="font-normal text-[var(--muted)]">Y</span>
-                  <span className="min-w-0 truncate">{plotted.y.join(', ') || 'Choose'}</span>
-                  <ChevronDown size={13} aria-hidden="true" className="shrink-0 text-[var(--muted)]" />
-                </>
-              }
-              className="max-h-[260px]"
-            >
-              {() =>
-                columnOptions(table, plotted.y).map(({ value }) => (
-                  <Checkbox
-                    key={value}
-                    label={<span className="truncate">{value}</span>}
-                    checked={plotted.y.includes(value)}
-                    onChange={() => toggleY(value)}
-                    className="flex h-8 w-full cursor-pointer rounded-md px-2.5 text-[13px] hover:bg-[var(--declare-soft)]"
-                  />
-                ))
-              }
-            </Dropdown>
-          </>
-        )}
-        {visualization.type === 'timeseries' && (
-          <>
-            <SelectMenu
-              ariaLabel="Series column"
-              prefix="Series"
-              value={visualization.series ?? ''}
-              options={[{ value: '', label: 'None' }, ...columnOptions(table, [visualization.series])]}
-              onChange={(series) => draw({ ...visualization, series: series || null })}
-              triggerClassName={trigger}
-            />
-            <SelectMenu
-              ariaLabel="Mark"
-              prefix="Mark"
-              value={visualization.mark ?? 'line'}
-              options={[
-                { value: 'line', label: 'Line' },
-                { value: 'bar', label: 'Stacked bar' },
-              ]}
-              onChange={(mark) => draw({ ...visualization, mark })}
-              triggerClassName={trigger}
-            />
-          </>
-        )}
-        {visualization.type === 'stat' && (
-          <SelectMenu
-            ariaLabel="Value column"
-            prefix="Value"
-            value={visualization.y ?? ''}
-            options={[{ value: '', label: 'Only column' }, ...columnOptions(table, [visualization.y])]}
-            onChange={(y) => draw({ type: 'stat', y: y || null })}
-            triggerClassName={trigger}
-          />
-        )}
-        {visualization.type !== 'table' && (
-          <label className="inline-flex items-center gap-1.5 text-[13px] text-[var(--muted)]">
-            Unit
-            <Input
-              value={unit ?? ''}
-              placeholder="None"
-              onChange={(event) => onChart({ visualization, unit: event.currentTarget.value || null })}
-              className="w-[90px] text-[13px]"
-            />
-          </label>
-        )}
         {onSaveChart && (
           <Button type="button" disabled={incomplete} onClick={onSaveChart} className="ml-auto text-[13px]">
             <Save size={14} aria-hidden="true" />

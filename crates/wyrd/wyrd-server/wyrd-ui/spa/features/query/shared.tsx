@@ -1,12 +1,11 @@
-/** The controls and lists the Bifrost views share. */
-import { Fragment, type ReactNode } from 'react';
+/** The lists and links the Bifrost views share. */
+import { Fragment } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useInfiniteQuery, useQuery, type UseQueryResult } from '@tanstack/react-query';
-import { Braces, ChartColumn, CircleAlert, Clock3, FileCode2, Hash, Search, SquareTerminal } from 'lucide-react';
-import { ReadState } from '@spa/components/FacetRail';
-import { Button, CONTROL, FOCUS, Input, ProblemNotice, cn } from '@spa/components/ui/core';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { Braces, ChartColumn, Clock3, FileCode2, Hash, SquareTerminal } from 'lucide-react';
+import { HEADING, PagedRead, ROW, ROW_ACTIVE, SearchInput, Segmented } from '@spa/components/library';
+import { Button, CONTROL, cn } from '@spa/components/ui/core';
 import type { BifrostTableDescription, FieldSpec2 } from '@spa/generated/contracts';
-import { isWithdrawn, shownProblem } from '@spa/lib/problems';
 import { bifrostTableDescriptionQueryOptions, bifrostTablesQueryOptions } from '@spa/lib/queries';
 import { useTenantSession } from '@spa/routes/tenant/TenantLayout';
 import {
@@ -23,108 +22,9 @@ import {
 } from './definition';
 import { useQuerySession } from './session';
 
-export const HEADING = 'm-0 mx-[9px] mb-1.5 text-[13px] font-semibold text-[var(--muted)]';
-const ROW = cn(
-  'flex min-h-8 w-full cursor-pointer items-center gap-[7px] rounded-md border-0 bg-transparent px-1.5 text-left text-[13px] text-[var(--muted)] no-underline hover:bg-[var(--declare-soft)] hover:text-[var(--declare)]',
-  FOCUS,
-  'focus-visible:-outline-offset-2',
-);
-export const ROW_ACTIVE = 'bg-[var(--declare-soft)] font-semibold text-[var(--declare)]';
-
-/** One choice in a sidebar list. */
-export function SidebarRow({
-  active = false,
-  icon,
-  onClick,
-  children,
-}: {
-  readonly active?: boolean;
-  readonly icon: ReactNode;
-  readonly onClick: () => void;
-  readonly children: ReactNode;
-}) {
-  return (
-    <button type="button" aria-current={active ? 'true' : undefined} onClick={onClick} className={cn(ROW, active && ROW_ACTIVE)}>
-      {icon}
-      <span className="min-w-0 truncate">{children}</span>
-    </button>
-  );
-}
-
 export function KindIcon({ kind, size = 16 }: { readonly kind: WorkbenchDefinition['kind']; readonly size?: number }) {
   const Icon = kind === 'chart' ? ChartColumn : FileCode2;
   return <Icon size={size} aria-hidden="true" className="shrink-0" />;
-}
-
-/** A choice between two or three named views of the same list. */
-export function Segmented<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-  className,
-}: {
-  readonly label: string;
-  readonly options: readonly { readonly value: T; readonly label: string }[];
-  readonly value: T;
-  readonly onChange: (value: T) => void;
-  readonly className?: string;
-}) {
-  return (
-    <div
-      role="group"
-      aria-label={label}
-      className={cn('flex h-8 min-w-0 shrink-0 rounded-md border border-[var(--border)] bg-[var(--surface-2)] p-[3px]', className)}
-    >
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          aria-pressed={option.value === value}
-          onClick={() => onChange(option.value)}
-          className={cn(
-            'min-w-0 flex-auto cursor-pointer truncate rounded-[4px] border border-transparent bg-transparent px-2 text-[13px] font-medium text-[var(--muted)] hover:text-[var(--declare)]',
-            option.value === value && 'border-[var(--border)] bg-[var(--bg)] text-[var(--declare)]',
-            FOCUS,
-          )}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-export function SearchInput({
-  label,
-  placeholder = `${label}…`,
-  value,
-  onChange,
-  className,
-}: {
-  readonly label: string;
-  readonly placeholder?: string;
-  readonly value: string;
-  readonly onChange: (value: string) => void;
-  readonly className?: string;
-}) {
-  return (
-    <div className={cn('relative w-full min-w-0', className)}>
-      <Search
-        size={14}
-        aria-hidden="true"
-        className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--muted)]"
-      />
-      <Input
-        type="search"
-        aria-label={label}
-        placeholder={placeholder}
-        value={value}
-        onChange={(event) => onChange(event.currentTarget.value)}
-        className="w-full min-w-0 pl-8 text-[13px]"
-      />
-    </div>
-  );
 }
 
 /* ── Navigation ────────────────────────────────────────────────────────── */
@@ -355,54 +255,6 @@ export function TableBrowserList({
       <div className={listClassName}>
         <TableList prefix={prefix} onPick={onPick} />
       </div>
-    </>
-  );
-}
-
-/**
- * What a paged read has so far, then the button for its next page or the reason there is none.
- * A refusal that withdraws the list also withdraws the pages already read.
- */
-export function PagedRead<T>({
-  query,
-  loading,
-  more,
-  children,
-}: {
-  readonly query: Pick<
-    UseQueryResult<{ readonly pages: readonly T[] }, Error>,
-    'data' | 'error' | 'isFetching'
-  > & {
-    readonly refetch: () => unknown;
-    readonly hasNextPage: boolean;
-    readonly isFetchingNextPage: boolean;
-    readonly isFetchNextPageError: boolean;
-    readonly fetchNextPage: () => unknown;
-  };
-  readonly loading: string;
-  readonly more: string;
-  readonly children: (pages: readonly T[]) => ReactNode;
-}) {
-  const { data, error, isFetching, refetch } = query;
-  if (!data || isWithdrawn(error)) {
-    return (
-      <ReadState query={{ data: undefined, error, isFetching, refetch }} loading={loading}>
-        {() => null}
-      </ReadState>
-    );
-  }
-  return (
-    <>
-      {children(data.pages)}
-      {error && <ProblemNotice problem={shownProblem(error)} />}
-      {query.hasNextPage && (
-        <div className="p-2">
-          <Button type="button" size="xs" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
-            {query.isFetchNextPageError && <CircleAlert size={13} aria-hidden="true" />}
-            {query.isFetchingNextPage ? 'Loading…' : more}
-          </Button>
-        </div>
-      )}
     </>
   );
 }

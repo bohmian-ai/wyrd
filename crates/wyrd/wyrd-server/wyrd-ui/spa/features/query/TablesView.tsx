@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { Plus, SquareTerminal, Table2 } from 'lucide-react';
 import { ReadState } from '@spa/components/FacetRail';
+import { HEADING } from '@spa/components/library';
 import { Badge, Button, CONTROL, CopyButton, EmptyState, FOCUS, LINK, TableHead, TableRow, cn } from '@spa/components/ui/core';
 import type { BifrostTableDescription, FieldSpec2 } from '@spa/generated/contracts';
 import { SidebarExtra, TopBarActions, useSidebarVisible, useTenantSession } from '@spa/routes/tenant/TenantLayout';
@@ -15,7 +16,6 @@ import {
   ColumnGroups,
   ColumnSearch,
   CurrentDraftLink,
-  HEADING,
   NoColumns,
   ResumeDraft,
   TableBrowserList,

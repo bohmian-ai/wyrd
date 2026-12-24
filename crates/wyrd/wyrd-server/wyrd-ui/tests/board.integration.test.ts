@@ -49,6 +49,11 @@ async function pick(j: Journey, menu: string, option: string): Promise<void> {
   await j.page.getByRole('button', { name: new RegExp(`^${menu} `) }).click();
   await j.page.getByRole('option', { name: option, exact: true }).click();
 }
+/** Pick a preset from the toolbar's time range menu, whose button names the range it shows. */
+async function pickRange(j: Journey, preset: string): Promise<void> {
+  await j.page.getByRole('button', { name: /^Time range / }).click();
+  await button(j, preset).click();
+}
 const facet = (j: Journey, field: string) => j.page.locator(`[data-facet-field="${field}"]`);
 const editor = (j: Journey, label: string) => j.page.locator(`textarea[aria-label="${label}"]`);
 const plot = (j: Journey, label: string) => j.page.locator(`[role="img"][aria-label="${label}"]`);
@@ -506,11 +511,11 @@ const panelLayout = (j: Journey, id: string) => panel(j, id).getAttribute('data-
 
 /** Resize p1 with one key and save it as `revision`. */
 async function saveLayout(j: Journey, key: string, revision: number): Promise<void> {
-  await button(j, 'Edit layout').click();
+  await button(j, 'Edit').click();
   await panel(j, 'p1').focus();
   await j.page.keyboard.press(key);
   await j.page.keyboard.press('Enter');
-  await button(j, 'Save layout').click();
+  await button(j, 'Save').click();
   await waitVisible(j.page.getByText(`Saved revision ${revision}`));
 }
 
@@ -799,13 +804,13 @@ test(
 
       // Escape restores the saved bounds and writes nothing.
       j.recorder.reset();
-      await button(j, 'Edit layout').click();
+      await button(j, 'Edit').click();
       await panel(j, 'p1').focus();
       await j.page.keyboard.press('Shift+ArrowRight');
       expect(await panelLayout(j, 'p1')).toBe('0,0,7,4');
       await j.page.keyboard.press('Escape');
       expect(await panelLayout(j, 'p1')).toBe('0,0,6,4');
-      await button(j, 'Done editing').click();
+      await button(j, 'Discard').click();
       expect(j.requests('PUT', `/analytics/assets/${id}`)).toEqual([]);
 
       // Layout is not part of what a panel reads, whether its last read succeeded, is running, or failed.
@@ -814,7 +819,7 @@ test(
       await panelShows(j, 'p1', 42);
 
       const pending = await holdResponse(j.page, requestTo('POST', execute));
-      await pick(j, 'Time range preset', 'Last 1h');
+      await pickRange(j, 'Last 1h');
       expect((await pending.fetched).status).toBe(200);
       j.recorder.reset();
       await saveLayout(j, 'Shift+ArrowDown', 3);
@@ -824,7 +829,7 @@ test(
       await panelShows(j, 'p1', 42);
 
       const failure = await intercept(j.page, requestTo('POST', execute), answerProblem(400, 'WYRD_VALA_400_QUERY_INVALID_SQL'));
-      await pick(j, 'Time range preset', 'Last 7d');
+      await pickRange(j, 'Last 7d');
       await waitVisible(j.page.getByText('WYRD_VALA_400_QUERY_INVALID_SQL'));
       expect(failure.hits()).toBe(1);
       j.recorder.reset();
@@ -904,9 +909,9 @@ test(
       // One request covers every panel, and the last chosen range wins over a held older one.
       j.recorder.reset();
       const stale = await holdResponse(j.page, requestTo('POST', execute));
-      await pick(j, 'Time range preset', 'Last 1h');
+      await pickRange(j, 'Last 1h');
       expect((await stale.fetched).status).toBe(200);
-      await pick(j, 'Time range preset', 'Last 24h');
+      await pickRange(j, 'Last 24h');
       await expect.poll(() => j.requests('POST', execute).length).toBe(2);
       stale.release();
       expect(await stale.outcome).toBe('aborted');

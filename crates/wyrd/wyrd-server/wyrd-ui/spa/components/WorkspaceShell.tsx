@@ -32,6 +32,7 @@ import {
   GitPullRequest,
   History,
   House,
+  LayoutDashboard,
   LayoutGrid,
   ListChecks,
   LogOut,
@@ -122,6 +123,7 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
       { label: 'Logs', suffix: '/observe', icon: ScrollText, tab: 'logs' },
       { label: 'Metrics', suffix: '/observe', icon: ChartLine, tab: 'metrics' },
       { label: 'Browser', suffix: '/observe', icon: PanelTop, tab: 'rum' },
+      { label: 'Dashboards', suffix: '/dashboards', icon: LayoutDashboard },
     ],
   },
   {
@@ -163,7 +165,7 @@ function productAt(path: string): RailProduct | undefined {
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
   if (product?.id !== 'observe') return product?.sections[0];
-  if (under(path, '/dashboards')) return undefined;
+  if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');
   return product.sections.find((section) => section.tab === shown);
 }
@@ -172,7 +174,6 @@ function sectionAt(product: RailProduct | undefined, path: string, tab: unknown)
 function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
   if (!product) return 'Shared link';
   if (under(path, '/verify/executions')) return 'Execution';
-  if (under(path, '/dashboards')) return 'Dashboard';
   return section?.crumb ?? section?.label;
 }
 
@@ -213,6 +214,7 @@ export function WorkspaceShell({
   viewerDetail,
   recent,
   onSignOut,
+  topBarTitleRef,
   topBarActionsRef,
   sidebarExtraRef,
   children,
@@ -223,6 +225,8 @@ export function WorkspaceShell({
   viewerDetail: string | null;
   recent: readonly RecentEntry[];
   onSignOut: () => void;
+  /** Receives the last breadcrumb, which a page showing one named record fills. */
+  topBarTitleRef?: Ref<HTMLLIElement>;
   /** Receives the top bar element that page actions render into. */
   topBarActionsRef?: Ref<HTMLDivElement>;
   /** Receives the sidebar element that page filters render into; absent while the sidebar is hidden. */
@@ -237,6 +241,7 @@ export function WorkspaceShell({
   const onHome = product?.id === 'home';
   const section = sectionAt(product, path, (search as { tab?: unknown }).tab);
   const crumb = pageCrumb(product, section, path);
+  const onDashboard = path.startsWith('/dashboards/');
   const traceId = under(path, '/observe/traces') ? path.split('/')[3] : undefined;
 
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, () => true);
@@ -599,7 +604,18 @@ export function WorkspaceShell({
               </Button>
               <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
                 <ol className="m-0 flex list-none items-center gap-[7px] p-0 text-[14px]">
-                  <li className={cn('min-w-0 truncate', !traceId && 'text-[var(--muted)]')}>{product && !onHome ? product.label : tenantName}</li>
+                  {onDashboard ? (
+                    <li className="shrink-0">
+                      <Link
+                        to={`${base}/dashboards`}
+                        className={cn('rounded-sm text-[var(--muted)] no-underline hover:text-[var(--declare)]', FOCUS)}
+                      >
+                        Dashboards
+                      </Link>
+                    </li>
+                  ) : (
+                    <li className={cn('min-w-0 truncate', !traceId && 'text-[var(--muted)]')}>{product && !onHome ? product.label : tenantName}</li>
+                  )}
                   {traceId ? (
                     <>
                       <li className="flex shrink-0 items-center gap-[7px]">
@@ -620,13 +636,15 @@ export function WorkspaceShell({
                       </li>
                     </>
                   ) : (
-                    crumb && (
+                    crumb &&
+                    !onDashboard && (
                       <li className="flex shrink-0 items-center gap-[7px] font-semibold" aria-current="page">
                         <ChevronRight size={16} aria-hidden="true" className="text-[var(--muted)]" />
                         {crumb}
                       </li>
                     )
                   )}
+                  <li ref={topBarTitleRef} className="flex min-w-0 items-center gap-[7px] empty:hidden" />
                 </ol>
               </nav>
               <div ref={topBarActionsRef} className="flex min-w-0 items-center gap-2 empty:hidden" />

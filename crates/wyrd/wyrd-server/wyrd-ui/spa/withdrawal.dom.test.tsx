@@ -18,6 +18,9 @@ const KEPT = '00000000-0000-4000-8000-000000000001';
 const SOURCE = '00000000-0000-4000-8000-000000000002';
 const CHART = '00000000-0000-4000-8000-000000000003';
 const BOARD = '00000000-0000-4000-8000-000000000004';
+const PANELS = '00000000-0000-4000-8000-000000000005';
+const EXECUTE = `/analytics/dashboards/${PANELS}/execute`;
+const PREVIEW = '/analytics/dashboards/execute';
 
 const ASSETS: Readonly<Record<string, { readonly title: string; readonly definition: object }>> = {
   [KEPT]: { title: 'Kept query', definition: { kind: 'query', spec: { sql: 'SELECT 0' } } },
@@ -33,6 +36,22 @@ const ASSETS: Readonly<Record<string, { readonly title: string; readonly definit
     title: 'Service board',
     definition: { kind: 'dashboard', spec: { default_range: { last: '1h' }, variables: [], panels: [] } },
   },
+  [PANELS]: {
+    title: 'Panel board',
+    definition: {
+      kind: 'dashboard',
+      spec: {
+        default_range: { last: '1h' },
+        variables: [],
+        panels: [1, 2, 3, 4].map((n) => ({
+          id: `p${n}`,
+          title: `Panel ${n}`,
+          layout: { x: 0, y: n * 4, w: 6, h: 4 },
+          chart: { inline: { query: { inline: { sql: `SELECT ${n}` } }, visualization: { type: 'table' } } },
+        })),
+      },
+    },
+  },
 };
 
 const json = (body: unknown, status = 200) =>
@@ -41,6 +60,8 @@ const json = (body: unknown, status = 200) =>
 /** The whole console, opened on the kept query, over a server that answers saved assets until one is withdrawn. */
 async function openConsole() {
   const withdrawn = new Map<string, number>();
+  const refusals = new Map<string, number>();
+  const executions: string[] = [];
   const session = {
     tenant: TENANT,
     tenant_id: 't1',
@@ -54,8 +75,23 @@ async function openConsole() {
   };
   vi.stubGlobal(
     'fetch',
-    vi.fn<typeof fetch>(async (input) => {
+    vi.fn<typeof fetch>(async (input, init) => {
       const url = String(input);
+      const path = url.slice(url.indexOf('/analytics'));
+      if (path.endsWith('/execute')) executions.push(path);
+      const refused = refusals.get(`${init?.method} ${path}`);
+      if (refused !== undefined) return json(fallbackProblem(refused), refused);
+      if (path === EXECUTE || path === PREVIEW) {
+        const body = JSON.parse(String(init?.body)) as {
+          definition?: { panels: { id: string }[] };
+          selections: { range: object };
+        };
+        const ids = body.definition?.panels.map(({ id }) => id) ?? ['p1', 'p2', 'p3', 'p4'];
+        const answer = body.definition ? 'previewed' : 'saved';
+        // Any outcome does; this one shows its text without drawing a chart.
+        const panels = ids.map((id) => ({ id, outcome: { state: 'schema_mismatch', problems: [`${answer} ${id}`] } }));
+        return json({ bucket: '1 minute', range: body.selections.range, panels });
+      }
       if (url.includes('/auth/browser/session')) return json({ sessions: [session] });
       const id = /\/analytics\/assets\/([\w-]+)/.exec(url)?.[1] ?? '';
       const asset = ASSETS[id];
@@ -86,6 +122,18 @@ async function openConsole() {
   const settle = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
   const console = {
     container,
+    /** Every dashboard run sent, saved or previewed, by path. */
+    executions,
+    /** `METHOD /path` requests the server refuses, by status. */
+    refusals,
+    async click(label: string, within = 'body') {
+      const named = () =>
+        [...document.querySelectorAll<HTMLButtonElement>(`${within} button`)].find(
+          (button) => !button.disabled && (button.getAttribute('aria-label') ?? button.textContent?.trim()) === label,
+        );
+      await settle(() => expect(named(), label).toBeDefined());
+      named()?.click();
+    },
     recent,
     opened,
     settle,
@@ -165,6 +213,77 @@ test('a withdrawn dashboard leaves the shell Recent and keeps the others', async
     await view.withdraw(BOARD, null, 403);
     await view.settle(() => expect(view.recent()).toEqual(['Kept query']));
     await view.settle(() => expect(view.container.textContent).not.toContain('Service board'));
+  } finally {
+    view.close();
+  }
+}, 30_000);
+
+test.each([
+  ['Refresh', `POST ${EXECUTE}`],
+  ['Save', `PUT /analytics/assets/${PANELS}`],
+])('a dashboard refused on %s withdraws its draft and results until it is read again', async (action, request) => {
+  const view = await openConsole();
+  const text = () => view.container.textContent;
+  try {
+    await view.open(`/dashboards/${PANELS}`, 'Panel board');
+    await view.settle(() => expect(text()).toContain('saved p1'));
+    await view.click('Edit');
+    await view.click('Configure Panel 1');
+    await view.click('Remove panel');
+    await view.settle(() => expect(text()).toContain('Unsaved changes'));
+
+    view.refusals.set(request, 403);
+    await view.click(action);
+    await view.settle(() => expect(text()).toContain('Dashboard unavailable'));
+    expect(view.container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(view.alert()?.textContent).toContain(fallbackProblem(403).title);
+    await view.settle(() => expect(view.recent()).toEqual(['Kept query']));
+    for (const gone of ['Panel board', 'Panel 2', 'saved p2', 'Unsaved changes']) expect(text()).not.toContain(gone);
+
+    // Retry reads and runs the dashboard anew, without the draft that removed Panel 1.
+    view.refusals.clear();
+    view.executions.length = 0;
+    await view.click('Retry');
+    await view.settle(() => expect(text()).toContain('saved p1'));
+    expect(view.executions).toEqual([EXECUTE]);
+    expect(text()).not.toContain('Unsaved changes');
+  } finally {
+    view.close();
+  }
+}, 30_000);
+
+test.each([1, 4])('a new range or a refresh runs the dashboard once after %i panel previews', async (count) => {
+  const view = await openConsole();
+  const text = () => view.container.textContent;
+  const previewPanels = async () => {
+    for (let n = 1; n <= count; n += 1) {
+      await view.click(`Configure Panel ${n}`);
+      await view.settle(() =>
+        expect(view.container.querySelector<HTMLInputElement>('[aria-label="Panel settings"] input')?.value).toBe(`Panel ${n}`),
+      );
+      await view.click('Preview', '[aria-label="Panel settings"]');
+      await view.settle(() => expect(text()).toContain(`previewed p${n}`));
+    }
+  };
+  try {
+    await view.open(`/dashboards/${PANELS}`, 'Panel board');
+    await view.settle(() => expect(text()).toContain('saved p1'));
+    await view.click('Edit');
+    view.executions.length = 0;
+    await previewPanels();
+    expect(view.executions).toEqual(Array<string>(count).fill(PREVIEW));
+
+    view.executions.length = 0;
+    await view.visit(`/dashboards/${PANELS}?from=2026-01-01T00:00:00Z&to=2026-01-01T06:00:00Z`);
+    await view.settle(() => expect(text()).toContain('saved p1'));
+    expect(text()).not.toContain('previewed');
+    expect(view.executions).toEqual([EXECUTE]);
+
+    await previewPanels();
+    view.executions.length = 0;
+    await view.click('Refresh');
+    await view.settle(() => expect(text()).not.toContain('previewed'));
+    expect(view.executions).toEqual([EXECUTE]);
   } finally {
     view.close();
   }

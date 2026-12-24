@@ -4,27 +4,26 @@
  */
 import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useInfiniteQuery } from '@tanstack/react-query';
-import { ArrowDown, Eye, FileCode2, KeyRound, Layers, Server } from 'lucide-react';
-import { Badge, Button, Checkbox, FOCUS, SelectMenu, TableHead, TableRow, cn } from '@spa/components/ui/core';
-import type { AnalyticsAssetSummary } from '@spa/generated/contracts';
-import { fmtAgo } from '@spa/lib/format';
-import { isWithdrawn } from '@spa/lib/problems';
-import { analyticsLibraryQueryOptions } from '@spa/lib/queries';
-import { fmtTimestamp, readTimeZoneMode } from '@spa/lib/time';
-import { SidebarExtra, TopBarActions, useSidebarVisible, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { ArrowDown, Layers, Server } from 'lucide-react';
 import {
-  CurrentDraftLink,
+  Access,
+  CELL,
+  Family,
   HEADING,
-  KindIcon,
   PagedRead,
-  RecentlyOpened,
-  ResumeDraft,
   SearchInput,
   Segmented,
   SidebarRow,
-  queryLocation,
-} from './shared';
+  WIDE,
+  familyOf,
+  useAssetLibrary,
+} from '@spa/components/library';
+import { Badge, Button, Checkbox, FOCUS, SelectMenu, TableHead, TableRow, cn } from '@spa/components/ui/core';
+import type { AnalyticsAssetSummary } from '@spa/generated/contracts';
+import { fmtAgo } from '@spa/lib/format';
+import { fmtTimestamp, readTimeZoneMode } from '@spa/lib/time';
+import { SidebarExtra, TopBarActions, useSidebarVisible, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { CurrentDraftLink, KindIcon, RecentlyOpened, ResumeDraft, queryLocation } from './shared';
 
 const KINDS = [
   { value: 'query', label: 'Queries' },
@@ -33,25 +32,14 @@ const KINDS = [
 type Kind = (typeof KINDS)[number]['value'];
 
 export function SavedLibraryView() {
-  const { tenant, principal_id } = useTenantSession();
+  const { tenant } = useTenantSession();
   const sidebar = useSidebarVisible();
   const [kind, setKind] = useState<Kind>('query');
   const [search, setSearch] = useState('');
   const [family, setFamily] = useState<string | null>(null);
   const [archived, setArchived] = useState(false);
 
-  const scope = { kind, ...(archived && { include_archived: true }) };
-  const everything = useInfiniteQuery(analyticsLibraryQueryOptions(tenant, principal_id, scope));
-  const narrowed = useInfiniteQuery({
-    ...analyticsLibraryQueryOptions(tenant, principal_id, { ...scope, service_family: family }),
-    enabled: family !== null,
-  });
-  const library = family === null ? everything : narrowed;
-
-  // No read lists every family, so these are the ones the loaded rows name.
-  const pages = isWithdrawn(everything.error) ? [] : (everything.data?.pages ?? []);
-  const seen = pages.flatMap(({ assets }) => assets.map(familyOf));
-  const families = [...new Set([...seen, family])].filter((name) => name !== null).sort();
+  const { library, families } = useAssetLibrary(kind, family, archived);
   const noun = kind === 'query' ? 'queries' : 'charts';
   const needle = search.trim().toLowerCase();
   const filtered = needle !== '' || family !== null;
@@ -154,12 +142,6 @@ export function SavedLibraryView() {
   );
 }
 
-const familyOf = (asset: AnalyticsAssetSummary): string | null => asset.association?.service_family.name ?? null;
-
-const CELL = 'truncate px-3 text-[13px] first:pl-5 last:pr-5 max-[740px]:px-1.5 max-[740px]:first:pl-3 max-[740px]:last:pr-3';
-/** Columns a phone has no room for. */
-const WIDE = 'max-[740px]:hidden';
-
 function Library({
   tenant,
   kind,
@@ -231,29 +213,5 @@ function Library({
         ))}
       </tbody>
     </table>
-  );
-}
-
-function Family({ name }: { readonly name: string | null }) {
-  if (name === null) return <span className="text-[var(--muted)]">—</span>;
-  return (
-    <span title={name} className="flex min-w-0 items-center gap-2">
-      <Server size={14} aria-hidden="true" className={cn('shrink-0 text-[var(--muted)]', WIDE)} />
-      <span className="truncate">{name}</span>
-    </span>
-  );
-}
-
-function Access({ access }: { readonly access: AnalyticsAssetSummary['access'] }) {
-  const [Icon, label] = access.manage
-    ? ([KeyRound, 'Manage'] as const)
-    : access.edit
-      ? ([FileCode2, 'Edit'] as const)
-      : ([Eye, 'Read'] as const);
-  return (
-    <span className="inline-flex items-center gap-2">
-      <Icon size={14} aria-hidden="true" className="shrink-0" />
-      {label}
-    </span>
   );
 }

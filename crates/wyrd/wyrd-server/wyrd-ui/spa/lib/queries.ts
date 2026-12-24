@@ -328,6 +328,9 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'analytics', 'asset', id, revision ?? 'latest'] as const,
   analyticsRun: (tenantKey: string, viewerId: string, runId: number, req: ExecuteAnalyticsRequest) =>
     ['tenant', tenantKey, viewerId, 'analytics', 'run', runId, req] as const,
+  /** Every cached run of one saved dashboard. */
+  dashboardExecPrefix: (tenantKey: string, viewerId: string, dashboardId: string) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'dashboard-exec', { dashboardId }] as const,
   dashboardExec: (tenantKey: string, viewerId: string, runIdentity: DashboardRunIdentity) =>
     ['tenant', tenantKey, viewerId, 'analytics', 'dashboard-exec', canonicalizeRunIdentity(runIdentity)] as const,
   dashboardDefinitionExecution: (tenantKey: string, viewerId: string, req: ExecuteDashboardDefinitionRequest) =>
@@ -1167,8 +1170,8 @@ export function publishSavedAsset(
 }
 
 /**
- * Drop every cached revision of an asset the server withdrew, so showing any of
- * them again takes a new authorized read.
+ * Drop every cached revision of an asset the server withdrew, and every run of it
+ * as a dashboard, so showing any of them again takes a new authorized read.
  *
  * An observed entry is reset only while it holds data. One already refused holds
  * none, and resetting it would repeat the refused read without end.
@@ -1180,6 +1183,10 @@ export function evictAnalyticsAsset(client: QueryClient, tenantKey: string, view
     if (query.getObserversCount() === 0) client.removeQueries(entry);
     else if (query.state.data !== undefined) void client.resetQueries(entry);
   }
+  client.removeQueries({
+    queryKey: queryKeys.dashboardExecPrefix(tenantKey, viewerId, id),
+    predicate: (query) => query.getObserversCount() === 0,
+  });
 }
 
 /** One explicit Workbench run. Each run is its own entry, so starting another or leaving aborts it. */

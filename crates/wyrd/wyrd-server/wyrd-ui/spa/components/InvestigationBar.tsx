@@ -29,6 +29,8 @@ export interface InvestigationLinksProps {
   readonly openInQuery?: { readonly sql: string; readonly params?: readonly QueryParam[] };
   /** `topbar` draws borderless controls for the shell's 48px top bar. */
   readonly placement?: 'bar' | 'topbar';
+  /** Draws what opens the share dialog, such as a menu holding it, in place of the Share button. */
+  readonly shareTrigger?: (open: () => void) => ReactNode;
 }
 
 /** Where a view can go from here: its SQL in Query, and a short link to it. */
@@ -40,6 +42,7 @@ export function InvestigationLinks({
   shareDisabledReason,
   openInQuery,
   placement = 'bar',
+  shareTrigger,
 }: InvestigationLinksProps) {
   const topbar = placement === 'topbar';
   const share = (
@@ -48,6 +51,7 @@ export function InvestigationLinks({
       buildTarget={shareTarget}
       disabledReason={shareDisabledReason}
       rangeSummary={`${fmtTimestamp(range.from, timeZone)} → ${fmtTimestamp(range.to, timeZone)}`}
+      trigger={shareTrigger}
     />
   );
   return (

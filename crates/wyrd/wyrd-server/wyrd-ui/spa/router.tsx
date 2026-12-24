@@ -374,6 +374,14 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
+  const dashboardsEntry = createGuardedLoader(() => import('./features/dashboards/DashboardsPage'), getRouter);
+  const tenantDashboardsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/dashboards',
+    beforeLoad: dashboardsEntry.guard,
+    component: () => dashboardsEntry.render({}),
+  });
+
   const dashboardEntry = createGuardedLoader(() => import('./features/dashboards/DashboardPage'), getRouter);
   const tenantDashboardRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -450,6 +458,7 @@ export function createSpaRouter(controller: SessionController) {
       tenantObserveRoute,
       tenantTraceRoute,
       tenantQueryRoute,
+      tenantDashboardsRoute,
       tenantDashboardRoute,
       tenantShortLinkRoute,
       placeholder('/cards', 'Registry'),

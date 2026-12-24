@@ -11,6 +11,7 @@ import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, 
 import { createPortal, flushSync } from 'react-dom';
 import { Outlet, useLocation, useParams } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
+import { ChevronRight } from 'lucide-react';
 import { Entry } from '@spa/components/onboarding';
 import { Button, CONTROL, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
 import { WorkspaceShell } from '@spa/components/WorkspaceShell';
@@ -28,7 +29,31 @@ const TenantSessionContext = createContext<BrowserSessionView | null>(null);
 const TenantLogoutContext = createContext<LogoutHandler | null>(null);
 const TenantRecordRecentContext = createContext<RecordRecentHandler>(() => {});
 const TenantForgetRecentContext = createContext<ForgetRecentHandler>(() => {});
-const ShellSlotsContext = createContext<{ topBar: HTMLElement | null; sidebar: HTMLElement | null }>({ topBar: null, sidebar: null });
+const ShellSlotsContext = createContext<{
+  title: HTMLElement | null;
+  topBar: HTMLElement | null;
+  sidebar: HTMLElement | null;
+}>({ title: null, topBar: null, sidebar: null });
+
+/** Name the record a page shows, and its version, in the shell's last breadcrumb. The name is the page's heading. */
+export function TopBarTitle({ title, version }: { title: string; version: string }) {
+  const { title: slot } = use(ShellSlotsContext);
+  return (
+    slot &&
+    createPortal(
+      <>
+        <ChevronRight size={16} aria-hidden="true" className="shrink-0 text-[var(--muted)]" />
+        <h1 title={title} className="m-0 truncate text-[14px] font-semibold text-[var(--text)]">
+          {title}
+        </h1>
+        <span className="shrink-0 rounded-sm bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[12px] font-normal text-[var(--muted)]">
+          {version}
+        </span>
+      </>,
+      slot,
+    )
+  );
+}
 
 /** Render a page's actions in the shell's top bar, before the account menu. */
 export function TopBarActions({ children }: { children: ReactNode }) {
@@ -106,9 +131,10 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   const [reconciling, setReconciling] = useState(false);
   const [reconcileProblem, setReconcileProblem] = useState<ShownProblem | null>(null);
   const [logoutProblem, setLogoutProblem] = useState<ShownProblem | null>(null);
+  const [title, titleRef] = useSlot();
   const [topBar, topBarRef] = useSlot();
   const [sidebar, sidebarRef] = useSlot();
-  const slots = useMemo(() => ({ topBar, sidebar }), [topBar, sidebar]);
+  const slots = useMemo(() => ({ title, topBar, sidebar }), [title, topBar, sidebar]);
   const hadActiveSessionRef = useRef(false);
   const activeRef = useRef(true);
   const lastReconciledVersionRef = useRef(0);
@@ -376,6 +402,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
                 viewerDetail={viewerDetail}
                 recent={recent}
                 onSignOut={handleShellSignOut}
+                topBarTitleRef={titleRef}
                 topBarActionsRef={topBarRef}
                 sidebarExtraRef={sidebarRef}
               >

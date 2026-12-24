@@ -3,7 +3,7 @@
  * when the dialog opens, so a live or changing view cannot move the bounds
  * the user is looking at before the link is created.
  */
-import { useId, useState, type FormEvent, type JSX } from 'react';
+import { useId, useState, type FormEvent, type JSX, type ReactNode } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Share2 } from 'lucide-react';
 import { Button, CopyButton, Input, Modal, Notice, ProblemNotice } from '@spa/components/ui/core';
@@ -18,6 +18,11 @@ export interface ShareDialogProps {
   readonly disabledReason?: string | null;
   readonly rangeSummary?: string;
   readonly triggerLabel?: string;
+  /**
+   * Draws what opens the dialog, in place of the Share button. A menu goes here
+   * whole, so the dialog outlives the menu closing; it also shows `disabledReason`.
+   */
+  readonly trigger?: (open: () => void) => ReactNode;
 }
 
 interface FrozenShare {
@@ -31,6 +36,7 @@ export function ShareDialog({
   disabledReason,
   rangeSummary,
   triggerLabel = 'Share',
+  trigger,
 }: ShareDialogProps): JSX.Element {
   const formId = useId();
   const reasonId = useId();
@@ -57,21 +63,27 @@ export function ShareDialog({
 
   return (
     <>
-      <Button
-        type="button"
-        size="xs"
-        className="h-8"
-        disabled={Boolean(disabledReason)}
-        aria-describedby={disabledReason ? reasonId : undefined}
-        onClick={open}
-      >
-        <Share2 size={12} aria-hidden="true" />
-        {triggerLabel}
-      </Button>
-      {disabledReason && (
-        <span id={reasonId} className="max-w-[260px] text-[11.5px] text-[var(--muted)]">
-          {disabledReason}
-        </span>
+      {trigger ? (
+        trigger(open)
+      ) : (
+        <>
+          <Button
+            type="button"
+            size="xs"
+            className="h-8"
+            disabled={Boolean(disabledReason)}
+            aria-describedby={disabledReason ? reasonId : undefined}
+            onClick={open}
+          >
+            <Share2 size={12} aria-hidden="true" />
+            {triggerLabel}
+          </Button>
+          {disabledReason && (
+            <span id={reasonId} className="max-w-[260px] text-[11.5px] text-[var(--muted)]">
+              {disabledReason}
+            </span>
+          )}
+        </>
       )}
       <Modal
         open={frozen !== null}

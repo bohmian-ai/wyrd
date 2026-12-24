@@ -437,11 +437,11 @@ if ! grep -q "\\\${{ *secrets\\." "$WORKFLOWS/lints-test.yml"; then
 else
   fail "lints-test.yml must not reach secrets from pull-request code"
 fi
-if grep -q '^  push:' "$WORKFLOWS/storage-integration-cloud.yml" \
-  && ! grep -q 'pull_request' "$WORKFLOWS/storage-integration-cloud.yml"; then
-  ok "real-cloud storage stays push-to-main only"
+# Reads parsed YAML, so commented-out triggers, steps, and paths do not count.
+if uv run --quiet --script "$SCRIPT_DIR/check-workflow-contracts.py"; then
+  ok "cloud triggers, publisher evidence, and docs deploy paths hold"
 else
-  fail "real-cloud storage must stay push-to-main only"
+  fail "cloud triggers, publisher evidence, and docs deploy paths must hold"
 fi
 
 # --- Scenario 3: the server image lane follows the server binary -------------
@@ -470,18 +470,6 @@ check_selection "docs change leaves the server image alone" \
 check_selection "unknown impact builds the server image" \
   "package_server=true" \
   "scripts/postgres/with-test-postgres.sh"
-
-publish_ok=true
-for publish in publish-pypi publish-docker publish-binaries publish-crates; do
-  block="$(job release.yml "$publish")"
-  grep -q 'verify-release-artifacts.sh' <<< "$block" || publish_ok=false
-  grep -q 'actions/attest-build-provenance' <<< "$block" || publish_ok=false
-done
-if [[ "$publish_ok" == true ]]; then
-  ok "every publication is attested and verified"
-else
-  fail "every publish job must verify recorded digests and attest provenance"
-fi
 
 # verify-release-artifacts.sh accepts exactly the recorded, verified bytes.
 VERIFY_ARTIFACTS="$SCRIPT_DIR/../verify-release-artifacts.sh"

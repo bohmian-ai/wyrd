@@ -213,9 +213,29 @@ along with codegen, the SDK platform jobs, and the Python, TypeScript,
 Bifrost, gateway, identity, and storage journeys that consume them. The selector writes
 every reason to the job summary. Any global, mixed, or unknown change, or a
 package it cannot place, takes `gate`, run as one job per `gate:*` shard, and
-the SDK platform jobs then run on macOS only because the shards cover Linux. Main pushes build only the affected
-release packages; releases build every package.
-`mise run check:ci-selection` pins every route.
+the SDK platform jobs then run on macOS only because the shards cover Linux.
+Every pull request that selects the Python jobs adds Python 3.14 on Ubuntu, a
+job pushes to `main` do not run.
+`mise run check:ci-selection` pins every route, along with the cloud triggers,
+the publishers' artifact checks, and the docs deploy paths.
+
+A green pull request proves the lanes, SDK platforms, and image builds selected
+for its diff, and nothing else. A skipped job counts as unselected, not as
+passed. These checks belong to other events:
+
+| Event | Workflow | What it covers |
+|---|---|---|
+| Push to `main` | `release.yml` | Builds and checks every deliverable on every platform, whatever changed. Publishes nothing. A newer push cancels an unfinished push run. |
+| Push to `main` | `storage-integration-cloud.yml`, `kms-integration-cloud.yml` | Live S3, GCS, and Azure storage; live AWS and Google Cloud KMS. Both environments admit only `main`, so pull requests never receive their credentials. |
+| Push to `main` touching docs inputs, or manual | `publish-docs.yml` | Builds and deploys the docs site. |
+| Published release | `release.yml` | Publishes after `release-approval`, using bytes that match the digests recorded when they were built and tested. Pushes never cancel it. |
+| Nightly or manual | `nightly.yml` | Every gate shard plus the isolated Postgres checks. |
+| Weekly or manual | `performance.yml` | Forge and Scribe production geometry and the benchmark-feature journeys. |
+
+A release reuses the commit's successful push build while its artifacts last
+(one day) and otherwise rebuilds. Digest and provenance checks are only part of
+the [release evidence](architecture/operations/deployment-and-release.md#release-evidence)
+a production release records.
 
 Each `ci` and nightly job's summary lists its lanes with status, duration, and
 the run, attempt, job, and tested SHA; a lane after a failure reads `unreached`.

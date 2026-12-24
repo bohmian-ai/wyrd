@@ -143,6 +143,77 @@ impl Drop for ForgeReadinessGuard {
     }
 }
 
+/// The two facts a coordinator needs before it advertises itself.
+///
+/// The renewal loop and the supervisor each report only their own fact, so a
+/// successful renewal cannot hide a failing debt read, nor the reverse.
+///
+/// Both loops are joined in [`Forge::run`]'s one task and never await between
+/// checking the term, recording a fact and publishing, so those steps cannot
+/// interleave. The atomics only keep that task's future `Send`; spawning
+/// either loop separately would need a lock around each transition.
+struct CoordinatorReadiness {
+    /// Role bit `/readyz` observes.
+    role: ForgeRoleReadiness,
+    /// Whether the last election heartbeat reached its row.
+    renewed: AtomicBool,
+    /// Whether this replica owes no unread promotion debt: it stands by, or
+    /// the last debt read of the term it holds succeeded. Each acquired term
+    /// starts unread.
+    debt_read: AtomicBool,
+}
+
+impl CoordinatorReadiness {
+    /// Starts unready, before any heartbeat or debt read.
+    fn new(role: ForgeRoleReadiness) -> Self {
+        Self {
+            role,
+            renewed: AtomicBool::new(false),
+            debt_read: AtomicBool::new(false),
+        }
+    }
+
+    /// Records a heartbeat that acquired a new term, whose debt is unread.
+    fn acquired(&self) {
+        self.debt_read.store(false, Ordering::Release);
+        self.renewed.store(true, Ordering::Release);
+        self.publish();
+    }
+
+    /// Records a heartbeat that renewed the held term, leaving its debt read
+    /// as it was.
+    fn renewed(&self) {
+        self.renewed.store(true, Ordering::Release);
+        self.publish();
+    }
+
+    /// Records a heartbeat that found another live leader, so no debt is owed.
+    fn standby(&self) {
+        self.debt_read.store(true, Ordering::Release);
+        self.renewed.store(true, Ordering::Release);
+        self.publish();
+    }
+
+    /// Records a heartbeat that failed to reach the election row.
+    fn renewal_failed(&self) {
+        self.renewed.store(false, Ordering::Release);
+        self.publish();
+    }
+
+    /// Records whether the held term's promotion debt was readable.
+    fn set_debt_read(&self, debt_read: bool) {
+        self.debt_read.store(debt_read, Ordering::Release);
+        self.publish();
+    }
+
+    /// Advertises the role only while both facts hold.
+    fn publish(&self) {
+        self.role.publish(
+            self.renewed.load(Ordering::Acquire) && self.debt_read.load(Ordering::Acquire),
+        );
+    }
+}
+
 impl Forge {
     /// Runs leader election, hinted promotion and the leader's maintenance
     /// timer until cancellation.
@@ -176,6 +247,7 @@ impl Forge {
         // Cleared whenever this loop stops for any reason, so routing closes
         // before the process finishes draining rather than after.
         let _readiness = ForgeReadinessGuard(readiness.clone());
+        let readiness = CoordinatorReadiness::new(readiness);
         let executor = ForgeWorker::new(
             Arc::clone(self),
             ForgeWorkerConfig::default(),
@@ -211,7 +283,9 @@ impl Forge {
     /// [`super::leadership::ForgeLeadership::heartbeat`], and it awaits
     /// nothing but the election row, so promotion, sweeps and maintenance can
     /// never delay renewal past the term. A renewal that fails or outlives the
-    /// term revokes it and clears readiness; a successful one publishes it.
+    /// term revokes it and clears readiness. A successful one restores
+    /// readiness only for a standby or for a term whose last debt read
+    /// succeeded; a newly acquired term stays unready until its first one.
     ///
     /// Sweeps are handed to the supervisor without waiting: one for each
     /// production acquisition, so a new leader recovers promotion debt at
@@ -222,7 +296,7 @@ impl Forge {
     async fn renew(
         &self,
         shutdown: &CancellationToken,
-        readiness: &ForgeRoleReadiness,
+        readiness: &CoordinatorReadiness,
         sweeps: &UnboundedSender<ForgeSweep>,
         quiet: bool,
     ) {
@@ -251,25 +325,34 @@ impl Forge {
         }
     }
 
-    /// Runs one renewal or contention and publishes readiness.
+    /// Runs one renewal or contention and records its outcome for readiness.
     ///
-    /// A replica that finds another live leader is a healthy standby. Returns
-    /// whether this call acquired a new term.
+    /// A replica that finds another live leader is a healthy standby; one that
+    /// acquires a term is unready until that term's promotion debt is read.
+    /// Returns whether this call acquired a new term.
     async fn renew_term(
         &self,
         shutdown: &CancellationToken,
-        readiness: &ForgeRoleReadiness,
+        readiness: &CoordinatorReadiness,
     ) -> bool {
         match self.leadership.heartbeat(shutdown).await {
-            Ok(acquired) => {
-                readiness.publish(true);
-                acquired
+            Ok(true) => {
+                readiness.acquired();
+                true
+            }
+            Ok(false) => {
+                if self.leadership.held().is_some() {
+                    readiness.renewed();
+                } else {
+                    readiness.standby();
+                }
+                false
             }
             Err(error) => {
                 tracing::error!(error = %error, "Forge leader term renewal failed");
                 // Cleared before the next renewal, so a coordinator whose
                 // election row is unreachable stops being routed to at once.
-                readiness.publish(false);
+                readiness.renewal_failed();
                 false
             }
         }
@@ -284,7 +367,7 @@ impl Forge {
         &self,
         executor: &ForgeWorker,
         shutdown: &CancellationToken,
-        readiness: &ForgeRoleReadiness,
+        readiness: &CoordinatorReadiness,
         mut requested: UnboundedReceiver<ForgeSweep>,
         quiet: bool,
     ) {
@@ -378,13 +461,16 @@ impl Forge {
 
     /// Sweeps promotion debt under the held term, if any.
     ///
-    /// A replica without the term does nothing. A failed debt read clears
-    /// readiness until the next successful renewal publishes it again.
+    /// A replica without the term owes no debt read, and the renewal loop
+    /// alone records its standby. A failed debt read clears readiness until a
+    /// later read succeeds or the term is lost; renewing the term alone does
+    /// not restore it. A read whose term has ended says nothing about the
+    /// debt of the term that follows, so its outcome is dropped.
     async fn run_pass(
         &self,
         executor: &ForgeWorker,
         shutdown: &CancellationToken,
-        readiness: &ForgeRoleReadiness,
+        readiness: &CoordinatorReadiness,
     ) {
         let span = tracing::info_span!(
             "bifrost.forge.scheduler.pass",
@@ -398,7 +484,7 @@ impl Forge {
         // ponytail: one indexed debt read per heartbeat; gate it on
         // acquisition plus a slower tick if the read ever shows up.
         let swept = tracing::Instrument::instrument(
-            self.sweep_promotion_debt(executor, &term, shutdown),
+            self.sweep_promotion_debt(executor, &term, shutdown, readiness),
             span.clone(),
         )
         .await;
@@ -409,7 +495,9 @@ impl Forge {
             Err(error) => {
                 span.record("result", "failed");
                 tracing::error!(error = %error, "Forge leader pass failed");
-                readiness.publish(false);
+                if !term.is_revoked() {
+                    readiness.set_debt_read(false);
+                }
             }
         }
     }
@@ -425,6 +513,9 @@ impl Forge {
     /// boundary; each interrupted attempt is left to recovery from its own
     /// row.
     ///
+    /// The debt read is recorded in `readiness` as soon as it returns, so slow
+    /// promotions never hold a leader that can read its debt unready.
+    ///
     /// Returns whether any table owed a promotion, whether this sweep ran it,
     /// left it to an attempt already active or queued, or failed it.
     ///
@@ -437,6 +528,7 @@ impl Forge {
         executor: &ForgeWorker,
         term: &ForgeHeldTerm,
         shutdown: &CancellationToken,
+        readiness: &CoordinatorReadiness,
     ) -> Result<bool, ForgeError> {
         // ponytail: sequential sweep inside the supervisor loop; fan out over
         // the executor if promotion debt after failover ever delays hints.
@@ -445,6 +537,9 @@ impl Forge {
                 .tables_owing_promotion()
                 .await
                 .map_err(ForgeError::Sql)?;
+        if !term.is_revoked() {
+            readiness.set_debt_read(true);
+        }
         let stop = term.revocation();
         let mut owed = false;
         for (tenant, table) in tables {
@@ -532,6 +627,58 @@ impl Drop for ForgeRunGuard<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::{CoordinatorReadiness, ForgeRoleReadiness};
+
+    /// A renewal never re-advertises a coordinator whose debt read failed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when either failing fact leaves the role ready.
+    #[test]
+    fn renewal_does_not_hide_a_failed_debt_read() {
+        let role = ForgeRoleReadiness::detached();
+        let readiness = CoordinatorReadiness::new(role.clone());
+        readiness.acquired();
+        readiness.set_debt_read(true);
+        assert!(role.is_ready());
+
+        readiness.set_debt_read(false);
+        readiness.renewed();
+        assert!(!role.is_ready(), "a renewal hid the failed debt read");
+        readiness.set_debt_read(true);
+        assert!(role.is_ready());
+
+        readiness.renewal_failed();
+        readiness.set_debt_read(true);
+        assert!(!role.is_ready(), "a debt read hid the failed renewal");
+    }
+
+    /// Each acquired term is unready until its own first debt read, while a
+    /// standby, which owes no read, is ready at once.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a term is ready before its debt read, or a standby is not
+    /// ready.
+    #[test]
+    fn each_acquired_term_waits_for_its_first_debt_read() {
+        let role = ForgeRoleReadiness::detached();
+        let readiness = CoordinatorReadiness::new(role.clone());
+        assert!(!role.is_ready(), "no heartbeat has succeeded yet");
+        for term in ["initial", "reacquired"] {
+            readiness.acquired();
+            assert!(!role.is_ready(), "{term} term was ready before its read");
+            readiness.renewed();
+            assert!(!role.is_ready(), "a renewal stood in for {term} debt read");
+            readiness.set_debt_read(true);
+            assert!(role.is_ready(), "{term} term stayed unready");
+        }
+
+        readiness.set_debt_read(false);
+        readiness.standby();
+        assert!(role.is_ready(), "a healthy standby owes no debt read");
+    }
+
     /// The production supervisor source contains no direct execution roots.
     #[test]
     fn direct_execution_roots_are_absent() {

@@ -2324,6 +2324,102 @@ async fn coordinator_promotion_debt_read_failure_clears_readiness() {
     server.shutdown().await.expect("server shuts down");
 }
 
+/// Waits until a promotion-debt read is blocked on a table lock.
+///
+/// # Panics
+///
+/// Panics when no such read blocks within the readiness budget.
+async fn await_blocked_debt_read(pool: &sqlx::PgPool) {
+    tokio::time::timeout(FORGE_READINESS_CEILING, async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' \
+             AND query LIKE 'SELECT DISTINCT data_tenant_id,namespace,table_name FROM vala.file_list%')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read blocked statements")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the leader's debt read blocks");
+}
+
+/// A coordinator is unready from acquiring a term until that term's first
+/// promotion-debt read returns, on its first term and on a reacquired one.
+///
+/// A lock on `vala.file_list` holds the read open, so the acquired term is
+/// observed while its debt is still unread.
+///
+/// # Panics
+///
+/// Panics when either term is ready while its first debt read is blocked, or
+/// stays unready once that read returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinator_is_unready_until_each_term_reads_its_debt() {
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let readiness = server
+        .state()
+        .forge()
+        .expect("Forge")
+        .coordinator_readiness();
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool");
+    let stop = server.state().shutdown_token.child_token();
+    let mut handle = None;
+    for term in ["initial", "reacquired"] {
+        let mut held = pool.begin().await.expect("lock transaction begins");
+        sqlx::query("LOCK TABLE vala.file_list IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *held)
+            .await
+            .expect("hold the debt read");
+        if handle.is_none() {
+            handle = Some(spawn_coordinator(&server, &stop));
+        } else {
+            // The lapsed term is refused renewal and won back in one heartbeat.
+            sqlx::query(
+                "UPDATE vala.forge_scheduler_state \
+                 SET expires_at=statement_timestamp()-interval '1 second' WHERE singleton",
+            )
+            .execute(&pool)
+            .await
+            .expect("expire the held term");
+        }
+        server.request_forge_scheduler_pass_for_test();
+        await_forge_role(
+            &server,
+            false,
+            wyrd_server_bifrost::Forge::coordinator_readiness,
+            term,
+        )
+        .await;
+        await_blocked_debt_read(&pool).await;
+        for _ in 0..20 {
+            assert!(
+                !readiness.is_ready(),
+                "the {term} term advertised ready before its first debt read"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        held.rollback().await.expect("release the debt read");
+        await_forge_role(
+            &server,
+            true,
+            wyrd_server_bifrost::Forge::coordinator_readiness,
+            term,
+        )
+        .await;
+    }
+    stop.cancel();
+    join_forge_loop(&server, handle.expect("the coordinator was spawned"))
+        .await
+        .expect("coordinator stops");
+    server.shutdown().await.expect("server shuts down");
+}
+
 /// A real boot composes Forge only for a Forge process.
 ///
 /// Composition runs against the same Postgres-backed graph the worker later

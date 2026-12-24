@@ -3022,12 +3022,13 @@ mod tests {
                 else {
                     panic!("{agent} {sequence}: one call: {call}");
                 };
-                assert_eq!(code["function"]["name"], "code_run");
-                let source: serde_json::Value = serde_json::from_str(
+                assert_eq!(code["function"]["name"], "wyrd_tool");
+                let call: serde_json::Value = serde_json::from_str(
                     code["function"]["arguments"].as_str().expect("arguments"),
                 )
                 .expect("JSON arguments");
-                let source = source["source"].as_str().expect("source");
+                assert_eq!(call["tool"], "code.run");
+                let source = call["arguments"]["source"].as_str().expect("source");
                 assert!(
                     source.contains("/inputs/context.json") && source.contains(agent),
                     "{source}"

@@ -1583,6 +1583,9 @@ async fn retryable_engine_failures_exhaust_to_errored() {
     let row = harness.wait_execution(run, status("errored")).await;
     assert_eq!(row.attempts, 3);
     assert_eq!(row.error_code.as_deref(), Some("engine_unavailable"));
+    // The errored row commits before its status event is staged, so join the
+    // workers before reading what they recorded.
+    runtime.stop().await;
     assert!(harness.writes().await.is_empty());
     assert_eq!(
         harness.statuses(run).await,
@@ -1591,7 +1594,6 @@ async fn retryable_engine_failures_exhaust_to_errored() {
         ],
         "each claim and settlement records its status, and exhaustion records errored"
     );
-    runtime.stop().await;
 }
 
 /// A File with no completed upload record is not ready rather than judged:

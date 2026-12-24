@@ -207,13 +207,14 @@ impl AgentToolset for FixedToolset {
     }
 }
 
-/// An OpenAI text Prompt over `{{document}}`.
+/// An OpenAI text Prompt over `{{document}}`, on a model whose image cost is
+/// known so a call may carry media.
 ///
 /// # Panics
 /// Panics when the static Prompt is invalid.
 fn text_prompt() -> Prompt {
     openai_chat(
-        "gpt-test",
+        "gpt-4o",
         OpenAiChatOptions {
             messages: vec!["Summarize: {{document}}".to_owned()],
             ..OpenAiChatOptions::default()
@@ -4926,7 +4927,7 @@ async fn bound_media_stays_held_until_the_agent_call_ends() {
             held: Arc::clone(&held),
         }));
         let prompt = openai_chat(
-            "gpt-test",
+            "gpt-4o",
             OpenAiChatOptions {
                 messages: vec!["Describe ${media:shot}".to_owned()],
                 ..OpenAiChatOptions::default()
@@ -5142,7 +5143,7 @@ async fn bound_media_holds_only_its_guard_through_the_call() {
     ] {
         let prompt = || {
             openai_chat(
-                "gpt-test",
+                "gpt-4o",
                 OpenAiChatOptions {
                     messages: messages.clone(),
                     ..OpenAiChatOptions::default()

@@ -2620,7 +2620,8 @@ mod tests {
 
     /// A transport over a local server answering a request `{}` when
     /// `answers` accepts its request line, and a non-retryable 400 problem
-    /// otherwise.
+    /// otherwise. The bearer names its tenant, so the client sends no
+    /// discovery request of its own.
     ///
     /// # Panics
     /// Panics when the local listener cannot bind or report its address, or
@@ -2645,7 +2646,10 @@ mod tests {
                 let _ = socket.write_all(response).await;
             }
         });
-        let config = wyrd_client::config::ClientConfig::default();
+        let config = wyrd_client::config::ClientConfig {
+            tenant: Some("bench".to_owned()),
+            ..wyrd_client::config::ClientConfig::default()
+        };
         let auth = wyrd_client::auth::AuthMiddleware::new(
             &config,
             wyrd_client::transport::credential::ResolvedCredential::BearerToken(
@@ -2827,7 +2831,7 @@ mod tests {
 
         wyrd_capacity::capacity::install_tracing().expect("the only subscriber");
         super::start_benchmark().expect("the only recorder");
-        let transport = serving(|line| !line.contains("/v1/refused")).await;
+        let transport = serving(|line| !line.contains("/refused")).await;
         let (case, first, second) = ("direct-verify", "repetition-1", "repetition-2");
         let before = wyrd_benchmark::snapshot();
         for (path, succeeds) in [

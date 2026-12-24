@@ -58,8 +58,8 @@ pub fn observe_router(state: AnalyticsState) -> OpenApiRouter<()> {
     request_body = ObserveOverviewSectionRequest,
     responses(
         (status = 200, description = "Overview section result", body = ObserveOverviewSectionResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -90,8 +90,8 @@ async fn overview_section(
     request_body = ObserveOverviewSelectorsRequest,
     responses(
         (status = 200, description = "Overview selectors", body = ObserveOverviewSelectorsResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid request (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -122,8 +122,8 @@ async fn overview_selectors(
     request_body = ObserveLogsSearchRequest,
     responses(
         (status = 200, description = "Log page", body = ObserveLogsSearchResponse),
-        (status = 400, description = "Invalid predicate or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -154,8 +154,8 @@ async fn search_logs(
     request_body = ObserveLogsTimelineRequest,
     responses(
         (status = 200, description = "Log severity timeline", body = ObserveLogsTimelineResponse),
-        (status = 400, description = "Invalid predicate or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -186,8 +186,8 @@ async fn logs_timeline(
     request_body = ObserveLogDetailRequest,
     responses(
         (status = 200, description = "Log detail", body = ObserveLogDetailResponse),
-        (status = 404, description = "Log record not found", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 404, description = "Log record not found (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -218,8 +218,8 @@ async fn log_detail(
     request_body = ObserveTracesSearchRequest,
     responses(
         (status = 200, description = "Trace page", body = ObserveTracesSearchResponse),
-        (status = 400, description = "Invalid predicate or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -250,8 +250,8 @@ async fn search_traces(
     request_body = ObserveSpansSearchRequest,
     responses(
         (status = 200, description = "Span page", body = ObserveSpansSearchResponse),
-        (status = 400, description = "Invalid predicate or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -282,8 +282,8 @@ async fn search_spans(
     request_body = ObserveTracesSummaryRequest,
     responses(
         (status = 200, description = "Traces summary", body = ObserveTracesSummaryResponse),
-        (status = 400, description = "Invalid predicate or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -311,9 +311,8 @@ async fn traces_summary(
     path = "/observe/values",
     request_body = ObserveFacetValuesRequest,
     responses(
-        (status = 200, description = "Facet values", body = ObserveFacetValuesResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 200, description = "Facet values; a field whose query fails or is denied carries its own `problem`", body = ObserveFacetValuesResponse),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -341,8 +340,8 @@ async fn facet_values(
     request_body = ObserveAttributeKeysRequest,
     responses(
         (status = 200, description = "Discovered attribute keys", body = ObserveAttributeKeysResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid request (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -370,8 +369,8 @@ async fn attribute_keys(
     request_body = ObserveMetricNamesRequest,
     responses(
         (status = 200, description = "Metric names", body = ObserveMetricNamesResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -402,8 +401,8 @@ async fn metric_names(
     request_body = ObserveMetricPointsRequest,
     responses(
         (status = 200, description = "Metric points page", body = ObserveMetricPointsResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -434,8 +433,8 @@ async fn metric_points(
     request_body = ObserveMetricSeriesRequest,
     responses(
         (status = 200, description = "Metric series", body = ObserveMetricSeriesResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -466,8 +465,8 @@ async fn metric_series(
     request_body = ObserveMetricGroupKeysRequest,
     responses(
         (status = 200, description = "Metric group keys", body = ObserveMetricGroupKeysResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid predicate or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -499,8 +498,8 @@ async fn metric_group_keys(
     request_body = TraceSpansPageRequest,
     responses(
         (status = 200, description = "Trace spans page", body = TraceSpansPageResponse),
-        (status = 400, description = "Invalid trace ID or request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid trace ID, predicate, or request (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_QUERY_INVALID_SQL)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -536,8 +535,8 @@ async fn trace_spans_page(
     ),
     responses(
         (status = 200, description = "Span detail", body = TraceSpanDetailResponse),
-        (status = 404, description = "Span not found", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 404, description = "Span not found (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Observe"
 )]
@@ -565,8 +564,8 @@ async fn trace_span_detail(
     request_body = HomeServicesRequest,
     responses(
         (status = 200, description = "Home Services ranking and trends", body = HomeServicesResponse),
-        (status = 400, description = "Invalid request", body = WyrdProblem),
-        (status = 403, description = "Permission denied", body = WyrdProblem),
+        (status = 400, description = "Invalid request (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 403, description = "Permission denied (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem),
     ),
     tag = "Analytics"
 )]

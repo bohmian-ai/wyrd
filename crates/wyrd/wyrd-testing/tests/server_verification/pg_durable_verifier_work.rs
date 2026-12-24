@@ -668,9 +668,9 @@ async fn server_produced_files_open_no_upload_session() {
 /// wildcard admin and a `verifier:run` holder are refused and the File
 /// survives, as does another tenant's server-produced File the deleter
 /// names. A `reject` object-storage budget at the measured bytes refuses a
-/// new File; the granted deletion removes the bytes, the inventory stops
-/// serving the File, a repeat answers 404, and the next measurement admits
-/// new Files.
+/// new File once the reconciler measures it; the granted deletion removes the
+/// bytes, the inventory stops serving the File, a repeat answers 404, and the
+/// next measurement admits new Files.
 ///
 /// # Panics
 /// Panics when setup or a request fails, a refused deletion changes
@@ -844,6 +844,7 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
         .expect("policy write builds");
     let (status, body) = send_json(server, &deleter, request).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    measure_storage(server).await;
     let refused = plan_until(server, &editor, b"next File", false).await;
     assert_eq!(
         refused["code"], "WYRD_USAGE_429_BUDGET_EXCEEDED",
@@ -862,18 +863,7 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
         used - report.len() as u64,
         "only the confirmed deletion leaves the measurement"
     );
-    {
-        let now = chrono::Utc::now();
-        let hour =
-            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
-        wyrd_server_registry::storage::reconciler::StorageReconciler::new(
-            server.state().registry().clone(),
-            server.operator_pool(),
-        )
-        .reconcile_tenant(tenant, hour, now)
-        .await
-        .expect("storage reconciler refreshes summary after deletion");
-    }
+    measure_storage(server).await;
     plan_until(server, &editor, b"next File", true).await;
 
     leased
@@ -881,6 +871,24 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
         .shutdown()
         .await
         .expect("test server shuts down");
+}
+
+/// Runs the hourly storage reconciliation of the fixture tenant now, so its
+/// budgets are judged against the bytes it stores at this moment.
+///
+/// # Panics
+/// Panics when the reconciliation fails.
+async fn measure_storage(server: &WyrdTestServer) {
+    let now = chrono::Utc::now();
+    let hour =
+        chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(server.data_tenant_id(), hour, now)
+    .await
+    .expect("the storage reconciler measures the tenant");
 }
 
 /// Sets the fixture tenant's own object-storage budget, with

@@ -7352,7 +7352,7 @@ mod tests {
 
     /// Python members that start, address, or credential the server and so
     /// neither steer nor inspect its state.
-    const PYTHON_SETUP: [&str; 24] = [
+    const PYTHON_SETUP: [&str; 26] = [
         "__init__",
         "__enter__",
         "__exit__",
@@ -7376,11 +7376,13 @@ mod tests {
         "revoke_saved_login",
         "tenant_admin_key",
         "bootstrap_user_key",
+        "bootstrap_password_user_key",
+        "bootstrap_password_user_key_in_tenant",
         "seed_user_keys",
     ];
 
     /// TypeScript members that start, address, or credential the server.
-    const TYPESCRIPT_SETUP: [&str; 25] = [
+    const TYPESCRIPT_SETUP: [&str; 27] = [
         "baseUrl",
         "grpcUrl",
         "token",
@@ -7403,6 +7405,8 @@ mod tests {
         "shutdown",
         "tenantAdminKey",
         "bootstrapUserKey",
+        "bootstrapPasswordUserKey",
+        "bootstrapPasswordUserKeyInTenant",
         "seedUserKeys",
         "initializePlatformRoot",
         "staleConsoleProof",

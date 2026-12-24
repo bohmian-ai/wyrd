@@ -192,7 +192,10 @@ function ChartCanvas({
   const stop = useRef<number | null>(null);
   const latestRange = useRef(onRange);
   const [dragging, setDragging] = useState(false);
+  // The same state for event listeners, which can run before the next render.
+  const draggingRef = useRef(false);
   const brushable = onRange !== undefined;
+  const inspectable = inspection !== undefined;
 
   useEffect(() => {
     const element = host.current;
@@ -211,9 +214,11 @@ function ChartCanvas({
         owned = true;
         frame.current?.focus({ preventScroll: true });
         hideTip(chart);
+        draggingRef.current = true;
         setDragging(true);
       });
       zr.on('mouseup', () => {
+        draggingRef.current = false;
         setDragging(false);
         // The brush ends within this same event.
         queueMicrotask(() => {
@@ -262,17 +267,28 @@ function ChartCanvas({
 
   function clear() {
     stop.current = null;
-    if (dragging) cancelDrag.current();
+    if (draggingRef.current) cancelDrag.current();
     hideTip(chartRef.current);
   }
+
+  useEffect(() => {
+    if (!inspectable) return;
+    // Captured first, so one Escape clears the chart and not the dialog, menu or record around it.
+    function onEscape(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || !frame.current?.contains(event.target as Node)) return;
+      if (stop.current === null && !draggingRef.current) return;
+      event.stopPropagation();
+      event.preventDefault();
+      clear();
+    }
+    window.addEventListener('keydown', onEscape, true);
+    return () => window.removeEventListener('keydown', onEscape, true);
+  }, [inspectable]);
 
   function inspectByKey(event: ReactKeyboardEvent) {
     const chart = chartRef.current;
     if (!inspection || !chart) return;
-    if (event.key === 'Escape' && (stop.current !== null || dragging)) {
-      event.stopPropagation();
-      clear();
-    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       // An editable dashboard panel moves on the same keys.
       event.stopPropagation();
       event.preventDefault();
@@ -336,8 +352,13 @@ function sampleRow(id: string, label: string, value: number | null, quantity: Qu
   return tipRow(label, readingText(value, quantity), color, `data-series-key="${encodeHTML(id)}" data-value="${value ?? ''}"`);
 }
 
-function tipHtml(title: string, rows: string, atMs?: number): string {
-  return `<div role="status" data-plot-readout data-at="${atMs ?? ''}" class="min-w-[180px] max-w-[320px] px-3 py-2 tabular-nums"><div class="mb-1 truncate font-semibold">${encodeHTML(title)}</div>${rows}</div>`;
+/** Names the chart a tooltip belongs to: synchronized charts show theirs together in the document body. */
+function plotLabelAttribute(plotLabel?: string): string {
+  return plotLabel === undefined ? '' : `data-plot-label="${encodeHTML(plotLabel)}"`;
+}
+
+function tipHtml(title: string, rows: string, atMs?: number, plotLabel?: string): string {
+  return `<div role="status" data-plot-readout ${plotLabelAttribute(plotLabel)} data-at="${atMs ?? ''}" class="min-w-[180px] max-w-[320px] px-3 py-2 tabular-nums"><div class="mb-1 truncate font-semibold">${encodeHTML(title)}</div>${rows}</div>`;
 }
 
 /* ── Time plots ────────────────────────────────────────────────────────── */
@@ -521,7 +542,7 @@ function TimeCanvas({
     const readings = lines.map((points) => points.find((point) => point.atMs === atMs)?.value ?? null);
     if (compact) {
       const text = plot.series.map((series, index) => readingText(readings[index], series.quantity)).join(' ');
-      return `<div role="status" data-plot-readout class="flex gap-2 px-2 py-0.5 tabular-nums"><span class="text-[var(--muted)]">${encodeHTML(label)}</span><span class="font-medium">${encodeHTML(text)}</span></div>`;
+      return `<div role="status" data-plot-readout ${plotLabelAttribute(ariaLabel)} class="flex gap-2 px-2 py-0.5 tabular-nums"><span class="text-[var(--muted)]">${encodeHTML(label)}</span><span class="font-medium">${encodeHTML(text)}</span></div>`;
     }
     const rows = plot.series.map((series, index) =>
       sampleRow(series.id, series.label, readings[index], series.quantity, colors[index % colors.length]),
@@ -531,7 +552,7 @@ function TimeCanvas({
       const row = tipRow(partial ? 'Total shown' : 'Total', readingText(total, quantity));
       rows.push(`<div class="mt-1 border-t border-[var(--border)] pt-1">${row}</div>`);
     }
-    return tipHtml(label, rows.join(''), atMs);
+    return tipHtml(label, rows.join(''), atMs, ariaLabel);
   }
 
   function option(token: Token, dragging: boolean): ChartOption {
@@ -898,7 +919,7 @@ function CategoryBarChart({
           const name = names[seriesIndex];
           const row = drawn[dataIndex];
           const color = SERIES_COLORS[seriesIndex % SERIES_COLORS.length];
-          return tipHtml(row.label, sampleRow(name, name, row.values[seriesIndex], quantity, color));
+          return tipHtml(row.label, sampleRow(name, name, row.values[seriesIndex], quantity, color), undefined, ariaLabel);
         },
       },
       series: names.map((name, index) => ({

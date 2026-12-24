@@ -254,10 +254,10 @@ test('Account cold load overlaps session and route module, proves real cursor co
     await setupPage.keyboard.press('ArrowRight');
     await expect.poll(async () => (await setupPage.locator('aside[aria-label="Workspace sidebar"]').boundingBox())?.width ?? 0).toBe(224);
     await setupPage.keyboard.press('ArrowLeft');
-    await setupPage.getByPlaceholder('Filter…').fill('Account');
+    await setupPage.getByPlaceholder('Jump to…').fill('Account');
     expect(await setupPage.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Account', exact: true }).isVisible()).toBe(true);
     expect(await setupPage.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Home', exact: true }).count()).toBe(0);
-    await setupPage.getByPlaceholder('Filter…').fill('');
+    await setupPage.getByPlaceholder('Jump to…').fill('');
     await setupPage.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
     await expect.poll(() => setupPage.locator('aside[aria-label="Workspace sidebar"]').count()).toBe(0);
     await setupPage.getByRole('button', { name: 'Expand sidebar', exact: true }).click();
@@ -997,17 +997,17 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
 
     // Real NON-PLACEHOLDER lazy chunk failure (HomePage-*.js) while a REAL Account form stays mounted with unsaved draft!
     await signInOnPage(page, fixture.server, tenant.username, fixture.humanPassword, `/t/${tenant.key}/settings/account`);
-    await page.getByPlaceholder('Filter…').fill('unsaved-sidebar-draft');
+    await page.getByPlaceholder('Jump to…').fill('unsaved-sidebar-draft');
     await page.route('**/assets/HomePage-*.js', (route) => route.fulfill({ status: 404, body: 'missing chunk' }));
     const initialHref = page.url();
     await page.getByRole('link', { name: 'Home', exact: true }).first().click();
     const banner = page.getByRole('region', { name: 'Application update available' });
     await banner.waitFor();
     expect(page.url()).toBe(initialHref);
-    expect(await page.getByPlaceholder('Filter…').inputValue()).toBe('unsaved-sidebar-draft');
+    expect(await page.getByPlaceholder('Jump to…').inputValue()).toBe('unsaved-sidebar-draft');
     await banner.getByRole('button', { name: 'Dismiss', exact: true }).click();
     expect(await banner.count()).toBe(0);
-    expect(await page.getByPlaceholder('Filter…').inputValue()).toBe('unsaved-sidebar-draft');
+    expect(await page.getByPlaceholder('Jump to…').inputValue()).toBe('unsaved-sidebar-draft');
 
     // Re-trigger chunk failure, then explicitly click Reload and confirm recovery on the same Rust origin.
     await page.getByRole('link', { name: 'Home', exact: true }).first().click();
@@ -1082,7 +1082,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     );
     await tab2.goto(new URL(accountA, fixture.server).href);
     await expect.poll(() => tab2.locator('main').innerText()).toContain(tenantA.username);
-    await tab2.getByPlaceholder('Filter…').fill('tab2-draft');
+    await tab2.getByPlaceholder('Jump to…').fill('tab2-draft');
 
     // Switch tab 1 locally from A -> B WHILE a real A credential read is held inside Rust!
     await delayControl(fixture, 'reset');
@@ -1099,13 +1099,13 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => tab1.locator('main').innerText()).toContain(tenantB.username);
     // The switch lands on Home, whose sidebar has no Recent list, so check it on Account.
     expect(await tab1.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
-    expect(await tab2.getByPlaceholder('Filter…').inputValue()).toBe('tab2-draft');
+    expect(await tab2.getByPlaceholder('Jump to…').inputValue()).toBe('tab2-draft');
     expect(await tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
 
     // Switcher appears only in Account (never on Home).
     await tab1.getByRole('link', { name: 'Home', exact: true }).first().click();
     await expect.poll(() => new URL(tab1.url()).pathname).toBe(`/t/${tenantB.key}`);
-    await tab1.getByRole('heading', { name: 'Failed executions' }).waitFor();
+    await tab1.getByRole('heading', { name: /Failed verifications/ }).waitFor();
     expect(await tab1.getByText('Switch workspace').count()).toBe(0);
 
     // Real cold-document `back_forward` restoration (Account -> / -> goBack; Chromium runs with
@@ -2303,7 +2303,7 @@ test('Rust deep link, ambiguous cookies, foreign origin mutation, workspace swit
     const anonContext = await chrome.newContext(browserContext);
     const anonPage = await anonContext.newPage();
     const anonErrors = trackErrors(anonPage);
-    const deepPath = `/t/${tenantA.key}/verify?q=alpha`;
+    const deepPath = `/t/${tenantA.key}/verify?from=2026-12-23T00%3A00%3A00.000Z&to=2026-12-24T00%3A00%3A00.000Z&sort=started_at`;
     const docRes = await anonPage.goto(new URL(deepPath, fixture.server).href);
     expect(docRes?.status()).toBe(200);
     await expect.poll(() => new URL(anonPage.url()).pathname).toBe(`/t/${tenantA.key}/login`);

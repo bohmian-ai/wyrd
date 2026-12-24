@@ -329,17 +329,26 @@ export function Dropdown({
     function onPointerDown(event: PointerEvent) {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     }
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key !== 'Escape') return;
-      // Captured first, so one Escape closes the menu and not the dialog or record around it.
+    // Captured first, so one Escape inside closes the menu and not the dialog or record around it.
+    function onEscapeInside(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || !rootRef.current?.contains(event.target as Node)) return;
       event.stopPropagation();
       close();
     }
+    // Bubbled to the document: after a focused widget can consume Escape, before a record drawer's window listener.
+    function onEscapeOutside(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || event.defaultPrevented || rootRef.current?.contains(event.target as Node)) return;
+      event.stopPropagation();
+      event.preventDefault();
+      close();
+    }
     document.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keydown', onEscapeInside, true);
+    document.addEventListener('keydown', onEscapeOutside);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keydown', onEscapeInside, true);
+      document.removeEventListener('keydown', onEscapeOutside);
     };
   }, [open]);
 

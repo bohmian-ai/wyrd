@@ -68,21 +68,25 @@ interface Sample {
 async function readSamples(chart: Locator): Promise<Sample[]> {
   if ((await chart.count()) === 0) return [];
   const page = chart.page();
+  const plotLabel = await chart.getAttribute('aria-label');
   await chart.locator('xpath=..').focus();
   const samples: Sample[] = [];
   let previous = '';
   for (;;) {
     await page.keyboard.press('ArrowRight');
-    const [sample] = await page.locator('[data-plot-readout]:visible').evaluateAll((all) =>
-      all.map((each) => ({
+    const [sample] = await page.locator('[data-plot-readout]:visible').evaluateAll((all, expectedLabel) => {
+      const matched = expectedLabel
+        ? all.filter((each) => each.getAttribute('data-plot-label') === expectedLabel)
+        : all;
+      return matched.map((each) => ({
         html: each.outerHTML,
         atMs: Number(each.getAttribute('data-at')),
         values: [...each.querySelectorAll('[data-series-key]')].map((row) => [
           row.getAttribute('data-series-key') ?? '',
           row.getAttribute('data-value') ?? '',
         ]),
-      })),
-    );
+      }));
+    }, plotLabel);
     if (!sample || sample.html === previous) break;
     previous = sample.html;
     samples.push({
@@ -976,7 +980,7 @@ test(
       );
       await j.signIn(admin.username, consolePath(tenant, ''));
       await inventory.arrived;
-      const failed = section('Failed executions').locator(`a[href*="/verify/executions/${newestFirst[0]}"]`);
+      const failed = section('Failed verifications').locator(`a[href*="/verify/executions/${newestFirst[0]}"]`);
       await waitVisible(failed);
       expect(await failed.first().getAttribute('href')).toContain('result_id=');
       await waitVisible(section('Observed services').getByText(service));
@@ -1005,7 +1009,7 @@ test(
       await waitVisible(j.page.getByText('Dashboard created, not yet your Home'));
       expect(selection.hits()).toBe(1);
       await button(j, 'Retry selection').click();
-      await waitVisible(j.page.getByText('Empty dashboard'));
+      await waitVisible(j.page.getByText('Your saved layout is empty.'));
       expect(j.requests('POST', '/analytics/assets')).toHaveLength(1);
       expect(j.recorder.all().filter((each) => each.method === 'PUT' && each.path.includes('/analytics/assets/'))).toEqual([]);
       expect(j.requests('PUT', '/analytics/home').map((each) => each.status)).toEqual([503, 204]);
@@ -1013,7 +1017,7 @@ test(
       const dashboardExecutions = () => j.requests('POST', '/execute');
       j.recorder.reset();
       await j.page.reload();
-      await waitVisible(j.page.getByText('Empty dashboard'));
+      await waitVisible(j.page.getByText('Your saved layout is empty.'));
       await j.recorder.waitForSettled();
       expect(dashboardExecutions()).toEqual([]);
 
@@ -1023,11 +1027,11 @@ test(
       await waitVisible(j.page.getByRole('alert'));
       await j.recorder.waitForSettled();
       expect(dashboardExecutions()).toEqual([]);
-      expect(await j.page.getByText('Workspace Starters').count()).toBe(0);
+      expect(await section('Charts').getByText('Starters', { exact: true }).count()).toBe(0);
 
       await j.open(consolePath(tenant, ''));
       await button(j, 'Reset to starters').click();
-      await waitVisible(j.page.getByText('Workspace Starters'));
+      await waitVisible(section('Charts').getByText('Starters', { exact: true }));
     });
   },
   CASE_TIMEOUT,
@@ -1155,9 +1159,11 @@ test(
         await expect.poll(() => logRows(j).count()).toBe(2);
 
         // Changing the display zone moves no instant and reads nothing.
+        const rangeMenu = j.page.getByRole('button', { name: /^Time range / });
         const zone = j.page.getByRole('button', { name: /^Timezone/ });
         await j.recorder.waitForSettled();
         j.recorder.reset();
+        await rangeMenu.click();
         for (let turn = 0; turn < 2; turn += 1) {
           const before = await zone.getAttribute('aria-label');
           await zone.click();
@@ -1173,6 +1179,7 @@ test(
           ['2026-03-08', '2026-03-09', 23],
           ['2026-11-01', '2026-11-02', 25],
         ] as const) {
+          if ((await button(j, 'Custom time range').count()) === 0) await rangeMenu.click();
           await button(j, 'Custom time range').click();
           await j.page.getByLabel(/^From \(LOCAL\)/).fill(`${day}T00:00`);
           await j.page.getByLabel(/^To \(LOCAL\)/).fill(`${next}T00:00`);

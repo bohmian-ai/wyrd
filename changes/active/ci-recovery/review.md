@@ -24,3 +24,14 @@ This review covered planning only. No CI execution or implementation was assesse
 - **Closed findings:**
   - **F1 (closed):** Added clean locked `2026.12.15` `mise run gate:checks` startup proof and base reproduction of the two `pg_verify_search.rs` Clippy errors in [TASK-001](tasks/TASK-001-locked-startup.md); lockfile hashes remained unchanged.
   - **CI Rocky PATH repair (PASS, `gpt-6.3-astra` high):** PR #253 run `51507344942` job `159180378161` (`rocky bundle (amd64)`) installed all five mise tools cleanly and then failed before `scripts/build.sh bundle` started (`exec: "sh": executable file not found in $PATH`) because `rockylinux:9` omits `PATH` from `Config.Env`. Seeding system directories into `GITHUB_PATH` at the end of `Install Rocky build packages` in `.github/workflows/lints-test.yml` and `.github/workflows/release.yml` passed independent review (`PASS`, verified against `actions/runner` v2.339.1 prepend ordering); hosted Rocky bundle start confirmation follows on the updated PR run.
+
+## TASK-003 — Restore ordinary Oracle integration coverage
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-003-oracle-coverage` (base `origin/main` `dc99bf229a6952bd959072d6c7dd22d461656811`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 2: F1–F2 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, CI verification, and merge approval (separate from local PASS)
+- **Verified scope:** `scripts/run-family-tests.sh` enables `--features bifrost-oracle/test-support` only when `bifrost-oracle` is selected in `vala`, 10-case `scripts/test-family-runner.sh` wired into `mise run check:ci-selection` (109 total checks passing), `TESTING.md` updated, `mise run test:postgres:inventory` passing, and all 88 `bifrost-oracle` integration cases reconciled by exact identity (57 ordinary passed in `test:vala`, 31 ignored passed in `test:bifrost:gate`, all 88 passed in `test:bifrost:integration:oracle`).
+- **Closed findings:**
+  - **F1 (closed):** Added scoped `wyrd`, `skald`, and `shared` test cases with `bifrost-oracle` present in `WYRD_TEST_PACKAGES` to reject feature/package leakage.
+  - **F2 (closed):** Recorded one argv entry per line in `scripts/test-family-runner.sh` and asserted adjacent `-p`/package and `--features`/value boundaries.

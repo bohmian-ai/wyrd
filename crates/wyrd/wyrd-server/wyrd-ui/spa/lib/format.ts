@@ -23,6 +23,13 @@ export function fmtCost(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
+/** An amount in its own currency → "$566.77"; under one unit it keeps up to six places → "$0.003". */
+export function fmtMoney(amount: string | number, currency: string): string {
+  const value = Number(amount);
+  const places = Math.abs(value) < 1 ? { maximumFractionDigits: 6 } : {};
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency, ...places }).format(value);
+}
+
 /** Numbers in a chart or stat: grouped, at most three fraction digits. */
 const NUMBER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
 

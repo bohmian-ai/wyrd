@@ -527,6 +527,8 @@ function TimeCanvas({
 }) {
   const minMs = Date.parse(plot.from);
   const maxMs = Date.parse(plot.to);
+  // The range ends before `to`; a tick there would label the next period and be cut off.
+  const axisEndMs = maxMs - 1;
   const lines = plot.series.map((series) => drawnPoints(series, plot));
   const times = [...new Set(lines.flatMap((points) => points.map(({ atMs }) => atMs)))].sort((a, b) => a - b);
   // A bucket is drawn and inspected at its middle.
@@ -573,7 +575,7 @@ function TimeCanvas({
         type: 'time',
         show: !compact,
         min: minMs,
-        max: maxMs,
+        max: axisEndMs,
         // By default ECharts widens the axis to fit bar bands, and a lone bar's band is 80% of the plot.
         containShape: false,
         splitNumber: 5,
@@ -630,7 +632,7 @@ function TimeCanvas({
   /** An edge at the extent keeps the plot's exact bound. */
   function instant(ms: number): string {
     if (ms <= minMs) return plot.from;
-    return ms >= maxMs ? plot.to : new Date(Math.round(ms)).toISOString();
+    return ms >= axisEndMs ? plot.to : new Date(Math.round(ms)).toISOString();
   }
 
   function inspect(chart: echarts.EChartsType, stop: number) {

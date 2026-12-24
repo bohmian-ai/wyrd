@@ -111,6 +111,9 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Metrics lifecycle cross-tab logout and Back",
     "Investigation transport retries and cancellation",
     "Verify budgets independent support and probe sensitivity",
+    "Gateway overview frozen window and independent sections",
+    "Gateway controls independent drafts and principal budgets",
+    "Gateway deployments and negotiated prices",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.
@@ -1506,6 +1509,9 @@ async fn board_ui_journey() {
             ..Default::default()
         })
         .with_request_gate_for_test(gate)
+        // Gateway calls dispatch over HTTP, and only to local mocks: a case
+        // deploys its own provider, and no built-in adapter leaves this host.
+        .with_gateway_provider_root_for_test(google_mock.uri().parse().expect("mock url"))
         .start_bound()
         .await
         .expect("account server starts");

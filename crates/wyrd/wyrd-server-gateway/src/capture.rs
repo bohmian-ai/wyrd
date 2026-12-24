@@ -581,7 +581,7 @@ pub mod capture_fixtures {
     use std::collections::BTreeSet;
     use std::num::{NonZeroU32, NonZeroU64};
 
-    use chrono::Utc;
+    use chrono::{DateTime, TimeDelta, Utc};
     use serde_json::json;
     use wyrd_gateway::{AttemptRecord, AttemptUsage, IngressDialect};
     use wyrd_spec::DataTenantId;
@@ -670,6 +670,33 @@ pub mod capture_fixtures {
             response: Ok(Some(json!({"id": "chatcmpl-1", "token": CANARY}))),
             objects: PayloadObjects::default(),
             custody: None,
+        }
+    }
+
+    /// Terminal facts of one payload-free call for `requested` that `tenant`
+    /// was refused at `started_at`, for reads over past hours.
+    ///
+    /// # Panics
+    /// Panics when a static fixture value is invalid.
+    #[must_use]
+    pub fn refused_facts(
+        tenant: DataTenantId,
+        requested: ModelRef,
+        started_at: DateTime<Utc>,
+    ) -> CallFacts {
+        CallFacts {
+            tenant,
+            requested,
+            resolved: None,
+            started_at,
+            terminal_at: started_at + TimeDelta::milliseconds(250),
+            outcome: GatewayCallOutcome::Failed,
+            error_code: Some("WYRD_GATEWAY_429_LIMIT_EXCEEDED".to_owned()),
+            refused: true,
+            attempts: Vec::new(),
+            request: None,
+            response: Ok(None),
+            ..facts(policy(GatewayCaptureMode::Metadata, &[]))
         }
     }
 }

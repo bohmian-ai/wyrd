@@ -1699,7 +1699,7 @@ async fn access_changes_reach_another_replica_within_the_bound() {
 }
 
 /// The choice list a subject picker reads pages every assignable principal
-/// by id with only an id and a label, resolves already-referenced ids beyond
+/// by id with only an id, a kind and a label, resolves already-referenced ids beyond
 /// the first page in one batch, and never names a deleted, tenant
 /// administrator, or foreign principal.
 ///
@@ -1773,8 +1773,14 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
                 .map(String::as_str)
                 .collect();
             fields.sort_unstable();
-            assert_eq!(fields, ["label", "principal_id"], "{choice}");
-            listed.push(choice["principal_id"].as_str().expect("id").to_owned());
+            assert_eq!(fields, ["kind", "label", "principal_id"], "{choice}");
+            let id = choice["principal_id"].as_str().expect("id");
+            if id == admin.to_string() {
+                assert_eq!(choice["kind"], "user", "{choice}");
+            } else if services.iter().any(|service| id == service.to_string()) {
+                assert_eq!(choice["kind"], "service", "{choice}");
+            }
+            listed.push(id.to_owned());
         }
         match page["next"].as_str() {
             Some(next) => {
@@ -1799,7 +1805,10 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(
         page,
-        json!({"choices": [{"principal_id": beyond, "label": "pc-service-204"}], "next": null})
+        json!({
+            "choices": [{"principal_id": beyond, "kind": "service", "label": "pc-service-204"}],
+            "next": null
+        })
     );
 
     let too_many = vec![Uuid::nil().to_string(); 201].join(",");

@@ -143,17 +143,17 @@ const ACCESS_COUNTS_SQL: &str = r"
                    AND status <> 'deleted'
                ) principals";
 
-/// A keyset page of assignable principals' ids and labels, or exactly the
+/// A keyset page of assignable principals' ids, kinds and labels, or exactly the
 /// listed ids; no Roles, identities or counts.
 const PRINCIPAL_CHOICES_SQL: &str = r"
-        SELECT id, COALESCE(display_name, name, email, id::text) AS label
+        SELECT id, kind, COALESCE(display_name, name, email, id::text) AS label
           FROM (
-                SELECT u.id, u.display_name, u.username AS name, u.email
+                SELECT u.id, 'user'::text AS kind, u.display_name, u.username AS name, u.email
                   FROM wyrd.auth_users u
                  WHERE u.data_tenant_id = wyrd.current_tenant()
                    AND u.status <> 'deleted'
                 UNION ALL
-                SELECT s.id, NULL::text, s.name, NULL::text
+                SELECT s.id, 'service'::text, NULL::text, s.name, NULL::text
                   FROM wyrd.auth_service_accounts s
                  WHERE s.data_tenant_id = wyrd.current_tenant()
                    AND s.principal_kind = 'service'
@@ -292,16 +292,18 @@ pub async fn list_assignable_principals(
         .await
 }
 
-/// One assignable principal's id and the label a choice list shows.
+/// One assignable principal's id, kind and the label a choice list shows.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct PrincipalChoiceRow {
     /// Principal id.
     pub id: Uuid,
+    /// Principal kind label: `user` or `service`.
+    pub kind: String,
     /// Display name, else account name, else email, else the id.
     pub label: String,
 }
 
-/// List up to `limit` assignable principals' ids and labels, ordered by id,
+/// List up to `limit` assignable principals' ids, kinds and labels, ordered by id,
 /// in one statement.
 ///
 /// With `ids`, only those principals are returned, so a caller resolves

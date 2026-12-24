@@ -34,6 +34,9 @@ import type {
   ExecutionSelections,
   FindingFeedbackPage,
   FindingFeedbackQuery,
+  GatewayUsageModelsRequest,
+  GatewayUsageSummaryRequest,
+  GatewayViewQuery,
   GetCardResponse,
   HomeServicesRequest,
   HomeServicesResponse,
@@ -109,17 +112,25 @@ import {
   getExecutionPublicationText,
   getExecutionReview,
   getExecutionState,
+  getGatewayControlsView,
+  getGatewayDeploymentsView,
+  getGatewayOverviewView,
+  getGatewayPricingView,
   getLoginMethods,
+  getPrincipalChoices,
   getRumExplorer,
   getShortLink,
   getTraceSpanDetail,
   listAnalyticsAssets,
   listBifrostTables,
   listPrincipalCredentials,
+  listRoles,
   postCreateUserCredential,
   postExecuteAnalytics,
   postExecuteDashboard,
   postExecuteDashboardDefinition,
+  postGatewayUsageModels,
+  postGatewayUsageSummary,
   postHomeServices,
   postObserveAttributeKeys,
   postObserveValues,
@@ -308,6 +319,23 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'trace', traceId, 'span', spanId] as const,
   rumExplorer: (tenantKey: string, viewerId: string, query: RumExplorerQuery) =>
     ['tenant', tenantKey, viewerId, 'rum', 'explorer', query] as const,
+  // Gateway administration
+  /** Every recorded-usage read, so a refresh of an unchanged window can ask for all of them again. */
+  gatewayUsagePrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'gateway', 'usage'] as const,
+  gatewayUsageSummary: (tenantKey: string, viewerId: string, req: GatewayUsageSummaryRequest) =>
+    ['tenant', tenantKey, viewerId, 'gateway', 'usage', req.section, req] as const,
+  gatewayUsageModels: (tenantKey: string, viewerId: string, req: GatewayUsageModelsRequest) =>
+    ['tenant', tenantKey, viewerId, 'gateway', 'usage', 'models', req] as const,
+  gatewayView: (tenantKey: string, viewerId: string, view: 'overview' | 'deployments' | 'controls') =>
+    ['tenant', tenantKey, viewerId, 'gateway', 'view', view] as const,
+  gatewayPricingPrefix: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'gateway', 'view', 'pricing'] as const,
+  gatewayPricing: (tenantKey: string, viewerId: string, query: GatewayViewQuery) =>
+    ['tenant', tenantKey, viewerId, 'gateway', 'view', 'pricing', query] as const,
+  principalChoices: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'principals', 'choices'] as const,
+  principalNames: (tenantKey: string, viewerId: string, ids: readonly string[]) =>
+    ['tenant', tenantKey, viewerId, 'principals', 'names', ids] as const,
+  roleChoices: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'roles', 'choices'] as const,
   // Home, Analytics, Dashboards, Bifrost, Cards, Short Links
   homeSelection: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'home', 'selection'] as const,
@@ -1288,5 +1316,105 @@ export function shortLinkQueryOptions(tenantKey: string, viewerId: string, linkI
     queryFn: ({ signal }): Promise<ResolvedShortLink> => getShortLink(tenantKey, linkId, signal),
     staleTime: 0,
     gcTime: 0,
+  });
+}
+
+/* ── Gateway administration ────────────────────────────────────────────── */
+
+export function gatewayUsageSummaryQueryOptions(tenantKey: string, viewerId: string, req: GatewayUsageSummaryRequest) {
+  return queryOptions({
+    queryKey: queryKeys.gatewayUsageSummary(tenantKey, viewerId, req),
+    queryFn: ({ signal }) => postGatewayUsageSummary(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function gatewayUsageModelsQueryOptions(tenantKey: string, viewerId: string, req: GatewayUsageModelsRequest) {
+  return queryOptions({
+    queryKey: queryKeys.gatewayUsageModels(tenantKey, viewerId, req),
+    queryFn: ({ signal }) => postGatewayUsageModels(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+const FIRST_PAGE = undefined as string | undefined;
+
+/** Deployment names to filter by, and this server's recording counts. */
+export function gatewayOverviewViewQueryOptions(tenantKey: string, viewerId: string) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.gatewayView(tenantKey, viewerId, 'overview'),
+    queryFn: ({ pageParam, signal }) => getGatewayOverviewView(tenantKey, { after: pageParam }, signal),
+    initialPageParam: FIRST_PAGE,
+    getNextPageParam: (last) => last.next ?? undefined,
+    ...CACHE_TIERS.settings,
+  });
+}
+
+export function gatewayDeploymentsViewQueryOptions(tenantKey: string, viewerId: string) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.gatewayView(tenantKey, viewerId, 'deployments'),
+    queryFn: ({ pageParam, signal }) => getGatewayDeploymentsView(tenantKey, { after: pageParam }, signal),
+    initialPageParam: FIRST_PAGE,
+    getNextPageParam: (last) => last.next ?? undefined,
+    // Cooldown is this server's state now, not a stored setting.
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** The stored policies with their consumption; later pages add only more deployments to choose from. */
+export function gatewayControlsViewQueryOptions(tenantKey: string, viewerId: string) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.gatewayView(tenantKey, viewerId, 'controls'),
+    queryFn: ({ pageParam, signal }) => getGatewayControlsView(tenantKey, { after: pageParam }, signal),
+    initialPageParam: FIRST_PAGE,
+    getNextPageParam: (last) => last.next ?? undefined,
+    ...CACHE_TIERS.progress,
+  });
+}
+
+export function gatewayPricingViewQueryOptions(tenantKey: string, viewerId: string, query: GatewayViewQuery) {
+  return queryOptions({
+    queryKey: queryKeys.gatewayPricing(tenantKey, viewerId, query),
+    queryFn: ({ signal }) => getGatewayPricingView(tenantKey, query, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/* ── Principals and roles to choose from ───────────────────────────────── */
+
+const PRINCIPAL_CHOICE_PAGE = 100;
+
+export function principalChoicesQueryOptions(tenantKey: string, viewerId: string) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.principalChoices(tenantKey, viewerId),
+    queryFn: ({ pageParam, signal }) =>
+      getPrincipalChoices(tenantKey, { after: pageParam, limit: PRINCIPAL_CHOICE_PAGE }, signal),
+    initialPageParam: FIRST_PAGE,
+    getNextPageParam: (last) => last.next ?? undefined,
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Most ids one request resolves. */
+const PRINCIPAL_NAME_BATCH = 200;
+
+/** The names of exactly `ids`, in one request. */
+export function principalNamesQueryOptions(tenantKey: string, viewerId: string, ids: readonly string[]) {
+  const batch = ids.toSorted().slice(0, PRINCIPAL_NAME_BATCH);
+  return queryOptions({
+    queryKey: queryKeys.principalNames(tenantKey, viewerId, batch),
+    queryFn: ({ signal }) => getPrincipalChoices(tenantKey, { ids: batch.join(',') }, signal),
+    enabled: batch.length > 0,
+    ...CACHE_TIERS.settings,
+  });
+}
+
+export function roleChoicesQueryOptions(tenantKey: string, viewerId: string) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.roleChoices(tenantKey, viewerId),
+    queryFn: ({ pageParam, signal }) => listRoles(tenantKey, { after: pageParam }, signal),
+    initialPageParam: FIRST_PAGE,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.settings,
   });
 }

@@ -8326,6 +8326,10 @@ export interface PreviewMedia {
  */
 export interface PrincipalChoice {
   /**
+   * Whether the principal is a User or a Service account.
+   */
+  readonly kind: PrincipalKindTag;
+  /**
    * Display name, else account name, else email, else the id.
    */
   readonly label: string;

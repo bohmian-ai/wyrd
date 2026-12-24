@@ -139,7 +139,7 @@ def test_both_audiences_and_sdk_export_parity() -> None:
     for sdk_only in (
         "AlterTableRequest",
         "RunningQuerySummary",
-        "GatewayOverviewView",
+        "GatewayStatusView",
         "UsageReport",
     ):
         assert sdk_only in sdk_nodes

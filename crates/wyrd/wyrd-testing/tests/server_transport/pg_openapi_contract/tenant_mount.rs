@@ -7,11 +7,13 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
     include_str!("../pre_tenant_mount_operations.txt");
 
 /// Every operation added since the tenant mount, as it is served: tenant
-/// discovery and permissions, the Home, Observe and Verify reads, short links,
-/// and Bifrost bulk load.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 30] = [
+/// discovery and permissions, the Home, Gateway usage, Observe and Verify
+/// reads, short links, and Bifrost bulk load.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 32] = [
     "GET /auth/tenant",
     "GET /v1/access/permissions",
+    "POST /v1/tenants/{tenantKey}/admin/gateway/usage/models",
+    "POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary",
     "POST /v1/tenants/{tenantKey}/analytics/home/services",
     "POST /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/bulk-load",
     "POST /v1/tenants/{tenantKey}/observe/attributes",

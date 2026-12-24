@@ -33,6 +33,7 @@ import {
   loseReply,
   requestTo,
 } from './support/holds';
+import { callModel, callsRecorded, each, startProvider } from './support/gateway';
 import { assertIntervalsOverlap } from './support/recorder';
 
 const CASE_TIMEOUT = 150_000;
@@ -2989,6 +2990,394 @@ test(
       await waitVisible(j.page.getByText('3 executions', { exact: true }));
       await waitVisible(facet(j, 'verdict').getByText('3', { exact: true }));
     });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Gateway ───────────────────────────────────────────────────────────── */
+
+const gatewayPath = (tenant: string, search: Readonly<Record<string, unknown>>) => consolePath(tenant, '/settings/gateway', search);
+const usageSummary = '/admin/gateway/usage/summary';
+const usageModels = '/admin/gateway/usage/models';
+/** Every request from now on whose URL contains `part`, in order. */
+function urlsWith(j: Journey, part: string): string[] {
+  const urls: string[] = [];
+  j.page.on('request', (request) => {
+    if (request.url().includes(part)) urls.push(request.url());
+  });
+  return urls;
+}
+
+test(
+  'Gateway overview frozen window and independent sections',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const deployment = unique('usage');
+      await provider.deploy(api, deployment);
+      const models = Array.from({ length: 50 }, (_, index) => `m${String(index).padStart(2, '0')}`);
+      await api.ok('POST', '/admin/gateway/model-prices', {
+        model: { deployment, model: 'm00' },
+        currency: 'USD',
+        effective_at: '2020-01-01T00:00:00Z',
+        rates: [
+          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+          { dimension: 'output_tokens', unit: '1m_tokens', price: '2000000' },
+        ],
+      });
+      // 50 answered models, one of them priced, and a failed one that sorts after the first page of 50.
+      await each(models, 10, async (model) => expect((await callModel(api, `${deployment}/${model}`)).status).toBe(200));
+      expect((await callModel(api, `${deployment}/z-down`)).status).toBeGreaterThanOrEqual(500);
+      await callsRecorded(api, deployment, 51);
+      const admin = await api.user('gateway-overview');
+
+      await journey(fixture, async (j) => {
+        type Read = { from: string; to: string; section?: string; deployment?: string; cursor?: string };
+        const summaries = j.bodies<Read>(usageSummary);
+        const pages = j.bodies<Read>(usageModels);
+        const views = urlsWith(j, '/admin/gateway/views/');
+        const model = (name: string) => j.page.locator(`tr[data-model="${deployment}/${name}"]`);
+        const total = (label: string) => j.page.getByRole('region', { name: 'Totals' }).locator('div', { has: j.page.getByText(label, { exact: true }) }).locator('dd');
+
+        const costs = await holdRequest(j.page, requestTo('POST', usageSummary, '"costs"'));
+        const table = await holdRequest(j.page, requestTo('POST', usageModels));
+        const latency = await intercept(j.page, requestTo('POST', usageSummary, '"latency"'), answerProblem(403, 'WYRD_VALA_403_QUERY_FORBIDDEN'), 1);
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'overview', deployment }));
+        await Promise.all([costs.arrived, table.arrived]);
+
+        // Two reads are still held and one is refused; everything else is already drawn.
+        await expect.poll(() => total('Requests').textContent()).toBe('51');
+        expect(await total('Unpriced calls').textContent()).toBe('49');
+        expect(await total('Failed').textContent()).toBe('1.96%1 call');
+        await waitVisible(plot(j, 'Successful calls'));
+        await waitVisible(plot(j, 'Failures and refusals'));
+        await waitVisible(alertWith(j, 'Latency unavailable for this window'));
+        expect(latency.hits()).toBe(1);
+        await waitVisible(j.page.getByLabel('Loading Known cost'));
+        await waitVisible(j.page.getByText('Loading deployment models…'));
+
+        // The model table settles while the cost total is still held.
+        table.release();
+        await waitVisible(model('m00'));
+        expect(await model('m49').count()).toBe(1);
+        expect(await model('z-down').count()).toBe(0);
+        expect(await model('m00').innerText()).toContain('$19.00');
+        expect(await model('m01').innerText()).toContain('Unknown');
+        expect(await j.page.getByLabel('Loading Known cost').count()).toBe(1);
+        costs.release();
+        await expect.poll(() => total('Known cost · USD').textContent()).toBe('$19.00');
+
+        // The refused section recovers alone, over the same bounds.
+        await alertWith(j, 'Latency unavailable').getByRole('button', { name: 'Retry' }).click();
+        await waitVisible(plot(j, 'Latency'));
+        expect(summaries.map(({ section }) => section).toSorted()).toEqual(['costs', 'counts', 'latency', 'latency', 'outcomes']);
+        const [{ from, to }] = pages;
+        for (const read of [...summaries, ...pages]) expect(read).toMatchObject({ from, to, deployment });
+        expect([j.param('from'), j.param('to')]).toEqual([from, to]);
+        expect(views).toHaveLength(1);
+
+        // The next page of models reads that page alone; Back reads nothing.
+        const next = button(j, 'Next models');
+        await next.click();
+        await waitVisible(model('z-down'));
+        expect(await model('m00').count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect([summaries.length, pages.length, views.length]).toEqual([5, 2, 1]);
+        expect(pages[1]).toMatchObject({ from, to, deployment, cursor: expect.any(String) });
+        await j.page.goBack();
+        await waitVisible(model('m00'));
+        expect(await model('z-down').count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect([summaries.length, pages.length, views.length]).toEqual([5, 2, 1]);
+
+        // A page that answers after the window changed belongs to the window left behind.
+        await j.open(gatewayPath(tenant, { tab: 'overview', deployment, from, to }));
+        await waitVisible(model('m00'));
+        const late = await holdResponse(j.page, requestTo('POST', usageModels, '"cursor"'));
+        await next.click();
+        expect((await late.fetched).status).toBe(200);
+        await button(j, '24h').click();
+        await expect.poll(() => j.param('cursor')).toBeNull();
+        await waitVisible(model('m00'));
+        late.release();
+        await late.outcome;
+        await j.recorder.waitForSettled();
+        expect(await model('m00').count()).toBe(1);
+        expect(await model('z-down').count()).toBe(0);
+        expect(Date.parse(j.param('to') ?? '') - Date.parse(j.param('from') ?? '')).toBe(24 * 3_600_000);
+      });
+    } finally {
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway controls independent drafts and principal budgets',
+  async () => {
+    const fixture = loadFixture();
+    // The other workspace, whose policies no other case reads.
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const deployment = unique('budget');
+      const target = `${deployment}/m`;
+      await provider.deploy(api, deployment, ['m', 'spare']);
+      await api.ok('POST', '/admin/gateway/model-prices', {
+        model: { deployment, model: 'm' },
+        currency: 'USD',
+        effective_at: '2020-01-01T00:00:00Z',
+        rates: [
+          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+          { dimension: 'output_tokens', unit: '1m_tokens', price: '0' },
+        ],
+      });
+      const all = (amount: string, on_exhaustion?: string) => ({
+        subject: 'tenant',
+        target: 'all',
+        period: 'calendar_month_utc',
+        amount,
+        currency: 'USD',
+        ...(on_exhaustion && { on_exhaustion }),
+      });
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [all('10')], unknown_cost: 'allow_unpriced' });
+      await api.ok('PUT', '/admin/gateway/fallback-policy', { rules: [] });
+      // The first call spends $11 of $10: a budget that only reports never refuses the second.
+      for (let call = 0; call < 2; call += 1) expect((await callModel(api, target)).status).toBe(200);
+      const controls = () => api.ok('GET', '/admin/gateway/views/controls');
+      await expect.poll(async () => ((await controls()).quotas as Array<{ consumed: string }>)[0]?.consumed, { timeout: 15_000 }).toBe('22');
+      await each(Array.from({ length: 101 }, (_, index) => index), 8, () => api.user('gateway-viewer', [{ role: 'viewer', scope: 'all' }]));
+      const admin = await api.user('gateway-controls');
+      const caller = `${tenant}-admin`;
+
+      await journey(fixture, async (j) => {
+        const patches = j.bodies('/admin/gateway/governance-policy');
+        const fallbacks = j.bodies('/admin/gateway/fallback-policy');
+        const reads = urlsWith(j, '/v1/tenants/');
+        const section = (name: string) => j.page.getByRole('region', { name, exact: true });
+        const openSection = (name: string) => section(name).getByRole('button', { name: new RegExp(`^${name}`) }).click();
+        const dialog = j.page.getByRole('dialog', { name: /budget$/ });
+        const within = (name: string) => dialog.getByRole('button', { name, exact: true });
+
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'controls' }));
+        const workspace = j.page.getByRole('row', { name: /Whole workspace/ });
+        await waitVisible(workspace);
+        expect(await workspace.innerText()).toMatch(/\$10\.00[\s\S]*\$22\.00[\s\S]*220%[\s\S]*Report only[\s\S]*Exhausted · still allowing calls/);
+        await j.recorder.waitForSettled();
+
+        // Another page of people reads that page alone.
+        reads.length = 0;
+        await button(j, 'Add budget').click();
+        expect(await dialog.getByRole('radio', { name: /Report only/ }).isChecked()).toBe(true);
+        await within('Service account').click();
+        await within('More people and service accounts').click();
+        await expect.poll(() => reads.length).toBe(1);
+        expect(reads[0]).toMatch(/\/principals\/choices\?.*after=/);
+        await dialog.getByRole('button', { name: /^Service account / }).click();
+        // Users are never offered as service accounts.
+        expect(await j.page.getByRole('option', { name: /^gateway-viewer/ }).count()).toBe(0);
+        await j.page.getByRole('option', { name: caller, exact: true }).click();
+        await within('Deployment').click();
+        await dialog.getByRole('button', { name: /^Deployment / }).click();
+        await j.page.getByRole('option', { name: deployment, exact: true }).click();
+        await dialog.getByLabel('Amount · USD').fill('5.001');
+        await within('Apply to draft').click();
+        await waitVisible(dialog.getByText('Enter an amount above zero with up to two decimal places.'));
+        await dialog.getByLabel('Amount · USD').fill('5');
+        await within('Apply to draft').click();
+        await expect.poll(() => dialog.count()).toBe(0);
+        const budget = j.page.getByRole('row', { name: new RegExp(caller) });
+        expect(await budget.innerText()).toContain('Shown after saving');
+
+        // The same identity, target and period cannot be budgeted twice.
+        await button(j, 'Add budget').click();
+        await dialog.getByLabel('Amount · USD').fill('7');
+        await within('Apply to draft').click();
+        await waitVisible(alertWith(j, 'A budget already covers this identity, target and period.'));
+        await within('Cancel').click();
+
+        // A fallback draft is checked where it is wrong, and survives the budget save beside it.
+        await openSection('Fallback');
+        await button(j, 'Add rule').click();
+        await j.page.getByLabel('Requested model').fill(target);
+        await j.page.getByLabel('Candidate 1', { exact: true }).fill(target);
+        await button(j, 'Save fallback').click();
+        await waitVisible(alertWith(j, 'A model cannot fall back to itself.'));
+        await j.page.getByLabel('Candidate 1', { exact: true }).fill(`${deployment}/spare`);
+        await button(j, 'Add candidate').click();
+        await j.page.getByLabel('Candidate 2', { exact: true }).fill('elsewhere/m');
+        await button(j, 'Move candidate 2 up').click();
+        await j.page.getByRole('link', { name: 'Pricing', exact: true }).click();
+        await waitVisible(j.page.getByRole('heading', { name: 'Model prices' }));
+        await j.page.getByRole('link', { name: 'Controls', exact: true }).click();
+        await waitVisible(section('Fallback').getByText('Unsaved', { exact: true }));
+
+        // A refused save keeps its draft; the retry sends budgets alone.
+        await intercept(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'), answerProblem(403, 'WYRD_PERMISSION_403_DENIED_RBAC', 'Not permitted'), 1);
+        await button(j, 'Save budgets').click();
+        await waitVisible(alertWith(j, 'Nothing was changed'));
+        expect(await budget.count()).toBe(1);
+        expect(((await controls()).budgets as unknown[]).length).toBe(1);
+        await button(j, 'Save budgets').click();
+        await expect.poll(async () => ((await controls()).budgets as unknown[]).length).toBe(2);
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(patches).toHaveLength(2);
+        expect(patches[1]).toEqual({
+          unknown_cost: 'allow_unpriced',
+          budgets: [
+            all('10', 'allow_and_report'),
+            {
+              subject: { principal: { principal_id: expect.any(String) } },
+              target: { deployment: { deployment } },
+              period: 'calendar_month_utc',
+              amount: '5',
+              currency: 'USD',
+              on_exhaustion: 'allow_and_report',
+            },
+          ],
+        });
+        expect(fallbacks).toEqual([]);
+        await waitVisible(section('Fallback').getByText('Unsaved', { exact: true }));
+        await openSection('Fallback');
+        await button(j, 'Save fallback').click();
+        await expect.poll(async () => (await controls()).fallback).toEqual({
+          rules: [
+            {
+              scope: { model: { model: { deployment, model: 'm' } } },
+              candidates: [
+                { deployment: 'elsewhere', model: 'm' },
+                { deployment, model: 'spare' },
+              ],
+            },
+          ],
+        });
+        await expect.poll(() => section('Fallback').getByText('Unsaved', { exact: true }).count()).toBe(0);
+        expect(patches).toHaveLength(2);
+        await api.ok('PUT', '/admin/gateway/fallback-policy', { rules: [] });
+
+        // Overspending the reporting budget refuses nothing until it is switched to Reject.
+        const spent = async () => ((await controls()).quotas as Array<{ scope: { budget?: { subject: unknown } }; consumed: string }>).find(({ scope }) => scope.budget?.subject !== 'tenant');
+        await expect
+          .poll(async () => (await callModel(api, target)).status === 200 && Number((await spent())?.consumed) > 5, { timeout: 20_000, interval: 500 })
+          .toBe(true);
+        await j.open(gatewayPath(tenant, { tab: 'controls' }));
+        await waitVisible(budget);
+        expect(await budget.innerText()).toContain('Exhausted · still allowing calls');
+        await budget.getByRole('button', { name: /^Edit/ }).click();
+        await dialog.getByRole('radio', { name: /Reject/ }).check();
+        await within('Apply to draft').click();
+        await button(j, 'Save budgets').click();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        const answers: Array<{ status: number; code?: string }> = [];
+        await expect
+          .poll(async () => answers.push(await callModel(api, target)) && answers.at(-1), { timeout: 20_000, interval: 250 })
+          .toMatchObject({ status: 429, code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED' });
+        await j.open(gatewayPath(tenant, { tab: 'controls' }));
+        await waitVisible(budget);
+        expect(await budget.innerText()).toContain('Exhausted · refusing calls');
+        expect(await workspace.innerText()).toContain('Exhausted · still allowing calls');
+        // A phone still reaches every budget's editor without scrolling sideways.
+        await j.page.setViewportSize({ width: 390, height: 844 });
+        const edit = await budget.getByRole('button', { name: /^Edit/ }).boundingBox();
+        expect(edit!.x + edit!.width).toBeLessThanOrEqual(390);
+      });
+    } finally {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [] });
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway deployments and negotiated prices',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const prefix = unique('zz-fleet');
+      const names = Array.from({ length: 201 }, (_, index) => `${prefix}-${String(index).padStart(3, '0')}`);
+      const last = names[200];
+      await each(names, 8, (name) => provider.deploy(api, name, name === last ? ['m'] : undefined));
+      const admin = await api.user('gateway-pricing');
+
+      await journey(fixture, async (j) => {
+        const gateway = urlsWith(j, '/admin/gateway/');
+        const row = (name: string) => j.page.getByRole('row').filter({ has: button(j, name) });
+
+        // Configuration alone fills the page: no recorded usage is read for it.
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'deployments' }));
+        await waitVisible(row(names[0]));
+        expect(await row(last).count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect(gateway).toHaveLength(1);
+        await button(j, 'More deployments').click();
+        await waitVisible(row(last));
+        expect(gateway).toHaveLength(2);
+        expect(gateway[1]).toContain('after=');
+        await button(j, last).click();
+        const inspector = j.page.getByRole('complementary', { name: `Deployment ${last}` });
+        await waitVisible(inspector.getByText(`${last}/m`, { exact: true }));
+        await waitVisible(inspector.getByText('Admitting calls'));
+        await j.page.keyboard.press('Escape');
+        await expect.poll(() => inspector.count()).toBe(0);
+        expect(await button(j, last).evaluate((element) => element === document.activeElement)).toBe(true);
+        await j.recorder.waitForSettled();
+        expect(gateway).toHaveLength(2);
+
+        // A model without a price says so until a negotiated version is added.
+        const address = `${last}/m`;
+        const writes = j.bodies('/admin/gateway/model-prices');
+        await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
+        const price = j.page.getByRole('row').filter({ has: button(j, `Price history of ${address}`) });
+        await waitVisible(price);
+        expect(await price.innerText()).toMatch(/Unpriced[\s\S]*Unknown/);
+        const dialog = j.page.getByRole('dialog');
+        const addVersion = async (date: string, input: string) => {
+          await button(j, 'Add price version').click();
+          await dialog.getByLabel('Applies from (UTC)').fill(date);
+          await dialog.getByLabel('Input', { exact: true }).fill(input);
+          await dialog.getByRole('button', { name: 'Save version' }).click();
+          await expect.poll(() => dialog.count()).toBe(0);
+        };
+        await addVersion('2020-01-01', '2.4');
+        const versions = j.page.getByRole('list', { name: 'Price versions' }).getByRole('listitem');
+        expect(await price.innerText()).toMatch(/Negotiated[\s\S]*2\.40[\s\S]*Same/);
+        expect(await versions.allInnerTexts()).toEqual([expect.stringMatching(/2020-01-01[\s\S]*Input 2\.40[\s\S]*New calls · Budgets/)]);
+        expect(writes).toEqual([
+          {
+            model: { deployment: last, model: 'm' },
+            currency: 'USD',
+            effective_at: '2020-01-01T00:00:00Z',
+            rates: [{ dimension: 'input_tokens', unit: '1m_tokens', price: '2.4' }],
+          },
+        ]);
+
+        // A later version waits its turn and leaves the current one in force.
+        await addVersion('2099-01-01', '3');
+        expect(await price.innerText()).toContain('2.40');
+        expect(await versions.allInnerTexts()).toEqual([
+          expect.stringMatching(/2099-01-01[\s\S]*Input 3\.00[\s\S]*Scheduled/),
+          expect.stringMatching(/2020-01-01[\s\S]*New calls · Budgets/),
+        ]);
+
+        // Removing the override ends every version and keeps the history.
+        await button(j, 'Remove override').click();
+        await dialog.getByRole('button', { name: 'Remove prices' }).click();
+        await expect.poll(() => dialog.count()).toBe(0);
+        expect(await price.innerText()).toMatch(/Unpriced[\s\S]*Unknown/);
+        expect(await versions.allInnerTexts()).toEqual([expect.stringMatching(/2099[\s\S]*Removed/), expect.stringMatching(/2020[\s\S]*Removed/)]);
+      });
+    } finally {
+      await provider.close();
+    }
   },
   CASE_TIMEOUT,
 );

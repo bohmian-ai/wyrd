@@ -8,19 +8,20 @@ use super::*;
 use crate::engine::block_store::BlockStore;
 use crate::engine::owner::{OwnerFold, PartitionInput};
 use crate::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
+use crate::engine::t1_batch::tests::{CancelOnFlush, FlakySink, unique_args};
 use crate::engine::{FoldDesc, SlotKind};
 use crate::fused::test_support::count_thread_allocations;
 use crate::resources::memory::TrackedReservation;
 
-struct VecSink {
-    parts: BTreeMap<u32, Vec<Vec<u64>>>,
+pub(in crate::engine) struct VecSink {
+    pub(in crate::engine) parts: BTreeMap<u32, Vec<Vec<u64>>>,
     rw: usize,
-    total_records: usize,
-    flushed_blocks: usize,
+    pub(in crate::engine) total_records: usize,
+    pub(in crate::engine) flushed_blocks: usize,
 }
 
 impl VecSink {
-    fn new(rw: usize) -> Self {
+    pub(in crate::engine) fn new(rw: usize) -> Self {
         Self {
             parts: BTreeMap::new(),
             rw,
@@ -53,8 +54,41 @@ impl BlockSink for VecSink {
     }
 }
 
-fn count_desc() -> RecordDesc {
+pub(super) fn count_desc() -> RecordDesc {
     RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc")
+}
+
+/// Partition fanout follows the byte estimate, then the grant, group fit and
+/// worker-width floors, saturating instead of overflowing.
+#[test]
+fn partition_bits_respect_estimate_grant_fit_and_width() {
+    let slice = PARTITION_SLICE as u64;
+    for (rows, record_bytes, slice_bytes, expected) in [
+        (0, 32, slice, PARTITION_DEFAULT_BITS),
+        (1, 16, slice, PARTITION_MIN_BITS),
+        (32 * slice / 32, 32, slice, 5),
+        (100_000_000, 32, slice, PARTITION_MAX_BITS),
+        (u64::MAX, u64::MAX, slice, PARTITION_MAX_BITS),
+        (1_000, 32, 0, PARTITION_MAX_BITS),
+    ] {
+        assert_eq!(partition_bits(rows, record_bytes, slice_bytes), expected);
+    }
+
+    assert_eq!(granted_bits(9, 0, 256 << 10), 9, "no grant keeps the plan");
+    assert_eq!(granted_bits(10, 4 << 20, 256 << 10), 6);
+    assert_eq!(granted_bits(10, 64 << 10, 0), PARTITION_MIN_BITS);
+
+    assert_eq!(fit_bits(9, 1_000_000, 32, 0), 9, "no grant keeps the plan");
+    assert_eq!(fit_bits(10, 1_000_000, 32, 4 << 20), 4);
+    assert_eq!(fit_bits(10, 1_000_000, 32, 1 << 20), 6);
+
+    assert_eq!(opened_bits(4, PARTITION_WIDE_WIDTH - 1, false), 4);
+    assert_eq!(
+        opened_bits(3, PARTITION_WIDE_WIDTH, false),
+        PARTITION_WIDE_MIN_BITS
+    );
+    assert_eq!(opened_bits(8, PARTITION_WIDE_WIDTH, false), 8);
+    assert_eq!(opened_bits(11, 1, true), ARM_RUN_PBITS);
 }
 
 #[test]
@@ -96,7 +130,6 @@ fn machine_estimate_and_grant_sizing() {
         groups: 200_000,
         width: 1,
         table_request_override: Some(32 << 10),
-        disable_run_carry: true,
         pinned_partition_bits: Some(4),
         ..T1Plan::default()
     };
@@ -291,45 +324,6 @@ fn observed_bypass_is_strict_after_four_turns() {
 }
 
 #[test]
-fn run_carry_closes_at_window_boundary() {
-    let desc = count_desc();
-    let mut storage = vec![0_u64; (2 << 20) / 8];
-    let mut t1 = T1::try_open(&mut storage, &desc, T1Plan::default()).expect("open");
-    let mut sink = VecSink::new(2);
-    let rows: Vec<u64> = (0..12_u64).flat_map(|i| [i / 4, 1]).collect();
-
-    for runs in [Some(0), None, Some(1)] {
-        t1.push_window(
-            RecordWindow {
-                records: &rows,
-                selection: None,
-                runs,
-                const_key: false,
-            },
-            &mut sink,
-        )
-        .expect("win");
-    }
-    let const_rows: Vec<u64> = (0..5_u64).flat_map(|_| [99_u64, 1]).collect();
-    t1.push_window(
-        RecordWindow {
-            records: &const_rows,
-            selection: None,
-            runs: Some(1),
-            const_key: true,
-        },
-        &mut sink,
-    )
-    .expect("const");
-    assert_eq!(t1.run_counters(), (22, 7, 12));
-    t1.finish(&mut sink).expect("finish");
-    assert_eq!(
-        sink.sum_by_key(),
-        BTreeMap::from([(0, 12), (1, 12), (2, 12), (99, 5)])
-    );
-}
-
-#[test]
 fn block_geometry_and_flush_preserve_every_record() {
     let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count, SlotKind::SumI64], Some(0), false)
         .expect("desc");
@@ -517,16 +511,9 @@ fn run_wide_t1_zero_alloc() {
     }
     let mut wide_sink = CountSink(0);
     let ((), allocs) = count_thread_allocations(|| {
-        t1.push_window(
-            RecordWindow {
-                records: &rows,
-                selection: None,
-                runs: Some(1),
-                const_key: false,
-            },
-            &mut wide_sink,
-        )
-        .expect("wide window");
+        for record in rows.as_chunks::<40>().0 {
+            t1.push(record, &mut wide_sink).expect("wide push");
+        }
         assert!(t1.evictions() > 0);
         t1.finish(&mut wide_sink).expect("wide finish");
     });
@@ -619,16 +606,6 @@ fn wide_t1_and_block_store_retry_exact_once() {
 
 #[test]
 fn t1_view_drain_and_flush_poll_cancellation() {
-    struct CancelOnFlush<'a>(&'a CancellationToken, usize);
-    impl BlockSink for CancelOnFlush<'_> {
-        fn flush_block(&mut self, _: u32, _: &[u64], _: usize) -> DataFusionResult<()> {
-            self.1 += 1;
-            if self.1 == 1 {
-                self.0.cancel();
-            }
-            Ok(())
-        }
-    }
     let desc = count_desc();
     let mut storage = vec![0_u64; (512 << 10) / 8];
     let mut t1 = T1::try_open(
@@ -662,10 +639,15 @@ fn t1_view_drain_and_flush_poll_cancellation() {
     ));
 
     let cancel_f = CancellationToken::new();
+    let reg_f = T1CancelRegistration::new(cancel_f.clone());
     let mut t1_r = T1::resume(&mut storage, &desc, state).expect("resume");
     let mut csink = CancelOnFlush(&cancel_f, 0);
-    let err_d = t1_r.flush_and_drain_with_cancel(&mut csink, &cancel_f);
+    let err_d = t1_r.flush_and_drain_with_cancel(&mut csink, Some(reg_f.flag()));
     assert!(matches!(err_d, Err(DataFusionError::Execution(_))));
+    assert_eq!(
+        csink.1, 1,
+        "no second block delivered after callback cancel"
+    );
 }
 
 /// Verifies [`T1View::partition_record_count`] polls cancellation beyond
@@ -770,8 +752,9 @@ fn observed_bypass_no_flush_drain_cancels_beyond_1024_slots() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Verifies [`T1::open_bypass_4w_or_general`] rejects non-bypass and non-4w shapes,
-/// routes identical partitions, and flushes/retries cleanly when the pool fills.
+/// Verifies [`T1::writer`] stays held on held tables, rejects wrong fixed widths
+/// without reserving, routes identical partitions in bypass, and flushes/retries
+/// cleanly when the pool fills.
 #[test]
 fn bypass_4w_writer_rejects_ineligible_and_flushes_on_pool_full() {
     let desc_4w = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
@@ -787,48 +770,35 @@ fn bypass_4w_writer_rejects_ineligible_and_flushes_on_pool_full() {
         },
         ..T1Plan::default()
     };
-    assert!(
-        T1::try_open(&mut small, &desc_4w, held_plan)
-            .expect("held")
-            .open_bypass_4w_or_general()
-            .is_err()
-    );
-    let bypass_plan = T1Plan {
-        pinned_partition_bits: Some(3),
-        policy: T1BypassPolicy {
-            declared_bypass: true,
-            ..T1BypassPolicy::default()
-        },
-        ..T1Plan::default()
-    };
-    assert!(
-        T1::try_open(&mut small, &desc_val, bypass_plan)
-            .expect("val")
-            .open_bypass_4w_or_general()
-            .is_err()
-    );
+    let mut t1_held = T1::try_open(&mut small, &desc_4w, held_plan).expect("held");
+    assert!(!t1_held.writer(None).is_bypass());
+    assert_eq!(t1_held.appender_opens(), 0);
+    let bypass_plan = bypass_plan_8_parts();
+    let mut t1_val = T1::try_open(&mut small, &desc_val, bypass_plan).expect("val");
+    let mut val_sink = VecSink::new(desc_val.words());
+    assert!(matches!(
+        t1_val.writer(None).push_fixed([1, 2, 3], &mut val_sink),
+        Err(DataFusionError::Plan(_))
+    ));
+    assert_eq!((t1_val.buffered, t1_val.next_block), (0, 0));
 
     let mut ref_storage = vec![0_u64; (256 << 10) / 8];
     let mut t1_fast = T1::try_open(&mut small, &desc_4w, bypass_plan).expect("fast");
     let mut t1_ref = T1::try_open(&mut ref_storage, &desc_4w, bypass_plan).expect("ref");
     let (mut sink_fast, mut sink_ref) = (VecSink::new(4), VecSink::new(4));
-    {
-        let mut writer = t1_fast.open_bypass_4w_or_general().ok().expect("eligible");
-        for i in 0..8_500_u64 {
-            let (fp0, fp1, cnt, rep) = (
-                i.wrapping_mul(0x9e37_79b9_7f4a_7c15),
-                i ^ 0x5555,
-                i + 1,
-                i | (1 << 32),
-            );
-            writer
-                .append([fp0, fp1, cnt, rep], &mut sink_fast, None)
-                .expect("fast append");
-            t1_ref
-                .push(&[fp0, fp1, cnt, rep], &mut sink_ref)
-                .expect("ref push");
-        }
+    let mut writer = t1_fast.writer(None);
+    assert!(writer.is_bypass());
+    for i in 0..8_500_u64 {
+        let rec = [
+            i.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            i ^ 0x5555,
+            i + 1,
+            i | (1 << 32),
+        ];
+        writer.push_fixed(rec, &mut sink_fast).expect("fast append");
+        t1_ref.push(&rec, &mut sink_ref).expect("ref push");
     }
+    drop(writer);
     assert!(t1_fast.flushes() > 0, "expected forced T1 pool flushes");
     t1_fast.finish(&mut sink_fast).expect("finish fast");
     t1_ref.finish(&mut sink_ref).expect("finish ref");
@@ -849,7 +819,7 @@ fn sorted_4w_part_recs(sink: &VecSink, part: u32) -> Vec<[u64; 4]> {
     recs
 }
 
-fn mid_drain_4w_plans() -> (RecordDesc, T1Plan, T1Plan) {
+pub(in crate::engine) fn mid_drain_4w_plans() -> (RecordDesc, T1Plan, T1Plan) {
     let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
         .expect("4w");
     let plan = T1Plan {
@@ -872,8 +842,9 @@ fn mid_drain_4w_plans() -> (RecordDesc, T1Plan, T1Plan) {
     )
 }
 
-/// Verifies general-mode 4-word `T1` transitions mid-drain into `T1Bypass4Writer`,
-/// preserving all records identically and settling pool reservations to zero.
+/// Verifies general-mode 4-word `T1` transitions mid-drain through one retained
+/// [`T1Writer`] route, preserving the triggering record and all trailing
+/// records identically and settling pool reservations to zero.
 #[test]
 fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
@@ -884,42 +855,41 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
     let (mut s_fast, mut s_ref) = (vec![0_u64; bytes / 8], vec![0_u64; bytes / 8]);
     let mut t1_fast = T1::try_open(&mut s_fast, &desc, plan).expect("fast");
     let mut t1_ref = T1::try_open(&mut s_ref, &desc, ref_plan).expect("ref");
-    assert!(!t1_fast.is_bypass() && !t1_fast.is_bypass_4w_eligible());
+    assert!(!t1_fast.is_bypass());
     let (mut sink_fast, mut sink_ref) = (VecSink::new(4), VecSink::new(4));
-    let mut target = Some(t1_fast.open_bypass_4w_or_general());
-    let mut transition_at = None;
+    let mut writer = t1_fast.writer(None);
+    let (mut transition_at, mut trigger_rec) = (None, None);
     for i in 0..10_000_u64 {
-        let (fp0, fp1) = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x5555_aaaa);
-        let (cnt, rep) = ((i % 7) + 1, i | (1 << 32));
-        assert_eq!(
-            crate::engine::t1_batch::hash_fp2(fp0, fp1),
-            KeyHash::of(&[fp0, fp1])
-        );
-        match target.as_mut() {
-            Some(Ok(w)) => w
-                .append([fp0, fp1, cnt, rep], &mut sink_fast, None)
-                .expect("ap"),
-            Some(Err(t1)) => {
-                t1.push(&[fp0, fp1, cnt, rep], &mut sink_fast)
-                    .expect("g push");
-                if t1.is_bypass_4w_eligible()
-                    && let Some(Err(t1_owned)) = target.take()
-                {
-                    transition_at = Some(i);
-                    target = Some(t1_owned.open_bypass_4w_or_general());
-                }
-            }
-            None => panic!("missing target"),
+        let rec = [
+            i.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            i ^ 0x5555_aaaa,
+            (i % 7) + 1,
+            i | (1 << 32),
+        ];
+        let was_bypass = writer.is_bypass();
+        writer.push_fixed(rec, &mut sink_fast).expect("push");
+        if !was_bypass && writer.is_bypass() {
+            assert!(transition_at.is_none(), "route transitions once");
+            transition_at = Some(i);
+            trigger_rec = Some(rec);
         }
-        t1_ref
-            .push(&[fp0, fp1, cnt, rep], &mut sink_ref)
-            .expect("ref push");
+        t1_ref.push(&rec, &mut sink_ref).expect("ref push");
     }
-    drop(target);
+    drop(writer);
     assert!(matches!(transition_at, Some(idx) if idx > 0 && idx < 9_500) && !t1_ref.is_bypass());
+    assert_eq!(t1_fast.appender_opens(), 1, "one retained route transition");
     t1_fast.finish(&mut sink_fast).expect("finish fast");
     t1_ref.finish(&mut sink_ref).expect("finish ref");
     assert_eq!(sink_fast.total_records, 10_000);
+    let trigger = trigger_rec.expect("trigger");
+    let trigger_part = KeyHash::of(&[trigger[0], trigger[1]]).partition(3);
+    assert_eq!(
+        sorted_4w_part_recs(&sink_fast, trigger_part)
+            .iter()
+            .filter(|&&r| r == trigger)
+            .count(),
+        1
+    );
     for p in 0..8_u32 {
         assert_eq!(
             sorted_4w_part_recs(&sink_fast, p),
@@ -931,7 +901,7 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
 }
 
 /// Bypass plan pinning eight partitions for direct pool-append tests.
-fn bypass_plan_8_parts() -> T1Plan {
+pub(in crate::engine) fn bypass_plan_8_parts() -> T1Plan {
     T1Plan {
         pinned_partition_bits: Some(3),
         policy: T1BypassPolicy {
@@ -959,20 +929,27 @@ fn packed_head_appends_cross_blocks_and_flush_empty_and_partial_buckets() {
         let brecs = t1.geometry().block_recs;
         assert!(t1.geometry().nblocks >= 4, "rw={rw}");
         let mut expect: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        let mut sink = VecSink::new(rw);
+        let mut app = t1.appender(None);
         for (part, n) in [(0_u32, 2 * brecs + brecs / 2), (5, 1)] {
             for i in 0..n as u64 {
                 let rec: Vec<u64> = (0..rw as u64)
                     .map(|w| (u64::from(part) << 48) | (i << 8) | w)
                     .collect();
-                assert!(
-                    t1.try_append_record(part, &rec),
-                    "rw={rw} part={part} i={i}"
-                );
+                app.append(part, &rec, &mut sink).expect("app");
                 expect.entry(part).or_default().extend_from_slice(&rec);
             }
         }
+        assert_eq!(
+            (*app.pool.next_block, *app.pool.buffered),
+            (0, 0),
+            "rw={rw}"
+        );
+        app.finish();
+        assert_eq!(*app.pool.next_block, 4, "rw={rw}");
+        drop(app);
         assert_eq!(t1.buffered, (2 * brecs + brecs / 2 + 1) as u64);
-        let mut sink = VecSink::new(rw);
+        assert_eq!(t1.next_block, 4);
         t1.flush_pool(&mut sink, None).expect("flush");
         assert_eq!(sink.parts.keys().copied().collect::<Vec<_>>(), [0, 5]);
         assert_eq!(
@@ -1036,11 +1013,11 @@ fn retained_4w_writer_refusal_during_transition_settles_zero() {
     let depot = crate::engine::block_store::SlabDepot::new(&pool);
     let res = TrackedReservation::new("refusing_store", &pool);
     let mut store = BlockStore::with_depot(8, 4, res, Some(depot)).expect("store");
-    let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
+    let mut writer = t1.writer(None);
     let (mut accepted, mut failure) = (Vec::new(), None);
     for i in 0..40_000_u64 {
         let rec = [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i];
-        if let Err(err) = writer.append(rec, &mut store, None) {
+        if let Err(err) = writer.push_fixed(rec, &mut store) {
             failure = Some(err);
             break;
         }
@@ -1092,6 +1069,7 @@ fn failed_init_at_block_boundary_exposes_no_dirty_records() {
     for rec in full.chunks_exact(rw) {
         assert!(t1.try_append_record(0, rec));
     }
+    let snap = (t1.next_block, t1.buffered, t1.meta_words.to_vec());
     for part in [0_u32, 1] {
         let err = t1.pool_ref().try_append_with(rw, part, |dst| {
             dst.fill(0xdead);
@@ -1099,7 +1077,7 @@ fn failed_init_at_block_boundary_exposes_no_dirty_records() {
         });
         assert!(err.is_err(), "part={part}");
     }
-    assert_eq!(t1.buffered, brecs as u64);
+    assert_eq!((t1.next_block, t1.buffered, t1.meta_words.to_vec()), snap);
     let mut sink = VecSink::new(rw);
     t1.flush_pool(&mut sink, None).expect("flush");
     assert_eq!(sink.parts.keys().copied().collect::<Vec<_>>(), [0]);
@@ -1117,7 +1095,7 @@ fn failed_init_at_block_boundary_exposes_no_dirty_records() {
 
 /// Collects every 4-word record `store` holds across its eight partitions,
 /// sorted for multiset comparison.
-fn sorted_store_recs_4w(store: &BlockStore) -> Vec<[u64; 4]> {
+pub(in crate::engine) fn sorted_store_recs_4w(store: &BlockStore) -> Vec<[u64; 4]> {
     let mut words: Vec<u64> = Vec::new();
     for part in 0..8 {
         store
@@ -1156,7 +1134,7 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
                 i,
             ]
         })
-        .filter(|r| r[3] % 8 == 0 || super::super::t1_batch::hash_fp2(r[0], r[1]).partition(3) == 0)
+        .filter(|r| r[3] % 8 == 0 || KeyHash::of(&[r[0], r[1]]).partition(3) == 0)
         .collect();
     let mut storage = vec![0x0000_0001_0000_0001_u64; (64 << 10) / 8];
     let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
@@ -1165,12 +1143,12 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
     let mut store = BlockStore::with_depot(8, 4, res, Some(depot)).expect("store");
     let mut hog = TrackedReservation::new("diff_hog", &pool);
     let (mut next, mut refused) = (0, None);
-    let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
+    let mut writer = t1.writer(None);
     while next < input.len() {
         if next == input.len() / 2 {
             hog.sync_exact(cap - pool.reserved()).expect("hog");
         }
-        match writer.append(input[next], &mut store, None) {
+        match writer.push_fixed(input[next], &mut store) {
             Ok(()) => next += 1,
             Err(err) => {
                 refused = Some(err);
@@ -1187,15 +1165,16 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
     assert_eq!(store.total_records() as u64 + t1.buffered, next as u64);
     let cancelled = CancellationToken::new();
     cancelled.cancel();
+    let cancel_reg = T1CancelRegistration::new(cancelled);
     assert!(
-        t1.flush_pool_only_with_cancel(&mut store, &cancelled)
+        t1.flush_pool_only_with_cancel(&mut store, Some(cancel_reg.flag()))
             .is_err()
     );
     assert_eq!(store.total_records() as u64 + t1.buffered, next as u64);
     hog.sync_exact(0).expect("release hog");
-    let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
+    let mut writer = t1.writer(None);
     for rec in &input[next..] {
-        writer.append(*rec, &mut store, None).expect("retry append");
+        writer.push_fixed(*rec, &mut store).expect("retry append");
     }
     drop(writer);
     t1.finish(&mut store).expect("finish");
@@ -1229,7 +1208,7 @@ fn assert_writer_matches_push(
     desc: &RecordDesc,
     plan: T1Plan,
     recs: &[Vec<u64>],
-    cancel: Option<&CancellationToken>,
+    cancel: Option<&AtomicBool>,
 ) -> (bool, bool) {
     let (mut s_w, mut s_r) = (vec![0_u64; (256 << 10) / 8], vec![0_u64; (256 << 10) / 8]);
     let mut t_w = T1::try_open(&mut s_w, desc, plan).expect("writer t1");
@@ -1253,6 +1232,7 @@ fn assert_writer_matches_push(
         }
     }
     w.push_args3(&args, &mut sink_w).expect("writer args3 tail");
+    drop(w);
     let ended = t_w.is_bypass();
     assert_eq!((ended, t_w.flushes()), (t_r.is_bypass(), t_r.flushes()));
     t_w.flush_and_drain(&mut sink_w).expect("finish writer");
@@ -1317,9 +1297,9 @@ fn writer_matches_generic_push_across_distinct_shapes() {
                 u64::from(i % 5 != 0),
             ]);
         }
-        let live = CancellationToken::new();
+        let live = T1CancelRegistration::new(CancellationToken::new());
         for (desc, recs) in [(&global, &g3), (&grouped, &g4), (&riders, &g6)] {
-            for cancel in [None, Some(&live)] {
+            for cancel in [None, Some(live.flag())] {
                 let (opened, ended) = assert_writer_matches_push(desc, table, recs, cancel);
                 let rw = desc.words();
                 assert!(!opened && ended == unique, "unique={unique} rw={rw}");
@@ -1330,8 +1310,8 @@ fn writer_matches_generic_push_across_distinct_shapes() {
     }
 }
 
-/// A cancelled token stops table-mode [`T1Writer::push_args3`] batches at the
-/// first drain, eviction, or flush the hoisted probe falls back to.
+/// A cancelled registration stops [`T1Writer::push_args3`] in table mode and
+/// across a table-to-bypass transition without reopening a pool view per arg.
 #[test]
 fn push_args3_table_mode_observes_cancellation() {
     let desc = RecordDesc::try_new(2, 2, &[], None, false).expect("global");
@@ -1340,25 +1320,40 @@ fn push_args3_table_mode_observes_cancellation() {
         groups: 512,
         ..T1Plan::default()
     };
+    let args = unique_args(50_000);
     let mut storage = vec![0_u64; (256 << 10) / 8];
     let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("t1");
     assert!(!t1.is_bypass());
     let mut sink = VecSink::new(desc.words());
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    let mut w = t1.writer(Some(&cancelled));
-    let args: Vec<u64> = (0..50_000_u64)
-        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        .collect();
-    let err = args
-        .chunks(64)
-        .try_for_each(|chunk| w.push_args3(chunk, &mut sink));
+    let reg = T1CancelRegistration::new(cancelled);
+    let mut w = t1.writer(Some(reg.flag()));
+    let err = args.chunks(64).try_for_each(|c| w.push_args3(c, &mut sink));
+    drop(w);
     assert!(matches!(err, Err(DataFusionError::Execution(_))), "{err:?}");
+
+    let mut t2 = T1::try_open(&mut storage, &desc, plan).expect("t2");
+    let (live, mut sink2, mut tripped) =
+        (CancellationToken::new(), VecSink::new(desc.words()), false);
+    let live_reg = T1CancelRegistration::new(live.clone());
+    let mut w = t2.writer(Some(live_reg.flag()));
+    let err2 = args.chunks(64).try_for_each(|chunk| {
+        let res = w.push_args3(chunk, &mut sink2);
+        if !tripped && w.is_bypass() {
+            live.cancel();
+            tripped = true;
+        }
+        res
+    });
+    drop(w);
+    assert!(tripped && matches!(err2, Err(DataFusionError::Execution(_))));
+    assert_eq!(t2.appender_opens(), 1);
 }
 
 /// Grouped 4-word records of one group, so every record routes to one
 /// partition and the pool exhausts after exactly `nblocks * block_recs`.
-fn one_partition_recs(n: u64) -> Vec<[u64; 4]> {
+pub(in crate::engine) fn one_partition_recs(n: u64) -> Vec<[u64; 4]> {
     (0..n)
         .map(|d| [7, d.wrapping_mul(0x9e37_79b9_7f4a_7c15), 0, 1])
         .collect()
@@ -1370,7 +1365,7 @@ fn one_partition_recs(n: u64) -> Vec<[u64; 4]> {
 /// # Errors
 ///
 /// Returns the error the chosen push returns.
-fn push_4(
+pub(in crate::engine) fn push_4(
     w: &mut T1Writer<'_, '_>,
     rec: [u64; 4],
     fixed: bool,
@@ -1384,17 +1379,25 @@ fn push_4(
 }
 
 /// Pushes `recs` through one [`T1Writer`] span over `t1` ([`push_4`] with
-/// `fixed`) and returns `(flushes, buffered)` after the span.
+/// `fixed`) and returns `(pre_settlement, (flushes, buffered))` across the
+/// segment settlement boundary.
 ///
 /// # Panics
 ///
 /// Panics if any push fails.
-fn push_span(t1: &mut T1<'_>, recs: &[[u64; 4]], fixed: bool, sink: &mut VecSink) -> (u64, u64) {
+pub(in crate::engine) fn push_span(
+    t1: &mut T1<'_>,
+    recs: &[[u64; 4]],
+    fixed: bool,
+    sink: &mut VecSink,
+) -> ((u32, u64), (u64, u64)) {
     let mut w = t1.writer(None);
     for &rec in recs {
         push_4(&mut w, rec, fixed, sink).expect("span push");
     }
-    (t1.flushes(), t1.buffered)
+    let pre = w.committed_counters();
+    drop(w);
+    (pre, (t1.flushes(), t1.buffered))
 }
 
 /// A bypassed writer span whose last record finds the pool full flushes
@@ -1413,7 +1416,11 @@ fn writer_pool_exhaustion_on_first_and_last_record_flushes_exactly() {
         let full = geo.nblocks * geo.block_recs;
         let recs = one_partition_recs(2 * full as u64 + 1);
         let mut sink = VecSink::new(4);
-        assert_eq!(push_span(&mut t1, &recs[..=full], fixed, &mut sink), (1, 1));
+        assert_eq!(
+            push_span(&mut t1, &recs[..=full], fixed, &mut sink),
+            ((0, 0), (1, 1))
+        );
+        assert_eq!(t1.next_block, 1);
         assert_eq!(
             (sink.total_records, sink.flushed_blocks),
             (full, geo.nblocks)
@@ -1421,43 +1428,19 @@ fn writer_pool_exhaustion_on_first_and_last_record_flushes_exactly() {
         let refill = &recs[full + 1..2 * full];
         assert_eq!(
             push_span(&mut t1, refill, fixed, &mut sink),
-            (1, full as u64)
+            ((1, 1), (1, full as u64))
         );
+        assert_eq!(t1.next_block as usize, geo.nblocks);
         assert_eq!(
             push_span(&mut t1, &recs[2 * full..], fixed, &mut sink),
-            (2, 1)
+            ((0, 0), (2, 1))
         );
+        assert_eq!(t1.next_block, 1);
         assert_eq!(sink.total_records, 2 * full);
         t1.finish(&mut sink).expect("finish");
         let part = KeyHash::of(&[7]).partition(u32::from(geo.pbits));
         assert_eq!(sink.parts.keys().copied().collect::<Vec<_>>(), [part]);
         assert_eq!(sink.parts[&part].concat(), recs.concat(), "fixed={fixed}");
-    }
-}
-
-/// Sink refusing its `fail_at`-th block (`0`-based) while `armed`.
-struct FlakySink {
-    /// Sink receiving every accepted block.
-    inner: VecSink,
-    /// `0`-based index of the block refused while `armed`.
-    fail_at: usize,
-    /// Whether the refusal at `fail_at` is active.
-    armed: bool,
-}
-
-impl BlockSink for FlakySink {
-    /// Forwards the block to [`Self::inner`] unless the armed refusal matches
-    /// the next block index, leaving the refused block undelivered.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] for the `fail_at`-th
-    /// block while `armed`.
-    fn flush_block(&mut self, part: u32, records: &[u64], count: usize) -> DataFusionResult<()> {
-        if self.armed && self.inner.flushed_blocks == self.fail_at {
-            return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
-        }
-        self.inner.flush_block(part, records, count)
     }
 }
 
@@ -1496,14 +1479,16 @@ fn assert_refusal_and_cancelled_retry_exactly_once(fixed: bool) {
         .iter()
         .position(|&r| push_4(&mut w, r, fixed, &mut sink).is_err())
         .expect("refusal");
-    assert_eq!(err, full);
+    drop(w);
+    assert_eq!((err, t1.next_block as usize), (full, geo.nblocks));
     let delivered = (sink.inner.total_records as u64, sink.inner.flushed_blocks);
     assert_eq!(delivered, ((fail_at * geo.block_recs) as u64, fail_at));
     assert_eq!(delivered.0 + t1.buffered, full as u64);
     let cancelled = CancellationToken::new();
     cancelled.cancel();
+    let cancel_reg = T1CancelRegistration::new(cancelled);
     let res = push_4(
-        &mut t1.writer(Some(&cancelled)),
+        &mut t1.writer(Some(cancel_reg.flag())),
         recs[err],
         fixed,
         &mut sink,
@@ -1515,6 +1500,7 @@ fn assert_refusal_and_cancelled_retry_exactly_once(fixed: bool) {
     for &rec in &recs[err..] {
         push_4(&mut w, rec, fixed, &mut sink).expect("healed retry");
     }
+    drop(w);
     t1.flush_and_drain(&mut sink).expect("finish");
     assert_eq!(t1.buffered, 0);
     let part = KeyHash::of(&[7]).partition(u32::from(geo.pbits));
@@ -1524,7 +1510,7 @@ fn assert_refusal_and_cancelled_retry_exactly_once(fixed: bool) {
 /// `n` records of `W` words (`W - 1` key words, implicit count last) whose
 /// keys are duplicate-heavy (`unique == false`) or distinct, spread over
 /// every partition.
-fn fixed_width_recs<const W: usize>(n: u64, unique: bool) -> Vec<[u64; W]> {
+pub(in crate::engine) fn fixed_width_recs<const W: usize>(n: u64, unique: bool) -> Vec<[u64; W]> {
     (0..n)
         .map(|i| {
             let k = if unique {
@@ -1542,7 +1528,6 @@ fn fixed_width_recs<const W: usize>(n: u64, unique: bool) -> Vec<[u64; W]> {
 }
 
 /// Pushes `recs` through [`T1Writer::push_fixed`], [`T1Writer::push_lifted`],
-/// a flushed [`T1FixedBatch`](crate::engine::t1_batch::T1FixedBatch),
 /// and the runtime-width [`T1Writer::push`] over identical `words`-word
 /// storage and `plan`, asserting identical bypass state, flushes, buffered
 /// records, and delivered partition blocks; returns the flush count.
@@ -1553,22 +1538,20 @@ fn fixed_width_recs<const W: usize>(n: u64, unique: bool) -> Vec<[u64; W]> {
 fn assert_fixed_matches_push<const W: usize>(plan: T1Plan, words: usize, recs: &[[u64; W]]) -> u64 {
     let desc = RecordDesc::try_new(W - 1, 1, &[], None, false).expect("desc");
     assert_eq!(desc.words(), W);
-    let runs = [0, 1, 2, 3].map(|path| {
+    let runs = [0, 1, 2].map(|path| {
         let mut storage = vec![0_u64; words];
         let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("open");
         let mut sink = VecSink::new(W);
         let mut w = t1.writer(None);
-        let mut batch = crate::engine::t1_batch::T1FixedBatch::new();
         for rec in recs {
             match path {
                 0 => w.push(rec, &mut sink),
                 1 => w.push_fixed(*rec, &mut sink),
-                2 => w.push_lifted::<W>(rec, &mut sink),
-                _ => batch.push(*rec, &mut w, &mut sink),
+                _ => w.push_lifted::<W>(rec, &mut sink),
             }
             .expect("push");
         }
-        batch.flush(&mut w, &mut sink).expect("flush");
+        drop(w);
         let state = (t1.is_bypass(), t1.flushes(), t1.buffered);
         t1.flush_and_drain(&mut sink).expect("finish");
         assert_eq!((t1.buffered, t1.len()), (0, 0));
@@ -1576,13 +1559,31 @@ fn assert_fixed_matches_push<const W: usize>(plan: T1Plan, words: usize, recs: &
     });
     let general = runs[0].clone();
     assert!(runs.iter().all(|run| *run == general), "W={W}");
+    if plan.policy.declared_bypass {
+        let mut got: Vec<[u64; W]> = general
+            .1
+            .values()
+            .flatten()
+            .flat_map(|b| b.as_chunks::<W>().0)
+            .copied()
+            .collect();
+        let mut want = recs.to_vec();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "W={W} bypass output matches input");
+    }
     general.0.1
 }
 
-/// Fixed-width, lifted, and batched pushes of widths `2..=8` match the
+/// Fixed-width and lifted pushes of widths `2..=8` match the
 /// runtime-width push exactly for duplicate-heavy and unique streams in table mode (with
 /// its adaptive bypass transition) and in declared bypass over a pool small
 /// enough to exhaust repeatedly across partition and block boundaries.
+///
+/// # Panics
+///
+/// Panics if any push path disagrees or the bypass pool does not exhaust more
+/// than once.
 #[test]
 fn push_fixed_matches_push_for_widths_2_through_8() {
     fn check<const W: usize>() {
@@ -1619,14 +1620,20 @@ fn push_fixed_wrong_width_falls_back_to_push() {
     let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
     let mut sink = VecSink::new(4);
     let mut w = t1.writer(None);
-    let fixed = w.push_fixed([1, 2, 1], &mut sink);
-    let general = w.push(&[1, 2, 1], &mut sink);
+    let (fixed, general) = (
+        w.push_fixed([1, 2, 1], &mut sink),
+        w.push(&[1, 2, 1], &mut sink),
+    );
+    drop(w);
     assert!(matches!(fixed, Err(DataFusionError::Plan(_))), "{fixed:?}");
     assert_eq!(format!("{fixed:?}"), format!("{general:?}"));
+    assert_eq!((t1.buffered, t1.next_block), (0, 0));
+    let mut w = t1.writer(None);
     w.push_lifted::<3>(&[1, 2, 3, 1], &mut sink)
         .expect("lifted mismatch");
     w.push_lifted::<UNLIFTED>(&[4, 5, 6, 1], &mut sink)
         .expect("unlifted");
+    drop(w);
     assert_eq!(t1.buffered, 2);
     t1.flush_and_drain(&mut sink).expect("finish");
     let mut got = sink
@@ -1640,496 +1647,6 @@ fn push_fixed_wrong_width_falls_back_to_push() {
     assert_eq!(got, [1, 1, 1, 2, 3, 4, 5, 6]);
 }
 
-/// Borrowed input window of contiguous `u64` records with optional selection,
-/// run-collapse evidence, and constant-key proof.
-#[derive(Clone, Copy, Debug)]
-struct RecordWindow<'a> {
-    /// Row-major record buffer (`rows * desc.words()` words).
-    records: &'a [u64],
-    /// Optional row indices selecting a subset of rows from `records`.
-    selection: Option<&'a [u32]>,
-    /// Optional runs word (`Some(0)` = straight path, `None` or `Some(>0)` = run carry).
-    runs: Option<u64>,
-    /// Exact zone/segment proof that all selected rows in this window share one key.
-    const_key: bool,
-}
-
-impl T1<'_> {
-    /// Consumes a window of records using run carry (`runs` absent or `> 0`),
-    /// constant-key proof (`const_key`), or the straight per-row path (`runs == Some(0)`).
-    ///
-    /// Reuses admitted `carry_words` inside `storage` with zero heap
-    /// allocation. Every open run is closed into the table at window end.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if row dimensions are invalid, run carry
-    /// scratch was disabled, float merging overflows, or flushing fails.
-    fn push_window(
-        &mut self,
-        window: RecordWindow<'_>,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let rw = self.desc.words();
-        if !window.records.len().is_multiple_of(rw) {
-            return Err(DataFusionError::Plan(format!(
-                "window record slice {} is not a multiple of record words {rw}",
-                window.records.len()
-            )));
-        }
-        let total_rows = window.records.len() / rw;
-        if window.runs == Some(0) {
-            return self.push_window_straight(&window, total_rows, rw, sink);
-        }
-        if self.carry_words.len() != rw {
-            return Err(DataFusionError::Plan(
-                "T1 opened without run-carry scratch cannot execute push_window".to_owned(),
-            ));
-        }
-
-        let kw = self.desc.key_words;
-        let mut open = false;
-        let mut carried_hash: Option<KeyHash> = None;
-
-        let count = window.selection.map_or(total_rows, <[u32]>::len);
-        for pos in 0..count {
-            let row_idx = window.selection.map_or(pos, |s| s[pos] as usize);
-            if row_idx >= total_rows {
-                return Err(DataFusionError::Plan(format!(
-                    "window selection index {row_idx} out of range ({total_rows})"
-                )));
-            }
-            let row = &window.records[row_idx * rw..(row_idx + 1) * rw];
-            if !open {
-                self.carry_words.copy_from_slice(row);
-                open = true;
-                if kw > 1 {
-                    carried_hash = Some(KeyHash::of(&row[..kw]));
-                }
-                continue;
-            }
-            let same = if window.const_key {
-                true
-            } else {
-                self.run_key_comparisons += 1;
-                self.carry_words[..kw] == row[..kw]
-            };
-            if same {
-                fold_record(self.desc, self.carry_words, row)?;
-            } else {
-                self.close_carried_run(carried_hash, sink)?;
-                self.carry_words.copy_from_slice(row);
-                if kw > 1 {
-                    carried_hash = Some(KeyHash::of(&row[..kw]));
-                }
-            }
-        }
-        if open {
-            self.close_carried_run(carried_hash, sink)?;
-        }
-        Ok(())
-    }
-
-    /// Straight path for windows whose `runs` word is `0`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if a selection index is out of bounds or
-    /// pushing a row fails.
-    fn push_window_straight(
-        &mut self,
-        window: &RecordWindow<'_>,
-        total_rows: usize,
-        rw: usize,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let count = window.selection.map_or(total_rows, <[u32]>::len);
-        for pos in 0..count {
-            let row_idx = window.selection.map_or(pos, |s| s[pos] as usize);
-            if row_idx >= total_rows {
-                return Err(DataFusionError::Plan(format!(
-                    "window selection index {row_idx} out of range ({total_rows})"
-                )));
-            }
-            let row = &window.records[row_idx * rw..(row_idx + 1) * rw];
-            self.straight_pushes += 1;
-            self.push(row, sink)?;
-        }
-        Ok(())
-    }
-
-    /// Flushes `self.carry_words` into the table without allocating or copying
-    /// out to an intermediate buffer.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error from [`Self::push_with_hashes`].
-    fn close_carried_run(
-        &mut self,
-        carried_hash: Option<KeyHash>,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        self.run_closes += 1;
-        let kw = self.desc.key_words;
-        let rw = self.desc.words();
-        let full_hash = carried_hash.unwrap_or_else(|| KeyHash::of(&self.carry_words[..kw]));
-        let route_hash = if self.desc.route_words >= kw {
-            full_hash
-        } else {
-            KeyHash::of(&self.carry_words[..self.desc.route_words])
-        };
-        let part = route_hash.partition(u32::from(self.geo.pbits));
-        if self.is_bypass() {
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        // Carry lives inside caller storage disjoint from table/pool/meta; copy
-        // into table slot or pool using field-disjoint access without allocating.
-        let cap = self.geo.cap;
-        let cap_bits = cap.trailing_zeros();
-        let mask = cap - 1;
-        let home = full_hash.home(cap_bits, 0);
-        let next = (home + 1) & mask;
-        let sentinel = self.desc.sentinel();
-        for slot in [home, next] {
-            let off = slot * rw;
-            if self.table_words[off + sentinel] == 0 {
-                self.table_words[off..off + rw].copy_from_slice(self.carry_words);
-                self.set_part_of_slot(slot, part);
-                self.note_open(slot);
-                self.len += 1;
-                self.inserts += 1;
-                return Ok(());
-            }
-            if self.table_words[off..off + kw] == self.carry_words[..kw] {
-                return fold_record(
-                    self.desc,
-                    &mut self.table_words[off..off + rw],
-                    self.carry_words,
-                );
-            }
-        }
-        if self.is_est() && self.evictions >= EST_CONFIRM_EVICTIONS && 2 * self.len >= cap {
-            self.drain_all(sink, None)?;
-            self.geo.flags = (self.geo.flags & !T1_FLAG_EST) | T1_FLAG_BYPASS;
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        let home_off = home * rw;
-        let home_part = self.part_of_slot(home);
-        self.evict_slot(home_off, home_part, sink, None)?;
-        let can_observe =
-            self.desc.bytes() <= OBSERVE_MAX_RECORD_BYTES && !self.is_est() && !self.hosted;
-        self.inserts += 1;
-        if can_observe && self.observe_window() {
-            self.drain_all(sink, None)?;
-            self.geo.flags |= T1_FLAG_BYPASS;
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        self.table_words[home_off..home_off + rw].copy_from_slice(self.carry_words);
-        self.set_part_of_slot(home, part);
-        self.len += 1;
-        Ok(())
-    }
-
-    /// Appends `self.carry_words` into `part`'s block chain, flushing on pool full.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if `sink` fails or the pool cannot accept
-    /// the record after flushing.
-    fn append_carry_with_flush(
-        &mut self,
-        rw: usize,
-        part: u32,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let carry = std::mem::take(&mut self.carry_words);
-        let res = self
-            .pool_ref()
-            .append_with_flush(rw, part, carry, sink, None);
-        self.carry_words = carry;
-        res
-    }
-
-    /// Returns `(run_key_comparisons, run_closes, straight_pushes)` diagnostic counters.
-    #[must_use]
-    const fn run_counters(&self) -> (u64, u64, u64) {
-        (
-            self.run_key_comparisons,
-            self.run_closes,
-            self.straight_pushes,
-        )
-    }
-}
-
-/// A 64-byte record: seven key words plus a count.
-///
-/// # Panics
-///
-/// Panics if the fixed seven-key-word descriptor is rejected.
-fn wide64_desc() -> RecordDesc {
-    RecordDesc::try_new(7, 7, &[SlotKind::Count], Some(0), false).expect("64B")
-}
-
-/// Phase storage stays row-derived and capped instead of growing with
-/// fanout: 100M 64-byte rows over 16 workers plan 32 MiB at 11 bits under a
-/// 1 GiB grant (cut by grant share, not the 32 MiB storage cap), a 16 MiB
-/// grant caps storage at its 8 MiB share, and small inputs keep row-sized
-/// storage even under an unlimited grant.
-///
-/// # Panics
-///
-/// Panics if fixture setup fails or an assertion does not hold.
-#[test]
-fn plan_phase_storage_is_row_derived_and_grant_capped() {
-    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
-    assert_eq!(desc.bytes(), 64);
-    let wide =
-        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 30, facts).expect("wide");
-    assert_eq!(
-        (wide.common_pbits, wide.worker_storage_bytes),
-        (11, 32 << 20)
-    );
-    let mut storage = vec![0_u64; wide.worker_storage_bytes / 8];
-    let geo = T1::try_open(&mut storage, &desc, wide.t1_plan)
-        .expect("open")
-        .geometry();
-    assert_eq!(geo.parts, 1 << 11);
-    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
-
-    let tight =
-        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 24, facts).expect("tight");
-    assert_eq!(tight.worker_storage_bytes, 8 << 20);
-
-    let small = T1Plan::plan_phase(&desc, 10_000, 2_500, 16, 1 << 30, facts).expect("small");
-    assert_eq!(small.common_pbits, PARTITION_WIDE_MIN_BITS);
-    assert!(small.worker_storage_bytes < 1 << 20, "{small:?}");
-
-    let narrow = RecordDesc::try_new(4, 4, &[SlotKind::Count], Some(0), false).expect("40B");
-    let fits = T1Plan::plan_phase(&narrow, 8_192, 2_048, 4, usize::MAX, facts).expect("fits");
-    assert_eq!(fits.common_pbits, PARTITION_DEFAULT_BITS);
-    assert!(fits.worker_storage_bytes < 1 << 20, "{fits:?}");
-}
-
-/// A non-page-aligned 66 KiB per-worker grant plans 32 KiB of storage (its
-/// 33 KiB half aligned down to whole pages) with multi-record blocks at the
-/// common bits, and eight simultaneous leases charge the same bytes from a
-/// cold depot and from one holding an oversized warm buffer, all within
-/// `8 x 33 KiB`.
-///
-/// # Panics
-///
-/// Panics if planning or a lease fails, or an assertion does not hold.
-#[test]
-fn plan_phase_page_aligns_half_grant_for_warm_and_cold_leases() {
-    use crate::resources::memory::{PooledInitializedU64, RegionDepot};
-    let region = Arc::new(RegionDepot::with_max_bytes(4 << 20));
-    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
-    let (grant, workers) = (66 << 10, 8_usize);
-    let phase = T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, grant, facts).expect("plan");
-    assert_eq!(phase.worker_storage_bytes, 32 << 10);
-    let geo =
-        compute_t1_geometry(phase.worker_storage_bytes, &desc, &phase.t1_plan).expect("geometry");
-    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
-    let words = phase.worker_storage_bytes / 8;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(workers * grant));
-    let open_all = || {
-        let leases: Vec<_> = (0..workers)
-            .map(|w| {
-                PooledInitializedU64::try_take(
-                    Arc::clone(&region),
-                    words,
-                    format!("t1[{w}]"),
-                    &pool,
-                )
-            })
-            .collect::<DataFusionResult<_>>()
-            .expect("every planned lease is admitted");
-        let reserved = pool.reserved();
-        drop(leases);
-        reserved
-    };
-    let cold = open_all();
-    region.put_initialized_u64_vec(vec![7_u64; 2 * words + 512]);
-    let warm = open_all();
-    assert_eq!(warm, cold, "oversized warm buffer changes no admission");
-    assert!(cold <= workers * (33 << 10), "{cold}");
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// A small worker opening keeps the most partition bits whose chain blocks
-/// still hold [`T1_MIN_BLOCK_RECS`] records: each halving of a 512 KiB
-/// opening drops one bit, one more bit would leave one-record blocks, a
-/// 1.5 MiB opening holds 10 bits, and a 4 MiB opening keeps all 11 planned
-/// bits.
-///
-/// # Panics
-///
-/// Panics if planning fails or an assertion does not hold.
-#[test]
-fn fit_open_bytes_drops_bits_only_to_avoid_one_record_blocks() {
-    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
-    let phase =
-        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 30, facts).expect("plan");
-    for (open, bits) in [
-        (32 << 10, 5),
-        (128 << 10, 7),
-        (512 << 10, 9),
-        (1536 << 10, 10),
-        (4 << 20, 11),
-    ] {
-        let mut fitted = phase;
-        fitted.fit_open_bytes(&desc, open);
-        assert_eq!(fitted.common_pbits, bits, "{open}");
-        let geo = compute_t1_geometry(open, &desc, &fitted.t1_plan).expect("geometry");
-        assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{open}: {geo:?}");
-        if bits < phase.common_pbits {
-            let mut wider = fitted.t1_plan;
-            wider.pinned_partition_bits = Some(bits + 1);
-            let geo = compute_t1_geometry(open, &desc, &wider).map(|g| g.block_recs);
-            assert!(!matches!(geo, Ok(r) if r >= T1_MIN_BLOCK_RECS), "{open}");
-        }
-    }
-}
-
-/// A 512-byte record whose 32 KiB opening still gives one-record blocks at
-/// [`PARTITION_MIN_BITS`] raises the fitted opening within worker storage
-/// until blocks hold [`T1_MIN_BLOCK_RECS`] records, and a phase whose worker
-/// storage admits no such opening refuses every admission candidate.
-///
-/// # Panics
-///
-/// Panics if planning fails or an assertion does not hold.
-#[test]
-fn fit_open_bytes_raises_wide_record_floor_or_refuses_admission() {
-    let (desc, facts) = (
-        RecordDesc::try_new(63, 63, &[SlotKind::Count], Some(0), false).expect("512B"),
-        MachineFacts::reference(),
-    );
-    assert_eq!(desc.bytes(), 512);
-    let mut phase = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 1 << 30, facts).expect("plan");
-    phase.fit_open_bytes(&desc, 32 << 10);
-    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
-    assert!(phase.min_open_bytes > 32 << 10, "{phase:?}");
-    let open = phase.admit_open_bytes(&desc, 32 << 10).expect("admitted");
-    let geo = compute_t1_geometry(open, &desc, &phase.t1_plan).expect("geometry");
-    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
-
-    let mut tight = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 64 << 10, facts).expect("plan");
-    tight.fit_open_bytes(&desc, 32 << 10);
-    assert_eq!(tight.admit_open_bytes(&desc, 32 << 10), None, "{tight:?}");
-}
-
-/// A 504-byte record at [`PARTITION_MIN_BITS`] under a 64 KiB storage
-/// ceiling gives one-record blocks at 32 and 64 KiB but two-record blocks
-/// just below the 64-slot table step: the fitted floor is the smallest
-/// multi-record opening, admission opens the largest, and a worker opened
-/// there drains with every reservation released.
-///
-/// # Panics
-///
-/// Panics if fixture setup fails or an assertion does not hold.
-#[test]
-fn fit_open_bytes_finds_multi_record_opening_below_table_step() {
-    let (desc, facts) = (
-        RecordDesc::try_new(62, 62, &[SlotKind::Count], Some(0), false).expect("504B"),
-        MachineFacts::reference(),
-    );
-    assert_eq!(desc.bytes(), 504);
-    let mut phase = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 128 << 10, facts).expect("plan");
-    assert_eq!(phase.worker_storage_bytes, 64 << 10);
-    phase.fit_open_bytes(&desc, 32 << 10);
-    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
-    let recs = |bytes: usize| {
-        compute_t1_geometry(bytes, &desc, &phase.t1_plan).map_or(0, |geo| geo.block_recs)
-    };
-    assert_eq!((recs(32 << 10), recs(60 << 10), recs(64 << 10)), (1, 2, 1));
-    let fitting: Vec<usize> = ((32 << 10)..=(64 << 10))
-        .step_by(8)
-        .filter(|&bytes| recs(bytes) >= T1_MIN_BLOCK_RECS)
-        .collect();
-    assert_eq!(Some(&phase.min_open_bytes), fitting.first(), "{phase:?}");
-    let open = phase.admit_open_bytes(&desc, 64 << 10).expect("admitted");
-    assert_eq!(Some(&open), fitting.last());
-    assert_eq!(
-        phase.admit_open_bytes(&desc, 32 << 10),
-        fitting.first().copied()
-    );
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-    let mut storage = vec![0_u64; open / 8];
-    let mut t1 = T1::try_open(&mut storage, &desc, phase.t1_plan).expect("open");
-    assert!(t1.geometry().block_recs >= T1_MIN_BLOCK_RECS);
-    let res = TrackedReservation::new("wide504", &pool);
-    let mut store = BlockStore::new(1 << phase.common_pbits, desc.words(), res).expect("store");
-    let mut rec = [0_u64; 63];
-    rec[62] = 1;
-    for k in 0..2_000_u64 {
-        rec[0] = k;
-        t1.push(&rec, &mut store).expect("push");
-    }
-    t1.finish(&mut store).expect("finish");
-    drop(store);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// A 6,144-byte record at [`PARTITION_MIN_BITS`] under a 728 KiB storage
-/// ceiling gives two-record blocks at 640 KiB but one-record blocks at the
-/// same table capacity once the pool crosses the eight-blocks-per-partition
-/// threshold: the fitted floor and the admitted opening are the smallest
-/// and largest multi-record openings, and a worker opened there drains with
-/// every reservation released.
-///
-/// # Panics
-///
-/// Panics if fixture setup fails or an assertion does not hold.
-#[test]
-fn fit_open_bytes_splits_runs_at_block_halving_threshold() {
-    let (desc, facts) = (
-        RecordDesc::try_new(767, 767, &[SlotKind::Count], Some(0), false).expect("6144B"),
-        MachineFacts::reference(),
-    );
-    assert_eq!(desc.bytes(), 6_144);
-    let mut phase =
-        T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 1_456 << 10, facts).expect("plan");
-    assert_eq!(phase.worker_storage_bytes, 728 << 10);
-    phase.fit_open_bytes(&desc, 32 << 10);
-    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
-    let recs = |bytes: usize| {
-        compute_t1_geometry(bytes, &desc, &phase.t1_plan).map_or(0, |geo| geo.block_recs)
-    };
-    assert_eq!(
-        (recs(32 << 10), recs(640 << 10), recs(728 << 10)),
-        (1, 2, 1)
-    );
-    let fitting: Vec<usize> = ((32 << 10)..=(728 << 10))
-        .step_by(8)
-        .filter(|&bytes| recs(bytes) >= T1_MIN_BLOCK_RECS)
-        .collect();
-    assert_eq!(
-        (fitting.first(), fitting.last()),
-        (Some(&596_392), Some(&727_456))
-    );
-    assert_eq!(phase.min_open_bytes, 596_392, "{phase:?}");
-    let open = phase.admit_open_bytes(&desc, 728 << 10).expect("admitted");
-    assert_eq!(open, 727_456);
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-    let mut storage = vec![0_u64; open / 8];
-    let mut t1 = T1::try_open(&mut storage, &desc, phase.t1_plan).expect("open");
-    assert!(t1.geometry().block_recs >= T1_MIN_BLOCK_RECS);
-    let res = TrackedReservation::new("wide6144", &pool);
-    let mut store = BlockStore::new(1 << phase.common_pbits, desc.words(), res).expect("store");
-    let mut rec = vec![0_u64; desc.words()];
-    rec[767] = 1;
-    for k in 0..2_000_u64 {
-        rec[0] = k;
-        t1.push(&rec, &mut store).expect("push");
-    }
-    t1.finish(&mut store).expect("finish");
-    drop(store);
-    assert_eq!(pool.reserved(), 0);
-}
-
 /// Workers opened at a small fitted size from one phase plan route every key
 /// to the partition its route hash names, and their drains reach per-worker
 /// block stores exactly once with every reservation released.
@@ -2139,7 +1656,7 @@ fn fit_open_bytes_splits_runs_at_block_halving_threshold() {
 /// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn fitted_phase_workers_route_identically_and_drain_exactly_once() {
-    let desc = wide64_desc();
+    let desc = super::plan_tests::wide64_desc();
     let facts = MachineFacts::reference();
     let mut phase =
         T1Plan::plan_phase(&desc, 6_000_000, 1_500_000, 4, 1 << 28, facts).expect("plan");
@@ -2240,58 +1757,40 @@ fn every_record_width_flushes_exactly_once_into_block_store() {
 /// Propagates a setup, append, or finish failure.
 #[test]
 fn bypass_writers_cancel_before_spare_block_rollover() -> DataFusionResult<()> {
-    /// Appends `rec` through the 4-word bypass writer (`compact`) or a
-    /// [`T1Writer`], polling `cancel`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the append's error, or an internal error when `T1` is not
-    /// 4-word bypass eligible.
-    fn append(
-        t1: &mut T1<'_>,
-        compact: bool,
-        rec: [u64; 4],
-        sink: &mut VecSink,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<()> {
-        if !compact {
-            return t1.writer(cancel).push_fixed(rec, sink);
-        }
-        let Ok(mut writer) = t1.open_bypass_4w_or_general() else {
-            return Err(DataFusionError::Internal("not 4-word bypass".to_owned()));
-        };
-        writer.append(rec, sink, cancel)
-    }
-
     let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)?;
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    for compact in [false, true] {
+    for fixed in [false, true] {
         let mut storage = vec![0_u64; (64 << 10) / 8];
         let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts())?;
         let geo = t1.geometry();
         let mut recs: Vec<[u64; 4]> = (0_u64..)
             .map(|i| [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i])
-            .filter(|r| {
-                super::super::t1_batch::hash_fp2(r[0], r[1]).partition(u32::from(geo.pbits)) == 0
-            })
+            .filter(|r| KeyHash::of(&[r[0], r[1]]).partition(u32::from(geo.pbits)) == 0)
             .take(geo.block_recs + 1)
             .collect();
         let mut sink = VecSink::new(4);
-        for &rec in &recs[..geo.block_recs] {
-            append(&mut t1, compact, rec, &mut sink, None)?;
-        }
+        let live = CancellationToken::new();
+        let reg = T1CancelRegistration::new(live.clone());
         let rollover = recs[geo.block_recs];
-        let (taken, buffered) = (t1.next_block, t1.buffered);
-        let refused = append(&mut t1, compact, rollover, &mut sink, Some(&cancelled));
+        let refused = {
+            let mut w = t1.writer(Some(reg.flag()));
+            for &rec in &recs[..geo.block_recs] {
+                push_4(&mut w, rec, fixed, &mut sink)?;
+            }
+            live.cancel();
+            push_4(&mut w, rollover, fixed, &mut sink)
+        };
         assert!(
-            refused.is_err() && (taken as usize) < geo.nblocks,
-            "compact={compact}"
+            matches!(refused, Err(DataFusionError::Execution(_)))
+                && (t1.next_block as usize) < geo.nblocks,
+            "fixed={fixed}"
         );
-        let after = (t1.next_block, t1.buffered, t1.flushes());
-        assert_eq!(after, (taken, buffered, 0), "compact={compact}");
-        append(&mut t1, compact, rollover, &mut sink, None)?;
-        assert_eq!(t1.next_block, taken + 1, "compact={compact}");
+        let (taken, buffered) = (t1.next_block, t1.buffered);
+        assert_eq!(
+            (taken, buffered, t1.flushes()),
+            (1, geo.block_recs as u64, 0)
+        );
+        push_4(&mut t1.writer(None), rollover, fixed, &mut sink)?;
+        assert_eq!(t1.next_block, taken + 1, "fixed={fixed}");
         t1.finish(&mut sink)?;
         let mut emitted: Vec<[u64; 4]> = sink
             .parts
@@ -2302,44 +1801,8 @@ fn bypass_writers_cancel_before_spare_block_rollover() -> DataFusionResult<()> {
             .collect();
         emitted.sort_unstable();
         recs.sort_unstable();
-        assert_eq!(emitted, recs, "compact={compact}");
+        assert_eq!(emitted, recs, "fixed={fixed}");
     }
-    Ok(())
-}
-
-/// Phase fanout follows group cardinality capped at rows on a host with a
-/// 128 KiB partition slice and 32 workers: 100M rows of 25M high-cardinality
-/// 56-byte groups keep the 11-bit ceiling, a 65,536-group key domain over
-/// 15M rows plans only the wide-worker floor instead of 11 bits, unknown
-/// groups fall back to rows, and groups beyond the rows never widen fanout.
-///
-/// # Errors
-///
-/// Propagates a planning or descriptor failure.
-///
-/// # Panics
-///
-/// Panics if an assertion does not hold.
-#[test]
-fn plan_phase_partitions_by_groups_capped_at_rows() -> DataFusionResult<()> {
-    let facts = MachineFacts::with_l2(Some(512 << 10));
-    assert_eq!(facts.partition_slice_bytes, 128 << 10);
-    let bits = |desc: &RecordDesc, rows: u64, groups: u64| {
-        T1Plan::plan_phase(desc, rows, groups, 32, 1 << 30, facts).map(|p| p.common_pbits)
-    };
-    let wide = RecordDesc::try_new(6, 6, &[SlotKind::Count], Some(0), false)?;
-    assert_eq!(bits(&wide, 100_000_000, 25_000_000)?, PARTITION_MAX_BITS);
-
-    let narrow = count_desc();
-    assert_eq!(bits(&narrow, 15_000_000, 15_000_000)?, PARTITION_MAX_BITS);
-    assert_eq!(bits(&narrow, 15_000_000, 0)?, PARTITION_MAX_BITS);
-    assert_eq!(bits(&narrow, 15_000_000, 65_536)?, PARTITION_WIDE_MIN_BITS);
-    assert_eq!(
-        bits(&narrow, 1_000_000, 1 << 40)?,
-        bits(&narrow, 1_000_000, 1_000_000)?
-    );
-    let unknown = T1Plan::plan_phase(&narrow, 0, 65_536, 32, 1 << 30, facts)?;
-    assert_eq!(unknown.t1_plan.partition_bits, None);
     Ok(())
 }
 
@@ -2459,13 +1922,22 @@ fn push_fixed_routes_every_route_width_exactly() -> DataFusionResult<()> {
                 for rec in &recs[64..] {
                     push(rec, &mut sink)?;
                 }
+                drop(w);
                 assert!(t1.flushes() > 0, "W={W} exhausts the pool");
                 t1.flush_and_drain(&mut sink)?;
-                for (&part, blocks) in &sink.parts {
-                    for rec in blocks.concat().as_chunks::<W>().0 {
-                        assert_eq!(KeyHash::of(&rec[..route]).partition(pbits), part);
-                    }
+                let mut expected: BTreeMap<u32, Vec<[u64; W]>> = BTreeMap::new();
+                for &rec in &recs {
+                    expected
+                        .entry(KeyHash::of(&rec[..route]).partition(pbits))
+                        .or_default()
+                        .push(rec);
                 }
+                let got: BTreeMap<u32, Vec<[u64; W]>> = sink
+                    .parts
+                    .iter()
+                    .map(|(&p, blocks)| (p, blocks.concat().as_chunks::<W>().0.to_vec()))
+                    .collect();
+                assert_eq!(got, expected, "W={W} route={route} fixed={fixed}");
                 assert_eq!(sink.total_records, recs.len());
                 Ok(sink.parts)
             };

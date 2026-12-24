@@ -3,7 +3,6 @@
 // ============================================================================
 
 use datafusion::common::stats::Precision;
-use datafusion::execution::memory_pool::MemoryLimit;
 use vortex::array::arrays::{DictArray, Extension};
 use vortex::mask::Mask;
 
@@ -175,11 +174,26 @@ struct EnginePass2Layout {
     scalar_is_bytes: bool,
 }
 
+/// Test-only counter of [`EnginePass2Layout::try_from_spec`] invocations used
+/// to verify single-construction per two-pass execution.
+#[cfg(test)]
+static ENGINE_PASS2_LAYOUT_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns cumulative [`EnginePass2Layout::try_from_spec`] calls in this
+/// process (test-only).
+#[cfg(test)]
+fn engine_pass2_layout_builds() -> usize {
+    ENGINE_PASS2_LAYOUT_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl EnginePass2Layout {
     /// Builds [`EnginePass2Layout`] if `spec` fits cleanly into the engine
     /// Pass-2 representation, or returns `None` so [`CompositeGroupTable`]
     /// handles exotic shapes.
     fn try_from_spec(spec: &FusedTwoPassTopKSpec) -> DataFusionResult<Option<Self>> {
+        #[cfg(test)]
+        ENGINE_PASS2_LAYOUT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let num_cols = spec.group_scan_cols.len();
         if num_cols == 0
             || num_cols > MAX_ENGINE_PASS2_GROUP_COLS
@@ -362,14 +376,6 @@ impl EnginePass2Layout {
     }
 }
 
-/// Returns `true` when `spec` qualifies for the engine Pass-2 pipeline (`T1` +
-/// [`BlockStore`] + parallel [`OwnerFold`]).
-#[inline]
-#[must_use]
-fn supports_engine_pass2(spec: &FusedTwoPassTopKSpec) -> bool {
-    matches!(EnginePass2Layout::try_from_spec(spec), Ok(Some(_)))
-}
-
 /// Returns `(total_file_bytes, est_rows, has_row_stats)` from `file_scan_config`.
 fn engine_scan_size_stats(file_scan_config: &FileScanConfig) -> (u64, u64, bool) {
     let mut total_bytes = 0_u64;
@@ -408,10 +414,7 @@ fn plan_engine_pass2_t1_budget(
 ) -> DataFusionResult<T1PhasePlan> {
     let (admitted_keys, eliminated_rows) = admission_stats;
     let workers = worker_count.max(1);
-    let per_worker_grant = match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / workers,
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    };
+    let per_worker_grant = T1Plan::per_worker_grant(pool, workers);
     let (total_file_bytes, mut total_rows, has_row_stats) =
         engine_scan_size_stats(&spec.file_scan_config);
     if !has_row_stats {
@@ -544,7 +547,6 @@ impl DecodedStrCol {
 /// releases, and the pool never reports bytes free that are still resident.
 struct EnginePass2WorkerState<'a> {
     cfg: &'a EnginePass2ScanShared,
-    vortex_session: vortex::session::VortexSession,
     vx_ctx: ExecutionCtx,
     scratch: ScalarTileScratch,
     admitted_rows: Vec<u32>,
@@ -605,7 +607,6 @@ impl<'a> EnginePass2WorkerState<'a> {
             .collect();
         Ok(Self {
             cfg,
-            vortex_session: cfg.spec.vortex_source.vortex_session().clone(),
             vx_ctx: cfg
                 .spec
                 .vortex_source
@@ -1074,7 +1075,6 @@ fn decode_engine_vortex_str_col(
             FingerprintKeys::process(),
             &w.cfg.pool,
             lane_tok,
-            &w.vortex_session,
             &mut w.vx_ctx,
         )? {
             let binding = lane.binding().clone();
@@ -1639,7 +1639,7 @@ fn consume_engine_pass2_arrow_batch(
 }
 
 /// Drains the window `scan` was just advanced onto in Engine Pass 2 into
-/// `t1` -> `block_store`, returning the batch and scanned segment counts.
+/// `t1` -> `block_store`, returning the scanned segment count.
 ///
 /// # Errors
 ///
@@ -1652,15 +1652,13 @@ async fn process_engine_pass2_morsel(
     worker: &mut EnginePass2WorkerState<'_>,
     t1: &mut T1<'_>,
     block_store: &mut BlockStore,
-) -> DataFusionResult<(usize, usize)> {
-    let mut morsel_batches = 0usize;
+) -> DataFusionResult<usize> {
     let mut segments_scanned = 0usize;
     let mut spans = Vec::new();
     while let Some(batch) = scan.next_batch(cancel).await? {
         if cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        morsel_batches = morsel_batches.saturating_add(1);
         segments_scanned = segments_scanned.saturating_add(1);
         match batch {
             VortexScanBatch::Arrow(rb) => {
@@ -1697,7 +1695,7 @@ async fn process_engine_pass2_morsel(
             }
         }
     }
-    Ok((morsel_batches, segments_scanned))
+    Ok(segments_scanned)
 }
 
 /// Runs one Engine Pass-2 scan worker starting from `seed` and draining `scheduler`,
@@ -1781,7 +1779,7 @@ async fn run_engine_pass2_scan_worker(
         let morsel_units = morsel.units;
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         scan.advance(morsel, &cancel).await?;
-        let (morsel_batches, segs) = process_engine_pass2_morsel(
+        let segs = process_engine_pass2_morsel(
             &mut scan,
             scalar_scan_col,
             &cancel,
@@ -1791,7 +1789,7 @@ async fn run_engine_pass2_scan_worker(
         )
         .await?;
         w_segments_scanned = w_segments_scanned.saturating_add(segs);
-        if morsel_batches == 0 {
+        if segs == 0 {
             scheduler.record_skipped_for_worker(worker_idx, morsel_units);
         }
         next_morsel = scheduler.next_for_worker(worker_idx);
@@ -2134,13 +2132,23 @@ fn run_engine_pass2_merge_worker(
 /// Arguments bundled for [`execute_engine_pass2`] (`T1` + [`BlockStore`] +
 /// [`OwnerFold`] Pass-2 execution).
 struct EnginePass2Args {
+    /// Immutable two-pass physical operator specification.
     spec: Arc<FusedTwoPassTopKSpec>,
+    /// Pre-validated engine Pass-2 record layout constructed once at dispatch.
+    layout: Arc<EnginePass2Layout>,
+    /// Backing object store hosting the scanned Vortex files.
     object_store: Arc<dyn ObjectStore>,
+    /// Query-scoped DataFusion memory pool governing all Pass-2 allocations.
     pool: Arc<dyn MemoryPool>,
+    /// Compact Pass-1 admitted key set filtering Pass-2 scan rows.
     admission: Arc<CompactAdmitSet>,
+    /// Optional opt-in work-diagnostic counters for Pass-2 execution.
     diag_metrics: Option<TwoPassDiagCounters>,
+    /// Shared substrate scan and fallback metric handles.
     substrate: TwoPassSubstrateMetrics,
+    /// Optional attempt cancellation token propagated across workers and merge.
     attempt_cancel: Option<CancellationToken>,
+    /// Target worker/merge partition parallelism for Pass-2 execution.
     target_partitions: usize,
 }
 
@@ -2157,6 +2165,7 @@ async fn execute_engine_pass2(
 ) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     let EnginePass2Args {
         spec,
+        layout,
         object_store,
         pool,
         admission,
@@ -2165,10 +2174,6 @@ async fn execute_engine_pass2(
         attempt_cancel,
         target_partitions,
     } = args;
-    let layout =
-        Arc::new(EnginePass2Layout::try_from_spec(&spec)?.ok_or_else(|| {
-            DataFusionError::Internal("spec ineligible for engine pass2".to_owned())
-        })?);
     let admitted_key_count = admission.admitted_key_count();
     let eliminated_rows = admission.eliminated_rows();
     let scan_shared = Arc::new(EnginePass2ScanShared {

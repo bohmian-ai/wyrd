@@ -210,7 +210,6 @@ async fn run_arrow_fallback_once(
     ]));
     let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
     let cancel = CancellationToken::new();
-    let session = ctx.session().clone();
     let res = (|| async {
         let mut worker = EngineIngestWorker::try_new(
             Arc::clone(&layout),
@@ -221,7 +220,7 @@ async fn run_arrow_fallback_once(
             &pool,
             cancel.clone(),
         )?;
-        worker.consume_vortex_chunk(struct_arr, &session, ctx)?;
+        worker.consume_vortex_chunk(struct_arr, ctx)?;
         let span_count = worker.generic_decode_spans;
         let wres = worker.finish()?;
         let (out, out_res) =
@@ -435,13 +434,16 @@ async fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with
         },
         reservation: None,
     }));
-    let arr1 = varbin_array_from_retained_flat_dict(dict1, DType::Utf8(Nullability::NonNullable));
+    let arr1 = super::FullDictValues::from_array(varbin_array_from_retained_flat_dict(
+        dict1,
+        DType::Utf8(Nullability::NonNullable),
+    ));
     worker
         .ingest_full_dict_domain_values(&arr1, 400, false, &mut ctx)
         .await
         .expect("ingest slice1 full dict");
     worker
-        .consume_vortex_chunk(build_q05_unreferenced_slice(), &vx_session, &mut ctx)
+        .consume_vortex_chunk(build_q05_unreferenced_slice(), &mut ctx)
         .expect("consume slice2");
     worker
         .ingest_full_dict_domain_values(&arr1, 400, false, &mut ctx)
@@ -526,6 +528,7 @@ fn flat_layout_strategy(session: &VortexSession) -> Arc<dyn vortex::layout::Layo
             max_ndv_ratio: Some(0.0),
             max_rows: Some(0),
             sort_values: false,
+            ..Default::default()
         })
         .build()
 }
@@ -555,6 +558,7 @@ fn dict_layout_strategy(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(max_rows),
             sort_values,
+            ..Default::default()
         })
         .build()
 }
@@ -753,35 +757,39 @@ async fn assert_section_b_range_denials(
     drop(batches_r);
     assert_eq!(pool_range.reserved(), 0);
 
-    let layout_r = Arc::new(
-        super::plan::DistinctEngineLayout::try_new(&orig_exec.spec().distinct_spec, None, false)
-            .expect("layout"),
-    );
     let mut pf_byte_range = PartitionedFile::from(meta0);
     pf_byte_range.range = Some(FileRange { start: 0, end: 128 });
-    let mut worker_range = super::ingest::EngineIngestWorker::try_new(
-        layout_r,
-        0,
-        16,
-        1024,
-        1,
-        &pool_range,
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .expect("worker");
-    let mut exec_ctx = session.create_execution_ctx();
-    let admission_byte_range = super::try_ingest_file_full_dict_domain(
-        &pf_byte_range,
-        schema.field(0),
-        store,
-        &mut worker_range,
-        &mut exec_ctx,
-        None,
-    )
-    .await
-    .expect("byte range check");
-    assert!(!admission_byte_range.is_admitted());
-    drop(worker_range);
+    assert!(matches!(
+        super::inspect_file_full_dict_slices(
+            &pf_byte_range,
+            schema.field(0).name(),
+            store,
+            session,
+            None,
+        )
+        .await
+        .expect("byte range inspect"),
+        super::InspectedWholeDictFile::Declined
+    ));
+    let mut byte_range_spec = (**orig_exec.spec()).clone();
+    byte_range_spec.file_scan_config.file_groups = vec![
+        datafusion::datasource::physical_plan::FileGroup::new(vec![pf_byte_range]),
+    ];
+    let probe_byte_range = ParallelScanProbe::with_overlap_barrier(1);
+    let byte_range_exec: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
+        FusedDistinctRidersExec::from_spec(byte_range_spec)
+            .with_scan_probe(Arc::clone(&probe_byte_range));
+    let batches_b = collect(byte_range_exec, ctx_range.task_ctx())
+        .await
+        .expect("execute byte-range fallback");
+    assert_eq!(
+        probe_byte_range
+            .full_dict_files_admitted
+            .load(AtomicOrdering::SeqCst),
+        0
+    );
+    assert_eq!(probe_byte_range.fallback_file_count(), 1);
+    drop(batches_b);
     assert_eq!(pool_range.reserved(), 0);
 }
 
@@ -829,11 +837,15 @@ async fn assert_section_b_nullable_struct_denial(
     .await
     .expect("open nullable struct file");
     let mut out_slices = Vec::new();
-    assert!(!super::collect_column_full_dict_slices(
-        opened_nullable.footer().layout(),
-        "phrase",
-        &mut out_slices
-    ));
+    assert!(
+        !super::collect_column_full_dict_slices(
+            opened_nullable.footer().layout(),
+            "phrase",
+            &mut out_slices,
+            None,
+        )
+        .expect("no reservation error")
+    );
     assert!(out_slices.is_empty());
 }
 
@@ -1017,87 +1029,70 @@ async fn write_section_b_unsorted_dict_file(
     PartitionedFile::from(store.head(&path).await.expect("head"))
 }
 
-/// Section B cache-refusal + tight-budget OOM test: attaches a 0-byte
-/// (refusal) [`crate::storage::DecodedOnPairCache`] to the `VortexSession`,
-/// runs `try_ingest_file_full_dict_domain` against a real `DictLayout`
-/// file (`all_values_referenced == true`, unsorted so `values` goes through
-/// the `DecodedOnPairCache` path rather than `FrontCodedDictSession`), and
-/// proves that a tight query memory pool refuses with
-/// `DataFusionError::ResourcesExhausted` BEFORE/DURING uncached decode and
-/// settles `pool.reserved() == 0`.
-/// Attempts one full-dictionary-domain ingest under `pool` against `zero_cache`.
-async fn try_section_b_cache_refusal_ingest(
-    pf: &datafusion::datasource::listing::PartitionedFile,
-    field: &arrow::datatypes::Field,
+/// Runs a production [`FusedDistinctRidersExec`] whole-dictionary scan under
+/// `pool` against `store`/`session` (with a zero-byte `DecodedOnPairCache`)
+/// and returns `(batches, probe)`.
+async fn run_section_b_cache_refusal_scan(
     store: &Arc<dyn object_store::ObjectStore>,
     session: &VortexSession,
-    layout_b: &Arc<super::plan::DistinctEngineLayout>,
+    schema: &arrow::datatypes::SchemaRef,
     pool: &Arc<dyn MemoryPool>,
-    cancel_b: &tokio_util::sync::CancellationToken,
-) -> datafusion::error::Result<(
-    super::ingest::EngineIngestWorker,
-    super::FullDictFileAdmission,
-)> {
-    let mut worker = super::ingest::EngineIngestWorker::try_new(
-        Arc::clone(layout_b),
-        0,
-        16,
-        1024,
+) -> datafusion::error::Result<(Vec<RecordBatch>, Arc<ParallelScanProbe>)> {
+    use crate::fused::planner::fuse_vortex_plans;
+    use datafusion::physical_plan::collect;
+
+    let ctx = make_vortex_listing_ctx(
+        Arc::clone(store),
+        session,
+        Arc::clone(schema),
+        "memory://sec_b_oom/",
+        "memory://sec_b_oom/sec_b_oom/",
         1,
-        pool,
-        cancel_b.clone(),
-    )?;
-    let mut exec_ctx = session.create_execution_ctx();
-    let admission =
-        super::try_ingest_file_full_dict_domain(pf, field, store, &mut worker, &mut exec_ctx, None)
-            .await?;
-    Ok((worker, admission))
+        Arc::clone(pool),
+    );
+    let plan = fuse_vortex_plans(
+        ctx.sql("SELECT COUNT(DISTINCT phrase) FROM t")
+            .await?
+            .create_physical_plan()
+            .await?,
+    );
+    let probe = ParallelScanProbe::with_overlap_barrier(1);
+    let exec: Arc<dyn datafusion::physical_plan::ExecutionPlan> = find_fused_distinct(&plan)
+        .expect("plan contains FusedDistinctRidersExec")
+        .with_scan_probe(Arc::clone(&probe));
+    let batches = collect(exec, ctx.task_ctx()).await?;
+    Ok((batches, probe))
 }
 
-/// Verifies generous-pool full-dict-domain ingest succeeds even under cache refusal.
+/// Verifies generous-pool full-dict-domain scan succeeds even under cache refusal.
 async fn assert_section_b_generous_cache_refusal(
-    pf: &datafusion::datasource::listing::PartitionedFile,
-    field: &Field,
     store: &Arc<dyn object_store::ObjectStore>,
     session: &VortexSession,
-    layout_b: Arc<super::plan::DistinctEngineLayout>,
-    cancel_b: tokio_util::sync::CancellationToken,
+    schema: &arrow::datatypes::SchemaRef,
 ) {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
     let generous_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let (gen_worker, admission) = try_section_b_cache_refusal_ingest(
-        pf,
-        field,
-        store,
-        session,
-        &layout_b,
-        &generous_pool,
-        &cancel_b,
-    )
-    .await
-    .expect("generous pool succeeds even under cache refusal");
-    assert!(admission.is_admitted());
-    let wres = gen_worker.finish().expect("finish worker");
-    let (out, out_res) = super::merge::execute_engine_merge(
-        layout_b,
-        vec![wres],
-        1,
-        Arc::clone(&generous_pool),
-        cancel_b,
-        None,
-    )
-    .await
-    .expect("finish");
-    let out_cnt = out
+    let (batches, probe) =
+        run_section_b_cache_refusal_scan(store, session, schema, &generous_pool)
+            .await
+            .expect("generous pool succeeds even under cache refusal");
+    assert_eq!(
+        probe.full_dict_files_admitted.load(AtomicOrdering::SeqCst),
+        1
+    );
+    assert_eq!(probe.fallback_file_count(), 0);
+    let out_cnt = batches[0]
         .column(0)
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("i64")
         .value(0);
-    drop((out, out_res));
+    drop(batches);
     assert_eq!((out_cnt, generous_pool.reserved()), (2_000, 0));
 }
 
-/// Proves full-dict-domain ingest settles `pool.reserved() == 0` under cache refusal OOM.
+/// Proves full-dict-domain scan settles `pool.reserved() == 0` under cache refusal OOM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero() {
     use datafusion::error::DataFusionError;
@@ -1115,34 +1110,13 @@ async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero(
         DataType::Utf8,
         true,
     )]));
-    let pf = write_section_b_unsorted_dict_file(&store, &session, &schema).await;
-    let spec = FusedDistinctSpec {
-        group_cols: Vec::new(),
-        distincts: vec![DistinctColSpec {
-            col_idx: 0,
-            data_type: DataType::Utf8,
-            val_kind: DistinctValKind::Bytes,
-        }],
-        riders: Vec::new(),
-        output_mode: AggregateOutputMode::Single,
-    };
-    let layout_b =
-        Arc::new(super::plan::DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
-    let cancel_b = tokio_util::sync::CancellationToken::new();
+    let _pf = write_section_b_unsorted_dict_file(&store, &session, &schema).await;
     let stats_before_oom = zero_cache.stats();
     let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
-    let err = try_section_b_cache_refusal_ingest(
-        &pf,
-        schema.field(0),
-        &store,
-        &session,
-        &layout_b,
-        &tight_pool,
-        &cancel_b,
-    )
-    .await
-    .err()
-    .expect("cache refusal + tight query pool must fail with ResourcesExhausted");
+    let err = run_section_b_cache_refusal_scan(&store, &session, &schema, &tight_pool)
+        .await
+        .err()
+        .expect("cache refusal + tight query pool must fail with ResourcesExhausted");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     let stats_after_oom = zero_cache.stats();
     assert_eq!(
@@ -1151,15 +1125,7 @@ async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero(
     );
     assert_eq!(stats_after_oom.decoded_hits, stats_before_oom.decoded_hits);
     assert_eq!(tight_pool.reserved(), 0);
-    assert_section_b_generous_cache_refusal(
-        &pf,
-        schema.field(0),
-        &store,
-        &session,
-        layout_b,
-        cancel_b,
-    )
-    .await;
+    assert_section_b_generous_cache_refusal(&store, &session, &schema).await;
 }
 
 /// Writes a sorted `DictLayout` file with `dict_len` unique strings over

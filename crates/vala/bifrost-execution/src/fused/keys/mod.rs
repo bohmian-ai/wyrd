@@ -894,29 +894,6 @@ impl GroupKeyTable {
         }
     }
 
-    /// Emits only the group keys at `selected_indices` (in the order given) as
-    /// one Arrow [`ArrayRef`] matching `data_type`, avoiding materialization of
-    /// non-winning groups (e.g. under a pushed count Top-K bound).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Internal`] if a stored UTF-8 key is invalid
-    /// UTF-8, or [`DataFusionError::NotImplemented`] for an unsupported type.
-    #[cfg(test)]
-    pub(crate) fn emit_arrow_column_selected(
-        &self,
-        data_type: &DataType,
-        selected_indices: &[usize],
-        registry: &DictRegistry,
-    ) -> DataFusionResult<ArrayRef> {
-        Self::emit_arrow_column_from_pairs(
-            data_type,
-            selected_indices
-                .iter()
-                .map(|&idx| (&self.keys[idx], &self.arena, registry)),
-        )
-    }
-
     /// Resolves a variable-width group key into `Option<&[u8]>` (`None` for
     /// SQL `NULL`), returning an internal error on key-variant mismatch.
     ///
@@ -1431,9 +1408,13 @@ mod tests {
         assert_eq!(dst.hashes(), src.hashes());
 
         // Selected emission materializes ONLY requested indices in exact order.
-        let selected = dst
-            .emit_arrow_column_selected(&DataType::Utf8, &[2, 0], &dst_reg)
-            .expect("emit selected");
+        let selected = GroupKeyTable::emit_arrow_column_from_pairs(
+            &DataType::Utf8,
+            [2, 0]
+                .into_iter()
+                .map(|idx| (&dst.keys()[idx], dst.arena(), &dst_reg)),
+        )
+        .expect("emit selected");
         let arr = selected
             .as_any()
             .downcast_ref::<StringArray>()

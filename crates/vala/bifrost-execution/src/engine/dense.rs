@@ -1,15 +1,30 @@
 //! Observed-only dense round-1 direct index and multi-depth replay suppression.
 
+use std::ops::ControlFlow;
+
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
 use super::distinct::{copy_accumulator_key_words, extract_pair_tag_and_flag};
+use super::owner::PartitionInput;
+use super::probe::hash_fixed;
 use super::region::{DENSE_HDR_BYTES, OwnerPlan, dense_idx_bytes, dense_slot_byte_offset};
 use super::t1::T1;
+use super::topk::{CANCEL_POLL_INTERVAL, CancelFlag};
 use super::{
     FoldDesc, MINCODE_NONE, SlotKind, fold_slot_between, record_null_seen, record_valid,
     set_record_null_seen, set_record_valid,
 };
-use crate::storage::dictionary::key::MAX_ROUTE_BITS;
+use crate::storage::dictionary::key::{KeyHash, MAX_ROUTE_BITS};
+
+/// Lookahead ring depth (in input records) for dense-identity probing.
+pub(crate) const DENSE_IDENT_RING_LEN: usize = 16;
+
+/// Stack-resident full-key hash ring (`128` bytes) used by [`DenseIdentProbe`].
+pub(crate) type DenseIdentRing = [KeyHash; DENSE_IDENT_RING_LEN];
+
+/// Bitmask for indexing into the power-of-two [`DENSE_IDENT_RING_LEN`] ring.
+const DENSE_IDENT_RING_MASK: usize = DENSE_IDENT_RING_LEN - 1;
 
 /// Maximum number of split depths tracked by dense replay suppression (`22`).
 pub(crate) const FILL_DEPTHS: usize =
@@ -102,23 +117,39 @@ impl DenseAreaMeta {
         if dense.is_empty() {
             return Ok(None);
         }
-        let distinct = plan.fold.distinct.as_ref().ok_or_else(|| {
+        Self::open_from_desc(dense, dp.lo, dp.span, dp.rider_entries, &plan.fold).map(Some)
+    }
+
+    /// Initializes header and packed `u32` slot index inside `dense` from an
+    /// explicit `(lo, span, rider_entries, fold)` contract (leaving trailing
+    /// accumulators untouched for observed-only initialization).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if `fold` lacks a distinct descriptor
+    /// or [`DataFusionError::ResourcesExhausted`] if dense byte offsets
+    /// overflow or exceed `dense.len()`.
+    pub(crate) fn open_from_desc(
+        dense: &mut [u64],
+        lo: i64,
+        span: u32,
+        rider_entries: usize,
+        fold: &FoldDesc,
+    ) -> DataFusionResult<Self> {
+        let distinct = fold.distinct.as_ref().ok_or_else(|| {
             DataFusionError::Plan("dense area requires distinct descriptor".to_owned())
         })?;
-        let acc_desc = &plan.fold.accumulator;
-        let pair_desc = &plan.fold.record;
+        let acc_desc = &fold.accumulator;
+        let pair_desc = &fold.record;
         let has_null_group =
             distinct.flags_word.is_some() && acc_desc.key_words > distinct.group_words;
-        let slot_span = dp
-            .span
-            .checked_add(u32::from(has_null_group))
-            .ok_or_else(|| {
-                DataFusionError::ResourcesExhausted("dense slot span overflow".to_owned())
-            })?;
-        let idx_bytes = dense_idx_bytes(slot_span, dp.rider_entries).ok_or_else(|| {
+        let slot_span = span.checked_add(u32::from(has_null_group)).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("dense slot span overflow".to_owned())
+        })?;
+        let idx_bytes = dense_idx_bytes(slot_span, rider_entries).ok_or_else(|| {
             DataFusionError::ResourcesExhausted("dense index byte overflow".to_owned())
         })?;
-        let slot_bytes = dense_slot_byte_offset(slot_span, dp.rider_entries).ok_or_else(|| {
+        let slot_bytes = dense_slot_byte_offset(slot_span, rider_entries).ok_or_else(|| {
             DataFusionError::ResourcesExhausted("dense slot offset underflow".to_owned())
         })?;
         let idx_words = idx_bytes / 8;
@@ -135,21 +166,21 @@ impl DenseAreaMeta {
         let identity_eligible = is_dense_identity_eligible(pair_desc, acc_desc, distinct);
 
         dense[DENSE_W_SHAPE] = pack_u32(
-            u32::try_from(dp.rider_entries).unwrap_or(0),
+            u32::try_from(rider_entries).unwrap_or(0),
             u32::from(identity_eligible),
         );
-        dense[DENSE_W_LO] = u64::from_ne_bytes(dp.lo.to_ne_bytes());
+        dense[DENSE_W_LO] = u64::from_ne_bytes(lo.to_ne_bytes());
 
-        Ok(Some(Self {
-            lo: dp.lo,
-            span: dp.span,
+        Ok(Self {
+            lo,
+            span,
             idx_words,
             slot_u32_base: slot_bytes / 4,
             identity_eligible,
             flags_word: distinct.flags_word,
             null_argument_bit: distinct.null_argument_bit,
             has_null_group,
-        }))
+        })
     }
 
     /// Resolves `pair` to its dense slot index (`0..self.span` for keys inside
@@ -351,4 +382,349 @@ impl DenseAreaMeta {
         }
         Ok(DenseOutcome::Ok)
     }
+}
+
+/// Parameters for one shared dense-identity sub-partition probe.
+pub(crate) struct DenseIdentSubRequest<'a> {
+    /// Distinct/rider fold descriptor (must pass [`is_dense_identity_eligible`]).
+    pub(crate) fold: &'a FoldDesc,
+    /// Root partition bit width.
+    pub(crate) pbits: u8,
+    /// Partition index within `0..(1 << pbits)`.
+    pub(crate) partition: u32,
+    /// Current subdivision depth (`0` for root).
+    pub(crate) depth: u8,
+    /// Same-depth reread flag (`0` initial, `1` reread).
+    pub(crate) reread: u8,
+    /// Current subdivision path bits below `pbits`.
+    pub(crate) sub: u64,
+    /// Power-of-two slot capacity of the 2-word identity table (`table.len() >= cap * 2`).
+    pub(crate) cap: usize,
+    /// Fill threshold triggering reread/split.
+    pub(crate) full_at: usize,
+    /// Query cancellation flag polled at bounded intervals.
+    pub(crate) cancel: &'a CancelFlag,
+}
+
+/// Result of probing one sub-partition through [`probe_dense_ident_sub`].
+pub(crate) struct DenseIdentSubResult {
+    /// Whether the identity table reached `full_at` and requires reread/split.
+    pub(crate) filled: bool,
+    /// Number of matching records inserted, folded, or skipped as quiet.
+    pub(crate) observed_n: usize,
+    /// Total probe loop steps executed.
+    pub(crate) probe_ops: usize,
+    /// Total input words visited from the partition source.
+    pub(crate) input_words: usize,
+    /// Actual active byte length of the 2-word identity slice (`table.len() * 8`).
+    pub(crate) active_ident_bytes: usize,
+    /// Whether every visited record stayed inside the dense domain.
+    pub(crate) outcome: DenseOutcome,
+}
+
+/// Outcome of probing a single dense-identity pair `[ri + 1, arg]` into
+/// [`DenseIdentProbe`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DenseProbeStep {
+    /// Pair was inserted into the identity table or folded into an existing slot.
+    InsertedOrFolded,
+    /// Identity table reached its fill threshold and requires reread/split.
+    TableFull,
+    /// Group key fell outside `[lo, lo + span)`, requiring full ordinary replay.
+    InvalidDomain,
+}
+
+/// Identity-mode Round-1 probe deduplicating 2-word `[ri + 1, arg]` identities
+/// in `table` and forwarding unsuppressed pairs to [`DenseAreaMeta`].
+struct DenseIdentProbe<'a> {
+    /// Active 2-word identity table backing slice (`cap * 2` words).
+    table: &'a mut [u64],
+    /// Persistent dense area holding the 216-byte header, slot index, and accumulators.
+    dense: &'a mut [u64],
+    /// Decoded metadata describing the dense domain, flags, and layout offsets.
+    dense_meta: &'a DenseAreaMeta,
+    /// Distinct and rider fold descriptor for newly opened and duplicate pairs.
+    fold: &'a FoldDesc,
+    /// Query cancellation flag polled at bounded intervals.
+    cancel: &'a CancelFlag,
+    /// Power-of-two slot capacity of the 2-word identity table.
+    cap: usize,
+    /// Fill threshold triggering reread or 8-way subdivision.
+    full_at: usize,
+    /// Total route bits consumed by root partition and current subdivision depth.
+    used_bits: u32,
+    /// Count of distinct non-null identities inserted into `table` so far.
+    table_len: usize,
+    /// Count of matching records inserted, folded, or skipped as quiet.
+    observed_n: usize,
+    /// Total linear probe loop steps executed.
+    ops: usize,
+    /// Cumulative unsuppressed record counter owned by the caller.
+    records: &'a mut u64,
+}
+
+impl DenseIdentProbe<'_> {
+    /// Probes one identity-eligible pair record into `self.table` and updates
+    /// the dense accumulator area when `unsuppressed` is true.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, out-of-bounds tag, or
+    /// float overflow.
+    fn probe_record(
+        &mut self,
+        rec: &[u64],
+        full_hash: KeyHash,
+        unsuppressed: bool,
+    ) -> DataFusionResult<DenseProbeStep> {
+        let Some(ri) = self.dense_meta.resolve_slot_index(rec) else {
+            DenseAreaMeta::set_bad(self.dense);
+            return Ok(DenseProbeStep::InvalidDomain);
+        };
+        let flagged = match (
+            self.dense_meta.flags_word,
+            self.dense_meta.null_argument_bit,
+        ) {
+            (Some(fw), Some(bit)) => ((rec[fw] >> bit) & 1) != 0,
+            _ => false,
+        };
+        if flagged {
+            self.observed_n += 1;
+            if unsuppressed {
+                *self.records += 1;
+                if self
+                    .dense_meta
+                    .note_pair(self.dense, rec, self.fold, false)?
+                    == DenseOutcome::InvalidDomain
+                {
+                    return Ok(DenseProbeStep::InvalidDomain);
+                }
+            }
+            return Ok(DenseProbeStep::InsertedOrFolded);
+        }
+        let id = (ri as u64) + 1;
+        let cap_bits = self.cap.trailing_zeros();
+        let mask = self.cap - 1;
+        let mut slot = full_hash.home(cap_bits, self.used_bits);
+        for step in 0..self.cap {
+            if step > 0 && step.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                self.cancel.check_hot(step)?;
+            }
+            self.ops = self.ops.saturating_add(1);
+            let off = slot * 2;
+            if self.table[off] == 0 {
+                if self.table_len >= self.full_at {
+                    return Ok(DenseProbeStep::TableFull);
+                }
+                self.table[off] = id;
+                self.table[off + 1] = rec[1];
+                self.table_len += 1;
+                self.observed_n += 1;
+                if unsuppressed {
+                    *self.records += 1;
+                    if self
+                        .dense_meta
+                        .note_pair(self.dense, rec, self.fold, true)?
+                        == DenseOutcome::InvalidDomain
+                    {
+                        return Ok(DenseProbeStep::InvalidDomain);
+                    }
+                }
+                return Ok(DenseProbeStep::InsertedOrFolded);
+            }
+            if self.table[off] == id && self.table[off + 1] == rec[1] {
+                self.observed_n += 1;
+                if unsuppressed {
+                    *self.records += 1;
+                    if self
+                        .dense_meta
+                        .note_pair(self.dense, rec, self.fold, false)?
+                        == DenseOutcome::InvalidDomain
+                    {
+                        return Ok(DenseProbeStep::InvalidDomain);
+                    }
+                }
+                return Ok(DenseProbeStep::InsertedOrFolded);
+            }
+            slot = (slot + 1) & mask;
+        }
+        Ok(DenseProbeStep::InsertedOrFolded)
+    }
+
+    /// Visits one block using a 16-entry full-key hash ring (128 B stack),
+    /// prefetching identity homes at 2-word stride, filtering subdivisions by
+    /// declared route prefix, and tracking physical stream indices for quiet
+    /// replay suppression.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, out-of-bounds tag, or
+    /// float overflow.
+    fn visit_block_spec<const KW: usize>(
+        &mut self,
+        req: &DenseIdentSubRequest<'_>,
+        block: &[u64],
+        processed: &mut usize,
+    ) -> DataFusionResult<(bool, bool)> {
+        let pair_rw = req.fold.record.words();
+        let pair_kw = req.fold.record.key_words;
+        let route_words = req.fold.record.route_words;
+        let pbits = u32::from(req.pbits);
+        let cap_bits = self.cap.trailing_zeros();
+        let nrecs = block.len() / pair_rw;
+        let quiet = DenseAreaMeta::quiet_records(self.dense, req.depth, req.reread);
+        let rec_at = |idx: usize| &block[idx * pair_rw..(idx + 1) * pair_rw];
+        let hash_at = |idx: usize| {
+            let r = rec_at(idx);
+            if KW == 0 {
+                KeyHash::of(&r[..pair_kw])
+            } else {
+                hash_fixed::<KW>(r)
+            }
+        };
+
+        let mut ring: DenseIdentRing = [KeyHash::word(0); DENSE_IDENT_RING_LEN];
+        for (i, slot) in ring.iter_mut().enumerate().take(nrecs) {
+            let h = hash_at(i);
+            *slot = h;
+            prefetch_slice_element(self.table, h.home(cap_bits, self.used_bits) * 2);
+        }
+
+        for i in 0..nrecs {
+            if (*processed).is_multiple_of(CANCEL_POLL_INTERVAL) {
+                self.cancel.check_hot(*processed)?;
+            }
+            *processed += 1;
+            let full_hash = ring[i & DENSE_IDENT_RING_MASK];
+            let ahead = i + DENSE_IDENT_RING_LEN;
+            if ahead < nrecs {
+                let next = hash_at(ahead);
+                ring[i & DENSE_IDENT_RING_MASK] = next;
+                prefetch_slice_element(self.table, next.home(cap_bits, self.used_bits) * 2);
+            }
+            let rec = rec_at(i);
+            if req.depth > 0 {
+                let route_hash = if route_words >= pair_kw {
+                    full_hash
+                } else {
+                    KeyHash::of(&rec[..route_words])
+                };
+                if route_hash.sub(pbits, u32::from(req.depth)) != req.sub {
+                    continue;
+                }
+            }
+            match self.probe_record(rec, full_hash, i >= quiet)? {
+                DenseProbeStep::InsertedOrFolded => {}
+                DenseProbeStep::TableFull => {
+                    DenseAreaMeta::advance_stream(self.dense, req.depth, nrecs, Some(i));
+                    return Ok((true, false));
+                }
+                DenseProbeStep::InvalidDomain => {
+                    return Ok((false, true));
+                }
+            }
+        }
+        DenseAreaMeta::advance_stream(self.dense, req.depth, nrecs, None);
+        Ok((false, false))
+    }
+}
+
+/// Probes one sub-partition's 2-word identities `[ri + 1, arg]` through the
+/// shared 16-entry full-key hash ring, prefetching identity homes at 2-word
+/// stride, suppressing accumulator notes for `i < quiet`, and updating `dense`
+/// in place through [`DenseAreaMeta`].
+///
+/// The caller must zero the active `table[..cap * 2]` prefix before calling
+/// and call [`DenseAreaMeta::reset_partition_fills`] once the root partition
+/// finishes without [`DenseOutcome::InvalidDomain`].
+///
+/// Always returns partial `input_words`, `probe_ops`, and `observed_n` alongside
+/// the visit [`DataFusionResult`] so callers retain diagnostic accounting when
+/// a partition read, cancellation check, or fold fails mid-stream.
+///
+/// # Errors
+///
+/// The returned `DataFusionResult<()>` fails with [`DataFusionError`] on
+/// cancellation, partition read failure, out-of-bounds multi-arg tag, missing
+/// distinct descriptor, or floating-point rider overflow.
+pub(crate) fn probe_dense_ident_sub(
+    req: &DenseIdentSubRequest<'_>,
+    table: &mut [u64],
+    dense: &mut [u64],
+    dense_meta: &DenseAreaMeta,
+    records: &mut u64,
+    track_input_words: bool,
+    input: &dyn PartitionInput,
+) -> (DenseIdentSubResult, DataFusionResult<()>) {
+    let active_ident_bytes = table.len().saturating_mul(size_of::<u64>());
+    let used_bits = u32::from(req.pbits)
+        + u32::from(req.depth) * crate::storage::dictionary::key::SUB_SPLIT_BITS;
+    let kw = req.fold.record.key_words;
+    let mut ctx = DenseIdentProbe {
+        table,
+        dense,
+        dense_meta,
+        fold: req.fold,
+        cancel: req.cancel,
+        cap: req.cap,
+        full_at: req.full_at,
+        used_bits,
+        table_len: 0,
+        observed_n: 0,
+        ops: 0,
+        records,
+    };
+    let mut filled = false;
+    let mut domain_miss = false;
+    let mut processed = 0_usize;
+    let mut input_words = 0_usize;
+
+    let visit_res = input.visit_partition(req.partition, &mut |block| {
+        if track_input_words {
+            input_words = input_words.saturating_add(block.len());
+        }
+        let (blk_filled, blk_miss) = match kw {
+            2 => ctx.visit_block_spec::<2>(req, block, &mut processed)?,
+            3 => ctx.visit_block_spec::<3>(req, block, &mut processed)?,
+            _ => ctx.visit_block_spec::<0>(req, block, &mut processed)?,
+        };
+        if blk_filled {
+            filled = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        if blk_miss {
+            domain_miss = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue(()))
+    });
+
+    let (observed_n, probe_ops) = (ctx.observed_n, ctx.ops);
+    if domain_miss {
+        return (
+            DenseIdentSubResult {
+                filled: false,
+                observed_n,
+                probe_ops,
+                input_words,
+                active_ident_bytes,
+                outcome: DenseOutcome::InvalidDomain,
+            },
+            visit_res,
+        );
+    }
+    if visit_res.is_ok() && !filled {
+        dense[DENSE_W_POS] = 0;
+    }
+    (
+        DenseIdentSubResult {
+            filled,
+            observed_n,
+            probe_ops,
+            input_words,
+            active_ident_bytes,
+            outcome: DenseOutcome::Ok,
+        },
+        visit_res,
+    )
 }

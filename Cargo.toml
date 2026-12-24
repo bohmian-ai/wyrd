@@ -322,9 +322,10 @@ datafusion-distributed = { git = "https://github.com/bohmian-ai/datafusion-distr
 # strategy hooks and per-function expression conversion. Bifrost's own layouts
 # live in `bifrost-storage`. The crates.io patches below put it on the same
 # DataFusion 56 / Arrow 60.2 graph.
-vortex = { git = "https://github.com/bohmian-ai/vortex", rev = "19f4039b5f3599f3a63d680145ea8fc34fc471fe", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
-vortex-datafusion = { git = "https://github.com/bohmian-ai/vortex", rev = "19f4039b5f3599f3a63d680145ea8fc34fc471fe" }
-vortex-onpair = { git = "https://github.com/bohmian-ai/vortex", rev = "19f4039b5f3599f3a63d680145ea8fc34fc471fe", default-features = false }
+vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "7593387d3b3b3d8bbd6b926528a6df1f3399a952", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
+vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "7593387d3b3b3d8bbd6b926528a6df1f3399a952" }
+vortex-btrblocks = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "7593387d3b3b3d8bbd6b926528a6df1f3399a952", default-features = false }
+vortex-onpair = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "7593387d3b3b3d8bbd6b926528a6df1f3399a952", default-features = false }
 
 # The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
 # requirements, nested statistics pruning, the Variant functions, the per-file

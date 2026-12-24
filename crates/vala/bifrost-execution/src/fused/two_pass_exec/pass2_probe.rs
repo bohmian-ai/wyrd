@@ -149,8 +149,6 @@ enum PrimSpanProbeOutcome {
 struct PreparedProbeCtx<'a, T: FastLanesChunkUnpack, V> {
     /// Starting row offset of this peeled column span within the outer struct span.
     local_start: usize,
-    /// Whether `NULL` scalar keys are admitted by Pass 1.
-    admit_null: bool,
     /// Reusable worker-local `<= 1,024`-value primitive tile scratch buffer.
     scratch: &'a mut PrimitiveTileScratch<T>,
     /// Output buffer collecting admitted row indices relative to `0..base_len`.
@@ -443,7 +441,7 @@ fn dispatch_probe_prepared_signed<T: TileScratchSlot + SignedTileInt>(
     flags: (bool, bool),
     bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<PrimSpanProbeOutcome> {
-    let (admit_null, populate_fixed) = flags;
+    let (_, populate_fixed) = flags;
     let CompactAdmitSet::I64(set) = bctx.admission else {
         return Ok(PrimSpanProbeOutcome::Fallback);
     };
@@ -464,7 +462,6 @@ fn dispatch_probe_prepared_signed<T: TileScratchSlot + SignedTileInt>(
         set,
         PreparedProbeCtx {
             local_start,
-            admit_null,
             scratch: buf,
             admitted_rows: bctx.admitted_rows,
             admitted_vals,
@@ -494,7 +491,7 @@ fn dispatch_probe_prepared_unsigned<T: TileScratchSlot + UnsignedTileInt>(
     flags: (bool, bool),
     bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<PrimSpanProbeOutcome> {
-    let (admit_null, populate_fixed) = flags;
+    let (_, populate_fixed) = flags;
     let CompactAdmitSet::U64(set) = bctx.admission else {
         return Ok(PrimSpanProbeOutcome::Fallback);
     };
@@ -515,7 +512,6 @@ fn dispatch_probe_prepared_unsigned<T: TileScratchSlot + UnsignedTileInt>(
         set,
         PreparedProbeCtx {
             local_start,
-            admit_null,
             scratch: buf,
             admitted_rows: bctx.admitted_rows,
             admitted_vals,
@@ -829,13 +825,17 @@ fn ensure_admitted_vals_cap<V>(
 /// Disjoint output sink borrowed by [`probe_prepared_signed_tile`] and
 /// [`probe_prepared_unsigned_tile`] while `pctx.scratch` holds the live tile.
 struct PreparedTileOut<'a, V> {
-    admit_null: bool,
     admitted_rows: &'a mut Vec<u32>,
     admitted_vals: Option<(&'a mut Vec<Option<V>>, &'a mut FusedReservation)>,
 }
 
 /// Appends admitted row indices (and optional typed `i64` values) for one
 /// prepared signed primitive tile.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if growing
+/// `out.admitted_vals` exceeds the query memory pool.
 fn probe_prepared_signed_tile<T: FastLanesChunkUnpack + SignedTileInt>(
     values: &[T],
     validity: TileValidity<'_>,
@@ -845,10 +845,10 @@ fn probe_prepared_signed_tile<T: FastLanesChunkUnpack + SignedTileInt>(
     out: &mut PreparedTileOut<'_, i64>,
 ) -> DataFusionResult<()> {
     let filter_words = set.prefilter_words();
-    let filter_mask = set.prefilter_bit_mask();
+    let filter_bits = set.prefilter_bits();
     match validity {
         TileValidity::AllNull => {
-            if out.admit_null {
+            if set.is_admitted_null_hoisted(filter_words, filter_bits) {
                 let count = values.len();
                 if let Some((vals, res)) = out.admitted_vals.as_mut() {
                     ensure_admitted_vals_cap(vals, res, count)?;
@@ -871,7 +871,7 @@ fn probe_prepared_signed_tile<T: FastLanesChunkUnpack + SignedTileInt>(
                 let admitted = if run_state.0 == Some(key) {
                     run_state.1
                 } else {
-                    let a = set.is_admitted_hoisted(key, filter_words, filter_mask);
+                    let a = set.is_admitted_hoisted(key, filter_words, filter_bits);
                     *run_state = (Some(key), a);
                     a
                 };
@@ -896,13 +896,16 @@ fn probe_prepared_signed_tile<T: FastLanesChunkUnpack + SignedTileInt>(
                     let a = if run_state.0 == Some(key) {
                         run_state.1
                     } else {
-                        let a = set.is_admitted_hoisted(key, filter_words, filter_mask);
+                        let a = set.is_admitted_hoisted(key, filter_words, filter_bits);
                         *run_state = (Some(key), a);
                         a
                     };
                     (Some(val), a)
                 } else {
-                    (None, out.admit_null)
+                    (
+                        None,
+                        set.is_admitted_null_hoisted(filter_words, filter_bits),
+                    )
                 };
                 if admitted {
                     out.admitted_rows
@@ -940,7 +943,6 @@ fn try_probe_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
     let len = prepared.len();
     let mut run_state: (Option<u64>, bool) = (None, false);
     let mut out = PreparedTileOut {
-        admit_null: pctx.admit_null,
         admitted_rows: pctx.admitted_rows,
         admitted_vals: pctx.admitted_vals,
     };
@@ -966,6 +968,11 @@ fn try_probe_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
 
 /// Appends admitted row indices (and optional typed `u64` values) for one
 /// prepared unsigned primitive tile.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if growing
+/// `out.admitted_vals` exceeds the query memory pool.
 fn probe_prepared_unsigned_tile<T: FastLanesChunkUnpack + UnsignedTileInt>(
     values: &[T],
     validity: TileValidity<'_>,
@@ -975,10 +982,10 @@ fn probe_prepared_unsigned_tile<T: FastLanesChunkUnpack + UnsignedTileInt>(
     out: &mut PreparedTileOut<'_, u64>,
 ) -> DataFusionResult<()> {
     let filter_words = set.prefilter_words();
-    let filter_mask = set.prefilter_bit_mask();
+    let filter_bits = set.prefilter_bits();
     match validity {
         TileValidity::AllNull => {
-            if out.admit_null {
+            if set.is_admitted_null_hoisted(filter_words, filter_bits) {
                 let count = values.len();
                 if let Some((vals, res)) = out.admitted_vals.as_mut() {
                     ensure_admitted_vals_cap(vals, res, count)?;
@@ -1000,7 +1007,7 @@ fn probe_prepared_unsigned_tile<T: FastLanesChunkUnpack + UnsignedTileInt>(
                 let admitted = if run_state.0 == Some(key) {
                     run_state.1
                 } else {
-                    let a = set.is_admitted_hoisted(key, filter_words, filter_mask);
+                    let a = set.is_admitted_hoisted(key, filter_words, filter_bits);
                     *run_state = (Some(key), a);
                     a
                 };
@@ -1024,13 +1031,16 @@ fn probe_prepared_unsigned_tile<T: FastLanesChunkUnpack + UnsignedTileInt>(
                     let a = if run_state.0 == Some(key) {
                         run_state.1
                     } else {
-                        let a = set.is_admitted_hoisted(key, filter_words, filter_mask);
+                        let a = set.is_admitted_hoisted(key, filter_words, filter_bits);
                         *run_state = (Some(key), a);
                         a
                     };
                     (Some(key), a)
                 } else {
-                    (None, out.admit_null)
+                    (
+                        None,
+                        set.is_admitted_null_hoisted(filter_words, filter_bits),
+                    )
                 };
                 if admitted {
                     out.admitted_rows
@@ -1069,7 +1079,6 @@ fn try_probe_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
     let len = prepared.len();
     let mut run_state: (Option<u64>, bool) = (None, false);
     let mut out = PreparedTileOut {
-        admit_null: pctx.admit_null,
         admitted_rows: pctx.admitted_rows,
         admitted_vals: pctx.admitted_vals,
     };

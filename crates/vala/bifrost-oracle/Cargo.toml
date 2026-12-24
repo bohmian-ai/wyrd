@@ -21,7 +21,6 @@ required-features = ["test-support"]
 
 [features]
 default = []
-bench-support = ["bifrost-ingest/bench-support"]
 test-support = [
     "bifrost-execution/test-support",
     "bifrost-storage/test-support",

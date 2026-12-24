@@ -28,13 +28,14 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::object_store::ObjectStore;
 use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
+#[cfg(any(test, feature = "test-support"))]
 use vortex::session::SessionExt as _;
 use vortex_datafusion::{RetainedVortexCursor, VortexAccessPlan, VortexScanBatch, VortexSource};
 
-use super::{
-    LiveFileIdentity, LiveScanBatchStream, LiveScanRangeOpener, VortexScanLifecycleSession,
-};
-use crate::vortex_engine::morsel::Morsel;
+#[cfg(any(test, feature = "test-support"))]
+use super::VortexScanLifecycleSession;
+use super::{LiveFileIdentity, LiveScanBatchStream, LiveScanRangeOpener};
+use crate::vortex_scan::morsel::Morsel;
 
 /// Lifecycle counts of one [`WorkerScanCursor`], each counted where the
 /// event actually happens.
@@ -297,6 +298,7 @@ impl<'scan> WorkerScanCursor<'scan> {
                     .await;
             }
             self.stats.in_place_advances += 1;
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(counters) = self.opener.anchor_counters.as_deref() {
                 counters.record_range_scheduled();
                 counters.record_in_place_advance();
@@ -363,6 +365,7 @@ impl<'scan> WorkerScanCursor<'scan> {
         if same_file {
             self.stats.rebinds += 1;
         }
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(counters) = self.opener.anchor_counters.as_deref() {
             counters.record_range_scheduled();
             counters.record_stream_creation();
@@ -418,6 +421,14 @@ impl<'scan> WorkerScanCursor<'scan> {
         }
     }
 
+    /// Returns whether the current window's batches arrive in file row order,
+    /// which the retained reader guarantees and the range-stream fallback does
+    /// not.
+    #[must_use]
+    pub(crate) const fn reads_in_row_order(&self) -> bool {
+        self.fallback.is_none() && self.reader.is_some()
+    }
+
     /// Drops the reader, any fallback stream, and the anchored source,
     /// cancelling outstanding reads. Idempotent; also runs on drop. Batches
     /// already returned own their backing independently.
@@ -464,17 +475,20 @@ impl<'scan> WorkerScanCursor<'scan> {
         scan: vortex_datafusion::RetainedVortexFileScan,
         statistics: Option<Arc<Statistics>>,
     ) {
-        let counters = self
-            .source
-            .vortex_session()
-            .get_opt::<VortexScanLifecycleSession>()
-            .map(|session| Arc::clone(&session.counters));
-        if let Some(counters) = counters.as_ref() {
-            counters.record_live_source_acquired();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let counters = self
+                .source
+                .vortex_session()
+                .get_opt::<VortexScanLifecycleSession>()
+                .map(|session| Arc::clone(&session.counters));
+            if let Some(counters) = counters.as_ref() {
+                counters.record_live_source_acquired();
+            }
+            self.opener.anchor_counters = counters;
         }
         self.opener.anchored_identity = Some(identity);
         self.opener.retained_scan = Some(scan);
-        self.opener.anchor_counters = counters;
         self.proven_statistics = statistics;
         self.stats.source_acquisitions += 1;
     }

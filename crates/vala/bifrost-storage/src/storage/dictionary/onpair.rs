@@ -5,10 +5,8 @@
 //! and row validity, charged to the metadata reservation that keeps it
 //! resident. Execution borrows it to group, compare, and decode rows.
 
-use std::cmp::Ordering;
 use std::sync::OnceLock;
 
-use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
@@ -19,7 +17,6 @@ use vortex::mask::Mask;
 use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
 use crate::resources::MetadataReservation;
-use crate::storage::dictionary::hash::{BYTE_HASHER_SEED, mix_u64};
 
 /// Returns the zero-copy byte slice at `index` inside a [`VarBinViewArray`]
 /// without cloning any `ByteBuffer` handle.
@@ -109,31 +106,22 @@ impl TokenDelimMeta {
 /// Owned, immutable, zero-copy unpacked view over one `OnPair`-encoded string
 /// dictionary.
 ///
-/// Stores zero-copy `Buffer<u16>` token codes (aliased as little-endian
-/// `token_bytes` on little-endian platforms), flat `Buffer<u32>` row and token
+/// Stores zero-copy `Buffer<u16>` token codes, flat `Buffer<u32>` row and token
 /// offsets, `ByteBuffer` dictionary bytes, and the row validity [`Mask`].
 /// Shared across Phase 1/2 compressed string grouping, prefix-only URL host
-/// extraction (`PrefixDelimExtract`), lazy prefix-first `MIN`/`MAX`
-/// comparisons (`cmp_rows_lazy`), and lazy output decoding (`StrOutputDecoder`),
+/// extraction (`PrefixDelimExtract`), and lazy output decoding (`StrOutputDecoder`),
 /// and cached across hot queries in [`crate::storage::DecodedOnPairCache`].
 pub struct CompressedOnPairDict {
     /// Dictionary bytes blob from `OnPairData::dict_bytes()`.
     dict_bytes: ByteBuffer,
     /// Zero-copy `u32` dictionary token byte boundaries (`num_tokens + 1` entries).
     dict_offsets: Buffer<u32>,
-    /// Lazily computed 64-bit fingerprint over `(dict_bytes, dict_offsets)` so
-    /// consumers that never compare dictionaries (e.g. expression evaluation)
-    /// pay zero hashing overhead on unpack.
-    dict_fingerprint: OnceLock<u64>,
     /// Lazily computed per-token delimiter metadata (`b'/'` offset and `b'\n'`
     /// presence), computed once on first prefix-delimiter extraction and reused
     /// across workers and hot queries.
     token_delim_meta: OnceLock<Box<[TokenDelimMeta]>>,
     /// Zero-copy unpacked `u16` token codes covering all rows.
     codes: Buffer<u16>,
-    /// Zero-copy little-endian byte view of [`Self::codes`] for byte-level
-    /// hashing and equality (`GermanStr` compressed token references).
-    token_bytes: ByteBuffer,
     /// Flat `u32` per-row token code offsets (`len + 1` entries into `codes`),
     /// zero-copy when the source `OnPair` stores `PType::U32` offsets.
     codes_offsets: Buffer<u32>,
@@ -146,57 +134,29 @@ pub struct CompressedOnPairDict {
 }
 
 impl CompressedOnPairDict {
-    /// Normalizes decoded `OnPair` token codes into `u16` values plus a
-    /// little-endian byte buffer for direct token hashing.
+    /// Normalizes decoded `OnPair` token codes into `u16` values.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if any code exceeds `u16::MAX` or
     /// cannot be converted from its primitive type.
-    fn decode_token_codes(
-        codes_prim: PrimitiveArray,
-        is_little_endian: bool,
-    ) -> DataFusionResult<(Buffer<u16>, ByteBuffer)> {
-        if codes_prim.ptype() == PType::U16 {
-            let codes_buf = codes_prim.into_buffer::<u16>();
-            let tok_bytes = if is_little_endian {
-                codes_buf.clone().into_byte_buffer()
-            } else {
-                let mut bytes = Vec::with_capacity(codes_buf.len().saturating_mul(2));
-                for &c in codes_buf.as_slice() {
-                    bytes.extend_from_slice(&c.to_le_bytes());
-                }
-                ByteBuffer::from(bytes)
-            };
-            return Ok((codes_buf, tok_bytes));
+    fn decode_token_codes(codes: PrimitiveArray) -> DataFusionResult<Buffer<u16>> {
+        if codes.ptype() == PType::U16 {
+            return Ok(codes.into_buffer::<u16>());
         }
-        let mut codes_vec = Vec::with_capacity(codes_prim.len());
-        let mut bytes = if is_little_endian {
-            Vec::new()
-        } else {
-            Vec::with_capacity(codes_prim.len().saturating_mul(2))
-        };
-        for i in 0..codes_prim.len() {
-            let c = u16::try_from(prim_usize_at_checked(&codes_prim, i)?).map_err(|_| {
-                DataFusionError::Execution("OnPair token code exceeds u16::MAX".to_owned())
-            })?;
-            codes_vec.push(c);
-            if !is_little_endian {
-                bytes.extend_from_slice(&c.to_le_bytes());
-            }
-        }
-        let codes_buf = Buffer::from(codes_vec);
-        let tok_bytes = if is_little_endian {
-            codes_buf.clone().into_byte_buffer()
-        } else {
-            ByteBuffer::from(bytes)
-        };
-        Ok((codes_buf, tok_bytes))
+        (0..codes.len())
+            .map(|i| {
+                u16::try_from(prim_usize_at_checked(&codes, i)?).map_err(|_| {
+                    DataFusionError::Execution("OnPair token code exceeds u16::MAX".to_owned())
+                })
+            })
+            .collect::<DataFusionResult<Vec<_>>>()
+            .map(Buffer::from)
     }
 
     /// Attempts to build a zero-copy [`CompressedOnPairDict`] from `source` when
     /// `source` is an [`OnPair`] array, without decompressing any strings or
-    /// copying token/offset buffers on the little-endian `U16`/`U32` fast path.
+    /// copying token/offset buffers on the `U16`/`U32` fast path.
     ///
     /// # Errors
     ///
@@ -209,7 +169,6 @@ impl CompressedOnPairDict {
         let Some(onpair_view) = source.as_opt::<OnPair>() else {
             return Ok(None);
         };
-        let is_little_endian = u16::from_ne_bytes([1, 0]) == 1;
         let dict_bytes = onpair_view.dict_bytes().clone();
         let dict_offsets_prim = onpair_view
             .dict_offsets()
@@ -223,7 +182,7 @@ impl CompressedOnPairDict {
             .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let (codes, token_bytes) = Self::decode_token_codes(codes_prim, is_little_endian)?;
+        let codes = Self::decode_token_codes(codes_prim)?;
         let codes_offsets_prim = onpair_view
             .codes_offsets()
             .clone()
@@ -268,10 +227,8 @@ impl CompressedOnPairDict {
         Ok(Some(Self {
             dict_bytes,
             dict_offsets,
-            dict_fingerprint: OnceLock::new(),
             token_delim_meta: OnceLock::new(),
             codes,
-            token_bytes,
             codes_offsets,
             validity,
             cache_reservation: None,
@@ -292,19 +249,6 @@ impl CompressedOnPairDict {
     #[must_use]
     pub const fn is_cache_charged(&self) -> bool {
         self.cache_reservation.is_some()
-    }
-
-    /// Returns the compressed little-endian token byte slice for dictionary entry `idx`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `idx >= self.len()`.
-    #[inline]
-    pub fn token_bytes_at(&self, idx: usize) -> &[u8] {
-        let offs = self.codes_offsets.as_slice();
-        let start = (offs[idx] as usize) * 2;
-        let end = (offs[idx + 1] as usize) * 2;
-        &self.token_bytes.as_slice()[start..end]
     }
 
     /// Returns the unpacked `u16` token code slice for `row`.
@@ -370,44 +314,6 @@ impl CompressedOnPairDict {
         self.validity.value(row)
     }
 
-    /// Returns `true` when entry `idx` is a valid empty string `""` (0 tokens).
-    #[inline]
-    pub fn is_empty_str(&self, idx: usize) -> bool {
-        let offs = self.codes_offsets.as_slice();
-        self.validity.value(idx) && offs[idx] == offs[idx + 1]
-    }
-
-    /// Computes and caches the 64-bit fingerprint over `(dict_bytes, dict_offsets)`
-    /// on first dictionary-sharing check.
-    #[inline]
-    fn dict_fingerprint(&self) -> u64 {
-        *self.dict_fingerprint.get_or_init(|| {
-            let is_little_endian = u16::from_ne_bytes([1, 0]) == 1;
-            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-            let bytes_hash = hasher.hash_bytes(self.dict_bytes.as_slice());
-            let offsets_hash = if is_little_endian {
-                let off_buf = self.dict_offsets.clone().into_byte_buffer();
-                hasher.hash_bytes(off_buf.as_slice())
-            } else {
-                let mut off_bytes = Vec::with_capacity(self.dict_offsets.len().saturating_mul(4));
-                for &o in self.dict_offsets.as_slice() {
-                    off_bytes.extend_from_slice(&o.to_le_bytes());
-                }
-                hasher.hash_bytes(&off_bytes)
-            };
-            mix_u64(bytes_hash ^ offsets_hash.rotate_left(23))
-        })
-    }
-
-    /// Returns `true` when `self` and `other` share the exact same `OnPair`
-    /// dictionary `(dict_bytes, dict_offsets)`.
-    #[inline]
-    pub fn shares_dictionary_with(&self, other: &Self) -> bool {
-        self.dict_fingerprint() == other.dict_fingerprint()
-            && self.dict_bytes.as_slice() == other.dict_bytes.as_slice()
-            && self.dict_offsets.as_slice() == other.dict_offsets.as_slice()
-    }
-
     /// Returns the lazily computed per-token delimiter metadata slice indexed
     /// by `u16` token code (`0..self.num_tokens()`).
     ///
@@ -431,116 +337,12 @@ impl CompressedOnPairDict {
         })
     }
 
-    /// Returns the decoded byte length of `row` without copying token bytes.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `row >= self.len()`.
-    #[inline]
-    pub fn decoded_row_len(&self, row: usize) -> usize {
-        let offs = self.dict_offsets.as_slice();
-        let mut total = 0usize;
-        for &code in self.row_codes(row) {
-            let idx = usize::from(code);
-            total = total.saturating_add((offs[idx + 1] - offs[idx]) as usize);
-        }
-        total
-    }
-
     /// Appends the full decoded bytes of `row` to `out`.
     #[inline]
     pub fn decode_row_into(&self, row: usize, out: &mut Vec<u8>) {
         for &code in self.row_codes(row) {
             out.extend_from_slice(self.dict_token(code));
         }
-    }
-
-    /// Compares two compressed rows lexicographically by their decoded bytes
-    /// without allocating or materializing either full string, skipping any
-    /// shared token-code prefix and returning on the first differing byte.
-    #[inline]
-    pub fn cmp_rows_lazy(&self, row_a: usize, row_b: usize) -> Ordering {
-        let codes_a = self.row_codes(row_a);
-        let codes_b = self.row_codes(row_b);
-        let common = codes_a
-            .iter()
-            .zip(codes_b.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let rem_a = &codes_a[common..];
-        let rem_b = &codes_b[common..];
-        let mut idx_a = 0usize;
-        let mut idx_b = 0usize;
-        let mut cur_a: &[u8] = &[];
-        let mut cur_b: &[u8] = &[];
-
-        loop {
-            while cur_a.is_empty() && idx_a < rem_a.len() {
-                cur_a = self.dict_token(rem_a[idx_a]);
-                idx_a += 1;
-            }
-            while cur_b.is_empty() && idx_b < rem_b.len() {
-                cur_b = self.dict_token(rem_b[idx_b]);
-                idx_b += 1;
-            }
-            match (cur_a.is_empty(), cur_b.is_empty()) {
-                (true, true) => return Ordering::Equal,
-                (true, false) => return Ordering::Less,
-                (false, true) => return Ordering::Greater,
-                (false, false) => {
-                    let common_len = cur_a.len().min(cur_b.len());
-                    match cur_a[..common_len].cmp(&cur_b[..common_len]) {
-                        Ordering::Equal => {
-                            cur_a = &cur_a[common_len..];
-                            cur_b = &cur_b[common_len..];
-                        }
-                        ordering => return ordering,
-                    }
-                }
-            }
-        }
-    }
-
-    /// Decodes an inline compressed little-endian `u16` token byte slice directly
-    /// from `(dict_bytes, dict_offsets)` into `out`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if `token_bytes` has odd length or
-    /// any token code is out of bounds.
-    pub fn decode_token_bytes_into(
-        &self,
-        token_bytes: &[u8],
-        out: &mut Vec<u8>,
-    ) -> DataFusionResult<()> {
-        self.visit_tokens(token_bytes, |token| out.extend_from_slice(token))
-    }
-
-    /// Traverses validated inline tokens for both sizing and decoding.
-    ///
-    /// # Errors
-    /// Rejects incomplete codes or codes outside this dictionary.
-    pub fn visit_tokens(
-        &self,
-        token_bytes: &[u8],
-        mut visit: impl FnMut(&[u8]),
-    ) -> DataFusionResult<()> {
-        if !token_bytes.len().is_multiple_of(2) {
-            return Err(DataFusionError::Execution(
-                "inline compressed OnPair token bytes must have even length".to_owned(),
-            ));
-        }
-        let num_entries = self.num_tokens();
-        for &pair in token_bytes.as_chunks::<2>().0 {
-            let code = u16::from_le_bytes(pair);
-            if usize::from(code) >= num_entries {
-                return Err(DataFusionError::Execution(format!(
-                    "inline compressed OnPair token code {code} >= dict entries {num_entries}"
-                )));
-            }
-            visit(self.dict_token(code));
-        }
-        Ok(())
     }
 
     /// Estimates heap bytes retained by this unpacked dictionary view, including
@@ -552,15 +354,7 @@ impl CompressedOnPairDict {
             Mask::AllTrue(_) | Mask::AllFalse(_) => 0,
             Mask::Values(v) => v.bit_buffer().len().div_ceil(8),
         };
-        // On little-endian `U16`, `codes` and `token_bytes` alias the same
-        // backing `ByteBuffer` (identical base pointer); count once when aliased,
-        // or sum both buffers when separate (e.g. big-endian).
-        let raw_codes_bytes = self.codes.len().saturating_mul(size_of::<u16>());
-        let codes_bytes = if self.token_bytes.as_ptr() == self.codes.as_ptr().cast::<u8>() {
-            self.token_bytes.len().max(raw_codes_bytes)
-        } else {
-            self.token_bytes.len().saturating_add(raw_codes_bytes)
-        };
+        let codes_bytes = self.codes.len().saturating_mul(size_of::<u16>());
         let token_delim_bytes = self
             .num_tokens()
             .saturating_mul(size_of::<TokenDelimMeta>());

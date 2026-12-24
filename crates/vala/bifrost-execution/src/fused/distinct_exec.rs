@@ -19,8 +19,6 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{ArrayRef, RecordBatch, StructArray, new_null_array};
-#[cfg(test)]
-use arrow::datatypes::Field;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
@@ -60,10 +58,9 @@ use vortex::encodings::fastlanes::{
     FL_CHUNK_SIZE, FoR, FoRArrayExt as _, FoRArraySlotsExt as _, FoRReferences, RLE,
     RLEArraySlotsExt as _,
 };
-use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt as _};
 use vortex::expr::root as vortex_root;
 use vortex::layout::layouts::chunked::Chunked as ChunkedLayout;
-use vortex::layout::layouts::dict::Dict as DictLayoutTag;
+use vortex::layout::layouts::dict::{Dict as DictLayoutTag, IndexedDict as IndexedDictLayoutTag};
 use vortex::layout::layouts::struct_::Struct as StructLayoutTag;
 use vortex::layout::layouts::zoned::Zoned as ZonedLayoutTag;
 use vortex::layout::{LayoutReaderContext, LayoutRef};
@@ -77,12 +74,12 @@ use crate::diagnostics::{
     FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, HASHES_COMPUTED_METRIC,
     INGEST_NS_METRIC, MERGE_NS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
 };
-use crate::vortex_engine::morsel::{MorselScheduler, file_scanned_bytes};
-use crate::vortex_engine::vector::unwrap_shared;
+use crate::vortex_scan::morsel::{MorselScheduler, file_scanned_bytes};
+use crate::vortex_scan::vector::unwrap_shared;
 
+use self::metrics::DistinctExecutionMetrics;
 #[cfg(test)]
 pub(crate) use self::metrics::DistinctMetricsSnapshot;
-use self::metrics::{DistinctExecutionMetrics, FUSED_DISTINCT_RIDER_ROWS_METRIC};
 use self::spec::{DistinctValKind, FusedDistinctSpec};
 use super::PREPARED_TILES_CONSUMED_METRIC;
 use super::memory::{
@@ -91,6 +88,7 @@ use super::memory::{
 use super::merge::DistinctTopKSpec;
 use super::spec::AggregateOutputMode;
 use super::work_diagnostics_enabled;
+use crate::diagnostics::FUSED_DISTINCT_RIDER_ROWS_METRIC;
 
 /// Metric name for query-arena bytes copied/allocated on non-dictionary
 /// string fallback paths.
@@ -314,7 +312,10 @@ pub struct FusedDistinctRidersExec {
     properties: Arc<PlanProperties>,
     /// Per-execution metrics registry.
     metrics: ExecutionPlanMetricsSet,
-    /// Per-execution distinct telemetry counters (all 14 distinct dimensions).
+    /// Per-execution distinct telemetry counters (tests only; production
+    /// allocates conditionally inside [`Self::execute`] when work diagnostics
+    /// are enabled).
+    #[cfg(test)]
     exec_metrics: Arc<DistinctExecutionMetrics>,
     /// Optional unexecuted original child subtree retained ONLY when fused on a
     /// distributed Oracle worker so `datafusion-distributed` pre-order stage
@@ -344,6 +345,7 @@ impl FusedDistinctRidersExec {
             top_k: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -373,6 +375,7 @@ impl FusedDistinctRidersExec {
             top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -404,7 +407,7 @@ impl FusedDistinctRidersExec {
 
     /// Attaches a query-local [`ParallelScanProbe`] for testing concurrent
     /// worker overlap and exact worker count bounds.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[must_use]
     fn with_scan_probe(&self, probe: Arc<ParallelScanProbe>) -> Arc<Self> {
         Arc::new(Self {
@@ -412,6 +415,7 @@ impl FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             scan_probe: Some(probe),
@@ -463,6 +467,7 @@ impl FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -588,6 +593,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child,
             #[cfg(any(test, feature = "test-support"))]
@@ -601,6 +607,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -668,7 +675,10 @@ impl ExecutionPlan for FusedDistinctRidersExec {
                 .then(|| MetricBuilder::new(&self.metrics).counter(MERGE_NS_METRIC, partition)),
             diag_counters: diag_enabled
                 .then(|| DistinctDiagCounters::register(&self.metrics, partition)),
-            exec_metrics: Arc::clone(&self.exec_metrics),
+            #[cfg(test)]
+            exec_metrics: Some(Arc::clone(&self.exec_metrics)),
+            #[cfg(not(test))]
+            exec_metrics: diag_enabled.then(|| Arc::new(DistinctExecutionMetrics::default())),
         };
 
         #[cfg(any(test, feature = "test-support"))]
@@ -701,13 +711,19 @@ include!("distinct_exec/scan.rs");
 
 /// One verified full-dictionary-domain slice discovered in a Vortex file's
 /// column layout tree.
-struct FullDictSlice {
+pub(crate) struct FullDictSlice {
     /// Child layout storing the dictionary value table.
-    values_layout: LayoutRef,
+    pub(crate) values_layout: LayoutRef,
+    /// Child layout storing per-row dictionary codes (used by multiplicity tally).
+    pub(crate) codes_layout: LayoutRef,
+    /// Exact number of dictionary entries (`values_layout.row_count()`).
+    pub(crate) values_len: usize,
     /// Total rows covered by this dictionary slice (`codes.row_count()`).
-    row_count: usize,
+    pub(crate) row_count: usize,
     /// Whether `values_layout` is stored front-coded (`DictLayout::is_front_coded`).
-    is_front_coded: bool,
+    pub(crate) is_front_coded: bool,
+    /// Whether `values_layout` is strictly lexicographically sorted (`DictLayout::is_sorted`).
+    pub(crate) is_sorted: bool,
     /// The front-coded dictionary located by its layout in the inspected
     /// file, through which its resident fingerprint runs are reached; `None`
     /// before inspection, for a dictionary not front-coded, or without a
@@ -724,47 +740,19 @@ pub(crate) struct FullDictValues {
     dictionary: Option<crate::vortex_scan::FullDomainDictionary>,
 }
 
-impl From<&FullDictValues> for FullDictValues {
-    /// Shares `values`' array and dictionary handles.
-    fn from(values: &FullDictValues) -> Self {
-        Self {
-            array: values.array.clone(),
-            dictionary: values.dictionary.clone(),
-        }
+impl FullDictValues {
+    /// Consumes `self`, returning the raw dictionary value array.
+    pub(crate) fn into_array(self) -> VortexArrayRef {
+        self.array
     }
-}
 
-impl From<&VortexArrayRef> for FullDictValues {
-    /// Wraps a bare dictionary value array with no located dictionary.
-    fn from(array: &VortexArrayRef) -> Self {
+    /// Wraps a bare dictionary value array with no located dictionary for tests.
+    #[cfg(test)]
+    pub(crate) fn from_array(array: VortexArrayRef) -> Self {
         Self {
-            array: array.clone(),
+            array,
             dictionary: None,
         }
-    }
-}
-
-/// Outcome of whole-file full-dictionary-domain admission before opening a
-/// standard `VortexSource::open_scan_batches` stream.
-#[cfg(test)]
-#[derive(Debug)]
-enum FullDictFileAdmission {
-    /// Every slice in the file was ingested directly from its dictionary value
-    /// layout without opening row-code streams.
-    Admitted,
-    /// Full-dictionary-domain proof could not be established from the file
-    /// footer (partial byte range, `VortexAccessPlan`, flat layout, unproven
-    /// `all_values_referenced`, or nullable ancestor struct).
-    Declined,
-}
-
-#[cfg(test)]
-impl FullDictFileAdmission {
-    /// Returns `true` when the file was directly admitted without opening scan
-    /// batches.
-    #[must_use]
-    fn is_admitted(&self) -> bool {
-        matches!(self, Self::Admitted)
     }
 }
 
@@ -772,116 +760,172 @@ impl FullDictFileAdmission {
 /// is a [`DictLayoutTag`] proving `has_all_values_referenced() == true` over a
 /// `Utf8` or `Binary` dictionary value table.
 ///
-/// Returns `false` conservatively if any slice has `all_values_referenced ==
+/// When `res` is `Some`, each slice's backing capacity is pre-admitted via
+/// [`FusedReservation::reserve_list`] before pushing into `out`.
+///
+/// Returns `Ok(false)` conservatively if any slice has `all_values_referenced ==
 /// false`/absent, is flat-encoded, or uses an unrecognized layout wrapper so
 /// the caller falls back to full code scanning without mutating aggregator
 /// state.
-fn collect_field_full_dict_slices(layout: &LayoutRef, out: &mut Vec<FullDictSlice>) -> bool {
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit the
+/// next slice slot before pushing into `out`.
+fn collect_field_full_dict_slices(
+    layout: &LayoutRef,
+    out: &mut Vec<FullDictSlice>,
+    res: Option<&mut FusedReservation>,
+) -> DataFusionResult<bool> {
     let row_count_u64 = layout.row_count();
     if row_count_u64 == 0 {
-        return true;
+        return Ok(true);
     }
-    if let Some(dict) = layout.as_opt::<DictLayoutTag>() {
-        if !dict.has_all_values_referenced() {
-            return false;
+    let dict_meta = if let Some(dict) = layout.as_opt::<DictLayoutTag>() {
+        Some((
+            dict.has_all_values_referenced(),
+            dict.is_front_coded(),
+            dict.is_sorted(),
+        ))
+    } else {
+        layout.as_opt::<IndexedDictLayoutTag>().map(|dict| {
+            (
+                dict.has_all_values_referenced(),
+                dict.is_front_coded(),
+                dict.is_sorted(),
+            )
+        })
+    };
+    if let Some((all_values_referenced, is_front_coded, is_sorted)) = dict_meta {
+        if !all_values_referenced {
+            return Ok(false);
         }
         let Ok(children) = layout.children() else {
-            return false;
+            return Ok(false);
         };
-        let Some(values_layout) = children.first() else {
-            return false;
+        let (Some(values_layout), Some(codes_layout)) = (children.first(), children.get(1)) else {
+            return Ok(false);
         };
-        if children.len() < 2 || !matches!(values_layout.dtype(), DType::Utf8(_) | DType::Binary(_))
+        if !matches!(values_layout.dtype(), DType::Utf8(_) | DType::Binary(_))
+            || codes_layout.row_count() != row_count_u64
         {
-            return false;
+            return Ok(false);
         }
-        let Ok(row_count) = usize::try_from(row_count_u64) else {
-            return false;
+        let (Ok(values_len), Ok(row_count)) = (
+            usize::try_from(values_layout.row_count()),
+            usize::try_from(row_count_u64),
+        ) else {
+            return Ok(false);
         };
+        if let Some(res) = res {
+            res.reserve_list(out, 1)?;
+        }
         out.push(FullDictSlice {
             values_layout: values_layout.clone(),
+            codes_layout: codes_layout.clone(),
+            values_len,
             row_count,
-            is_front_coded: dict.is_front_coded(),
+            is_front_coded,
+            is_sorted,
             dictionary: None,
         });
-        return true;
+        return Ok(true);
     }
     if layout.is::<ChunkedLayout>() {
         let Ok(children) = layout.children() else {
-            return false;
+            return Ok(false);
         };
+        let mut res = res;
         for child in children {
-            if child.row_count() > 0 && !collect_field_full_dict_slices(&child, out) {
-                return false;
+            if child.row_count() > 0
+                && !collect_field_full_dict_slices(&child, out, res.as_deref_mut())?
+            {
+                return Ok(false);
             }
         }
-        return true;
+        return Ok(true);
     }
-    if layout.is::<ZonedLayoutTag>() {
+    if layout.is::<ZonedLayoutTag>()
+        || layout.is::<bifrost_storage::vortex::bloom::WyrdBloom>()
+        || layout.is::<bifrost_storage::vortex::bloom::WyrdAutoBloom>()
+        || layout.is::<bifrost_storage::vortex::ndv::WyrdNdv>()
+    {
         let Ok(children) = layout.children() else {
-            return false;
+            return Ok(false);
         };
         let Some(data_child) = children.first() else {
-            return false;
+            return Ok(false);
         };
-        return collect_field_full_dict_slices(data_child, out);
+        return collect_field_full_dict_slices(data_child, out, res);
     }
-    false
+    Ok(false)
 }
 
 /// Walks a file's root layout to locate `col_name` and verify that no ancestor
 /// struct/wrapper is nullable and every row in the file's column is covered by
 /// eligible [`FullDictSlice`]s.
 ///
-/// Returns `false` conservatively whenever ancestor nullability, missing field
-/// metadata, or non-dictionary slices prevent proving complete coverage.
-fn collect_column_full_dict_slices(
+/// When `res` is `Some`, each slice's backing capacity is pre-admitted via
+/// [`FusedReservation::reserve_list`] before pushing into `out`.
+///
+/// Returns `Ok(false)` conservatively whenever ancestor nullability, missing
+/// field metadata, or non-dictionary slices prevent proving complete coverage.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit the
+/// next slice slot before pushing into `out`.
+pub(crate) fn collect_column_full_dict_slices(
     root: &LayoutRef,
     col_name: &str,
     out: &mut Vec<FullDictSlice>,
-) -> bool {
+    res: Option<&mut FusedReservation>,
+) -> DataFusionResult<bool> {
     if root.row_count() == 0 {
-        return true;
+        return Ok(true);
     }
     if root.dtype().is_nullable() {
-        return false;
+        return Ok(false);
     }
     if root.is::<StructLayoutTag>() {
         let Some(struct_fields) = root.dtype().as_struct_fields_opt() else {
-            return false;
+            return Ok(false);
         };
         let Some(field_idx) = struct_fields.find(col_name) else {
-            return false;
+            return Ok(false);
         };
         let Ok(children) = root.children() else {
-            return false;
+            return Ok(false);
         };
         let Some(field_layout) = children.get(field_idx) else {
-            return false;
+            return Ok(false);
         };
-        return collect_field_full_dict_slices(field_layout, out);
+        return collect_field_full_dict_slices(field_layout, out, res);
     }
     if root.is::<ChunkedLayout>() {
         let Ok(children) = root.children() else {
-            return false;
+            return Ok(false);
         };
+        let mut res = res;
         for child in children {
-            if child.row_count() > 0 && !collect_column_full_dict_slices(&child, col_name, out) {
-                return false;
+            if child.row_count() > 0
+                && !collect_column_full_dict_slices(&child, col_name, out, res.as_deref_mut())?
+            {
+                return Ok(false);
             }
         }
-        return true;
+        return Ok(true);
     }
     if root.is::<ZonedLayoutTag>() {
         let Ok(children) = root.children() else {
-            return false;
+            return Ok(false);
         };
         let Some(data_child) = children.first() else {
-            return false;
+            return Ok(false);
         };
-        return collect_column_full_dict_slices(data_child, col_name, out);
+        return collect_column_full_dict_slices(data_child, col_name, out, res);
     }
-    false
+    Ok(false)
 }
 
 /// Reads the raw dictionary value array for one [`FullDictSlice`] from an
@@ -892,7 +936,7 @@ fn collect_column_full_dict_slices(
 ///
 /// Returns [`DataFusionError::Execution`] on cancellation or
 /// [`DataFusionError::External`] if Vortex layout reading fails.
-async fn read_full_dict_slice_values(
+pub(crate) async fn read_full_dict_slice_values(
     slice: &FullDictSlice,
     col_name: &str,
     segment_source: Arc<dyn vortex::layout::segments::SegmentSource>,
@@ -1005,7 +1049,7 @@ async fn inspect_file_full_dict_slices(
         });
     }
     let mut slices = Vec::new();
-    if !collect_column_full_dict_slices(opened.footer().layout(), col_name, &mut slices) {
+    if !collect_column_full_dict_slices(opened.footer().layout(), col_name, &mut slices, None)? {
         return Ok(InspectedWholeDictFile::Declined);
     }
     for slice in slices.iter_mut().filter(|slice| slice.is_front_coded) {
@@ -1018,81 +1062,8 @@ async fn inspect_file_full_dict_slices(
     })
 }
 
-/// Attempts full-dictionary-domain admission for an unfiltered global single-
-/// column `COUNT(DISTINCT bytes)` file, independent of execution-batch
-/// boundaries (`8K–65K` rows vs `1M`-row dictionary slices).
-///
-/// Opens `file` through [`crate::vortex_scan::open_session_vortex_file`],
-/// verifies there is no partial byte range, no [`VortexAccessPlan`] row
-/// selection, no nullable ancestor struct, and that every column slice is a
-/// `Dict` layout with `has_all_values_referenced() == true`. When eligible,
-/// reads each slice's dictionary value set once and ingests it directly into
-/// `worker` without reading per-row codes.
-///
-/// Returns [`FullDictFileAdmission::Declined`] without mutating `worker`
-/// whenever eligibility cannot be proven.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] on cancellation, Vortex I/O or decoding
-/// failure, or query memory-pool exhaustion.
 #[cfg(test)]
-async fn try_ingest_file_full_dict_domain(
-    file: &PartitionedFile,
-    col_field: &Field,
-    object_store: &Arc<dyn ObjectStore>,
-    worker: &mut ingest::EngineIngestWorker,
-    ctx: &mut ExecutionCtx,
-    cancel: Option<&CancellationToken>,
-) -> DataFusionResult<FullDictFileAdmission> {
-    let session = ctx.session().clone();
-    let (slices, segment_source) =
-        match inspect_file_full_dict_slices(file, col_field.name(), object_store, &session, cancel)
-            .await?
-        {
-            InspectedWholeDictFile::Proven {
-                slices,
-                segment_source,
-            } => (slices, segment_source),
-            InspectedWholeDictFile::Declined => {
-                return Ok(FullDictFileAdmission::Declined);
-            }
-        };
-    let reader_ctx = LayoutReaderContext::default();
-
-    for slice in slices {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        if slice.values_layout.row_count() == 0 {
-            worker.add_empty_input_rows(slice.row_count);
-            continue;
-        }
-        let raw_values = read_full_dict_slice_values(
-            &slice,
-            col_field.name(),
-            Arc::clone(&segment_source),
-            &session,
-            &reader_ctx,
-            cancel,
-        )
-        .await?;
-        worker
-            .ingest_full_dict_domain_values(&raw_values, slice.row_count, slice.is_front_coded, ctx)
-            .await?;
-    }
-
-    Ok(FullDictFileAdmission::Admitted)
-}
-
-#[cfg(feature = "test-support")]
 mod test_support_entry;
-#[cfg(feature = "test-support")]
-pub use test_support_entry::{
-    CompositeDistinctObservation, TopKMultiRunMergeObservation, observe_composite_distinct_topk,
-    observe_top_k_multi_run_merge, observe_top_k_scan_plan_admission,
-    warm_composite_distinct_fixtures,
-};
 
 #[cfg(test)]
 mod tests;

@@ -40,7 +40,7 @@ use super::{
     unwrap_shared, vortex_col_row_eq_key_val,
 };
 use crate::fused::top_k_scan::elapsed_ns;
-use crate::storage::file_cache::PreparedColumnStats;
+use crate::storage::dictionary::cache::CachedOpenedVortexFile;
 use crate::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Shared immutable state owned by every spawned Phase B parallel worker.
@@ -968,54 +968,60 @@ pub(super) fn next_phase_b_morsel(
     }
 }
 
-/// Resolves resident [`PreparedColumnStats`] and row count for `filter`'s
-/// primary column without object-store IO: `None` while unresolved,
-/// `Some(mismatch)` on immutable field-ID mismatch, or `Some(decide(...))`.
-fn with_primary_stats<R>(
+/// Resolves `file`'s resident opened entry and the file-local position of
+/// `filter`'s primary column without object-store IO: `None` while the file is
+/// unresolved, and `Some((_, None))` on an immutable field-ID mismatch.
+fn primary_column(
     shared: &PhaseBShared,
     filter: &PrimaryFixedFilter,
     file: &PartitionedFile,
-    mismatch: R,
-    decide: impl FnOnce(&PreparedColumnStats, u64) -> R,
-) -> Option<R> {
+) -> Option<(Arc<CachedOpenedVortexFile>, Option<usize>)> {
     let cached = crate::vortex_scan::lookup_cached_opened_vortex_file(
         shared.phase_b_source.vortex_session(),
         &shared.object_store,
         file,
     )?;
     let table_field = shared.spec.raw_schema.fields().get(filter.scan_col())?;
-    let Some(name) = file_column_name(table_field, cached.storage_schema()) else {
-        return Some(mismatch);
+    let col = match file_column_name(table_field, cached.storage_schema()) {
+        Some(name) => Some(
+            cached
+                .file()
+                .footer()
+                .dtype()
+                .as_struct_fields_opt()?
+                .find(name)?,
+        ),
+        None => None,
     };
-    let col = cached
-        .file()
-        .footer()
-        .dtype()
-        .as_struct_fields_opt()?
-        .find(name)?;
-    let index = cached.prepared_index()?.value();
-    Some(decide(index.columns.get(col)?, index.row_count))
+    Some((cached, col))
 }
 
-/// Evaluates file-level exclusion from resident stats (`None` retries later;
-/// `Some(false)` retains permanently on immutable field-ID mismatch).
+/// Evaluates file-level exclusion from resident file facts (`None` retries
+/// later; `Some(false)` retains permanently on immutable field-ID mismatch).
 fn decide_file_exclusion(
     shared: &PhaseBShared,
     filter: &PrimaryFixedFilter,
     file: &PartitionedFile,
 ) -> Option<bool> {
-    with_primary_stats(shared, filter, file, false, |col, rows| {
-        filter.excludes_stats(&col.file_stats, rows)
-    })
+    let (cached, col) = primary_column(shared, filter, file)?;
+    let Some(col) = col else {
+        return Some(false);
+    };
+    let index = cached.prepared_index()?.value();
+    Some(filter.excludes_stats(&index.columns.get(col)?.file_stats, index.row_count))
 }
 
-/// Returns `true` when resident file or granule stats prove `morsel` cannot
+/// Returns `true` when file or granule statistics prove `morsel` cannot
 /// contain a locked primary key. Range verdicts are never cached in the census.
+///
+/// Granule statistics are acquired for the primary column alone, and only for
+/// a row range its file facts did not already exclude.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::Execution`] if cancellation fires mid-walk.
-fn should_skip_morsel(shared: &PhaseBShared, morsel: &Morsel) -> DataFusionResult<bool> {
+/// Returns [`DataFusionError::Execution`] if cancellation fires while
+/// acquiring or walking granules.
+async fn should_skip_morsel(shared: &PhaseBShared, morsel: &Morsel) -> DataFusionResult<bool> {
     let file = &morsel.file;
     if shared
         .matcher
@@ -1035,10 +1041,28 @@ fn should_skip_morsel(shared: &PhaseBShared, morsel: &Morsel) -> DataFusionResul
     else {
         return Ok(false);
     };
-    with_primary_stats(shared, filter, file, Ok(false), |col, n| {
-        filter.excludes_range(&col.granules, rows, n, shared.attempt_cancel.as_ref())
+    let Some((cached, Some(col))) = primary_column(shared, filter, file) else {
+        return Ok(false);
+    };
+    let Some(index) = cached.prepared_index().map(|entry| entry.value()) else {
+        return Ok(false);
+    };
+    crate::vortex_scan::acquire_column_granules(
+        shared.phase_b_source.vortex_session(),
+        &shared.object_store,
+        file,
+        (index, col),
+        shared.attempt_cancel.as_ref(),
+    )
+    .await?;
+    index.columns.get(col).map_or(Ok(false), |stats| {
+        filter.excludes_range(
+            &stats.granules,
+            rows,
+            index.row_count,
+            shared.attempt_cancel.as_ref(),
+        )
     })
-    .unwrap_or(Ok(false))
 }
 
 /// Resolves the file-local column name that stores `table_field` in a file
@@ -1098,11 +1122,12 @@ pub(super) async fn run_phase_b_worker(
     let mut tile_scratch = PrimaryTileScratch::for_filter(shared.matcher.primary_fixed.as_ref());
 
     let vx_session = shared.phase_b_source.vortex_session().clone();
-    let (pco_scratch_res, worker_session) = crate::vortex_engine::create_worker_execution_session(
-        &vx_session,
-        &shared.pool,
-        &format!("FusedUnorderedLimitExec[pco:{worker_idx}]"),
-    );
+    let (pco_scratch_res, worker_session) =
+        crate::vortex_scan::worker_session::create_worker_execution_session(
+            &vx_session,
+            &shared.pool,
+            &format!("FusedUnorderedLimitExec[pco:{worker_idx}]"),
+        );
     let ctx = worker_session.create_execution_ctx();
     drop(worker_session);
     let resolver = SpanProbeDictResolver::new(
@@ -1134,7 +1159,7 @@ pub(super) async fn run_phase_b_worker(
     while let Some(morsel) = next_phase_b_morsel(&shared.scheduler, worker_idx, &mut claim) {
         check_cancelled(shared.attempt_cancel.as_ref())?;
         let morsel_units = morsel.units;
-        if should_skip_morsel(&shared, &morsel)? {
+        if should_skip_morsel(&shared, &morsel).await? {
             shared
                 .scheduler
                 .record_skipped_for_worker(worker_idx, morsel_units);
@@ -1356,11 +1381,12 @@ pub(super) async fn run_parallel_escape_worker(
         init_cap,
     ))?;
     let vx_session = shared.spec.vortex_source.vortex_session().clone();
-    let (pco_scratch_res, worker_session) = crate::vortex_engine::create_worker_execution_session(
-        &vx_session,
-        &shared.pool,
-        &format!("FusedUnorderedLimitExec[escape_pco:{worker_idx}]"),
-    );
+    let (pco_scratch_res, worker_session) =
+        crate::vortex_scan::worker_session::create_worker_execution_session(
+            &vx_session,
+            &shared.pool,
+            &format!("FusedUnorderedLimitExec[escape_pco:{worker_idx}]"),
+        );
     let ctx = worker_session.create_execution_ctx();
     drop(worker_session);
     let mut state = EscapeWorkerState {

@@ -398,3 +398,328 @@ impl PreparedPrimitiveAny {
         }
     }
 }
+
+/// Per-column context passed to [`decode_column_with_prepared_lane`].
+struct PreparedLaneColumnCtx<'a> {
+    /// Immutable file identity for the currently active morsel, if known.
+    file_identity: Option<crate::storage::file_cache::ObjectIdentity>,
+    /// Projected column index within `needed_scan_cols`.
+    col_idx: usize,
+    /// Optional parent `StructArray` validity mask and starting row offset
+    /// within that mask when the parent struct carries nulls.
+    parent_validity: Option<(&'a vortex::mask::Mask, usize)>,
+}
+
+/// Attempts to build a native non-lane [`super::vector::VortexColumn`]
+/// (`Constant`, `Dict`, `OnPair`, `RunEnd`, or FastLanes `PackedPrimitive`)
+/// when no parent validity mask must be intersected.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if Vortex code or validity execution fails.
+fn try_build_native_column_without_lane(
+    arr: &ArrayRef,
+    offset: usize,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> datafusion::error::Result<Option<super::vector::VortexColumn>> {
+    use super::vector;
+    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+    use vortex::array::arrays::{Constant, Slice};
+
+    if let Some(constant) = arr.as_opt::<Constant>() {
+        let mut scalar = constant.scalar().clone();
+        while let Some(ext) = scalar.as_extension_opt() {
+            scalar = ext.to_storage_scalar();
+        }
+        return Ok(Some(vector::VortexColumn::Constant { scalar, len }));
+    }
+    if let Some(dict_col) = vector::try_build_dict_column(arr, offset, len, ctx)? {
+        return Ok(Some(dict_col));
+    }
+    let mut unwrapped_arr = vector::unwrap_shared(arr.clone());
+    let mut unwrapped_off = offset;
+    while let Some(sliced) = unwrapped_arr.as_opt::<Slice>() {
+        unwrapped_off += sliced.slice_range().start;
+        unwrapped_arr = vector::unwrap_shared(sliced.child().clone());
+    }
+    if unwrapped_arr.as_opt::<vortex_onpair::OnPair>().is_some() {
+        return Ok(Some(vector::VortexColumn::OnPair {
+            array: unwrapped_arr,
+            offset: unwrapped_off,
+            len,
+        }));
+    }
+    let storage = vector::unwrap_prim_extension(unwrapped_arr);
+    if let Some(ree_col) = vector::try_build_run_end_column(&storage, unwrapped_off, len, ctx)? {
+        return Ok(Some(ree_col));
+    }
+    if vector::is_streamable_packed_int(&storage) {
+        let validity = storage
+            .validity()
+            .map_err(df_vortex_err)?
+            .execute_mask(storage.len(), ctx)
+            .map_err(df_vortex_err)?;
+        return Ok(Some(vector::VortexColumn::PackedPrimitive {
+            array: storage,
+            validity,
+            offset: unwrapped_off,
+            len,
+        }));
+    }
+    Ok(None)
+}
+
+/// Decodes one peeled column window through `lane`, preserving compatible
+/// preparation across windows while enforcing file, child, dictionary-slice,
+/// physical-type, and parent/child validity rebind boundaries.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if lane binding, window decoding,
+/// validity execution, or Arrow conversion fails.
+fn decode_column_with_prepared_lane(
+    arr: &ArrayRef,
+    offset: usize,
+    len: usize,
+    lane_ctx: PreparedLaneColumnCtx<'_>,
+    lane: &mut super::PreparedDecodeLane,
+    ctx: &mut ExecutionCtx,
+) -> datafusion::error::Result<super::vector::VortexColumn> {
+    use super::vector;
+    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+    use vortex::array::arrays::{PrimitiveArray, Slice};
+    use vortex::arrow::ExecuteArrowExt as _;
+
+    if lane_ctx.parent_validity.is_none()
+        && let Some(native) = try_build_native_column_without_lane(arr, offset, len, ctx)?
+    {
+        return Ok(native);
+    }
+
+    let mut unwrapped_arr = vector::unwrap_shared(arr.clone());
+    let mut unwrapped_off = offset;
+    while let Some(sliced) = unwrapped_arr.as_opt::<Slice>() {
+        unwrapped_off += sliced.slice_range().start;
+        unwrapped_arr = vector::unwrap_shared(sliced.child().clone());
+    }
+    let storage = vector::unwrap_prim_extension(unwrapped_arr);
+    let dict_slice = super::extract_segment_identity_from_array(&storage).map(|id| {
+        (
+            u32::try_from(lane_ctx.col_idx).unwrap_or(u32::MAX),
+            id.segment_id,
+        )
+    });
+
+    let (bind_arr, win_range, owned_parent) =
+        if let Some((parent_mask, struct_win_start)) = lane_ctx.parent_validity {
+            if parent_mask.len() == storage.len() && struct_win_start == unwrapped_off {
+                (
+                    storage,
+                    unwrapped_off..(unwrapped_off + len),
+                    Some(parent_mask.clone()),
+                )
+            } else if parent_mask.len() == arr.len() && struct_win_start == offset {
+                (
+                    vector::unwrap_prim_extension(arr.clone()),
+                    offset..(offset + len),
+                    Some(parent_mask.clone()),
+                )
+            } else {
+                let sliced_storage = storage
+                    .slice(unwrapped_off..(unwrapped_off + len))
+                    .map_err(df_vortex_err)?;
+                let sliced_parent = parent_mask.slice(struct_win_start..(struct_win_start + len));
+                (sliced_storage, 0..len, Some(sliced_parent))
+            }
+        } else {
+            (storage, unwrapped_off..(unwrapped_off + len), None)
+        };
+    lane.bind(
+        &bind_arr,
+        lane_ctx.file_identity,
+        dict_slice,
+        owned_parent.as_ref(),
+        ctx,
+    )
+    .map_err(df_vortex_err)?;
+    let decoded = lane.decode_window(win_range, ctx).map_err(df_vortex_err)?;
+
+    if decoded.dtype().is_primitive() {
+        let prim = decoded
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(df_vortex_err)?;
+        let validity = prim
+            .as_ref()
+            .validity()
+            .map_err(df_vortex_err)?
+            .execute_mask(prim.len(), ctx)
+            .map_err(df_vortex_err)?;
+        return Ok(vector::VortexColumn::Primitive {
+            array: prim,
+            validity,
+            offset: 0,
+            len,
+        });
+    }
+    Ok(vector::VortexColumn::ArrowFallback {
+        array: decoded.execute_arrow(None, ctx).map_err(df_vortex_err)?,
+        offset: 0,
+        len,
+    })
+}
+
+/// Peels one struct leaf window `(leaf, base_off, base_len)` into
+/// common-refinement [`super::vector::DecodedSegment`]s using `lanes`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if struct execution or column decoding fails.
+fn peel_struct_leaf_with_prepared_lanes(
+    leaf: ArrayRef,
+    base_range: Range<usize>,
+    needed_cols: &[usize],
+    file_identity: Option<crate::storage::file_cache::ObjectIdentity>,
+    lanes: &mut [super::PreparedDecodeLane],
+    ctx: &mut ExecutionCtx,
+    segments: &mut Vec<super::vector::DecodedSegment>,
+) -> datafusion::error::Result<()> {
+    use super::vector;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+
+    let (base_off, base_len) = (base_range.start, base_range.len());
+    let struct_arr = leaf.execute::<StructArray>(ctx).map_err(df_vortex_err)?;
+    if needed_cols.is_empty() {
+        segments.push(vector::DecodedSegment {
+            len: base_len,
+            columns: Vec::new(),
+        });
+        return Ok(());
+    }
+    let struct_mask = struct_arr
+        .as_ref()
+        .validity()
+        .map_err(df_vortex_err)?
+        .execute_mask(struct_arr.len(), ctx)
+        .map_err(df_vortex_err)?;
+    let parent_mask = (!struct_mask.all_true()).then_some(struct_mask);
+
+    let mut col_runs: Vec<Vec<(ArrayRef, usize, usize, usize)>> =
+        Vec::with_capacity(needed_cols.len());
+    let mut boundaries = Vec::with_capacity(8);
+    boundaries.push(0_usize);
+    boundaries.push(base_len);
+    for &col_idx in needed_cols {
+        let mut runs = Vec::new();
+        let field = struct_arr.unmasked_field(col_idx);
+        let unwrapped_field = vector::unwrap_shared(field.clone());
+        if parent_mask.is_some()
+            && unwrapped_field.len() == struct_arr.len()
+            && unwrapped_field
+                .as_opt::<vortex::array::arrays::Chunked>()
+                .is_none()
+        {
+            runs.push((unwrapped_field, base_off, base_len, 0));
+        } else {
+            vector::peel_chunked_and_slice(field, base_off, base_len, 0, &mut runs);
+        }
+        let mut pos = 0_usize;
+        for &(_, _, rlen, _) in &runs {
+            pos += rlen;
+            boundaries.push(pos);
+        }
+        col_runs.push(runs);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut cursors: Vec<(usize, usize)> = vec![(0, 0); needed_cols.len()];
+    for win in boundaries.windows(2) {
+        let seg_len = win[1] - win[0];
+        if seg_len == 0 {
+            continue;
+        }
+        let struct_win_start = base_off + win[0];
+        let mut seg_cols = Vec::with_capacity(needed_cols.len());
+        for (ci, runs) in col_runs.iter().enumerate() {
+            let (run_idx, run_consumed) = &mut cursors[ci];
+            let (arr_ref, run_off, run_len, _) = &runs[*run_idx];
+            let col = decode_column_with_prepared_lane(
+                arr_ref,
+                *run_off + *run_consumed,
+                seg_len,
+                PreparedLaneColumnCtx {
+                    file_identity,
+                    col_idx: ci,
+                    parent_validity: parent_mask.as_ref().map(|m| (m, struct_win_start)),
+                },
+                &mut lanes[ci],
+                ctx,
+            )?;
+            seg_cols.push(col);
+            *run_consumed += seg_len;
+            if *run_consumed == *run_len {
+                *run_idx += 1;
+                *run_consumed = 0;
+            }
+        }
+        segments.push(vector::DecodedSegment {
+            len: seg_len,
+            columns: seg_cols,
+        });
+    }
+    Ok(())
+}
+
+/// Peels a [`vortex_datafusion::VortexScanBatch`] into common-refinement
+/// [`super::vector::DecodedSegment`]s while retaining per-column
+/// [`super::PreparedDecodeLane`]s across compatible windows using `ctx`'s
+/// allocator-equipped execution session.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if Vortex struct execution, prepared-lane
+/// decoding, or Arrow conversion fails.
+pub(crate) fn peel_scan_batch_with_prepared_lanes(
+    batch: vortex_datafusion::VortexScanBatch,
+    needed_cols: &[usize],
+    file_identity: Option<crate::storage::file_cache::ObjectIdentity>,
+    lanes: &mut Vec<super::PreparedDecodeLane>,
+    ctx: &mut ExecutionCtx,
+) -> datafusion::error::Result<Vec<super::vector::DecodedSegment>> {
+    use super::vector;
+    use vortex_datafusion::VortexScanBatch;
+
+    let chunk = match batch {
+        VortexScanBatch::Arrow(rb) => {
+            return vector::peel_scan_batch(VortexScanBatch::Arrow(rb), needed_cols, ctx);
+        }
+        VortexScanBatch::Vortex(chunk) => chunk,
+    };
+    if chunk.is_empty() {
+        return Ok(Vec::new());
+    }
+    if lanes.len() < needed_cols.len() {
+        lanes.resize_with(needed_cols.len(), super::PreparedDecodeLane::new);
+    }
+
+    let mut outer_slices = Vec::new();
+    vector::peel_chunked_and_slice(&chunk, 0, chunk.len(), 0, &mut outer_slices);
+    let mut segments = Vec::with_capacity(outer_slices.len());
+    for (leaf, base_off, base_len, _) in outer_slices {
+        if base_len == 0 {
+            continue;
+        }
+        peel_struct_leaf_with_prepared_lanes(
+            leaf,
+            base_off..(base_off + base_len),
+            needed_cols,
+            file_identity,
+            lanes,
+            ctx,
+            &mut segments,
+        )?;
+    }
+    Ok(segments)
+}

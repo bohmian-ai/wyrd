@@ -500,7 +500,7 @@ impl OracleQueryScanStats {
                 stats.physical_metrics.push(top_k.metrics_set().clone());
             }
         }
-        if let Some(fused) = plan.downcast_ref::<super::vortex_engine::VortexAggregateExec>() {
+        if let Some(fused) = plan.downcast_ref::<super::aggregate_exec::VortexAggregateExec>() {
             Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }
         if let Some(source) = plan.downcast_ref::<LiveScribeExec>() {
@@ -766,6 +766,7 @@ use hot_files::cached_published_files;
 pub(super) use hot_files::hot_parquet_scan;
 pub(super) use hot_files::published_files;
 
+pub(in crate::oracle) use provider::OwnedHllUnionDemand;
 #[cfg(test)]
 use provider::{
     MAX_SCAN_MEMO_ENTRIES, filter_column_compressed_bytes, filter_referenced_schema,
@@ -773,7 +774,9 @@ use provider::{
     should_admit_cache_writes_for_scan, should_admit_range_cache_writes,
 };
 pub(crate) use provider::{OracleTableInputs, OracleTableProvider};
-pub(super) use provider::{project_batch, select_schema_by_name, vortex_scan_concurrency};
+pub(super) use provider::{
+    project_batch, record_pre_pruned_metrics, select_schema_by_name, vortex_scan_concurrency,
+};
 
 pub(super) use warehouse_reads::iceberg_datafusion_error;
 #[cfg(test)]

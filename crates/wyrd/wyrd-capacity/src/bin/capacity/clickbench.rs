@@ -1,23 +1,22 @@
 //! ClickHouse ClickBench benchmark runner for Bifrost.
 //!
-//! Downloads ClickBench's official partitioned Parquet dataset
-//! (`hits_{0..99}.parquet`), normalizes its 105-column schema for Apache
-//! Iceberg, ingests all rows through `Bifrost::bulk_load` (or
-//! `Bifrost::write_batch` + Scribe + Forge compaction under `--tuned`) into
-//! `bifrost.datasets.hits`, restarts the release `wyrd-server` (16 vCPU / 32
-//! GiB benchmark pod shape) to clear all in-process caches, and runs the 43
-//! official ClickBench SQL queries (3 runs per query: 1 cold + 2 hot) with
-//! optional CPU/heap profiling and DataFusion result verification.
+//! Downloads ClickBench's official monolithic `hits.parquet` (or partitioned
+//! `hits_{0..N-1}.parquet` for `--files < 100` smoke runs), normalizes its
+//! 105-column schema for Apache Iceberg, ingests all rows through
+//! `Bifrost::bulk_load` (or `Bifrost::write_batch` + Scribe + Forge compaction
+//! under `--tuned`) into `bifrost.datasets.hits` with `fsync`/`sync` inside
+//! the timed load window, measures cold `startup_time` (median of 3 restarts),
+//! runs the 43 official ClickBench SQL queries with per-query
+//! `stop -> flush-caches.sh -> start -> TRIES=3` (1 true cold + 2 hot), and
+//! records final post-query on-disk `data_size`.
 
-use arrow::array::{Array, ArrayRef, BinaryArray, LargeBinaryArray, RecordBatch, StringBuilder};
+use arrow::array::{Array, ArrayRef, RecordBatch};
 use arrow::compute::{
     CastOptions, SortColumn, SortOptions, cast, cast_with_options, concat_batches,
     lexsort_to_indices, take,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use futures_util::StreamExt as _;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -64,9 +63,21 @@ use work_reports::{
     finalize_runtime_memory_capture, open_allocation_window, write_work_and_memory_json,
 };
 
-/// Base URL of ClickBench's official 100-file partitioned Parquet dataset.
+/// Official ClickBench monolithic `hits.parquet` dataset URL.
+const CLICKBENCH_SINGLE_PARQUET_URL: &str =
+    "https://datasets.clickhouse.com/hits_compatible/hits.parquet";
+
+/// Base URL of ClickBench's 100-file partitioned Parquet dataset (used when
+/// `--files < 100` or an existing partitioned `--data-dir` is supplied).
 const CLICKBENCH_BASE_URL: &str =
     "https://datasets.clickhouse.com/hits_compatible/athena_partitioned";
+
+/// Official ClickBench exact full-dataset row count (`99,997,497`).
+const EXPECTED_FULL_CLICKBENCH_ROWS: u64 = 99_997_497;
+
+/// Official ClickBench partial-load guard: the full 100M-row `hits` dataset
+/// never compresses below 5 GB on disk.
+const MIN_FULL_CLICKBENCH_DATA_BYTES: u64 = 5_000_000_000;
 
 /// Total number of partitions in ClickBench's official `hits_partitioned` dataset.
 const TOTAL_PARTITIONS: usize = 100;
@@ -184,6 +195,18 @@ pub enum ClickBenchRunMode {
     LoadOnly,
 }
 
+/// Server lifecycle isolation across ClickBench queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColdRunIsolation {
+    /// Restart `wyrd-server` and flush OS page caches before every query so
+    /// repetition 1 of every query is a true cold run (official ClickBench).
+    #[default]
+    PerQueryRestart,
+    /// Reuse one server process across all queries (`--shared-server` or
+    /// single-PID diagnostic/profiler modes; non-official, tagged `"no-cold"`).
+    SharedServer,
+}
+
 /// Parsed CLI configuration for `capacity clickbench`.
 #[derive(Debug, Clone, Default)]
 pub struct ClickBenchConfig {
@@ -210,6 +233,8 @@ pub struct ClickBenchConfig {
     /// `(CounterID, EventDate, UserID, EventTime)` sort order, Bloom filters on
     /// high-cardinality filter columns, and Forge compaction).
     pub tuned: bool,
+    /// Server lifecycle isolation across queries (`--cold-per-query`).
+    pub cold_isolation: ColdRunIsolation,
     /// Whether to permit a dirty git working tree.
     pub allow_dirty: bool,
     /// Exclusive measurement mode for this invocation.
@@ -269,13 +294,48 @@ pub struct LoadMetrics {
     #[serde(default)]
     pub total_vortex_objects: u64,
     /// Detected published object format (`"vortex"`, `"parquet"`, or `"mixed"`).
-    #[serde(default = "default_storage_format")]
+    #[serde(default)]
     pub storage_format: String,
+    /// Official ClickBench cold server `startup_time` (median of 3 restarts
+    /// with OS page-cache flush), in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_time_secs: Option<f64>,
+    /// Where each cold-start sample behind `startup_time_secs` spent its time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup_breakdown: Vec<StartupBreakdown>,
 }
 
-/// Default storage format when loading older saved state JSON without the field.
-fn default_storage_format() -> String {
-    "parquet".to_owned()
+/// Where one cold-start sample behind `startup_time` spent its time.
+///
+/// Diagnostic only: `startup_time` is computed from the same clock readings but
+/// never from these fields.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StartupBreakdown {
+    /// Measured: process spawn until the first successful probe was sent.
+    pub ready_ms: f64,
+    /// Measured: duration of that probe.
+    pub probe_ms: f64,
+    /// Measured: fastest of the three warm probes that followed it.
+    pub warm_probe_ms: f64,
+    /// Derived, not measured: `probe_ms` less `warm_probe_ms`.
+    ///
+    /// The official probe names the benchmark table, so its first run resolves
+    /// that table, and `startup_time` includes the cost. This is an upper
+    /// estimate of it: the difference also holds every other first-request
+    /// cost.
+    pub table_resolution_ms_estimate: f64,
+}
+
+/// One query's own cold restart and the measured run that followed it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ColdQueryStart {
+    /// Zero-based ClickBench query index.
+    pub query_id: usize,
+    /// Measured: process spawn until `/readyz` answered.
+    pub ready_ms: f64,
+    /// Measured: the query's official first run, the first request the
+    /// restarted server received; `None` when it failed.
+    pub first_query_ms: Option<f64>,
 }
 
 /// Standard ClickBench result JSON filename.
@@ -317,6 +377,10 @@ pub struct QueryTiming {
     pub rows: Option<usize>,
     /// First error encountered for this query, if any.
     pub error: Option<String>,
+    /// Milliseconds from spawn to `/readyz` of the restart before this query,
+    /// when it had one of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_ready_ms: Option<f64>,
     /// Server process resident memory and peak high-water mark observed for
     /// this query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +448,12 @@ impl QueryTiming {
 /// Wyrd-specific metadata stored beside ClickBench's standard JSON fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WyrdMetadata {
+    /// Where each cold-start sample behind `startup_time` spent its time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup_breakdown: Vec<StartupBreakdown>,
+    /// Each query's own cold restart and first run, in execution order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_queries: Vec<ColdQueryStart>,
     /// Git commit SHA of the workspace.
     pub commit: String,
     /// Whether the workspace had uncommitted changes.
@@ -453,18 +523,28 @@ pub struct ClickBenchResultJson {
     pub machine: String,
     /// Single-node cluster size.
     pub cluster_size: usize,
+    /// Official ClickBench untuned/tuned marker (`"no"` or `"yes"`).
+    #[serde(default = "default_tuned_no")]
+    pub tuned: String,
     /// Descriptive comment (pod shape and file count).
     pub comment: String,
     /// Benchmark tags.
     pub tags: Vec<String>,
     /// Load time in seconds (ClickBench standard field).
     pub load_time: f64,
+    /// Median cold startup time in seconds (`ClickHouse/ClickBench` standard field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_time: Option<f64>,
     /// Total on-disk storage footprint in bytes (ClickBench standard `du -sb` field).
     pub data_size: u64,
     /// ClickBench standard 43-entry result matrix: `[cold_s, hot1_s, hot2_s]`.
     pub result: Vec<Vec<Option<f64>>>,
     /// Wyrd-specific metadata and diagnostics.
     pub wyrd: WyrdMetadata,
+}
+
+fn default_tuned_no() -> String {
+    "no".to_owned()
 }
 
 /// End-to-end ClickBench benchmark runner.
@@ -491,6 +571,7 @@ impl ClickBenchRunner {
         let mut run_mode = ClickBenchRunMode::Full;
         let mut verify = false;
         let mut tuned = false;
+        let mut cold_isolation_override: Option<ColdRunIsolation> = None;
         let mut allow_dirty = false;
         let mut selected_mode: Option<ClickBenchMode> = None;
         let mut run_id: Option<String> = None;
@@ -576,6 +657,26 @@ impl ClickBenchRunner {
                     tuned = true;
                     i += 1;
                 }
+                "--cold-per-query" => {
+                    if cold_isolation_override == Some(ColdRunIsolation::SharedServer) {
+                        return Err(
+                            "--cold-per-query and --shared-server cannot be used together"
+                                .to_owned(),
+                        );
+                    }
+                    cold_isolation_override = Some(ColdRunIsolation::PerQueryRestart);
+                    i += 1;
+                }
+                "--shared-server" => {
+                    if cold_isolation_override == Some(ColdRunIsolation::PerQueryRestart) {
+                        return Err(
+                            "--cold-per-query and --shared-server cannot be used together"
+                                .to_owned(),
+                        );
+                    }
+                    cold_isolation_override = Some(ColdRunIsolation::SharedServer);
+                    i += 1;
+                }
                 "--allow-dirty" => {
                     allow_dirty = true;
                     i += 1;
@@ -640,7 +741,7 @@ impl ClickBenchRunner {
                 }
                 other => {
                     return Err(format!(
-                        "unknown clickbench flag '{other}'; expected --files, --queries, --family, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile <cpu|heap>, --diagnostics, --allocations, --hardware, --run-id, --reuse-regime, --control-diagnostics, --control-hardware, or --allow-dirty"
+                        "unknown clickbench flag '{other}'; expected --files, --queries, --family, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --cold-per-query, --shared-server, --profile <cpu|heap>, --diagnostics, --allocations, --hardware, --run-id, --reuse-regime, --control-diagnostics, --control-hardware, or --allow-dirty"
                     ));
                 }
             }
@@ -662,13 +763,30 @@ impl ClickBenchRunner {
         if run_mode == ClickBenchRunMode::LoadOnly && keep_state.is_none() {
             return Err("--load-only requires --keep-state <dir>".to_owned());
         }
+        let cold_isolation = cold_isolation_override.unwrap_or(match mode {
+            ClickBenchMode::Default => ColdRunIsolation::PerQueryRestart,
+            ClickBenchMode::Diagnostics
+            | ClickBenchMode::ProfileCpu
+            | ClickBenchMode::ProfileHeap
+            | ClickBenchMode::Allocations
+            | ClickBenchMode::Hardware => ColdRunIsolation::SharedServer,
+        });
+        let cold_per_query = cold_isolation == ColdRunIsolation::PerQueryRestart;
         if run_mode == ClickBenchRunMode::LoadOnly
-            && (!mode.official_latency_eligible()
+            && (cold_isolation_override == Some(ColdRunIsolation::PerQueryRestart)
+                || !mode.official_latency_eligible()
                 || control_diagnostics.is_some()
                 || control_hardware.is_some())
         {
             return Err(format!(
-                "query diagnostic flags (mode '{}') are not permitted with --load-only",
+                "query diagnostic or --cold-per-query flags (mode '{}') are not permitted with --load-only",
+                mode.slug()
+            ));
+        }
+        if cold_per_query && !matches!(mode, ClickBenchMode::Default | ClickBenchMode::Diagnostics)
+        {
+            return Err(format!(
+                "--cold-per-query cannot be combined with mode '{}' (requires a single server PID)",
                 mode.slug()
             ));
         }
@@ -690,6 +808,7 @@ impl ClickBenchRunner {
                 run_mode,
                 verify,
                 tuned,
+                cold_isolation,
                 allow_dirty,
                 mode,
                 run_id,
@@ -753,7 +872,7 @@ impl ClickBenchRunner {
         );
         create_immutable_run_dir(&out_dir)?;
 
-        let (pod_vcpus, pod_mem_bytes) = effective_server_pod_budget(&host);
+        let (pod_vcpus, pod_mem_bytes) = wyrd_capacity::release_server::effective_pod_budget(&host);
         eprintln!(
             "[clickbench] run_id={} host={} pod={}vCPU/{}GiB files={}/{} runs={} tuned={} verify={} mode={} eligible={}",
             run_id,
@@ -777,7 +896,9 @@ impl ClickBenchRunner {
         // probes never pollute query-phase artifacts.
         let load_server_env = clickbench_server_env(self.config.tuned, ClickBenchMode::Default);
 
-        let (parquet_files, server, load) = if let Some(state_dir) = &self.config.reuse_state {
+        let (parquet_files, mut server, mut load) = if let Some(state_dir) =
+            &self.config.reuse_state
+        {
             let (parquet_files, state) = self.prepare_reused_state(state_dir, &server_env).await?;
             let storage_dir = state_dir.join("storage");
             eprintln!(
@@ -804,7 +925,10 @@ impl ClickBenchRunner {
             (parquet_files, server, state.load)
         } else {
             let parquet_files = self.download_dataset().await?;
-            eprintln!("[clickbench] starting release wyrd-server (16 vCPU / 32 GiB)...");
+            eprintln!(
+                "[clickbench] starting release wyrd-server ({pod_vcpus} vCPU / {} GiB)...",
+                pod_mem_bytes >> 30
+            );
             let mut server = if let Some(state_dir) = &self.config.keep_state {
                 let storage_dir = state_dir.join("storage");
                 if storage_dir.exists() {
@@ -877,27 +1001,42 @@ impl ClickBenchRunner {
                 return Ok(0);
             }
 
-            eprintln!(
-                "{}; restarting server for cold queries...",
-                format_load_footprint(&load)
-            );
+            if self.config.cold_isolation == ColdRunIsolation::SharedServer {
+                eprintln!(
+                    "{}; restarting server for shared-server queries...",
+                    format_load_footprint(&load)
+                );
 
-            if let Err(error) = server.restart(&binary, &server_env).await {
-                let _ = server
-                    .stop(&out_dir.join("server-restart-failed.log"))
-                    .await;
-                return Err(format!("restart wyrd-server after load: {error}"));
+                if let Err(error) = server.restart(&binary, &server_env).await {
+                    let _ = server
+                        .stop(&out_dir.join("server-restart-failed.log"))
+                        .await;
+                    return Err(format!("restart wyrd-server after load: {error}"));
+                }
+            } else {
+                eprintln!(
+                    "{}; running official true-cold per-query cycle (stop -> flush OS page cache -> start before every query)...",
+                    format_load_footprint(&load)
+                );
             }
             (parquet_files, server, load)
         };
 
-        let client = bench_client(&server)?;
-        let bifrost = Bifrost::query_only(&client);
+        if self.config.cold_isolation == ColdRunIsolation::PerQueryRestart {
+            let (median, breakdown) =
+                storage::measure_cold_startup_time(&mut server, &binary, &server_env, &self.root)
+                    .await?;
+            load.startup_time_secs = Some(median);
+            load.startup_breakdown = breakdown;
+        }
 
         let profiles_dir = out_dir.join("profiles");
         let (mut timings, profile_note, mut work_collector, runtime_memory, mut hardware_report) =
-            self.execute_queries(&server, &bifrost, &profiles_dir, &cancel)
+            self.execute_queries(&mut server, &binary, &server_env, &profiles_dir, &cancel)
                 .await?;
+
+        let client = bench_client(&server)?;
+        let bifrost = Bifrost::query_only(&client);
 
         let verified_rows = if let Some(collector) = work_collector.as_mut() {
             let probe_ctx = generate_trace_context();
@@ -916,6 +1055,17 @@ impl ClickBenchRunner {
             ));
         }
         eprintln!("[clickbench] post-query COUNT(*) verified: {verified_rows} rows");
+
+        // Measure final post-query on-disk footprint BEFORE server.stop()
+        // consumes LocalServer and removes its temporary workdir (matching
+        // ClickHouse/ClickBench/lib/benchmark-common.sh::bench_data_size).
+        let mut final_storage = measure_published_storage(&server.storage_dir())?;
+        let extra_data_bytes =
+            storage::measure_directory_tree_bytes(&server.workdir().join(".wyrd"))?;
+        final_storage.total_disk_bytes = final_storage
+            .total_disk_bytes
+            .saturating_add(extra_data_bytes);
+        storage::apply_storage_metrics(&mut load, final_storage);
 
         let server_log = out_dir.join("server.log");
         let stop_error = server.stop(&server_log).await.err();
@@ -997,19 +1147,39 @@ impl ClickBenchRunner {
             println!("allocations: {}", alloc_path.display());
         }
 
-        let mut verification_passed = false;
-        if self.config.verify {
-            eprintln!("[clickbench] verifying query results against local DataFusion...");
-            self.verify_against_datafusion(&parquet_files, &timings)
-                .await?;
-            verification_passed = true;
-            eprintln!("[clickbench] DataFusion verification passed for all executed queries");
-        }
-
         let failures: Vec<String> = timings
             .iter()
             .filter_map(|t| t.error.as_ref().map(|e| format!("Q{}: {e}", t.query_id)))
             .collect();
+
+        let mut verification_passed = false;
+        if self.config.verify {
+            let (verifier_mem_bytes, verifier_partitions) =
+                report::verifier_resource_budget(pod_vcpus, pod_mem_bytes);
+            eprintln!(
+                "[clickbench] verifying query results against bounded local DataFusion (memory={} MiB, partitions={verifier_partitions})...",
+                verifier_mem_bytes >> 20
+            );
+            let verified_comparisons = self
+                .verify_against_datafusion(
+                    &parquet_files,
+                    &timings,
+                    verifier_mem_bytes,
+                    verifier_partitions,
+                )
+                .await?;
+            verification_passed = failures.is_empty();
+            if verification_passed {
+                eprintln!(
+                    "[clickbench] DataFusion verification passed for all {verified_comparisons} query/run comparison(s)"
+                );
+            } else {
+                return Err(format!(
+                    "DataFusion verification cannot pass with {} query failure(s)",
+                    failures.len()
+                ));
+            }
+        }
 
         let ctx = ReportContext {
             host: &host,
@@ -1119,13 +1289,20 @@ impl ClickBenchRunner {
         server_env: &[(&'static str, &'static str)],
     ) -> Result<(Vec<PathBuf>, state::SavedClickBenchState), String> {
         let state = state::read_saved_state(state_dir)?;
-        if self.config.files != state.manifest.dataset_checksum.file_count {
+        let expected_file_count = if self.config.files == TOTAL_PARTITIONS {
+            1
+        } else {
+            self.config.files
+        };
+        if state.manifest.dataset_checksum.file_count != expected_file_count {
             return Err(format!(
                 "state reuse validation failed (1 mismatch(es)); create a fresh state directory with --keep-state:\n  - dataset_checksum.file_count [requested]: expected={}, found={}",
-                state.manifest.dataset_checksum.file_count, self.config.files
+                state.manifest.dataset_checksum.file_count, expected_file_count
             ));
         }
-        let parquet_files = if self.config.verify {
+        let parquet_files = if self.config.files == TOTAL_PARTITIONS {
+            vec![self.config.data_dir.join("hits.parquet")]
+        } else if self.config.verify {
             self.download_dataset().await?
         } else {
             (0..self.config.files)
@@ -1171,7 +1348,16 @@ impl ClickBenchRunner {
         Ok((parquet_files, state))
     }
 
-    /// Downloads missing `hits_{0..N-1}.parquet` partitions into `data_dir`.
+    /// Ensures ClickBench input Parquet files exist in `data_dir`.
+    ///
+    /// Dataset representation is strictly deterministic by explicit intent:
+    /// - Full 100M runs (`--files 100`) ALWAYS use ClickBench's official
+    ///   monolithic `hits.parquet` (`https://datasets.clickhouse.com/hits_compatible/hits.parquet`).
+    /// - Subset smoke runs (`--files < 100`) ALWAYS use partitioned
+    ///   `hits_{0..N-1}.parquet` (never silently loading 100M `hits.parquet`).
+    ///
+    /// Syncs the filesystem after download/reuse so download writeback is
+    /// never charged to the timed load window.
     async fn download_dataset(&self) -> Result<Vec<PathBuf>, String> {
         fs::create_dir_all(&self.config.data_dir).map_err(|error| {
             format!(
@@ -1179,6 +1365,20 @@ impl ClickBenchRunner {
                 self.config.data_dir.display()
             )
         })?;
+        if self.config.files == TOTAL_PARTITIONS {
+            let dest = self.config.data_dir.join("hits.parquet");
+            if dest.is_file() && parquet_footer_valid(&dest) {
+                eprintln!(
+                    "[clickbench] using monolithic ClickBench Parquet file {}",
+                    dest.display()
+                );
+                storage::sync_filesystem()?;
+                return Ok(vec![dest]);
+            }
+            let path =
+                storage::download_single_hits_parquet(CLICKBENCH_SINGLE_PARQUET_URL, &dest).await?;
+            return Ok(vec![path]);
+        }
 
         let mut paths = Vec::with_capacity(self.config.files);
         let mut missing = Vec::new();
@@ -1199,6 +1399,7 @@ impl ClickBenchRunner {
                 paths.len(),
                 self.config.data_dir.display()
             );
+            storage::sync_filesystem()?;
             return Ok(paths);
         }
 
@@ -1263,6 +1464,7 @@ impl ClickBenchRunner {
         while let Some(joined) = tasks.join_next().await {
             joined.map_err(|error| format!("download task panicked: {error}"))??;
         }
+        storage::sync_filesystem()?;
 
         Ok(paths)
     }
@@ -1449,8 +1651,34 @@ impl ClickBenchRunner {
             receipt.rows_loaded
         };
 
+        let verified_load_rows = count_hits_rows(&Bifrost::query_only(&client)).await?;
+        if verified_load_rows != total_rows {
+            return Err(format!(
+                "post-load SELECT COUNT(*) mismatch: loaded {total_rows} rows, queried {verified_load_rows} rows"
+            ));
+        }
+        storage::sync_directory_and_fs(&server.storage_dir())?;
         let load_time_secs = load_started.elapsed().as_secs_f64();
-        let storage = measure_published_storage(&server.storage_dir())?;
+        let mut storage = measure_published_storage(&server.storage_dir())?;
+        storage.total_disk_bytes =
+            storage
+                .total_disk_bytes
+                .saturating_add(storage::measure_directory_tree_bytes(
+                    &server.workdir().join(".wyrd"),
+                )?);
+        if self.config.files == TOTAL_PARTITIONS {
+            if total_rows != EXPECTED_FULL_CLICKBENCH_ROWS {
+                return Err(format!(
+                    "post-load row count {total_rows} does not match ClickBench's expected {EXPECTED_FULL_CLICKBENCH_ROWS} rows"
+                ));
+            }
+            if storage.total_disk_bytes < MIN_FULL_CLICKBENCH_DATA_BYTES {
+                return Err(format!(
+                    "post-load data_size {} bytes is below ClickBench's 5 GB partial-load guard",
+                    storage.total_disk_bytes
+                ));
+            }
+        }
         let rows_per_sec = if load_time_secs > 0.0 {
             total_rows as f64 / load_time_secs
         } else {
@@ -1477,6 +1705,8 @@ impl ClickBenchRunner {
                 total_vortex_bytes: storage.total_vortex_bytes,
                 total_vortex_objects: storage.total_vortex_objects,
                 storage_format: storage.format,
+                startup_time_secs: None,
+                startup_breakdown: Vec::new(),
             },
             LoadedTableContext {
                 target_schema,
@@ -1486,11 +1716,13 @@ impl ClickBenchRunner {
         ))
     }
 
-    /// Runs the selected ClickBench queries `runs` times each with optional profiling.
+    /// Runs the selected ClickBench queries `runs` times each with optional
+    /// profiling and optional `--cold-per-query` server restarts.
     async fn execute_queries(
         &self,
-        server: &LocalServer,
-        bifrost: &Bifrost,
+        server: &mut LocalServer,
+        binary: &Path,
+        server_env: &[(&'static str, &'static str)],
         profiles_dir: &Path,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<
@@ -1573,7 +1805,18 @@ impl ClickBenchRunner {
             None
         };
         let limits = query_limits();
-        let mut loop_state = (timings, peak, work, hw, self, server, bifrost, cancel);
+        let initial_client = bench_client(server)?;
+        let initial_bifrost = Bifrost::query_only(&initial_client);
+        let mut loop_state = (
+            timings,
+            peak,
+            work,
+            hw,
+            self,
+            server,
+            initial_bifrost,
+            cancel,
+        );
         let loop_res = modes::run_queries_with_cancel(
             &selected,
             cancel,
@@ -1583,10 +1826,30 @@ impl ClickBenchRunner {
                 let sql = rewrite_hits_sql(&all_queries[query_id]);
                 let hw_cancel = Arc::clone(&hw_cancel);
                 Box::pin(async move {
+                    let mut restart_ready_ms = None;
+                    if runner.config.cold_isolation == ColdRunIsolation::PerQueryRestart {
+                        eprintln!(
+                            "[clickbench] Q{query_id:02}: stop -> flush OS page cache -> start wyrd-server for official cold run..."
+                        );
+                        let repo_root = runner.root.clone();
+                        let ready = srv.restart_after(binary, server_env, move |storage_dir, workdir| {
+                            storage::flush_os_page_cache_for_dirs(&[storage_dir, workdir], &repo_root)
+                        })
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "cold restart + OS cache flush before Q{query_id:02}: {error}"
+                            )
+                        })?;
+                        restart_ready_ms = Some(ready.as_secs_f64() * 1e3);
+                        let refreshed = bench_client(srv)?;
+                        *bf = Bifrost::query_only(&refreshed);
+                    }
                     let (runs, verify) = (runner.config.runs, runner.config.verify);
                     let mut timing = QueryTiming {
                         query_id,
                         sql: sql.clone(),
+                        restart_ready_ms,
                         ..QueryTiming::default()
                     };
                     let query_mem_sampler = srv.memory_peak();
@@ -1633,11 +1896,12 @@ impl ClickBenchRunner {
                         .and_then(|s| s.finish().ok())
                         .map(|r| r.peak);
                     let sampled_current = srv.resident_memory();
-                    *peak_rss = (*peak_rss).max(sampled_peak).max(sampled_current);
-                    timing.rss = (sampled_current.is_some() || peak_rss.is_some()).then_some(
+                    let query_peak = sampled_peak.max(sampled_current);
+                    *peak_rss = (*peak_rss).max(query_peak);
+                    timing.rss = (sampled_current.is_some() || query_peak.is_some()).then_some(
                         QueryRssMetrics {
                             current_rss_bytes: sampled_current,
-                            peak_rss_bytes: *peak_rss,
+                            peak_rss_bytes: query_peak,
                         },
                     );
                     timings.push(timing);
@@ -1646,7 +1910,7 @@ impl ClickBenchRunner {
             },
         )
         .await;
-        let (timings, _peak, work, hw, _, _, _, _) = loop_state;
+        let (timings, _peak, work, hw, _, server, _, _) = loop_state;
         let cancel_err = loop_res.err();
         let hw_report = hw.map(HardwarePerfCollector::finalize);
         if let Some(task) = hw_cancel_task {
@@ -1791,147 +2055,30 @@ impl ClickBenchRunner {
         Ok(())
     }
 
-    /// Cross-checks executed query results against local DataFusion reading the
-    /// downloaded Parquet files directly.
+    /// Cross-checks executed query results against a bounded, spill-capable
+    /// local DataFusion context reading the downloaded Parquet files directly.
     async fn verify_against_datafusion(
         &self,
         files: &[PathBuf],
         timings: &[QueryTiming],
-    ) -> Result<(), String> {
+        memory_limit_bytes: usize,
+        target_partitions: usize,
+    ) -> Result<usize, String> {
         let all_queries = bundled_queries()?;
-        let mut session_config = SessionConfig::new();
-        session_config
-            .options_mut()
-            .execution
-            .parquet
-            .binary_as_string = true;
-        let ctx = SessionContext::new_with_config(session_config);
-
-        let mut union_parts = Vec::with_capacity(files.len());
-        for (idx, path) in files.iter().enumerate() {
-            let table_name = format!("hits_raw_{idx}");
-            let path_str = path.to_string_lossy();
-            ctx.register_parquet(
-                &table_name,
-                path_str.as_ref(),
-                ParquetReadOptions::default(),
-            )
-            .await
-            .map_err(|error| format!("register {table_name} in DataFusion: {error}"))?;
-            union_parts.push(format!(
-                r#"SELECT * EXCEPT ("EventDate"), CAST(CAST("EventDate" AS INTEGER) AS DATE) AS "EventDate" FROM {table_name}"#
-            ));
-        }
-        let view_ddl = format!("CREATE VIEW hits AS {}", union_parts.join(" UNION ALL "));
-        ctx.sql(&view_ddl)
-            .await
-            .map_err(|error| format!("create hits view in DataFusion: {error}"))?
-            .collect()
-            .await
-            .map_err(|error| format!("materialize hits view: {error}"))?;
-
-        for timing in timings {
-            if timing.error.is_some() {
-                continue;
-            }
-            let df_sql = &all_queries[timing.query_id];
-            let df_batches = ctx
-                .sql(df_sql)
-                .await
-                .map_err(|error| format!("DataFusion plan Q{}: {error}", timing.query_id))?
-                .collect()
-                .await
-                .map_err(|error| format!("DataFusion exec Q{}: {error}", timing.query_id))?;
-
-            let df_row_count: usize = df_batches.iter().map(RecordBatch::num_rows).sum();
-            let bifrost_row_count = timing.rows.unwrap_or(0);
-            if df_row_count != bifrost_row_count {
-                return Err(format!(
-                    "verification mismatch on Q{}: Bifrost returned {bifrost_row_count} rows, DataFusion returned {df_row_count} rows",
-                    timing.query_id
-                ));
-            }
-            let df_rows = canonical_rows(&df_batches)?;
-            let df_col_names: Vec<String> = df_batches
-                .first()
-                .map(|b| {
-                    b.schema()
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let captured_runs: Vec<(usize, &[Vec<String>])> = timing
-                .run_rows
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, rows)| rows.as_deref().map(|r| (idx, r)))
-                .collect();
-            if captured_runs.is_empty() {
-                continue;
-            }
-
-            if timing.query_id == 17 {
-                let reference_groups = fetch_q17_reference_groups(&ctx, &captured_runs).await?;
-                for (run_idx, run_rows) in &captured_runs {
-                    verify_q17_membership(run_rows, &reference_groups, df_row_count)
-                        .map_err(|err| format!("Q17 run {}: {err}", run_idx + 1))?;
-                }
-            } else if timing.query_id == 24 {
-                let reference_timed = fetch_q24_reference_boundary(&ctx, df_row_count).await?;
-                for (run_idx, run_rows) in &captured_runs {
-                    verify_q24_ordered_boundary(run_rows, &reference_timed, df_row_count)
-                        .map_err(|err| format!("Q24 run {}: {err}", run_idx + 1))?;
-                }
-            } else if let Err(initial_err) = verify_all_runs(
-                timing.query_id,
-                timing.sample_col_names.as_deref().unwrap_or(&[]),
-                &df_col_names,
-                &timing.run_rows,
-                &df_rows,
-                None,
-            ) {
-                if let Some((key_col, has_limit, has_offset)) =
-                    ordered_sort_key_column(timing.query_id, &df_col_names)
-                    && (has_limit || has_offset)
-                    && !df_rows.is_empty()
-                {
-                    let mut boundary_keys = Vec::new();
-                    if has_offset && let Some(k) = df_rows.first().and_then(|r| r.get(key_col)) {
-                        boundary_keys.push(k.clone());
-                    }
-                    if has_limit
-                        && let Some(k) = df_rows.last().and_then(|r| r.get(key_col))
-                        && !boundary_keys
-                            .iter()
-                            .any(|existing| cells_match(existing, k))
-                    {
-                        boundary_keys.push(k.clone());
-                    }
-                    let pool = fetch_ordered_boundary_pool(
-                        &ctx,
-                        df_sql,
-                        key_col,
-                        &df_batches,
-                        &boundary_keys,
-                    )
-                    .await?;
-                    verify_all_runs(
-                        timing.query_id,
-                        timing.sample_col_names.as_deref().unwrap_or(&[]),
-                        &df_col_names,
-                        &timing.run_rows,
-                        &df_rows,
-                        Some(&pool),
-                    )?;
-                } else {
-                    return Err(initial_err);
-                }
-            }
-        }
-        Ok(())
+        let expected_query_ids: Vec<usize> = match &self.config.queries {
+            Some(ids) => ids.clone(),
+            None => (0..all_queries.len()).collect(),
+        };
+        let ctx =
+            report::build_bounded_verifier_context(memory_limit_bytes, target_partitions, None)?;
+        report::verify_timings_against_datafusion(
+            &ctx,
+            files,
+            timings,
+            &expected_query_ids,
+            self.config.runs,
+        )
+        .await
     }
 }
 
@@ -1960,7 +2107,7 @@ pub fn normalize_hits_schema(raw: &Schema) -> Schema {
                     other => other.clone(),
                 }
             };
-            Field::new(field.name(), target_type, true)
+            Field::new(field.name(), target_type, false)
         })
         .collect();
     Schema::new(fields)
@@ -2000,7 +2147,7 @@ pub fn normalize_hits_batch(
             };
             match cast_with_options(source, &DataType::Utf8, &strict) {
                 Ok(array) => array,
-                Err(_) => lossy_binary_to_utf8(source)?,
+                Err(_) => storage::lossy_binary_to_utf8(source)?,
             }
         } else {
             cast(source, target_field.data_type()).map_err(|error| {
@@ -2049,27 +2196,21 @@ fn format_load_footprint(load: &LoadMetrics) -> String {
     )
 }
 
-/// Default (`tuned = no`) physical layout declaring ClickBench's natural
-/// `(CounterID, EventDate)` sort order (matching `hits_{0..99}.parquet`'s
-/// ClickHouse `MergeTree` leading sort prefix) and selective Bloom filters on
-/// high-cardinality point-lookup columns (`UserID`, `URLHash`, `RefererHash`).
+/// Default (`tuned = no`) physical layout declaring ClickBench's canonical
+/// 5-column sort order `(CounterID, EventDate, UserID, EventTime, WatchID)`
+/// (matching ClickHouse `ORDER BY`) with zero manual secondary / Bloom indexes.
 pub(super) fn default_hits_layout() -> PhysicalLayoutWire {
     PhysicalLayoutWire {
         time_column: None,
         partition_by: Vec::new(),
         sort_keys: hits_sort_keys(),
-        bloom_columns: vec![
-            "UserID".to_owned(),
-            "URLHash".to_owned(),
-            "RefererHash".to_owned(),
-        ],
+        bloom_columns: Vec::new(),
     }
 }
 
-/// Physical layout for `--tuned` ClickBench runs: sorts row groups by
-/// `(CounterID, EventDate, UserID, EventTime)` ascending (mirroring ClickHouse's
-/// `MergeTree ORDER BY`) and enables Parquet Bloom filters on the high-cardinality
-/// equality-filter columns (`UserID`, `CounterID`, `RefererHash`, `URLHash`).
+/// Physical layout for `--tuned` ClickBench runs: sorts by
+/// `(CounterID, EventDate, UserID, EventTime, WatchID)` ascending and enables
+/// Bloom filters on high-cardinality equality-filter columns.
 pub(super) fn tuned_hits_layout() -> PhysicalLayoutWire {
     PhysicalLayoutWire {
         time_column: None,
@@ -2085,8 +2226,8 @@ pub(super) fn tuned_hits_layout() -> PhysicalLayoutWire {
 }
 
 /// Concatenates one partition's normalized batches and sorts them lexicographically
-/// by `(CounterID, EventDate, UserID, EventTime)` ascending (nulls last) so
-/// Scribe's published Parquet row groups preserve tight min/max statistics.
+/// by `(CounterID, EventDate, UserID, EventTime, WatchID)` ascending (nulls last)
+/// so Scribe's published row groups preserve tight min/max statistics.
 fn sort_hits_partition(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<RecordBatch, String> {
     let combined = concat_batches(schema, batches)
         .map_err(|error| format!("concat partition batches for sort: {error}"))?;
@@ -2094,7 +2235,7 @@ fn sort_hits_partition(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Re
         descending: false,
         nulls_first: false,
     };
-    let sort_columns = ["CounterID", "EventDate", "UserID", "EventTime"]
+    let sort_columns = HITS_SORT_COLUMNS
         .into_iter()
         .map(|name| {
             let idx = schema
@@ -2154,139 +2295,6 @@ fn bulk_prefetch_concurrency(total_files: usize) -> usize {
     bulk_prefetch_concurrency_for_cpus(cpus, total_files)
 }
 
-/// Reads and streams ClickBench Parquet partition files strictly sequentially
-/// (file `i` finishes completely before file `i + 1` emits any batch) into
-/// `batch_tx`, preserving deterministic locality for local BtrBlocks dictionary
-/// encoding.
-///
-/// # Errors
-///
-/// Returns an error string when any Parquet file cannot be opened or decoded,
-/// schema normalization fails, or the bulk-load stream channel closes early.
-fn stream_bulk_partitions_sequential(
-    files: &[PathBuf],
-    target_schema: &SchemaRef,
-    batch_tx: &tokio::sync::mpsc::Sender<Result<RecordBatch, std::io::Error>>,
-    load_started: Instant,
-) -> Result<u64, String> {
-    struct PrefetchReader {
-        idx: usize,
-        rx: std::sync::mpsc::Receiver<Result<RecordBatch, String>>,
-        handle: std::thread::JoinHandle<Result<u64, String>>,
-    }
-
-    let total_files = files.len();
-    let mut total_rows: u64 = 0;
-
-    // Prefetch Parquet files concurrently in proportion to configured CPU while
-    // preserving exact file order (hits_0, hits_1, ..., hits_{N-1}) on the
-    // outgoing bulk-load stream.
-    let prefetch = bulk_prefetch_concurrency(total_files);
-    let mut in_flight: std::collections::VecDeque<PrefetchReader> =
-        std::collections::VecDeque::with_capacity(prefetch);
-
-    let spawn_reader = |idx: usize, path: PathBuf, schema: SchemaRef| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<RecordBatch, String>>(8);
-        let handle = std::thread::Builder::new()
-            .name(format!("clickbench-parquet-{idx}"))
-            .spawn(move || read_parquet_partition_to_sync(&path, &schema, &tx))
-            .map_err(|error| format!("spawn Parquet reader thread: {error}"))?;
-        Ok::<_, String>(PrefetchReader { idx, rx, handle })
-    };
-
-    let mut next_to_spawn = 0_usize;
-    while next_to_spawn < total_files && in_flight.len() < prefetch {
-        in_flight.push_back(spawn_reader(
-            next_to_spawn,
-            files[next_to_spawn].clone(),
-            Arc::clone(target_schema),
-        )?);
-        next_to_spawn += 1;
-    }
-
-    while let Some(PrefetchReader { idx, rx, handle }) = in_flight.pop_front() {
-        while let Ok(batch_res) = rx.recv() {
-            match batch_res {
-                Ok(slice) => {
-                    batch_tx
-                        .blocking_send(Ok(slice))
-                        .map_err(|_| "bulk load batch channel closed".to_owned())?;
-                }
-                Err(error) => {
-                    let _ = batch_tx.blocking_send(Err(std::io::Error::other(error.clone())));
-                    return Err(error);
-                }
-            }
-        }
-        let file_rows = handle
-            .join()
-            .map_err(|_| "Parquet reader thread panicked".to_owned())??;
-        total_rows += file_rows;
-        let done = idx + 1;
-        if done.is_multiple_of(10) || done == total_files {
-            eprintln!(
-                "[clickbench] streamed {done}/{total_files} files ({total_rows} rows, {:.1}s elapsed)",
-                load_started.elapsed().as_secs_f64()
-            );
-        }
-        if next_to_spawn < total_files {
-            in_flight.push_back(spawn_reader(
-                next_to_spawn,
-                files[next_to_spawn].clone(),
-                Arc::clone(target_schema),
-            )?);
-            next_to_spawn += 1;
-        }
-    }
-    Ok(total_rows)
-}
-
-/// Opens `path` as a Parquet reader, skips empty batches, normalizes each
-/// batch to `target_schema`, passes it to `on_batch`, and returns the total
-/// decoded row count.
-fn for_each_normalized_hits_batch(
-    path: &Path,
-    target_schema: &SchemaRef,
-    mut on_batch: impl FnMut(RecordBatch) -> Result<(), String>,
-) -> Result<u64, String> {
-    let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|error| format!("read Parquet {}: {error}", path.display()))?
-        .with_batch_size(INGEST_BATCH_ROWS)
-        .build()
-        .map_err(|error| format!("build Parquet reader {}: {error}", path.display()))?;
-
-    let mut file_rows: u64 = 0;
-    for batch_result in reader {
-        let raw_batch = batch_result
-            .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
-        if raw_batch.num_rows() == 0 {
-            continue;
-        }
-        let batch = normalize_hits_batch(&raw_batch, target_schema)?;
-        file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
-        on_batch(batch)?;
-    }
-    Ok(file_rows)
-}
-
-/// Decodes one ClickBench Parquet partition file into a bounded sync channel
-/// for ordered prefetch streaming into `Bifrost::bulk_load`.
-fn read_parquet_partition_to_sync(
-    path: &Path,
-    target_schema: &SchemaRef,
-    batch_tx: &std::sync::mpsc::SyncSender<Result<RecordBatch, String>>,
-) -> Result<u64, String> {
-    for_each_normalized_hits_batch(path, target_schema, |batch| {
-        for slice in split_batch_by_bytes(batch, MAX_BULK_BATCH_BYTES) {
-            if batch_tx.send(Ok(slice)).is_err() {
-                return Err("bulk load prefetch channel closed".to_owned());
-            }
-        }
-        Ok(())
-    })
-}
-
 /// Decodes one ClickBench Parquet partition file for `--tuned` runs,
 /// normalizes its schema, sorts the partition by the tuned sort key, splits
 /// oversized batches, and enqueues each slice into `batch_tx`.
@@ -2302,10 +2310,11 @@ fn read_and_enqueue_tuned_partition(
     batch_tx: &tokio::sync::mpsc::Sender<RecordBatch>,
 ) -> Result<u64, String> {
     let mut partition_batches = Vec::new();
-    let file_rows = for_each_normalized_hits_batch(path, target_schema, |batch| {
-        partition_batches.push(batch);
-        Ok(())
-    })?;
+    let file_rows =
+        storage::for_each_normalized_hits_batch_in_group(path, None, target_schema, |batch| {
+            partition_batches.push(batch);
+            Ok(())
+        })?;
     if !partition_batches.is_empty() {
         let sorted = sort_hits_partition(target_schema, &partition_batches)?;
         for slice in split_batch_by_bytes(sorted, MAX_INGEST_BATCH_BYTES) {
@@ -2395,35 +2404,6 @@ fn split_batch_by_bytes(batch: RecordBatch, max_bytes: usize) -> Vec<RecordBatch
     out
 }
 
-/// Lossily converts a `Binary` or `LargeBinary` column to `Utf8`.
-fn lossy_binary_to_utf8(array: &ArrayRef) -> Result<ArrayRef, String> {
-    let mut builder = StringBuilder::with_capacity(array.len(), array.len() * 16);
-    if let Some(bin) = array.as_any().downcast_ref::<BinaryArray>() {
-        for idx in 0..bin.len() {
-            if bin.is_null(idx) {
-                builder.append_null();
-            } else {
-                builder.append_value(String::from_utf8_lossy(bin.value(idx)));
-            }
-        }
-        return Ok(Arc::new(builder.finish()));
-    }
-    if let Some(bin) = array.as_any().downcast_ref::<LargeBinaryArray>() {
-        for idx in 0..bin.len() {
-            if bin.is_null(idx) {
-                builder.append_null();
-            } else {
-                builder.append_value(String::from_utf8_lossy(bin.value(idx)));
-            }
-        }
-        return Ok(Arc::new(builder.finish()));
-    }
-    Err(format!(
-        "unexpected binary array type {:?}",
-        array.data_type()
-    ))
-}
-
 #[path = "clickbench_report.rs"]
 pub(crate) mod report;
 #[path = "clickbench_state.rs"]
@@ -2432,18 +2412,15 @@ mod state;
 mod storage;
 
 use report::{
-    ReportContext, build_result_json, canonical_rows, cells_match, count_hits_rows,
-    effective_server_pod_budget, fetch_ordered_boundary_pool, fetch_q17_reference_groups,
-    fetch_q24_reference_boundary, git_revision, merge_work_diagnostics_rss,
-    ordered_sort_key_column, publish_and_qualify, query_limits, render_diagnostics_console_table,
-    render_summary_markdown, render_summary_markdown_with_diagnostics,
-    render_summary_markdown_with_reports, to_gib, verify_all_runs, verify_q17_membership,
-    verify_q24_ordered_boundary,
+    ReportContext, build_result_json, canonical_rows, count_hits_rows, git_revision,
+    merge_work_diagnostics_rss, publish_and_qualify, query_limits,
+    render_diagnostics_console_table, render_summary_markdown,
+    render_summary_markdown_with_diagnostics, render_summary_markdown_with_reports, to_gib,
 };
 use storage::{
     bench_client, clickbench_server_env, default_data_dir, measure_published_storage,
     parquet_footer_valid, read_parquet_schema, restore_postgres_dump, save_clickbench_state,
-    trigger_global_forge_compaction,
+    stream_bulk_partitions_sequential, trigger_global_forge_compaction,
 };
 
 #[cfg(test)]

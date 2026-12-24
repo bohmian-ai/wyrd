@@ -19,6 +19,49 @@ pub fn invalidate_opened_vortex_file_and_sync(path: &Path, tenant: DataTenantId)
     opened_vortex_file_cache().invalidate_and_sync(path, tenant);
 }
 
+/// Least bytes the footer-level facts of `footer`'s file retain, before they
+/// are built.
+fn estimate_file_facts_bytes(footer: &vortex::file::Footer) -> usize {
+    let columns = footer
+        .dtype()
+        .as_struct_fields_opt()
+        .map_or(1, vortex::array::dtype::StructFields::nfields);
+    std::mem::size_of::<PreparedFileIndex>()
+        .saturating_add(columns.saturating_mul(std::mem::size_of::<PreparedColumnStats>()))
+}
+
+/// Publishes the footer-level facts of the validated file `key` names, or
+/// returns the resident ones, without reading any segment.
+///
+/// Returns `None` when the cache refuses them.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` fires while another
+/// caller publishes them.
+async fn publish_file_facts(
+    file_cache: &ImmutableFileCache,
+    key: PreparedIndexKey,
+    footer: &vortex::file::Footer,
+    sealed_schema: Option<&arrow::datatypes::Schema>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Option<Arc<ChargedEntry<PreparedFileIndex>>>> {
+    let estimated = estimate_file_facts_bytes(footer);
+    match file_cache
+        .try_get_or_insert_prepared_index_async(key, estimated, cancel, || async {
+            Ok::<_, std::convert::Infallible>(build_prepared_file_facts(footer, sealed_schema))
+        })
+        .await
+    {
+        Ok(CacheAdmissionOutcome::Cached(entry)) => Ok(Some(entry)),
+        Ok(CacheAdmissionOutcome::Uncached(_) | CacheAdmissionOutcome::Refused) => Ok(None),
+        Err(CacheAdmissionError::Cancelled) => Err(DataFusionError::Execution(
+            "prepared index preparation cancelled".to_owned(),
+        )),
+        Err(CacheAdmissionError::Build(never)) => match never {},
+    }
+}
+
 /// Test-only counter recording how many physical scan metadata lookups hit
 /// [`OpenedVortexFileCache`] through [`OpenedFileMetadataCache`].
 #[cfg(test)]
@@ -74,21 +117,30 @@ fn estimate_schema_bytes(schema: &SchemaRef) -> usize {
 static COLLECT_DICT_SLICE_COORDS_CALLS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// What [`CachedVortexMetadata`]'s `memory_size` reports for `file` (footer
+/// and seal metadata segments), before one is built.
+fn estimate_vortex_metadata_bytes(file: &VortexFile) -> usize {
+    let segments = file.loaded_metadata().into_iter().flat_map(|all| all.iter());
+    file.footer()
+        .approx_byte_size()
+        .unwrap_or(64 * 1024)
+        .saturating_add(segments.map(|(key, bytes)| key.len() + bytes.len()).sum())
+}
+
 /// Estimates actual retained metadata bytes for one [`CachedOpenedVortexFile`].
 ///
-/// Reuses [`CachedVortexMetadata::memory_size`] (footer + seal metadata
-/// segments), adds the retained sealed Arrow schema allocation, the entry's
-/// fixed inline struct size (which already includes `VortexFileSizingSummary`),
-/// `sizing_summary`'s heap allocations, and the cached dictionary-slice
-/// coordinate table.
+/// Starts from `metadata_bytes`, what its [`CachedVortexMetadata`] retains, and
+/// adds the sealed Arrow schema allocation, the entry's fixed inline struct
+/// size (which already includes `VortexFileSizingSummary`), `sizing_summary`'s
+/// heap allocations, and the cached dictionary-slice coordinate table.
 fn estimate_opened_file_bytes(
-    cached_metadata: &CachedVortexMetadata,
+    metadata_bytes: usize,
     storage_schema: &SchemaRef,
     sizing_summary: &crate::vortex::evidence::VortexFileSizingSummary,
     dict_slice_coords: &[DictSliceCoordEntry],
 ) -> usize {
     std::mem::size_of::<CachedOpenedVortexFile>()
-        .saturating_add(FileMetadata::memory_size(cached_metadata))
+        .saturating_add(metadata_bytes)
         .saturating_add(estimate_schema_bytes(storage_schema))
         .saturating_add(sizing_summary.estimated_heap_bytes())
         .saturating_add(
@@ -108,8 +160,8 @@ fn estimate_opened_file_bytes(
 struct ChargedOpenedFileMetadata {
     /// Cached footer and seal metadata segments.
     cached_metadata: Arc<CachedVortexMetadata>,
-    /// Shared once-cell publishing the [`PreparedFileIndex`] to opener
-    /// consumers as soon as a live governed scan prepares it.
+    /// Shared once-cell publishing the file's [`PreparedFileIndex`] facts to
+    /// opener consumers.
     prepared_index: Arc<OnceLock<Arc<ChargedEntry<PreparedFileIndex>>>>,
     /// Shared memory ledger reservation kept alive until the last owner drops.
     _reservation: Option<Arc<MetadataReservation>>,
@@ -282,7 +334,9 @@ fn walk_dict_slice_col(
     if layout.nchildren() == 0 {
         return;
     }
-    if layout.is::<DictLayoutTag>() {
+    if layout.is::<DictLayoutTag>()
+        || layout.is::<vortex::layout::layouts::dict::IndexedDict>()
+    {
         let current_slice = *slice_idx;
         *slice_idx = slice_idx.saturating_add(1);
         if let Ok(Some(values_layout)) = layout.slot(0) {
@@ -383,31 +437,45 @@ fn collect_dict_slice_coords(
 /// creation, seal validation, segment-source creation, range stream creation,
 /// range scheduling, resident rebinds, in-place advances, live-source
 /// ownership, and actual object-store bytes read.
+///
+/// Only populated under `test` / `test-support`; production builds compile out
+/// all 11 atomic fields so scan hot paths perform zero lifecycle atomic writes.
 #[derive(Debug, Default)]
 pub struct ScanLifecycleCounters {
     /// Number of underlying `VortexReadAt` readers constructed.
+    #[cfg(any(test, feature = "test-support"))]
     reader_creations: std::sync::atomic::AtomicU64,
     /// Number of `validate_file` calls executed for fresh file opens.
+    #[cfg(any(test, feature = "test-support"))]
     validated_file_creations: std::sync::atomic::AtomicU64,
     /// Number of cold or generation-changed `VortexSeal::read_schema` runs.
+    #[cfg(any(test, feature = "test-support"))]
     seal_validations: std::sync::atomic::AtomicU64,
     /// Number of segment-source bindings constructed during file opens.
+    #[cfg(any(test, feature = "test-support"))]
     source_creations: std::sync::atomic::AtomicU64,
     /// Number of per-range batch streams constructed.
+    #[cfg(any(test, feature = "test-support"))]
     stream_creations: std::sync::atomic::AtomicU64,
     /// Number of ranges scheduled onto scan workers.
+    #[cfg(any(test, feature = "test-support"))]
     range_schedulings: std::sync::atomic::AtomicU64,
     /// Number of ranges that built a new stream or reader on an already
     /// anchored live file.
+    #[cfg(any(test, feature = "test-support"))]
     resident_rebinds: std::sync::atomic::AtomicU64,
     /// Number of contiguous windows installed on an already running retained
     /// reader, building nothing.
+    #[cfg(any(test, feature = "test-support"))]
     in_place_advances: std::sync::atomic::AtomicU64,
     /// Number of currently anchored live sources held by [`LiveScanRangeOpener`].
+    #[cfg(any(test, feature = "test-support"))]
     active_live_sources: std::sync::atomic::AtomicUsize,
     /// Number of currently active [`LiveScanBatchStream`] range streams.
+    #[cfg(any(test, feature = "test-support"))]
     active_range_streams: std::sync::atomic::AtomicUsize,
     /// Cumulative bytes returned by underlying object-store reads.
+    #[cfg(any(test, feature = "test-support"))]
     bytes_read: std::sync::atomic::AtomicU64,
 }
 
@@ -452,6 +520,7 @@ impl ScanLifecycleSnapshot {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ScanLifecycleCounters {
     /// Creates zeroed [`ScanLifecycleCounters`].
     #[must_use]
@@ -582,17 +651,24 @@ impl ScanLifecycleCounters {
 }
 
 /// Session variable carrying [`ScanLifecycleCounters`], owning tenant, and
-/// optional weak [`FileMetadataCache`] handle on a forked scan
-/// [`VortexSession`].
+/// optional weak [`FileMetadataCache`] handle and segment caches on a forked
+/// scan [`VortexSession`].
 #[derive(Clone, Debug)]
 struct VortexScanLifecycleSession {
     /// Owning authenticated tenant for this scan source.
     tenant: DataTenantId,
     /// Separate lifecycle counters for this scan source.
+    #[cfg(any(test, feature = "test-support"))]
     counters: Arc<ScanLifecycleCounters>,
     /// Weak handle to the owning [`FileMetadataCache`] for zero-allocation
     /// lookup in [`OpenedVortexFileCache`].
     metadata_cache: Option<Weak<FileMetadataCache>>,
+    /// Node byte-range/segment cache for warehouse reads.
+    ranges: Option<Arc<RangeCache>>,
+    /// Unified tenant-isolated Layer-1 unwrapped segment cache.
+    immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Whether cold segment misses should admit raw bytes into `ranges`.
+    cache_writes: bool,
 }
 
 impl vortex::session::SessionVar for VortexScanLifecycleSession {
@@ -769,11 +845,13 @@ pub struct LiveScanBatchStream {
         DataFusionResult<vortex_datafusion::VortexScanBatch>,
     >,
     /// Optional lifecycle counters decremented when this range stream drops.
+    #[cfg(any(test, feature = "test-support"))]
     counters: Option<Arc<ScanLifecycleCounters>>,
 }
 
 impl LiveScanBatchStream {
-    /// Wraps `inner` without lifecycle-counter tracking (used for replay streams).
+    /// Wraps `inner` without lifecycle-counter tracking (used by tests).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn untracked(
         inner: futures_util::stream::BoxStream<
@@ -788,6 +866,7 @@ impl LiveScanBatchStream {
     }
 
     /// Wraps `inner` and records acquisition on `counters` until drop.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     fn tracked(
         inner: futures_util::stream::BoxStream<
@@ -800,6 +879,18 @@ impl LiveScanBatchStream {
             c.record_range_stream_acquired();
         }
         Self { inner, counters }
+    }
+
+    /// Wraps `inner` with zero lifecycle-counter overhead in production builds.
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[must_use]
+    fn from_stream(
+        inner: futures_util::stream::BoxStream<
+            'static,
+            DataFusionResult<vortex_datafusion::VortexScanBatch>,
+        >,
+    ) -> Self {
+        Self { inner }
     }
 }
 
@@ -814,6 +905,7 @@ impl futures_util::Stream for LiveScanBatchStream {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for LiveScanBatchStream {
     fn drop(&mut self) {
         if let Some(counters) = self.counters.take() {
@@ -838,6 +930,7 @@ pub struct LiveScanRangeOpener {
     /// dummy anchor streams or reconstructing openers.
     retained_scan: Option<vortex_datafusion::RetainedVortexFileScan>,
     /// Lifecycle counters tracking the retained live source pin until release.
+    #[cfg(any(test, feature = "test-support"))]
     anchor_counters: Option<Arc<ScanLifecycleCounters>>,
 }
 
@@ -854,6 +947,7 @@ impl LiveScanRangeOpener {
         Self {
             anchored_identity: None,
             retained_scan: None,
+            #[cfg(any(test, feature = "test-support"))]
             anchor_counters: None,
         }
     }
@@ -882,6 +976,7 @@ impl LiveScanRangeOpener {
         let matches_retained = self.anchored_identity.as_ref().is_some_and(|anchored| {
             anchored.matches_scan(source, store, file_scan_config, partition, &file)
         });
+        #[cfg(any(test, feature = "test-support"))]
         let counters = if matches_retained {
             self.anchor_counters.clone()
         } else {
@@ -890,6 +985,7 @@ impl LiveScanRangeOpener {
                 .get_opt::<VortexScanLifecycleSession>()
                 .map(|s| Arc::clone(&s.counters))
         };
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(counters) = counters.as_ref() {
             counters.record_range_scheduled();
         }
@@ -911,6 +1007,7 @@ impl LiveScanRangeOpener {
             if let Some(retained) = retained {
                 self.anchored_identity = Some(identity);
                 self.retained_scan = Some(retained);
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(c) = counters.as_ref() {
                     c.record_live_source_acquired();
                     self.anchor_counters = Some(Arc::clone(c));
@@ -918,13 +1015,17 @@ impl LiveScanRangeOpener {
             }
             (stream, false)
         };
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(counters) = counters.as_ref() {
             counters.record_stream_creation();
             if rebound {
                 counters.record_resident_rebind();
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
         let stream = LiveScanBatchStream::tracked(raw_stream, counters);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let stream = LiveScanBatchStream::from_stream(raw_stream);
         Ok((stream, rebound))
     }
 
@@ -932,6 +1033,7 @@ impl LiveScanRangeOpener {
     pub fn release(&mut self) {
         self.anchored_identity = None;
         self.retained_scan = None;
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(counters) = self.anchor_counters.take() {
             counters.record_live_source_released();
         }
@@ -988,7 +1090,7 @@ struct TenantVortexReaderFactory {
     /// Unified tenant-isolated [`ImmutableFileCache`] for Layer-1 unwrapped
     /// segments and prepared footer/granule statistics indexes.
     immutable_file_cache: Option<Arc<ImmutableFileCache>>,
-    /// Optional legacy dictionary cache also indexing dictionary slice coordinates.
+    /// Optional decoded dictionary cache also indexing dictionary slice coordinates.
     decoded_onpair_cache: Option<Arc<DecodedOnPairCache>>,
     /// Shared dictionary value segment -> `(col_id, dict_slice_id)` map.
     dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
@@ -997,6 +1099,7 @@ struct TenantVortexReaderFactory {
     /// Oracle metadata memory root for charging cached opened-file entries.
     metadata_resources: Option<OracleMetadataResources>,
     /// Separate scan lifecycle counters attached to this source.
+    #[cfg(any(test, feature = "test-support"))]
     counters: Arc<ScanLifecycleCounters>,
     /// Whether newly read segments should be admitted into `ranges`.
     cache_writes: bool,
@@ -1036,16 +1139,13 @@ impl TenantVortexReaderFactory {
         }
     }
 
-    /// Ensures `path`'s [`PreparedFileIndex`] (populating real per-granule
-    /// zoned auxiliary statistics, `sum_i128`/`sum_overflow`, `null_count`,
-    /// `nan_count`, `dict_code_range`, and stable Iceberg field IDs) is
-    /// populated in [`ImmutableFileCache`] for `self.tenant` via async
-    /// single-flight admission, respecting the attempt cancellation token.
+    /// Returns `object`'s footer-level facts, publishing them for this tenant
+    /// under the attempt's cancellation token when they are not resident.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if the query attempt is cancelled
-    /// while awaiting index preparation.
+    /// while another caller publishes them.
     async fn ensure_prepared_index(
         &self,
         object: ObjectIdentity,
@@ -1055,46 +1155,17 @@ impl TenantVortexReaderFactory {
         let Some(file_cache) = self.immutable_file_cache.as_ref() else {
             return Ok(None);
         };
-        let key = PreparedIndexKey {
-            tenant_id: self.tenant,
-            object,
-        };
-        if let Some(hit) = file_cache.get_prepared_index(&key) {
-            return Ok(Some(hit));
-        }
-        let col_count = vortex_file
-            .footer()
-            .statistics()
-            .map_or(0, |stats| stats.aggregates().len());
-        let est_granules = usize::try_from(vortex_file.row_count().div_ceil(8_192)).unwrap_or(1);
-        let estimated =
-            std::mem::size_of::<PreparedFileIndex>().saturating_add(col_count.saturating_mul(
-                std::mem::size_of::<PreparedColumnStats>().saturating_add(
-                    est_granules.saturating_mul(std::mem::size_of::<GranuleStats>()),
-                ),
-            ));
-        let session = oracle_vortex_session();
-        let cancel = self.attempt.cancellation_token();
-        let outcome = match file_cache
-            .try_get_or_insert_prepared_index_async(key, estimated, Some(&cancel), || async {
-                Ok::<_, ()>(
-                    build_prepared_file_index_from_file(vortex_file, sealed_schema, &session).await,
-                )
-            })
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(CacheAdmissionError::Cancelled) => {
-                return Err(DataFusionError::Execution(
-                    "prepared index preparation cancelled".to_owned(),
-                ));
-            }
-            Err(CacheAdmissionError::Build(())) => return Ok(None),
-        };
-        match outcome {
-            CacheAdmissionOutcome::Cached(entry) => Ok(Some(entry)),
-            CacheAdmissionOutcome::Uncached(_) | CacheAdmissionOutcome::Refused => Ok(None),
-        }
+        publish_file_facts(
+            file_cache,
+            PreparedIndexKey {
+                tenant_id: self.tenant,
+                object,
+            },
+            vortex_file.footer(),
+            sealed_schema,
+            Some(&self.attempt.cancellation_token()),
+        )
+        .await
     }
 
     /// Inserts a newly validated [`VortexFile`] into the process-wide
@@ -1119,15 +1190,18 @@ impl TenantVortexReaderFactory {
         // cache-only `SegmentSource` so `opened_vortex_file_cache()` never
         // pins a query's forked `VortexSession`, live segment source, or
         // per-query `RecyclingBufferAllocator` / `VortexAttemptContext`.
-        let sizing_segment_source: Arc<dyn SegmentSource> = match &self.ranges {
-            Some(ranges) => Arc::new(CacheOnlySegments {
-                cache: Arc::clone(ranges),
+        let sizing_segment_source: Arc<dyn SegmentSource> = if self.ranges.is_some()
+            || self.immutable_file_cache.is_some()
+        {
+            Arc::new(CacheOnlySegments {
+                cache: self.ranges.clone(),
                 immutable_file_cache: self.immutable_file_cache.clone(),
                 tenant: Some(self.tenant),
                 object,
                 path: cache_key,
-            }),
-            None => Arc::new(MetadataOnlySegments),
+            })
+        } else {
+            Arc::new(MetadataOnlySegments)
         };
         let sizing_file = VortexFile::new(
             vortex_file.footer().clone(),
@@ -1138,7 +1212,7 @@ impl TenantVortexReaderFactory {
         let sizing_summary =
             crate::vortex::evidence::VortexFileSizingSummary::from_footer(vortex_file.footer());
         let charged_bytes = estimate_opened_file_bytes(
-            &cached_metadata,
+            FileMetadata::memory_size(cached_metadata.as_ref()),
             storage_schema,
             &sizing_summary,
             &dict_slice_coords,
@@ -1204,6 +1278,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         file: &PartitionedFile,
         session: &VortexSession,
     ) -> DataFusionResult<Arc<dyn VortexReadAt>> {
+        #[cfg(any(test, feature = "test-support"))]
         self.counters.record_reader_creation();
         // Object-store segment reads may be admitted into the long-lived
         // node-wide `RangeCache`, so allocate them from the static/global
@@ -1215,13 +1290,25 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             session.handle(),
             self.ranges.clone(),
             self.cache_writes,
+            #[cfg(any(test, feature = "test-support"))]
             Some(Arc::clone(&self.counters)),
         )))
+    }
+
+    /// Reads the footer and seal alone at open, and optional metadata only when
+    /// the scan asks for it.
+    fn open_options(
+        &self,
+        _file: &PartitionedFile,
+        options: vortex::file::VortexOpenOptions,
+    ) -> vortex::file::VortexOpenOptions {
+        bound_optional_reads(options)
     }
 
     /// The node's byte cache for `file`'s segments when the leaf reads
     /// warehouse objects; staged runs read every segment from disk.
     fn segment_cache(&self, file: &PartitionedFile) -> Option<Arc<dyn SegmentCache>> {
+        #[cfg(any(test, feature = "test-support"))]
         self.counters.record_source_creation();
         if self.ranges.is_none() && self.immutable_file_cache.is_none() {
             return None;
@@ -1253,6 +1340,9 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
     /// `(file.path(), self.tenant)`, its sealed storage schema is reused
     /// without re-parsing the seal.
     ///
+    /// Publishes only what the footer states. No zone map, Bloom filter or NDV
+    /// segment is read here: each is acquired by the consumer that demands it.
+    ///
     /// # Errors
     ///
     /// Returns [`BifrostError::QueryTenantInvariant`] in its catalog
@@ -1264,6 +1354,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         vortex_file: &VortexFile,
         _from_cache: bool,
     ) -> DataFusionResult<Option<SchemaRef>> {
+        #[cfg(any(test, feature = "test-support"))]
         self.counters.record_validated_file_creation();
         let (object, cache_key) = segment_cache_key_for_meta(&file.object_meta);
         if let Some(cache) = &self.metadata_cache
@@ -1275,7 +1366,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             )
         {
             self.register_dict_slice_entries(cached.dict_slice_coords());
-            // Prepare via live governed `vortex_file` so uncached zoned stats publish cleanly.
+            // The facts were refused or not yet built when the file was cached.
             if cached.prepared_index().is_none()
                 && let Some(prepared) = self
                     .ensure_prepared_index(
@@ -1289,6 +1380,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             }
             return Ok(Some(Arc::clone(cached.storage_schema())));
         }
+        #[cfg(any(test, feature = "test-support"))]
         self.counters.record_seal_validation();
         let schema =
             VortexSeal::read_schema(vortex_file, self.tenant).map_err(|refusal| match refusal {

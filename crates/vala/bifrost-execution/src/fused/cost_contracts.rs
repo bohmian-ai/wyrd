@@ -40,7 +40,7 @@ use super::distinct_exec::spec::{
     DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec,
 };
 use super::keys::{GroupKey, GroupKeyTable};
-use super::merge::{ArenaStr, RiderKind};
+use super::merge::RiderKind;
 use super::spec::AggregateOutputMode;
 use super::test_support::{
     ProcessAllocScope, count_thread_allocation_stats, count_thread_allocations,
@@ -71,7 +71,6 @@ use crate::vortex_scan::bind_plan_attempt_context;
 // `dictionary/countwalk.rs` (owned by Wave P2) and verified in the combined
 // `verify:bifrost:cost-contracts` + `countwalk` merge gate.
 const _: () = assert!(size_of::<crate::engine::key::CodeRepresentative>() <= 8);
-const _: () = assert!(size_of::<ArenaStr>() <= 24);
 
 /// Distinct merge groups (`G`): large enough that any per-group reservation
 /// call, mutex lock acquisition, or heap allocation is far above its ceiling.
@@ -147,10 +146,9 @@ fn build_dict_distinct_131k_fixture() -> DictDistinctFixture {
 fn ingest_dict_fixture_tiles(
     worker: &mut EngineIngestWorker,
     fixture: &DictDistinctFixture,
-    session: &VortexSession,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<()> {
-    worker.consume_vortex_chunk(fixture.chunk.clone(), session, ctx)
+    worker.consume_vortex_chunk(fixture.chunk.clone(), ctx)
 }
 
 /// Builds the [`FusedDistinctSpec`] for dictionary-string `Utf8` grouping with
@@ -593,7 +591,7 @@ async fn assert_dict_distinct_131k_merge_and_refusal(
             &tight,
             cancel.clone(),
         )?;
-        ingest_dict_fixture_tiles(&mut tight_worker, fixture, session, &mut ctx)?;
+        ingest_dict_fixture_tiles(&mut tight_worker, fixture, &mut ctx)?;
         let res = tight_worker.finish()?;
         drop(res);
         Ok(())
@@ -627,9 +625,7 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
     )
     .expect("open worker");
     let ((ingest_res, ingest_allocs), ingest_reservations) = count_reservation_work(|| {
-        count_thread_allocation_stats(|| {
-            ingest_dict_fixture_tiles(&mut worker, &fixture, &session, &mut ctx)
-        })
+        count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut worker, &fixture, &mut ctx))
     });
     ingest_res.expect("131k dictionary-group ingest must succeed");
     assert!(
@@ -655,9 +651,7 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
     );
 
     let ((reprobe_res, reprobe_allocs), reprobe_reservations) = count_reservation_work(|| {
-        count_thread_allocation_stats(|| {
-            ingest_dict_fixture_tiles(&mut worker, &fixture, &session, &mut ctx)
-        })
+        count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut worker, &fixture, &mut ctx))
     });
     reprobe_res.expect("131k dictionary-group reprobe must succeed");
     assert!(

@@ -107,7 +107,8 @@ struct TopKWork {
     rebuilt_onpair_entries: u64,
     /// Dictionary entries decoded from non-`OnPair` encodings.
     rebuilt_other_entries: u64,
-    /// Dictionary entries judged directly from `VarBin` or `VarBinView`.
+    /// Dictionary entries judged directly from `VarBin`, `VarBinView`, or
+    /// `OnPair` length-only emptiness checks without rebuilding a view.
     direct_entries: u64,
     /// Dictionary entries routed through `DeferredFrontCoded`.
     deferred_entries: u64,
@@ -441,7 +442,7 @@ impl Phase1WorkerContext {
             .bytes_read
             .saturating_add(file_scanned_bytes(&morsel.file));
         scan.advance(
-            crate::vortex_engine::morsel::Morsel::new(morsel.group_idx, morsel.file, 1),
+            crate::vortex_scan::morsel::Morsel::new(morsel.group_idx, morsel.file, 1),
             &self.worker_cancel,
         )
         .await?;
@@ -630,7 +631,10 @@ impl Phase1WorkerContext {
             row_indices: None,
             file_idx,
             selected: None,
-            extra_scratch_bytes: local.primary_tile_scratch.allocated_bytes().saturating_add(local.selected.capacity()),
+            extra_scratch_bytes: local
+                .primary_tile_scratch
+                .allocated_bytes()
+                .saturating_add(local.selected.capacity()),
         };
         let mut ingestor = Phase1SegmentIngestor {
             spec: &self.spec,
@@ -643,8 +647,12 @@ impl Phase1WorkerContext {
             cancel: Some(&self.worker_cancel),
         };
         ingestor.prune_deferred_dict_heads();
-        let lane = lane.lane.as_slice::<u8>();
-        let handled = ingestor.ingest_deferred_front_coded(rows, (codes, codes_validity, *offset), values, Some(lane));
+        let handled = ingestor.ingest_deferred_front_coded(
+            rows,
+            (codes, codes_validity, *offset),
+            values,
+            Some(lane),
+        );
         if !matches!(handled, Ok(false)) {
             ingestor.resolver.retire_span();
         }
@@ -1503,6 +1511,76 @@ impl Phase1SegmentIngestor<'_> {
         )
     }
 
+    /// Attempts prepared tile ingestion for a `Primitive` or `PackedPrimitive`
+    /// primary sort column, canonicalizing an unsupported `PackedPrimitive`
+    /// slice once under reservation instead of falling through to per-row
+    /// slicing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on reservation exhaustion, execution error,
+    /// or cancellation.
+    fn try_ingest_prepared_or_canonical_primary(
+        &mut self,
+        rows: SegmentRows<'_>,
+        primary_col: &VortexColumn,
+        primary_dt: &DataType,
+        row_idx_buf_bytes: usize,
+        primary_tile_scratch: &mut TopKPrimaryScratch,
+        prepared_tiles_metric: Option<&datafusion::physical_plan::metrics::Count>,
+    ) -> DataFusionResult<bool> {
+        let (array, validity, offset, len, is_packed) = match primary_col {
+            VortexColumn::PackedPrimitive {
+                array,
+                validity,
+                offset,
+                len,
+            } => (array.clone(), validity, *offset, *len, true),
+            VortexColumn::Primitive {
+                array,
+                validity,
+                offset,
+                len,
+            } => (array.clone().into_array(), validity, *offset, *len, false),
+            _ => return Ok(false),
+        };
+        if self.dispatch_prepared_primary(
+            rows,
+            (&array, validity, offset, len),
+            row_idx_buf_bytes,
+            primary_tile_scratch,
+            prepared_tiles_metric,
+        )? {
+            return Ok(true);
+        }
+        if !is_packed {
+            return Ok(false);
+        }
+        let canon_bytes = len.saturating_mul(primary_dt.primitive_width().unwrap_or(8));
+        self.tracked.sync(
+            self.live_heap_bytes(rows.extra_scratch_bytes)
+                .saturating_add(canon_bytes),
+        )?;
+        let sliced = if offset == 0 && len == array.len() {
+            array
+        } else {
+            array
+                .slice(offset..offset + len)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        };
+        let prim_arr = sliced
+            .execute::<vortex::array::arrays::PrimitiveArray>(self.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .into_array();
+        self.dispatch_prepared_primary(
+            rows,
+            (&prim_arr, validity, 0, len),
+            row_idx_buf_bytes.saturating_add(canon_bytes),
+            primary_tile_scratch,
+            prepared_tiles_metric,
+        )
+    }
+
     /// General multi-column / primitive / string segment ingestion over the
     /// rows `selection.1` admits (`None` admits every row), with physical row
     /// indices `selection.0` and `row_idx_buf_bytes` of live auxiliary scratch.
@@ -1536,30 +1614,14 @@ impl Phase1SegmentIngestor<'_> {
             extra_scratch_bytes,
         };
 
-        let prepared_primary = match &seg.columns[primary_narrow] {
-            VortexColumn::PackedPrimitive {
-                array,
-                validity,
-                offset,
-                len,
-            } => Some((array.clone(), validity, *offset, *len)),
-            VortexColumn::Primitive {
-                array,
-                validity,
-                offset,
-                len,
-            } => Some((array.clone().into_array(), validity, *offset, *len)),
-            _ => None,
-        };
-        if let Some((array, validity, offset, len)) = prepared_primary
-            && self.dispatch_prepared_primary(
-                rows,
-                (&array, validity, offset, len),
-                row_idx_buf_bytes,
-                primary_tile_scratch,
-                prepared_tiles_metric,
-            )?
-        {
+        if self.try_ingest_prepared_or_canonical_primary(
+            rows,
+            &seg.columns[primary_narrow],
+            primary_dt,
+            row_idx_buf_bytes,
+            primary_tile_scratch,
+            prepared_tiles_metric,
+        )? {
             return Ok(());
         }
 
@@ -1716,7 +1778,7 @@ impl SpanProbeDictResolver {
         use vortex::array::arrays::struct_::StructArrayExt as _;
         use vortex::array::arrays::{Dict, Struct};
 
-        use crate::vortex_engine::vector::{
+        use crate::vortex_scan::vector::{
             unwrap_prim_extension, unwrap_shared, visit_chunked_and_slice,
         };
         let key_bytes = size_of::<FullDomainSlice>();

@@ -14,7 +14,10 @@ use bifrost_oracle::forge::{Forge as ForgeCoordinator, ForgeWorker};
 use bifrost_oracle::gate::{Gate, IngressAdmission};
 use bifrost_oracle::oracle::follower::{PhysicalPlanFollower, ScribeTailResolver};
 use bifrost_oracle::oracle::peer::{PeerSecurityAudit, PeerTicketVerifier};
-use bifrost_oracle::oracle::{AuthorizedQueryContext, Oracle as OracleEngine, OracleQueryStream};
+use bifrost_oracle::oracle::{
+    AuthorizedQueryContext, BootPrimingLimits, BootPrimingReport, Oracle as OracleEngine,
+    OracleQueryStream,
+};
 use bifrost_oracle::resources::{BifrostRoleResources, OracleResources, ScribeResources};
 use bifrost_oracle::scribe::ScribeImpl;
 use bifrost_oracle::scribe::tail_rpc::FetchLiveTailService;
@@ -23,6 +26,7 @@ use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use wyrd_auth_verify::TokenVerifier;
 use wyrd_server_foundation::{DeploymentProfile, EngineWorker, ServerPostgres, ServerTarget};
 use wyrd_server_outbox::{DiagnosticWriter, ScribeOutbox, ServerSpanSink};
@@ -101,9 +105,6 @@ pub struct OracleBuildInputs {
     pub peer: Arc<crate::oracle::OraclePeerRuntime>,
     /// Process drain signal, cancelled when the supervised drain begins.
     pub process_drain: CancellationToken,
-    /// Whether boot already activated the fence; `false` keeps heartbeats
-    /// unready until [`Oracle::activate`] runs once the peer listener serves.
-    pub activated: bool,
 }
 
 /// Composed inputs for one selected Scribe ingest role.
@@ -1729,6 +1730,43 @@ impl Bifrost {
             "bifrost_catalog_cache",
             Box::pin(async move { catalog.watch_cuts(shutdown).await }),
         ))
+    }
+
+    /// Starts the catalog cache listener now and primes Oracle's metadata
+    /// caches behind it, returning the running listener as the worker the
+    /// process supervises and what priming did.
+    ///
+    /// A process that serves no Oracle primes nothing and gets the worker
+    /// [`Self::refresh_worker`] returns, not yet running. Dropping the worker
+    /// stops the listener. Priming cannot fail startup; see
+    /// [`bifrost_oracle::oracle::Oracle::prime_boot_metadata`].
+    pub async fn primed_refresh_worker(
+        &self,
+        limits: &BootPrimingLimits,
+        boot_started: Instant,
+        postgres: &ServerPostgres,
+        shutdown: &CancellationToken,
+    ) -> (Option<EngineWorker>, Option<BootPrimingReport>) {
+        let Some((name, listener)) = self.refresh_worker(shutdown.clone()) else {
+            return (None, None);
+        };
+        let (Some(oracle), Some(directory)) = (self.oracle(), postgres.operator_pool()) else {
+            return (Some((name, listener)), None);
+        };
+        let listener = AbortOnDropHandle::new(tokio::spawn(listener));
+        let report = oracle
+            .engine()
+            .prime_boot_metadata(limits, boot_started, &directory, shutdown)
+            .await;
+        let worker = async move {
+            // The supervisor must see a listener panic as the worker's own.
+            if let Err(error) = listener.await
+                && error.is_panic()
+            {
+                std::panic::resume_unwind(error.into_panic());
+            }
+        };
+        (Some((name, Box::pin(worker))), Some(report))
     }
 
     /// Borrows the shared catalog retained by the selected data owners.

@@ -2110,7 +2110,7 @@ impl Oracle {
     /// executable. Before optimization, [`restrict_verification_rows`]
     /// limits every managed verification scan to the reader's visible rows.
     #[cfg(test)]
-    async fn plan_logical(
+    pub(in crate::oracle) async fn plan_logical(
         session: &SessionContext,
         context: &AuthorizedQueryContext,
         statement: &DfStatement,
@@ -2132,6 +2132,34 @@ impl Oracle {
     /// (such as `now()` or `random()`) whose results depend on execution time
     /// or call site.
     ///
+    /// Builds the cache key for the optimized logical-plan template cache.
+    fn optimized_logical_plan_cache_key(
+        context: &AuthorizedQueryContext,
+        params: &[QueryParam],
+        row_limit: Option<u32>,
+        ctx: &LogicalPlanCacheContext<'_>,
+    ) -> planner::OptimizedLogicalPlanCacheKey {
+        planner::OptimizedLogicalPlanCacheKey {
+            tenant_id: context.data_tenant_id,
+            sql: ctx.sql.to_owned(),
+            params: planner::CacheableQueryParam::from_slice(params),
+            tables: ctx
+                .cuts
+                .iter()
+                .map(|cut| {
+                    (
+                        cut.table_uid,
+                        cut.iceberg_table.metadata().current_schema_id(),
+                    )
+                })
+                .collect(),
+            verification_scope: planner::VerificationRowScope::for_query(context, ctx.cuts),
+            service_population: planner::ServicePopulationScope::for_context(context),
+            row_limit,
+            is_distributed: ctx.is_distributed,
+        }
+    }
+
     /// # Errors
     ///
     /// Returns [`OracleExecutionError`] when SQL lowering, parameter binding,
@@ -2148,31 +2176,14 @@ impl Oracle {
     ) -> Result<(datafusion::logical_expr::LogicalPlan, bool), OracleExecutionError> {
         let opt_key = cache_ctx
             .as_ref()
-            .map(|ctx| planner::OptimizedLogicalPlanCacheKey {
-                tenant_id: context.data_tenant_id,
-                sql: ctx.sql.to_owned(),
-                params: planner::CacheableQueryParam::from_slice(params),
-                tables: ctx
-                    .cuts
-                    .iter()
-                    .map(|cut| {
-                        (
-                            cut.table_uid,
-                            cut.iceberg_table.metadata().current_schema_id(),
-                        )
-                    })
-                    .collect(),
-                verification_scope: planner::VerificationRowScope::for_query(context, ctx.cuts),
-                service_population: planner::ServicePopulationScope::for_context(context),
-                row_limit,
-                is_distributed: ctx.is_distributed,
-            });
+            .map(|ctx| Self::optimized_logical_plan_cache_key(context, params, row_limit, ctx));
         if let (Some(ctx), Some(key)) = (&cache_ctx, &opt_key)
             && let Some(template) = ctx.planner.get_optimized_logical_plan(key)
             && let Some(rebound) =
                 rebind_logical_plan_sources(template.plan.clone(), ctx.registered)
         {
             authorize_payload_columns(context, &rebound)?;
+            bind_hll_demand_to_plan_providers(&rebound);
             return Ok((rebound, true));
         }
 
@@ -2239,6 +2250,7 @@ impl Oracle {
             .into_optimized_plan()
             .map_err(|error| map_sql_planning_error(&error))?;
         authorize_payload_columns(context, &plan)?;
+        bind_hll_demand_to_plan_providers(&plan);
         if cacheable
             && let (Some(ctx), Some(key)) = (&cache_ctx, opt_key)
             && let Some(stripped) = strip_logical_plan_sources(plan.clone())
@@ -2260,7 +2272,7 @@ impl Oracle {
     /// # Errors
     ///
     /// Returns the planner's `DataFusion` error unchanged.
-    async fn plan_physical(
+    pub(in crate::oracle) async fn plan_physical(
         session: &SessionContext,
         logical: &datafusion::logical_expr::LogicalPlan,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -2270,6 +2282,35 @@ impl Oracle {
             .create_physical_plan(logical, &state)
             .await
     }
+}
+
+/// Binds onto every [`OracleTableProvider`] that `plan` scans the HLL union
+/// demand its own cardinality keys place on it, so physical planning reads
+/// persisted HLL segments only for columns that need multi-file NDV estimation.
+///
+/// A provider several scans share, as in a self-join, is bound to the union of
+/// what those scans demand.
+fn bind_hll_demand_to_plan_providers(plan: &datafusion::logical_expr::LogicalPlan) {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::datasource::source_as_provider;
+    use datafusion::logical_expr::TableScan;
+
+    let provider_of = |scan: &TableScan| {
+        let source = source_as_provider(&scan.source).ok()?;
+        (source as Arc<dyn std::any::Any + Send + Sync>)
+            .downcast::<OracleTableProvider>()
+            .ok()
+    };
+    let _ = plan.apply_with_subqueries(|node| {
+        if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node
+            && let Some(provider) = provider_of(scan)
+        {
+            provider.set_hll_demand(exec::OwnedHllUnionDemand::from_logical_plan(plan, |scan| {
+                provider_of(scan).is_some_and(|other| Arc::ptr_eq(&other, &provider))
+            }));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
 }
 
 /// Borrowed inputs for looking up and rebinding a cached pre-bind or
@@ -2379,15 +2420,16 @@ fn physical_expr_has_dynamic_filter(
     found
 }
 
-/// Extracts pre-execution `(pruned_stats, pruned_bloom)` counts recorded on a
-/// `VortexSource` before `DataSourceExec` runs.
+/// Extracts pre-execution `(pruned_stats, pruned_bloom, pruned_page_index_rows)`
+/// counts recorded on a `VortexSource` before `DataSourceExec` runs.
 fn extract_pre_pruned_metrics(
     metrics: &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     use datafusion::physical_plan::metrics::MetricValue;
 
     let mut pruned_stats = 0_usize;
     let mut pruned_bloom = 0_usize;
+    let mut pruned_page_index_rows = 0_usize;
     for metric in metrics.clone_inner().iter() {
         if let MetricValue::PruningMetrics {
             name,
@@ -2398,39 +2440,11 @@ fn extract_pre_pruned_metrics(
                 pruned_stats = pruned_stats.saturating_add(pruning_metrics.pruned());
             } else if name == "row_groups_pruned_bloom_filter" {
                 pruned_bloom = pruned_bloom.saturating_add(pruning_metrics.pruned());
+            } else if name == "page_index_rows_pruned" {
+                pruned_page_index_rows =
+                    pruned_page_index_rows.saturating_add(pruning_metrics.pruned());
             }
         }
     }
-    (pruned_stats, pruned_bloom)
-}
-
-/// Restores pre-execution pruning metrics onto a freshly decoded `VortexSource`.
-fn restore_pre_pruned_metrics(
-    source: &dyn datafusion::datasource::physical_plan::FileSource,
-    pruned_stats: usize,
-    pruned_bloom: usize,
-) {
-    use datafusion::physical_plan::metrics::{MetricBuilder, MetricValue, PruningMetrics};
-
-    if pruned_stats > 0 || pruned_bloom > 0 {
-        let stats_pm = PruningMetrics::new();
-        if pruned_stats > 0 {
-            stats_pm.add_pruned(pruned_stats);
-        }
-        if pruned_bloom > 0 {
-            stats_pm.add_matched(pruned_bloom);
-        }
-        MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
-            name: "row_groups_pruned_statistics".into(),
-            pruning_metrics: stats_pm,
-        });
-    }
-    if pruned_bloom > 0 {
-        let bloom_pm = PruningMetrics::new();
-        bloom_pm.add_pruned(pruned_bloom);
-        MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
-            name: "row_groups_pruned_bloom_filter".into(),
-            pruning_metrics: bloom_pm,
-        });
-    }
+    (pruned_stats, pruned_bloom, pruned_page_index_rows)
 }

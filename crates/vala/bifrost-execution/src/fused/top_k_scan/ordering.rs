@@ -152,7 +152,7 @@ pub(crate) enum SharedPreparedFileIndex {
     Charged(Arc<ChargedEntry<PreparedFileIndex>>),
     /// Standalone uncharged index constructed directly by unit tests without a
     /// backing [`crate::storage::file_cache::ImmutableFileCache`].
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     Uncharged(Arc<PreparedFileIndex>),
 }
 
@@ -165,7 +165,7 @@ impl SharedPreparedFileIndex {
     }
 
     /// Wraps a standalone uncharged [`PreparedFileIndex`] for unit tests.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn from_uncharged(index: PreparedFileIndex) -> Self {
         Self::Uncharged(Arc::new(index))
@@ -177,7 +177,7 @@ impl SharedPreparedFileIndex {
     pub(crate) fn as_index(&self) -> &PreparedFileIndex {
         match self {
             Self::Charged(entry) => entry.value(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             Self::Uncharged(index) => index.as_ref(),
         }
     }
@@ -434,7 +434,7 @@ static ZONE_WALK_PLAN_DECISIONS: std::sync::LazyLock<std::sync::Mutex<Vec<ZoneWa
 /// Records one production scheduler [`plan_option_a_granule_order`] decision
 /// batch for test assertions.
 #[cfg(test)]
-fn record_zone_walk_plan_decision(
+pub(crate) fn record_zone_walk_plan_decision(
     leading_field_id: u32,
     leading_opts: SortOptions,
     decisions: Vec<ZoneWalkEligibility>,
@@ -842,8 +842,8 @@ enum SeedRows<'a> {
     Filtered,
     /// Every row is delivered.
     All,
-    /// Rows whose code's verdict byte in the lane is nonzero are delivered.
-    Eligible(&'a [u8]),
+    /// Rows whose code's verdict bit in the borrowed packed lane is set are delivered.
+    Eligible(VerdictBits<'a>),
 }
 
 /// Process-wide test counter of eligibility lanes walked to seed a part cut;
@@ -925,10 +925,10 @@ impl SpanProbeDictResolver {
             SeedRows::All if dict_len <= n => None,
             SeedRows::All if descending => dict_len.checked_sub(n),
             SeedRows::All => n.checked_sub(1),
-            SeedRows::Eligible(lane) => *memo.get_or_insert_with(|| {
+            SeedRows::Eligible(bits) => *memo.get_or_insert_with(|| {
                 #[cfg(test)]
                 ELIGIBLE_SEED_WALKS.fetch_add(1, AtomicOrdering::Relaxed);
-                let mut eligible = lane.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(c, _)| c);
+                let mut eligible = (0..bits.ncodes).filter(|&c| bits.is_selected(c));
                 let k = n.checked_sub(1);
                 k.and_then(|k| if descending { eligible.nth_back(k) } else { eligible.nth(k) })
             }),

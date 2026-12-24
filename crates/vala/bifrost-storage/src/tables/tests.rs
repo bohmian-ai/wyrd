@@ -711,7 +711,7 @@ fn assert_builtin_layouts_are_canonical_fixed_points() {
         // layout re-resolves to itself.
         let stored = canonical.to_wire();
         let round_tripped =
-            crate::catalog::layout::PhysicalLayout::from_stored_wire(&fqn, &schema, &stored)
+            crate::catalog::layout::PhysicalLayout::resolve(&fqn, &schema, Some(&stored))
                 .unwrap_or_else(|error| panic!("{fqn} stored layout re-resolves: {error}"));
         assert_eq!(round_tripped.to_wire(), stored);
     }

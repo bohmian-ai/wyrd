@@ -431,12 +431,12 @@ fn insert_test_flat_dict(
         validity: Some(BitBuffer::from_iter(valid_bits)),
     };
     let nfd_bytes = nfd.retained_bytes();
-    let key = FlatDictKey {
-        tenant_id: wyrd_spec::DataTenantId::new_v7(),
-        object: ObjectIdentity::from_path(path, None),
-        col_id: 0,
-        dict_slice_id: 0,
-    };
+    let key = FlatDictKey::logical(
+        wyrd_spec::DataTenantId::new_v7(),
+        ObjectIdentity::from_path(path, None),
+        0,
+        0,
+    );
     let retained = match cache
         .get_or_insert_nullable_flat_dict_cancellable(key, nfd_bytes, None, || Ok::<_, ()>(nfd))
         .expect("admit")
@@ -973,12 +973,7 @@ async fn setup_q27_fc_cache(
         VortexAttemptContext::new(),
         Arc::new(std::sync::RwLock::new(dict_map)),
     );
-    let key = FlatDictKey {
-        tenant_id: wyrd_spec::DataTenantId::new_v7(),
-        object: obj,
-        col_id: 0,
-        dict_slice_id: 0,
-    };
+    let key = FlatDictKey::logical(wyrd_spec::DataTenantId::new_v7(), obj, 0, 0);
     (file_cache, fc_cache, key, tagged)
 }
 

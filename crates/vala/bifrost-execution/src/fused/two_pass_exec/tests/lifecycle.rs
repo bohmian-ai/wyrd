@@ -665,7 +665,6 @@ fn assert_prepared_i64_prefilter_run_collapse(
         &set,
         PreparedProbeCtx {
             local_start: 0,
-            admit_null: false,
             scratch: &mut scratch,
             admitted_rows: &mut admitted_rows,
             admitted_vals: None,
@@ -683,7 +682,7 @@ fn assert_prepared_i64_prefilter_run_collapse(
     );
     assert!(
         set.prefilter_reject_count() >= 14,
-        "2-bit prefilter must reject most non-admitted runs before FlatTagTable (got {}/18)",
+        "prefilter must reject most non-admitted runs before exact slot lookup (got {}/18)",
         set.prefilter_reject_count()
     );
 }
@@ -766,10 +765,11 @@ fn assert_arrow_bytes_prefilter_run_collapse(pool: &Arc<dyn MemoryPool>) {
     );
 }
 
-/// Non-cheatable proof for Requirement 5(a): Pass-2 hoisted 2-bit prefilter
-/// rejects non-admitted primary keys BEFORE exact `FlatTagTable` probe
-/// (with exact counter proof) and consecutive-run collapsing probes once
-/// per run on both prepared primitive tiles and Arrow batches.
+/// Non-cheatable proof for Requirement 5(a): Pass-2 hoisted prefilter
+/// rejects non-admitted primary keys BEFORE exact lookup (exact numeric slots
+/// for `FlatU64AdmitSet`, `FlatTagTable` for `FlatBytesAdmitSet`, with exact
+/// counter proof) and consecutive-run collapsing probes once per run on both
+/// prepared primitive tiles and Arrow batches.
 #[test]
 fn pass2_prefilter_and_run_collapse_probes_once_per_run() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
@@ -1795,4 +1795,81 @@ async fn parallel_owner_merge_proves_concurrency_and_bounded_worker_pool() {
         peak <= 2,
         "bounded spawn_blocking pool must never exceed max_concurrency=2 (peak={peak})"
     );
+}
+
+/// Verifies `run_pass1_parallel` preserves schema-derived 2-word image width
+/// and canonical `KeyHash::of(&[k, 0])` filter bit positions on a nullable
+/// scalar column containing repeated keys and zero observed `NULL`s.
+///
+/// # Panics
+///
+/// Panics if fusion declines, image width is not 2, filter bits diverge from
+/// canonical 2-word `home(bits, 32|48)`, or pool memory leaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_pass1_parallel_nullable_without_nulls_uses_two_word_images() {
+    use crate::storage::dictionary::key::KeyHash;
+
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let mut rows: Vec<Q32HitsRow> = Vec::new();
+    for k in [11_i64, 22, 33, 44] {
+        for rep in 0..4_i16 {
+            rows.push((Some(k), Some(i32::from(rep)), Some(1), Some(1024), Some(1.0)));
+        }
+    }
+    let file = write_q32_hits_file(&fixture, tenant, "q32_nullable_no_nulls.vortex", 0, &rows).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    MultiFileTable {
+        schema: q32_hits_schema(),
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files: vec![file],
+        max_partitions: Some(2),
+    }
+    .register(&ctx, "hits");
+
+    let sql = "SELECT watch_id, client_ip, is_refresh, resolution_width, COUNT(*) AS c, \
+               MIN(score) AS min_s FROM hits GROUP BY watch_id, client_ip, is_refresh, \
+               resolution_width ORDER BY c DESC, watch_id ASC LIMIT 10";
+    let fused = fuse_vortex_plans(plan_sql(&ctx, sql).await);
+    let tp = find_two_pass_exec(&fused).expect("plan must fuse into FusedTwoPassTopKExec");
+    let store = ctx
+        .runtime_env()
+        .object_store(&tp.spec.file_scan_config.object_store_url)
+        .expect("object store");
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let admit = run_pass1_parallel(
+        &tp.spec,
+        &store,
+        None,
+        &pool,
+        2,
+        None,
+        &TwoPassSubstrateMetrics::default(),
+    )
+    .await
+    .expect("run_pass1_parallel");
+    let CompactAdmitSet::I64(ref set) = admit else {
+        panic!("expected I64 admission set");
+    };
+    assert_eq!(set.image_words(), 2, "nullable scalar must use 2-word images");
+    assert_eq!(set.admitted_key_count(), 4);
+    assert!(!admit.admit_null());
+    let fbits = set.prefilter_bits();
+    let mut expected = vec![0_u64; set.prefilter_words().len()];
+    for k in [11_u64, 22, 33, 44] {
+        assert!(set.is_admitted(k));
+        let h = KeyHash::of(&[k, 0]);
+        for used in [32_u32, 48] {
+            let p = h.home(fbits, used);
+            expected[p >> 6] |= 1_u64 << (p & 63);
+        }
+    }
+    assert_eq!(
+        set.prefilter_words(),
+        expected.as_slice(),
+        "nullable filter bits must match canonical 2-word KeyHash::of(&[k, 0])"
+    );
+    drop(admit);
+    assert_eq!(pool.reserved(), 0);
 }

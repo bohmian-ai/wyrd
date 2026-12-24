@@ -32,7 +32,6 @@ async fn engine_pass2_q18_layout_and_multi_string_fallback_contract() {
     let q18_exec = q18_plan
         .downcast_ref::<FusedTwoPassTopKExec>()
         .expect("Q18 plans as FusedTwoPassTopKExec");
-    assert!(supports_engine_pass2(&q18_exec.spec));
     let layout = EnginePass2Layout::try_from_spec(&q18_exec.spec)
         .expect("layout")
         .expect("eligible");
@@ -57,7 +56,52 @@ async fn engine_pass2_q18_layout_and_multi_string_fallback_contract() {
     let multi_exec = multi_plan
         .downcast_ref::<FusedTwoPassTopKExec>()
         .expect("multi-str plans as FusedTwoPassTopKExec");
-    assert!(!supports_engine_pass2(&multi_exec.spec));
+    assert!(
+        EnginePass2Layout::try_from_spec(&multi_exec.spec)
+            .expect("multi-str layout check")
+            .is_none()
+    );
+}
+
+/// Verifies an eligible two-pass execution constructs [`EnginePass2Layout`]
+/// exactly once (zero probe+build double construction).
+///
+/// # Panics
+///
+/// Panics if [`EnginePass2Layout::try_from_spec`] is invoked more than once
+/// during one execution or if Q18 SQL parity fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_pass2_constructs_layout_once_per_execution() {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let schema = q18_test_schema(false);
+    let files = write_q18_test_files(&fixture, tenant, &schema, false).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    MultiFileTable {
+        schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(2),
+    }
+    .register(&ctx, "hits");
+    let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
+               phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
+               ORDER BY c DESC, user_id ASC LIMIT 10";
+    let before = engine_pass2_layout_builds();
+    let _fused = assert_two_pass_sql_parity_with_stats(
+        &ctx,
+        sql,
+        |p| attach_q18_test_scan_stats(p, Some(19_800), false),
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(
+        engine_pass2_layout_builds() - before,
+        1,
+        "EnginePass2Layout::try_from_spec must be constructed exactly once per execution"
+    );
 }
 
 /// Verifies Q18 executes end-to-end through Engine Pass 2 with exact SQL parity
@@ -459,8 +503,14 @@ async fn assert_engine_matches_composite(
         .await
         .expect("p1"),
     );
+    let layout = Arc::new(
+        EnginePass2Layout::try_from_spec(&tp.spec)
+            .expect("layout")
+            .expect("eligible"),
+    );
     let (eng_batch, eng_res) = execute_engine_pass2(EnginePass2Args {
         spec: Arc::clone(&tp.spec),
+        layout,
         object_store: Arc::clone(&store),
         pool: Arc::clone(&pool),
         admission: Arc::clone(&admit),

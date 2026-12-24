@@ -23,10 +23,10 @@ fn decode_runs_u64(words: &[u64], rw: usize) -> Vec<Vec<u64>> {
 }
 
 /// Overrides `estimated_records` and optionally counts `visit_partition` calls.
-pub(super) struct FixedEst<'a> {
-    pub(super) inner: &'a InMemoryPartitionInput,
-    pub(super) est: Option<usize>,
-    pub(super) visits: Option<&'a Cell<usize>>,
+pub(crate) struct FixedEst<'a> {
+    pub(crate) inner: &'a InMemoryPartitionInput,
+    pub(crate) est: Option<usize>,
+    pub(crate) visits: Option<&'a Cell<usize>>,
 }
 
 impl PartitionInput for FixedEst<'_> {
@@ -919,7 +919,19 @@ impl tracing::Subscriber for WorkDiagCapture {
         }
         let mut req = 0_u64;
         attrs.record(&mut IdVis(&mut req));
-        tracing::span::Id::from_u64(req.max(1))
+        let id = if req > 0 {
+            req
+        } else if attrs.is_contextual() {
+            self.1
+                .lock()
+                .expect("span lock")
+                .get(&std::thread::current().id())
+                .and_then(|s| s.last().copied())
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        tracing::span::Id::from_u64(id)
     }
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
@@ -1192,4 +1204,458 @@ fn assert_owner_lifecycle_and_dense_diag(pool: &Arc<dyn MemoryPool>, raw: &InMem
         ),
         ("ok", 24, 0, 6)
     );
+}
+
+/// Verifies multi-block 2-key 4-word compact `CountRep` folding summarizes
+/// dispatch counts once on `owner_work_summary` with zero per-block
+/// `compact_kernel_dispatch` log spam, and emits zero events when diagnostics
+/// are off.
+///
+/// # Panics
+///
+/// Panics if per-block events are emitted, summary totals diverge from exact
+/// folded blocks/records, mode isolation fails, or pool reservation leaks.
+#[test]
+fn compact_kernel_dispatch_summarized_without_per_block_spam() {
+    const BLOCKS: usize = 256;
+    const RECS_PER_BLOCK: usize = 64;
+    let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("2x4 CountRep desc");
+    assert_eq!(desc.words(), 4);
+
+    let mut input = InMemoryPartitionInput::new(4);
+    for b in 0..BLOCKS {
+        let mut words = Vec::with_capacity(RECS_PER_BLOCK * 4);
+        for r in 0..RECS_PER_BLOCK {
+            let k0 = u64::try_from((b * RECS_PER_BLOCK + r) % 32).expect("k0");
+            let k1 = 1_u64;
+            let count = 1_u64;
+            let rep = u64::try_from(r + 1).expect("rep");
+            words.extend_from_slice(&[k0, k1, count, rep]);
+        }
+        input.push_block(0, words);
+    }
+
+    let run = |pool: &Arc<dyn MemoryPool>| {
+        let plan = OwnerPlan {
+            fold: FoldDesc::ordinary(desc.clone()),
+            group_key: GroupKeyKind::Bytes,
+            groups: 64,
+            rows: Some(u64::try_from(BLOCKS * RECS_PER_BLOCK).expect("rows")),
+            pbits: 0,
+            result: ResultForm::Runs,
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: None,
+        };
+        let reg = OwnerRegion::try_open(TrackedReservation::new("c2x4", pool), 2 << 20, &plan)
+            .expect("open region");
+        let mut fold = OwnerFold::try_open(plan, reg, CancellationToken::new()).expect("open fold");
+        fold.fold_partition(0, &input).expect("fold");
+        let out = fold.finish().expect("finish");
+        assert_eq!(decode_runs_u64(out.words(), 4).len(), 32);
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let off = crate::diagnostics::lock_work_diagnostics_off_for_test();
+    let ((), off_ev) = capture_work_diag(|| run(&pool));
+    assert!(off_ev.is_empty(), "diagnostics off must emit zero events");
+    drop(off);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("rt");
+    let _on = rt.block_on(crate::diagnostics::enable_work_diagnostics_for_test());
+    let ((), on_ev) = capture_work_diag(|| run(&pool));
+    assert!(
+        !on_ev.iter().any(|(n, _, _)| n == "compact_kernel_dispatch"),
+        "per-block compact_kernel_dispatch must never emit"
+    );
+    assert_eq!(on_ev.len(), 1, "expected exactly one owner_work_summary");
+    assert_eq!(on_ev[0].0, "owner_work_summary");
+    assert_eq!(on_ev[0].1["outcome"], "ok");
+    assert_eq!(
+        on_ev[0].2["compact_kernel_2x4_blocks"],
+        u64::try_from(BLOCKS).expect("blocks")
+    );
+    assert_eq!(
+        on_ev[0].2["compact_kernel_2x4_records"],
+        u64::try_from(BLOCKS * RECS_PER_BLOCK).expect("records")
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn disk_backed_owner_recovery_preserves_partition_results() {
+    use datafusion::execution::disk_manager::DiskManagerBuilder;
+    use wyrd_runtime::resources::ByteLedger;
+
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count, SlotKind::SumI64], Some(0), false)
+        .expect("desc");
+    let rw = desc.words();
+    let plan = OwnerPlan {
+        fold: FoldDesc::ordinary(desc),
+        group_key: GroupKeyKind::SignedInt,
+        groups: 64,
+        rows: None,
+        pbits: 2,
+        result: ResultForm::Runs,
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger = ByteLedger::new(8 << 20);
+    let (factory, _lazy) =
+        crate::resources::spill::charged_spill_factory(dir.path(), 8 << 20, &ledger)
+            .expect("charged spill factory");
+    let dm = Arc::new(
+        DiskManagerBuilder::default()
+            .with_temp_file_factory(factory)
+            .build()
+            .expect("disk manager"),
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    // Funds one resident 1,200-record block, so the other two must move to disk.
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(40 << 10));
+    let mut store = BlockStore::new(4, rw, TrackedReservation::new("tight_store", &tight))
+        .expect("open block store")
+        .with_spill_manager(dm, Arc::clone(&pool), None);
+    let mut expected: BTreeMap<u64, (u64, i64)> = BTreeMap::new();
+    for worker in 0..3u64 {
+        let mut blk = Vec::with_capacity(1_200 * rw);
+        for k in 0..1_200u64 {
+            let v = (worker.cast_signed() + 1) * 5;
+            blk.extend_from_slice(&[k, 1, v.cast_unsigned()]);
+            let e = expected.entry(k).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += v;
+        }
+        store
+            .flush_block(0, &blk, 1_200)
+            .expect("resident or spilled block");
+    }
+    store.seal_spill().expect("seal spill run");
+    let sealed = Arc::clone(store.sealed_spill().expect("excess blocks must reach disk"));
+    assert!(sealed.bytes_written() > 0);
+    assert_eq!(sealed.frames_written(), 2);
+    assert!(sealed.path().exists());
+    assert!(ledger.used() > 0);
+
+    let mut got: BTreeMap<u64, (u64, i64)> = BTreeMap::new();
+    fold_one_round_with_recovery(
+        "disk_backed_owner_recovery",
+        &plan,
+        &store,
+        &[0],
+        &pool,
+        &CancellationToken::new(),
+        |out| {
+            let words = out.words();
+            let (_, nruns) = unpack_u32_pair(words[1]);
+            for r in 0..nruns as usize {
+                let (off_b, cnt) = unpack_u32_pair(words[RUN_DIR_OFF / 8 + r]);
+                let base = off_b as usize / 8;
+                for j in 0..cnt as usize {
+                    let rec = &words[base + j * rw..base + (j + 1) * rw];
+                    let prev = got.insert(rec[0], (rec[1], rec[2].cast_signed()));
+                    assert!(prev.is_none(), "duplicate key {} across runs", rec[0]);
+                }
+            }
+            Ok(())
+        },
+    )
+    .expect("disk-backed owner recovery must succeed");
+
+    assert_eq!(got, expected);
+    assert!(
+        sealed.frames_read() >= 2,
+        "must positively refill from disk"
+    );
+    let spill_path = sealed.path().to_path_buf();
+    drop((sealed, store));
+    assert!(!spill_path.exists());
+    assert_eq!(tight.reserved(), 0);
+    assert_eq!(ledger.used(), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Opens a `parts`-partition store holding `resident` bytes in memory and
+/// moving the rest to `dir`, whose scratch use the returned ledger counts.
+///
+/// # Panics
+///
+/// Panics if the spill factory or the store cannot be opened.
+fn spilling_store(
+    dir: &std::path::Path,
+    parts: usize,
+    rec_words: usize,
+    resident: &Arc<dyn MemoryPool>,
+    pool: &Arc<dyn MemoryPool>,
+) -> (BlockStore, wyrd_runtime::resources::ByteLedger) {
+    let ledger = wyrd_runtime::resources::ByteLedger::new(16 << 20);
+    let (factory, _lazy) = crate::resources::spill::charged_spill_factory(dir, 16 << 20, &ledger)
+        .expect("charged spill factory");
+    let dm = datafusion::execution::disk_manager::DiskManagerBuilder::default()
+        .with_temp_file_factory(factory)
+        .build()
+        .expect("disk manager");
+    let store = BlockStore::new(
+        parts,
+        rec_words,
+        TrackedReservation::new("resident", resident),
+    )
+    .expect("store")
+    .with_spill_manager(Arc::new(dm), Arc::clone(pool), None);
+    (store, ledger)
+}
+
+/// Folds every partition of `input` and returns each emitted record by key.
+///
+/// # Panics
+///
+/// Panics if the fold fails or emits a key twice.
+fn fold_all(
+    input: &impl PartitionInput,
+    desc: &RecordDesc,
+    pbits: u8,
+    pool: &Arc<dyn MemoryPool>,
+) -> BTreeMap<u64, Vec<u64>> {
+    let plan = OwnerPlan {
+        fold: FoldDesc::ordinary(desc.clone()),
+        group_key: GroupKeyKind::UnsignedInt,
+        groups: 64,
+        rows: None,
+        pbits,
+        result: ResultForm::Runs,
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    };
+    let parts: Vec<u32> = (0..1 << pbits).collect();
+    let mut got = BTreeMap::new();
+    fold_one_round_with_recovery(
+        "fold_all",
+        &plan,
+        input,
+        &parts,
+        pool,
+        &CancellationToken::new(),
+        |out| {
+            for rec in decode_runs_u64(out.words(), desc.words()) {
+                assert!(got.insert(rec[0], rec).is_none(), "one record per key");
+            }
+            Ok(())
+        },
+    )
+    .expect("fold");
+    got
+}
+
+/// Four passes over the same keys fold to identical groups whether the records
+/// stay resident or a tight grant moves most of them to disk.
+#[test]
+fn tight_grant_scatter_and_flush_produce_identical_groups() {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(40 << 10));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut roomy = BlockStore::new(4, 2, TrackedReservation::new("roomy", &pool)).expect("store");
+    let (mut spilled, ledger) = spilling_store(dir.path(), 4, 2, &tight, &pool);
+    for _ in 0..4 {
+        for part in 0..4_u32 {
+            let block: Vec<u64> = (0..4_096_u64)
+                .filter(|k| k % 4 == u64::from(part))
+                .flat_map(|k| [k, 1])
+                .collect();
+            roomy.flush_block(part, &block, 1_024).expect("resident");
+            spilled
+                .flush_block(part, &block, 1_024)
+                .expect("resident or spilled");
+        }
+    }
+    spilled.seal_spill().expect("seal");
+    assert!(
+        spilled.sealed_spill().is_some(),
+        "the tight grant reaches disk"
+    );
+    let expected: BTreeMap<u64, Vec<u64>> = (0..4_096).map(|k| (k, vec![k, 4])).collect();
+    assert_eq!(fold_all(&roomy, &desc, 2, &pool), expected);
+    assert_eq!(fold_all(&spilled, &desc, 2, &pool), expected);
+    drop((roomy, spilled));
+    assert_eq!(
+        (pool.reserved(), tight.reserved(), ledger.used()),
+        (0, 0, 0)
+    );
+}
+
+/// Counts and signed sums of spilled records are exact after the production
+/// owner fold, and every pool and the scratch ledger settle.
+#[test]
+fn inline_payload_spill_recovers_exact_counts_and_sums_via_production_merge() {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count, SlotKind::SumI64], Some(0), false)
+        .expect("desc");
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(40 << 10));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut store, ledger) = spilling_store(dir.path(), 8, 3, &tight, &pool);
+    let mut expected: BTreeMap<u64, (u64, i64)> = BTreeMap::new();
+    for round in 0..6_i64 {
+        for part in 0..8_u32 {
+            let mut block = Vec::new();
+            for k in (0..3_000_u64).filter(|k| k % 8 == u64::from(part)) {
+                let value = if k % 2 == 0 {
+                    -(k.cast_signed()) - round
+                } else {
+                    i64::from(part) + round
+                };
+                block.extend_from_slice(&[k, 1, value.cast_unsigned()]);
+                let slot = expected.entry(k).or_default();
+                *slot = (slot.0 + 1, slot.1 + value);
+            }
+            let rows = block.len() / 3;
+            store
+                .flush_block(part, &block, rows)
+                .expect("resident or spilled");
+        }
+    }
+    store.seal_spill().expect("seal");
+    assert!(store.sealed_spill().expect("disk run").records_spilled() > 0);
+    let got: BTreeMap<u64, (u64, i64)> = fold_all(&store, &desc, 3, &pool)
+        .into_iter()
+        .map(|(k, rec)| (k, (rec[1], rec[2].cast_signed())))
+        .collect();
+    assert_eq!(got, expected);
+    drop(store);
+    assert_eq!(
+        (pool.reserved(), tight.reserved(), ledger.used()),
+        (0, 0, 0)
+    );
+}
+
+/// Eight owners folding populated partitions at once all hold their output
+/// charge together on one pool, and every key is emitted by exactly one owner.
+#[test]
+fn merge_admission_funds_all_populated_concurrent_stripes_in_single_batch() {
+    const OWNERS: u32 = 8;
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+    let mut input = InMemoryPartitionInput::new(2);
+    for part in 0..16_u32 {
+        let block: Vec<u64> = (0..512_u64)
+            .flat_map(|i| [i * 16 + u64::from(part), 1])
+            .collect();
+        input.push_block(part, block);
+    }
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let barrier = std::sync::Barrier::new(OWNERS as usize);
+    let keys: Vec<u64> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..OWNERS)
+            .map(|owner| {
+                let (input, pool, barrier, desc) = (&input, &pool, &barrier, desc.clone());
+                scope.spawn(move || {
+                    let plan = OwnerPlan {
+                        fold: FoldDesc::ordinary(desc),
+                        group_key: GroupKeyKind::UnsignedInt,
+                        groups: 1_024,
+                        rows: Some(1_024),
+                        pbits: 4,
+                        result: ResultForm::Runs,
+                        dense: None,
+                        owners: OWNERS as usize,
+                        table_cap_override: None,
+                        key_cmp: None,
+                    };
+                    let mut held = Vec::new();
+                    fold_one_round_with_recovery(
+                        "stripe",
+                        &plan,
+                        input,
+                        &[owner, owner + OWNERS],
+                        pool,
+                        &CancellationToken::new(),
+                        |out| {
+                            held.push(out);
+                            Ok(())
+                        },
+                    )
+                    .expect("every stripe is funded");
+                    barrier.wait();
+                    assert!(pool.reserved() > 0);
+                    barrier.wait();
+                    held.iter()
+                        .flat_map(|out| decode_runs_u64(out.words(), 2))
+                        .map(|rec| {
+                            assert_eq!(rec[1], 1);
+                            rec[0]
+                        })
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("owner"))
+            .collect()
+    });
+    let distinct: std::collections::BTreeSet<u64> = keys.iter().copied().collect();
+    assert_eq!((keys.len(), distinct.len()), (16 * 512, 16 * 512));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Production `T1` and [`SlabDepot`] parking lands in the governed Oracle
+/// root's one depot, including through a [`crate::resources::memory::RegionDepot::for_pool`] handle,
+/// and the parked bytes stay charged on the root after every query
+/// reservation settles to zero.
+///
+/// [`SlabDepot`]: crate::engine::block_store::SlabDepot
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn governed_root_keeps_parked_t1_and_slabs_charged_after_queries_settle() {
+    use crate::engine::block_store::SlabDepot;
+    let (root, pool) = crate::resources::GovernedMemoryRoot::view_for_test(64 << 20);
+    let depot = root.region_depot();
+    let (_, wrapped) = crate::resources::memory::RegionDepot::for_pool(Arc::clone(&pool));
+    assert!(Arc::ptr_eq(
+        &crate::resources::memory::RegionDepot::governing(&pool),
+        depot
+    ));
+    assert!(Arc::ptr_eq(
+        &crate::resources::memory::RegionDepot::governing(&wrapped),
+        depot
+    ));
+    let t1 = crate::resources::memory::PooledInitializedU64::try_take(
+        crate::resources::memory::RegionDepot::governing(&pool),
+        64 << 10,
+        "t1",
+        &pool,
+    )
+    .expect("t1 lease");
+    let t1_bytes = t1.buf.capacity() * 8;
+    drop(t1);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(depot.parked_bytes(), t1_bytes);
+    assert_eq!(
+        root.reserved(),
+        t1_bytes,
+        "parked T1 stays charged on the root"
+    );
+    let slabs = SlabDepot::new(&pool);
+    let (scratch, res) = slabs
+        .checkout_scratch(128 << 10, "scratch", &pool)
+        .expect("scratch");
+    let scratch_bytes = scratch.capacity() * 8;
+    slabs.checkin(scratch, res);
+    drop(slabs);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(depot.parked_bytes(), t1_bytes + scratch_bytes);
+    assert_eq!(root.reserved(), depot.parked_bytes());
+    assert_eq!(depot.trim(), t1_bytes + scratch_bytes);
+    assert_eq!(root.reserved(), 0);
 }

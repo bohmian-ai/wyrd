@@ -16,12 +16,14 @@ use std::fmt::{self, Debug, Formatter};
 #[cfg(any(test, feature = "test-support"))]
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
+
+use crate::storage::dictionary::cache::RestartBlockMemo;
 
 /// Minimum log2 shift for resident buffers pooled in [`RegionDepot`] (`4 KiB`).
 pub(crate) const REGION_MIN_SHIFT: u32 = 12;
@@ -32,12 +34,6 @@ pub const REGION_MIN: usize = 1 << REGION_MIN_SHIFT;
 /// Number of power-of-two size classes managed by [`RegionDepot`]
 /// (`40 - REGION_MIN_SHIFT = 28`, saturating at `2^39` bytes).
 pub const REGION_CLASSES: usize = 40 - REGION_MIN_SHIFT as usize;
-
-/// Lower bound of the final saturating size class (`REGION_MIN << (REGION_CLASSES - 1)`,
-/// `512 GiB`). Class lookup saturates at this final class rather than rejecting
-/// larger sizes.
-#[cfg(any(test, feature = "test-support"))]
-pub const REGION_MAX: usize = REGION_MIN << (REGION_CLASSES - 1);
 
 /// Soft retention cap (`4 GiB`) when the owning memory pool has unset or
 /// infinite capacity.
@@ -242,13 +238,19 @@ impl MemoryPool for ReclaimingMemoryPool {
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
-        let result = match self.inner.try_grow(reservation, additional) {
-            Ok(()) => Ok(()),
-            Err(DataFusionError::ResourcesExhausted(_)) if self.trim_for(additional) > 0 => {
-                self.inner.try_grow(reservation, additional)
-            }
-            Err(other) => Err(other),
+        let refused = |result: &DataFusionResult<()>| {
+            matches!(result, Err(DataFusionError::ResourcesExhausted(_)))
         };
+        let mut result = self.inner.try_grow(reservation, additional);
+        if refused(&result) && self.trim_for(additional) > 0 {
+            result = self.inner.try_grow(reservation, additional);
+        }
+        if refused(&result)
+            && let Some(depot) = self.depot.upgrade()
+            && depot.reclaim_restart_memos()
+        {
+            result = self.inner.try_grow(reservation, additional);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if result.is_ok()
             && let Some(depot) = self.depot.upgrade()
@@ -322,12 +324,12 @@ enum ByteCheckoutPolicy {
 /// length without deallocating capacity. When bound to a [`MemoryPool`] via
 /// [`Self::for_pool`], parked buffers remain charged against that pool, obey
 /// the half-pool parking budget (`held - beside <= C / 2`) and soft retention
-/// (`C / 6` for general `for_pool` depots, `C / 8` for `GovernedMemoryRoot`,
-/// preserving a sole newest entry under budget), and trim under admission or
+/// (`C / 6` for general `for_pool` depots, `C / 32` for `GovernedMemoryRoot`,
+/// preserving a sole newest entry up to `C / 2`), and trim under admission or
 /// allocation pressure before OOM refusal.
 pub struct RegionDepot {
     /// Configured soft retention cap in bytes (`C / 6` for general `for_pool`
-    /// depots, `C / 8` for `GovernedMemoryRoot`, or `UNSET_CAPACITY_DEPOT_BYTES`
+    /// depots, `C / 32` for `GovernedMemoryRoot`, or `UNSET_CAPACITY_DEPOT_BYTES`
     /// when governed by an infinite pool).
     max_bytes: usize,
     /// Optional governing [`MemoryPool`] that owns parked buffer charges and
@@ -370,6 +372,9 @@ pub struct RegionDepot {
     lookup_probes: AtomicU64,
     /// Protected exact-capacity bins, depot reservation, and monotonic LRU clock.
     state: Mutex<RegionDepotState>,
+    /// Restart-block memos charged to pools paired with this depot, whose
+    /// unborrowed blocks are given back before an allocation is refused.
+    restart_memos: Mutex<Vec<Weak<RestartBlockMemo>>>,
 }
 
 impl Debug for RegionDepot {
@@ -421,7 +426,38 @@ impl RegionDepot {
             #[cfg(any(test, feature = "test-support"))]
             lookup_probes: AtomicU64::new(0),
             state: Mutex::new(RegionDepotState::new(reservation)),
+            restart_memos: Mutex::default(),
         }
+    }
+
+    /// Registers `memo` so a refused allocation on any pool paired with this
+    /// depot can take back its unborrowed blocks.
+    pub(crate) fn register_restart_memo(&self, memo: &Arc<RestartBlockMemo>) {
+        let mut memos = self
+            .restart_memos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if memos.len() == memos.capacity() {
+            // Pruning only when full, then doubling, keeps registration O(1) amortized.
+            memos.retain(|memo| memo.strong_count() > 0);
+            let live = memos.len();
+            memos.reserve(live + 1);
+        }
+        memos.push(Arc::downgrade(memo));
+    }
+
+    /// Drops the unborrowed blocks of every live registered memo, returning
+    /// whether any memory was given back.
+    ///
+    /// Must not run under a pool or ledger lock: releasing a block's charge
+    /// takes it.
+    fn reclaim_restart_memos(&self) -> bool {
+        self.restart_memos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .fold(false, |freed, memo| memo.reclaim_unborrowed() | freed)
     }
 
     /// Creates a pool-governed [`RegionDepot`] paired with a reclaiming
@@ -437,7 +473,7 @@ impl RegionDepot {
         let soft_cap_bytes = match pool.memory_limit() {
             MemoryLimit::Finite(limit) => limit / 6,
             MemoryLimit::Infinite => UNSET_CAPACITY_DEPOT_BYTES,
-            MemoryLimit::Unknown => UNKNOWN_POOL_FALLBACK_GRANT_BYTES / 6,
+            MemoryLimit::Unknown => UNLIMITED_POOL_DEPOT_BYTES / 6,
         };
         let depot = Self::governed_by(Arc::clone(&pool), soft_cap_bytes);
         let reclaiming = depot.attach_pool(pool);
@@ -446,8 +482,9 @@ impl RegionDepot {
 
     /// Creates a depot charging parked bytes to `pool` with half-pool budget
     /// and caller-selected `soft_cap_bytes` retention (`C / 6` for
-    /// [`Self::for_pool`], `C / 8` for `GovernedMemoryRoot`); the owner of
-    /// `pool` trims it under pressure.
+    /// [`Self::for_pool`], `C / 32` for `GovernedMemoryRoot`, preserving a
+    /// sole newest entry up to `C / 2`); the owner of `pool` trims it under
+    /// pressure.
     #[must_use]
     pub(crate) fn governed_by(pool: Arc<dyn MemoryPool>, soft_cap_bytes: usize) -> Arc<Self> {
         Arc::new(Self::with_owner(soft_cap_bytes, Some(pool)))
@@ -479,7 +516,7 @@ impl RegionDepot {
     fn governed_capacity(&self) -> usize {
         match self.pool.as_ref().map(|p| p.memory_limit()) {
             Some(MemoryLimit::Finite(limit)) => limit,
-            Some(MemoryLimit::Unknown) => UNKNOWN_POOL_FALLBACK_GRANT_BYTES,
+            Some(MemoryLimit::Unknown) => UNLIMITED_POOL_DEPOT_BYTES,
             Some(MemoryLimit::Infinite) | None => 0,
         }
     }
@@ -499,14 +536,6 @@ impl RegionDepot {
     #[must_use]
     pub fn peak_reserved(&self) -> usize {
         self.peak_reserved.load(AtomicOrdering::Relaxed)
-    }
-
-    /// Resets [`Self::peak_reserved`] to the pool's current `reserved()` bytes.
-    #[cfg(any(test, feature = "test-support"))]
-    #[inline]
-    pub fn reset_peak_reserved(&self) {
-        let cur = self.pool.as_ref().map_or(0, |p| p.reserved());
-        self.peak_reserved.store(cur, AtomicOrdering::Relaxed);
     }
 
     /// Returns the configured soft retention byte limit (`self.max_bytes`).
@@ -593,16 +622,6 @@ impl RegionDepot {
     #[must_use]
     pub fn bypasses(&self) -> u64 {
         self.bypasses.load(AtomicOrdering::Relaxed)
-    }
-
-    /// Returns the number of depot misses recorded in size class `class`.
-    #[cfg(any(test, feature = "test-support"))]
-    #[inline]
-    #[must_use]
-    pub fn misses_in_class(&self, class: usize) -> u64 {
-        self.misses_by_class
-            .get(class)
-            .map_or(0, |c| c.load(AtomicOrdering::Relaxed))
     }
 
     /// Returns cumulative backing capacity bytes returned and parked in this
@@ -912,43 +931,6 @@ impl RegionDepot {
         Vec::with_capacity(want)
     }
 
-    /// Checks out a `Vec<u8>` with `capacity >= min_bytes`, admitting the
-    /// actual backing capacity into `reservation` BEFORE releasing the depot's
-    /// reservation (on hit) or BEFORE allocating (on miss) so ownership never
-    /// has an uncharged gap.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
-    /// admit the backing capacity.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn try_take_admitting(
-        &self,
-        min_bytes: usize,
-        reservation: &mut TrackedReservation,
-    ) -> DataFusionResult<Vec<u8>> {
-        if min_bytes == 0 {
-            reservation.sync_exact(0)?;
-            return Ok(Vec::new());
-        }
-        if let Some((buf, charged)) =
-            self.pop_parked_bytes_deferred(min_bytes, ByteCheckoutPolicy::RawCovering, false)
-        {
-            let actual = buf.capacity();
-            if let Err(err) = reservation.sync_exact(actual) {
-                drop(buf);
-                self.release_checkout_charge(charged);
-                return Err(err);
-            }
-            self.release_checkout_charge(charged);
-            return Ok(buf);
-        }
-        let want = Self::region_bytes(min_bytes);
-        reservation.sync_exact(want)?;
-        self.record_miss(want);
-        Ok(Vec::with_capacity(want))
-    }
-
     /// Admits `incoming_bytes` for parking under lock, evicting oldest
     /// entries if needed, and counts a refusal exactly once: a governed
     /// budget or charge refusal as a pressure rejection, a retired depot or
@@ -1021,9 +1003,9 @@ impl RegionDepot {
     }
 
     /// Enforces the depot's configured governed soft retention cap (`C / 6`
-    /// for general `for_pool` depots, `C / 8` for `GovernedMemoryRoot`) after
+    /// for general `for_pool` depots, `C / 32` for `GovernedMemoryRoot`) after
     /// inserting a newcomer, keeping a sole newest entry when it fits under the
-    /// half-pool budget.
+    /// half-pool (`C / 2`) budget.
     fn enforce_soft_cap_locked(&self, state: &mut RegionDepotState, evicted: &mut EvictedBuffers) {
         let cap = self.governed_capacity();
         if cap == 0 {
@@ -2163,24 +2145,6 @@ impl<'a, T: Send + 'static> PooledVec<'a, T> {
         Self::try_take_with_reservation(depot, min_elems, reservation)
     }
 
-    /// Leases a `Vec<T>` with capacity for at least `min_elems` elements from
-    /// `depot`, charging its full byte capacity against a live
-    /// [`MergePhaseGrant`] with continuous reservation ownership.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `grant` cannot admit the vector's byte capacity.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn try_take_in_grant(
-        depot: &'a RegionDepot,
-        min_elems: usize,
-        grant: &Arc<MergePhaseGrant>,
-    ) -> DataFusionResult<Self> {
-        let reservation = TrackedReservation::within_grant(Arc::clone(grant));
-        Self::try_take_with_reservation(depot, min_elems, reservation)
-    }
-
     /// Internal shared checkout path that admits the actual checked-out
     /// backing capacity into `reservation` before releasing the depot's charge
     /// (on hit) or before allocating (on miss) so ownership is never uncharged.
@@ -2326,111 +2290,12 @@ pub use stream::reservation_counters::{
     ReservationCounts, ReservationScope, count_reservation_work,
 };
 
-/// Maximum single-owner region byte budget (`u32::MAX & !7`, 8-byte aligned),
-/// bounding region sizing only by addressable 32-bit offsets when the query
-/// [`MemoryPool`] has no finite ceiling.
-pub(crate) const MAX_OWNER_REGION_BYTES: usize = (u32::MAX as usize) & !7;
-
-/// Conservative total working-set fallback (`64 MiB`) used by
-/// [`MergePhaseGrant::acquire`] when the query [`MemoryPool`] reports
-/// [`MemoryLimit::Unknown`] and the caller does not specify an explicit
-/// `requested_working_bytes`.
-///
-/// Prevents treating an unknown memory limit as a free multi-GiB grant while
-/// still permitting bounded merge progress when the underlying pool admits it.
-pub const UNKNOWN_POOL_FALLBACK_GRANT_BYTES: usize = 64 * 1024 * 1024;
-
-/// Maximum admission retries when a sibling thread concurrently consumes
-/// headroom from a finite [`MemoryPool`] between sampling and reservation.
-const MAX_FINITE_ADMISSION_ATTEMPTS: usize = 4;
-
-/// Immutable, `Copy` per-owner working-set share derived once from a
-/// [`MergePhaseGrant`].
-///
-/// Passed down into outer and nested inner merge helpers so concurrent owners
-/// divide the pre-admitted phase budget cleanly without re-sampling
-/// `MemoryPool::reserved()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OwnerRegionShare {
-    /// 8-byte-aligned working-set byte budget assigned to one active owner,
-    /// capped at [`MAX_OWNER_REGION_BYTES`].
-    pub(super) bytes: usize,
-    /// Total active concurrent owners sharing the parent phase budget.
-    pub(super) owner_count: usize,
-}
-
-impl OwnerRegionShare {
-    /// Returns this owner's 8-byte-aligned working-set byte budget.
-    #[inline]
-    #[must_use]
-    pub const fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    /// Returns the total active owner concurrency represented by this share.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn owner_count(&self) -> usize {
-        self.owner_count
-    }
-
-    /// Divides this owner share evenly across `inner_owners` nested parallel
-    /// owners without re-sampling the query [`MemoryPool`].
-    ///
-    /// The resulting byte budget is 8-byte aligned (`& !7`) and preserves
-    /// `sub.bytes() * sub.owner_count() <= self.bytes() * self.owner_count()`.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub const fn sub_share(&self, inner_owners: usize) -> Self {
-        let inner = if inner_owners == 0 { 1 } else { inner_owners };
-        Self {
-            bytes: (self.bytes / inner) & !7,
-            owner_count: self.owner_count.saturating_mul(inner),
-        }
-    }
-
-    /// Computes an immutable per-owner working-set ceiling from `pool`'s
-    /// remaining headroom without mutating or reserving against `pool`.
-    ///
-    /// Used when planning partition fanout before ingest. Merge execution uses the admitted grant.
-    #[must_use]
-    pub fn from_pool_headroom(
-        pool: &Arc<dyn MemoryPool>,
-        active_owners: usize,
-        retained_bytes: usize,
-    ) -> Self {
-        let owners = active_owners.max(1);
-        let bytes = match pool.memory_limit() {
-            MemoryLimit::Finite(limit) => {
-                let avail = limit
-                    .saturating_sub(pool.reserved())
-                    .saturating_sub(retained_bytes);
-                let working = avail / 2;
-                (working / owners).min(MAX_OWNER_REGION_BYTES) & !7
-            }
-            MemoryLimit::Infinite => MAX_OWNER_REGION_BYTES,
-            MemoryLimit::Unknown => {
-                let avail = UNKNOWN_POOL_FALLBACK_GRANT_BYTES
-                    .saturating_sub(pool.reserved())
-                    .saturating_sub(retained_bytes);
-                (avail / owners).min(MAX_OWNER_REGION_BYTES) & !7
-            }
-        };
-        Self {
-            bytes,
-            owner_count: owners,
-        }
-    }
-}
+/// Budget (`64 MiB`) a [`RegionDepot`] assumes when its [`MemoryPool`] reports
+/// no finite limit.
+const UNLIMITED_POOL_DEPOT_BYTES: usize = 64 * 1024 * 1024;
 
 #[path = "memory_depot_reclaim.rs"]
 mod depot_reclaim;
-
-#[path = "memory_phase_grant.rs"]
-mod phase_grant;
-pub use phase_grant::MergePhaseGrant;
 
 #[path = "memory_stream.rs"]
 mod stream;
@@ -2441,7 +2306,7 @@ use stream::{ALIGNED_CARRIER_KINDS, EvictedBuffers, ParkedAlignedBuf, TypedParke
 pub use stream::{
     CancelOnDropGuard, IngestReservationPool, RetainedBatchStream, RetainedBatches,
     abort_and_drain_join_set, estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak,
-    vec_growth_bytes_for,
+    pool_available_bytes, vec_growth_bytes_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use stream::{GovernedMemoryPool, reclaim_target_bytes};

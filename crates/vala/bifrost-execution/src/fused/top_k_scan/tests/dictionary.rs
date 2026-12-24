@@ -2307,7 +2307,7 @@ fn assert_one_malformed_dict_code_case(
 ) {
     let n = raw_codes.len();
     let compacted = compacted.map(
-        |remap| crate::vortex_engine::dict_eval::CompactedDict {
+        |remap| crate::vortex_scan::dict_eval::CompactedDict {
             remap: Arc::new(remap),
             unique_values: oob_values.clone(),
         },

@@ -20,7 +20,7 @@
 //! this shape needs a new layout ID.
 //!
 //! The metadata also records the column's exact uncompressed bytes ([`VariantBytes`]), which a
-//! Vortex file's statistics cannot hold for a Variant. A file without them reads them as zero.
+//! Vortex file's statistics cannot hold for a Variant.
 
 pub mod get;
 mod plan;
@@ -161,7 +161,7 @@ impl VariantData {
         self
     }
 
-    /// The exact uncompressed bytes of the column, zero when the file does not record them.
+    /// The exact uncompressed bytes of the column.
     pub fn bytes(&self) -> VariantBytes {
         self.bytes
     }

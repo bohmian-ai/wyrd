@@ -289,7 +289,7 @@ fn build_scalar_scheduler_and_seeds(
             seed_bytes,
             scheduler_reservation,
         )?
-    } else if files().all(|f| f.range.is_none() && rows(f).is_some()) {
+    } else if files().all(|f| rows(f).is_some()) {
         MorselScheduler::try_new_row_partitioned_reserved(
             scan_config,
             worker_budget,

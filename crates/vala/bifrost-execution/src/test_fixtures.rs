@@ -56,6 +56,25 @@ pub fn warehouse_objects(root: &std::path::Path) -> Arc<BifrostIcebergStorage> {
 pub static FIXTURE_TENANT: std::sync::LazyLock<DataTenantId> =
     std::sync::LazyLock::new(DataTenantId::new_v7);
 
+/// The seal segments of a fixture object written without the Bifrost writer,
+/// with no column statistics recorded.
+///
+/// # Panics
+/// Panics when the seal cannot be encoded.
+pub fn seal_segments(
+    schema: &SchemaRef,
+    object: &str,
+    tenant: DataTenantId,
+) -> Vec<(String, vortex::buffer::ByteBuffer)> {
+    use bifrost_storage::vortex::{VortexCompressionPreset, VortexSeal, hll};
+
+    let stats_dir = hll::encode_stats_dir_v2(&[]).expect("empty column statistics encode");
+    let preset = VortexCompressionPreset::default();
+    VortexSeal::new(schema, object.to_owned(), tenant, None, preset, stats_dir)
+        .segments()
+        .expect("fixture seal encodes")
+}
+
 /// The time column every Oracle fixture table declares.
 pub const FIXTURE_TIME_COLUMN: &str = "event_time";
 
@@ -339,7 +358,7 @@ impl HotTable {
     /// The warehouse key the fixture Parquet object is stored at.
     pub const OBJECT: &str = "t.parquet";
     /// The warehouse key the fixture Vortex object is stored at.
-    const VORTEX_OBJECT: &str = "t.vortex";
+    pub const VORTEX_OBJECT: &str = "t.vortex";
 
     /// Stores Parquet `file` under a fresh warehouse root, scanned by `leaf`,
     /// and registers `t` with `schema`.
@@ -361,6 +380,37 @@ impl HotTable {
         let root = tempfile::tempdir().expect("hot table root");
         let reads = Arc::default();
         let objects = logged_warehouse(root.path(), &reads);
+        Self::stored(root, file, schema, HotFormat::Vortex { reads, objects })
+    }
+
+    /// Stores Vortex `file` in a logged in-memory object store, which coalesces
+    /// ranges as a remote backend does, and registers `t` with `schema`.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot be stored or registered.
+    pub async fn new_vortex_remote(file: &Bytes, schema: SchemaRef) -> Self {
+        use object_store::ObjectStoreExt as _;
+
+        let root = tempfile::tempdir().expect("hot table root");
+        let reads: Arc<ReadLog> = Arc::default();
+        let store = LoggedStore {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            log: Arc::clone(&reads),
+        };
+        store
+            .put(
+                &object_store::path::Path::from(Self::VORTEX_OBJECT),
+                file.clone().into(),
+            )
+            .await
+            .expect("remote hot table object");
+        let Ok(storage) = Arc::try_unwrap(BifrostStorage::for_test(root.path(), true)) else {
+            panic!("a fresh fixture storage is unshared");
+        };
+        let objects = Arc::new(BifrostIcebergStorage::new(
+            Arc::new(storage.with_objects_for_test(|_| Arc::new(store))),
+            &format!("file://{}", root.path().display()),
+        ));
         Self::stored(root, file, schema, HotFormat::Vortex { reads, objects })
     }
 

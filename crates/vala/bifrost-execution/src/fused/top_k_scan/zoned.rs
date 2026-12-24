@@ -296,7 +296,14 @@ async fn open_primary_col_zoned_header(
         },
     };
 
-    let opened = Arc::new(opened);
+    // Only `leading_col_name`'s zones are read through this handle before
+    // payload, so acquire them alone rather than as part of a coalesced span.
+    let opened = Arc::new(crate::vortex_scan::acquire_session_metadata(
+        session,
+        object_store,
+        file,
+        opened,
+    ));
     let row_count = opened.row_count();
     if row_count == 0 {
         return Ok(Some(OpenedZonedColumnHeader {
@@ -1007,6 +1014,10 @@ pub(super) struct ZonedMorselExpander<'a> {
     pub(super) session: &'a VortexSession,
     /// Object store backing the scanned physical files.
     pub(super) object_store: &'a Arc<dyn datafusion::object_store::ObjectStore>,
+    /// Optional Iceberg field ID of the leading sort column, allowing
+    /// [`ZonedMorselExpander`] to consume cached [`PartSortEvidence::prepared_index`]
+    /// granule bounds directly with zero footer opens or zone-segment reads.
+    pub(super) leading_field_id: Option<u32>,
     /// Leading sort column name used to locate the `Zoned` layout.
     pub(super) leading_col_name: &'a str,
     /// Arrow data type of the leading sort column.
@@ -1044,22 +1055,61 @@ impl ZonedMorselExpander<'_> {
         &mut self,
         raw_morsels: &[TopKMorsel],
     ) -> DataFusionResult<Option<(Vec<TopKMorsel>, usize, usize)>> {
-        let Some((opened_headers, total_spans, total_nzones)) =
-            self.open_unsliced_headers(raw_morsels).await?
-        else {
-            return Ok(None);
+        let (preloaded, remaining_indices) = self.extract_prepared_index_granules(raw_morsels);
+        let classified = if remaining_indices.is_empty() {
+            let Some(c) = self.classify_and_sort_borrowed_granules(&preloaded) else {
+                return Ok(None);
+            };
+            c
+        } else {
+            let Some((opened_headers, total_spans, total_nzones)) =
+                self.open_unsliced_headers(raw_morsels, &remaining_indices).await?
+            else {
+                return Ok(None);
+            };
+            let Some((mut decoded, mut live_bytes)) = self
+                .decode_morsel_granules(raw_morsels, opened_headers, total_spans, total_nzones)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let mut extra_bytes = 0_usize;
+            for (idx, gopt) in preloaded.iter().enumerate() {
+                if let Some(slice) = gopt
+                    && decoded[idx].is_none()
+                {
+                    extra_bytes = extra_bytes
+                        .saturating_add(slice.len().saturating_mul(size_of::<GranuleStats>()));
+                    for g in *slice {
+                        extra_bytes = extra_bytes.saturating_add(granule_stats_heap_bytes(g));
+                    }
+                }
+            }
+            if extra_bytes > 0 {
+                live_bytes = live_bytes.saturating_add(extra_bytes);
+                if self
+                    .sched_res
+                    .sync_exact(self.caller_live_bytes.saturating_add(live_bytes))
+                    .is_err()
+                {
+                    drop(decoded);
+                    let _ = self.sched_res.sync_exact(self.caller_live_bytes);
+                    return Ok(None);
+                }
+                for (idx, gopt) in preloaded.iter().enumerate() {
+                    if let Some(slice) = gopt
+                        && decoded[idx].is_none()
+                    {
+                        decoded[idx] = Some(slice.to_vec());
+                    }
+                }
+            }
+            let Some(c) = self.classify_and_sort_granules(decoded, live_bytes) else {
+                return Ok(None);
+            };
+            c
         };
-        let Some((per_morsel_granules, granules_live_bytes)) = self
-            .decode_morsel_granules(raw_morsels, opened_headers, total_spans, total_nzones)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let Some(mut classified) =
-            self.classify_and_sort_granules(per_morsel_granules, granules_live_bytes)
-        else {
-            return Ok(None);
-        };
+        let mut classified = classified;
         let Some(pre_pruned_granules) = self.apply_cutoff_and_selectivity_gate(&mut classified)
         else {
             return Ok(None);
@@ -1067,8 +1117,121 @@ impl ZonedMorselExpander<'_> {
         self.build_wave_morsels(raw_morsels, classified, pre_pruned_granules)
     }
 
-    /// Pre-admits and concurrently opens headers for all unsliced raw morsels,
-    /// returning `(opened_headers, total_spans, total_nzones)`.
+    /// Classifies and sorts granules directly from borrowed `PreparedFileIndex`
+    /// slices with zero intermediate `Vec<GranuleStats>` cloning and strict
+    /// prior reservation charging before any allocation.
+    fn classify_and_sort_borrowed_granules(
+        &mut self,
+        preloaded: &[Option<&[GranuleStats]>],
+    ) -> Option<ClassifiedZonedGranules> {
+        let (prunable_count, unprunable_count, prunable_best_heap_bytes, prunable_stats_heap_bytes) =
+            measure_granule_classifications(preloaded, self.primary_dt, self.primary_opts);
+        if prunable_count <= 1 {
+            let _ = self.sched_res.sync_exact(self.caller_live_bytes);
+            return None;
+        }
+        let unprunable_vec_bytes =
+            unprunable_count.saturating_mul(size_of::<(usize, Option<(u64, u64)>)>());
+        let prunable_vec_bytes = prunable_count
+            .saturating_mul(size_of::<(SortVal, usize, usize, GranuleStats)>())
+            .saturating_add(prunable_best_heap_bytes)
+            .saturating_add(prunable_stats_heap_bytes);
+        let sort_scratch_bytes =
+            (prunable_count / 2).saturating_mul(size_of::<(SortVal, usize, usize, GranuleStats)>());
+        if self
+            .sched_res
+            .sync_exact(
+                self.caller_live_bytes
+                    .saturating_add(unprunable_vec_bytes)
+                    .saturating_add(prunable_vec_bytes)
+                    .saturating_add(sort_scratch_bytes),
+            )
+            .is_err()
+        {
+            let _ = self.sched_res.sync_exact(self.caller_live_bytes);
+            return None;
+        }
+        let mut unprunable_indices = Vec::with_capacity(unprunable_count);
+        let mut prunable_granules = Vec::with_capacity(prunable_count);
+        for (m_idx, maybe_slice) in preloaded.iter().enumerate() {
+            let Some(slice) = maybe_slice else {
+                unprunable_indices.push((m_idx, None));
+                continue;
+            };
+            for (g_idx, granule) in slice.iter().enumerate() {
+                if let Some(best) =
+                    granule_best_possible_value(granule, self.primary_dt, self.primary_opts)
+                {
+                    prunable_granules.push((best, m_idx, g_idx, granule.clone()));
+                } else {
+                    unprunable_indices.push((m_idx, Some(granule.row_range)));
+                }
+            }
+        }
+        prunable_granules.sort_by(|a, b| {
+            a.0.cmp_with(&b.0, self.primary_opts)
+                .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+        });
+        let transient_live_bytes = unprunable_indices
+            .capacity()
+            .saturating_mul(size_of::<(usize, Option<(u64, u64)>)>())
+            .saturating_add(prunable_granules.capacity().saturating_mul(size_of::<(
+                SortVal,
+                usize,
+                usize,
+                GranuleStats,
+            )>()))
+            .saturating_add(prunable_best_heap_bytes)
+            .saturating_add(prunable_stats_heap_bytes);
+        Some(ClassifiedZonedGranules {
+            unprunable_indices,
+            prunable_granules,
+            transient_live_bytes,
+            prunable_stats_heap_bytes,
+        })
+    }
+
+    /// Borrows exact granule bounds directly from any unsliced morsel carrying
+    /// a cached [`PartSortEvidence::prepared_index`] for `leading_field_id`,
+    /// returning `(preloaded_per_morsel, morsel_indices_needing_live_open)`
+    /// with zero heap allocation for cached slices.
+    ///
+    /// Morsels whose cached `prepared_index` explicitly marks the column's
+    /// statistics as inexact are left as `None` and NOT re-opened from storage
+    /// so conservative inexactness is preserved without extra I/O. A column
+    /// whose granules could not be cached is unknown rather than inexact, so
+    /// its morsel is read live under the query's own reservation.
+    fn extract_prepared_index_granules<'a>(
+        &self,
+        raw_morsels: &'a [TopKMorsel],
+    ) -> (Vec<Option<&'a [GranuleStats]>>, Vec<usize>) {
+        let mut preloaded: Vec<Option<&'a [GranuleStats]>> = vec![None; raw_morsels.len()];
+        let mut remaining = Vec::new();
+        for (idx, m) in raw_morsels.iter().enumerate() {
+            if m.file.range.is_some() || m.file.extensions.get::<VortexAccessPlan>().is_some() {
+                continue;
+            }
+            if let Some(fid) = self.leading_field_id
+                && let Some(ev) = m.file.extensions.get::<PartSortEvidence>()
+                && let Some(pidx) = ev.prepared_index.as_ref()
+                && let Some(col) = pidx.columns.iter().find(|c| c.col_id == fid)
+                && (col.granules.is_resident() || !col.file_stats.exact)
+            {
+                if !col.granules.is_empty()
+                    && col.file_stats.exact
+                    && col.granules.iter().all(|g| g.exact)
+                {
+                    preloaded[idx] = Some(&col.granules);
+                }
+                continue;
+            }
+            remaining.push(idx);
+        }
+        (preloaded, remaining)
+    }
+
+    /// Pre-admits and concurrently opens headers for all unsliced raw morsels
+    /// in `indices`, returning `(opened_headers, total_spans, total_nzones)`.
     ///
     /// # Errors
     ///
@@ -1076,10 +1239,12 @@ impl ZonedMorselExpander<'_> {
     async fn open_unsliced_headers(
         &mut self,
         raw_morsels: &[TopKMorsel],
+        indices: &[usize],
     ) -> DataFusionResult<Option<(Vec<(usize, OpenedZonedColumnHeader)>, usize, usize)>> {
         let mut unsliced_count = 0_usize;
         let mut unsliced_owned_bytes = 0_usize;
-        for m in raw_morsels {
+        for &idx in indices {
+            let m = &raw_morsels[idx];
             if m.file.range.is_none() && m.file.extensions.get::<VortexAccessPlan>().is_none() {
                 unsliced_count = unsliced_count.saturating_add(1);
                 unsliced_owned_bytes =
@@ -1108,7 +1273,8 @@ impl ZonedMorselExpander<'_> {
         }
 
         let mut unsliced_files: Vec<(usize, PartitionedFile)> = Vec::with_capacity(unsliced_count);
-        for (idx, m) in raw_morsels.iter().enumerate() {
+        for &idx in indices {
+            let m = &raw_morsels[idx];
             if m.file.range.is_none() && m.file.extensions.get::<VortexAccessPlan>().is_none() {
                 unsliced_files.push((idx, m.file.clone()));
             }
@@ -1400,6 +1566,12 @@ impl ZonedMorselExpander<'_> {
         };
         let prunable_morsels = if self.granule_morsels {
             classified.prunable_granules.len()
+        } else if batch_slices.len() > 1 {
+            batch_slices
+                .len()
+                .saturating_mul(raw_file_count.saturating_mul(2))
+                .saturating_add(1)
+                .min(classified.prunable_granules.len())
         } else {
             batch_slices
                 .len()
@@ -1480,6 +1652,55 @@ impl ZonedMorselExpander<'_> {
     }
 }
 
+/// Runs [`ZonedMorselExpander`] over `raw_morsels` under `caller_live_bytes`,
+/// recording any pre-pruned granules into `granules_pruned_metric`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on IO failure or cancellation.
+async fn try_expand_zoned_morsels(
+    spec: &TopKScanSpec,
+    raw_morsels: &[TopKMorsel],
+    object_store: &Arc<dyn datafusion::object_store::ObjectStore>,
+    caller_live_bytes: usize,
+    sched_res: &mut FusedReservation,
+    opened_files: &mut [Option<Arc<vortex::file::VortexFile>>],
+    obs: (
+        Option<&datafusion::physical_plan::metrics::Count>,
+        &CancellationToken,
+    ),
+) -> DataFusionResult<Option<(Vec<TopKMorsel>, usize)>> {
+    let (granules_pruned_metric, worker_cancel) = obs;
+    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+    let primary_opts = spec.sort_options[0];
+    let mut expander = ZonedMorselExpander {
+        session: spec.phase1_source.vortex_session(),
+        object_store,
+        leading_field_id: spec.leading_field_id,
+        leading_col_name: &spec.leading_col_name,
+        primary_dt,
+        primary_opts,
+        heap_limit: spec.heap_limit(),
+        has_predicate: spec.phase1_source.predicate().is_some(),
+        caller_live_bytes,
+        sched_res,
+        opened_files: Some(opened_files),
+        cancel: worker_cancel,
+        granule_morsels: false,
+    };
+    let Some((zoned_morsels, zoned_owned_bytes, pre_pruned_granules)) =
+        expander.expand(raw_morsels).await?
+    else {
+        return Ok(None);
+    };
+    if pre_pruned_granules > 0
+        && let Some(counter) = granules_pruned_metric
+    {
+        counter.add(pre_pruned_granules);
+    }
+    Ok(Some((zoned_morsels, zoned_owned_bytes)))
+}
+
 /// Computes per-zone temporary decode overhead bytes charged before decoding
 /// `Zoned` stats arrays for `primary_dt`.
 fn zoned_per_zone_decode_est_bytes(primary_dt: &DataType) -> usize {
@@ -1505,8 +1726,8 @@ fn zoned_per_zone_decode_est_bytes(primary_dt: &DataType) -> usize {
 
 /// Counts prunable vs. unprunable granules and their owned heap byte sizes
 /// prior to pre-admitting classification vectors.
-fn measure_granule_classifications(
-    per_morsel_granules: &[Option<Vec<GranuleStats>>],
+fn measure_granule_classifications<S: AsRef<[GranuleStats]>>(
+    per_morsel_granules: &[Option<S>],
     primary_dt: &DataType,
     primary_opts: SortOptions,
 ) -> (usize, usize, usize, usize) {
@@ -1519,7 +1740,7 @@ fn measure_granule_classifications(
             unprunable_count = unprunable_count.saturating_add(1);
             continue;
         };
-        for g in granules {
+        for g in granules.as_ref() {
             if let Some(best) = granule_best_possible_value(g, primary_dt, primary_opts) {
                 prunable_count = prunable_count.saturating_add(1);
                 prunable_best_heap_bytes =
@@ -1679,6 +1900,32 @@ fn append_prunable_granule_morsels(
     Ok(owned_bytes)
 }
 
+/// Splits per-file granule indices within one multi-wave slice when a skewed
+/// file hoards more than `per_file_cap` granules, keeping Wave 0's leading
+/// startup morsel to 1 granule when skewed so the startup bound establishes
+/// without scanning an entire skewed file bucket serially.
+fn split_wave_file_bucket(
+    m_idx: usize,
+    local_indices: Vec<usize>,
+    per_file_cap: Option<usize>,
+    split_startup_single: bool,
+    out: &mut Vec<(usize, usize, Vec<usize>)>,
+) {
+    let Some(cap) = per_file_cap.filter(|&cap| local_indices.len() > cap) else {
+        out.push((m_idx, local_indices[0], local_indices));
+        return;
+    };
+    let rest = if split_startup_single && local_indices.len() > 1 {
+        out.push((m_idx, local_indices[0], vec![local_indices[0]]));
+        &local_indices[1..]
+    } else {
+        &local_indices[..]
+    };
+    for chunk in rest.chunks(cap) {
+        out.push((m_idx, chunk[0], chunk.to_vec()));
+    }
+}
+
 /// Emits rank-ordered per-file wave morsels preserving global monotonicity of
 /// `best_possible`, returning owned bytes added.
 fn append_prunable_wave_morsels(
@@ -1690,25 +1937,44 @@ fn append_prunable_wave_morsels(
     expanded: &mut Vec<TopKMorsel>,
 ) -> usize {
     let raw_file_count = raw_morsels.len();
+    let multi_wave = batch_slices.len() > 1;
     let mut owned_bytes = 0_usize;
     for &(batch_start, batch_end) in batch_slices {
         let wave = &prunable_granules[batch_start..batch_end];
         let mut file_slot: Vec<Option<usize>> = vec![None; raw_file_count];
-        let mut file_buckets: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        let mut raw_buckets: Vec<(usize, Vec<usize>)> = Vec::new();
         for (local_idx, &(_, m_idx, _, _)) in wave.iter().enumerate() {
             if let Some(bucket_idx) = file_slot[m_idx] {
-                file_buckets[bucket_idx].2.push(local_idx);
+                raw_buckets[bucket_idx].1.push(local_idx);
             } else {
-                let bucket_idx = file_buckets.len();
+                let bucket_idx = raw_buckets.len();
                 file_slot[m_idx] = Some(bucket_idx);
-                file_buckets.push((m_idx, local_idx, vec![local_idx]));
+                raw_buckets.push((m_idx, vec![local_idx]));
             }
+        }
+        let per_file_cap = multi_wave.then(|| {
+            wave.len()
+                .div_ceil(raw_file_count.max(1))
+                .max(MIN_GRANULES_PER_FILE_WAVE)
+        });
+        let mut file_buckets: Vec<(usize, usize, Vec<usize>)> =
+            Vec::with_capacity(raw_buckets.len());
+        for (m_idx, local_indices) in raw_buckets {
+            let split_startup_single = batch_start == 0 && local_indices[0] == 0;
+            split_wave_file_bucket(
+                m_idx,
+                local_indices,
+                per_file_cap,
+                split_startup_single,
+                &mut file_buckets,
+            );
         }
         file_buckets.sort_by(|a, b| {
             wave[a.1]
                 .0
                 .cmp_with(&wave[b.1].0, primary_opts)
                 .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
         });
 
         for (m_idx, _first_idx, local_indices) in file_buckets {
@@ -1743,4 +2009,52 @@ fn append_prunable_wave_morsels(
         }
     }
     owned_bytes
+}
+
+/// Acquires the granule statistics of the leading sort column, and of no other
+/// column, for every unsliced file in `raw_morsels` that carries prepared
+/// facts, at most `concurrency` files at a time.
+///
+/// A file whose statistics cannot be acquired keeps empty granules and
+/// declines the granule walk.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] when `cancel` fires.
+async fn acquire_leading_granules(
+    spec: &TopKScanSpec,
+    raw_morsels: &[TopKMorsel],
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    concurrency: usize,
+    cancel: &CancellationToken,
+) -> DataFusionResult<()> {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+
+    let Some(leading_field_id) = spec.leading_field_id else {
+        return Ok(());
+    };
+    let mut demands = Vec::new();
+    for morsel in raw_morsels {
+        if morsel.file.range.is_none()
+            && morsel.file.extensions.get::<VortexAccessPlan>().is_none()
+            && let Some(evidence) = morsel.file.extensions.get::<PartSortEvidence>()
+            && let Some(index) = evidence.prepared_index.as_deref()
+            && let Some(field) = index
+                .columns
+                .iter()
+                .position(|col| col.col_id == leading_field_id)
+        {
+            demands.push(crate::vortex_scan::acquire_column_granules(
+                spec.phase1_source.vortex_session(),
+                object_store,
+                &morsel.file,
+                (index, field),
+                Some(cancel),
+            ));
+        }
+    }
+    futures_util::stream::iter(demands)
+        .buffer_unordered(concurrency.max(1))
+        .try_collect::<()>()
+        .await
 }

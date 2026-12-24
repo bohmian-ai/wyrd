@@ -40,7 +40,6 @@ use crate::resources::OracleResources;
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use crate::test_fixtures::HotVortexFilesTable;
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
-use crate::vortex_engine::planner::fuse_vortex_plans as fuse_vortex_engine_plans;
 use crate::vortex_scan::{bind_plan_attempt_context, oracle_vortex_session};
 
 /// Temporary local warehouse fixture backing two-pass Vortex parity tests.
@@ -391,7 +390,7 @@ fn collect_user_url_phrase_counts(
 /// Panics if `FusedTwoPassTopKExec` appears or `VortexAggregateExec` is absent.
 async fn assert_declined_to_vortex_agg(ctx: &SessionContext, label: &str, sql: &str) {
     let plan = plan_sql(ctx, sql).await;
-    let fused = fuse_vortex_engine_plans(fuse_vortex_plans(plan));
+    let fused = fuse_vortex_plans(plan);
     let display = format!("{}", displayable(fused.as_ref()).indent(true));
     assert!(
         !display.contains("FusedTwoPassTopKExec"),
@@ -1213,7 +1212,7 @@ async fn run_vortex_agg_fallback_query(
     sql: &str,
     label: &str,
 ) -> Vec<RecordBatch> {
-    let fused = fuse_vortex_engine_plans(fuse_vortex_plans(plan_sql(ctx, sql).await));
+    let fused = fuse_vortex_plans(plan_sql(ctx, sql).await);
     let display = format!("{}", displayable(fused.as_ref()).indent(true));
     assert!(
         !display.contains("FusedTwoPassTopKExec"),

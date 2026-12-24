@@ -11,7 +11,7 @@ use vortex_datafusion::VortexSource;
 
 use super::{CountWalkSlotOp as Op, FrontDecision as Fd, *};
 use crate::engine::t1::{MachineFacts, T1Plan, T1State, T1View};
-use crate::engine::topk::CancelPoll;
+use crate::engine::topk::{CancelFlag, CancelPoll};
 use crate::fused as ofu;
 use crate::fused::dictionary::countwalk::{
     DictGroupAggKind, DictHavingCountFloor, LengthMetric,
@@ -20,6 +20,7 @@ use crate::fused::dictionary::countwalk::{
 use crate::fused::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
 use crate::fused::spec::AggregateOutputMode;
 use crate::storage::dictionary::derive::DerivedLengthMetric as Dlm;
+use crate::storage::dictionary::key::FingerprintKeys;
 
 struct NoopSink;
 impl BlockSink for NoopSink {
@@ -44,9 +45,19 @@ fn rd(k: &[SlotKind], ic: bool) -> RecordDesc {
 fn rep_w(p: u32, c: u32) -> u64 {
     CodeRepresentative::new(p, c).word()
 }
-fn str_tbl(id: u64, owned: &[Vec<u8>], m: Dlm) -> DerivedFingerprintTable {
+
+/// One dictionary part's fingerprints and lengths, as a scan prepares them.
+struct PartTable {
+    part_id: u32,
+    fps: Vec<[u64; 2]>,
+    lengths: Vec<u32>,
+    metric: Dlm,
+}
+
+/// Prepares part `0` over `owned` values.
+fn str_tbl(owned: &[Vec<u8>], m: Dlm) -> PartTable {
     let refs: Vec<_> = owned.iter().map(Vec::as_slice).collect();
-    id_tbl(id, 0, &refs, m)
+    part_table(0, &refs, m)
 }
 
 fn cw_plan(desc: RecordDesc, ops: &[Op], req: bool, m: Dlm, width: usize) -> CountWalkPlan {
@@ -63,66 +74,39 @@ fn cw_plan(desc: RecordDesc, ops: &[Op], req: bool, m: Dlm, width: usize) -> Cou
     }
 }
 
-fn db(dict_id: u64, part_id: u32, ncodes: u32) -> DictBindingId {
-    DictBindingId {
-        dict_id,
+/// Prepares part `part_id` over `vals` with lengths under `metric`.
+///
+/// # Panics
+///
+/// Panics if a `CharLength` value is not UTF-8 or a length exceeds `u32`.
+fn part_table(part_id: u32, vals: &[&[u8]], metric: Dlm) -> PartTable {
+    let keys = FingerprintKeys::from_words(31, 41);
+    let length = |v: &&[u8]| {
+        let len = match metric {
+            Dlm::None => 0,
+            Dlm::ByteLength => v.len(),
+            Dlm::CharLength => std::str::from_utf8(v).expect("utf8").chars().count(),
+        };
+        u32::try_from(len).expect("length")
+    };
+    PartTable {
         part_id,
-        ncodes,
+        fps: vals.iter().map(|v| keys.fingerprint(v)).collect(),
+        lengths: vals.iter().map(length).collect(),
+        metric,
     }
 }
 
-#[test]
-fn derived_table_is_bound_to_part_and_expression() {
-    let keys = FingerprintKeys::from_words(11, 22);
-    let mut scope = DerivedBindingScope::default();
-    let (b0, b1) = (db(10, 0, 3), db(10, 1, 3));
-    let eb = ExprBindingKey::prefix_delim(b"/", 1, Dlm::ByteLength);
-    let ec = ExprBindingKey::prefix_delim(b"/", 1, Dlm::CharLength);
-    let d0: [&[u8]; 3] = [b"alpha", b"alpha", b"\xff"];
-    let gb = |sc: &mut DerivedBindingScope, b, e, f| {
-        sc.get_or_build(
-            b,
-            e,
-            keys,
-            |c| {
-                if f && c == 2 {
-                    DerivedEval::Fault("e")
-                } else {
-                    DerivedEval::Value(d0[c as usize])
-                }
-            },
-            None,
-        )
-    };
-    let t0 = gb(&mut scope, b0, eb.clone(), false).expect("t0");
-    let _ = gb(&mut scope, b0, eb.clone(), true).unwrap();
-    assert_eq!(
-        (scope.build_count, t0.fingerprints()[0]),
-        (1, t0.fingerprints()[1])
-    );
-    let t1 = gb(&mut scope, b1, eb, false).expect("t1");
-    assert!(scope.build_count == 2 && !Arc::ptr_eq(&t0, &t1));
-    let err = gb(&mut scope, b0, ec, true).expect("fault");
-    assert!(err.fps[2] == [0, 0] && test_bit(&err.fault_words, 2) && !err.is_null(2));
-    let mut m = (*t0).clone();
-    m.fps[0] = [0, 0];
-    assert!(!m.is_null(0) && !test_bit(&m.fault_words, 0) && scope.tables.len() == 3);
-    scope.clear();
-    assert_eq!(scope.tables.len(), 0);
-}
-
-fn id_tbl(dict_id: u64, part_id: u32, vals: &[&[u8]], m: Dlm) -> DerivedFingerprintTable {
-    let b = db(dict_id, part_id, u32::try_from(vals.len()).expect("n"));
-    let (k, expr) = (
-        FingerprintKeys::from_words(31, 41),
-        ExprBindingKey::identity(m),
-    );
-    let ev = |c: u32| DerivedEval::Value(vals[c as usize]);
-    DerivedFingerprintTable::build_reserved(b, expr, k, ev, None, None).unwrap()
-}
-
-fn w<'a>(p: u32, c: &'a [u32], t: &'a DerivedFingerprintTable) -> DerivedWindow<'a> {
-    DerivedWindow::from_table(p, c, t)
+/// Builds the window reading `codes` of `table`.
+fn w<'a>(codes: &'a [u32], table: &'a PartTable) -> DerivedWindow<'a> {
+    DerivedWindow {
+        part_id: table.part_id,
+        ncodes: table.fps.len(),
+        codes,
+        derived_fps: &table.fps,
+        derived_lengths: &table.lengths,
+        length_metric: table.metric,
+    }
 }
 
 fn collect_t1_rows(storage: &[u64], desc: &RecordDesc, st: &T1State) -> Vec<Vec<u64>> {
@@ -156,20 +140,13 @@ fn with_cw(
 fn code_order_collapses_equal_live_images() {
     use SlotKind::{Count, MaxCode, MinCode, SumU64};
     let é = "é".as_bytes();
-    let tbl = id_tbl(99, 2, &[b"a", é, é, b"skip", é, b"bb"], Dlm::CharLength);
+    let tbl = part_table(2, &[b"a", é, é, b"skip", é, b"bb"], Dlm::CharLength);
     assert_eq!(tbl.lengths[1], 1);
-    let desc = rd(&[Count, SumU64, SumU64, MinCode, MaxCode], true);
-    let ops = [
-        Op::RowCount,
-        Op::SumLength,
-        Op::SumVerdict,
-        Op::MinCode,
-        Op::MaxCode,
-    ];
+    let desc = rd(&[Count, SumU64, MinCode, MaxCode], true);
+    let ops = [Op::RowCount, Op::SumLength, Op::MinCode, Op::MaxCode];
     let plan = cw_plan(desc, &ops, true, Dlm::CharLength, 1);
     let rows = with_cw(plan, |mut cw, t1, s| {
-        let (mut win, verdicts) = (w(2, &[5, 2, 1, 2, 4, 3], &tbl), [1_u32, 3, 5, 0, 2, 1]);
-        win.verdict = PerCodeVerdict::PerCode(&verdicts);
+        let win = w(&[5, 2, 1, 2, 4], &tbl);
         assert_eq!(cw.consume(win, t1, s).unwrap(), Fd::Consumed);
         let s0 = cw.stats();
         assert_eq!((s0.runs_recorded, s0.touched_entries), (0, 0));
@@ -177,21 +154,21 @@ fn code_order_collapses_equal_live_images() {
         assert_eq!(st.runs_recorded, 2);
         st
     });
-    let row_k = |r: Vec<u64>| ([r[0], r[1]], (r[2], r[3], r[4], r[5], r[6]));
+    let row_k = |r: Vec<u64>| ([r[0], r[1]], (r[2], r[3], r[4], r[5]));
     let map: std::collections::BTreeMap<_, _> = rows.into_iter().map(row_k).collect();
-    let exp = (4, 4, 15, rep_w(2, 1), rep_w(2, 4));
-    assert_eq!(map[&tbl.fingerprints()[1]], exp);
+    let exp = (4, 4, rep_w(2, 1), rep_w(2, 4));
+    assert_eq!(map[&tbl.fps[1]], exp);
 }
 
 fn assert_8192_and_part_settlement(desc: &RecordDesc) {
-    let t0 = id_tbl(11, 0, &[b"aa", b"bb", b"cc"], Dlm::None);
-    let t1_df = id_tbl(12, 1, &[b"dd"], Dlm::None);
+    let t0 = part_table(0, &[b"aa", b"bb", b"cc"], Dlm::None);
+    let t1_df = part_table(1, &[b"dd"], Dlm::None);
     let p0 = cw_plan(desc.clone(), &[Op::RowCount], false, Dlm::None, 1);
     with_cw(p0, |mut cw, t1, s| {
-        cw.consume(w(0, &[0, 1], &t0), t1, s).expect("w1");
-        cw.consume(w(0, &[1, 2], &t0), t1, s).expect("w2");
+        cw.consume(w(&[0, 1], &t0), t1, s).expect("w1");
+        cw.consume(w(&[1, 2], &t0), t1, s).expect("w2");
         assert_eq!((cw.stats().live_records, cw.stats().flushes), (0, 0));
-        cw.consume(w(1, &[0], &t1_df), t1, s).expect("p1");
+        cw.consume(w(&[0], &t1_df), t1, s).expect("p1");
         let st = cw.stats();
         assert_eq!((st.flushed_records, st.live_records), (3, 0));
         cw.finish_stats(t1, s).expect("finish")
@@ -200,19 +177,19 @@ fn assert_8192_and_part_settlement(desc: &RecordDesc) {
     let owned: Vec<_> = (0_u32..10_000)
         .map(|i| format!("k{i:05}").into_bytes())
         .collect();
-    let tbl = str_tbl(17, &owned, Dlm::ByteLength);
+    let tbl = str_tbl(&owned, Dlm::ByteLength);
     let p2 = cw_plan(d2, &[Op::RowCount, Op::SumLength], true, Dlm::ByteLength, 2)
         .with_strategy(CountWalkStrategy::TouchedSample);
     let rows = with_cw(p2, |mut cw, t1, s| {
         let pre: Vec<u32> = (0..8_192_u32).collect();
-        cw.consume(w(0, &pre, &tbl), t1, s).expect("8192");
+        cw.consume(w(&pre, &tbl), t1, s).expect("8192");
         let s1 = cw.stats();
         assert_eq!(
             (s1.live_records, s1.flushes, s1.touched_entries),
             (8_192, 0, 0)
         );
         let mid: Vec<u32> = (8_192..10_000_u32).flat_map(|c| [c, c, c]).collect();
-        cw.consume(w(0, &mid, &tbl), t1, s).expect("mid");
+        cw.consume(w(&mid, &tbl), t1, s).expect("mid");
         let s2 = cw.stats();
         assert_eq!(
             (s2.live_records, s2.flushes, s2.touched_entries),
@@ -250,21 +227,21 @@ fn percode_capacity_and_serial_decline_boundaries() {
     }
     assert_8192_and_part_settlement(&desc);
     let owned: Vec<Vec<u8>> = (0_u32..4_096).map(|i| i.to_le_bytes().to_vec()).collect();
-    let tbl = str_tbl(7, &owned, Dlm::None);
+    let tbl = str_tbl(&owned, Dlm::None);
     let touched = plan.with_strategy(CountWalkStrategy::TouchedSample);
     with_cw(touched.clone(), |mut cw, t1, s| {
         let (h1, h2): (Vec<u32>, Vec<u32>) = ((0..2_048).collect(), (2_048..4_096).collect());
-        assert_eq!(cw.consume(w(0, &h1, &tbl), t1, s).unwrap(), Fd::Consumed);
+        assert_eq!(cw.consume(w(&h1, &tbl), t1, s).unwrap(), Fd::Consumed);
         assert!(!cw.stats().declined && cw.stats().sample == [2_048, 2_048, 2_048]);
-        assert_eq!(cw.consume(w(0, &h2, &tbl), t1, s).unwrap(), Fd::Consumed);
+        assert_eq!(cw.consume(w(&h2, &tbl), t1, s).unwrap(), Fd::Consumed);
         let s2 = cw.stats();
         assert!(s2.declined && s2.flushed_records == 4_096 && s2.touched_entries == 0);
-        assert_eq!(cw.consume(w(0, &[0], &tbl), t1, s).unwrap(), Fd::Declined);
+        assert_eq!(cw.consume(w(&[0], &tbl), t1, s).unwrap(), Fd::Declined);
         cw.finish_stats(t1, s).expect("finish")
     });
     let dup_rows: Vec<u32> = (0_u32..2_048).chain(0_u32..2_048).collect();
     with_cw(touched, |mut cw, t1, s| {
-        let d = cw.consume(w(0, &dup_rows, &tbl), t1, s).unwrap();
+        let d = cw.consume(w(&dup_rows, &tbl), t1, s).unwrap();
         let st = cw.stats();
         assert!(d == Fd::Consumed && st.declined && st.flushed_records == 2_048);
         assert_eq!(st.sample, [0, 0, 0]);
@@ -273,18 +250,15 @@ fn percode_capacity_and_serial_decline_boundaries() {
     let par = cw_plan(desc, &[Op::RowCount], false, Dlm::None, 2)
         .with_strategy(CountWalkStrategy::TouchedSample);
     with_cw(par, |mut cw, t1, s| {
-        assert_eq!(
-            cw.consume(w(0, &dup_rows, &tbl), t1, s).unwrap(),
-            Fd::Consumed
-        );
+        assert_eq!(cw.consume(w(&dup_rows, &tbl), t1, s).unwrap(), Fd::Consumed);
         assert!(!cw.stats().declined && cw.stats().sample == [0, 0, 0]);
-        assert_eq!(cw.consume(w(0, &[0], &tbl), t1, s).unwrap(), Fd::Consumed);
+        assert_eq!(cw.consume(w(&[0], &tbl), t1, s).unwrap(), Fd::Consumed);
         cw.finish_stats(t1, s).expect("finish")
     });
 }
 
 #[test]
-fn countwalk_interleaved_codes_and_bit31_aux_governance() {
+fn countwalk_merges_interleaved_codes_of_equal_images() {
     use SlotKind::{Count, MaxCode, MinCode};
     let desc = rd(&[Count, MinCode, MaxCode], true);
     let owned: Vec<Vec<u8>> = (0_u32..8_192)
@@ -295,14 +269,14 @@ fn countwalk_interleaved_codes_and_bit31_aux_governance() {
             _ => format!("g{:04}", i / 4).into_bytes(),
         })
         .collect();
-    let tbl = str_tbl(21, &owned, Dlm::None);
+    let tbl = str_tbl(&owned, Dlm::None);
     let evens: Vec<u32> = (0..4_096).map(|i| i * 2).collect();
     let odds: Vec<u32> = (0..4_096).map(|i| i * 2 + 1).collect();
     let ops = [Op::RowCount, Op::MinCode, Op::MaxCode];
     let plan = cw_plan(desc, &ops, false, Dlm::None, 1);
     let rows = with_cw(plan, |mut cw, t1, s| {
-        cw.consume(w(0, &evens, &tbl), t1, s).unwrap();
-        cw.consume(w(0, &odds, &tbl), t1, s).unwrap();
+        cw.consume(w(&evens, &tbl), t1, s).unwrap();
+        cw.consume(w(&odds, &tbl), t1, s).unwrap();
         let st = cw.finish_stats(t1, s).unwrap();
         assert_eq!((st.runs_recorded, st.flushed_records), (2_051, 2_050));
         st
@@ -310,110 +284,9 @@ fn countwalk_interleaved_codes_and_bit31_aux_governance() {
     assert_eq!(rows.len(), 2_050);
     let a = rows
         .iter()
-        .find(|r| [r[0], r[1]] == tbl.fingerprints()[0])
+        .find(|r| [r[0], r[1]] == tbl.fps[0])
         .expect("alt_a");
     assert_eq!((a[2], a[3], a[4]), (2, rep_w(0, 0), rep_w(0, 2)));
-    let big = (1_u32 << 31) | 5;
-    let (res, [_, _, reserved]) = run_aux_window(
-        (&[b"x", b"y"], &[&[0, 1]]),
-        (&[big, 3], &[2, 1]),
-        true,
-        4096,
-    );
-    let aux_rows = res.unwrap();
-    assert!(reserved == 0 && aux_rows.iter().any(|r| r[3] == u64::from(big) && r[4] == 2));
-}
-
-fn run_aux_window(
-    (vals, windows): (&[&[u8]], &[&[u32]]),
-    (lens, verdicts): (&[u32], &[u32]),
-    per_row: bool,
-    limit: usize,
-) -> (DataFusionResult<Vec<Vec<u64>>>, [usize; 3]) {
-    let desc = rd(
-        &[SlotKind::Count, SlotKind::SumU64, SlotKind::SumU64],
-        false,
-    );
-    let ops = [Op::RowCount, Op::SumLength, Op::SumVerdict];
-    let tbl = id_tbl(22, 0, vals, Dlm::ByteLength);
-    let plan = cw_plan(desc.clone(), &ops, true, Dlm::ByteLength, 2)
-        .with_strategy(CountWalkStrategy::TouchedSample);
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-    let (mut t1s, mut sink) = (vec![0_u64; 64 * 1024], NoopSink);
-    let mut t1 = open_t1(&mut t1s, &desc);
-    let mut buf = vec![0_u64; countwalk_storage_words(desc.words()).unwrap()];
-    let mut cw = CountWalk::try_open(&mut buf, plan)
-        .unwrap()
-        .with_aux_reservation(TrackedReservation::new("aux", &pool));
-    let (mut res, mut min_live, mut min_cap) =
-        (Ok(FrontDecision::Consumed), usize::MAX, usize::MAX);
-    for &codes in windows {
-        let mut win = w(0, codes, &tbl);
-        win.derived_lengths = (!per_row).then_some(lens);
-        win.length_lane =
-            [LengthLane::PerCode(lens), LengthLane::PerRow(lens)][usize::from(per_row)];
-        win.verdict = PerCodeVerdict::PerCode(verdicts);
-        res = cw.consume(win, &mut t1, &mut sink);
-        if res.is_err() {
-            break;
-        }
-        min_live = min_live.min(pool.reserved());
-        min_cap = min_cap.min(cw.aux.extra_meta.capacity());
-    }
-    let cap = if res.is_ok() {
-        min_cap
-    } else {
-        cw.aux.extra_meta.capacity()
-    };
-    let rows = res.and_then(|_| cw.finish(&mut t1, &mut sink));
-    let st = t1.suspend();
-    (
-        rows.map(|()| collect_t1_rows(&t1s, &desc, &st)),
-        [cap, min_live, pool.reserved()],
-    )
-}
-
-#[test]
-fn extra_meta_overflow_admits_before_growth_and_releases_zero() {
-    let vals = &[b"a".as_slice(), b"b", b"c", b"d"];
-    let (lens, verdicts, codes) = ([(1_u32 << 31) | 1; 4], [2_u32; 4], [0_u32, 1, 2, 3]);
-    let init = crate::resources::hashmap_bytes::hashmap_next_backing_bytes::<u32, (u64, u64)>(0);
-    let grow = crate::resources::hashmap_bytes::hashmap_next_backing_bytes::<u32, (u64, u64)>(3);
-    let ov = init + grow;
-    for (lim, sl, ec) in [(init - 1, &codes[..1], 0_usize), (ov - 1, &codes[..], 3)] {
-        let (r, [cap, _, res]) = run_aux_window((vals, &[sl]), (&lens, &verdicts), false, lim);
-        assert!(matches!(r, Err(DataFusionError::ResourcesExhausted(_))) && (cap, res) == (ec, 0));
-    }
-    for (lim, ws, me) in [
-        (init, [&codes[..1]].as_slice(), init),
-        (ov, [&codes[..], &codes[..1]].as_slice(), grow),
-    ] {
-        let (r, [_, live, res]) = run_aux_window((vals, ws), (&lens, &verdicts), false, lim);
-        assert!(r.is_ok() && live >= me && res == 0);
-    }
-    // 28 codes `[0..14, 18..32]` hash via `IdentityCodeHasher` into one wrapped
-    // contiguous 28-bucket cluster `18..31, 0..13` (empty slots `14..17`).
-    // Ascending removal starts at `code 0` (center of the cluster: 14 occupied
-    // before, 13 after -> `>= Group::WIDTH`), deterministically leaving
-    // `Tag::DELETED` tombstones and dropping reported `capacity()` below `phys32`.
-    let big_vals: Vec<Vec<u8>> = (0_u32..32)
-        .map(|i| format!("k{i:02}").into_bytes())
-        .collect();
-    let big_refs: Vec<&[u8]> = big_vals.iter().map(Vec::as_slice).collect();
-    let (blens, bverds) = (vec![(1_u32 << 31) | 1; 32], vec![2_u32; 32]);
-    let bcodes: Vec<u32> = (0_u32..14).chain(18_u32..32).collect();
-    let phys32 = crate::resources::hashmap_bytes::hashmap_phys_bytes::<u32, (u64, u64)>(32);
-    let (r, [cap, live, res]) = run_aux_window(
-        (&big_refs, &[&bcodes[..], &bcodes[..1]]),
-        (&blens, &bverds),
-        false,
-        4096,
-    );
-    let reported = crate::resources::hashmap_bytes::hashmap_backing_bytes::<u32, (u64, u64)>(cap);
-    assert!(
-        r.is_ok() && reported < phys32 && live >= phys32 && res == 0,
-        "r={r:?} cap={cap} reported={reported} phys32={phys32} live={live} res={res}"
-    );
 }
 
 #[derive(Debug)]
@@ -557,30 +430,17 @@ async fn run_fault_case(
 
 #[tokio::test]
 async fn faulted_selected_codes_preserve_sql_errors() {
-    let (b, ek) = (db(3, 0, 3), ExprBindingKey::identity(Dlm::CharLength));
-    let fk = FingerprintKeys::from_words(71, 81);
-    let ev = |c| match c {
-        2 => DerivedEval::Fault("invalid UTF-8"),
-        _ => DerivedEval::Value(b"ok"),
-    };
-    let mut tbl = DerivedFingerprintTable::build_reserved(b, ek, fk, ev, None, None).unwrap();
+    let mut tbl = part_table(0, &[b"a", b"b"], Dlm::CharLength);
     let d = rd(&[SlotKind::Count], false);
     let plan = cw_plan(d, &[Op::RowCount], true, Dlm::CharLength, 1);
-    with_cw(plan, |mut cw, t1, s| {
-        let codes = [0_u32, 1, 2];
-        let mut w_ok = w(0, &codes, &tbl);
-        w_ok.verdict = PerCodeVerdict::PerCode(&[1_u32, 1, 0]);
-        assert_eq!(cw.consume(w_ok, t1, s).unwrap(), Fd::Consumed);
-        let mut w_bad = w(0, &codes, &tbl);
-        w_bad.sel = Some(&[2_u32]);
-        assert_eq!(cw.consume(w_bad, t1, s).unwrap(), Fd::Declined);
-        tbl.fps[0] = [0, 0];
-        assert_eq!(
-            cw.consume(w(0, &[0_u32], &tbl), t1, s).unwrap(),
-            Fd::Declined
-        );
-        cw.finish_stats(t1, s).expect("f")
-    });
+    for (codes, fps) in [(&[0_u32, 2][..], tbl.fps[0]), (&[0], [0, 0])] {
+        with_cw(plan.clone(), |mut cw, t1, s| {
+            assert_eq!(cw.consume(w(&[0, 1], &tbl), t1, s).unwrap(), Fd::Consumed);
+            tbl.fps[0] = fps;
+            assert_eq!(cw.consume(w(codes, &tbl), t1, s).unwrap(), Fd::Declined);
+            cw.finish_stats(t1, s).expect("f")
+        });
+    }
     let r = [
         "https://g.test/1",
         "https://g.test/2",
@@ -630,12 +490,14 @@ fn parted_having_defers_min_until_floor() {
         (2, 0) => "solo_winner",
         _ => "dropped",
     };
-    let (mut cmps, mut rnds, cancel) = (0_usize, 0_usize, CancellationToken::new());
+    let (mut cmps, mut rnds) = (0_usize, 0_usize);
+    let cancel = CancelFlag::new(CancellationToken::new());
+    let mut ws = Vec::new();
     let mut floor = PartHavingFloor {
         k: Some(4),
         strict_gt: true,
     };
-    let ws = reduce_parted_having(
+    reduce_parted_having_into(
         &mut ents,
         floor,
         &cancel,
@@ -646,6 +508,10 @@ fn parted_having_defers_min_until_floor() {
         |r| {
             rnds += 1;
             Ok(rep(r).to_owned())
+        },
+        |w| {
+            ws.push(w);
+            Ok(())
         },
     )
     .expect("red");
@@ -660,16 +526,19 @@ fn parted_having_defers_min_until_floor() {
     let bad = |_: CodeRepresentative, _: CodeRepresentative| {
         Err(DataFusionError::Internal("rep decode error".into()))
     };
-    let e = reduce_parted_having(&mut ents, floor, &cancel, bad, z);
+    let e = reduce_parted_having_into(&mut ents, floor, &cancel, bad, z, |_| Ok(()));
     assert!(e.unwrap_err().to_string().contains("rep decode error"));
     floor.k = None;
     let eq = |_: CodeRepresentative, _: CodeRepresentative| Ok(std::cmp::Ordering::Equal);
-    assert_eq!(
-        reduce_parted_having(&mut ents, floor, &cancel, eq, z)
-            .unwrap()
-            .len(),
-        0
-    );
+    reduce_parted_having_into(
+        &mut ents,
+        floor,
+        &cancel,
+        eq,
+        z,
+        |_| -> DataFusionResult<()> { panic!("no floor keeps no group") },
+    )
+    .expect("no floor");
 }
 
 fn collect_typed_results(
@@ -752,34 +621,63 @@ fn cancel_oom_and_part_reset_leave_zero_retention() {
     plan.cancel.cancel();
     let mut buf = vec![0_u64; need];
     assert!(CountWalk::try_open(&mut buf, plan.clone()).is_err());
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128));
-    let mut scope = DerivedBindingScope::with_reservation(TrackedReservation::new("cw", &pool));
-    let (bid, ek) = (db(1, 0, 1024), ExprBindingKey::identity(Dlm::None));
-    let ks = FingerprintKeys::from_words(1, 2);
-    let r = scope.get_or_build(bid, ek, ks, |_| DerivedEval::Value(b"a"), None);
-    assert!(r.is_err());
-    drop(scope);
-    assert_eq!(pool.reserved(), 0);
     let cancel = CancellationToken::new();
     plan.cancel = cancel.clone();
-    let t0 = id_tbl(1, 0, &[b"x", b"y"], Dlm::None);
-    let t1d = id_tbl(2, 1, &[b"x", b"z"], Dlm::None);
+    let t0 = part_table(0, &[b"x", b"y"], Dlm::None);
+    let t1d = part_table(1, &[b"x", b"z"], Dlm::None);
     let (mut t1s, mut sink) = (vec![0_u64; 64 * 1024], NoopSink);
     let mut t1 = open_t1(&mut t1s, &desc);
     let mut cw = CountWalk::try_open(&mut buf, plan).expect("open");
-    cw.consume(w(0, &[0, 1], &t0), &mut t1, &mut sink)
-        .expect("p0");
-    cw.consume(w(1, &[0], &t1d), &mut t1, &mut sink)
-        .expect("p1");
+    cw.consume(w(&[0, 1], &t0), &mut t1, &mut sink).expect("p0");
+    cw.consume(w(&[0], &t1d), &mut t1, &mut sink).expect("p1");
     let st = cw.stats();
     assert_eq!((st.flushed_records, st.live_records), (2, 0));
     cancel.cancel();
-    assert!(cw.consume(w(1, &[1], &t1d), &mut t1, &mut sink).is_err());
+    assert!(cw.consume(w(&[1], &t1d), &mut t1, &mut sink).is_err());
     let mut sort_entries: Vec<[u64; 3]> = (0..1_500_u64).rev().map(|c| [0, 0, c]).collect();
     assert!(sort_touched_by_code(&mut sort_entries, &cancel).is_err());
     drop(cw);
-    buf[..RECORDS_BASE_WORDS].fill(0);
-    assert!(buf[..RECORDS_BASE_WORDS].iter().all(|&w| w == 0));
+
+    // A refused copy leaves its table unallocated.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(31));
+    let mut res = Some(TrackedReservation::new("aux", &pool));
+    let mut table = Vec::new();
+    let copied = copy_part_vec(
+        &mut table,
+        &[[1_u64; 2]; 2],
+        &mut res,
+        &CancellationToken::new(),
+    );
+    assert!(matches!(
+        copied,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert_eq!((table.capacity(), pool.reserved()), (0, 0));
+
+    // The part tables cost 32 and 8 bytes.
+    let lengths = part_table(0, &[b"x", b"y"], Dlm::ByteLength);
+    for (limit, admitted) in [(31, false), (39, false), (40, true)] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let plan = cw_plan(desc.clone(), &[Op::RowCount], true, Dlm::ByteLength, 1);
+        let mut cw = CountWalk::try_open(&mut buf, plan)
+            .expect("open")
+            .with_aux_reservation(TrackedReservation::new("aux", &pool));
+        let consumed = cw.consume(w(&[0, 1], &lengths), &mut t1, &mut sink);
+        if admitted {
+            assert_eq!(
+                (consumed.expect("fits"), pool.reserved()),
+                (Fd::Consumed, 40)
+            );
+            cw.finish(&mut t1, &mut sink).expect("finish");
+        } else {
+            assert!(matches!(
+                consumed,
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            drop(cw);
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
 }
 
 #[test]

@@ -1,16 +1,16 @@
 #[cfg(any(test, feature = "test-support"))]
 use super::PersistenceFaults;
 use super::{
-    Arc, AssembledClaim, BifrostParquetUploader, BoundedParquetArtifactSet, ClaimRuns,
-    ClaimSlotWait, ClaimTakeError, Digest, DrivenClaim, DurableEvidence, FrozenMemtable, Handle,
-    HashSet, ImmutableGeneration, Instrument, MemoryCategory, Mutex, ObjectStore, OperatorPool,
-    PARQUET_TRANSFER_BUFFER_BYTES, ParquetObjectIdentity, Path, PersistenceCompletion,
-    PersistenceJob, PersistenceRuntimeContext, PersistenceWorker, RecoveredPublication,
-    ScribeError, ScribePersistenceCpuOp, ScribePersistenceCpuPool, ScribePersistenceCpuResult,
-    ScribeResources, ScribeStaging, ScribeStagingRuntime, Sha256, Span, StagingClaim, StagingOrder,
-    StreamIdentity, TenantTableBinding, VerifiedParquetObject, file_list_writer,
-    merge_lane_threads, oneshot, record_persist_stage, record_staged_bytes,
-    send_persistence_completion, staged_origin,
+    Arc, AssembledClaim, BoundedParquetArtifactSet, ClaimRuns, ClaimSlotWait, ClaimTakeError,
+    Digest, DrivenClaim, DurableEvidence, FrozenMemtable, Handle, HashSet, ImmutableGeneration,
+    Instrument, MemoryCategory, Mutex, ObjectStore, OperatorPool, PARQUET_TRANSFER_BUFFER_BYTES,
+    ParquetObjectIdentity, Path, PersistenceCompletion, PersistenceJob, PersistenceRuntimeContext,
+    PersistenceWorker, RecoveredPublication, ScribeError, ScribePersistenceCpuOp,
+    ScribePersistenceCpuPool, ScribePersistenceCpuResult, ScribeResources, ScribeStaging,
+    ScribeStagingRuntime, Sha256, Span, StagingClaim, StagingOrder, StreamIdentity,
+    TenantTableBinding, VerifiedParquetObject, file_list_writer, merge_lane_threads, oneshot,
+    record_persist_stage, record_staged_bytes, send_persistence_completion, staged_origin,
+    verify_published,
 };
 
 /// Scribe publication owner for streamed objects, their manifests, and restart recovery.
@@ -20,9 +20,7 @@ use super::{
 pub struct ScribeStageMover {
     /// Durable local namespace holding publication manifests.
     pub(super) staging: ScribeStaging,
-    /// Read-back verifier for objects a committed publication names.
-    pub(super) uploader: BifrostParquetUploader,
-    /// Store final objects stream into.
+    /// Store final objects stream into and recovery reads back from.
     pub(super) objects: Arc<dyn ObjectStore>,
 }
 
@@ -32,7 +30,6 @@ impl ScribeStageMover {
     pub fn new(wal_root: &Path, operator: Arc<dyn ObjectStore>) -> Self {
         Self {
             staging: ScribeStaging::new(wal_root),
-            uploader: BifrostParquetUploader::new(Arc::clone(&operator)),
             objects: operator,
         }
     }
@@ -278,8 +275,7 @@ impl ScribeStageMover {
                         u64::try_from(row.file_size).map_err(|_| ScribeError::Internal {
                             detail: "recovered Scribe object size is negative".to_owned(),
                         })?;
-                    self.uploader
-                        .verify_published(&identity, sha256, length, chunk)
+                    verify_published(self.objects.as_ref(), &identity, sha256, length, chunk)
                         .await
                         .map_err(|error| ScribeError::Internal {
                             detail: format!("recovered Scribe object failed verification: {error}"),

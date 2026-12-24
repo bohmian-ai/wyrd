@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Writers for the `wyrd.bloom.v2` (default) and `wyrd.bloom.v1` (test-only) layouts.
+//! Writer for the `wyrd.bloom.v2` layout.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +15,7 @@ use vortex::array::arrays::ExtensionArray;
 use vortex::array::arrays::FixedSizeListArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::VarBinViewArray;
+use vortex::array::arrays::bool::BoolArrayExt as _;
 use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::dtype::DType;
@@ -60,6 +61,7 @@ use crate::vortex::edition::BloomColumn;
 pub struct WyrdBloomStrategy {
     field_id: i32,
     fpp: f64,
+    max_packed_bytes: usize,
     child: Arc<dyn LayoutStrategy>,
 }
 
@@ -83,8 +85,18 @@ impl WyrdBloomStrategy {
         Self {
             field_id: column.field_id,
             fpp: column.fpp,
+            max_packed_bytes: BLOOM_V2_MAX_PACKED_BYTES,
             child,
         }
+    }
+
+    /// Overrides the packed-segment byte ceiling for tests exercising the
+    /// summary-only fallback without allocating a full 32 MiB buffer.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn with_max_packed_bytes(mut self, max_packed_bytes: usize) -> Self {
+        self.max_packed_bytes = max_packed_bytes;
+        self
     }
 }
 
@@ -106,6 +118,7 @@ struct CompletedBlock {
 struct BloomV2Accumulator {
     kind: BloomType,
     fpp: f64,
+    max_packed_bytes: usize,
     summary_initial_bytes: usize,
     block_initial_bytes: usize,
     total_rows: u64,
@@ -121,14 +134,18 @@ struct BloomV2Accumulator {
 }
 
 impl BloomV2Accumulator {
-    fn try_new(kind: BloomType, fpp: f64) -> VortexResult<Self> {
+    fn try_new(kind: BloomType, fpp: f64, max_packed_bytes: usize) -> VortexResult<Self> {
         let block_initial_bytes = filter_bytes(BLOOM_V2_BLOCK_ROWS as u64, fpp)?;
-        let summary_initial_bytes = filter_bytes(BLOOM_V2_BLOCK_ROWS as u64 * 4, fpp)
-            .unwrap_or(BLOOM_V2_SUMMARY_INITIAL_BYTES)
-            .min(BLOOM_V2_SUMMARY_INITIAL_BYTES);
+        let summary_cap = BLOOM_V2_SUMMARY_INITIAL_BYTES
+            .min(max_packed_bytes.saturating_sub(PACKED_HEADER_BYTES) / 2);
+        let summary_initial_bytes = filter_bytes(BLOOM_V2_BLOCK_ROWS as u64 * 16, fpp)
+            .unwrap_or(summary_cap)
+            .min(summary_cap)
+            .max(32);
         Ok(Self {
             kind,
             fpp,
+            max_packed_bytes,
             summary_initial_bytes,
             block_initial_bytes,
             total_rows: 0,
@@ -212,7 +229,8 @@ impl BloomV2Accumulator {
                     .map_err(|err| vortex_err!("Failed to write Bloom v2 block filter: {err}"))?;
                 let next_retained = self.retained_block_bytes.saturating_add(bytes.len());
                 // Reserve room for header + summary so memory stays strictly bounded.
-                let block_budget = BLOOM_V2_MAX_PACKED_BYTES
+                let block_budget = self
+                    .max_packed_bytes
                     .saturating_sub(PACKED_HEADER_BYTES + self.summary_initial_bytes);
                 if next_retained > block_budget {
                     // Drop retained per-block bitsets and fall back to file-level summary only.
@@ -271,7 +289,7 @@ impl BloomV2Accumulator {
         let summary_len = summary_bytes.len();
         let single_block = self.completed_blocks.len() == 1;
 
-        // Check whether header + summary + all sub-block bitsets fit in BLOOM_V2_MAX_PACKED_BYTES.
+        // Check whether header + summary + all sub-block bitsets fit in `max_packed_bytes`.
         let sub_blocks_total: usize = if single_block {
             0
         } else {
@@ -285,7 +303,7 @@ impl BloomV2Accumulator {
             && PACKED_HEADER_BYTES
                 .saturating_add(summary_len)
                 .saturating_add(sub_blocks_total)
-                <= BLOOM_V2_MAX_PACKED_BYTES;
+                <= self.max_packed_bytes;
 
         let total_packed_len = PACKED_HEADER_BYTES
             + summary_len
@@ -364,7 +382,11 @@ impl LayoutStrategy for WyrdBloomStrategy {
             vortex_bail!("Layout {} not permitted by ctx", WyrdBloom.id());
         }
 
-        let accumulator = Arc::new(Mutex::new(BloomV2Accumulator::try_new(kind, self.fpp)?));
+        let accumulator = Arc::new(Mutex::new(BloomV2Accumulator::try_new(
+            kind,
+            self.fpp,
+            self.max_packed_bytes,
+        )?));
         let acc_stream = Arc::clone(&accumulator);
         let compute_session = session.clone();
         let stream = SequentialStreamAdapter::new(
@@ -431,31 +453,51 @@ impl LayoutStrategy for WyrdBloomStrategy {
 }
 
 /// The non-null values of one chunk, decoded once so every row reads them by index.
-enum ChunkValues {
+pub(crate) enum ChunkValues {
+    Bool(vortex::array::arrays::BoolArray),
+    Int8(PrimitiveArray),
+    Int16(PrimitiveArray),
     Int32(PrimitiveArray),
     Int64(PrimitiveArray),
+    UInt8(PrimitiveArray),
+    UInt16(PrimitiveArray),
+    UInt32(PrimitiveArray),
+    UInt64(PrimitiveArray),
     Bytes(VarBinViewArray),
     Fixed(PrimitiveArray, usize),
 }
 
 impl ChunkValues {
-    fn try_new(kind: BloomType, chunk: &ArrayRef, exec: &mut ExecutionCtx) -> VortexResult<Self> {
+    pub(crate) fn try_new(
+        kind: BloomType,
+        chunk: &ArrayRef,
+        exec: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        let storage_chunk = match chunk.dtype() {
+            DType::Extension(_) => chunk
+                .clone()
+                .execute::<ExtensionArray>(exec)?
+                .storage_array()
+                .clone(),
+            _ => chunk.clone(),
+        };
         Ok(match kind {
-            BloomType::Int32 => Self::Int32(chunk.clone().execute::<PrimitiveArray>(exec)?),
-            BloomType::Int64 => Self::Int64(chunk.clone().execute::<PrimitiveArray>(exec)?),
+            BloomType::Bool => {
+                Self::Bool(storage_chunk.execute::<vortex::array::arrays::BoolArray>(exec)?)
+            }
+            BloomType::Int8 => Self::Int8(storage_chunk.execute::<PrimitiveArray>(exec)?),
+            BloomType::Int16 => Self::Int16(storage_chunk.execute::<PrimitiveArray>(exec)?),
+            BloomType::Int32 => Self::Int32(storage_chunk.execute::<PrimitiveArray>(exec)?),
+            BloomType::Int64 => Self::Int64(storage_chunk.execute::<PrimitiveArray>(exec)?),
+            BloomType::UInt8 => Self::UInt8(storage_chunk.execute::<PrimitiveArray>(exec)?),
+            BloomType::UInt16 => Self::UInt16(storage_chunk.execute::<PrimitiveArray>(exec)?),
+            BloomType::UInt32 => Self::UInt32(storage_chunk.execute::<PrimitiveArray>(exec)?),
+            BloomType::UInt64 => Self::UInt64(storage_chunk.execute::<PrimitiveArray>(exec)?),
             BloomType::Utf8 | BloomType::Binary => {
-                Self::Bytes(chunk.clone().execute::<VarBinViewArray>(exec)?)
+                Self::Bytes(storage_chunk.execute::<VarBinViewArray>(exec)?)
             }
             BloomType::FixedSizeBinary(width) => {
-                let storage = match chunk.dtype() {
-                    DType::Extension(_) => chunk
-                        .clone()
-                        .execute::<ExtensionArray>(exec)?
-                        .storage_array()
-                        .clone(),
-                    _ => chunk.clone(),
-                };
-                let elements = storage
+                let elements = storage_chunk
                     .execute::<FixedSizeListArray>(exec)?
                     .elements()
                     .clone()
@@ -466,222 +508,24 @@ impl ChunkValues {
     }
 
     /// Call `f` with the bytes the value at `idx` is hashed as.
-    fn with_bytes(&self, idx: usize, f: impl FnOnce(&[u8])) {
+    pub(crate) fn with_bytes(&self, idx: usize, f: impl FnOnce(&[u8])) {
         match self {
+            Self::Bool(array) => BloomValue::Bool(array.to_bit_buffer().value(idx)).with_bytes(f),
+            Self::Int8(array) => BloomValue::Int8(array.as_slice::<i8>()[idx]).with_bytes(f),
+            Self::Int16(array) => BloomValue::Int16(array.as_slice::<i16>()[idx]).with_bytes(f),
             Self::Int32(array) => BloomValue::Int32(array.as_slice::<i32>()[idx]).with_bytes(f),
             Self::Int64(array) => BloomValue::Int64(array.as_slice::<i64>()[idx]).with_bytes(f),
-            Self::Bytes(array) => BloomValue::Bytes(array.bytes_at(idx).as_slice()).with_bytes(f),
+            Self::UInt8(array) => BloomValue::UInt8(array.as_slice::<u8>()[idx]).with_bytes(f),
+            Self::UInt16(array) => BloomValue::UInt16(array.as_slice::<u16>()[idx]).with_bytes(f),
+            Self::UInt32(array) => BloomValue::UInt32(array.as_slice::<u32>()[idx]).with_bytes(f),
+            Self::UInt64(array) => BloomValue::UInt64(array.as_slice::<u64>()[idx]).with_bytes(f),
+            Self::Bytes(array) => {
+                BloomValue::Bytes(array.resolved_views().bytes(idx)).with_bytes(f);
+            }
             Self::Fixed(elements, width) => {
                 BloomValue::Bytes(&elements.as_slice::<u8>()[idx * width..(idx + 1) * width])
                     .with_bytes(f);
             }
         }
-    }
-}
-
-#[cfg(test)]
-pub(super) mod v1_test_writer {
-    //! Test-only `wyrd.bloom.v1` writer used to verify backwards-compatible reading of legacy
-    //! per-zone Bloom files.
-
-    use std::ops::Range;
-    use std::sync::Arc;
-
-    use async_trait::async_trait;
-    use futures_util::StreamExt;
-    use parquet::bloom_filter::Sbbf;
-    use vortex::array::ArrayRef;
-    use vortex::array::ExecutionCtx;
-    use vortex::array::VortexSessionExecute;
-    use vortex::buffer::ByteBuffer;
-    use vortex::error::VortexResult;
-    use vortex::error::vortex_bail;
-    use vortex::error::vortex_err;
-    use vortex::layout::LayoutParts;
-    use vortex::layout::LayoutRef;
-    use vortex::layout::LayoutStrategy;
-    use vortex::layout::LayoutWriterContext;
-    use vortex::layout::VTable;
-    use vortex::layout::layout_children;
-    use vortex::layout::segments::SegmentSinkRef;
-    use vortex::layout::sequence::SendableSequentialStream;
-    use vortex::layout::sequence::SequencePointer;
-    use vortex::layout::sequence::SequentialStreamAdapter;
-    use vortex::layout::sequence::SequentialStreamExt;
-    use vortex::mask::Mask;
-    use vortex::session::VortexSession;
-
-    use super::ChunkValues;
-    use crate::vortex::bloom::BloomType;
-    use crate::vortex::bloom::BloomV1Data;
-    use crate::vortex::bloom::BloomZone;
-    use crate::vortex::bloom::MAX_ZONE_ROWS;
-    use crate::vortex::bloom::WyrdBloomV1;
-    use crate::vortex::bloom::filter_bytes;
-
-    /// Legacy `wyrd.bloom.v1` writer for backwards-compatibility tests.
-    pub(in crate::vortex::bloom) struct WyrdBloomV1Strategy {
-        field_id: i32,
-        fpp: f64,
-        child: Arc<dyn LayoutStrategy>,
-    }
-
-    impl WyrdBloomV1Strategy {
-        pub(in crate::vortex::bloom) fn new(
-            field_id: i32,
-            fpp: f64,
-            child: Arc<dyn LayoutStrategy>,
-        ) -> VortexResult<Self> {
-            filter_bytes(MAX_ZONE_ROWS as u64, fpp)?;
-            Ok(Self {
-                field_id,
-                fpp,
-                child,
-            })
-        }
-    }
-
-    struct ZoneFilter {
-        count: u64,
-        values: u64,
-        bitset: Option<ByteBuffer>,
-    }
-
-    #[async_trait]
-    impl LayoutStrategy for WyrdBloomV1Strategy {
-        async fn write_stream(
-            &self,
-            ctx: LayoutWriterContext,
-            segment_sink: SegmentSinkRef,
-            stream: SendableSequentialStream,
-            mut eof: SequencePointer,
-            session: &VortexSession,
-        ) -> VortexResult<LayoutRef> {
-            let dtype = stream.dtype().clone();
-            let Some(kind) = BloomType::for_dtype(&dtype) else {
-                vortex_bail!("Bloom filters do not index column type {dtype}");
-            };
-            if !ctx.allows_layout(&WyrdBloomV1.id()) {
-                vortex_bail!("Layout {} not permitted by ctx", WyrdBloomV1.id());
-            }
-
-            let (zones_tx, zones_rx) = async_channel::unbounded();
-            let fpp = self.fpp;
-            let compute_session = session.clone();
-            let stream = SequentialStreamAdapter::new(
-                dtype.clone(),
-                stream.map(move |item| {
-                    let (sequence_id, chunk) = item?;
-                    let mut exec = compute_session.create_execution_ctx();
-                    for zone in zone_filters(kind, &chunk, fpp, &mut exec)? {
-                        let _ = zones_tx.try_send(zone);
-                    }
-                    Ok((sequence_id, chunk))
-                }),
-            )
-            .sendable();
-
-            let data = self
-                .child
-                .write_stream(
-                    ctx,
-                    Arc::clone(&segment_sink),
-                    stream,
-                    eof.split_off(),
-                    session,
-                )
-                .await?;
-
-            let mut zones = Vec::new();
-            let mut segment_ids = Vec::new();
-            let mut start = 0u64;
-            while let Ok(zone) = zones_rx.try_recv() {
-                let segment = match zone.bitset {
-                    Some(bitset) => {
-                        let id = segment_sink.write(eof.advance(), vec![bitset]).await?;
-                        segment_ids.push(id);
-                        Some(id)
-                    }
-                    None => None,
-                };
-                zones.push(BloomZone {
-                    start,
-                    count: zone.count,
-                    values: zone.values,
-                    bitset_length: if zone.values == 0 {
-                        0
-                    } else {
-                        filter_bytes(zone.values, fpp)?
-                    },
-                    segment,
-                });
-                start += zone.count;
-            }
-
-            Ok(LayoutParts::new(
-                WyrdBloomV1,
-                dtype,
-                data.row_count(),
-                segment_ids,
-                layout_children(vec![data]),
-                Some(BloomV1Data {
-                    field_id: self.field_id,
-                    kind,
-                    fpp,
-                    zones: zones.into(),
-                }),
-            )
-            .into_layout())
-        }
-    }
-
-    fn zone_filters(
-        kind: BloomType,
-        chunk: &ArrayRef,
-        fpp: f64,
-        exec: &mut ExecutionCtx,
-    ) -> VortexResult<Vec<ZoneFilter>> {
-        let len = chunk.len();
-        let valid = chunk.validity()?.execute_mask(len, exec)?;
-        let values = (valid.true_count() > 0)
-            .then(|| ChunkValues::try_new(kind, chunk, exec))
-            .transpose()?;
-        (0..len)
-            .step_by(MAX_ZONE_ROWS)
-            .map(|start| {
-                let end = (start + MAX_ZONE_ROWS).min(len);
-                zone_filter(&valid, values.as_ref(), start..end, fpp)
-            })
-            .collect()
-    }
-
-    fn zone_filter(
-        valid: &Mask,
-        values: Option<&ChunkValues>,
-        rows: Range<usize>,
-        fpp: f64,
-    ) -> VortexResult<ZoneFilter> {
-        let count = u64::try_from(rows.len())?;
-        let present: Vec<usize> = rows.filter(|idx| valid.value(*idx)).collect();
-        let value_count = u64::try_from(present.len())?;
-        let bitset = match values {
-            Some(values) if !present.is_empty() => {
-                let mut filter = Sbbf::new_with_num_of_bytes(filter_bytes(value_count, fpp)?);
-                for idx in present {
-                    values.with_bytes(idx, |bytes| filter.insert(bytes));
-                }
-                let mut bitset = Vec::new();
-                filter
-                    .write_bitset(&mut bitset)
-                    .map_err(|err| vortex_err!("Failed to write Bloom filter: {err}"))?;
-                Some(ByteBuffer::from(bitset))
-            }
-            _ => None,
-        };
-        Ok(ZoneFilter {
-            count,
-            values: value_count,
-            bitset,
-        })
     }
 }

@@ -56,11 +56,14 @@ use vortex::scan::plan::PlanVTable;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
+use crate::vortex::bloom::AutoBloomData;
 use crate::vortex::bloom::BloomBlock;
 use crate::vortex::bloom::BloomData;
 use crate::vortex::bloom::BloomType;
 use crate::vortex::bloom::PACKED_HEADER_BYTES;
+use crate::vortex::bloom::WyrdAutoBloomLayout;
 use crate::vortex::bloom::WyrdBloomLayout;
+use crate::vortex::bloom::auto::{evaluate_auto_bloom_mask, unwrap_and_validate_auto_bloom};
 use crate::vortex::bloom::reader::Probe;
 use crate::vortex::bloom::reader::validate_packed_segment;
 
@@ -75,6 +78,239 @@ pub struct WyrdBloomPlanData {
     directory: BloomData,
     /// When `Some`, this node is a metadata-only Bloom pruning plan evaluating `probe`.
     probe: Option<Probe>,
+}
+
+/// Lowers `layout` (`wyrd.auto_bloom.v1`) into a lazy V2 [`PlanRef`].
+///
+/// Columns with no readable automatic Bloom directory lower directly to their
+/// data child.
+///
+/// # Errors
+///
+/// Returns a Vortex error if the data child cannot be accessed or lowered.
+pub(super) fn auto_bloom_plan(layout: &WyrdAutoBloomLayout) -> VortexResult<PlanRef> {
+    let data = layout
+        .slot(0)?
+        .ok_or_else(|| vortex_err!("AutoBloom layout has no data child"))?;
+    let Some(directory) = Option::as_ref(layout) else {
+        return data.new_plan();
+    };
+    let mut slots = PlanSlots::with_capacity(1);
+    slots.push(Some(LazyPlanRef::lazy(move || data.new_plan())));
+    Ok(PlanParts {
+        vtable: WyrdAutoBloomPlanVTable,
+        dtype: layout.dtype().clone(),
+        row_count: layout.row_count(),
+        slots,
+        data: WyrdAutoBloomPlanData {
+            directory: directory.clone(),
+            probe: None,
+        },
+    }
+    .into_typed()
+    .into_plan())
+}
+
+/// V2 plan operator vtable for `wyrd.auto_bloom.v1`.
+#[derive(Clone, Debug)]
+pub struct WyrdAutoBloomPlanVTable;
+
+/// Operator-specific state for [`WyrdAutoBloomPlanVTable`].
+#[derive(Clone, Debug)]
+pub struct WyrdAutoBloomPlanData {
+    directory: AutoBloomData,
+    probe: Option<Probe>,
+}
+
+impl PlanVTable for WyrdAutoBloomPlanVTable {
+    type PlanData = WyrdAutoBloomPlanData;
+    type Metadata = EmptyMetadata;
+
+    fn id(&self) -> PlanId {
+        static ID: CachedId = CachedId::new("wyrd.plan.auto_bloom.v1");
+        *ID
+    }
+
+    fn metadata(_plan: &Plan<Self>) -> Option<Self::Metadata> {
+        None
+    }
+
+    fn is_bloom_pruning(plan: &Plan<Self>) -> bool {
+        plan.data().probe.is_some()
+    }
+
+    fn reduce_bloom_pruning(
+        plan: &Plan<Self>,
+        expr: &BoundExpression,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        if plan.data().probe.is_some() {
+            return Ok(None);
+        }
+        let parsed = Probe::parse(expr, plan.dtype(), plan.data().directory.kind());
+        if parsed.is_unknown() {
+            return Ok(None);
+        }
+        Ok(Some(
+            PlanParts {
+                vtable: WyrdAutoBloomPlanVTable,
+                dtype: expr.dtype().clone(),
+                row_count: plan.row_count(),
+                slots: PlanSlots::with_capacity(0),
+                data: WyrdAutoBloomPlanData {
+                    directory: plan.data().directory.clone(),
+                    probe: Some(parsed),
+                },
+            }
+            .into_typed()
+            .into_plan(),
+        ))
+    }
+
+    fn with_slots(
+        plan: &Plan<Self>,
+        slots: &PlanSlots,
+        _data: &mut Self::PlanData,
+    ) -> VortexResult<()> {
+        if plan.data().probe.is_some() {
+            vortex_ensure!(
+                slots.len() <= 1,
+                "WyrdAutoBloomPlan(pruning) expects at most 1 child slot, got {}",
+                slots.len()
+            );
+            Ok(())
+        } else {
+            slots.check_len("WyrdAutoBloomPlan", 1)?;
+            let _ = slots.required(0)?;
+            Ok(())
+        }
+    }
+
+    fn slot_name(_plan: &Plan<Self>, _slot: usize) -> Cow<'_, str> {
+        Cow::Borrowed("data")
+    }
+
+    fn reduce_parent(
+        plan: &Plan<Self>,
+        parent: &PlanRef,
+        _slot: usize,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<PlanRef>> {
+        if plan.data().probe.is_some() {
+            return Ok(None);
+        }
+        let Some(eval) = parent.as_opt::<Eval>() else {
+            return Ok(None);
+        };
+        if let Some(probe) = extract_bloom_probe_from_falsifier(
+            eval.expression(),
+            plan.dtype(),
+            plan.data().directory.kind(),
+        ) {
+            let data = plan.slot_required(0)?;
+            let inner_pruning = EvalPlan::try_new(eval.expression().clone(), data)?.into_plan();
+            let mut slots = PlanSlots::with_capacity(1);
+            slots.push(Some(LazyPlanRef::ready(inner_pruning)));
+            return Ok(Some(
+                PlanParts {
+                    vtable: WyrdAutoBloomPlanVTable,
+                    dtype: eval.dtype().clone(),
+                    row_count: plan.row_count(),
+                    slots,
+                    data: WyrdAutoBloomPlanData {
+                        directory: plan.data().directory.clone(),
+                        probe: Some(probe),
+                    },
+                }
+                .into_typed()
+                .into_plan(),
+            ));
+        }
+
+        let data = plan.slot_required(0)?;
+        Ok(Some(
+            EvalPlan::try_new(eval.expression().clone(), data)?.into_plan(),
+        ))
+    }
+
+    fn compile(
+        plan: &Plan<Self>,
+        rows: Range<u64>,
+        mask: &Mask,
+        compiler: &mut Compiler<'_>,
+    ) -> VortexResult<Option<Chain>> {
+        if mask.all_false() {
+            return Ok(None);
+        }
+        let Some(probe) = plan.data().probe.clone() else {
+            let data = plan.slot_required(0)?;
+            return compiler.compile(&data, rows, mask);
+        };
+        let source = AutoBloomPruningSource {
+            directory: plan.data().directory.clone(),
+            probe,
+            rows,
+            mask: mask.clone(),
+            requested: false,
+            segment_bytes: None,
+            emitted: false,
+        };
+        Ok(Some(compiler.join(Vec::new(), source)))
+    }
+}
+
+/// Non-blocking V2 pipeline source that fetches the single `wyrd.auto_bloom.v1`
+/// segment on demand and emits a boolean exclusion mask (`true` = excluded).
+struct AutoBloomPruningSource {
+    directory: AutoBloomData,
+    probe: Probe,
+    rows: Range<u64>,
+    mask: Mask,
+    requested: bool,
+    segment_bytes: Option<vortex::buffer::ByteBuffer>,
+    emitted: bool,
+}
+
+impl Source for AutoBloomPruningSource {
+    fn ready(&mut self, cx: &mut Cx<'_>) -> VortexResult<SourceReady> {
+        if self.emitted || self.segment_bytes.is_some() {
+            return Ok(SourceReady::Ready);
+        }
+        if let Some((_id, buf)) = cx.take_segment() {
+            self.segment_bytes = Some(buf.try_into_host_sync()?);
+            return Ok(SourceReady::Ready);
+        }
+        if !self.requested {
+            self.requested = true;
+            cx.request_read(self.directory.segment());
+        }
+        Ok(SourceReady::Blocked(SourceBlocked::Io))
+    }
+}
+
+impl Operator for AutoBloomPruningSource {
+    fn compute(&mut self, _input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
+        if self.emitted {
+            return Ok(Step::End);
+        }
+        self.emitted = true;
+        let out_len = self.mask.true_count();
+        let Some(raw) = self.segment_bytes.take() else {
+            return Ok(Step::Final(ConstantArray::new(false, out_len).into_array()));
+        };
+        let Ok(bytes) = unwrap_and_validate_auto_bloom(raw, &self.directory) else {
+            tracing::debug!("skipping malformed optional wyrd.auto_bloom.v1 segment in V2 scan");
+            return Ok(Step::Final(ConstantArray::new(false, out_len).into_array()));
+        };
+        let excl = evaluate_auto_bloom_mask(
+            bytes.as_slice(),
+            &self.directory,
+            &self.probe,
+            &self.rows,
+            &self.mask,
+        );
+        Ok(Step::Final(excl))
+    }
 }
 
 /// Lowers `layout` (`wyrd.bloom.v2`) into a lazy V2 [`PlanRef`].

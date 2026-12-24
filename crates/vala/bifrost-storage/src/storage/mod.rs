@@ -27,12 +27,13 @@ use wyrd_storage::{BackendConfig, ObjectRecorder, ObjectScope, RecordedObjectSto
 use crate::resources::{BifrostResourceError, OracleMetadataResources};
 pub use crate::storage::file_cache::ImmutableFileCache;
 use crate::storage::footer_cache::FooterCache;
+pub(crate) use crate::storage::range_cache::MAX_CACHED_RANGE_BYTES;
 #[cfg(feature = "test-support")]
 pub use crate::storage::range_cache::RangeCache as TestRangeCache;
 pub use crate::storage::range_cache::{
     CachedDecodedVarBinView, DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES, RangeCache,
     SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_segment_identity,
-    buffer_storage_origin,
+    buffer_segment_path, buffer_storage_origin, origin_in_larger_read,
 };
 
 pub use crate::storage::error::BifrostStorageError;
@@ -274,7 +275,7 @@ impl BifrostStorage {
     }
 
     /// Captures cumulative v2 profile snapshots for every cache owner attached
-    /// to this storage node (all 11 [`crate::profile_v2::CacheOwner`] owners).
+    /// to this storage node (all 12 [`crate::profile_v2::CacheOwner`] owners).
     ///
     /// Absent node caches are omitted from the returned map so callers leave
     /// missing owners explicitly unavailable rather than coercing them to `0`.
@@ -303,10 +304,9 @@ impl BifrostStorage {
         }
         if let Some(file_cache) = &self.immutable_file_cache {
             for owner in [
+                CacheOwner::UnwrappedSegment,
                 CacheOwner::PreparedIndex,
                 CacheOwner::FlatDictionary,
-                CacheOwner::DictionaryExpression,
-                CacheOwner::Condition,
             ] {
                 if let Some(snap) = file_cache.owner_profile_snapshot(owner) {
                     out.insert(owner, snap);
@@ -392,6 +392,18 @@ impl BifrostStorage {
         self.footer_cache
             .as_ref()
             .map_or_else(Vec::new, |cache| cache.charged_footers())
+    }
+
+    /// Returns the footer-cache bytes not yet charged by a resident footer;
+    /// zero when this owner has no footer cache.
+    #[must_use]
+    pub fn available_metadata_bytes(&self) -> usize {
+        self.footer_cache.as_ref().map_or(0, |cache| {
+            let charged: usize = cache.charged_footers().iter().map(|(bytes, _)| bytes).sum();
+            usize::try_from(self.policy.metadata_cache_bytes())
+                .unwrap_or(usize::MAX)
+                .saturating_sub(charged)
+        })
     }
 
     /// Returns the validated policy this owner applies.

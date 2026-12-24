@@ -12,7 +12,7 @@ pub enum FrontCodedEncodedSource {
     VarBin {
         /// Owned `VarBinArray` handle keeping offsets and bytes alive.
         vb: vortex::array::arrays::VarBinArray,
-        /// Primitive offsets array (`u32`, `u64`, `i32`, or `i64`).
+        /// Primitive offsets array: unsigned of any width, `i32`, or `i64`.
         offsets: vortex::array::arrays::PrimitiveArray,
         /// Contiguous encoded bytes buffer.
         bytes: ByteBuffer,
@@ -41,6 +41,20 @@ pub enum FrontCodedSliceCursor<'a> {
         views: &'a [vortex::array::arrays::varbinview::BinaryView],
         /// Host data buffers the out-of-line views index.
         buffers: Vec<&'a [u8]>,
+    },
+    /// Borrowed `u8` offsets over a contiguous byte slice.
+    OffsetsU8 {
+        /// `n + 1` entry boundaries into `bytes`.
+        offsets: &'a [u8],
+        /// Concatenated entry bytes.
+        bytes: &'a [u8],
+    },
+    /// Borrowed `u16` offsets over a contiguous byte slice.
+    OffsetsU16 {
+        /// `n + 1` entry boundaries into `bytes`.
+        offsets: &'a [u16],
+        /// Concatenated entry bytes.
+        bytes: &'a [u8],
     },
     /// Borrowed `u32` offsets over a contiguous byte slice.
     OffsetsU32 {
@@ -88,28 +102,26 @@ impl<'a> FrontCodedSliceCursor<'a> {
                         .get(vref.as_range())
                 }
             }
-            Self::OffsetsU32 { offsets, bytes } => {
-                let start = usize::try_from(*offsets.get(idx)?).ok()?;
-                let end = usize::try_from(*offsets.get(idx + 1)?).ok()?;
-                bytes.get(start..end)
-            }
-            Self::OffsetsU64 { offsets, bytes } => {
-                let start = usize::try_from(*offsets.get(idx)?).ok()?;
-                let end = usize::try_from(*offsets.get(idx + 1)?).ok()?;
-                bytes.get(start..end)
-            }
-            Self::OffsetsI32 { offsets, bytes } => {
-                let start = usize::try_from(*offsets.get(idx)?).ok()?;
-                let end = usize::try_from(*offsets.get(idx + 1)?).ok()?;
-                bytes.get(start..end)
-            }
-            Self::OffsetsI64 { offsets, bytes } => {
-                let start = usize::try_from(*offsets.get(idx)?).ok()?;
-                let end = usize::try_from(*offsets.get(idx + 1)?).ok()?;
-                bytes.get(start..end)
-            }
+            Self::OffsetsU8 { offsets, bytes } => entry_between(offsets, bytes, idx),
+            Self::OffsetsU16 { offsets, bytes } => entry_between(offsets, bytes, idx),
+            Self::OffsetsU32 { offsets, bytes } => entry_between(offsets, bytes, idx),
+            Self::OffsetsU64 { offsets, bytes } => entry_between(offsets, bytes, idx),
+            Self::OffsetsI32 { offsets, bytes } => entry_between(offsets, bytes, idx),
+            Self::OffsetsI64 { offsets, bytes } => entry_between(offsets, bytes, idx),
         }
     }
+}
+
+/// Returns the bytes between boundaries `idx` and `idx + 1` of `offsets`, or
+/// `None` when either boundary is missing, negative, or out of `bytes`.
+#[inline]
+fn entry_between<'a, T: Copy>(offsets: &[T], bytes: &'a [u8], idx: usize) -> Option<&'a [u8]>
+where
+    usize: TryFrom<T>,
+{
+    let start = usize::try_from(*offsets.get(idx)?).ok()?;
+    let end = usize::try_from(*offsets.get(idx + 1)?).ok()?;
+    bytes.get(start..end)
 }
 
 /// Prefix-sums an integer length slice into `u32` byte offsets covering
@@ -311,6 +323,14 @@ impl FrontCodedEncodedSource {
                 })
             }
             Self::VarBin { offsets, bytes, .. } => match offsets.ptype() {
+                PType::U8 => Some(FrontCodedSliceCursor::OffsetsU8 {
+                    offsets: offsets.as_slice::<u8>(),
+                    bytes: bytes.as_slice(),
+                }),
+                PType::U16 => Some(FrontCodedSliceCursor::OffsetsU16 {
+                    offsets: offsets.as_slice::<u16>(),
+                    bytes: bytes.as_slice(),
+                }),
                 PType::U32 => Some(FrontCodedSliceCursor::OffsetsU32 {
                     offsets: offsets.as_slice::<u32>(),
                     bytes: bytes.as_slice(),
@@ -398,8 +418,6 @@ impl FrontCodedEncodedSource {
     /// Returns the raw front-coded encoded byte slice for entry `idx`.
     #[inline]
     pub fn encoded_slice(&self, idx: usize) -> Option<&[u8]> {
-        use vortex::array::dtype::PType;
-
         match self {
             Self::VarBinView { vbv } => {
                 let view = vbv.views().get(idx)?;
@@ -413,44 +431,8 @@ impl FrontCodedEncodedSource {
                         .get(vref.as_range())
                 }
             }
-            Self::VarBin { offsets, bytes, .. } => {
-                let (start, end) = match offsets.ptype() {
-                    PType::U32 => {
-                        let s = offsets.as_slice::<u32>();
-                        (
-                            usize::try_from(*s.get(idx)?).ok()?,
-                            usize::try_from(*s.get(idx + 1)?).ok()?,
-                        )
-                    }
-                    PType::U64 => {
-                        let s = offsets.as_slice::<u64>();
-                        (
-                            usize::try_from(*s.get(idx)?).ok()?,
-                            usize::try_from(*s.get(idx + 1)?).ok()?,
-                        )
-                    }
-                    PType::I32 => {
-                        let s = offsets.as_slice::<i32>();
-                        (
-                            usize::try_from(*s.get(idx)?).ok()?,
-                            usize::try_from(*s.get(idx + 1)?).ok()?,
-                        )
-                    }
-                    PType::I64 => {
-                        let s = offsets.as_slice::<i64>();
-                        (
-                            usize::try_from(*s.get(idx)?).ok()?,
-                            usize::try_from(*s.get(idx + 1)?).ok()?,
-                        )
-                    }
-                    _ => return None,
-                };
-                bytes.get(start..end)
-            }
-            Self::ContiguousDecoded { bytes, offsets, .. } => {
-                let start = usize::try_from(*offsets.get(idx)?).ok()?;
-                let end = usize::try_from(*offsets.get(idx + 1)?).ok()?;
-                bytes.get(start..end)
+            Self::VarBin { .. } | Self::ContiguousDecoded { .. } => {
+                self.cursor()?.encoded_slice(idx)
             }
         }
     }

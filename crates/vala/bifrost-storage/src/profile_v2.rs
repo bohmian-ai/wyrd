@@ -508,13 +508,64 @@ mod tests {
         assert_eq!(snap.peak_retained_bytes, 0);
     }
 
-    /// Verifies all 11 cache owners are enumerated uniquely.
+    /// Verifies all 12 cache owners are enumerated uniquely.
     #[test]
-    fn cache_owner_all_lists_all_eleven_owners() {
+    fn cache_owner_all_lists_all_twelve_owners() {
         let mut seen = BTreeSet::new();
         for owner in CacheOwner::ALL {
             assert!(seen.insert(owner.as_str()));
         }
-        assert_eq!(seen.len(), 11);
+        assert_eq!(seen.len(), 12);
+    }
+
+    /// Verifies `ImmutableFileCache::owner_profile_snapshot` exposes
+    /// `CacheOwner::UnwrappedSegment` hits, admissions, peak, and live
+    /// retained bytes, reconciling to zero on clear.
+    #[tokio::test]
+    async fn owner_profile_snapshot_exposes_unwrapped_segment_accounting() {
+        use crate::storage::file_cache::{
+            ImmutableFileCache, ObjectIdentity, UnwrappedSegment, UnwrappedSegmentKey,
+        };
+
+        let _guard = enable_work_diagnostics_for_test().await;
+        let cache = ImmutableFileCache::new(1 << 20, None);
+        let key = UnwrappedSegmentKey {
+            tenant_id: wyrd_spec::DataTenantId::new_v7(),
+            object: ObjectIdentity::from_path("tenant/part-0.vortex", None),
+            segment_id: 7,
+        };
+        let payload = vec![42_u8; 4096];
+        let outcome = cache
+            .try_get_or_insert_unwrapped_segment_cancellable(
+                key,
+                payload.len(),
+                &tokio_util::sync::CancellationToken::new(),
+                || -> Result<UnwrappedSegment, std::convert::Infallible> {
+                    Ok(UnwrappedSegment {
+                        bytes: vortex::buffer::ByteBuffer::from(payload.clone()),
+                    })
+                },
+            )
+            .expect("admit unwrapped segment");
+        assert!(matches!(
+            outcome,
+            crate::storage::file_cache::CacheAdmissionOutcome::Cached(_)
+        ));
+        let hit = cache.get_unwrapped_segment(&key).expect("warm hit");
+        let snap = cache
+            .owner_profile_snapshot(CacheOwner::UnwrappedSegment)
+            .expect("unwrapped segment snapshot");
+        assert_eq!(snap.admissions, 1);
+        assert_eq!(snap.hits, 1);
+        assert!(snap.retained_bytes >= 4096);
+        assert_eq!(snap.peak_retained_bytes, snap.retained_bytes);
+
+        drop(hit);
+        drop(outcome);
+        cache.clear();
+        let after = cache
+            .owner_profile_snapshot(CacheOwner::UnwrappedSegment)
+            .expect("after clear");
+        assert_eq!(after.retained_bytes, 0);
     }
 }

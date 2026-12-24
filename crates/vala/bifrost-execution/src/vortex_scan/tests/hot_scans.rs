@@ -148,7 +148,10 @@ async fn opened_vortex_file_cache_reuses_entry_and_isolates_tenants() {
     let first = open_cached_vortex_file(
         store,
         meta_cache,
-        data_cache,
+        VortexSegmentCaches {
+            ranges: data_cache,
+            immutable_file_cache: None,
+        },
         resources,
         *FIXTURE_TENANT,
         path.to_string(),
@@ -159,7 +162,10 @@ async fn opened_vortex_file_cache_reuses_entry_and_isolates_tenants() {
     let second = open_cached_vortex_file(
         store,
         meta_cache,
-        data_cache,
+        VortexSegmentCaches {
+            ranges: data_cache,
+            immutable_file_cache: None,
+        },
         resources,
         *FIXTURE_TENANT,
         path.to_string(),
@@ -176,7 +182,10 @@ async fn opened_vortex_file_cache_reuses_entry_and_isolates_tenants() {
     let err = open_cached_vortex_file(
         store,
         meta_cache,
-        data_cache,
+        VortexSegmentCaches {
+            ranges: data_cache,
+            immutable_file_cache: None,
+        },
         resources,
         wrong_tenant,
         path.to_string(),
@@ -342,7 +351,7 @@ async fn vortex_hot_scan_refuses_unproven_objects_before_their_payload() {
     ];
     for (file, tenant_refusal) in [
         (write_sealed(&batch, &[], DataTenantId::new_v7()), true),
-        (write_with_segments(&batch, Vec::new()), true),
+        (write_with_segments::<&str>(&batch, Vec::new()), true),
         (write_with_segments(&batch, no_schema), false),
     ] {
         let len = file.len() as u64;
@@ -378,7 +387,7 @@ async fn vortex_hot_scan_refuses_unproven_objects_before_their_payload() {
 }
 
 /// A span-shaped `FixedSizeBinary` Bloom column is written as a
-/// `wyrd.bloom.v1` filter recorded in the seal with its field ID and the
+/// `wyrd.bloom.v2` filter recorded in the seal with its field ID and the
 /// shared FPP, reads back at its declared width, and an equality
 /// predicate on it keeps exactly its row for every inserted value.
 #[tokio::test]
@@ -1211,7 +1220,7 @@ fn verify_production_ingest_lanes_reuse_depot(
     let mut lanes = vec![PreparedDecodeLane::new()];
 
     let warm_slice = pco_struct.slice(0..win_len).expect("warm slice");
-    let warm_segs = crate::vortex_engine::peel_scan_batch_with_prepared_lanes(
+    let warm_segs = crate::vortex_scan::prepared_lanes::peel_scan_batch_with_prepared_lanes(
         VortexScanBatch::Vortex(warm_slice),
         &[0],
         file_id,
@@ -1234,7 +1243,7 @@ fn verify_production_ingest_lanes_reuse_depot(
         let slice = pco_struct
             .slice(start..(start + win_len))
             .expect("steady slice");
-        let segs = crate::vortex_engine::peel_scan_batch_with_prepared_lanes(
+        let segs = crate::vortex_scan::prepared_lanes::peel_scan_batch_with_prepared_lanes(
             VortexScanBatch::Vortex(slice),
             &[0],
             file_id,
@@ -1473,7 +1482,7 @@ fn assert_production_ingest_prepared_lane_windows(
     let mut lanes = vec![PreparedDecodeLane::new()];
     for window in [0..32_usize, 32..64, 64..75] {
         let win_chunk = struct_arr.slice(window.clone()).expect("slice struct");
-        let segs = crate::vortex_engine::peel_scan_batch_with_prepared_lanes(
+        let segs = crate::vortex_scan::prepared_lanes::peel_scan_batch_with_prepared_lanes(
             VortexScanBatch::Vortex(win_chunk),
             &[0],
             Some(file_a),
@@ -1483,7 +1492,7 @@ fn assert_production_ingest_prepared_lane_windows(
         .expect("peel production struct window");
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].len, window.len());
-        let crate::vortex_engine::vector::VortexColumn::Primitive {
+        let crate::vortex_scan::vector::VortexColumn::Primitive {
             array,
             validity,
             offset,
@@ -1507,7 +1516,7 @@ fn assert_production_ingest_prepared_lane_windows(
 
     // Changing immutable file identity must force a rebind through the same path.
     let file_b = ObjectIdentity::from_path("tenant/lane_b_prod.vortex", None);
-    let b_segs = crate::vortex_engine::peel_scan_batch_with_prepared_lanes(
+    let b_segs = crate::vortex_scan::prepared_lanes::peel_scan_batch_with_prepared_lanes(
         VortexScanBatch::Vortex(struct_arr.slice(0..16).expect("slice b")),
         &[0],
         Some(file_b),

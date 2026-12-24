@@ -64,7 +64,7 @@ run = [
 
 [tasks."lints:bifrost"]
 description = "Scoped Clippy over all five Bifrost crates (all targets, support features) with -D warnings; keeps full `lints` for final acceptance."
-run = "cargo clippy --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --all-targets --features bifrost-storage/test-support,bifrost-ingest/test-support,bifrost-ingest/bench-support,bifrost-forge/test-support,bifrost-execution/test-support,bifrost-oracle/test-support,bifrost-oracle/bench-support -- -D warnings"
+run = "cargo clippy --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --all-targets --features bifrost-oracle/test-support -- -D warnings"
 
 [tasks."lints:bifrost:exec"]
 description = "Scoped Clippy for bifrost-execution (all targets, test-support) with -D warnings."
@@ -636,7 +636,7 @@ run = "pnpm exec vitest run tests/unit/bifrost-query.test.ts"
 [tasks."test:bifrost:integration:oracle:inner"]
 hide = true
 description = "Run the unit tests of the five Bifrost production packages (bifrost-storage, bifrost-ingest, bifrost-forge, bifrost-execution, bifrost-oracle) and the single bifrost-oracle tier-2 integration binary, with explicit test/bench support features."
-run = "cargo nextest run --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --features bifrost-oracle/test-support,bifrost-oracle/bench-support --no-tests=fail --run-ignored=all"
+run = "cargo nextest run --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --features bifrost-oracle/test-support --no-tests=fail --run-ignored=all"
 
 [tasks."test:bifrost:integration:oracle"]
 description = "Run the five Bifrost production packages' unit tests and the bifrost-oracle tier-2 integration suite."
@@ -906,13 +906,13 @@ description = "L1 Bifrost reads sweep: by default the 7 routine production cases
 run = "scripts/benchmarks/l1.sh bifrost-reads"
 
 [tasks."benchmark:bifrost:clickbench"]
-description = "Standardized ClickHouse ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on the standard 16 vCPU / 32 GiB wyrd-server pod under a fresh repository PostgreSQL. Pass `-- --debug` to build and run fast debug binaries (`bench:build:debug`) instead of dist/LTO (`bench:build`). Flags: `-- --debug`, `-- --files <1..=100>` (default 100; use 1 for a ~1M-row smoke), `-- --queries 0,20,42`, `-- --runs <N>`, `-- --data-dir <path>`, `-- --verify` (cross-checks outputs against local DataFusion), `-- --tuned`, `-- --keep-state <dir>`, `-- --reuse-state <dir>`, `-- --profile [cpu|heap|both]`, `-- --allow-dirty`. Opt-in benchmark; part of no gate, CI or verify lane."
-env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "16", WYRD_MEMORY_LIMIT_BYTES = "34359738368" }
+description = "ClickHouse ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh under a fail-closed Linux 16 vCPU (8 physical cores x 2 SMT threads) / 32 GiB (zero swap) cgroup for both writes and reads. Default run uses monolithic hits.parquet (tuned=no, 5-column sort key, zero Bloom filters), COUNT(*) + fsync/sync inside timed load, exact 99,997,497-row and >=5 GB guards, upstream-adjusted cold startup_time median, per-query stop -> flush-caches.sh -> start -> TRIES=3, and pre-shutdown post-query data_size. Set CLICKBENCH_REQUIRE_GLOBAL_CACHE_DROP=1 (with root/sudo) to enforce global kernel drop_caches. Accepts profiling, diagnostics, heap, allocation, hardware, and triage flags: `-- --debug`, `-- --release`, `-- --files <1..=100>`, `-- --queries 0,20,42`, `-- --family F1..F6`, `-- --runs <N>`, `-- --data-dir <path>`, `-- --verify`, `-- --tuned`, `-- --shared-server`, `-- --keep-state <dir>`, `-- --reuse-state <dir>`, `-- --profile cpu|heap`, `-- --diagnostics`, `-- --allocations`, `-- --hardware`, `-- --allow-dirty`. Opt-in benchmark; part of no gate, CI or verify lane."
+env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "16", WYRD_MEMORY_LIMIT_BYTES = "34359738368", CLICKBENCH_LINUX_CGROUP_CAP = "1" }
 run = "benchmarks/clickbench/benchmark.sh"
 
 [tasks."benchmark:bifrost:clickbench:32c64g"]
 description = "Tier-2 scaling ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on a 32 vCPU / 64 GiB wyrd-server pod (emulating c6a.8xlarge). Accepts `-- --debug` and the exact same flags as benchmark:bifrost:clickbench. Opt-in benchmark; part of no gate, CI or verify lane."
-env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "32", WYRD_MEMORY_LIMIT_BYTES = "68719476736" }
+env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "32", WYRD_MEMORY_LIMIT_BYTES = "68719476736", CLICKBENCH_LINUX_CGROUP_CAP = "1" }
 run = "benchmarks/clickbench/benchmark.sh"
 
 [tasks."report:bifrost:clickbench"]

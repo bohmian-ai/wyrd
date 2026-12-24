@@ -10,7 +10,6 @@ description = "Bifrost ingest tier: the Scribe WAL, memtables, sealing, staging,
 
 [features]
 default = []
-bench-support = []
 test-support = ["bifrost-storage/test-support"]
 
 [dependencies]

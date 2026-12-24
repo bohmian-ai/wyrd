@@ -27,6 +27,7 @@ use vortex::file::VortexFile;
 use vortex::session::VortexSession;
 use wyrd_spec::DataTenantId;
 
+use crate::resources::memory::RegionDepot;
 use crate::resources::vortex_runtime::laned_vortex_runtime;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::SingleFlightGate;

@@ -18,7 +18,6 @@ bench = [
     "wyrd-benchmark/bench",
     "wyrd-dev-fixtures/bench",
     "wyrd-server/bench",
-    "bifrost-oracle/bench-support",
 ]
 # Opt-in cloud-emulator storage journeys (`storage_e2e` in `server_registry`).
 # The underlying `wyrd-server/storage-emulator` feature is already unified in

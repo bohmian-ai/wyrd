@@ -172,7 +172,7 @@ run_clean_wrapper() {
     bash "$script_path"
 }
 
-echo "[1/5] Testing documented CLICKBENCH_* env overrides..."
+echo "[1/7] Testing documented CLICKBENCH_* env overrides..."
 : >"$CAPTURE_FILE"
 : >"$ENV_FILE"
 run_clean_wrapper "$BENCHMARK_SH" \
@@ -206,7 +206,7 @@ fi
 assert_env_line "WYRD_CLICKBENCH_DATA_DIR=/tmp/fake-data"
 assert_env_line "WYRD_USE_NATIVE_RESOURCES=1"
 
-echo "[2/5] Testing TRIES fallback and falsy boolean flags..."
+echo "[2/7] Testing TRIES fallback and falsy boolean flags..."
 : >"$CAPTURE_FILE"
 run_clean_wrapper "$BENCHMARK_SH" \
   WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
@@ -222,7 +222,7 @@ assert_pair --runs 7
 assert_absent --verify
 assert_absent --allow-dirty
 
-echo "[3/5] Testing default --runs 3 when no runs env/CLI is set..."
+echo "[3/7] Testing default --runs 3 when no runs env/CLI is set..."
 : >"$CAPTURE_FILE"
 run_clean_wrapper "$BENCHMARK_SH" \
   WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
@@ -231,7 +231,7 @@ run_clean_wrapper "$BENCHMARK_SH" \
 read_captured_args
 assert_pair --runs 3
 
-echo "[4/5] Testing explicit CLI precedence over CLICKBENCH_* env overrides..."
+echo "[4/7] Testing explicit CLI precedence over CLICKBENCH_* env overrides..."
 : >"$CAPTURE_FILE"
 env -i \
   PATH="${FAKE_BIN_DIR}:${PATH}" \
@@ -295,7 +295,7 @@ read_captured_args
 assert_count --reuse-state 1
 assert_pair --reuse-state /tmp/cli-reuse
 
-echo "[5/5] Testing default dist vs --debug binary selection..."
+echo "[5/7] Testing default dist vs --debug vs --release binary selection..."
 : >"$CAPTURE_FILE"
 : >"$MISE_FILE"
 : >"$BIN_USED_FILE"
@@ -338,7 +338,7 @@ assert_pair --files 1
 assert_flag --verify
 assert_absent --debug
 
-echo "[6/6] Testing canary family (--family / CLICKBENCH_FAMILY) validation and precedence..."
+echo "[6/7] Testing canary family (--family / CLICKBENCH_FAMILY) validation and precedence..."
 for fam in F1 F2 F3 F4 F5 F6; do
   : >"$CAPTURE_FILE"
   env -i \
@@ -427,5 +427,40 @@ if run_clean_wrapper "$BENCHMARK_SH" \
   CLICKBENCH_QUERIES="0,1" >/dev/null 2>&1; then
   fail "expected CLICKBENCH_FAMILY + CLICKBENCH_QUERIES conflict to fail closed"
 fi
+
+echo "[7/7] Testing --debug + --release conflict rejection and --release selection..."
+if env -i \
+  PATH="${FAKE_BIN_DIR}:${PATH}" \
+  HOME="${TMP_ROOT}/home" \
+  TMPDIR="${TMP_ROOT}" \
+  DATABASE_URL="postgres://unused:unused@127.0.0.1:5432/unused" \
+  CLICKBENCH_DROP_CACHES="0" \
+  WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
+  WYRD_CLICKBENCH_AUTO_BUILD="0" \
+  bash "$BENCHMARK_SH" --debug --release >/dev/null 2>&1; then
+  fail "expected --debug --release conflict to fail closed"
+fi
+
+make_fake_capacity "${FAKE_REPO}/target/profiling/release/capacity" "release"
+make_fake_server "${FAKE_REPO}/target/profiling/release/wyrd-server"
+: >"$CAPTURE_FILE"
+: >"$MISE_FILE"
+: >"$BIN_USED_FILE"
+: >"$ENV_FILE"
+env -i \
+  PATH="${FAKE_BIN_DIR}:${PATH}" \
+  HOME="${TMP_ROOT}/home" \
+  TMPDIR="${TMP_ROOT}" \
+  DATABASE_URL="postgres://unused:unused@127.0.0.1:5432/unused" \
+  CLICKBENCH_DROP_CACHES="0" \
+  TEST_CAPTURE_FILE="$CAPTURE_FILE" \
+  TEST_ENV_FILE="$ENV_FILE" \
+  TEST_MISE_FILE="$MISE_FILE" \
+  TEST_BIN_USED_FILE="$BIN_USED_FILE" \
+  WYRD_CLICKBENCH_AUTO_BUILD="1" \
+  CLICKBENCH_FILES="1" \
+  bash "${FAKE_REPO}/benchmarks/clickbench/benchmark.sh" --release
+[[ "$(cat "$BIN_USED_FILE")" == "release" ]] || { echo "FAIL: expected release binary, got $(cat "$BIN_USED_FILE")" >&2; exit 1; }
+[[ "$(cat "$MISE_FILE")" == "run bench:build:release" ]] || { echo "FAIL: expected 'run bench:build:release', got $(cat "$MISE_FILE")" >&2; exit 1; }
 
 echo "PASS: all ClickBench wrapper argument and binary-selection checks succeeded"

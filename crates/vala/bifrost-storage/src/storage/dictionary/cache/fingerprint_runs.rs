@@ -779,12 +779,7 @@ mod fingerprint_store_tests {
 
     /// Returns a dictionary key over a fresh tenant and `path`'s object.
     fn test_key(path: &str) -> FlatDictKey {
-        FlatDictKey {
-            tenant_id: DataTenantId::new_v7(),
-            object: ObjectIdentity::from_path(path, None),
-            col_id: 0,
-            dict_slice_id: 0,
-        }
+        FlatDictKey::logical(DataTenantId::new_v7(), ObjectIdentity::from_path(path, None), 0, 0)
     }
 
     /// Returns a three-code fingerprint table and a query-scoped entry over it.
@@ -1167,12 +1162,7 @@ pub mod runs_harness {
                 (0..fps.len()).map(|i| format!("v{i}")),
             )
             .into_array();
-            let key = FlatDictKey {
-                tenant_id: DataTenantId::new_v7(),
-                object: ObjectIdentity::from_path("tenant/runs.vortex", None),
-                col_id: 0,
-                dict_slice_id: 0,
-            };
+            let key = FlatDictKey::logical(DataTenantId::new_v7(), ObjectIdentity::from_path("tenant/runs.vortex", None), 0, 0);
             let entry = CachedFrontCodedFingerprintsEntry::new_for_test(table.clone(), raw)
                 .resident_for_test(key, &store, &resources)
                 .ok_or_else(|| DataFusionError::Internal("admission refused".to_owned()))?;

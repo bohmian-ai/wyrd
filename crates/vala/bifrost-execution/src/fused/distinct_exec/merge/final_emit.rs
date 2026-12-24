@@ -27,10 +27,6 @@ type CombinedGroupEntries<'a> = Vec<(Option<&'a [u64]>, Option<&'a [u64]>)>;
 
 /// Counts live records across `outputs` in `form`, appending borrowed
 /// `rw`-word record slices to `dst` when provided.
-///
-/// # Panics
-///
-/// Panics on [`ResultForm::KeyTopK`], which distinct plans never select.
 fn count_and_collect_owned_records<'a>(
     outputs: &'a [OwnedOutput],
     form: ResultForm,
@@ -72,8 +68,6 @@ fn count_and_collect_owned_records<'a>(
                     }
                 }
             }
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => unreachable!("distinct_exec never uses KeyTopK"),
         }
     }
     total

@@ -87,7 +87,7 @@ fn renamed_dict_group_row(event_time: &str, id: i64, active: bool, label: Option
 }
 
 /// Builds File 1's two Scribe batches (`["A", "a"]` dictionary: batch 1 has
-/// selected `A, a, NULL`; batch 2 has 4 unselected repeats so `NDV / rows <= 0.65`
+/// selected `A, a, NULL`; batch 2 has 4 unselected repeats so a dictionary pays
 /// and Forge's `SmallFiles` policy rewrites both files into one two-layer
 /// compacted Vortex file).
 fn slice_one_batches(renamed: bool, event_time: &str) -> [Vec<Vec<u8>>; 2] {
@@ -119,7 +119,7 @@ fn slice_one_batches(renamed: bool, event_time: &str) -> [Vec<Vec<u8>>; 2] {
 }
 
 /// Builds File 2's two Scribe batches (`["a", "b"]` dictionary: batch 1 has
-/// selected `a, b`; batch 2 has 4 unselected repeats so `NDV / rows <= 0.65`
+/// selected `a, b`; batch 2 has 4 unselected repeats so a dictionary pays
 /// and Forge's `SmallFiles` policy rewrites both files into one two-layer
 /// compacted Vortex file).
 fn slice_two_batches(renamed: bool, event_time: &str) -> [Vec<Vec<u8>>; 2] {

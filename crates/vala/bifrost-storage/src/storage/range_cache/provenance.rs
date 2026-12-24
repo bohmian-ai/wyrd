@@ -32,7 +32,7 @@ pub struct StorageOrigin {
 ///
 /// Keying decoded dictionaries and segments by `(tenant_id, object, segment_id)`
 /// avoids recursive array-tree hashing and enables caching of any Layer-1
-/// unwrapped encoding (including `Pco`, `Zstd`, `FSST`, and `OnPair`) with
+/// unwrapped encoding (including `Pco`, `Zstd`, and `OnPair`) with
 /// strict tenant isolation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SegmentIdentity {
@@ -70,6 +70,9 @@ pub struct SegmentExternalOwner {
     /// Optional stable `(DataTenantId, ObjectIdentity, SegmentId)` identity
     /// for O(1) cache keying without recursive array-tree hashing.
     identity: Option<SegmentIdentity>,
+    /// Optional normalized warehouse object path matching [`RangeCache`] keys
+    /// so post-unwrap admission can evict dead raw compressed copies in O(1).
+    path: Option<Arc<str>>,
 }
 
 /// Walks through nested [`SegmentExternalOwner`] wrappers on `buf` to locate an
@@ -100,6 +103,7 @@ impl SegmentExternalOwner {
             backing: SegmentExternalBacking::Bytes(bytes),
             origin,
             identity: None,
+            path: None,
         }
     }
 
@@ -115,6 +119,7 @@ impl SegmentExternalOwner {
             backing: SegmentExternalBacking::Bytes(bytes),
             origin,
             identity: Some(identity),
+            path: None,
         }
     }
 
@@ -127,6 +132,7 @@ impl SegmentExternalOwner {
             backing: SegmentExternalBacking::ByteBuffer(buffer),
             origin,
             identity: None,
+            path: None,
         }
     }
 
@@ -143,6 +149,7 @@ impl SegmentExternalOwner {
             backing: SegmentExternalBacking::ByteBuffer(buffer),
             origin,
             identity: Some(identity),
+            path: None,
         }
     }
 
@@ -160,7 +167,16 @@ impl SegmentExternalOwner {
             backing: SegmentExternalBacking::ChargedUnwrapped(entry),
             origin,
             identity: Some(identity),
+            path: None,
         }
+    }
+
+    /// Attaches the normalized warehouse object `path` to this owner without
+    /// allocating when cloning an existing `Arc<str>`.
+    #[must_use]
+    pub fn with_path(mut self, path: Arc<str>) -> Self {
+        self.path = Some(path);
+        self
     }
 
     /// Attaches canonical warehouse [`SegmentIdentity`] to `buffer` in O(1)
@@ -172,8 +188,33 @@ impl SegmentExternalOwner {
         identity: SegmentIdentity,
         fallback_path_hash: [u8; 32],
     ) -> ByteBuffer {
+        Self::tag_buffer_inner(buffer, identity, fallback_path_hash, None)
+    }
+
+    /// Attaches canonical warehouse [`SegmentIdentity`] and normalized object
+    /// `path` to `buffer` in O(1) without copying bytes, preserving any
+    /// existing [`StorageOrigin`] and underlying reservation owner.
+    #[must_use]
+    pub fn tag_buffer_with_path(
+        buffer: ByteBuffer,
+        identity: SegmentIdentity,
+        fallback_path_hash: [u8; 32],
+        path: Arc<str>,
+    ) -> ByteBuffer {
+        Self::tag_buffer_inner(buffer, identity, fallback_path_hash, Some(path))
+    }
+
+    /// Shared implementation for [`Self::tag_buffer`] and
+    /// [`Self::tag_buffer_with_path`].
+    fn tag_buffer_inner(
+        buffer: ByteBuffer,
+        identity: SegmentIdentity,
+        fallback_path_hash: [u8; 32],
+        path: Option<Arc<str>>,
+    ) -> ByteBuffer {
         if let Some((existing, _)) = buffer_segment_identity(&buffer)
             && existing == identity
+            && (path.is_none() || buffer_segment_path(&buffer).is_some())
         {
             return buffer;
         }
@@ -193,11 +234,28 @@ impl SegmentExternalOwner {
                 base_len: buffer.len(),
             }
         };
-        ByteBuffer::from_external_owner(
-            Self::from_byte_buffer_with_identity(buffer, origin, identity),
-            align,
-        )
+        let mut owner = Self::from_byte_buffer_with_identity(buffer, origin, identity);
+        if let Some(path) = path {
+            owner = owner.with_path(path);
+        }
+        ByteBuffer::from_external_owner(owner, align)
     }
+}
+
+/// Returns the warehouse origin of `buf` when `buf` is a slice of a store read
+/// more than twice as long.
+///
+/// One read can cover many segments (a file's tail, or neighbouring segments
+/// coalesced on a remote store), so whatever keeps one such small segment also
+/// keeps the whole read. Returns `None` when `buf` is empty, is most of its
+/// read, or does not come from a store read.
+#[must_use]
+pub fn origin_in_larger_read(buf: &ByteBuffer) -> Option<SegmentOrigin> {
+    let owner = buf.external_owner::<SegmentExternalOwner>()?;
+    if buf.is_empty() || owner.origin.base_len <= buf.len().saturating_mul(2) {
+        return None;
+    }
+    buffer_storage_origin(buf)
 }
 
 impl AsRef<[u8]> for SegmentExternalOwner {
@@ -215,6 +273,26 @@ impl AsRef<[u8]> for SegmentExternalOwner {
 /// Resolved warehouse provenance `(path_hash, file_offset)` for one host
 /// buffer slice.
 pub(crate) type SegmentOrigin = ([u8; 32], u64);
+
+/// Returns the normalized warehouse object path attached to `buf`'s
+/// [`SegmentExternalOwner`], when present.
+#[must_use]
+pub fn buffer_segment_path(buf: &ByteBuffer) -> Option<Arc<str>> {
+    let mut cur = buf;
+    for _ in 0..16 {
+        let owner = cur.external_owner::<SegmentExternalOwner>()?;
+        if let Some(path) = &owner.path {
+            return Some(Arc::clone(path));
+        }
+        match &owner.backing {
+            SegmentExternalBacking::ByteBuffer(inner) => cur = inner,
+            SegmentExternalBacking::Bytes(_) | SegmentExternalBacking::ChargedUnwrapped(_) => {
+                return None;
+            }
+        }
+    }
+    None
+}
 
 /// Derives the exact `(SegmentIdentity, relative_offset)` of `buf` in O(1)
 /// when `buf` is backed by a [`SegmentExternalOwner`] carrying a

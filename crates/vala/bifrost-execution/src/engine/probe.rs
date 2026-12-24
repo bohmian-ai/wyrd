@@ -15,17 +15,18 @@ use super::region::{MAX_RUNS, OwnerPlan, RUN_DIR_OFF, RUN_OFF, ResultForm};
 use super::topk::{
     CancelFlag, CancelPoll, CountTopConfig, KeyTieCmp, OwnerHeader, offer_count_topk, pack_u32_pair,
 };
-#[cfg(test)]
-use super::topk::{KeyTopConfig, offer_key_topk};
 use super::{DistinctDesc, FoldDesc, MOVING_BIT, RecordDesc, SlotKind, copy_words, fold_record};
 use crate::storage::dictionary::key::{KeyHash, KeyHashStream};
 
 mod aggregate_fold;
+pub(crate) use aggregate_fold::HitLayout;
+#[cfg(test)]
+pub(crate) use aggregate_fold::fused_kernel_blocks;
 use aggregate_fold::hash_counted;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use aggregate_fold::q11_pair_kernel_blocks;
 #[cfg(test)]
-pub(super) use aggregate_fold::{FUSED_KERNELS, HitLayout, KernelId};
+pub(super) use aggregate_fold::{FUSED_KERNELS, KernelId};
 
 /// Cancellation check cadence inside table probing loops.
 const CANCEL_POLL_INTERVAL: usize = 1024;
@@ -51,9 +52,13 @@ const fn fill_threshold(cap: usize) -> usize {
 }
 
 /// Compares `KW` fixed key words without calling dynamic slice `memcmp`.
+///
+/// # Panics
+///
+/// Panics if `a.len() < KW` or `b.len() < KW`.
 #[inline]
 #[must_use]
-fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
+pub(crate) fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
     match KW {
         1 => a[0] == b[0],
         2 => a[0] == b[0] && a[1] == b[1],
@@ -67,7 +72,7 @@ fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
 /// Computes `KeyHash` over `KW` leading words without dynamic slice loop bounds.
 #[inline]
 #[must_use]
-fn hash_fixed<const KW: usize>(words: &[u64]) -> KeyHash {
+pub(crate) fn hash_fixed<const KW: usize>(words: &[u64]) -> KeyHash {
     match KW {
         1 => KeyHash::word(words[0]),
         2 => {
@@ -594,6 +599,10 @@ pub(super) struct TableProbe<'a> {
     pub(super) filled: bool,
     pub(super) processed: usize,
     pub(super) ops: usize,
+    /// Count of 2-key 4-word compact `CountRep` blocks folded by this probe.
+    pub(super) compact_2x4_blocks: u64,
+    /// Count of 2-key 4-word compact `CountRep` records folded by this probe.
+    pub(super) compact_2x4_records: u64,
     /// Count Top-K candidate list recorded while folding this table.
     pub(super) cand: CountCandidates<'a>,
 }
@@ -1297,20 +1306,6 @@ pub(super) fn reduce_src_into_result(
                 }
             }
             sink.header.groups += groups;
-        }
-        #[cfg(test)]
-        ResultForm::KeyTopK { k } => {
-            let cfg = KeyTopConfig { desc, key_cmp };
-            for (i, rec) in src.chunks_exact(rw).enumerate() {
-                if i.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    cancel.check_hot(i)?;
-                }
-                if rec[sentinel] == 0 {
-                    continue;
-                }
-                sink.header.groups += 1;
-                offer_key_topk(sink.result, sink.header, k, cfg, rec, &mut poll)?;
-            }
         }
     }
     sink.header.write_to(sink.result);

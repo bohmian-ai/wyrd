@@ -487,6 +487,10 @@ impl MemoryPool for PeakTrackingPool {
         self.inner.reserved()
     }
 
+    fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+        self.inner.memory_limit()
+    }
+
     fn register(&self, consumer: &MemoryConsumer) {
         self.inner.register(consumer);
     }
@@ -603,7 +607,7 @@ impl AllocStats {
         reallocated_bytes: 0,
     };
 
-    /// Returns `alloc_calls + realloc_calls`, the legacy
+    /// Returns `alloc_calls + realloc_calls`, the
     /// [`count_thread_allocations`] total.
     #[must_use]
     pub(crate) const fn total_calls(self) -> usize {
@@ -1099,6 +1103,92 @@ pub(crate) fn active_execution_lifecycle_observer() -> Option<ExecutionLifecycle
         .read()
         .ok()
         .and_then(|slot| slot.clone())
+}
+
+/// Complete records indexed by their key image.
+pub(crate) type RecordsByKey = std::collections::BTreeMap<Vec<u64>, Vec<u64>>;
+
+/// Sums the first aggregate slot of `records` per complete key image after
+/// folding them through [`T1`](crate::engine::t1::T1), its block store, and one
+/// partition owner.
+///
+/// Returns `(stored, owned)`: what the block store held, and what the owner
+/// emitted together with each group's complete record.
+///
+/// # Panics
+///
+/// Panics if a fold step fails or the owner emits one key image twice.
+pub(crate) fn fold_records_through_t1_and_owner(
+    desc: &crate::engine::RecordDesc,
+    records: &[Vec<u64>],
+    pool: &Arc<dyn MemoryPool>,
+) -> (std::collections::BTreeMap<Vec<u64>, u64>, RecordsByKey) {
+    use crate::engine::block_store::BlockStore;
+    use crate::engine::owner::{PartitionInput as _, fold_one_round_with_recovery};
+    use crate::engine::region::{GroupKeyKind, OwnerPlan, ResultForm};
+    use crate::engine::t1::{MachineFacts, T1, T1Plan};
+    use crate::resources::memory::TrackedReservation;
+
+    let key_words = desc.key_words;
+    let count_off = desc.slots[0].offset;
+    let mut buf = vec![0_u64; 8_192];
+    let t1_plan = T1Plan {
+        machine: MachineFacts::reference(),
+        pinned_partition_bits: Some(3),
+        groups: 64,
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut buf, desc, t1_plan).expect("open T1");
+    assert!(!t1.is_bypass(), "T1 folds before it stores");
+    let reservation = TrackedReservation::new("fold_test_blocks", pool);
+    let mut store = BlockStore::new(8, desc.words(), reservation).expect("block store");
+    for record in records {
+        t1.writer(None).push(record, &mut store).expect("push");
+    }
+    t1.finish(&mut store).expect("finish T1");
+
+    let mut stored = std::collections::BTreeMap::new();
+    let mut parts = Vec::new();
+    for part in 0..8 {
+        store
+            .visit_partition(part, &mut |words| {
+                parts.push(part);
+                for rec in words.chunks_exact(desc.words()) {
+                    *stored.entry(rec[..key_words].to_vec()).or_insert(0) += rec[count_off];
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .expect("visit partition");
+    }
+    let plan = OwnerPlan {
+        fold: crate::engine::FoldDesc::ordinary(desc.clone()),
+        group_key: GroupKeyKind::UnsignedInt,
+        groups: 16,
+        rows: None,
+        pbits: 3,
+        result: ResultForm::Runs,
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut owned = std::collections::BTreeMap::new();
+    fold_one_round_with_recovery("fold_test", &plan, &store, &parts, pool, &cancel, |out| {
+        super::distinct_exec::output::visit_owned_output_records(
+            &out,
+            ResultForm::Runs,
+            desc.words(),
+            &cancel,
+            |rec| {
+                let prior = owned.insert(rec[..key_words].to_vec(), rec.to_vec());
+                assert!(prior.is_none(), "one record per key image");
+                Ok(())
+            },
+        )
+    })
+    .expect("owner fold");
+    (stored, owned)
 }
 
 #[cfg(test)]

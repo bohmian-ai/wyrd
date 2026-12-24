@@ -32,8 +32,8 @@ use vortex_datafusion::VortexScanBatch;
 
 use self::countwalk::{CodeCountsView, DictGroupAccumulator, DictValuesSlice};
 use crate::storage::file_cache::extract_retained_flat_dict;
-use crate::vortex_engine::vector::{peel_chunked_and_slice, slice_validity};
 use crate::vortex_scan::prepared_lanes::{TILE_ROWS, df_vortex_err};
+use crate::vortex_scan::vector::{peel_chunked_and_slice, slice_validity};
 
 /// Default non-width floor reported by [`CodeTileScratch::default`] (`4 KiB`).
 const CODE_TILE_DEFAULT_FLOOR_BYTES: usize = 4_096;
@@ -724,8 +724,8 @@ impl InnerScanBatchCtx<'_> {
                 self.source_field,
             )]));
             matches!(
-                crate::vortex_engine::dict_eval::detect_native_kernel(expr, &input_schema,),
-                Some(crate::vortex_engine::dict_eval::NativeKernel::PrefixDelimExtract(_))
+                crate::vortex_scan::dict_eval::detect_native_kernel(expr, &input_schema,),
+                Some(crate::vortex_scan::dict_eval::NativeKernel::PrefixDelimExtract(_))
             )
         })
     }
@@ -1293,7 +1293,7 @@ fn check_cancelled(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
 /// Resolves an unwrapped Vortex dictionary `values` array into a zero-copy
 /// [`DictValuesSlice`], returning `Ok(None)` for non-string/binary value types.
 ///
-/// When a compressed string/binary dictionary (`OnPair` / `FSST`) is bound on a
+/// When a compressed string/binary dictionary (`OnPair`) is bound on a
 /// [`vortex::session::VortexSession`] carrying a node-wide
 /// [`crate::storage::DecodedOnPairCache`], looks up or populates the cached
 /// decoded dictionary (preferring a single-owner [`crate::storage::file_cache::FlatDict`]

@@ -21,8 +21,7 @@ use crate::forge::error::ForgeError;
 use bifrost_storage::resources::vortex_runtime::laned_vortex_runtime;
 use bifrost_storage::vortex::evidence::iceberg_data_file;
 use bifrost_storage::vortex::{
-    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, SharedOnPairParsers, VortexWriterOptions,
-    bifrost_session,
+    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, VortexWriterOptions, bifrost_session,
 };
 
 use super::super::variant_combine::{CombinedVariantLayout, variant_field_paths};
@@ -165,10 +164,8 @@ pub(super) fn select_row_block_size(
 
 /// Bifrost Vortex implementation of [`RewriteFormatWriterFactory`].
 ///
-/// Shares one [`CombinedVariantLayout`] and [`SharedOnPairParsers`] pool across
-/// every rolling output opened for a single compaction plan so Variant
-/// shredding stays uniform across outputs and on-pair parser tables are not
-/// rebuilt per file.
+/// Shares one [`CombinedVariantLayout`] across every rolling output opened for
+/// a single compaction plan so Variant shredding stays uniform across outputs.
 pub(super) struct VortexFormatWriterFactory {
     /// Authenticated tenant sealed into every finished output file.
     tenant: DataTenantId,
@@ -182,8 +179,6 @@ pub(super) struct VortexFormatWriterFactory {
     row_block_size: Option<usize>,
     /// Combined Variant shredding schema computed once for the plan.
     variant_layout: Arc<CombinedVariantLayout>,
-    /// Reusable on-pair parser cache shared across writers opened by this factory.
-    shared_onpair_parsers: Arc<SharedOnPairParsers>,
 }
 
 impl VortexFormatWriterFactory {
@@ -203,7 +198,6 @@ impl VortexFormatWriterFactory {
             bloom_columns,
             row_block_size,
             variant_layout,
-            shared_onpair_parsers: Arc::new(SharedOnPairParsers::new()),
         }
     }
 }
@@ -231,7 +225,6 @@ impl RewriteFormatWriterFactory for VortexFormatWriterFactory {
             row_block_size: self.row_block_size.or(Some(BULK_ROW_BLOCK_SIZE)),
             compression_preset: None,
             parallel_encode: true,
-            shared_onpair_parsers: Some(Arc::clone(&self.shared_onpair_parsers)),
             two_layer_compact: true,
         };
         let writer =

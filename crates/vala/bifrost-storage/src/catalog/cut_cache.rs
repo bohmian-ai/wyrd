@@ -46,6 +46,7 @@ use uuid::Uuid;
 use vala_sql::queries::oracle_reader_authority::{CutTableRef, TableCut};
 use wyrd_spec::DataTenantId;
 
+use crate::catalog::bifrost_catalog::PrimingBudget;
 use crate::storage::dictionary::cache::warehouse_object_identity;
 use crate::storage::file_cache::{ImmutableFileCache, ObjectIdentity};
 
@@ -112,12 +113,48 @@ impl CutKeyLookup for BorrowedCutKey<'_> {
 }
 
 /// One table's cut and when it was read.
-#[derive(Clone)]
 struct CachedCut {
     /// Shared immutable cut exactly as Postgres returned it.
     cut: Arc<TableCut>,
     /// When the statement that returned it completed.
     read_at: Instant,
+    /// Ledger ownership of a cut boot priming loaded, released when the entry
+    /// drops; a query's cut is uncharged.
+    _reservation: Option<crate::resources::MetadataReservation>,
+}
+
+/// The key `cut` is cached under.
+fn key_of(cut: &TableCut) -> CutKey {
+    CutKey {
+        tenant: cut.identity.tenant.as_uuid(),
+        namespace: cut.identity.namespace_name.clone(),
+        table: cut.identity.table_name.clone(),
+    }
+}
+
+/// Estimates the retained heap bytes of one cached `cut` with its key.
+fn estimate_cut_bytes(cut: &TableCut) -> usize {
+    let names = cut.identity.namespace_name.len() + cut.identity.table_name.len();
+    let hot: usize = cut
+        .hot_files
+        .iter()
+        .map(|file| {
+            std::mem::size_of_val(file)
+                + file.namespace.len()
+                + file.table_name.len()
+                + file.file_path.len()
+                + file.file_checksum.as_ref().map_or(0, String::len)
+                + file.partition_granularity.len()
+        })
+        .sum();
+    std::mem::size_of::<CutKey>()
+        + std::mem::size_of::<CachedCut>()
+        + std::mem::size_of::<TableCut>()
+        + 2 * names
+        + cut.identity.catalog_name.len()
+        + cut.metadata_location.len()
+        + cut.publication_revisions.capacity() * std::mem::size_of::<(Uuid, i64)>()
+        + hot
 }
 
 /// Entries whose fills are fenced by invalidations and by listener liveness.
@@ -168,13 +205,11 @@ impl<T: Default> ListenedCache<T> {
     /// Applies `fill` for a load that began under `generation`, unless the
     /// load began while not listening or an invalidation or reset happened
     /// since.
-    pub fn fill(&self, generation: Option<u64>, fill: impl FnOnce(&mut T)) {
-        let Ok(mut state) = self.state.write() else {
-            return;
-        };
-        if state.live && Some(state.generation) == generation {
-            fill(&mut state.entries);
-        }
+    ///
+    /// Returns what `fill` returned, or `None` when it did not run.
+    pub fn fill<R>(&self, generation: Option<u64>, fill: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut state = self.state.write().ok()?;
+        (state.live && Some(state.generation) == generation).then(|| fill(&mut state.entries))
     }
 
     /// Applies `invalidate` and bumps the generation, so a load that began
@@ -197,7 +232,7 @@ impl<T: Default> ListenedCache<T> {
 }
 
 /// The canonical object paths one table's materialized cut reads.
-struct LiveFiles {
+pub(crate) struct LiveFiles {
     /// Live data files of the pinned Iceberg snapshot, shared with the
     /// snapshot cache.
     snapshot: Arc<BTreeSet<String>>,
@@ -211,7 +246,7 @@ struct LiveFiles {
 impl LiveFiles {
     /// Estimates the retained heap bytes of one [`CutKey`] and [`LiveFiles`]
     /// entry before constructing or inserting it.
-    fn estimate_bytes<'a>(
+    pub(crate) fn estimate_bytes<'a>(
         table: &CutTableRef<'_>,
         snapshot: &BTreeSet<String>,
         hot: impl Iterator<Item = &'a str>,
@@ -275,6 +310,29 @@ impl CutCache {
         })
     }
 
+    /// Runs `action` while `cut` is the exact cut cached for its table, or
+    /// returns `None` when it was dropped, replaced, or never cached.
+    ///
+    /// Invalidations wait for `action`, so it cannot run after one; it must
+    /// not call back into this cache.
+    pub(crate) fn while_current<R>(
+        &self,
+        cut: &Arc<TableCut>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let identity = &cut.identity;
+        let lookup = BorrowedCutKey(
+            identity.tenant.as_uuid(),
+            &identity.namespace_name,
+            &identity.table_name,
+        );
+        self.cuts.get(|cuts| {
+            cuts.get(&lookup as &dyn CutKeyLookup)
+                .filter(|cached| Arc::ptr_eq(&cached.cut, cut))
+                .map(|_| action())
+        })
+    }
+
     /// Returns the generation a database read must start under to be cached,
     /// or `None` when the node is not listening.
     pub(crate) fn fill_generation(&self) -> Option<u64> {
@@ -287,20 +345,47 @@ impl CutCache {
     pub fn insert(&self, generation: Option<u64>, read_at: Instant, cuts: &[Arc<TableCut>]) {
         self.cuts.fill(generation, |entries| {
             for cut in cuts {
-                let identity = &cut.identity;
                 entries.insert(
-                    CutKey {
-                        tenant: identity.tenant.as_uuid(),
-                        namespace: identity.namespace_name.clone(),
-                        table: identity.table_name.clone(),
-                    },
+                    key_of(cut),
                     CachedCut {
                         cut: Arc::clone(cut),
                         read_at,
+                        _reservation: None,
                     },
                 );
             }
         });
+    }
+
+    /// Caches `cut` as [`Self::insert`] does, but only when `budget` admits
+    /// and charges its bytes, and reports whether it is now cached.
+    pub(crate) fn insert_primed(
+        &self,
+        generation: Option<u64>,
+        read_at: Instant,
+        cut: &Arc<TableCut>,
+        budget: &PrimingBudget,
+    ) -> bool {
+        let bytes = estimate_cut_bytes(cut);
+        let Some(reservation) = budget.reserve(bytes) else {
+            return false;
+        };
+        self.cuts
+            .fill(generation, |entries| {
+                budget.admit(bytes, || {
+                    entries.insert(
+                        key_of(cut),
+                        CachedCut {
+                            cut: Arc::clone(cut),
+                            read_at,
+                            _reservation: Some(reservation),
+                        },
+                    );
+                    Some(())
+                })
+            })
+            .flatten()
+            .is_some()
     }
 
     /// Drops one table's cut, which Oracle found older than a Scribe's
@@ -386,6 +471,7 @@ impl CutCache {
     /// write lock only swaps the set; the departed files are found after it
     /// releases. A poisoned lock skips the update: retirement only reclaims
     /// memory early, and the cache's own eviction still bounds dead entries.
+    /// Reports whether it recorded a new set.
     // ponytail: last materialization wins, so a query that materializes an
     // older cut after a newer one retires the newer cut's new files once;
     // order by snapshot sequence number if that churn ever shows up.
@@ -397,9 +483,9 @@ impl CutCache {
         hot: impl Iterator<Item = &'a str> + Clone,
         files: &ImmutableFileCache,
         resources: Option<&crate::resources::OracleMetadataResources>,
-    ) {
+    ) -> bool {
         if self.retired.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let lookup = BorrowedCutKey(tenant.as_uuid(), table.namespace_name, table.table_name);
         let unchanged = |live: &LiveFiles| {
@@ -409,20 +495,20 @@ impl CutCache {
         };
         {
             let Ok(sets) = self.live_files.read() else {
-                return;
+                return false;
             };
             if sets
                 .get(&lookup as &dyn CutKeyLookup)
                 .is_some_and(unchanged)
             {
-                return;
+                return false;
             }
         }
         let reservation = match resources {
             Some(issuer) => {
                 let bytes = LiveFiles::estimate_bytes(table, snapshot, hot.clone());
                 let Ok(res) = issuer.try_reserve_metadata(bytes) else {
-                    return;
+                    return false;
                 };
                 Some(res)
             }
@@ -436,10 +522,10 @@ impl CutCache {
         let next_hot = Arc::clone(&next.hot);
         let previous = {
             let Ok(mut sets) = self.live_files.write() else {
-                return;
+                return false;
             };
             if self.retired.load(Ordering::Acquire) {
-                return;
+                return false;
             }
             if let Some(live) = sets.get_mut(&lookup as &dyn CutKeyLookup) {
                 Some(std::mem::replace(live, next))
@@ -458,6 +544,7 @@ impl CutCache {
         if let Some(previous) = previous {
             previous.retire_departed(tenant, snapshot, &next_hot, files, resources);
         }
+        true
     }
 }
 
@@ -645,12 +732,7 @@ mod tests {
 
     /// Returns the dictionary key a scan admits `path`'s fingerprints under.
     fn key(tenant: DataTenantId, path: &str) -> FlatDictKey {
-        FlatDictKey {
-            tenant_id: tenant,
-            object: warehouse_object_identity(path),
-            col_id: 0,
-            dict_slice_id: 0,
-        }
+        FlatDictKey::logical(tenant, warehouse_object_identity(path), 0, 0)
     }
 
     /// Seeds one resident fingerprint table per `(tenant, path)` into a fresh

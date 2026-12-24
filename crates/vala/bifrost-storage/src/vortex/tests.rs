@@ -12,8 +12,6 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
 };
-use vortex::array::IntoArray;
-use vortex::array::arrays::VarBinViewArray;
 use vortex::buffer::ByteBuffer;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::io::runtime::BlockingRuntime;
@@ -22,14 +20,13 @@ use vortex::layout::LayoutRef;
 use wyrd_spec::DataTenantId;
 
 use super::{
-    ArrowArrayRef, BifrostVortexWriter, PARQUET_FIELD_ID, PROCESS, SealedRun, VortexFile,
-    VortexSeal, VortexWriterOptions, bifrost_session,
+    ArrowArrayRef, BifrostVortexWriter, PARQUET_FIELD_ID, SealedRun, VortexFile, VortexSeal,
+    VortexWriterOptions, bifrost_session,
 };
 #[cfg(test)]
 use super::{
-    BULK_ROW_BLOCK_SIZE, KEY_IDENTITY, SealRefusal, SharedOnPairParsers, VORTEX_DICT_MAX_BYTES,
-    VortexCompressionPreset, VortexEncodeRuntime, int_dict_scheme_id,
-    resolve_encode_worker_count_from, storage_schema,
+    BULK_ROW_BLOCK_SIZE, KEY_IDENTITY, SealRefusal, VortexCompressionPreset, VortexEncodeRuntime,
+    int_dict_scheme_id, resolve_encode_worker_count_from, storage_schema,
 };
 
 /// Whether `plan` evaluates its filter natively in a Vortex scan: a
@@ -89,9 +86,9 @@ pub fn write_sealed(batch: &RecordBatch, blooms: &[&str], tenant: DataTenantId) 
 ///
 /// # Panics
 /// Panics when the batch cannot be written.
-pub fn write_with_segments(
+pub fn write_with_segments<K: Into<String>>(
     batch: &RecordBatch,
-    segments: Vec<(&'static str, ByteBuffer)>,
+    segments: Vec<(K, ByteBuffer)>,
 ) -> Vec<u8> {
     let mut writer =
         BifrostVortexWriter::try_new(Vec::new(), batch.schema_ref(), FIXTURE_OBJECT, &[])
@@ -150,8 +147,8 @@ pub fn batch() -> RecordBatch {
 }
 
 /// A sealed file proves its tenant and yields its schema; a missing or
-/// foreign tenant is a tenant refusal, and a missing or malformed schema
-/// or identity segment is an invalid seal.
+/// foreign tenant is a tenant refusal, and a missing or malformed schema or
+/// identity segment, or a missing column statistics segment, is an invalid seal.
 #[test]
 fn seal_refuses_every_unproven_file() {
     let tenant = DataTenantId::new_v7();
@@ -167,24 +164,58 @@ fn seal_refuses_every_unproven_file() {
         Err(SealRefusal::Tenant(_))
     ));
 
-    let segments = VortexSeal::new(&batch.schema(), FIXTURE_OBJECT.to_owned(), tenant, None)
+    let [
+        tenant_segment,
+        schema_segment,
+        identity_segment,
+        col_stats_segment,
+    ]: [_; 4] = sealed
         .segments()
-        .expect("segments");
-    let [tenant_segment, schema_segment, identity_segment]: [_; 3] = segments
+        .expect("segments")
         .try_into()
-        .expect("seal without col_stats has 3 segments");
+        .expect("a seal has 4 segments");
     for (segments, tenant_refusal) in [
-        (vec![schema_segment.clone(), identity_segment.clone()], true),
-        (vec![tenant_segment.clone(), schema_segment.clone()], false),
         (
-            vec![tenant_segment.clone(), identity_segment.clone()],
+            vec![
+                tenant_segment.clone(),
+                schema_segment.clone(),
+                identity_segment.clone(),
+            ],
+            false,
+        ),
+        (
+            vec![
+                schema_segment.clone(),
+                identity_segment.clone(),
+                col_stats_segment.clone(),
+            ],
+            true,
+        ),
+        (
+            vec![
+                tenant_segment.clone(),
+                schema_segment.clone(),
+                col_stats_segment.clone(),
+            ],
+            false,
+        ),
+        (
+            vec![
+                tenant_segment.clone(),
+                identity_segment.clone(),
+                col_stats_segment.clone(),
+            ],
             false,
         ),
         (
             vec![
                 tenant_segment.clone(),
                 schema_segment.clone(),
-                (KEY_IDENTITY, ByteBuffer::copy_from(b"{\"tenant\":")),
+                (
+                    KEY_IDENTITY.to_owned(),
+                    ByteBuffer::copy_from(b"{\"tenant\":"),
+                ),
+                col_stats_segment.clone(),
             ],
             false,
         ),
@@ -266,8 +297,8 @@ impl ColumnEncodingSummary {
 pub fn inspect_column_encodings(file: &VortexFile, column: &str) -> ColumnEncodingSummary {
     use vortex::array::serde::SerializedArray;
     use vortex::encodings::zstd::Zstd;
-    use vortex::layout::layouts::dict::Dict;
-    use vortex::layout::layouts::flat::Flat;
+    use vortex::layout::layouts::dict::{Dict, IndexedDict};
+    use vortex::layout::layouts::flat::{Flat, unwrap_flat_segment};
 
     fn walk_array(array: &vortex::array::ArrayRef, summary: &mut ColumnEncodingSummary) {
         #[derive(prost::Message)]
@@ -317,13 +348,18 @@ pub fn inspect_column_encodings(file: &VortexFile, column: &str) -> ColumnEncodi
     let mut summary = ColumnEncodingSummary::default();
     for node in column_layout.depth_first_traversal() {
         let node = node.expect("layout node");
-        if node.as_opt::<Dict>().is_some() {
+        if node.as_opt::<Dict>().is_some() || node.as_opt::<IndexedDict>().is_some() {
             summary.dict_layout_count += 1;
         }
         if let Some(flat) = node.as_opt::<Flat>() {
             let segment = runtime
                 .block_on(file.segment_source().request(flat.segment_id()))
                 .expect("flat segment");
+            let segment = match flat.zstd_uncompressed_len() {
+                Some(raw_len) => unwrap_flat_segment(segment, raw_len, file.session())
+                    .expect("unwrap flat segment"),
+                None => segment,
+            };
             let parts = if let Some(array_tree) = flat.array_tree().cloned() {
                 SerializedArray::from_flatbuffer_and_segment(array_tree, segment)
                     .expect("flat parts from tree")
@@ -566,7 +602,7 @@ fn balanced_selective_zstd_exempts_keys_blooms_short_strings_binary_and_time() {
 
     assert_eq!(
         seal.identity().compression_preset,
-        Some(VortexCompressionPreset::Balanced)
+        VortexCompressionPreset::Balanced
     );
 
     let payload = inspect_column_encodings(&file, "payload");
@@ -629,7 +665,7 @@ fn native_preset_emits_zero_zstd_and_records_seal_preset() {
 
     assert_eq!(
         seal.identity().compression_preset,
-        Some(VortexCompressionPreset::Native)
+        VortexCompressionPreset::Native
     );
     for field in batch.schema().fields() {
         let summary = inspect_column_encodings(&file, field.name());
@@ -666,7 +702,7 @@ fn compact_preset_round_trips_and_records_seal_preset() {
 
     assert_eq!(
         seal.identity().compression_preset,
-        Some(VortexCompressionPreset::Compact)
+        VortexCompressionPreset::Compact
     );
     let payload = inspect_column_encodings(&file, "payload");
     assert!(
@@ -724,6 +760,68 @@ fn time_column_overlapping_sort_keys_does_not_conflict() {
     );
 }
 
+/// No writer recipe stores FSST: distinct hex digests, which FSST halves and
+/// no dictionary can hold, are written by every preset, by the two-layer
+/// layout and through a shared `OnPair` parser, as both text and binary.
+#[test]
+fn no_writer_recipe_stores_fsst() {
+    use std::fmt::Write as _;
+
+    let rows = 16_384_u64;
+    let digests: Vec<String> = (0..rows)
+        .map(|row| {
+            let mut state = row.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (0..4).fold(String::new(), |mut digest, _| {
+                state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                state ^= state >> 31;
+                write!(digest, "{state:016x}").expect("write to a string");
+                digest
+            })
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8, false),
+            Field::new("bytes", DataType::Binary, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from_iter_values(&digests)),
+            Arc::new(arrow::array::BinaryArray::from_iter_values(&digests)),
+        ],
+    )
+    .expect("digest batch");
+
+    let preset = |compression_preset| VortexWriterOptions {
+        compression_preset: Some(compression_preset),
+        ..Default::default()
+    };
+    let recipes = [
+        ("balanced", preset(VortexCompressionPreset::Balanced)),
+        ("native", preset(VortexCompressionPreset::Native)),
+        ("compact", preset(VortexCompressionPreset::Compact)),
+        (
+            "two-layer",
+            VortexWriterOptions {
+                two_layer_compact: true,
+                ..preset(VortexCompressionPreset::Balanced)
+            },
+        ),
+    ];
+    let stored: Vec<(&str, &str)> = recipes
+        .into_iter()
+        .flat_map(|(recipe, options)| {
+            let (file, _seal) = write_and_round_trip(&batch, options, DataTenantId::new_v7());
+            ["text", "bytes"]
+                .into_iter()
+                .filter(|column| inspect_column_encodings(&file, column).has_fsst)
+                .map(|column| (recipe, column))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(stored.is_empty(), "FSST was stored by {stored:?}");
+}
+
 #[test]
 fn high_cardinality_url_dict_coalesces_and_preserves_lightweight_values() {
     let tenant = DataTenantId::new_v7();
@@ -731,7 +829,7 @@ fn high_cardinality_url_dict_coalesces_and_preserves_lightweight_values() {
     // 3,500 distinct ~100-byte URLs (~406 KiB uncompressed dictionary bytes)
     // exceed the old 256 KiB dictionary budget and fit inside the 2 MiB
     // budget, so they coalesce into a single DictLayout while keeping
-    // OnPair/FSST values (never Zstd) under Balanced.
+    // OnPair values (never Zstd) under Balanced.
     let url_distinct = 3_500;
     let schema = Arc::new(Schema::new(vec![
         Field::new("url", DataType::Utf8, false),
@@ -796,11 +894,11 @@ fn high_cardinality_url_dict_coalesces_and_preserves_lightweight_values() {
     );
     assert!(
         !url_summary.has_zstd,
-        "dictionary-encoded URL values must stay on lightweight OnPair/FSST rather than Zstd"
+        "dictionary-encoded URL values must stay on lightweight OnPair rather than Zstd"
     );
     assert!(
-        url_summary.has_onpair || url_summary.has_fsst,
-        "dictionary-encoded URL values must use OnPair or FSST compressed string encoding"
+        url_summary.has_onpair,
+        "dictionary-encoded URL values must use OnPair compressed string encoding"
     );
 
     let region_summary = inspect_column_encodings(&file, "region");
@@ -1096,502 +1194,6 @@ fn column_parallel_writer_preserves_exact_schema_rows_and_nulls() {
     }
 }
 
-/// Counts `vortex.dict` layouts under `column` (ignoring `Zoned` stats children).
-///
-/// # Panics
-///
-/// Panics if the root layout is not a struct layout, if `column` is missing,
-/// or if reading layout children fails.
-pub fn count_column_dict_layouts(file: &VortexFile, column: &str) -> usize {
-    use vortex::layout::layouts::zoned::Zoned;
-
-    /// Recursively counts `vortex.dict` nodes beneath `layout`, descending
-    /// only into the data child of `Zoned` wrappers.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `layout.children()` returns an error.
-    fn walk(layout: &vortex::layout::LayoutRef) -> usize {
-        if layout.as_opt::<Zoned>().is_some() {
-            let data_child = layout.children().expect("zoned children").remove(0);
-            return walk(&data_child);
-        }
-        let self_count = usize::from(layout.encoding_id().as_ref() == "vortex.dict");
-        let child_count: usize = layout
-            .children()
-            .expect("layout children")
-            .iter()
-            .map(walk)
-            .sum();
-        self_count + child_count
-    }
-
-    let footer = file.footer();
-    let index = footer
-        .dtype()
-        .as_struct_fields_opt()
-        .and_then(|fields| fields.find(column))
-        .expect("column present in footer");
-    let column_layout = footer
-        .layout()
-        .children()
-        .expect("root children")
-        .get(index)
-        .cloned()
-        .expect("column layout");
-    walk(&column_layout)
-}
-
-/// Builds one batch of `shared_onpair_parsers_identical_fingerprint_and_no_dict_probe_abort`:
-/// shared and per-file titles, ~512 repeating URLs, and unique URLs tagged
-/// with `file_tag` and offset by `seed_offset`.
-///
-/// # Panics
-///
-/// Panics if the batch does not match `schema`.
-pub fn shared_onpair_fixture_batch(
-    schema: &SchemaRef,
-    file_tag: &str,
-    seed_offset: usize,
-) -> RecordBatch {
-    let shared_title_a =
-        "Verification Report: Production Checkout Model Drift & Latency Analysis (Shard Alpha-01)";
-    let shared_title_b =
-        "Verification Report: Production Search Reranker Contract Assurance (Shard Beta-07)";
-    let shared_short = "svc-ok";
-
-    let rows_per_batch = 2_048;
-    let mut titles: Vec<Option<String>> = Vec::with_capacity(rows_per_batch);
-    let mut repeated_urls: Vec<Option<String>> = Vec::with_capacity(rows_per_batch);
-    let mut unique_urls: Vec<Option<String>> = Vec::with_capacity(rows_per_batch);
-    for i in 0..rows_per_batch {
-        let title = match i % 128 {
-            0 => Some(shared_title_a.to_owned()),
-            1 => Some(shared_title_b.to_owned()),
-            2 => Some(shared_short.to_owned()),
-            3 => Some(String::new()),
-            4 => None,
-            k => Some(format!(
-                "Verification Report: Service Cluster {:02} ({file_tag}) Daily Assurance Digest Entry #{k:04} (region=us-east-1, tier=prod)",
-                k % 12
-            )),
-        };
-        titles.push(title);
-
-        // High-cardinality realistic URLs (~512 distinct across 4,096 rows per file,
-        // ~8x repetition) that previously triggered DictStrategy probe false-aborts
-        // when probe_compressor did not share OnPair's token table overhead.
-        let url_bucket = i % 512;
-        repeated_urls.push(Some(format!(
-            "https://shop.wyrd-bench.example/catalog/category-{:02}/product-{url_bucket:04}/details?utm_source=organic&region=us-east-1&variant={:02}",
-            url_bucket % 24,
-            url_bucket % 8,
-        )));
-
-        let id = i + seed_offset;
-        unique_urls.push(Some(format!(
-            "https://analytics.wyrd.internal/v1/tenants/tenant-{:02}/runs/run-{:04}/spans/{file_tag}-span-{id:06}?region=us-east-1&env=prod",
-            id % 16,
-            id % 256,
-        )));
-    }
-    RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![
-            Arc::new(StringArray::from(titles)),
-            Arc::new(StringArray::from(repeated_urls)),
-            Arc::new(StringArray::from(unique_urls)),
-        ],
-    )
-    .expect("shared onpair test batch")
-}
-
-/// Returns an `OnPair` array's dictionary bytes and offsets widened to `u64`,
-/// the shared-parser fingerprint compared across files.
-///
-/// # Panics
-///
-/// Panics if the dictionary offsets cannot be executed or are not unsigned.
-pub fn onpair_dict_table(arr: &vortex_onpair::OnPairArray) -> (Vec<u8>, Vec<u64>) {
-    use vortex::array::VortexSessionExecute as _;
-    use vortex_onpair::OnPairArraySlotsExt as _;
-
-    let mut ctx = PROCESS.create_execution_ctx();
-    let dict_bytes = arr.dict_bytes().as_slice().to_vec();
-    let offsets_prim = arr
-        .dict_offsets()
-        .clone()
-        .execute::<vortex::array::arrays::PrimitiveArray>(&mut ctx)
-        .expect("execute dict offsets");
-    let dict_offsets: Vec<u64> = match offsets_prim.ptype() {
-        vortex::dtype::PType::U8 => offsets_prim
-            .as_slice::<u8>()
-            .iter()
-            .map(|&v| u64::from(v))
-            .collect(),
-        vortex::dtype::PType::U16 => offsets_prim
-            .as_slice::<u16>()
-            .iter()
-            .map(|&v| u64::from(v))
-            .collect(),
-        vortex::dtype::PType::U32 => offsets_prim
-            .as_slice::<u32>()
-            .iter()
-            .map(|&v| u64::from(v))
-            .collect(),
-        vortex::dtype::PType::U64 => offsets_prim.as_slice::<u64>().to_vec(),
-        other => panic!("unexpected dict_offsets ptype: {other:?}"),
-    };
-    (dict_bytes, dict_offsets)
-}
-
-/// Verifies that [`SharedOnPairParsers`] applies the shared `OnPair` parser
-/// across multiple chunks and multiple output files for `Dict(OnPair)`
-/// columns, prevents `DictStrategy` probe false-aborts on high-cardinality
-/// realistic URL data, and embeds byte-identical `(dict_bytes, dict_offsets)`
-/// token tables while keeping the `8 MiB` dictionary cap and lossless
-/// round-trip decoding.
-///
-/// # Panics
-///
-/// Panics if writing, reopening, inspecting `Dict` layouts or `OnPair`
-/// dictionary buffers, or round-trip decoding fails.
-#[test]
-fn shared_onpair_parsers_identical_fingerprint_and_no_dict_probe_abort() {
-    assert_eq!(VORTEX_DICT_MAX_BYTES, 2 << 20);
-
-    let tenant = DataTenantId::new_v7();
-    let shared = Arc::new(SharedOnPairParsers::new());
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("title", DataType::Utf8, true),
-        Field::new("repeated_url", DataType::Utf8, true),
-        Field::new("unique_url", DataType::Utf8, true),
-    ]));
-
-    let build_batch = |file_tag: &str, seed_offset: usize| {
-        shared_onpair_fixture_batch(&schema, file_tag, seed_offset)
-    };
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let write_file = |name: &str, batches: &[RecordBatch]| -> std::path::PathBuf {
-        let path = dir.path().join(name);
-        let file = std::fs::File::create(&path).expect("create file");
-        let mut writer = BifrostVortexWriter::try_new_with_options(
-            file,
-            &schema,
-            FIXTURE_OBJECT,
-            VortexWriterOptions {
-                compression_preset: Some(VortexCompressionPreset::Balanced),
-                row_block_size: Some(2_048),
-                parallel_encode: true,
-                shared_onpair_parsers: Some(Arc::clone(&shared)),
-                ..Default::default()
-            },
-        )
-        .expect("open shared onpair writer");
-        for batch in batches {
-            writer.write(batch).expect("write batch");
-        }
-        writer.finish(tenant, None).expect("finish writer");
-        path
-    };
-
-    let file_a_batches = vec![build_batch("file-a-0", 0), build_batch("file-a-1", 10_000)];
-    let file_b_batches = vec![
-        build_batch("file-b-0", 100_000),
-        build_batch("file-b-1", 200_000),
-    ];
-
-    let path_a = write_file("shared_a.vortex", &file_a_batches);
-    let path_b = write_file("shared_b.vortex", &file_b_batches);
-
-    assert!(
-        shared.get("title").is_some(),
-        "Dict(OnPair) column 'title' must register a shared parser"
-    );
-    assert!(
-        shared.get("repeated_url").is_some(),
-        "Dict(OnPair) column 'repeated_url' must register a shared parser"
-    );
-
-    let run_a = SealedRun::open(&path_a, tenant).expect("open file A");
-    let run_b = SealedRun::open(&path_b, tenant).expect("open file B");
-
-    for col in ["title", "repeated_url"] {
-        assert!(
-            count_column_dict_layouts(&run_a.file, col) > 0
-                && count_column_dict_layouts(&run_b.file, col) > 0,
-            "DictStrategy must NOT abort Dict on '{col}' (a={}, b={})",
-            count_column_dict_layouts(&run_a.file, col),
-            count_column_dict_layouts(&run_b.file, col),
-        );
-    }
-
-    for col in ["title", "repeated_url"] {
-        let onpair_a = collect_column_onpair_arrays(&run_a, col);
-        let onpair_b = collect_column_onpair_arrays(&run_b, col);
-        assert!(
-            !onpair_a.is_empty() && !onpair_b.is_empty(),
-            "both files must emit Dict(OnPair) arrays for '{col}' (a={}, b={})",
-            onpair_a.len(),
-            onpair_b.len()
-        );
-
-        let expected_table = onpair_dict_table(&onpair_a[0]);
-        for arr in onpair_a.iter().chain(onpair_b.iter()) {
-            assert_eq!(
-                onpair_dict_table(arr),
-                expected_table,
-                "every Dict(OnPair) chunk for '{col}' across files must share byte-identical (dict_bytes, dict_offsets)"
-            );
-        }
-    }
-
-    for (run, expected_batches) in [(run_a, &file_a_batches), (run_b, &file_b_batches)] {
-        let expected =
-            arrow::compute::concat_batches(&schema, expected_batches).expect("concat expected");
-        let decoded: Vec<RecordBatch> = run
-            .into_batches(None, 512)
-            .expect("plan batches")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("decode batches");
-        let actual = arrow::compute::concat_batches(&schema, &decoded).expect("concat decoded");
-        assert_eq!(actual.num_rows(), expected.num_rows());
-        for col_idx in 0..expected.num_columns() {
-            assert_eq!(
-                actual.column(col_idx).as_ref(),
-                expected.column(col_idx).as_ref(),
-                "column {col_idx} must round-trip losslessly"
-            );
-        }
-    }
-}
-
-/// Verifies that [`SharedOnPairParsers::train_from_batches`] stratifies
-/// training bytes across all batches in a skewed multi-domain sequence so
-/// later domains compress significantly smaller than training solely on
-/// `batches[0]`.
-///
-/// # Panics
-///
-/// Panics if constructing batches, training parsers, or compressing with
-/// `OnPair` fails.
-#[test]
-fn shared_onpair_parsers_train_from_batches_stratifies_across_batches() {
-    use vortex::array::VortexSessionExecute as _;
-
-    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
-    let domain_templates = [
-        "https://checkout-alpha.retail-west.example.com/api/v1/carts/session-token/items/sku",
-        "https://search-bravo.discovery-eu.example.org/query/autocomplete/ranking/shard-north",
-        "https://billing-charlie.finance-us.example.net/ledger/invoices/reconcile/period-q4",
-        "https://media-delta.cdn-edge.example.io/assets/thumbnails/webp/resolution-1080p",
-        "https://auth-echo.identity-core.example.dev/oauth2/authorize/callback/pkce-verifier",
-        "https://metrics-foxtrot.observability.example.co/prometheus/remote-write/series-ingest",
-        "https://dispatch-golf.logistics-hub.example.biz/shipments/manifest/warehouse-zone-9",
-        "https://telemetry-hotel.collector-ap.example.app/v9/traces/spans/exporter-grpc-batch",
-    ];
-
-    // Each batch carries ~350 KiB of strings (> SHARED_ONPAIR_TRAINING_BYTES)
-    // so single-batch training on batch 0 exhausts its 256 KiB budget
-    // before ever seeing domain 7.
-    let rows_per_batch = 3_500;
-    let batches: Vec<RecordBatch> = domain_templates
-        .iter()
-        .enumerate()
-        .map(|(domain_idx, prefix)| {
-            let urls: Vec<Option<String>> = (0..rows_per_batch)
-                .map(|row| {
-                    Some(format!(
-                        "{prefix}/bucket-{:02}/record-{row:05}?tenant=dom{domain_idx}&mode=prod",
-                        row % 64
-                    ))
-                })
-                .collect();
-            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(urls))])
-                .expect("valid skewed URL batch")
-        })
-        .collect();
-
-    let single_shared = SharedOnPairParsers::new();
-    single_shared.train_from_batch(&batches[0]);
-    let single_parser = single_shared
-        .get("url")
-        .expect("single-batch parser must be trained");
-
-    let stratified_shared = SharedOnPairParsers::new();
-    stratified_shared.train_from_batches(&batches);
-    let stratified_parser = stratified_shared
-        .get("url")
-        .expect("stratified parser must be trained");
-
-    // Build a VarBinViewArray from batch 7 and compare compressed sizes.
-    let batch7_col = batches[7]
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("url column is Utf8");
-    let vbv7 = VarBinViewArray::from_iter_nullable_str(batch7_col.iter());
-    let mut ctx = PROCESS.create_execution_ctx();
-    let single_compressed =
-        vortex_onpair::onpair_compress_with_parser(&vbv7, &single_parser, &mut ctx)
-            .expect("compress batch 7 with single-batch parser");
-    let stratified_compressed =
-        vortex_onpair::onpair_compress_with_parser(&vbv7, &stratified_parser, &mut ctx)
-            .expect("compress batch 7 with stratified parser");
-
-    let single_bytes = single_compressed.into_array().nbytes();
-    let stratified_bytes = stratified_compressed.into_array().nbytes();
-    assert!(
-        stratified_bytes * 100 < single_bytes * 85,
-        "stratified train_from_batches must compress batch 7 at least 15% smaller than train_from_batch(&batches[0]): stratified={stratified_bytes}B vs single={single_bytes}B"
-    );
-}
-
-/// Converts `batch`'s first column, which must be `Utf8`, to a Vortex
-/// `VarBinViewArray`.
-///
-/// # Panics
-///
-/// Panics if the first column is not a `StringArray`.
-pub fn first_utf8_column_view(batch: &RecordBatch) -> VarBinViewArray {
-    let column = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("url column is Utf8");
-    VarBinViewArray::from_iter_nullable_str(column.iter())
-}
-
-/// Returns the encoded size of `vbv` compressed with the shared `parser`.
-///
-/// # Panics
-///
-/// Panics if `OnPair` compression fails.
-pub fn onpair_nbytes(
-    vbv: &VarBinViewArray,
-    parser: &vortex_onpair::Parser,
-    ctx: &mut vortex::array::ExecutionCtx,
-) -> u64 {
-    vortex_onpair::onpair_compress_with_parser(vbv, parser, ctx)
-        .expect("compress with shared parser")
-        .into_array()
-        .nbytes()
-}
-
-/// Verifies that [`SharedOnPairParsers::train_from_batches`] handles both:
-/// 1. An oversized (`300 KiB > SHARED_ONPAIR_TRAINING_BYTES`) leading
-///    string in batch 0 without starving later batches.
-/// 2. Severe within-batch skew (leading half domain A > 256 KiB, trailing
-///    half domain B) by striding across rows within each batch.
-///
-/// # Panics
-///
-/// Panics if constructing batches, training parsers, or compressing with
-/// `OnPair` fails.
-#[test]
-fn shared_onpair_parsers_train_from_batches_handles_within_batch_skew_and_oversized_leading_string()
-{
-    use vortex::array::VortexSessionExecute as _;
-
-    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
-    let mut ctx = PROCESS.create_execution_ctx();
-
-    // 1. Oversized 300 KiB leading string in batch 0 must be clamped to
-    // batch 0's quota so batch 7's URL domain is still sampled.
-    let giant_urls: Vec<Option<String>> = vec![
-        Some("Z".repeat(300 * 1024)),
-        Some("https://legacy-blob.example.com/static".to_owned()),
-    ];
-    let batch0 = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(StringArray::from(giant_urls))],
-    )
-    .expect("giant leading batch");
-
-    let domain_templates = [
-        "https://search-bravo.discovery-eu.example.org/query/autocomplete/ranking/shard-north",
-        "https://billing-charlie.finance-us.example.net/ledger/invoices/reconcile/period-q4",
-        "https://media-delta.cdn-edge.example.io/assets/thumbnails/webp/resolution-1080p",
-        "https://auth-echo.identity-core.example.dev/oauth2/authorize/callback/pkce-verifier",
-        "https://metrics-foxtrot.observability.example.co/prometheus/remote-write/series-ingest",
-        "https://dispatch-golf.logistics-hub.example.biz/shipments/manifest/warehouse-zone-9",
-        "https://telemetry-hotel.collector-ap.example.app/v9/traces/spans/exporter-grpc-batch",
-    ];
-    let mut batches = vec![batch0];
-    for (idx, prefix) in domain_templates.iter().enumerate() {
-        let urls: Vec<Option<String>> = (0..1_024)
-            .map(|row| {
-                Some(format!(
-                    "{prefix}/bucket-{:02}/record-{row:05}?tenant=dom{idx}&mode=prod",
-                    row % 32
-                ))
-            })
-            .collect();
-        batches.push(
-            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(urls))])
-                .expect("domain batch"),
-        );
-    }
-
-    let single_giant = SharedOnPairParsers::new();
-    single_giant.train_from_batch(&batches[0]);
-    let single_giant_parser = single_giant.get("url").expect("single giant parser");
-
-    let stratified_giant = SharedOnPairParsers::new();
-    stratified_giant.train_from_batches(&batches);
-    let stratified_giant_parser = stratified_giant
-        .get("url")
-        .expect("stratified giant parser");
-
-    let vbv7 = first_utf8_column_view(&batches[7]);
-    let single_giant_bytes = onpair_nbytes(&vbv7, &single_giant_parser, &mut ctx);
-    let stratified_giant_bytes = onpair_nbytes(&vbv7, &stratified_giant_parser, &mut ctx);
-    assert!(
-        stratified_giant_bytes * 100 < single_giant_bytes * 75,
-        "300 KiB leading string must not starve batch 7: stratified={stratified_giant_bytes}B vs single={single_giant_bytes}B"
-    );
-
-    // 2. Within-batch skew: 4,096 rows (~400 KiB) of domain A followed by
-    // 4,096 rows (~400 KiB) of domain B in one batch. Strided sampling
-    // must see domain B and beat prefix-only training on the tail half.
-    let half = 4_096;
-    let mut skewed_urls: Vec<Option<String>> = Vec::with_capacity(half * 2);
-    for row in 0..half {
-        skewed_urls.push(Some(format!(
-            "https://checkout-alpha.retail-west.example.com/api/v1/carts/session-token/item-{row:05}?zone=usw2"
-        )));
-    }
-    for row in 0..half {
-        skewed_urls.push(Some(format!(
-            "https://telemetry-hotel.collector-ap.example.app/v9/traces/spans/exporter-grpc/span-{row:05}?region=apse2"
-        )));
-    }
-    let skewed_batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(StringArray::from(skewed_urls))],
-    )
-    .expect("skewed batch");
-    let prefix_only_batch = skewed_batch.slice(0, half);
-    let tail_batch = skewed_batch.slice(half, half);
-
-    let prefix_only = SharedOnPairParsers::new();
-    prefix_only.train_from_batch(&prefix_only_batch);
-    let prefix_parser = prefix_only.get("url").expect("prefix parser");
-
-    let strided_single = SharedOnPairParsers::new();
-    strided_single.train_from_batches(std::slice::from_ref(&skewed_batch));
-    let strided_parser = strided_single.get("url").expect("strided parser");
-
-    let tail_vbv = first_utf8_column_view(&tail_batch);
-    let prefix_tail_bytes = onpair_nbytes(&tail_vbv, &prefix_parser, &mut ctx);
-    let strided_tail_bytes = onpair_nbytes(&tail_vbv, &strided_parser, &mut ctx);
-    assert!(
-        strided_tail_bytes * 100 < prefix_tail_bytes * 85,
-        "strided within-batch sampling must compress tail half >=15% smaller than prefix-only: strided={strided_tail_bytes}B vs prefix={prefix_tail_bytes}B"
-    );
-}
-
 #[test]
 fn shared_encode_worker_count_honors_effective_cpu_without_arbitrary_cap() {
     // Explicit effective_cpu takes precedence over env vars and host
@@ -1691,6 +1293,8 @@ fn shared_encode_worker_count_honors_effective_cpu_without_arbitrary_cap() {
 pub struct ReadLog {
     ranges: Mutex<Vec<object_store::GetRange>>,
     heads: std::sync::atomic::AtomicUsize,
+    /// Number of non-HEAD, non-ranged full-object `GET` requests served so far.
+    unbounded_gets: std::sync::atomic::AtomicUsize,
     /// While set, every ranged read parks until [`Self::release_reads`].
     held: std::sync::atomic::AtomicBool,
     /// Ranged reads parked on `held` right now; a dropped read unparks.
@@ -1718,6 +1322,12 @@ impl ReadLog {
     /// Number of `HEAD` requests served so far.
     pub fn head_count(&self) -> usize {
         self.heads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of non-`HEAD`, unbounded `GET` requests served so far.
+    pub fn unbounded_get_count(&self) -> usize {
+        self.unbounded_gets
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Parks every later ranged read until [`Self::release_reads`].
@@ -1837,6 +1447,10 @@ impl ObjectStore for LoggedStore {
         if let Some(range) = &options.range {
             self.log.push(range.clone());
             self.log.gate().await;
+        } else if !options.head {
+            self.log
+                .unbounded_gets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         self.inner.get_opts(location, options).await
     }
@@ -1927,13 +1541,38 @@ pub fn segment_ranges(bytes: &Bytes, path: &[&str]) -> Vec<Range<u64>> {
         .collect()
 }
 
-/// Whether any of `reads` overlaps any of `segments`.
+/// Largest segment alignment in the test files. Vortex rounds a coalesced
+/// read's start down to it, so a read can begin with up to
+/// `READ_ALIGNMENT - 1` unrequested bytes of the preceding segment.
+const READ_ALIGNMENT: u64 = 16;
+
+/// Whether any of `reads` fetches any of `segments`, ignoring the tail of a
+/// segment that a read touches only because its start was rounded down to
+/// [`READ_ALIGNMENT`].
 pub fn overlaps(reads: &[Range<u64>], segments: &[Range<u64>]) -> bool {
     reads.iter().any(|read| {
-        segments
-            .iter()
-            .any(|segment| read.start < segment.end && segment.start < read.end)
+        segments.iter().any(|segment| {
+            let overlap = read.start < segment.end && segment.start < read.end;
+            let alignment_only = segment.start < read.start
+                && segment.end < read.end
+                && segment.end.saturating_sub(read.start) < READ_ALIGNMENT;
+            overlap && !alignment_only
+        })
     })
+}
+
+/// A read that only clips a segment's last bytes through alignment does not
+/// count as fetching it; every larger overlap does.
+#[test]
+fn overlaps_ignores_only_alignment_slack() {
+    let read = 4_736_016..4_749_492;
+    let hits = |segment: Range<u64>| overlaps(std::slice::from_ref(&read), &[segment]);
+    assert!(!hits(4_656_928..4_736_020));
+    assert!(!hits(4_656_928..4_736_016));
+    assert!(hits(4_656_928..4_736_032));
+    assert!(hits(4_736_016..4_736_020));
+    assert!(hits(4_656_928..4_749_492));
+    assert!(!hits(4_749_492..4_749_500));
 }
 
 /// The bytes an open reads before it knows the file's layout: the

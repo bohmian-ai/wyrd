@@ -278,7 +278,7 @@ fn merge_opt_rep(
     }
 }
 
-/// Surviving candidate row produced by [`OwnerFold`] / [`reduce_parted_having`]
+/// Surviving candidate row produced by [`OwnerFold`] / [`reduce_parted_having_into`]
 /// for [`CountWalk`] finalization and output batch emission.
 #[derive(Clone)]
 struct CountWalkCandidateRow {
@@ -1008,7 +1008,7 @@ fn finish_countwalk_partition_rows(
 }
 
 /// Folds one [`CountWalk`] radix partition through [`OwnerFold`] and applies
-/// [`reduce_parted_having`] when `append_part_key == true`.
+/// [`reduce_parted_having_into`] when `append_part_key == true`.
 fn fold_countwalk_partition(
     (worker_idx, part_idx, est): (usize, usize, usize),
     combined: &CombinedBlockStores<'_>,
@@ -1360,7 +1360,7 @@ fn prepare_countwalk_scan(
 }
 
 /// Executes [`CountWalk`] + `T1` + [`BlockStore`] + [`OwnerFold`] + optional
-/// [`reduce_parted_having`] end-to-end for eligible derived/length-agg queries.
+/// [`reduce_parted_having_into`] end-to-end for eligible derived/length-agg queries.
 ///
 /// # Errors
 ///
@@ -2136,7 +2136,8 @@ mod fl_cw_tests {
             "push_null",
         )
         .expect("push_null");
-        let out = reduce_and_emit_engine_top_k_reserved(rows, &shared, tk, &pool).expect("emit");
+        let out = reduce_and_emit_engine_top_k_with_offset_reserved(rows, &shared, tk, 0, &pool)
+            .expect("emit");
         let batches = out.into_batches();
         let rb = &batches[0];
         assert_eq!(rb.num_rows(), 4);
@@ -2414,7 +2415,7 @@ mod fl_cw_tests {
             scan_counts: WorkerScanCounts::default(), segments_scanned: 0, input_rows: 0, null_rows: 0, claim_seq: 0, claim_rows: 0,
             multi_u32_scratch: vec![[0_u32; 1_024]], multi_mask_scratch: vec![[false; 1_024]], direct_writes: (0, 0, 0),
         };
-        assert!(w.t1.is_bypass_4w_eligible());
+        assert!(w.t1.is_bypass());
         let codes: Vec<u32> = (0..8_192_u32).collect();
         let ca = PrimitiveArray::from_iter(codes).into_array();
         assert!(w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid]).expect("consume"));

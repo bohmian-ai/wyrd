@@ -3,17 +3,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
+use datafusion::execution::memory_pool::MemoryPool;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::DType;
-use vortex::session::VortexSession;
 
 use crate::engine::FoldDesc;
 use crate::engine::block_store::BlockStore;
@@ -22,19 +22,23 @@ use crate::engine::distinct::{
     emit_distinct_pairs_prechecked, validate_distinct_emit_layout,
 };
 use crate::engine::resident::{T1StorageGuard, WorkerPartitions};
-use crate::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1PhasePlan, T1Plan, T1State, T1Writer};
-use crate::engine::t1_batch::UNLIFTED;
+use crate::engine::t1::{
+    T1, T1_PHASE_MIN_BYTES, T1CancelRegistration, T1PhasePlan, T1Plan, T1State, T1Writer,
+};
 use crate::fused::memory::FusedReservation;
 use crate::resources::memory::{RegionDepot, TrackedReservation};
 use crate::storage::dictionary::key::FingerprintKeys;
-use crate::vortex_engine::vector::peel_chunked_and_slice;
 use crate::vortex_scan::prepared_lanes::dict::{
     PreparedDictLane, open_prepared_dict_lane_and_part,
 };
 use crate::vortex_scan::prepared_lanes::{
     PreparedLaneStorage, PreparedPrimitiveAny, TILE_ROWS, df_vortex_err,
 };
+use crate::vortex_scan::vector::peel_chunked_and_slice;
 
+#[cfg(test)]
+use self::grouped_int::PairEmitCounters;
+use self::grouped_int::{CarryAdmission, RunState};
 use super::extract::{
     ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, TileColView,
     TileViews, extract_resolved_distinct_arg, extract_resolved_group_value,
@@ -61,6 +65,7 @@ pub(crate) struct WorkerIngestResult {
     pub(crate) partitions: WorkerPartitions,
     /// Bytes `partitions` retains: the spilled store's reservation plus the
     /// resident `T1` storage while it holds records.
+    #[cfg(test)]
     pub(crate) partition_bytes: usize,
     /// Resident fingerprint runs pinned in place of complete dictionary
     /// domains' entries, folded by the plain distinct owner.
@@ -81,10 +86,15 @@ pub(crate) struct WorkerIngestResult {
     /// Total qualifying rows fed through `emit_distinct_pairs`.
     pub(crate) qualifying_rows: usize,
     /// Duplicate pairs absorbed locally by `T1`.
+    #[cfg(test)]
     pub(crate) local_duplicate_hits: usize,
-    /// Pairs emitted by `emit_distinct_pairs`.
+    /// Pairs emitted by `emit_distinct_pairs` (physical records retained/spilled).
     pub(crate) emitted_pairs: usize,
+    /// Physical records pushed into `T1` after pre-`T1` duplicate collapse.
+    #[cfg(test)]
+    pub(crate) pushed_pairs: usize,
     /// Rider contributions (1 per qualifying row * non-rep riders).
+    #[cfg(test)]
     pub(crate) rider_contributions: usize,
     /// Prepared 1,024-row tiles decoded.
     pub(crate) prepared_tiles_consumed: usize,
@@ -109,9 +119,9 @@ pub(crate) struct WorkerIngestResult {
     /// Identities appended straight into `T1`'s pool without a table probe.
     #[cfg(test)]
     pub(crate) direct_appends: usize,
-    /// Fixed-batch pushes: `[grouped_int, rider_runs, dict_group_pairs]`.
+    /// Observed grouped-pair direct and physical push counters.
     #[cfg(test)]
-    pub(crate) fixed_batch_pushes: [usize; 3],
+    pub(crate) pair_emit: PairEmitCounters,
 }
 
 impl WorkerIngestResult {
@@ -268,10 +278,15 @@ struct TileIngestSink<'a> {
     scratch_wide_views: &'a mut Vec<TileColView<'static>>,
     carried_pair: &'a mut [u64; 16],
     carried_key: &'a mut Option<(u64, u64, u64)>,
+    carried_state: &'a mut RunState,
+    const_col_mask: u64,
+    carry_admission: CarryAdmission,
+    identity_domains: bool,
     typed_pair_run: &'a mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
     pub(super) input_rows: &'a mut usize,
     pub(super) qualifying_rows: &'a mut usize,
     pub(super) emitted_pairs: &'a mut usize,
+    pub(super) collapsed_duplicates: &'a mut usize,
     pub(super) rider_contributions: &'a mut usize,
     pub(super) full_string_fallback_rows: &'a mut usize,
     tile_work: &'a mut Option<DistinctTileWork>,
@@ -286,7 +301,43 @@ struct TileIngestSink<'a> {
     #[cfg(any(test, feature = "test-support"))]
     dict_int_pushes: &'a mut usize,
     #[cfg(test)]
-    pub(super) fixed_batch_pushes: &'a mut [usize; 3],
+    pub(super) pair_emit: &'a mut PairEmitCounters,
+}
+
+/// Closes any open carried pair on worker `$w` through the shared
+/// [`grouped_int::close_carry_record`] owner with cancellation polling.
+macro_rules! close_worker_carry {
+    ($w:ident, $t1:expr) => {
+        grouped_int::close_carry_record(
+            &$w.carried_pair,
+            $w.layout.fold.record.words(),
+            &mut $w.carried_key,
+            &mut $w.carried_state,
+            |rec| {
+                $t1.writer(Some($w.cancel_reg.flag()))
+                    .push(rec, &mut $w.block_store)?;
+                #[cfg(test)]
+                {
+                    $w.pair_emit.physical_t1_pushes += 1;
+                }
+                Ok(())
+            },
+        )
+    };
+}
+
+/// Accumulates `T1::fixed_push_calls()` into `pair_emit.physical_t1_pushes`,
+/// then suspends `$t1` on worker `$w`.
+macro_rules! suspend_worker_t1 {
+    ($w:ident, $t1:expr) => {{
+        #[cfg(test)]
+        {
+            $w.pair_emit.physical_t1_pushes += $t1.fixed_push_calls();
+            $w.pair_emit.appender_opens += $t1.appender_opens();
+            $w.pair_emit.appender_records += $t1.appender_records();
+        }
+        $t1.suspend()
+    }};
 }
 
 /// Builds a [`TileIngestSink`] over disjoint field borrows of the worker `$w`.
@@ -312,10 +363,15 @@ macro_rules! tile_ingest_sink {
             scratch_wide_views: &mut $w.scratch_wide_views,
             carried_pair: &mut $w.carried_pair,
             carried_key: &mut $w.carried_key,
+            carried_state: &mut $w.carried_state,
+            const_col_mask: 0,
+            carry_admission: CarryAdmission::default(),
+            identity_domains: $w.identity_domains,
             typed_pair_run: &mut $w.typed_pair_run,
             input_rows: &mut $w.input_rows,
             qualifying_rows: &mut $w.qualifying_rows,
             emitted_pairs: &mut $w.emitted_pairs,
+            collapsed_duplicates: &mut $w.collapsed_duplicates,
             rider_contributions: &mut $w.rider_contributions,
             full_string_fallback_rows: &mut $w.full_string_fallback_rows,
             tile_work: &mut $w.tile_work,
@@ -330,7 +386,7 @@ macro_rules! tile_ingest_sink {
             #[cfg(any(test, feature = "test-support"))]
             dict_int_pushes: &mut $w.dict_int_pushes,
             #[cfg(test)]
-            fixed_batch_pushes: &mut $w.fixed_batch_pushes,
+            pair_emit: &mut $w.pair_emit,
         }
     };
 }
@@ -384,10 +440,7 @@ pub(crate) fn plan_t1_budget(
     pool: &Arc<dyn MemoryPool>,
 ) -> DataFusionResult<T1PhasePlan> {
     let workers = worker_count.max(1);
-    let per_worker_grant = match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / workers,
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    };
+    let per_worker_grant = T1Plan::per_worker_grant(pool, workers);
     let mut phase_plan = T1Plan::plan_phase(
         &layout.fold.record,
         est_rows,
@@ -406,6 +459,7 @@ pub(crate) struct EngineIngestWorker {
     worker_idx: usize,
     pool: Arc<dyn MemoryPool>,
     cancel: CancellationToken,
+    cancel_reg: T1CancelRegistration,
     needed_cols: Vec<usize>,
     group_v_pos: Vec<usize>,
     rider_v_pos: Vec<Option<usize>>,
@@ -441,12 +495,14 @@ pub(crate) struct EngineIngestWorker {
     _scratch_res: FusedReservation,
     carried_pair: [u64; 16],
     carried_key: Option<(u64, u64, u64)>,
+    carried_state: RunState,
     /// Last pair a typed pair tile pushed, retained across compatible tiles
     /// so a run crossing a tile boundary is not pushed twice.
     typed_pair_run: Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
     input_rows: usize,
     qualifying_rows: usize,
     emitted_pairs: usize,
+    collapsed_duplicates: usize,
     rider_contributions: usize,
     pub(crate) prepared_tiles_consumed: usize,
     pub(crate) hashes_computed: usize,
@@ -475,9 +531,8 @@ pub(crate) struct EngineIngestWorker {
     /// Identities appended straight into `T1`'s pool without a table probe.
     #[cfg(test)]
     direct_appends: usize,
-    /// Fixed-batch pushes: `[grouped_int, rider_runs, dict_group_pairs]`.
     #[cfg(test)]
-    fixed_batch_pushes: [usize; 3],
+    pair_emit: PairEmitCounters,
 }
 
 impl EngineIngestWorker {
@@ -602,26 +657,21 @@ impl EngineIngestWorker {
             pool,
         )?;
 
-        let needed_cols = collect_needed_cols(&layout);
+        let res = |n| FusedReservation::new(format!("{n}[{worker_idx}]"), pool);
+        let needed_cols = grouped_int::collect_needed_cols(&layout);
         let col_storages = (0..needed_cols.len())
-            .map(|_| {
-                PreparedLaneStorage::new(Some(FusedReservation::new(
-                    format!("DistinctPreparedLane[{worker_idx}]"),
-                    pool,
-                )))
-            })
+            .map(|_| PreparedLaneStorage::new(Some(res("DistinctPreparedLane"))))
             .collect::<Vec<_>>();
 
         let worker_u32 = u32::try_from(worker_idx)
             .map_err(|_| DataFusionError::Execution("worker index exceeds u32".to_owned()))?;
-        let col_pos = resolve_col_positions(&layout, &needed_cols)?;
+        let col_pos = grouped_int::resolve_col_positions(&layout, &needed_cols)?;
         let (scratch_res, mut scratch) =
             WorkerScratch::admit(&layout, needed_cols.len(), worker_idx, pool)?;
         let identity_domains = entry_runs::admits(&layout, pbits)
             && global_text_pair_template(&layout.fold, &mut scratch.pair)
                 == Some(([0, 0, 1, 0], 3));
 
-        let res = |n| FusedReservation::new(format!("{n}[{worker_idx}]"), pool);
         Ok(Self {
             scratch_pair: scratch.pair,
             scratch_group: scratch.group,
@@ -634,10 +684,12 @@ impl EngineIngestWorker {
             _scratch_res: scratch_res,
             carried_pair: [0_u64; 16],
             carried_key: None,
+            carried_state: RunState::Closed,
             typed_pair_run: None,
             layout,
             worker_idx,
             pool: Arc::clone(pool),
+            cancel_reg: T1CancelRegistration::new(cancel.clone()),
             cancel,
             needed_cols,
             group_v_pos: col_pos.groups,
@@ -659,6 +711,7 @@ impl EngineIngestWorker {
             input_rows: 0,
             qualifying_rows: 0,
             emitted_pairs: 0,
+            collapsed_duplicates: 0,
             rider_contributions: 0,
             prepared_tiles_consumed: 0,
             hashes_computed: 0,
@@ -684,7 +737,7 @@ impl EngineIngestWorker {
             #[cfg(test)]
             direct_appends: 0,
             #[cfg(test)]
-            fixed_batch_pushes: [0; 3],
+            pair_emit: PairEmitCounters::default(),
         })
     }
 
@@ -726,12 +779,11 @@ impl EngineIngestWorker {
     /// Never panics.
     pub(crate) async fn ingest_full_dict_domain_values(
         &mut self,
-        values: impl Into<super::FullDictValues>,
+        values: &super::FullDictValues,
         row_count: usize,
         is_front_coded: bool,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
-        let values = values.into();
         let values_arr = &values.array;
         let entry = if is_front_coded && self.layout.fp_keys == FingerprintKeys::process() {
             match crate::vortex_scan::try_resolve_front_coded_fingerprints(values_arr, ctx)? {
@@ -791,6 +843,29 @@ impl EngineIngestWorker {
         )
     }
 
+    /// Pins `dictionary`'s already-resident [`FingerprintRuns`] directly when
+    /// this worker runs in identity-domain mode with process fingerprint keys,
+    /// returning `Ok(true)` so the caller skips reading the dictionary values
+    /// segment completely.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if pinning the resident runs is refused.
+    pub(crate) fn try_pin_resident_domain_runs(
+        &mut self,
+        dictionary: &crate::vortex_scan::FullDomainDictionary,
+        row_count: usize,
+    ) -> DataFusionResult<bool> {
+        if !self.identity_domains || self.layout.fp_keys != FingerprintKeys::process() {
+            return Ok(false);
+        }
+        let Some(runs) = dictionary.resident_runs() else {
+            return Ok(false);
+        };
+        self.pin_domain_runs(runs, row_count)?;
+        Ok(true)
+    }
+
     /// Consumes a full-domain slice of `row_count` rows as its dictionary's
     /// resident `runs`, pinning them for the owner phase instead of touching
     /// `T1` or the entries.
@@ -843,19 +918,13 @@ impl EngineIngestWorker {
             return Err(DataFusionError::Internal("missing T1State".to_owned()));
         };
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
-        if self.carried_key.take().is_some() {
-            let pair_rw = self.layout.fold.record.words();
-            t1.push_cancellable(
-                &self.carried_pair[..pair_rw],
-                &mut self.block_store,
-                Some(&self.cancel),
-            )?;
-        }
+        close_worker_carry!(self, t1)?;
         let template = global_text_pair_template(&self.layout.fold, &mut self.scratch_pair);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
-            let mut t1 = t1.writer(Some(&self.cancel));
+            let cancel_flag = self.cancel_reg.flag();
             let bs = &mut self.block_store;
             if self.identity_domains {
+                let mut t1 = t1.identity_writer(Some(cancel_flag))?;
                 let pushed = domain
                     .for_each_valid(&self.cancel, is_valid, |fp| t1.append_identity(fp, bs))?;
                 self.qualifying_rows += pushed;
@@ -866,6 +935,7 @@ impl EngineIngestWorker {
                 }
                 return Ok(());
             }
+            let mut t1 = t1.writer(Some(cancel_flag));
             if let Some(([_, _, w2, w3], words)) = template {
                 let pushed = if words == 3 {
                     domain.for_each_valid(&self.cancel, is_valid, |[lo, hi]| {
@@ -904,7 +974,7 @@ impl EngineIngestWorker {
             self.qualifying_rows += qualifying?;
             Ok(())
         });
-        self.t1_state = Some(t1.suspend());
+        self.t1_state = Some(suspend_worker_t1!(self, t1));
         res
     }
 
@@ -917,7 +987,6 @@ impl EngineIngestWorker {
     pub(crate) fn consume_vortex_chunk(
         &mut self,
         chunk: VortexArrayRef,
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
         if chunk.is_empty() {
@@ -932,7 +1001,7 @@ impl EngineIngestWorker {
             if self.cancel.is_cancelled() {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            self.consume_leaf_span(leaf, base_off, base_len, session, ctx)?;
+            self.consume_leaf_span(leaf, base_off, base_len, ctx)?;
         }
         Ok(())
     }
@@ -957,11 +1026,17 @@ impl EngineIngestWorker {
         let ancestor_valid = [true; TILE_ROWS];
         let mut cols: Vec<TileColView<'_>> = Vec::with_capacity(self.needed_cols.len());
         let mut sink = tile_ingest_sink!(self);
+        let need_partial_rep =
+            sink.layout.spec.output_mode.is_partial() && sink.layout.has_bytes_distinct;
+        sink.const_col_mask = grouped_int::arrow_const_col_mask(batch, &self.needed_cols);
+        sink.carry_admission =
+            CarryAdmission::evaluate(sink.layout, sink.identity_domains, need_partial_rep);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
-            let mut t1 = t1.writer(Some(&self.cancel));
+            let cancel_flag = self.cancel_reg.flag();
+            let mut t1 = t1.writer(Some(cancel_flag));
             let mut row_off = 0_usize;
             while row_off < num_rows {
-                if self.cancel.is_cancelled() {
+                if cancel_flag.load(AtomicOrdering::Acquire) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
                 let tile_len = (num_rows - row_off).min(TILE_ROWS);
@@ -976,9 +1051,9 @@ impl EngineIngestWorker {
                 ingest_and_record_tile(&mut sink, TileViews::Slice(&cols), tile_len, &mut t1, 0)?;
                 row_off += tile_len;
             }
-            Ok(())
+            flush_carried_pair(&mut sink, &mut t1)
         });
-        self.t1_state = Some(t1.suspend());
+        self.t1_state = Some(suspend_worker_t1!(self, t1));
         if res.is_ok() && has_non_dict_key_col {
             self.hashes_computed += num_rows;
         }
@@ -997,7 +1072,6 @@ impl EngineIngestWorker {
         leaf: VortexArrayRef,
         base_off: usize,
         base_len: usize,
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
         let leaf_sliced = if base_off == 0 && base_len == leaf.len() {
@@ -1013,12 +1087,13 @@ impl EngineIngestWorker {
             .as_ref()
             .validity()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let sub_spans = collect_leaf_sub_spans(&struct_arr, &self.needed_cols, base_len);
+        let sub_spans =
+            grouped_int::collect_leaf_sub_spans(&struct_arr, &self.needed_cols, base_len);
         for (sub_off, sub_len) in sub_spans {
             let sub_ancestor_val = if sub_off == 0 && sub_len == base_len {
                 parent_val.clone()
             } else {
-                crate::vortex_engine::vector::slice_validity(&parent_val, sub_off, sub_len)?
+                crate::vortex_scan::vector::slice_validity(&parent_val, sub_off, sub_len)?
             };
             let ancestors =
                 if matches!(sub_ancestor_val, Validity::NonNullable | Validity::AllValid) {
@@ -1036,20 +1111,46 @@ impl EngineIngestWorker {
                 )
             };
 
-            let mut prepared_cols = Vec::with_capacity(self.needed_cols.len());
-            for idx in 0..self.needed_cols.len() {
-                let col_idx = self.needed_cols[idx];
-                let peeled_field =
-                    peel_single_field_span(struct_arr.unmasked_field(col_idx), sub_off, sub_len)?;
-                let col =
-                    self.prepare_span_col(col_idx, &peeled_field, &ancestors, session, ctx)?;
-                prepared_cols.push(col);
-            }
-            self.ingest_prepared_sub_span(&prepared_cols, sub_len, ancestor_mask.as_ref())?;
+            let (prepared_cols, const_col_mask) =
+                self.prepare_sub_span_cols(&struct_arr, sub_off, sub_len, &ancestors, ctx)?;
+            self.ingest_prepared_sub_span(
+                &prepared_cols,
+                sub_len,
+                ancestor_mask.as_ref(),
+                const_col_mask,
+            )?;
             drop(prepared_cols);
             self.span_fallback_res.sync_exact(0)?;
         }
         Ok(())
+    }
+
+    /// Prepares all needed columns of `struct_arr` over `sub_off..sub_off+sub_len`
+    /// and returns their exact O(1) constant-column bitmask.
+    ///
+    /// # Errors
+    ///
+    /// Propagates field-peeling and column-preparation errors.
+    fn prepare_sub_span_cols(
+        &mut self,
+        struct_arr: &vortex::array::arrays::StructArray,
+        sub_off: usize,
+        sub_len: usize,
+        ancestors: &[Validity],
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<(Vec<SpanCol>, u64)> {
+        let mut prepared_cols = Vec::with_capacity(self.needed_cols.len());
+        let mut const_col_mask = 0_u64;
+        for idx in 0..self.needed_cols.len() {
+            let col_idx = self.needed_cols[idx];
+            let peeled_field =
+                peel_single_field_span(struct_arr.unmasked_field(col_idx), sub_off, sub_len)?;
+            if idx < 64 && grouped_int::span_col_is_constant(&peeled_field, ancestors) {
+                const_col_mask |= 1_u64 << idx;
+            }
+            prepared_cols.push(self.prepare_span_col(col_idx, &peeled_field, ancestors, ctx)?);
+        }
+        Ok((prepared_cols, const_col_mask))
     }
 
     /// Prepares one column of a leaf span onto `PreparedPrimitiveAny`,
@@ -1066,7 +1167,6 @@ impl EngineIngestWorker {
         col_idx: usize,
         field_arr: &VortexArrayRef,
         ancestors: &[Validity],
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<SpanCol> {
         let is_bytes_group_key =
@@ -1083,13 +1183,13 @@ impl EngineIngestWorker {
 
         if needs_bytes
             && let Some(dict_col) =
-                self.try_open_dict_col(field_arr, ancestors, is_bytes_group_key, session, ctx)?
+                self.try_open_dict_col(field_arr, ancestors, is_bytes_group_key, ctx)?
         {
             return Ok(dict_col);
         }
 
-        let unwrapped = crate::vortex_engine::vector::unwrap_prim_extension(
-            crate::vortex_engine::vector::unwrap_shared(field_arr.clone()),
+        let unwrapped = crate::vortex_scan::vector::unwrap_prim_extension(
+            crate::vortex_scan::vector::unwrap_shared(field_arr.clone()),
         );
         if let DType::Primitive(ptype, _) = unwrapped.dtype() {
             if let Some(prim) = PreparedPrimitiveAny::try_open(unwrapped.clone(), ancestors, ctx)
@@ -1147,7 +1247,6 @@ impl EngineIngestWorker {
         field_arr: &VortexArrayRef,
         ancestors: &[Validity],
         is_group_key: bool,
-        session: &VortexSession,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<Option<SpanCol>> {
         let Some((lane, text_part, is_front_coded)) = open_prepared_dict_lane_and_part(
@@ -1156,7 +1255,6 @@ impl EngineIngestWorker {
             self.layout.fp_keys,
             &self.pool,
             &self.cancel,
-            session,
             ctx,
         )?
         else {
@@ -1291,6 +1389,7 @@ impl EngineIngestWorker {
         prepared_cols: &[SpanCol],
         sub_len: usize,
         ancestor_mask: Option<&vortex::mask::Mask>,
+        const_col_mask: u64,
     ) -> DataFusionResult<()> {
         let need_partial_rep =
             self.layout.spec.output_mode.is_partial() && self.layout.has_bytes_distinct;
@@ -1317,11 +1416,15 @@ impl EngineIngestWorker {
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         let mut ancestor_tile_valid = [true; TILE_ROWS];
         let mut sink = tile_ingest_sink!(self);
+        sink.const_col_mask = const_col_mask;
+        sink.carry_admission =
+            CarryAdmission::evaluate(sink.layout, sink.identity_domains, need_partial_rep);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
-            let mut t1 = t1.writer(Some(&self.cancel));
+            let cancel_flag = self.cancel_reg.flag();
+            let mut t1 = t1.writer(Some(cancel_flag));
             let mut tile_off = 0_usize;
             while tile_off < sub_len {
-                if self.cancel.is_cancelled() {
+                if cancel_flag.load(AtomicOrdering::Acquire) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
                 let tile_end = (tile_off + TILE_ROWS).min(sub_len);
@@ -1355,9 +1458,9 @@ impl EngineIngestWorker {
                 }
                 tile_off = tile_end;
             }
-            Ok(())
+            flush_carried_pair(&mut sink, &mut t1)
         });
-        self.t1_state = Some(t1.suspend());
+        self.t1_state = Some(suspend_worker_t1!(self, t1));
         if res.is_ok() && has_non_dict_key_col {
             self.hashes_computed += sub_len;
         }
@@ -1390,15 +1493,9 @@ impl EngineIngestWorker {
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1State on finish".to_owned()))?;
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
-        if self.carried_key.take().is_some() {
-            let pair_rw = self.layout.fold.record.words();
-            t1.push_cancellable(
-                &self.carried_pair[..pair_rw],
-                &mut self.block_store,
-                Some(&self.cancel),
-            )?;
-        }
-        let state = t1.suspend();
+        close_worker_carry!(self, t1)?;
+        let state = suspend_worker_t1!(self, t1);
+        #[cfg(test)]
         let spilled_bytes = self.block_store.reserved_bytes();
         let spilled = self.block_store.total_records();
         let storage = T1StorageGuard {
@@ -1406,6 +1503,7 @@ impl EngineIngestWorker {
             res: self.t1_res,
             region: Arc::clone(&self.t1_storage.1),
         };
+        #[cfg(test)]
         let resident_bytes = storage.buf.capacity() * size_of::<u64>();
         let partitions = WorkerPartitions::retain(
             self.block_store,
@@ -1416,7 +1514,12 @@ impl EngineIngestWorker {
         )?;
         let resident = usize::try_from(partitions.resident_records()).unwrap_or(usize::MAX);
         let emitted_pairs = spilled.saturating_add(resident);
-        let local_duplicate_hits = self.emitted_pairs.saturating_sub(emitted_pairs);
+        #[cfg(test)]
+        let local_duplicate_hits = self
+            .emitted_pairs
+            .saturating_add(self.collapsed_duplicates)
+            .saturating_sub(emitted_pairs);
+        #[cfg(test)]
         let partition_bytes = spilled_bytes + if resident > 0 { resident_bytes } else { 0 };
         if let Some(work) = self.tile_work.take() {
             work.emit(self.worker_idx);
@@ -1425,6 +1528,7 @@ impl EngineIngestWorker {
         Ok(WorkerIngestResult {
             worker_idx: self.worker_idx,
             partitions,
+            #[cfg(test)]
             partition_bytes,
             entry_runs: self.entry_runs,
             group_riders: self.group_riders,
@@ -1434,8 +1538,12 @@ impl EngineIngestWorker {
             partial_arg_reps: self.partial_arg_reps,
             input_rows: self.input_rows,
             qualifying_rows: self.qualifying_rows,
+            #[cfg(test)]
             local_duplicate_hits,
             emitted_pairs,
+            #[cfg(test)]
+            pushed_pairs: self.emitted_pairs,
+            #[cfg(test)]
             rider_contributions: self.rider_contributions,
             prepared_tiles_consumed: self.prepared_tiles_consumed,
             hashes_computed: self.hashes_computed,
@@ -1452,7 +1560,7 @@ impl EngineIngestWorker {
             #[cfg(test)]
             direct_appends: self.direct_appends,
             #[cfg(test)]
-            fixed_batch_pushes: self.fixed_batch_pushes,
+            pair_emit: self.pair_emit,
         })
     }
 }
@@ -1623,6 +1731,8 @@ fn recycle_vec<T, U>(mut buf: Vec<T>) -> Vec<U> {
 /// collapsing adjacent duplicates into [`T1Writer::push_args3`] batches; a
 /// `None` row is SQL `NULL` and emits `[0, 1, 1]` once.
 ///
+/// Returns the exact number of physical records emitted into `t1`.
+///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] if `t1` insertion fails.
@@ -1631,32 +1741,34 @@ fn push_collapsed_args(
     value_at: impl Fn(usize) -> Option<u64>,
     t1: &mut T1Writer<'_, '_>,
     bs: &mut BlockStore,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
     let mut buf = [0_u64; TILE_ROWS];
-    let (mut n, mut prev, mut null_emitted) = (0, None, false);
+    let (mut n, mut emitted, mut prev, mut null_emitted) = (0, 0_usize, None, false);
     for row in 0..tile_len {
         match value_at(row) {
             Some(v) if prev != Some(v) => {
                 if n == buf.len() {
                     t1.push_args3(&buf, bs)?;
+                    emitted += n;
                     n = 0;
                 }
                 (prev, buf[n], n) = (Some(v), v, n + 1);
             }
             None if !null_emitted => {
                 t1.push(&[0, 1, 1], bs)?;
+                emitted += 1;
                 null_emitted = true;
             }
             _ => {}
         }
     }
-    t1.push_args3(&buf[..n], bs)
+    t1.push_args3(&buf[..n], bs)?;
+    Ok(emitted + n)
 }
 
 /// Pushes an all-valid numeric slice of global integer distinct values into `t1`
-/// with typed adjacent duplicate collapse; signed `PrimU64` words above
-/// `i64::MAX` are SQL `NULL`. Returns `Ok(false)` for float or out-of-domain
-/// slices so the caller falls back to general ingestion.
+/// with adjacent duplicate collapse, returning `Ok(Some(emitted))` or `Ok(None)`
+/// to fall back. Signed `PrimU64` values above `i64::MAX` are SQL `NULL`.
 ///
 /// # Errors
 ///
@@ -1667,9 +1779,9 @@ fn push_global_int_all_valid(
     signed: bool,
     t1: &mut T1Writer<'_, '_>,
     bs: &mut BlockStore,
-) -> DataFusionResult<bool> {
+) -> DataFusionResult<Option<usize>> {
     let s = i64::cast_unsigned;
-    match values {
+    let emitted = match values {
         ResolvedNumSlice::I8(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
         ResolvedNumSlice::I16(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
         ResolvedNumSlice::I32(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
@@ -1685,14 +1797,15 @@ fn push_global_int_all_valid(
             push_collapsed_args(tile_len, |r| Some(v[r]), t1, bs)
         }
         ResolvedNumSlice::ArrowU64(_) | ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => {
-            return Ok(false);
+            return Ok(None);
         }
     }?;
-    Ok(true)
+    Ok(Some(emitted))
 }
 
-/// Pushes a partially-valid numeric slice of global integer distinct values into
-/// `t1` with adjacent duplicate collapse and at-most-once null emission.
+/// Pushes a partially-valid numeric slice of global integer distinct values
+/// with adjacent duplicate collapse and at-most-once null emission, returning
+/// `Ok(Some(emitted))` or `Ok(None)` to fall back.
 ///
 /// # Errors
 ///
@@ -1704,10 +1817,10 @@ fn push_global_int_masked(
     signed: bool,
     t1: &mut T1Writer<'_, '_>,
     block_store: &mut BlockStore,
-) -> DataFusionResult<bool> {
+) -> DataFusionResult<Option<usize>> {
     let signed_prim_u64 = match values {
-        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => return Ok(false),
-        ResolvedNumSlice::ArrowU64(_) if signed => return Ok(false),
+        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => return Ok(None),
+        ResolvedNumSlice::ArrowU64(_) if signed => return Ok(None),
         ResolvedNumSlice::PrimU64(_) if signed => true,
         _ => false,
     };
@@ -1715,8 +1828,8 @@ fn push_global_int_masked(
         let u = read_int_slice_word(values, row);
         (validity.is_valid(row) && !(signed_prim_u64 && i64::try_from(u).is_err())).then_some(u)
     };
-    push_collapsed_args(tile_len, value_at, t1, block_store)?;
-    Ok(true)
+    let emitted = push_collapsed_args(tile_len, value_at, t1, block_store)?;
+    Ok(Some(emitted))
 }
 
 /// Direct fixed-width tile loop for global single integer `COUNT(DISTINCT)` (no
@@ -1763,24 +1876,28 @@ fn try_ingest_global_int_distinct_tile(
     if signed && matches!(values, ResolvedNumSlice::ArrowU64(_)) {
         return Ok(false);
     }
-    let handled = match validity {
+    let emitted = match validity {
         ResolvedValidity::AllValid => {
             push_global_int_all_valid(values, tile_len, signed, t1, sink.block_store)?
         }
         ResolvedValidity::AllNull => {
             if tile_len > 0 {
                 t1.push(&[0, 1, 1], sink.block_store)?;
+                Some(1)
+            } else {
+                Some(0)
             }
-            true
         }
         other => push_global_int_masked(values, other, tile_len, signed, t1, sink.block_store)?,
     };
-    if handled {
+    if let Some(emitted_records) = emitted {
         *sink.input_rows += tile_len;
         *sink.qualifying_rows += tile_len;
-        *sink.emitted_pairs += tile_len;
+        *sink.emitted_pairs += emitted_records;
+        *sink.collapsed_duplicates += tile_len.saturating_sub(emitted_records);
+        return Ok(true);
     }
-    Ok(handled)
+    Ok(false)
 }
 
 /// Returns `true` when every grouping and distinct column in `resolved` matches
@@ -1926,16 +2043,17 @@ fn extract_tile_row_to_carried(
 /// Folds riders for `row` directly into `carried[..pair_rw]` in place without
 /// constructing or copying intermediate pair records.
 fn fold_adjacent_riders_into_carried(
-    sink: &mut TileIngestSink<'_>,
+    layout: &DistinctEngineLayout,
+    rider_v_pos: &[Option<usize>],
     resolved: &ResolvedTileCols<'_>,
     row: usize,
     all_count_star: bool,
     carried: &mut [u64],
 ) -> DataFusionResult<()> {
-    let pair_desc = &sink.layout.fold.record;
+    let pair_desc = &layout.fold.record;
     let key_w = pair_desc.key_words;
     if all_count_star {
-        for rider in sink.layout.carried_riders() {
+        for rider in layout.carried_riders() {
             carried[key_w + rider.rider_word_off] =
                 carried[key_w + rider.rider_word_off].wrapping_add(1);
         }
@@ -1943,11 +2061,11 @@ fn fold_adjacent_riders_into_carried(
     }
     let v_off = pair_desc.validity.expect("validity when riders > 0");
     let mut rider_null_seen = false;
-    for (r_idx, rider) in sink.layout.carried_riders().iter().enumerate() {
+    for (r_idx, rider) in layout.carried_riders().iter().enumerate() {
         let v_word_idx = v_off + (rider.valid_bit / 64);
         let v_bit_mask = 1_u64 << (rider.valid_bit % 64);
         let d_valid = (carried[v_word_idx] & v_bit_mask) != 0;
-        let col = sink.rider_v_pos[r_idx].map(|v_pos| resolved.get(v_pos));
+        let col = rider_v_pos[r_idx].map(|v_pos| resolved.get(v_pos));
         let dst_off = key_w + rider.rider_word_off;
         let valid = fold_resolved_rider_in_place(
             &rider.kind,
@@ -2029,7 +2147,9 @@ fn extract_tile_row_to_scratch(
     Ok((group_flags, rider_null_seen))
 }
 
-/// Flushes any carried grouped-integer run in `sink` to `t1`.
+/// Flushes any open carried grouped-integer run in `sink` to `t1`, selecting
+/// the fixed-width [`T1Writer::push_fixed`] path for widths `3..=8` and
+/// clearing carry state only after acceptance.
 ///
 /// # Errors
 ///
@@ -2038,11 +2158,7 @@ fn flush_carried_pair(
     sink: &mut TileIngestSink<'_>,
     t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
-    if sink.carried_key.take().is_some() {
-        let pair_rw = sink.layout.fold.record.words();
-        t1.push_lifted::<UNLIFTED>(&sink.carried_pair[..pair_rw], sink.block_store)?;
-    }
-    Ok(())
+    grouped_int::flush_carried_pair_dispatch(sink, t1)
 }
 
 /// Accumulates separated group-local ordinary riders for `0..tile_len` rows.
@@ -2145,7 +2261,8 @@ fn ingest_tile_rows(
             }
             if has_carried {
                 fold_adjacent_riders_into_carried(
-                    sink,
+                    sink.layout,
+                    sink.rider_v_pos,
                     &resolved,
                     row,
                     all_count_star,
@@ -2340,120 +2457,6 @@ impl WorkerScratch {
             wide_views,
         })
     }
-}
-
-/// Precomputed tile view column positions for an [`EngineIngestWorker`].
-struct ResolvedColPositions {
-    groups: Vec<usize>,
-    riders: Vec<Option<usize>>,
-    distincts: Vec<usize>,
-}
-
-/// Precomputes tile view column positions once for an [`EngineIngestWorker`].
-fn resolve_col_positions(
-    layout: &DistinctEngineLayout,
-    needed_cols: &[usize],
-) -> DataFusionResult<ResolvedColPositions> {
-    let groups = layout
-        .group_cols
-        .iter()
-        .map(|g| find_col_pos(needed_cols, g.col_idx()))
-        .collect::<DataFusionResult<Vec<_>>>()?;
-    let riders = layout
-        .effective_riders()
-        .iter()
-        .map(|r| r.col_idx.map(|c| find_col_pos(needed_cols, c)).transpose())
-        .collect::<DataFusionResult<Vec<_>>>()?;
-    let distincts = layout
-        .spec
-        .distincts
-        .iter()
-        .map(|d| find_col_pos(needed_cols, d.col_idx))
-        .collect::<DataFusionResult<Vec<_>>>()?;
-    Ok(ResolvedColPositions {
-        groups,
-        riders,
-        distincts,
-    })
-}
-
-/// Collects deduplicated input column indices needed by `layout`.
-fn collect_needed_cols(layout: &DistinctEngineLayout) -> Vec<usize> {
-    let mut cols = Vec::new();
-    let mut push_uniq = |c| {
-        if !cols.contains(&c) {
-            cols.push(c);
-        }
-    };
-    for g in &layout.group_cols {
-        push_uniq(g.col_idx());
-    }
-    for d in &layout.spec.distincts {
-        push_uniq(d.col_idx);
-    }
-    for r in layout.effective_riders() {
-        if let Some(c) = r.col_idx {
-            push_uniq(c);
-        }
-    }
-    cols
-}
-
-/// Finds the position of `col_idx` inside `needed_cols`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Internal`] if `col_idx` is absent from `needed_cols`.
-#[inline]
-fn find_col_pos(needed_cols: &[usize], col_idx: usize) -> DataFusionResult<usize> {
-    needed_cols
-        .iter()
-        .position(|&c| c == col_idx)
-        .ok_or_else(|| DataFusionError::Internal(format!("missing column {col_idx} in tile")))
-}
-
-/// Splits `0..base_len` along any multi-chunk field boundaries inside
-/// `struct_arr` so every sub-span aligns to single-leaf primitive or dict arrays.
-fn collect_leaf_sub_spans(
-    struct_arr: &vortex::array::arrays::StructArray,
-    needed_cols: &[usize],
-    base_len: usize,
-) -> Vec<(usize, usize)> {
-    let mut bounds = Vec::new();
-    for &col_idx in needed_cols {
-        let mut peeled = Vec::new();
-        peel_chunked_and_slice(
-            struct_arr.unmasked_field(col_idx),
-            0,
-            base_len,
-            0,
-            &mut peeled,
-        );
-        if peeled.len() > 1 {
-            if bounds.is_empty() {
-                bounds.push(0);
-                bounds.push(base_len);
-            }
-            for (_, _, slen, local_start) in peeled {
-                if slen > 0 {
-                    bounds.push(local_start);
-                    bounds.push(local_start.saturating_add(slen).min(base_len));
-                }
-            }
-        }
-    }
-    if bounds.is_empty() {
-        return vec![(0, base_len)];
-    }
-    bounds.sort_unstable();
-    bounds.dedup();
-    bounds
-        .windows(2)
-        .filter_map(|w| {
-            let len = w[1].saturating_sub(w[0]);
-            (len > 0).then_some((w[0], len))
-        })
-        .collect()
 }
 
 /// Extracts the single underlying leaf sliced to `sub_off..sub_off+sub_len`.

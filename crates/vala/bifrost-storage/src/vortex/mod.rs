@@ -3,7 +3,7 @@
 //! Every Bifrost Vortex object is written through [`BifrostVortexWriter`] on a
 //! fork of one process session, and every read opens it on a fork of the same
 //! session. The fork enables the frozen core edition plus Wyrd's owned
-//! `wyrd2026.11.0` layouts; allocation, compression and decoding are
+//! `wyrd2026.12.0` layouts; allocation, compression and decoding are
 //! upstream's, and the callers' existing Oracle pool and Scribe reservations
 //! charge the work as they charge the Parquet path. [`seal`] owns the keyed
 //! metadata that binds each file to its tenant, original Arrow schema and
@@ -16,10 +16,15 @@
 //! admits.
 
 pub mod bloom;
+pub mod census;
 pub mod col_stats;
 mod compress;
 pub mod edition;
 pub mod evidence;
+pub mod hll;
+pub mod ndv;
+#[cfg(test)]
+mod parity_tests;
 pub mod promoted_object;
 pub mod promotion;
 pub mod seal;
@@ -44,6 +49,7 @@ use vortex::array::aggregate_fn::fns::null_count::NullCount;
 use vortex::array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex::array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, EmptyOptions};
 use vortex::arrow::ArrowSessionExt;
+use vortex::buffer::ByteBuffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::dtype::{DType, FieldPath};
 use vortex::editions::{CORE_2026_08_3, EditionId, EditionSessionExt, EnabledEditions};
@@ -69,12 +75,12 @@ use wyrd_types::variant::{is_variant, variant_storage_type};
 use crate::parquet::writer_properties::BLOOM_FPP;
 use crate::tables::fields::PARQUET_FIELD_ID;
 
-use edition::{BloomColumn, WYRD_2026_11_0, WYRD_2026_12_0, wyrd_table_strategy};
+use edition::{BloomColumn, CURRENT_WYRD_EDITION, auto_bloom_leaf, ndv_leaf, wyrd_table_strategy};
 
-use compress::{build_balanced_leaf, build_column_leaf, build_no_dict_leaf, int_dict_scheme_id};
+use compress::{btrblocks_builder, build_balanced_leaf, build_no_dict_leaf, int_dict_scheme_id};
 
-pub use col_stats::{ColumnSketchSummary, KEY_COL_STATS, MergedColumnSketch};
-pub use compress::SharedOnPairParsers;
+pub use col_stats::{ColumnSketchSummary, MergedColumnSketch};
+pub use hll::{Hll10, KEY_COL_STATS_DIR};
 pub use seal::{
     KEY_IDENTITY, KEY_SCHEMA, KEY_TENANT, SealRefusal, StagedMemberFacts, VortexFileIdentityV1,
     VortexSeal,
@@ -98,7 +104,7 @@ pub const VORTEX_DICT_MAX_BYTES: usize = 2 << 20;
 /// Default row block size for streaming Scribe Vortex writes (`8_192` rows),
 /// keeping per-flush memory bounded when many tenant persistence workers flush
 /// concurrently.
-const DEFAULT_ROW_BLOCK_SIZE: usize = 8_192;
+pub const DEFAULT_ROW_BLOCK_SIZE: usize = 8_192;
 
 /// Row block size for large-file bulk loads and Forge compaction (`65_536`
 /// rows), reducing per-chunk BtrBlocks trial sampling overhead on multi-GiB
@@ -133,10 +139,6 @@ const LONG_TEXT_MIN_TOTAL_BYTES: usize = 64 * 1024;
 /// longer text blobs.
 const LONG_TEXT_MIN_VALUE_BYTES: usize = 512;
 
-/// Training byte budget per UTF-8 column for [`SharedOnPairParsers`]
-/// (`256 KiB`).
-pub const SHARED_ONPAIR_TRAINING_BYTES: usize = 256 * 1024;
-
 /// Minimum percentage of valid UTF-8 values at least
 /// [`LONG_TEXT_MIN_VALUE_BYTES`] bytes long that triggers Zstd even if the
 /// chunk's mean length is below [`LONG_TEXT_MIN_VALUE_BYTES`].
@@ -154,13 +156,13 @@ const LONG_TEXT_VALUES_PER_PAGE: usize = 1_024;
 #[serde(rename_all = "snake_case")]
 pub enum VortexCompressionPreset {
     /// Lightweight BtrBlocks everywhere (including dictionary values and zone
-    /// statistics, preserving `OnPair`/`FSST` compressed-domain evaluation),
+    /// statistics, preserving `OnPair` compressed-domain evaluation),
     /// plus selective Zstd level 1 on non-dictionary long non-key UTF-8 chunks
     /// (`>= 64 KiB` total and `>= 512 B` mean or `>= 80%` long values) with
     /// `1024`-value frames.
     #[default]
     Balanced,
-    /// Pure lightweight BtrBlocks (FastLanes/FOR/Dict/FSST/ALP) with zero Zstd.
+    /// Pure lightweight BtrBlocks (FastLanes/FOR/Dict/OnPair/ALP) with zero Zstd.
     Native,
     /// Vortex's `with_compact()` preset (Zstd for strings/binary, Pco for
     /// numerics).
@@ -218,7 +220,7 @@ pub struct VortexWriterOptions<'a> {
     /// stay on lightweight integer encodings.
     pub time_column: Option<&'a str>,
     /// Table sort-key column names; exempted from selective Zstd so sorted and
-    /// filtered string keys stay on FSST/Dict.
+    /// filtered string keys stay on OnPair/Dict.
     pub sort_keys: &'a [String],
     /// Columns carrying Bloom filters; wrapped in the Bloom layout and exempted
     /// from selective Zstd.
@@ -237,19 +239,11 @@ pub struct VortexWriterOptions<'a> {
     /// concurrent Scribe persistence threads parallelize across files without
     /// contending on a shared pool.
     pub parallel_encode: bool,
-    /// Optional per-job shared [`OnPair`](vortex_onpair::OnPair) parser cache
-    /// keyed by UTF-8 column path so every `Dict(OnPair)` chunk, `DictStrategy`
-    /// probe, and compressible fallback chunk across output files in a bulk
-    /// load or compaction job embeds byte-identical OnPair dictionary tables
-    /// and token codes (while still honoring selective `Zstd` on long text and
-    /// avoiding bloat on incompressible payloads). `None` falls back to normal
-    /// per-chunk training.
-    pub shared_onpair_parsers: Option<Arc<SharedOnPairParsers>>,
-    /// When `true` (bulk loads and Forge compaction), writes `WYRD_2026_12_0`
+    /// When `true` (bulk loads and Forge compaction), writes `WYRD_2026_12_1`
     /// two-layer disk-compressed storage: aligned `8,192`-row granules inside
-    /// `65,536`-row segments, sorted `u32` string dictionaries per `1M`-row
-    /// slice (`<= 0.65` NDV/row ratio), and compact `Zstd-3` / `Pco` leaf
-    /// compression. Scribe streaming leaves this `false`.
+    /// `65,536`-row segments, sorted dictionaries per `1M`-row slice (numbers up
+    /// to `0.65` distinct values per row, strings when that saves at least a
+    /// tenth), and compact `Zstd-3` / `Pco` leaf compression. Scribe streaming leaves this `false`.
     pub two_layer_compact: bool,
 }
 
@@ -305,7 +299,7 @@ pub enum VortexFormatError {
 
 /// The process-wide Bifrost session, built once: the default registry plus
 /// Wyrd's owned layouts, enabling only the frozen core edition and
-/// `wyrd2026.11.0` for writing, with [`PartitionSession`] pre-warmed once so
+/// `wyrd2026.12.0` for writing, with [`PartitionSession`] pre-warmed once so
 /// forks never lazily rebuild scan partition rules.
 ///
 /// # Panics
@@ -320,8 +314,7 @@ static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
     session.register(EnabledEditions::default());
     session
         .enable_edition(CORE_EDITION)
-        .and_then(|()| session.enable_edition(WYRD_2026_11_0))
-        .and_then(|()| session.enable_edition(WYRD_2026_12_0))
+        .and_then(|()| session.enable_edition(CURRENT_WYRD_EDITION))
         .expect("a fresh Vortex session enables the frozen core and wyrd editions");
     session.register(PartitionSession::default());
     session
@@ -384,35 +377,6 @@ fn varlen_file_statistics() -> Vec<AggregateFnRef> {
         NullCount.bind(EmptyOptions),
         UncompressedSizeInBytes.bind(EmptyOptions),
     ]
-}
-
-/// Collects the [`FieldPath`] and canonical dotted column key of every `Utf8`
-/// leaf in `dtype`, recursing through nested structs.
-fn utf8_field_paths(dtype: &DType) -> Vec<(FieldPath, String)> {
-    fn walk(dtype: &DType, path: FieldPath, prefix: &str, out: &mut Vec<(FieldPath, String)>) {
-        match dtype {
-            DType::Struct(fields, _) => {
-                for (name, field_dtype) in fields.names().iter().zip(fields.fields()) {
-                    let next_key = if prefix.is_empty() {
-                        name.as_ref().to_owned()
-                    } else {
-                        format!("{prefix}.{}", name.as_ref())
-                    };
-                    walk(
-                        &field_dtype,
-                        path.clone().push(name.clone()),
-                        &next_key,
-                        out,
-                    );
-                }
-            }
-            DType::Utf8(_) => out.push((path, prefix.to_owned())),
-            _ => {}
-        }
-    }
-    let mut paths = Vec::new();
-    walk(dtype, FieldPath::root(), "", &mut paths);
-    paths
 }
 
 /// Collects the [`FieldPath`] of every `Utf8` and `Binary` leaf in `dtype`,
@@ -658,8 +622,14 @@ pub struct BifrostVortexWriter<W> {
     object_identity: String,
     /// Compression preset applied to this file and recorded in its seal.
     compression_preset: VortexCompressionPreset,
-    /// Streaming per-column NDV and heavy-hitter sketches accumulated across batches.
-    col_sketches: col_stats::TableColumnSketches,
+    /// Encoded `WCD2` column statistics directory populated by
+    /// [`DeferredColStatsStrategy`] once the single parallel column encode pass
+    /// completes.
+    col_stats_out: Arc<Mutex<Option<ByteBuffer>>>,
+    /// Enabled by [`Self::finish`] so `DeferredColStatsStrategy` writes
+    /// `KEY_COL_STATS_DIR` into Vortex's `DeferredMetadata` (stays `false` when
+    /// test helpers bypass `finish` to write custom/tampered metadata segments).
+    emit_col_stats: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
@@ -820,30 +790,23 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         let balanced_leaf = (!options.two_layer_compact
             && compression_preset == VortexCompressionPreset::Balanced)
             .then(|| build_balanced_leaf(&session, effective_row_block_size));
-        let shared_onpair_parsers = options.shared_onpair_parsers;
-        let utf8_paths = if shared_onpair_parsers.is_some()
-            && !options.two_layer_compact
-            && compression_preset != VortexCompressionPreset::Compact
-        {
-            utf8_field_paths(&dtype)
-        } else {
-            Vec::new()
-        };
+        let auto_bloom_fields = eligible_auto_bloom_fields(&schema, &dtype, &bloom_names);
+        let ndv_identities = col_stats::sketchable_ndv_identities(&schema);
+        let col_stats_collector: col_stats::SharedColStatsCollector =
+            Arc::new(Mutex::new(HashMap::new()));
         let routing = TableLeafRouting {
             columns,
             bloom_names,
+            auto_bloom_fields,
+            ndv_identities,
+            col_stats_collector: Arc::clone(&col_stats_collector),
             sort_keys,
             time_column,
             no_dict_leaf,
             balanced_leaf,
-            shared_onpair_parsers,
-            utf8_paths,
-            session: session.fork(),
-            row_block_size: effective_row_block_size,
-            compression_preset,
         };
 
-        let strategy = configure_write_strategy(
+        let table_strategy = configure_write_strategy(
             &session,
             effective_row_block_size,
             segment_rows,
@@ -853,16 +816,19 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         .with_table_customizer(move |table| routing.apply(table))
         .build();
         let sink = Arc::new(Mutex::new(sink));
-        let mut write_options = session
-            .write_options()
-            .include_nested_statistics()
-            .with_strategy(strategy);
+        let mut write_options = session.write_options().include_nested_statistics();
+        let (strategy, col_stats_handle) = DeferredColStatsStrategy::wrap(
+            Arc::clone(&schema),
+            col_stats_collector,
+            write_options.deferred_metadata(),
+            table_strategy,
+        );
+        write_options = write_options.with_strategy(strategy);
         let varlen_stats = varlen_file_statistics();
         for path in varlen_field_paths(&dtype) {
             write_options = write_options.with_field_file_statistics(path, varlen_stats.clone());
         }
         let writer = write_options.writer(SharedSink(Arc::clone(&sink)), dtype);
-        let col_sketches = col_stats::TableColumnSketches::new(&schema);
         Ok(Self {
             runtime,
             writer,
@@ -872,7 +838,8 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             storage: None,
             object_identity: object_identity.to_owned(),
             compression_preset,
-            col_sketches,
+            col_stats_out: col_stats_handle.col_stats_out,
+            emit_col_stats: col_stats_handle.emit_col_stats,
         })
     }
 
@@ -914,7 +881,6 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             .arrow()
             .from_arrow_record_batch(storage_batch, &storage)?;
         self.runtime.block_on(self.writer.push(array))?;
-        self.col_sketches.observe_batch(batch);
         Ok(())
     }
 
@@ -948,19 +914,66 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         tenant: DataTenantId,
         staged_member: Option<StagedMemberFacts>,
     ) -> Result<(WriteSummary, VortexSeal, W), VortexFormatError> {
-        let col_stats = self.col_sketches.encode_segment()?;
-        let seal = VortexSeal::new(&self.schema, self.object_identity, tenant, staged_member)
-            .with_compression_preset(self.compression_preset)
-            .with_col_stats(col_stats);
+        let mut seal = VortexSeal::new(
+            &self.schema,
+            self.object_identity,
+            tenant,
+            staged_member,
+            self.compression_preset,
+            ByteBuffer::empty(),
+        );
+        self.emit_col_stats
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Push the 3 static seal segments (`tenant`, `schema`, `identity`);
+        // `DeferredColStatsStrategy` encodes and inserts `KEY_COL_STATS_DIR`
+        // into Vortex's `DeferredMetadata` immediately after all parallel
+        // column streams finish and before footer serialization.
         let summary = self
             .runtime
-            .block_on(self.writer.finish_with_metadata(seal.segments()?))?;
+            .block_on(self.writer.finish_with_metadata(seal.static_segments()?))?;
+        let col_stats_dir = self
+            .col_stats_out
+            .lock()
+            .map_err(|_| {
+                VortexFormatError::Seal("column statistics collector poisoned".to_owned())
+            })?
+            .take()
+            .ok_or_else(|| {
+                VortexFormatError::Seal(
+                    "deferred column statistics directory was not emitted".to_owned(),
+                )
+            })?;
+        seal.set_col_stats(col_stats_dir);
         let sink = Arc::try_unwrap(self.sink)
             .map_err(|_| VortexFormatError::Sink)?
             .into_inner()
             .map_err(|_| VortexFormatError::Sink)?;
         Ok((summary, seal, sink))
     }
+}
+
+/// Collects non-declared top-level columns eligible for automatic cost-based
+/// `wyrd.auto_bloom.v1` emission with their optional Iceberg field IDs.
+fn eligible_auto_bloom_fields(
+    schema: &Schema,
+    dtype: &DType,
+    bloom_names: &HashSet<String>,
+) -> Vec<(String, i32)> {
+    schema
+        .fields()
+        .iter()
+        .filter(|f| !bloom_names.contains(f.name()))
+        .filter_map(|f| {
+            let col_dtype = dtype.as_struct_fields_opt()?.field(f.name())?;
+            bloom::BloomType::for_dtype(&col_dtype)?;
+            let field_id = f
+                .metadata()
+                .get(PARQUET_FIELD_ID)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            Some((f.name().clone(), field_id))
+        })
+        .collect()
 }
 
 /// Resolves each named Bloom column to a [`BloomColumn`] keyed by its
@@ -991,16 +1004,18 @@ fn bloom_columns(schema: &Schema, names: &[String]) -> Result<Vec<BloomColumn>, 
 }
 
 /// Returns a BtrBlocks builder from `session` that never selects
-/// `vortex.int.dict`, applying the two-layer compact recipe (compact schemes,
-/// no Zstd, `10%` minimum numeric shrink) first when `two_layer_compact`.
+/// `vortex.int.dict`, applying the two-layer compact recipe (FastLanes /
+/// RunEnd numeric encodings without inner Pco or inner Zstd, `10%` minimum
+/// numeric shrink, delegating on-disk entropy compression to the outer Zstd
+/// segment wrapper) first when `two_layer_compact`.
 fn no_int_dict_btrblocks(
     session: &VortexSession,
     two_layer_compact: bool,
 ) -> BtrBlocksCompressorBuilder {
-    let mut builder = BtrBlocksCompressorBuilder::from_session(session);
+    let mut builder = btrblocks_builder(session);
     if two_layer_compact {
         builder = builder
-            .with_compact()
+            .only_byte_for_ints()
             .exclude_zstd()
             .with_numeric_min_shrink_pct(Some(10));
     }
@@ -1039,31 +1054,41 @@ fn configure_write_strategy(
                 max_ndv_ratio: Some(0.65),
                 max_rows: Some(1_048_576),
                 sort_values: true,
+                use_indexed_dict: true,
+                use_verbatim_lengths: true,
             })
             .with_btrblocks_builder(no_int_dict_btrblocks(session, true));
     }
     match compression_preset {
         VortexCompressionPreset::Balanced | VortexCompressionPreset::Native => {
-            strategy.with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(session))
+            strategy.with_btrblocks_builder(btrblocks_builder(session))
         }
-        VortexCompressionPreset::Compact => strategy.with_btrblocks_builder(
-            BtrBlocksCompressorBuilder::from_session(session).with_compact(),
-        ),
+        VortexCompressionPreset::Compact => {
+            strategy.with_btrblocks_builder(btrblocks_builder(session).with_compact().exclude_pco())
+        }
     }
 }
 
 /// Per-column leaf routing a [`BifrostVortexWriter`] applies to its table
 /// strategy once, when the write strategy is built.
 ///
-/// Bloom columns get Wyrd Bloom writers; the time column gets the no-dict
-/// leaf; Balanced sort keys keep the table's default leaf; and, with a shared
-/// `OnPair` parser cache, every remaining UTF-8 path gets its own shared-parser
-/// column leaf. A root already routed is never routed again.
+/// Declared Bloom columns get `wyrd.bloom.v2` writers; eligible non-declared
+/// columns get automatic cost-based `wyrd.auto_bloom.v1` writers; the time
+/// column gets the no-dict leaf; Balanced sort keys keep the table's default
+/// leaf.
 struct TableLeafRouting {
-    /// Bloom columns resolved against the logical schema.
+    /// Declared Bloom columns resolved against the logical schema.
     columns: Vec<BloomColumn>,
-    /// Names of the Bloom columns, for exempting them from other routes.
+    /// Names of the declared Bloom columns, for exempting them from other routes.
     bloom_names: HashSet<String>,
+    /// Non-declared equality-safe columns eligible for automatic cost-based Blooms.
+    auto_bloom_fields: Vec<(String, i32)>,
+    /// Verified HLL identities for top-level sketchable columns that emit
+    /// parallel `wyrd.ndv.v1` HLL-10 segments.
+    ndv_identities: HashMap<String, hll::FieldHllIdentity>,
+    /// Shared collector receiving per-column fused reservoir summaries from
+    /// parallel column streams.
+    col_stats_collector: col_stats::SharedColStatsCollector,
     /// Sort keys present in the schema, in declared order.
     sort_keys: Vec<String>,
     /// Time column, when present in the schema.
@@ -1072,134 +1097,198 @@ struct TableLeafRouting {
     no_dict_leaf: Arc<dyn LayoutStrategy>,
     /// Balanced-preset default leaf, when the preset is Balanced.
     balanced_leaf: Option<Arc<dyn LayoutStrategy>>,
-    /// Per-job shared `OnPair` parsers, when the job shares them.
-    shared_onpair_parsers: Option<Arc<SharedOnPairParsers>>,
-    /// UTF-8 field paths and their dotted keys eligible for shared parsers.
-    utf8_paths: Vec<(FieldPath, String)>,
-    /// Session fork the shared-parser column leaves are built on.
-    session: VortexSession,
-    /// Effective row block size for the column leaves.
-    row_block_size: usize,
-    /// Compression preset deciding selective Zstd on shared-parser leaves.
-    compression_preset: VortexCompressionPreset,
 }
 
 impl TableLeafRouting {
     /// Routes every column role onto `table` and returns the routed table.
-    fn apply(mut self, table: TableStrategy) -> TableStrategy {
+    fn apply(self, table: TableStrategy) -> TableStrategy {
         let exempt_leaf = Arc::clone(table.leaf());
-        let (time_blooms, other_blooms): (Vec<BloomColumn>, Vec<BloomColumn>) =
-            std::mem::take(&mut self.columns)
-                .into_iter()
-                .partition(|col| {
-                    self.time_column
-                        .as_deref()
-                        .is_some_and(|time| col.path == FieldPath::from_name(time))
-                });
-        let utf8_path_set: HashSet<&FieldPath> = if self.shared_onpair_parsers.is_some() {
-            self.utf8_paths.iter().map(|(path, _)| path).collect()
-        } else {
-            HashSet::new()
-        };
-        let (shared_utf8_blooms, non_shared_other_blooms): (Vec<BloomColumn>, Vec<BloomColumn>) =
-            other_blooms
-                .into_iter()
-                .partition(|col| utf8_path_set.contains(&col.path));
-
-        let mut table = wyrd_table_strategy(table, &non_shared_other_blooms);
-        let mut registered_roots: HashSet<String> = HashSet::new();
-        for col in &non_shared_other_blooms {
-            if let Some(vortex::dtype::Field::Name(root)) = col.path.parts().first() {
-                registered_roots.insert(root.as_ref().to_owned());
-            }
-        }
+        let mut table = wyrd_table_strategy(table, &[]);
         if let Some(ref balanced) = self.balanced_leaf {
             table = table.with_default_strategy(Arc::clone(balanced));
         }
+        let default_leaf = Arc::clone(table.leaf());
 
-        if !time_blooms.is_empty() {
-            let current_default = Arc::clone(table.leaf());
-            let with_no_dict = table.with_default_strategy(Arc::clone(&self.no_dict_leaf));
-            let with_time_blooms = wyrd_table_strategy(with_no_dict, &time_blooms);
-            table = with_time_blooms.with_default_strategy(current_default);
-            for col in &time_blooms {
-                if let Some(vortex::dtype::Field::Name(root)) = col.path.parts().first() {
-                    registered_roots.insert(root.as_ref().to_owned());
-                }
-            }
-        }
-
+        let mut sort_key_set: HashSet<&str> = HashSet::new();
         if self.balanced_leaf.is_some() {
-            let mut seen_sort_keys = HashSet::new();
             for sort_key in &self.sort_keys {
-                let sort_path = FieldPath::from_name(sort_key.as_str());
                 if !self.bloom_names.contains(sort_key)
                     && self.time_column.as_deref() != Some(sort_key.as_str())
-                    && !utf8_path_set.contains(&sort_path)
-                    && seen_sort_keys.insert(sort_key.as_str())
                 {
-                    table = table.with_field_writer(sort_path, Arc::clone(&exempt_leaf));
-                    registered_roots.insert(sort_key.clone());
+                    sort_key_set.insert(sort_key.as_str());
                 }
             }
         }
 
-        if let Some(ref time_col) = self.time_column
-            && !self.bloom_names.contains(time_col)
-        {
-            table = table.with_field_writer(
-                FieldPath::from_name(time_col.as_str()),
-                Arc::clone(&self.no_dict_leaf),
-            );
-            registered_roots.insert(time_col.clone());
-        }
-
-        self.route_shared_utf8(table, &shared_utf8_blooms, &registered_roots)
-    }
-
-    /// Gives every UTF-8 path not yet routed by root, and not the time column,
-    /// its own shared-parser column leaf, wrapped in a Bloom writer when the
-    /// path is a Bloom column. Returns `table` unchanged without shared parsers.
-    fn route_shared_utf8(
-        &self,
-        mut table: TableStrategy,
-        shared_utf8_blooms: &[BloomColumn],
-        registered_roots: &HashSet<String>,
-    ) -> TableStrategy {
-        let Some(ref shared) = self.shared_onpair_parsers else {
-            return table;
-        };
-        let bloom_by_path: HashMap<&FieldPath, &BloomColumn> = shared_utf8_blooms
-            .iter()
-            .map(|col| (&col.path, col))
+        let declared_by_name: HashMap<String, BloomColumn> = self
+            .columns
+            .into_iter()
+            .filter_map(|col| {
+                let name = col.path.parts().first()?.as_name()?.to_owned();
+                Some((name, col))
+            })
             .collect();
-        let sort_key_set: HashSet<&str> = self.sort_keys.iter().map(String::as_str).collect();
-        for (path, key) in &self.utf8_paths {
-            let root_name = key.split('.').next().unwrap_or(key.as_str());
-            if self.time_column.as_deref() == Some(key.as_str())
-                || registered_roots.contains(root_name)
-            {
-                continue;
-            }
-            let bloom = bloom_by_path.get(path).copied();
-            let is_sort_key = sort_key_set.contains(key.as_str());
-            let selective_zstd = self.compression_preset == VortexCompressionPreset::Balanced
-                && bloom.is_none()
-                && !is_sort_key;
-            let leaf = build_column_leaf(
-                &self.session,
-                self.row_block_size,
-                selective_zstd,
-                Some((key.clone(), Arc::clone(shared))),
-            );
-            if let Some(bloom_col) = bloom {
-                let writer = bloom::writer::WyrdBloomStrategy::from_column(bloom_col, leaf);
-                table = table.with_field_writer(path.clone(), Arc::new(writer));
-            } else {
-                table = table.with_field_writer(path.clone(), leaf);
-            }
+        let auto_by_name: HashMap<&str, i32> = self
+            .auto_bloom_fields
+            .iter()
+            .map(|(name, id)| (name.as_str(), *id))
+            .collect();
+
+        // Collect every column needing a custom route (declared Bloom, auto
+        // Bloom, NDV segment, Balanced sort key, or time column).
+        let mut routed_cols: HashSet<&str> = HashSet::new();
+        for name in declared_by_name.keys() {
+            routed_cols.insert(name.as_str());
         }
+        for (name, _) in &self.auto_bloom_fields {
+            routed_cols.insert(name.as_str());
+        }
+        for name in self.ndv_identities.keys() {
+            routed_cols.insert(name.as_str());
+        }
+        for name in &sort_key_set {
+            routed_cols.insert(*name);
+        }
+        if let Some(ref time_col) = self.time_column {
+            routed_cols.insert(time_col.as_str());
+        }
+
+        let mut routed_sorted: Vec<&str> = routed_cols.into_iter().collect();
+        routed_sorted.sort_unstable();
+
+        for col_name in routed_sorted {
+            let base_leaf = if self.time_column.as_deref() == Some(col_name) {
+                Arc::clone(&self.no_dict_leaf)
+            } else if sort_key_set.contains(col_name) {
+                Arc::clone(&exempt_leaf)
+            } else {
+                Arc::clone(&default_leaf)
+            };
+
+            let ndv_identity = self.ndv_identities.get(col_name).cloned();
+            let shared_hll = if ndv_identity.is_some()
+                && !declared_by_name.contains_key(col_name)
+                && auto_by_name.contains_key(col_name)
+            {
+                Some(Arc::new(Mutex::new(None)))
+            } else {
+                None
+            };
+
+            let with_bloom: Arc<dyn LayoutStrategy> =
+                if let Some(declared) = declared_by_name.get(col_name) {
+                    Arc::new(bloom::writer::WyrdBloomStrategy::from_column(
+                        declared, base_leaf,
+                    ))
+                } else if let Some(&field_id) = auto_by_name.get(col_name) {
+                    auto_bloom_leaf(
+                        field_id,
+                        Some(col_name.to_owned()),
+                        shared_hll.clone(),
+                        base_leaf,
+                    )
+                } else {
+                    base_leaf
+                };
+
+            let final_leaf = if let Some(identity) = ndv_identity {
+                ndv_leaf(
+                    col_name.to_owned(),
+                    identity,
+                    shared_hll,
+                    Some(Arc::clone(&self.col_stats_collector)),
+                    with_bloom,
+                )
+            } else {
+                with_bloom
+            };
+
+            table = table.with_field_writer(FieldPath::from_name(col_name), final_leaf);
+        }
+
         table
+    }
+}
+
+/// Root layout strategy wrapper that encodes `KEY_COL_STATS_DIR` (`WCD2`) from
+/// the per-column summaries gathered during the single parallel encode pass and
+/// inserts it into Vortex's [`vortex::file::DeferredMetadata`] before the
+/// footer is serialized.
+struct DeferredColStatsStrategy {
+    schema: SchemaRef,
+    collected: col_stats::SharedColStatsCollector,
+    deferred_metadata: vortex::file::DeferredMetadata,
+    col_stats_out: Arc<Mutex<Option<ByteBuffer>>>,
+    emit_col_stats: Arc<std::sync::atomic::AtomicBool>,
+    child: Arc<dyn LayoutStrategy>,
+}
+
+/// Shared handoff handles returned by [`DeferredColStatsStrategy::wrap`].
+struct DeferredColStatsHandle {
+    col_stats_out: Arc<Mutex<Option<ByteBuffer>>>,
+    emit_col_stats: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DeferredColStatsStrategy {
+    fn wrap(
+        schema: SchemaRef,
+        collected: col_stats::SharedColStatsCollector,
+        deferred_metadata: vortex::file::DeferredMetadata,
+        child: Arc<dyn LayoutStrategy>,
+    ) -> (Arc<dyn LayoutStrategy>, DeferredColStatsHandle) {
+        let col_stats_out = Arc::new(Mutex::new(None));
+        let emit_col_stats = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let strategy: Arc<dyn LayoutStrategy> = Arc::new(Self {
+            schema,
+            collected,
+            deferred_metadata,
+            col_stats_out: Arc::clone(&col_stats_out),
+            emit_col_stats: Arc::clone(&emit_col_stats),
+            child,
+        });
+        (
+            strategy,
+            DeferredColStatsHandle {
+                col_stats_out,
+                emit_col_stats,
+            },
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl LayoutStrategy for DeferredColStatsStrategy {
+    async fn write_stream(
+        &self,
+        ctx: vortex::layout::LayoutWriterContext,
+        segment_sink: vortex::layout::segments::SegmentSinkRef,
+        stream: vortex::layout::sequence::SendableSequentialStream,
+        eof: vortex::layout::sequence::SequencePointer,
+        session: &VortexSession,
+    ) -> VortexResult<vortex::layout::LayoutRef> {
+        let layout = self
+            .child
+            .write_stream(ctx, segment_sink, stream, eof, session)
+            .await?;
+        if !self
+            .emit_col_stats
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(layout);
+        }
+        let collected = self
+            .collected
+            .lock()
+            .map_err(|_| vortex::error::vortex_err!("column statistics collector poisoned"))?;
+        let col_stats_dir = col_stats::encode_collected_stats_dir(&self.schema, &collected)
+            .map_err(|err| vortex::error::vortex_err!("failed to encode WCD2 directory: {err}"))?;
+        drop(collected);
+        self.deferred_metadata
+            .insert(KEY_COL_STATS_DIR, col_stats_dir.clone());
+        if let Ok(mut out) = self.col_stats_out.lock() {
+            *out = Some(col_stats_dir);
+        }
+        Ok(layout)
     }
 }
 
@@ -1448,7 +1537,7 @@ pub struct ColumnUnits {
     pub zones: usize,
     /// Whether any part of the column is dictionary encoded.
     pub dictionary: bool,
-    /// Whether the column carries a `wyrd.bloom.v1` layout.
+    /// Whether the column carries a `wyrd.bloom.v2` layout.
     pub bloom: bool,
 }
 
@@ -1485,13 +1574,13 @@ impl SealedRun {
     /// and the Vortex error when a layout's children cannot be read.
     pub fn column_units(&self, column: &str) -> Result<ColumnUnits, VortexFormatError> {
         use vortex::layout::layouts::chunked::Chunked;
-        use vortex::layout::layouts::dict::Dict;
+        use vortex::layout::layouts::dict::{Dict, IndexedDict};
         use vortex::layout::layouts::zoned::Zoned;
         fn walk(layout: &vortex::layout::LayoutRef, units: &mut ColumnUnits) -> VortexResult<()> {
             if layout.as_opt::<bloom::WyrdBloom>().is_some() {
                 units.bloom = true;
             }
-            if layout.as_opt::<Dict>().is_some() {
+            if layout.as_opt::<Dict>().is_some() || layout.as_opt::<IndexedDict>().is_some() {
                 units.dictionary = true;
             }
             if let Some(zoned) = layout.as_opt::<Zoned>() {
@@ -1585,7 +1674,7 @@ impl SealedRun {
         Ok(vec![layout.row_count()])
     }
 
-    /// Whether any `wyrd.bloom.v1` zone filter of top-level `column` may contain the value
+    /// Whether any `wyrd.bloom.v2` filter of top-level `column` may contain the value
     /// hashed as `value` (the value's bytes, or an integer's little-endian bytes): the probe the
     /// reader prunes an equality literal with, for journeys that choose Bloom-negative values.
     ///

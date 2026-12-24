@@ -117,20 +117,18 @@ use crate::storage::file_cache::{
     UncachedFlatDictReservation,
 };
 use crate::storage::{CachedDecodedVarBinView, DecodedOnPairCache};
-use crate::vortex_engine::dict_eval::{COMPACT_NULL_ID, CacheMap, DictFlight, optional_cache};
-use crate::vortex_engine::morsel::{MorselScheduler, file_scanned_bytes};
-use crate::vortex_engine::vector::{
+use crate::vortex_scan::dict_eval::{COMPACT_NULL_ID, CacheMap, DictFlight, optional_cache};
+use crate::vortex_scan::morsel::{MorselScheduler, file_scanned_bytes};
+use crate::vortex_scan::prepared_lanes::df_vortex_err;
+use crate::vortex_scan::vector::{
     DecodedEntries, DecodedSegment, DictCodes, DictValuesCache, VortexColumn, peel_scan_batch,
     read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_u64_col_row, resolve_u64_segment,
 };
-use crate::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Maximum `skip + fetch` eligible for 2-phase late-materialization [`VortexTopKScanExec`].
 pub const MAX_TOP_K_SCAN_FETCH: usize = 10_000;
 
-/// Pinned DataFusion `MetricValue::Count` name for exact payload rows gathered
-/// in Phase 2 (`Selection::IncludeByIndex`) when work diagnostics are enabled.
-pub(crate) const TOPK_PAYLOAD_ROWS_GATHERED_METRIC: &str = "topk_payload_rows_gathered";
+pub(crate) use crate::diagnostics::TOPK_PAYLOAD_ROWS_GATHERED_METRIC;
 
 /// DataFusion `MetricValue::Count` name for the exact `Selection::IncludeByIndex`
 /// selected-row count inspected at the Phase 2 Vortex `FileOpener::open`
@@ -722,6 +720,18 @@ impl VortexTopKScanExec {
             return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         };
 
+        if let Some(retained) = whole_dict_heads::try_execute_whole_dict_heads(
+            &spec,
+            &mut schedule,
+            (pool, target_partitions, &worker_cancel),
+            &run_metrics,
+        )
+        .await?
+        {
+            drop(schedule);
+            return Ok(retained);
+        }
+
         let (all_winners, global_res) = execute_phase1_scan(
             &spec,
             &mut schedule,
@@ -1074,6 +1084,9 @@ include!("top_k_scan/gather.rs");
 include!("top_k_scan/scan.rs");
 
 include!("top_k_scan/candidates.rs");
+
+#[path = "top_k_scan/whole_dict_heads.rs"]
+mod whole_dict_heads;
 
 impl Debug for VortexTopKScanExec {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {

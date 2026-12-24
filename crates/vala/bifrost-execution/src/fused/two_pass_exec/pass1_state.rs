@@ -1258,35 +1258,32 @@ fn merge_pass1_u64_slice(
 /// Returns [`DataFusionError`] on cancellation or memory exhaustion.
 fn combine_pass1_u64_merge_outputs(
     outputs: Vec<Pass1MergeWorkerOut>,
-    admit_null: bool,
+    (nullable, admit_null): (bool, bool),
     pool: &Arc<dyn MemoryPool>,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<FlatU64AdmitSet> {
-    if outputs.len() == 1 {
-        let o = outputs.into_iter().next().expect("checked len == 1");
-        return FlatU64AdmitSet::try_from_keys(
-            o.admitted,
-            admit_null,
-            o.eliminated_rows,
-            o.reservation,
-            cancel,
-        );
-    }
-
     let mut total_admitted = 0usize;
     let mut eliminated_rows = 0u64;
     for o in &outputs {
-        total_admitted = total_admitted.saturating_add(o.admitted.len());
+        total_admitted = total_admitted.checked_add(o.admitted.len()).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("Pass-1 admitted key count overflow".to_owned())
+        })?;
         eliminated_rows = eliminated_rows.saturating_add(o.eliminated_rows);
     }
-    let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
-    reservation.sync_exact(total_admitted.saturating_mul(size_of::<u64>()))?;
-    let mut raw_keys = Vec::with_capacity(total_admitted);
+    let reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
+    let set = FlatU64AdmitSet::try_from_u64_slices(
+        outputs.iter().map(|o| o.admitted.as_slice()),
+        total_admitted,
+        (nullable, admit_null),
+        eliminated_rows,
+        reservation,
+        cancel,
+    )?;
     for o in outputs {
-        check_cancelled(cancel)?;
-        raw_keys.extend_from_slice(&o.admitted);
+        drop(o.admitted);
+        drop(o.reservation);
     }
-    FlatU64AdmitSet::try_from_keys(raw_keys, admit_null, eliminated_rows, reservation, cancel)
+    Ok(set)
 }
 
 /// Compact bare Pass-1 string/binary duplicate set backed by

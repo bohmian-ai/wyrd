@@ -753,6 +753,51 @@ fn measure_varbinview_retained_bytes_accounts_for_spare_capacity_slices_and_shar
     onpair_scenarios::measure_varbinview_retained_bytes_accounts_for_spare_capacity_slices_and_shared_buffers();
 }
 
+/// An FSST array, which no Bifrost writer stores, has no reader of its own: it
+/// decodes to its values like any other encoding and is never cached without a
+/// segment identity.
+///
+/// # Panics
+///
+/// Panics if the fixture cannot be compressed or a decoded value differs.
+#[test]
+fn an_fsst_dictionary_decodes_through_the_generic_path() {
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    use vortex::encodings::fsst::{fsst_compress, fsst_train_compressor};
+
+    let session = vortex::session::VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+    let values: Vec<Option<String>> = (0..200)
+        .map(|row| (row % 7 != 0).then(|| format!("https://example.test/{row}")))
+        .collect();
+    let plain =
+        VarBinViewArray::from_iter_nullable_str(values.iter().map(Option::as_deref)).into_array();
+    let compressor = fsst_train_compressor(&plain, &mut ctx).expect("train");
+    let fsst = fsst_compress(&plain, &compressor, &mut ctx)
+        .expect("compress")
+        .into_array();
+
+    let cache = DecodedOnPairCache::new(4 << 20, None);
+    assert!(
+        cache
+            .get_or_try_build(&fsst, &mut ctx)
+            .expect("not an OnPair dictionary")
+            .is_none()
+    );
+    let decoded = cache
+        .get_or_decode_varbinview(&fsst, &mut ctx)
+        .expect("FSST decodes");
+    assert!(decoded.cache_key_digest().is_none());
+    let valid = decoded.validity_mask(&mut ctx).expect("validity");
+    for (row, value) in values.iter().enumerate() {
+        assert_eq!(valid.value(row), value.is_some());
+        if let Some(value) = value {
+            assert_eq!(decoded.bytes_at(row), value.as_bytes());
+        }
+    }
+}
+
 #[test]
 fn stable_segment_identity_caches_decoded_dict_and_populates_flat_dict() {
     onpair_scenarios::stable_segment_identity_caches_decoded_dict_and_populates_flat_dict();

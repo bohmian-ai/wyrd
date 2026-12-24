@@ -553,9 +553,7 @@ fn fold_multi_dict_store(
     use crate::engine::FoldDesc;
     use crate::engine::key::CodeRepresentative;
     use crate::engine::owner::{OwnerFold, PartitionInput as _};
-    use crate::engine::region::{
-        GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm,
-    };
+    use crate::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm};
     use crate::resources::memory::TrackedReservation;
 
     let count_off = desc.slots[0].offset;
@@ -1061,78 +1059,18 @@ async fn compressed_restart_resolution_physical_work_budget() {
     );
 }
 
-/// Verifies `StrStore::output_len` reads cached front-coded lengths with zero
-/// restart-block resolutions and rejects invalid coordinates.
-fn assert_store_output_lens_without_resolution(
-    store: &crate::vortex_engine::german_str::StrStore<'_>,
-    warm_entry: &CachedFrontCodedFingerprintsEntry,
-    dict_slot: u32,
-    winner_codes: &[usize],
-    winner_keys: &[crate::vortex_engine::german_str::GermanStr],
-    owned: &[Option<String>],
-) {
-    use crate::vortex_engine::german_str::GermanStr;
-
-    let mut scratch = store.resolution_scratch();
-    for (&code, &key) in winner_codes.iter().zip(winner_keys.iter()) {
-        assert_eq!(
-            store.output_len(key, &mut scratch).expect("output_len"),
-            owned[code].as_ref().map_or(0, String::len)
-        );
-    }
-    let oob_code = u32::try_from(owned.len() + 5).expect("fits u32");
-    for bad in [
-        GermanStr::from_fp128_dict_entry(dict_slot + 9, 1, 2),
-        GermanStr::from_fp128_dict_entry(dict_slot, oob_code, 2),
-    ] {
-        assert!(matches!(
-            store.output_len(bad, &mut scratch),
-            Err(DataFusionError::Execution(_))
-        ));
-    }
-    assert_eq!(warm_entry.resolve_block_calls(), 0);
-    assert_eq!(warm_entry.decoded_compressed_views(), 0);
-}
-
-/// Builds FP128 [`GermanStr`] winner keys for `winner_codes` from `warm_entry`.
-///
-/// # Panics
-///
-/// Panics if any winner code overflows `u32`.
-fn build_fp128_winner_keys(
-    warm_entry: &CachedFrontCodedFingerprintsEntry,
-    dict_slot: u32,
-    winner_codes: &[usize],
-) -> Vec<crate::vortex_engine::german_str::GermanStr> {
-    use crate::vortex_engine::german_str::GermanStr;
-
-    winner_codes
-        .iter()
-        .map(|&code| {
-            let code_u32 = u32::try_from(code).expect("code fits u32");
-            warm_entry
-                .table
-                .fp128(code_u32)
-                .map_or(GermanStr::NULL, |fp| {
-                    GermanStr::from_fp128_dict_entry(dict_slot, code_u32, fp[1])
-                })
-        })
-        .collect()
-}
-
-/// Asserts that the first column of `emitted[0]` matches `owned` at each code
+/// Asserts that `emitted` matches `owned` at each code
 /// in `winner_codes`, preserving `None` vs `Some("")`.
 ///
 /// # Panics
 ///
 /// Panics if the column is not a `StringArray` or any emitted value mismatches.
 fn assert_emitted_winner_strings(
-    emitted: &[RecordBatch],
+    emitted: &arrow::array::ArrayRef,
     winner_codes: &[usize],
     owned: &[Option<String>],
 ) {
-    let out_col = emitted[0]
-        .column(0)
+    let out_col = emitted
         .as_any()
         .downcast_ref::<StringArray>()
         .expect("StringArray");
@@ -1142,83 +1080,67 @@ fn assert_emitted_winner_strings(
     }
 }
 
-/// Validates `StrStore::output_len`, invalid-coordinate rejection, and
-/// `emit_admitted` winner sizing over `warm_entry`, asserting zero restart-block
-/// resolutions and zero compressed view materializations before winner emission.
+/// Sizes winners from cached front-coded lengths with no restart-block
+/// resolution, then emits exactly those winners and rejects coordinates outside
+/// the registered dictionary.
 ///
 /// # Panics
 ///
 /// Panics if registration, length sizing, winner emission, or output strings
 /// fail verification.
 fn verify_winner_sizing_and_emission(
-    persisted: &vortex::array::ArrayRef,
     warm_entry: &Arc<CachedFrontCodedFingerprintsEntry>,
     owned: &[Option<String>],
-    build_session: &VortexSession,
     pool_dyn: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) {
-    use crate::vortex_engine::agg_state::{AggregateOutputMode, ScatterSpec};
-    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
-    use crate::vortex_engine::german_str::{SharedBorrowedDictRegistry, StrArena, StrStore};
-    use crate::vortex_engine::key_layout::decode_german_str_array;
-    use crate::vortex_engine::memory::IngestReservationPool;
-    use crate::vortex_engine::merge::MergeContext;
-    use crate::vortex_engine::output::emit_admitted;
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use datafusion::execution::memory_pool::MemoryConsumer;
+    use crate::engine::byte_extrema::ByteExtremaRegistry;
+    use crate::fused::distinct_exec::plan::TextPart;
 
-    let reg = SharedBorrowedDictRegistry::new(pool_dyn, false);
-    let dict_slot = reg
-        .register_front_coded_fingerprints(persisted, Arc::clone(warm_entry), build_session)
-        .expect("register fp128 dict");
-    let frozen_dicts = reg.freeze().expect("freeze dicts");
-    let arena = StrArena::new();
-    let store = StrStore::single(frozen_dicts.as_slice(), arena.as_slice());
+    let registry = ByteExtremaRegistry::new(pool_dyn);
+    let part = registry
+        .register_part(TextPart::FrontCoded(Arc::clone(warm_entry)))
+        .expect("register front-coded dictionary");
 
     let winner_codes = [0_usize, 1, 15, 33, 64, 129, 319, 511];
-    let winner_keys = build_fp128_winner_keys(warm_entry, dict_slot, &winner_codes);
-    assert_store_output_lens_without_resolution(
-        &store,
-        warm_entry,
-        dict_slot,
-        &winner_codes,
-        &winner_keys,
-        owned,
-    );
+    for code in winner_codes {
+        assert_eq!(
+            warm_entry.byte_len(code),
+            owned[code].as_ref().map(String::len)
+        );
+    }
+    assert_eq!(warm_entry.resolve_block_calls(), 0);
+    assert_eq!(warm_entry.decoded_compressed_views(), 0);
 
-    let out_schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
-    let merge_ctx = MergeContext {
-        aggs: &[],
-        scatter_spec: &ScatterSpec::build(&[]),
-        mode: AggregateOutputMode::Final,
-        having: &[],
-        top_k: None,
-        num_key_cols: 1,
-        arrow_rows: false,
-        store: &store,
-        hasher: &LocalByteHasher::with_seed(BYTE_HASHER_SEED),
-        output_schema: &out_schema,
-        ingest_res: &IngestReservationPool::default(),
-    };
-    let out_res = MemoryConsumer::new("g4_winner_emit").register(pool_dyn);
-    let emitted = emit_admitted(
-        Some(&out_res),
-        &merge_ctx,
-        winner_keys.len(),
-        winner_keys.iter().copied(),
-        &[],
-        || {
-            assert_eq!(warm_entry.resolve_block_calls(), 0);
-            assert_eq!(warm_entry.decoded_compressed_views(), 0);
-            let col = decode_german_str_array(&DataType::Utf8, &winner_keys, &store)?;
-            Ok(vec![RecordBatch::try_new(
-                Arc::clone(&out_schema),
-                vec![col],
-            )?])
-        },
-    )
-    .expect("emit_admitted winners");
+    let winners = winner_codes.map(|code| {
+        let code_u32 = u32::try_from(code).expect("code fits u32");
+        (
+            warm_entry.table.fp128(code_u32).is_some(),
+            ByteExtremaRegistry::pack_dict_rep(part, code_u32),
+        )
+    });
+    let payload = winner_codes.iter().filter_map(|&code| warm_entry.byte_len(code)).sum();
+    let emitted = registry
+        .emit_arrow_array(
+            &DataType::Utf8,
+            (winners.len(), payload),
+            |row| winners[row].0.then_some(winners[row].1),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .expect("emit winners");
     assert_emitted_winner_strings(&emitted, &winner_codes, owned);
+
+    let oob_code = u32::try_from(owned.len() + 5).expect("fits u32");
+    assert!(matches!(
+        registry.with_resolved_bytes(
+            ByteExtremaRegistry::pack_dict_rep(part, oob_code),
+            <[u8]>::len
+        ),
+        Err(DataFusionError::Execution(_))
+    ));
+    assert!(matches!(
+        registry.with_resolved_bytes(ByteExtremaRegistry::pack_dict_rep(part + 9, 1), <[u8]>::len),
+        Err(DataFusionError::Internal(_))
+    ));
 }
 
 /// Builds the persisted nullable/empty/payload `OnPair`+`Pco` dictionary used
@@ -1256,8 +1178,8 @@ async fn build_g4_winner_sizing_fixture(
     (owned, persisted)
 }
 
-/// Verifies front-coded winner sizing via `CachedFrontCodedFingerprintsEntry::byte_len`,
-/// `StrStore::output_len`, and `emit_admitted`:
+/// Verifies front-coded winner sizing via `CachedFrontCodedFingerprintsEntry::byte_len`
+/// and winner-only emission:
 /// - NULL entries stay distinct from valid zero-length `""` strings,
 /// - length-only sizing over surviving FP128 winners performs zero payload
 ///   resolutions, zero restart-block decodes, and zero `FlatDict` expansions,
@@ -1327,7 +1249,7 @@ async fn g4_front_coded_winner_sizing_without_expansion() {
         warm_entry.byte_lengths()
     ));
 
-    verify_winner_sizing_and_emission(&persisted, &warm_entry, &owned, &build_session, &pool_dyn);
+    verify_winner_sizing_and_emission(&warm_entry, &owned, &pool_dyn);
     let hot_stats = file_cache.dict_hot_path_stats();
     assert_eq!(hot_stats.flat_dict_builds, 0);
     assert_eq!(hot_stats.direct_decode_payload_bytes, 0);
@@ -1994,8 +1916,6 @@ fn make_governed_onpair_pco_entry(
     owned: &[String],
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> CachedFrontCodedFingerprintsEntry {
-    use datafusion::execution::memory_pool::MemoryConsumer;
-
     let fps: Vec<[u64; 2]> = owned.iter().map(|s| fp128_bytes(s.as_bytes())).collect();
     CachedFrontCodedFingerprintsEntry::new_for_test(
         crate::storage::file_cache::DictFingerprintTable {
@@ -2005,9 +1925,6 @@ fn make_governed_onpair_pco_entry(
         persisted.clone(),
     )
     .with_pool_for_test(Arc::clone(pool))
-    .with_memo_reservation_for_test(
-        MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo-test").register(pool),
-    )
 }
 
 /// Persists a 256-entry `OnPair`+`Pco` front-coded dictionary whose first 7
@@ -2062,7 +1979,8 @@ fn assert_resolve_eq(
     code: u32,
     scratch: &mut FrontCodedResolveScratch,
 ) {
-    scratch.with_entry(entry, code, |opt| {
+    scratch
+        .with_entry(entry, code, |opt| {
             assert_eq!(opt, Some(owned[code as usize].as_bytes()));
         })
         .unwrap_or_else(|e| panic!("resolve code {code} failed: {e}"));
@@ -2094,7 +2012,8 @@ fn verify_pco_scratch_pool_refusal(persisted: &vortex::array::ArrayRef, owned: &
     let tiny_dyn: Arc<dyn MemoryPool> = Arc::clone(&tiny_pool) as Arc<dyn MemoryPool>;
     let tiny_entry = make_governed_onpair_pco_entry(persisted, owned, &tiny_dyn);
     let mut tiny_scratch = FrontCodedResolveScratch::for_entry(&tiny_entry);
-    let err = tiny_scratch.with_entry(&tiny_entry, 10, |_| ())
+    let err = tiny_scratch
+        .with_entry(&tiny_entry, 10, |_| ())
         .expect_err("256-byte pool must refuse 512-byte transient view decode");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     assert_no_pco_pool(&tiny_scratch);
@@ -2152,7 +2071,8 @@ async fn front_coded_pco_scratch_pool_charged_and_released_on_refusal_and_evicti
     assert_no_pco_pool(&scratch);
 
     let mut reserved_during_consumer = 0_usize;
-    scratch.with_entry(&entry, 10, |opt| {
+    scratch
+        .with_entry(&entry, 10, |opt| {
             assert_eq!(opt, Some(owned[10].as_bytes()));
             reserved_during_consumer = gen_pool.reserved();
         })
@@ -2202,7 +2122,8 @@ fn verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
     assert!(scratch_a.has_pco_scratch_pool());
     assert!(scratch_a.optional_reserved_bytes() >= optional_reserve);
     let pin = pin_pool_headroom(&pool, pool_cap, 128);
-    let nested_ok = scratch_a.with_entry(&entry_a, 10, |opt_a| {
+    let nested_ok = scratch_a
+        .with_entry(&entry_a, 10, |opt_a| {
             assert_eq!(opt_a, Some(owned_a[10].as_bytes()));
             scratch_b.with_entry(&entry_a, 74, |opt_b| {
                 assert_eq!(opt_b, Some(owned_a[74].as_bytes()));
@@ -2233,7 +2154,8 @@ fn verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
     assert!(scratch_a.has_pco_scratch_pool());
     let pin_c = pin_pool_headroom(&pool, pool_cap, 128);
     let mut scratch_d = FrontCodedResolveScratch::for_entry(&entry_b);
-    let cross_ok = scratch_a.with_entry(&entry_a, 165, |opt_a| {
+    let cross_ok = scratch_a
+        .with_entry(&entry_a, 165, |opt_a| {
             assert_eq!(opt_a, Some(owned_a[165].as_bytes()));
             scratch_d.with_entry(&entry_b, 74, |opt_b| {
                 assert_eq!(opt_b, Some(owned_b[74].as_bytes()));
@@ -2278,7 +2200,8 @@ fn verify_simultaneous_cold_resolve_under_tight_grant(
     let probe_dyn: Arc<dyn MemoryPool> = Arc::clone(&probe_pool) as Arc<dyn MemoryPool>;
     let probe_entry = make_governed_onpair_pco_entry(persisted, owned, &probe_dyn);
     let mut probe_scratch = FrontCodedResolveScratch::for_entry(&probe_entry);
-    probe_scratch.with_entry(&probe_entry, 10, |_| ())
+    probe_scratch
+        .with_entry(&probe_entry, 10, |_| ())
         .expect("probe resolve");
     let optional_reserve = probe_scratch.optional_reserved_bytes();
     drop((probe_scratch, probe_entry));
@@ -2294,8 +2217,12 @@ fn verify_simultaneous_cold_resolve_under_tight_grant(
     let tight_pool = RecordingMemoryPool::new(tight_grant);
     let tight_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
     let entry = make_governed_onpair_pco_entry(persisted, owned, &tight_dyn);
-    let (mut scratch_a, mut scratch_b) = (FrontCodedResolveScratch::for_entry(&entry), FrontCodedResolveScratch::for_entry(&entry));
-    let both_distinct = scratch_a.with_entry(&entry, 10, |opt_a| {
+    let (mut scratch_a, mut scratch_b) = (
+        FrontCodedResolveScratch::for_entry(&entry),
+        FrontCodedResolveScratch::for_entry(&entry),
+    );
+    let both_distinct = scratch_a
+        .with_entry(&entry, 10, |opt_a| {
             let bytes_a = opt_a.expect("code 10 valid");
             assert_eq!(bytes_a, owned[10].as_bytes());
             scratch_b.with_entry(&entry, 74, |opt_b| {
@@ -2344,4 +2271,134 @@ async fn front_coded_simultaneous_cold_resolutions_reclaim_optional_retention() 
         &owned_b,
         optional_reserve,
     );
+}
+
+/// Builds one `320`-block compressed front-coded dictionary entry through the
+/// production constructor, governed by a `limit`-byte pool whose paired
+/// [`RegionDepot`](crate::resources::memory::RegionDepot) is returned so it
+/// outlives the entry.
+///
+/// # Panics
+///
+/// Panics if persistence or the fingerprint build fails.
+async fn build_many_block_entry(
+    limit: usize,
+    path: &'static str,
+    seg_id: u32,
+) -> (
+    Vec<String>,
+    Arc<CachedFrontCodedFingerprintsEntry>,
+    Arc<crate::resources::memory::RegionDepot>,
+    Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+    let session = oracle_vortex_session();
+    let owned: Vec<String> = (0..320 * FRONT_CODE_BLOCK_SIZE)
+        .map(|i| {
+            format!(
+                "https://memo.example.test/section-{:04}/item-{i:06}",
+                i / 50
+            )
+        })
+        .collect();
+    let refs: Vec<Option<&[u8]>> = owned.iter().map(|s| Some(s.as_bytes())).collect();
+    let persisted = persist_front_coded_onpair_pco(&session, &refs, false, path, seg_id).await;
+    let (depot, pool) =
+        crate::resources::memory::RegionDepot::for_pool(Arc::new(GreedyMemoryPool::new(limit)));
+    let attempt = VortexAttemptContext::new();
+    attempt.bind(None, Some(Arc::clone(&pool)));
+    let entry = FrontCodedDictCache::new(
+        Arc::new(ImmutableFileCache::new(64 << 20, None)),
+        attempt,
+        Arc::new(RwLock::new(HashMap::new())),
+    )
+    .decode_front_coded_fingerprints_sync(&persisted, &mut session.create_execution_ctx())
+    .expect("build many-block fingerprint entry");
+    (owned, entry, depot, pool)
+}
+
+/// Verifies that two passes over every code of a `320`-block dictionary decode
+/// each restart block exactly once when the query memory limit has room.
+#[tokio::test]
+async fn every_restart_block_is_decoded_once_while_memory_allows() {
+    let (owned, entry, _depot, pool) =
+        build_many_block_entry(64 << 20, "warehouse/fc_restart/memo_once.vortex", 84).await;
+    let start = pool.reserved();
+    let mut scratch = FrontCodedResolveScratch::for_entry(&entry);
+    for _ in 0..2 {
+        for code in 0..u32::try_from(owned.len()).expect("fits u32") {
+            assert_resolve_eq(&entry, &owned, code, &mut scratch);
+        }
+    }
+    assert_eq!(entry.decoded_compressed_views(), owned.len());
+    assert_eq!(entry.resolve_metrics().valid_misses, 320);
+    drop(scratch);
+    assert_eq!(pool.reserved(), start + entry.memo_charged_bytes());
+    drop(entry);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies that lookups stay correct when the memory limit holds only a few
+/// restart blocks, and that the pool returns to its starting level.
+#[tokio::test]
+async fn restart_lookups_stay_correct_under_a_small_memory_limit() {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    const LIMIT: usize = 8 << 20;
+    let (owned, entry, _depot, pool) =
+        build_many_block_entry(LIMIT, "warehouse/fc_restart/memo_small.vortex", 85).await;
+    let pin = MemoryConsumer::new("test-headroom-pin").register(&pool);
+    pin.try_grow(LIMIT - pool.reserved() - (16 << 10))
+        .expect("leave 16 KiB free");
+    let start = pool.reserved();
+    let mut scratch = FrontCodedResolveScratch::for_entry(&entry);
+    for _ in 0..2 {
+        for code in (0..u32::try_from(owned.len()).expect("fits u32")).step_by(7) {
+            assert_resolve_eq(&entry, &owned, code, &mut scratch);
+            assert!(pool.reserved() <= LIMIT);
+        }
+    }
+    assert!(
+        entry.decoded_compressed_views() > owned.len(),
+        "the limit must be too small to keep every block"
+    );
+    drop(scratch);
+    entry.reclaim_optional_memory();
+    assert_eq!(pool.reserved(), start);
+}
+
+/// Verifies that another operator's allocation takes back unborrowed restart
+/// blocks, while a borrowed block stays readable and charged.
+#[tokio::test]
+async fn a_sibling_allocation_reclaims_unborrowed_restart_blocks() {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    const LIMIT: usize = 8 << 20;
+    let (owned, entry, _depot, pool) =
+        build_many_block_entry(LIMIT, "warehouse/fc_restart/memo_sibling.vortex", 86).await;
+    let start = pool.reserved();
+    let mut scratch = FrontCodedResolveScratch::for_entry(&entry);
+    for code in (0..u32::try_from(owned.len()).expect("fits u32")).step_by(32) {
+        assert_resolve_eq(&entry, &owned, code, &mut scratch);
+    }
+    drop(scratch);
+    let borrowed = entry.memoized_block(319).expect("last block is memoized");
+    let filled = entry.memo_charged_bytes();
+
+    let sibling = MemoryConsumer::new("test-sibling").register(&pool);
+    sibling
+        .try_grow(LIMIT - start - filled / 2)
+        .expect("a sibling allocation must reclaim unborrowed restart blocks");
+    assert!(pool.reserved() <= LIMIT);
+    assert_eq!(borrowed.entry(0), Some(owned[319 * 32].as_bytes()));
+    assert!(
+        entry.memo_charged_bytes() > 0,
+        "a borrowed block stays charged"
+    );
+    assert!(entry.memoized_block(0).is_none());
+    drop((sibling, borrowed));
+    entry.reclaim_optional_memory();
+    assert_eq!(pool.reserved(), start);
 }

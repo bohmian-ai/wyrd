@@ -43,7 +43,7 @@ use crate::vortex_scan::prepared_lanes::TILE_ROWS;
 use vortex::io::runtime::tokio::TokioRuntime;
 
 /// Recursively locates the first [`FusedDistinctRidersExec`] node in `plan`.
-fn find_distinct_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+pub(super) fn find_distinct_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     if plan.downcast_ref::<FusedDistinctRidersExec>().is_some() {
         return Some(Arc::clone(plan));
     }
@@ -56,7 +56,7 @@ fn find_distinct_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Execution
 }
 
 /// Persists `batch` as a Vortex file at `rel_path` in `store`.
-async fn write_vortex_file(
+pub(super) async fn write_vortex_file(
     store: &Arc<dyn ObjectStore>,
     session: &VortexSession,
     rel_path: &str,
@@ -81,7 +81,7 @@ async fn write_vortex_file(
 }
 
 /// Builds a [`SessionContext`] registered on `table_name` backed by `store`.
-fn make_sql_ctx(
+pub(super) fn make_sql_ctx(
     store: Arc<dyn ObjectStore>,
     session: &VortexSession,
     schema: &Arc<Schema>,
@@ -145,7 +145,7 @@ fn col<A: 'static>(batch: &RecordBatch, idx: usize) -> &A {
 }
 
 /// Wraps a `limit`-byte greedy pool with peak-reservation tracking.
-fn peak_pool(limit: usize) -> Arc<PeakTrackingPool> {
+pub(super) fn peak_pool(limit: usize) -> Arc<PeakTrackingPool> {
     Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         limit,
     ))))
@@ -1928,25 +1928,19 @@ async fn write_100k_q09_sql_fixture(session: &VortexSession) -> (Arc<dyn ObjectS
         Field::new("res_w", DataType::Int16, true),
     ]));
     for f in 0..2_i32 {
-        let rows = 4_096_i32;
-        let reg: Vec<Option<i32>> = (0..rows)
-            .map(|i| (i % 19 != 0).then_some((i * 25) % 100_000))
-            .collect();
-        let uid: Vec<Option<i64>> = (0..rows)
-            .map(|i| (i % 7 != 0).then_some(i64::from(f) * 500 + i64::from(i % 250)))
-            .collect();
-        let adv: Vec<Option<i32>> = (0..rows).map(|i| (i % 5 != 0).then_some(i % 11)).collect();
-        let res_w: Vec<Option<i16>> = (0..rows)
-            .map(|i| (i % 4 != 0).then_some(800 + i16::try_from(i % 9).expect("mod 9")))
-            .collect();
+        let reg =
+            Int32Array::from_iter((0..4_096).map(|i| (i % 19 != 0).then_some((i * 25) % 100_000)));
+        let uid = Int64Array::from_iter(
+            (0..4_096_i32).map(|i| (i % 7 != 0).then_some(i64::from(f) * 500 + i64::from(i % 250))),
+        );
+        let adv = Int32Array::from_iter((0..4_096).map(|i| (i % 5 != 0).then_some(i % 11)));
+        let res_w = arrow::array::Int16Array::from_iter(
+            (0..4_096_i32)
+                .map(|i| (i % 4 != 0).then_some(800 + i16::try_from(i % 9).expect("mod 9"))),
+        );
         let rb = RecordBatch::try_new(
             Arc::clone(&schema),
-            vec![
-                Arc::new(Int32Array::from(reg)),
-                Arc::new(Int64Array::from(uid)),
-                Arc::new(Int32Array::from(adv)),
-                Arc::new(arrow::array::Int16Array::from(res_w)),
-            ],
+            vec![Arc::new(reg), Arc::new(uid), Arc::new(adv), Arc::new(res_w)],
         )
         .expect("100k rb");
         write_vortex_file(&store, session, &format!("q09_100k/p-{f}.vortex"), &rb).await;
@@ -1958,17 +1952,13 @@ async fn write_100k_q09_sql_fixture(session: &VortexSession) -> (Arc<dyn ObjectS
 /// exercising separated group-local riders and grant-aware dense conversion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sd02_q09_100k_span_separated_riders_sql_parity() {
-    let session = bifrost_session(TokioRuntime::current());
-    let (store, schema) = write_100k_q09_sql_fixture(&session).await;
+    use crate::diagnostics::{enable_work_diagnostics_for_test, v2_metrics as vm};
+
+    let _diag = enable_work_diagnostics_for_test().await;
+    let s = bifrost_session(TokioRuntime::current());
+    let (store, schema) = write_100k_q09_sql_fixture(&s).await;
     let pool = peak_pool(64 << 20);
-    let ctx = make_sql_ctx(
-        store,
-        &session,
-        &schema,
-        "q09_100k",
-        Arc::clone(&pool) as Arc<dyn MemoryPool>,
-        4,
-    );
+    let ctx = make_sql_ctx(store, &s, &schema, "q09_100k", Arc::clone(&pool) as _, 4);
     let sql = "SELECT reg, SUM(adv), COUNT(*) AS c, COUNT(adv), AVG(res_w), COUNT(DISTINCT uid) \
                FROM t GROUP BY reg ORDER BY c DESC, reg ASC LIMIT 12";
     let base = ctx
@@ -1979,10 +1969,23 @@ async fn sd02_q09_100k_span_separated_riders_sql_parity() {
         .await
         .expect("plan");
     let fused = fuse_vortex_plans(Arc::clone(&base));
-    assert!(find_distinct_exec(&fused).is_some());
+    let distinct_node = find_distinct_exec(&fused).expect("Q09 must fuse");
     let exp = collect_q11_or_text_rows(collect(base, ctx.task_ctx()).await.expect("base"));
     let got = collect_q11_or_text_rows(collect(fused, ctx.task_ctx()).await.expect("fused"));
     assert_eq!(got, exp);
+    let m = distinct_node.metrics().expect("distinct metrics");
+    let pairs = m
+        .sum_by_name(vm::EXEC_EMITTED_PAIRS)
+        .expect("pairs")
+        .as_usize();
+    let bytes = m
+        .sum_by_name(vm::EXEC_EMITTED_PAIR_BYTES)
+        .expect("bytes")
+        .as_usize();
+    assert!(
+        pairs > 0 && bytes == pairs * 32,
+        "nullable Q09 pairs must use 4-word (32B) separated-rider representation: ({pairs}, {bytes})"
+    );
     assert_eq!(pool.reserved(), 0);
 }
 
@@ -2120,9 +2123,7 @@ async fn w8b_vortex_dict_and_runend_int_ingest_zero_generic_spans() {
     let mut worker =
         EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 10, 1, &pool, cancel.clone())
             .expect("worker");
-    worker
-        .consume_vortex_chunk(st, &session, &mut ctx)
-        .expect("consume");
+    worker.consume_vortex_chunk(st, &mut ctx).expect("consume");
     assert_eq!(worker.generic_decode_spans, 0);
     let res = worker.finish().expect("finish");
     let (b, out_res) = execute_engine_merge(layout, vec![res], 1, Arc::clone(&pool), cancel, None)
@@ -2334,8 +2335,7 @@ async fn w8c_dict_pair_tile_matches_generic_ingest() {
         for (st, rb) in &chunks {
             if vortex_path {
                 let mut ctx = session.create_execution_ctx();
-                w.consume_vortex_chunk(st.clone(), &session, &mut ctx)
-                    .expect("vx");
+                w.consume_vortex_chunk(st.clone(), &mut ctx).expect("vx");
             } else {
                 w.consume_arrow_batch(rb).expect("arrow");
             }

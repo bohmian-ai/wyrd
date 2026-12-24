@@ -129,10 +129,7 @@ fn assert_schema_matrix_all_valid_utf8(
             after_cold.flat_dict_builds - before_cold.flat_dict_builds,
             1
         );
-        assert_eq!(
-            after_cold.legacy_dict_fallbacks - before_cold.legacy_dict_fallbacks,
-            0
-        );
+        assert_eq!(after_cold.dict_fallbacks - before_cold.dict_fallbacks, 0);
         let cached_flat = first.flat_dict().expect("cached FlatDict");
         let (bytes_before_warm, _) = file_cache.flat_dicts_accounted_bytes();
 
@@ -142,10 +139,7 @@ fn assert_schema_matrix_all_valid_utf8(
         let after_warm = file_cache.dict_hot_path_stats();
         let (bytes_after_warm, _) = file_cache.flat_dicts_accounted_bytes();
         assert_eq!(after_warm.flat_dict_builds - after_cold.flat_dict_builds, 0);
-        assert_eq!(
-            after_warm.legacy_dict_fallbacks - after_cold.legacy_dict_fallbacks,
-            0
-        );
+        assert_eq!(after_warm.dict_fallbacks - after_cold.dict_fallbacks, 0);
         assert_eq!(after_warm.prefix_scans - after_cold.prefix_scans, 0);
         assert!(after_warm.flat_dict_hits > after_cold.flat_dict_hits);
         assert_eq!(bytes_after_warm, bytes_before_warm);
@@ -298,10 +292,7 @@ pub(super) fn flat_dict_schema_matrix_invariants_and_zero_copy() {
         .expect("nullable dict with NULLs must fall back cleanly");
     let after_nulls = file_cache.dict_hot_path_stats();
     assert!(decoded_nulls.flat_dict().is_none());
-    assert_eq!(
-        after_nulls.legacy_dict_fallbacks - before_nulls.legacy_dict_fallbacks,
-        1
-    );
+    assert_eq!(after_nulls.dict_fallbacks - before_nulls.dict_fallbacks, 1);
     let mask = decoded_nulls
         .validity_mask(&mut ctx)
         .expect("validity mask");

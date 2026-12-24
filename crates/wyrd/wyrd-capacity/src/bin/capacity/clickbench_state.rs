@@ -1148,10 +1148,7 @@ mod tests {
         let layout = default_hits_layout();
         let (layout_sha, sort_keys, bloom_columns) = canonicalize_declared_layout(&layout);
         let mut table_properties = BTreeMap::new();
-        table_properties.insert(
-            BLOOM_COLUMNS_PROPERTY.to_owned(),
-            r#"["UserID","URLHash","RefererHash"]"#.to_owned(),
-        );
+        table_properties.insert(BLOOM_COLUMNS_PROPERTY.to_owned(), "[]".to_owned());
         table_properties.insert(TABLE_VERSION_PROPERTY.to_owned(), "2".to_owned());
         let storage_config =
             build_storage_config_fingerprint(false, &[], None, None, table_properties.clone());
@@ -1245,6 +1242,8 @@ mod tests {
                 total_vortex_bytes: 1024,
                 total_vortex_objects: 15,
                 storage_format: "vortex".to_owned(),
+                startup_time_secs: None,
+                startup_breakdown: Vec::new(),
             },
             api_key: "test-key".to_owned(),
         };
@@ -1287,6 +1286,8 @@ mod tests {
                 total_vortex_bytes: 1,
                 total_vortex_objects: 1,
                 storage_format: "vortex".to_owned(),
+                startup_time_secs: None,
+                startup_breakdown: Vec::new(),
             },
             api_key: "k".to_owned(),
         };

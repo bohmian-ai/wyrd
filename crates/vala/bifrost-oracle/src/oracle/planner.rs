@@ -354,6 +354,8 @@ pub(super) struct CachedVortexLeaf {
     pub(super) pruned_stats: usize,
     /// Pre-pruned file count from Bloom filters (restored onto fresh `df_metrics`).
     pub(super) pruned_bloom: usize,
+    /// Pre-pruned intra-file rows excluded by `kept_row_ranges` (restored onto fresh `df_metrics`).
+    pub(super) pruned_page_index_rows: usize,
 }
 
 /// Inputs to [`OraclePlanner::put_physical_plan`] describing one local,

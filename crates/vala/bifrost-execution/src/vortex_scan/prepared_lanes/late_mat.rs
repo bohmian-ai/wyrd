@@ -430,6 +430,11 @@ async fn gather_q23_winner_payload_inner(
         return Err((e, stepper.ops()));
     }
 
+    let mut cached_reader: Option<(
+        u32,
+        vortex::layout::LayoutReaderRef,
+        vortex::expr::BoundExpression,
+    )> = None;
     let mut cursor = 0_usize;
     while cursor < keys.len() {
         let (part_id, first_row, _) = keys[cursor];
@@ -444,20 +449,34 @@ async fn gather_q23_winner_payload_inner(
             }
             run_end += 1;
         }
+        if cached_reader
+            .as_ref()
+            .is_none_or(|(cached_part, _, _)| *cached_part != part_id)
+        {
+            let reader = match files[part_id as usize]
+                .layout_reader()
+                .map_err(df_vortex_err)
+            {
+                Ok(r) => r,
+                Err(e) => return Err((e, stepper.ops())),
+            };
+            let proj_expr = match select([payload_col], root())
+                .bind(reader.dtype())
+                .map_err(df_vortex_err)
+            {
+                Ok(expr) => expr,
+                Err(e) => return Err((e, stepper.ops())),
+            };
+            cached_reader = Some((part_id, reader, proj_expr));
+        }
+        let (_, reader, proj_expr) = cached_reader.as_ref().expect("reader initialized above");
         let mut target = GatherRunTarget {
             scalars: &mut scalars,
             out_res: out_res.as_mut(),
             stepper: &mut stepper,
         };
-        if let Err(e) = gather_granule_run(
-            &files[part_id as usize],
-            payload_col,
-            g_idx.saturating_mul(granule_u64),
-            &keys[cursor..run_end],
-            &mut target,
-            ctx,
-        )
-        .await
+        if let Err(e) =
+            gather_granule_run(reader, proj_expr, &keys[cursor..run_end], &mut target, ctx).await
         {
             return Err((e, stepper.ops()));
         }
@@ -529,26 +548,21 @@ fn validate_winner_locators(
 /// [`DataFusionError::External`] if layout reading, projection evaluation, or
 /// scalar extraction fails.
 async fn gather_granule_run(
-    file: &VortexFile,
-    payload_col: &str,
-    g_start: u64,
+    reader: &vortex::layout::LayoutReaderRef,
+    proj_expr: &vortex::expr::BoundExpression,
     run_keys: &[(u32, u64, usize)],
     target: &mut GatherRunTarget<'_, '_>,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<()> {
     target.stepper.step("Q23 Phase-2 granule decode")?;
-    let granule_u64 = u64::try_from(GRANULE_ROWS).unwrap_or(u64::MAX);
-    let g_end = g_start.saturating_add(granule_u64).min(file.row_count());
-    let g_len = usize::try_from(g_end - g_start).unwrap_or(usize::MAX);
-    let reader = file.layout_reader().map_err(df_vortex_err)?;
-    let proj_expr = select([payload_col], root())
-        .bind(reader.dtype())
-        .map_err(df_vortex_err)?;
+    let span_start = run_keys[0].1;
+    let span_end = run_keys[run_keys.len() - 1].1.saturating_add(1);
+    let span_len = usize::try_from(span_end - span_start).unwrap_or(usize::MAX);
     let arr = reader
         .projection_evaluation(
-            &(g_start..g_end),
-            &proj_expr,
-            MaskFuture::ready(Mask::new_true(g_len)),
+            &(span_start..span_end),
+            proj_expr,
+            MaskFuture::ready(Mask::new_true(span_len)),
         )
         .map_err(df_vortex_err)?
         .await
@@ -572,7 +586,7 @@ async fn gather_granule_run(
             target.scalars[out_idx] = prev_scalar.clone();
             continue;
         }
-        let local = usize::try_from(row_idx - g_start).unwrap_or(0);
+        let local = usize::try_from(row_idx - span_start).unwrap_or(0);
         let scalar = if has_parent_nulls && !parent_mask.value(local) {
             Scalar::null(nullable_dt.clone())
         } else {

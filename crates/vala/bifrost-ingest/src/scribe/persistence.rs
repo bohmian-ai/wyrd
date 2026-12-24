@@ -23,8 +23,8 @@ use vala_sql::{OperatorPool, ValaPostgres};
 use crate::catalog::{TenantTableBinding, TenantTableKey};
 use crate::contracts::ScribeError;
 use crate::maintenance::StagingFilePublisher;
-use crate::parquet::object_uploader::{
-    BifrostParquetUploader, ParquetObjectIdentity, VerifiedParquetObject,
+use crate::parquet::published_object::{
+    ParquetObjectIdentity, VerifiedParquetObject, verify_published,
 };
 use crate::resources::ScribeResources;
 use crate::resources::scribe_memory::MemoryCategory;

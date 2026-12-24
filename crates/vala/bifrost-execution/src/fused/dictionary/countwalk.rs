@@ -49,7 +49,7 @@ use crate::fused::spec::AggregateOutputMode;
 use crate::hash_partition::table_hash;
 use crate::storage::dictionary::derive::PrefixDelimPattern;
 use crate::storage::file_cache::RetainedFlatDict;
-use crate::vortex_engine::dict_eval::{NativeKernel, detect_native_kernel};
+use crate::vortex_scan::dict_eval::{NativeKernel, detect_native_kernel};
 
 /// Length metric computed over the grouped string/binary column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

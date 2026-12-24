@@ -16,16 +16,16 @@
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
+pub mod aggregate_exec;
 pub mod attempt;
 pub mod diagnostics;
 pub mod engine;
 pub mod errors;
 pub mod fused;
-pub mod hash_partition;
+pub(crate) mod hash_partition;
 pub mod hot_files;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixtures;
-pub mod vortex_engine;
 pub mod vortex_scan;
 
 use bifrost_storage::{catalog, resources, storage, tables, vortex};

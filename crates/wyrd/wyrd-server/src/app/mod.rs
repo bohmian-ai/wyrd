@@ -11,6 +11,7 @@ use crate::config::WyrdServerConfig;
 use crate::state::AppState;
 use wyrd_server_foundation::ServeMode;
 
+pub mod allocator;
 pub mod metrics;
 pub mod peer_plane;
 /// Plain HTTP serving of an assembled router with graceful shutdown.
@@ -37,8 +38,16 @@ pub enum BootExit {
 /// `mode` is `None` to use the configured default (`config.serve.mode`), or
 /// `Some(_)` to override it (the binary passes the `--mode` flag through here).
 /// `parent_committed` reads this process's allocator commitment for the
-/// pressure sampler.
-pub async fn run(mode: Option<ServeMode>, parent_committed: fn() -> u64) -> Result<(), BootExit> {
+/// pressure sampler, and `boot_started` is when this process was entered.
+///
+/// # Errors
+/// Returns [`BootExit::Config`] when configuration is invalid and
+/// [`BootExit::Other`] when boot or serving fails.
+pub async fn run(
+    mode: Option<ServeMode>,
+    parent_committed: fn() -> u64,
+    boot_started: std::time::Instant,
+) -> Result<(), BootExit> {
     let config = WyrdServerConfig::load().map_err(|e| BootExit::Config(Box::new(e)))?;
     production_guards(&config);
 
@@ -47,12 +56,16 @@ pub async fn run(mode: Option<ServeMode>, parent_committed: fn() -> u64) -> Resu
             .map_err(|error| BootExit::Other(Box::new(error)))?;
     let telemetry: Arc<TelemetryGuard> = telemetry_runtime.guard();
     let metrics = config.metrics.enabled.then(|| telemetry_runtime.metrics());
+    let (allocator_purge_delay_ms, allocator_arena_purge_mult) = allocator::active_purge_options();
     info!(
         service.name = config
             .telemetry
             .service_name
             .as_deref()
             .unwrap_or("wyrd-server"),
+        allocator.purge_delay_ms = allocator_purge_delay_ms,
+        allocator.arena_purge_mult = allocator_arena_purge_mult,
+        allocator.purge_hook_installed = server::has_registered_allocator_purge_hook(),
         "wyrd-server starting"
     );
 
@@ -64,7 +77,7 @@ pub async fn run(mode: Option<ServeMode>, parent_committed: fn() -> u64) -> Resu
     // `BoundServer::run` performs and the supervised Forge worker, and are
     // released only once serving has returned. Their drops are non-blocking,
     // which is required because this frame is inside `#[tokio::main]`.
-    let inputs = StartInputs::production(&config, parent_committed)
+    let inputs = StartInputs::production(&config, parent_committed, boot_started)
         .await
         .map_err(|e| BootExit::Other(Box::new(e)))?;
     let BootedServer {
@@ -72,6 +85,7 @@ pub async fn run(mode: Option<ServeMode>, parent_committed: fn() -> u64) -> Resu
         coordination_runtime,
         data_root: _data_root,
         workers,
+        boot_priming: _,
         compaction_runtime,
     } = AppState::start(&config, inputs)
         .await

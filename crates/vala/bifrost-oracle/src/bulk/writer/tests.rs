@@ -307,9 +307,13 @@ fn monotonic_multi_part_load_streams_directly_to_sorted_vortex_parts() {
         Field::new("group_key", DataType::Int64, false),
         Field::new("payload", DataType::Utf8, false),
     ]));
-    let (tx, rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(4);
     let mut expected_keys = Vec::new();
-    for batch_idx in 0..5_i64 {
+    let writer_handle = std::thread::spawn(move || run_bulk_writer(rx, params));
+    // Stream more batches than `SEALER_CHANNEL_CAPACITY` (16) so channel
+    // backpressure guarantees the background sealer encodes early batches and
+    // updates `estimated_bytes` past `roll_target_bytes: 1` before EOF.
+    for batch_idx in 0..20_i64 {
         let keys: Vec<i64> = (0..256_i64).map(|i| batch_idx * 256 + i).collect();
         expected_keys.extend_from_slice(&keys);
         let payloads: Vec<String> = keys
@@ -325,12 +329,17 @@ fn monotonic_multi_part_load_streams_directly_to_sorted_vortex_parts() {
         )
         .expect("build batch");
         let reserved = ReservedBatch::try_new(batch, &pool, "test-mono").expect("reserve");
-        tx.blocking_send(reserved).expect("send");
+        if tx.blocking_send(reserved).is_err() {
+            break;
+        }
     }
     drop(tx);
 
-    let output = run_bulk_writer(rx, params).expect("monotonic bulk load succeeds");
-    assert_eq!(output.rows_loaded, 256 * 5);
+    let output = writer_handle
+        .join()
+        .expect("bulk writer thread")
+        .expect("monotonic bulk load succeeds");
+    assert_eq!(output.rows_loaded, 256 * 20);
     assert!(
         output.data_files.len() >= 2,
         "expected multiple rolled sorted parts, got {}",
@@ -502,6 +511,73 @@ fn cold_start_single_wraparound_routes_to_unsorted_buffer_for_single_part() {
 
     let decoded = decode_and_verify_sorted_parts(dir.path(), &output, 1);
     assert_eq!(decoded, vec![30, 40]);
+}
+
+/// Batches whose Arrow buffers retain far more memory than their rows encode
+/// to, as empty string columns sliced from a decoded IPC frame do, stay in one
+/// part: only the estimated encoded size rolls a part.
+#[test]
+fn memory_retained_by_queued_batches_never_rolls_a_part() {
+    const RETAINED_BYTES: usize = 2 << 20;
+    const ROWS: usize = 64;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn ObjectStore> = Arc::new(
+        object_store::local::LocalFileSystem::new_with_prefix(dir.path()).expect("local store"),
+    );
+    let pool = crate::resources::bounded_memory_pool(64 << 20);
+    let warehouse = format!("file://{}", dir.path().display());
+    let params = BulkWriterParams {
+        tenant: DataTenantId::new_v7(),
+        table_fqn: "bifrost.datasets.sorted_parts".to_owned(),
+        table_location: format!("{warehouse}/tables/retained_memory"),
+        warehouse_prefix: warehouse,
+        definition: sorted_test_table_definition(),
+        bulk_op_id: Uuid::now_v7(),
+        attribution: Attribution::unresolved(),
+        workload: None,
+        request_id: RequestId::now_v7(),
+        receipt_micros: 1_700_000_000_000_000,
+        roll_target_bytes: 1 << 20,
+        max_open_partitions: 8,
+        objects: store,
+        runtime: rt.handle().clone(),
+        memory_pool: Arc::clone(&pool),
+        uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+        cancel: CancellationToken::new(),
+        effective_cpu: 4,
+    };
+    let user_schema = Arc::new(Schema::new(vec![
+        Field::new("group_key", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+
+    let (tx, rx) = mpsc::channel(8);
+    for first_key in [0_i64, 1_000, 2_000, 3_000] {
+        let keys = arrow::array::Int64Array::from_iter_values((first_key..).take(ROWS));
+        let empty_strings = arrow::array::StringArray::new(
+            arrow::buffer::OffsetBuffer::new_zeroed(ROWS),
+            arrow::buffer::Buffer::from(vec![0_u8; RETAINED_BYTES]).slice_with_length(0, 0),
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&user_schema),
+            vec![Arc::new(keys), Arc::new(empty_strings)],
+        )
+        .expect("build batch");
+        assert!(batch.get_array_memory_size() > RETAINED_BYTES);
+        let reserved = ReservedBatch::try_new(batch, &pool, "test-retained").expect("reserve");
+        tx.blocking_send(reserved).expect("send");
+    }
+    drop(tx);
+
+    let output = run_bulk_writer(rx, params).expect("sorted bulk load succeeds");
+    assert_eq!(output.rows_loaded, 4 * ROWS as u64);
+    assert_eq!(output.data_files.len(), 1);
 }
 
 /// Option A (c): Unsorted load sorts admitted chunks in memory into

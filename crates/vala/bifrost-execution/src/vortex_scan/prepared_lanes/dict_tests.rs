@@ -42,12 +42,12 @@ fn prepared_dict_reuses_retained_flat_dict_slices_and_fp128_once() {
     let flat = make_test_flat_dict(&["alpha", "beta", "gamma", "delta", "epsilon"]);
     let CacheOutcome::Cached(entry) = file_cache
         .get_or_insert_flat_dict(
-            FlatDictKey {
-                tenant_id: DataTenantId::new_v7(),
-                object: ObjectIdentity::from_path("tenant/a1_test.vortex", None),
-                col_id: 7,
-                dict_slice_id: 0,
-            },
+            FlatDictKey::logical(
+                DataTenantId::new_v7(),
+                ObjectIdentity::from_path("tenant/a1_test.vortex", None),
+                7,
+                0,
+            ),
             flat.retained_bytes(),
             || Ok::<_, ()>(flat),
         )
@@ -93,7 +93,6 @@ fn prepared_dict_reuses_retained_flat_dict_slices_and_fp128_once() {
         FingerprintKeys::process(),
         &pool,
         &cancel,
-        &session,
         &mut ctx,
     )
     .expect("open")
@@ -137,12 +136,12 @@ fn hashed_fingerprints_count_actual_hashes() {
     let flat = make_test_flat_dict(&["x", "y", "z"]);
     let CacheOutcome::Cached(entry) = cache
         .get_or_insert_flat_dict(
-            FlatDictKey {
-                tenant_id: DataTenantId::new_v7(),
-                object: ObjectIdentity::from_path("tenant/e11_hashed.vortex", None),
-                col_id: 3,
-                dict_slice_id: 0,
-            },
+            FlatDictKey::logical(
+                DataTenantId::new_v7(),
+                ObjectIdentity::from_path("tenant/e11_hashed.vortex", None),
+                3,
+                0,
+            ),
             flat.retained_bytes(),
             || Ok::<_, ()>(flat),
         )
@@ -163,12 +162,12 @@ fn prepared_dict_fp128_slot_retries_cleanly_after_cancelled_build() {
     let flat = make_test_flat_dict(&["k0", "k1", "k2"]);
     let CacheOutcome::Cached(entry) = cache
         .get_or_insert_flat_dict(
-            FlatDictKey {
-                tenant_id: DataTenantId::new_v7(),
-                object: ObjectIdentity::from_path("tenant/a1_retry.vortex", None),
-                col_id: 9,
-                dict_slice_id: 0,
-            },
+            FlatDictKey::logical(
+                DataTenantId::new_v7(),
+                ObjectIdentity::from_path("tenant/a1_retry.vortex", None),
+                9,
+                0,
+            ),
             flat.retained_bytes(),
             || Ok::<_, ()>(flat),
         )
@@ -366,7 +365,7 @@ fn uncached_onpair_lane_admits_decode_and_pins_charge_to_part() {
 ///
 /// Panics if an assertion of
 /// [`uncached_onpair_lane_admits_decode_and_pins_charge_to_part`] fails.
-fn assert_uncached_onpair_lane_admits_decode(session: &VortexSession) {
+fn assert_uncached_onpair_lane_admits_decode(session: &vortex::session::VortexSession) {
     let mut ctx = session.create_execution_ctx();
     let plain = VarBinViewArray::from_iter_str(["a", "b", "ab", "abc"]).into_array();
     let values = vortex_onpair::onpair_compress(&plain, vortex_onpair::Config::default(), &mut ctx)
@@ -379,8 +378,7 @@ fn assert_uncached_onpair_lane_admits_decode(session: &VortexSession) {
     let cancel = CancellationToken::new();
     let keys = FingerprintKeys::process();
     let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
-    let Err(err) =
-        open_prepared_dict_lane_and_part(&dict, &[], keys, &tiny, &cancel, session, &mut ctx)
+    let Err(err) = open_prepared_dict_lane_and_part(&dict, &[], keys, &tiny, &cancel, &mut ctx)
     else {
         panic!("tiny pool must refuse the decode");
     };
@@ -391,7 +389,7 @@ fn assert_uncached_onpair_lane_admits_decode(session: &VortexSession) {
     assert_eq!(tiny.reserved(), 0);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
     let (lane, part, _) =
-        open_prepared_dict_lane_and_part(&dict, &[], keys, &pool, &cancel, session, &mut ctx)
+        open_prepared_dict_lane_and_part(&dict, &[], keys, &pool, &cancel, &mut ctx)
             .expect("open")
             .expect("lane");
     let TextPart::DirectVarBinView(vbv) = &part else {
@@ -431,7 +429,7 @@ fn unsupported_codes_are_sliced_and_admitted_before_decode() {
     let cancel = CancellationToken::new();
     let keys = FingerprintKeys::process();
     let (lane, _part, _) =
-        open_prepared_dict_lane_and_part(&sliced, &[], keys, &pool, &cancel, &session, &mut ctx)
+        open_prepared_dict_lane_and_part(&sliced, &[], keys, &pool, &cancel, &mut ctx)
             .expect("open")
             .expect("lane");
     let charge = lane.decoded_codes_charge.as_ref().expect("fallback decode");

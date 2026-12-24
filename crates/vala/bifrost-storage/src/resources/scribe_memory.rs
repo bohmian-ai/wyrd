@@ -50,7 +50,7 @@ pub struct MemorySnapshot {
     pub scribe_limit_bytes: usize,
     /// Oracle child bytes currently charged.
     pub oracle_total_bytes: usize,
-    /// Legacy Oracle process-reservation limit used outside query envelopes.
+    /// Oracle process-reservation limit used outside query envelopes.
     pub oracle_limit_bytes: usize,
     /// Total charged bytes by category in enum order.
     pub categories: [usize; MEMORY_CATEGORY_COUNT],
@@ -89,28 +89,6 @@ impl MemorySnapshot {
     #[must_use]
     pub fn total_bytes(self) -> usize {
         self.scribe_total_bytes
-    }
-
-    /// Effective pressure as a percentage of the most constrained active
-    /// governor, the process ledger other capabilities share included.
-    #[must_use]
-    pub fn effective_pressure_percent(self) -> usize {
-        let managed = self
-            .total_bytes()
-            .saturating_mul(100)
-            .checked_div(self.scribe_limit_bytes.max(1))
-            .unwrap_or(100);
-        let parent = self
-            .bifrost_total_bytes
-            .saturating_mul(100)
-            .checked_div(self.bifrost_limit_bytes.max(1))
-            .unwrap_or(100);
-        let process = self
-            .process_used_bytes
-            .saturating_mul(100)
-            .checked_div(self.process_limit_bytes.max(1))
-            .unwrap_or(100);
-        managed.max(parent).max(process)
     }
 
     /// Ingress occupancy as a percent of the ingress ceiling.

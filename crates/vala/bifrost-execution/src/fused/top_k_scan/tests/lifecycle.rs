@@ -39,7 +39,7 @@ async fn lifecycle_write_vortex_batch(
 
 /// Generates a deterministic, incompressible printable-ASCII payload of `len`
 /// bytes seeded by `seed` so Vortex column segments exceed the 64 KiB initial
-/// tail-read window instead of collapsing under constant/dictionary/FSST
+/// tail-read window instead of collapsing under constant/dictionary/`OnPair`
 /// compression.
 ///
 /// # Panics
@@ -304,7 +304,7 @@ async fn assert_lifecycle_phase2_oom(
         Arc::clone(inner_store),
         Arc::clone(schema),
         2,
-        588 * 1024,
+        360 * 1024,
     );
     let plan = ctx
         .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 16")
@@ -340,7 +340,9 @@ async fn assert_lifecycle_phase2_oom(
             Err(DataFusionError::ResourcesExhausted(ref msg))
                 if msg.contains("VortexTopKScanExec[phase2_fetch]")
         ),
-        "{label}: expected ResourcesExhausted from VortexTopKScanExec[phase2_fetch], got {res:?}"
+        "{label}: expected ResourcesExhausted from VortexTopKScanExec[phase2_fetch] (peak={}, active={}), got {res:?}",
+        peak_pool.peak_reserved(),
+        controlled.peak_active()
     );
     assert!(
         peak_pool.peak_reserved() >= min_expected_peak,
@@ -749,7 +751,7 @@ fn lifecycle_build_early_stop_batch_and_evidence(
                 Some(0),
                 true,
             ),
-            granules,
+            granules: granules.into(),
         }],
     });
     let evidence = PartSortEvidence {
@@ -1265,7 +1267,7 @@ fn lifecycle_attach_startup_evidence(fsc: &mut FileScanConfig, parts: &[StartupP
                 columns: vec![PreparedColumnStats {
                     col_id: 1,
                     file_stats: g.clone(),
-                    granules: vec![g],
+                    granules: vec![g].into(),
                 }],
             })),
         };

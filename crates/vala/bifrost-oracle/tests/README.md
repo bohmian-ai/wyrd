@@ -63,7 +63,7 @@ mise run test:bifrost                  # lib + integration + doc tests, whole
 
 # One test while iterating:
 mise exec -- cargo test --locked -p bifrost-oracle \
-  --features test-support,bench-support --test integration \
+  --features test-support --test integration \
   -- oracle::distributed::file_count_size_and_hash_partition_assignments_are_exact \
   --exact --nocapture --test-threads=1
 ```

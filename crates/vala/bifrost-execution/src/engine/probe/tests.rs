@@ -101,6 +101,8 @@ fn assert_pipelined_matches_scalar_mode(
         filled: false,
         processed: 0,
         ops: 0,
+        compact_2x4_blocks: 0,
+        compact_2x4_records: 0,
         cand: CountCandidates::none(),
     };
     let cf_pipe = p_pipe.visit_block(block).expect("pipelined probe");
@@ -122,6 +124,8 @@ fn assert_pipelined_matches_scalar_mode(
         filled: false,
         processed: 0,
         ops: 0,
+        compact_2x4_blocks: 0,
+        compact_2x4_records: 0,
         cand: CountCandidates::none(),
     };
     let cf_scal = match (pure_dedup, desc.key_words, rw) {
@@ -167,6 +171,8 @@ fn assert_pipelined_matches_scalar_mode(
         filled: false,
         processed: 0,
         ops: 0,
+        compact_2x4_blocks: 0,
+        compact_2x4_records: 0,
         cand: CountCandidates::none(),
     };
     let cf_gen = p_gen.visit_block_generic(block).expect("generic probe");
@@ -295,6 +301,8 @@ fn fresh_probe<'a>(
         filled: false,
         processed: 0,
         ops: 0,
+        compact_2x4_blocks: 0,
+        compact_2x4_records: 0,
         cand,
     }
 }
@@ -969,6 +977,8 @@ fn probe_candidates(
         filled: false,
         processed: 0,
         ops: 0,
+        compact_2x4_blocks: 0,
+        compact_2x4_records: 0,
         cand: CountCandidates::open(form, desc, &topk_header(1, thr), ids),
     };
     assert!(probe.visit_block(block).expect("probe").is_continue());

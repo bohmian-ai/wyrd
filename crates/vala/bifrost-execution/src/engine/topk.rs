@@ -2,11 +2,14 @@
 //! cancellation polling.
 
 use std::cmp::Ordering;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::task::{Context, Wake, Waker};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::region::OWNER_HDR_BYTES;
 use super::{MOVING_BIT, RecordDesc};
@@ -75,7 +78,7 @@ impl CancelFlag {
         Self { token, watcher }
     }
 
-    /// Borrows the underlying [`CancellationToken`] for boundaries and legacy APIs.
+    /// Borrows the underlying [`CancellationToken`] for boundary checks.
     #[inline]
     #[must_use]
     pub(crate) const fn token(&self) -> &CancellationToken {
@@ -134,6 +137,73 @@ pub(crate) fn check_cancel(cancel: &CancellationToken) -> DataFusionResult<()> {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
     Ok(())
+}
+
+/// Shared wake target backing [`T1CancelRegistration`], publishing confirmed
+/// source cancellation with release ordering and ignoring spurious wakes.
+struct T1CancelSignal {
+    /// Worker-local atomic cancellation bit written with `Release` and polled
+    /// with `Acquire`.
+    cancelled: AtomicBool,
+    /// Shared query cancellation source verified before setting `cancelled`.
+    source: CancellationToken,
+}
+
+impl Wake for T1CancelSignal {
+    /// Publishes cancellation if `self.source` is cancelled.
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    /// Publishes cancellation with release ordering only after confirming
+    /// `self.source.is_cancelled()`, ignoring spurious wakes.
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.source.is_cancelled() {
+            self.cancelled.store(true, AtomicOrdering::Release);
+        }
+    }
+}
+
+/// Worker-lifetime synchronous cancellation publication adapter exposing only
+/// `&AtomicBool` to `T1` rollover and pool flush paths without spawning tasks
+/// or locking the shared [`CancellationToken`] during execution.
+pub(crate) struct T1CancelRegistration {
+    /// Shared wake target holding the worker-local atomic cancellation bit.
+    signal: Arc<T1CancelSignal>,
+    /// Registered cancellation future kept alive until worker teardown so
+    /// dropping it unregisters the waiter from `source`.
+    _registration: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl T1CancelRegistration {
+    /// Registers once against `source` and polls the cancellation future once
+    /// synchronously so an already-cancelled token publishes immediately and
+    /// any later `source.cancel()` publishes synchronously via `Wake`.
+    #[must_use]
+    pub(crate) fn new(source: CancellationToken) -> Self {
+        let signal = Arc::new(T1CancelSignal {
+            cancelled: AtomicBool::new(false),
+            source: source.clone(),
+        });
+        let mut registration = Box::pin(source.cancelled_owned());
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut cx = Context::from_waker(&waker);
+        if registration.as_mut().poll(&mut cx).is_ready() {
+            signal.cancelled.store(true, AtomicOrdering::Release);
+        }
+        Self {
+            signal,
+            _registration: registration,
+        }
+    }
+
+    /// Borrows the worker-local atomic flag observed with acquire ordering by
+    /// `T1` cold rollover and flush checkpoints.
+    #[inline]
+    #[must_use]
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.signal.cancelled
+    }
 }
 
 /// Persistent bounded-interval cancellation poller spanning repeated short
@@ -750,98 +820,6 @@ pub(crate) fn sort_count_topk(
     for end in (1..len).rev() {
         swap_slices(result, base, base + end * rw, rw);
         sift_down_worst_count(result, base, end, cfg, 0, poll)?;
-    }
-    Ok(())
-}
-
-/// Prepared descriptor and comparison configuration for key-ordered Top-K.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct KeyTopConfig<'a> {
-    /// Physical record descriptor.
-    pub(crate) desc: &'a RecordDesc,
-    /// Borrowed prepared key ordering semantics.
-    pub(crate) key_cmp: &'a KeyTieCmp,
-}
-
-/// Offers one record to the key-ordered Top-K array using `cfg.key_cmp`
-/// ascending while polling cancellation every [`CANCEL_POLL_INTERVAL`]
-/// operations across calls.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] if `poll` triggers cancellation during
-/// worst-key selection.
-#[cfg(test)]
-pub(crate) fn offer_key_topk(
-    result: &mut [u64],
-    header: &mut OwnerHeader,
-    k: usize,
-    cfg: KeyTopConfig<'_>,
-    rec: &[u64],
-    poll: &mut CancelPoll<'_>,
-) -> DataFusionResult<()> {
-    if k == 0 {
-        return Ok(());
-    }
-    let rw = cfg.desc.words();
-    let kw = cfg.desc.key_words;
-    let base = OWNER_HDR_BYTES / 8;
-    let len = header.len as usize;
-    if len < k {
-        let dst = base + len * rw;
-        result[dst..dst + rw].copy_from_slice(rec);
-        header.len += 1;
-        return Ok(());
-    }
-    let mut max_idx = 0;
-    for i in 1..len {
-        poll.step()?;
-        let cur = &result[base + i * rw..base + (i + 1) * rw];
-        let max_rec = &result[base + max_idx * rw..base + (max_idx + 1) * rw];
-        if compare_keys(cfg.key_cmp, kw, cur, max_rec) == Ordering::Greater {
-            max_idx = i;
-        }
-    }
-    poll.step()?;
-    let max_rec = &result[base + max_idx * rw..base + (max_idx + 1) * rw];
-    if compare_keys(cfg.key_cmp, kw, rec, max_rec) == Ordering::Less {
-        let dst = base + max_idx * rw;
-        result[dst..dst + rw].copy_from_slice(rec);
-    }
-    Ok(())
-}
-
-/// Sorts retained key Top-K records in ascending `cfg.key_cmp` order while
-/// polling cancellation at least every [`CANCEL_POLL_INTERVAL`] comparisons.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] if `poll` triggers cancellation during
-/// sorting.
-#[cfg(test)]
-pub(crate) fn sort_key_topk(
-    result: &mut [u64],
-    len: usize,
-    cfg: KeyTopConfig<'_>,
-    poll: &mut CancelPoll<'_>,
-) -> DataFusionResult<()> {
-    let rw = cfg.desc.words();
-    let kw = cfg.desc.key_words;
-    let base = OWNER_HDR_BYTES / 8;
-    for i in 0..len {
-        let mut best = i;
-        for j in (i + 1)..len {
-            poll.step()?;
-            let rj = &result[base + j * rw..base + (j + 1) * rw];
-            let rb = &result[base + best * rw..base + (best + 1) * rw];
-            if compare_keys(cfg.key_cmp, kw, rj, rb) == Ordering::Less {
-                best = j;
-            }
-        }
-        if best != i {
-            swap_slices(result, base + i * rw, base + best * rw, rw);
-        }
     }
     Ok(())
 }

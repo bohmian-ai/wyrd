@@ -10,11 +10,11 @@
 //!   and latch a permanent decline if converted density fails retention
 //!   (`24 * touched > 10 * counted_rows`).
 //! - Admitting another dictionary part flushes and clears all touched
-//!   counters before binding it; a finished single-key part can instead be
-//!   parked ([`FrontLight::park`]) and folded by code into a peer over the
-//!   same dictionary ([`FrontLight::absorb`]).
+//!   counters before binding it; each worker converts its bound part locally
+//!   into `T1` on part change or finish.
 
 use std::ops::Range;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -25,7 +25,7 @@ use vortex::encodings::fastlanes::TileValidity;
 use super::key::{CodeRepresentative, write_str_image};
 use super::t1::{BlockSink, MachineFacts, T1, T1Writer};
 pub(crate) use super::t1_batch::CompactCountWriter;
-use super::topk::{CANCEL_POLL_INTERVAL, check_cancel};
+use super::topk::{CANCEL_POLL_INTERVAL, T1CancelRegistration, check_cancel};
 use super::{
     MINCODE_NONE, RecordDesc, SlotKind, open_record_keys, set_record_null_seen, set_record_valid,
 };
@@ -614,59 +614,101 @@ impl FrontPlan {
             && offset(key.rep_slot) == Some(3)
     }
 
-    /// Returns the [`FrontLight`] storage words a single-key claim of
-    /// `claim_rows` rows over `ncodes` codes binds: `2 * ncodes` when it counts
-    /// in 4 ways, else `ncodes` packed `u32` counts rounded to whole word pairs.
+    /// Computes the `(capacity, count_words, touched_words, total_words)`
+    /// workspace geometry for `ncodes` active codes (or multi-key tuples)
+    /// and `four_way` lane selection.
+    ///
+    /// `capacity` rounds `ncodes` up to a power of two (at least
+    /// [`LIGHT_MIN_CODES`]) and doubles as the 4-way lane stride.
+    /// `touched_words` includes one extra `u64` (`8` bytes) of overrun tail
+    /// past the touched-code list so branchless insertion can unconditionally
+    /// store each candidate code before checking `old == 0`.
     #[inline]
     #[must_use]
-    const fn single_front_words(&self, claim_rows: u64, ncodes: usize) -> usize {
-        if self.cost.ways_eligible(1, claim_rows, ncodes, self.groups) {
-            ncodes.saturating_mul(2)
+    pub(crate) const fn workspace_geometry(
+        ncodes: usize,
+        four_way: bool,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let Some(next_pow2) = ncodes.checked_next_power_of_two() else {
+            return None;
+        };
+        let capacity = if next_pow2 < LIGHT_MIN_CODES {
+            LIGHT_MIN_CODES
         } else {
-            ncodes.div_ceil(2).saturating_mul(2)
+            next_pow2
+        };
+        let ways = if four_way { LIGHT_WAYS } else { 1 };
+        let Some(lanes) = capacity.checked_mul(ways) else {
+            return None;
+        };
+        let count_words = lanes.div_ceil(2);
+        let Some(touched_words) = capacity.div_ceil(2).checked_add(1) else {
+            return None;
+        };
+        let Some(total_words) = count_words.checked_add(touched_words) else {
+            return None;
+        };
+        Some((capacity, count_words, touched_words, total_words))
+    }
+
+    /// Returns the [`FrontLight`] storage words a single-key window of
+    /// `window_rows` rows over `ncodes` codes binds using rounded power-of-two
+    /// capacity plus the `8`-byte touched-list overrun word, or `None` on
+    /// arithmetic overflow.
+    #[inline]
+    #[must_use]
+    const fn single_front_words(&self, window_rows: u64, ncodes: usize) -> Option<usize> {
+        let four_way = self.cost.ways_eligible(1, window_rows, ncodes, self.groups);
+        match Self::workspace_geometry(ncodes, four_way) {
+            Some((_, _, _, total_words)) => Some(total_words),
+            None => None,
         }
     }
 
-    /// Chooses how one single-key dictionary claim of `claim_rows` rows over a
-    /// `dict_len`-code dictionary is aggregated, given `front_words` of
-    /// [`FrontLight`] storage.
+    /// Chooses how one single-key dictionary claim of `claim_rows` rows and
+    /// `window_rows` first-window rows over a `dict_len`-code dictionary is
+    /// aggregated, given `front_words` of [`FrontLight`] storage.
     ///
     /// The claim takes [`SingleClaimRoute::Front`] only when `dict_len` is in
-    /// `1..=`[`LIGHT_MAX_CODES`], [`FrontCostFacts::claim_takes`] holds (its
-    /// rows touch codes densely enough that counting then walking the counts
-    /// beats a record per run), and its counts fit `front_words`. Every other
-    /// claim takes [`SingleClaimRoute::Direct`]. Passing `front_words = 0`
-    /// therefore always yields `Direct`.
+    /// `1..=`[`LIGHT_MAX_CODES`], [`FrontCostFacts::claim_takes`] holds on
+    /// `claim_rows`, and the workspace sized for `window_rows` (4-way vs
+    /// 1-way) fits `front_words`. Every other claim takes
+    /// [`SingleClaimRoute::Direct`]. Passing `front_words = 0` therefore
+    /// always yields `Direct`.
     #[must_use]
     pub(crate) const fn single_claim_route(
         &self,
         front_words: usize,
         claim_rows: u64,
+        window_rows: u64,
         dict_len: usize,
     ) -> SingleClaimRoute {
-        match self.single_claim_words(claim_rows, dict_len) {
+        match self.single_claim_words(claim_rows, window_rows, dict_len) {
             Some(words) if words <= front_words => SingleClaimRoute::Front,
             _ => SingleClaimRoute::Direct,
         }
     }
 
     /// Returns the [`FrontLight`] storage words a single-key claim of
-    /// `claim_rows` rows over a `dict_len`-code dictionary needs, or `None`
-    /// when the claim is not eligible for [`SingleClaimRoute::Front`] at any
-    /// storage size (an empty dictionary, one past [`LIGHT_MAX_CODES`], or
-    /// rows too few to amortize the counts). Callers grow storage to this
-    /// size before [`Self::single_claim_route`] decides.
+    /// `claim_rows` rows and `window_rows` first-window rows over a
+    /// `dict_len`-code dictionary needs, or `None` when the claim is not
+    /// eligible for [`SingleClaimRoute::Front`] at any storage size (an empty
+    /// dictionary, one past [`LIGHT_MAX_CODES`], or `claim_rows` too few to
+    /// amortize the counts). Single-key admission uses `claim_rows`, while
+    /// 4-way sizing uses `window_rows`. Callers grow storage to this size
+    /// before [`Self::single_claim_route`] decides.
     #[must_use]
     pub(crate) const fn single_claim_words(
         &self,
         claim_rows: u64,
+        window_rows: u64,
         dict_len: usize,
     ) -> Option<usize> {
         if dict_len != 0
             && dict_len <= LIGHT_MAX_CODES
             && self.cost.claim_takes(claim_rows, dict_len)
         {
-            Some(self.single_front_words(claim_rows, dict_len))
+            self.single_front_words(window_rows, dict_len)
         } else {
             None
         }
@@ -891,6 +933,8 @@ struct BoundPart {
     part_id: u32,
     nkeys: usize,
     product: usize,
+    /// Power-of-two capacity (`>= LIGHT_MIN_CODES`) used as the 4-way lane stride.
+    capacity: usize,
     cnt_words: usize,
     four_way: bool,
     touched_len: usize,
@@ -989,6 +1033,8 @@ pub(crate) struct FrontLight<'a> {
     declined: bool,
     /// Bound dictionary part, flushed on rebind, `u32` overflow, growth, or `finish`.
     bound: Option<BoundPart>,
+    /// Worker-lifetime synchronous atomic cancellation registration for `T1`.
+    cancel_reg: Option<T1CancelRegistration>,
 }
 
 impl<'a> FrontLight<'a> {
@@ -1008,13 +1054,23 @@ impl<'a> FrontLight<'a> {
                 storage.len()
             )));
         }
+        let cancel_reg = plan.cancel.clone().map(T1CancelRegistration::new);
         Ok(Self {
             storage: FrontStorage::Borrowed(storage),
             plan,
             clean_cnt_words: 0,
             declined,
             bound: None,
+            cancel_reg,
         })
+    }
+
+    /// Borrows this front counter's worker-lifetime atomic cancellation flag,
+    /// when a cancellation token was attached to its [`FrontPlan`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn cancel_flag(&self) -> Option<&AtomicBool> {
+        self.cancel_reg.as_ref().map(T1CancelRegistration::flag)
     }
 
     /// Returns whether multi-key decline has been latched for this operator.
@@ -1088,14 +1144,13 @@ impl<'a> FrontLight<'a> {
 
     /// Grows counter storage to hold at least `words` before a claim binds.
     ///
-    /// Returns `Ok(true)` when storage already holds `words` or grew to the
-    /// next power of two at or above `words` (at most [`LIGHT_MAX_CODES`]
-    /// words unless `words` itself is larger). Growth flushes any bound part
-    /// into `producer`, then checks out a dirty buffer from `depot`, which
-    /// charges `pool` before allocating; a refused charge returns `Ok(false)`
-    /// with nothing charged, leaving the current storage in place so the
-    /// caller routes the claim direct. A previously grown buffer returns to
-    /// `depot`. A declined (bypass-only) operator never grows.
+    /// Returns `Ok(true)` when storage already holds `words` or grew to
+    /// `words`. Growth flushes any bound part into `producer`, then checks out
+    /// a dirty buffer from `depot`, which charges `pool` before allocating; a
+    /// refused charge returns `Ok(false)` with nothing charged, leaving the
+    /// current storage in place so the caller routes the claim direct. A
+    /// previously grown buffer returns to `depot`. A declined (bypass-only)
+    /// operator never grows.
     ///
     /// # Errors
     ///
@@ -1118,8 +1173,7 @@ impl<'a> FrontLight<'a> {
             return Ok(false);
         }
         self.flush_bound(producer, sink)?;
-        let target = words.next_power_of_two().min(LIGHT_MAX_CODES).max(words);
-        let grown = match checkout_bounded_scratch(depot, target, label, pool) {
+        let grown = match checkout_bounded_scratch(depot, words, label, pool) {
             Ok(grown) => grown,
             Err(DataFusionError::ResourcesExhausted(_)) => return Ok(false),
             Err(e) => return Err(e),
@@ -1189,6 +1243,8 @@ impl<'a> FrontLight<'a> {
     }
 
     /// Evaluates single-key and multi-key admission thresholds for `window`.
+    /// Single-key admission uses `window.claim_rows`, 4-way eligibility uses
+    /// `window.window_rows`, and multi-key admission uses `window.window_rows`.
     fn admit_new_part<C>(&self, window: &CodeWindow<'_, C>) -> bool {
         let nkeys = window.keys.len();
         let Some((product, _strides)) = compute_product_and_strides(window.keys) else {
@@ -1199,22 +1255,27 @@ impl<'a> FrontLight<'a> {
         }
         if nkeys == 1 {
             let ncodes = window.keys[0].dict_len;
+            let Some(total_words) = self.plan.single_front_words(window.window_rows, ncodes) else {
+                return false;
+            };
             return self.plan.cost.claim_takes(window.claim_rows, ncodes)
-                && self.plan.single_front_words(window.claim_rows, ncodes) <= self.storage.len();
+                && total_words <= self.storage.len();
         }
-        if (product as u64).saturating_mul(LIGHT_ROWS_A_COUNT) > window.claim_rows {
+        if (product as u64).saturating_mul(LIGHT_ROWS_A_COUNT) > window.window_rows {
             return false;
         }
-        let words_needed = product.div_ceil(2).saturating_mul(2);
-        words_needed <= self.storage.len()
+        FrontPlan::workspace_geometry(product, false)
+            .is_some_and(|(_, _, _, total_words)| total_words <= self.storage.len())
     }
 
     /// Binds `window`'s dictionary part and zeroes any uncleaned prefix words.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Internal`] if key product computation overflows
-    /// after admission.
+    /// Returns [`DataFusionError::Internal`] if key product or geometry
+    /// computation overflows after admission, or
+    /// [`DataFusionError::ResourcesExhausted`] if `self.storage` is smaller
+    /// than the required workspace geometry.
     fn bind_part<C>(&mut self, window: &CodeWindow<'_, C>) -> DataFusionResult<()> {
         let nkeys = window.keys.len();
         let (product, strides) = compute_product_and_strides(window.keys).ok_or_else(|| {
@@ -1224,12 +1285,17 @@ impl<'a> FrontLight<'a> {
             && self
                 .plan
                 .cost
-                .ways_eligible(1, window.claim_rows, product, self.plan.groups);
-        let cnt_words = if four_way {
-            product.saturating_mul(2)
-        } else {
-            product.div_ceil(2)
-        };
+                .ways_eligible(1, window.window_rows, product, self.plan.groups);
+        let (capacity, cnt_words, _, total_words) =
+            FrontPlan::workspace_geometry(product, four_way).ok_or_else(|| {
+                DataFusionError::Internal("front light geometry overflow".to_owned())
+            })?;
+        if total_words > self.storage.len() {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "front light storage words {} below required {total_words}",
+                self.storage.len()
+            )));
+        }
         if cnt_words > self.clean_cnt_words {
             self.storage.words()[self.clean_cnt_words..cnt_words].fill(0);
         }
@@ -1253,6 +1319,7 @@ impl<'a> FrontLight<'a> {
             part_id: window.part_id,
             nkeys,
             product,
+            capacity,
             cnt_words,
             four_way,
             touched_len: 0,
@@ -1288,9 +1355,11 @@ impl<'a> FrontLight<'a> {
             }
             return Ok(FrontDecision::Consumed);
         }
+        let cancel_flag = self.cancel_reg.as_ref().map(T1CancelRegistration::flag);
         accumulate_multi_key(
             self.storage.words(),
             &self.plan,
+            cancel_flag,
             bound,
             window,
             producer,
@@ -1299,33 +1368,48 @@ impl<'a> FrontLight<'a> {
         Ok(FrontDecision::Consumed)
     }
 
-    /// Flushes the bound part into `producer`, re-zeroing `storage[..clean_cnt_words]`;
-    /// a multi-key part that failed retention latches `declined`.
+    /// Flushes the bound part into `producer`, re-zeroing accepted counters
+    /// only after each fallible emit succeeds; a failed flush keeps the
+    /// binding, unaccepted counts, and unemitted null count intact for retry.
+    /// A multi-key part that failed retention latches `declined`.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] on cancellation, unexpected `NULL` in a
     /// non-nullable key, or `producer` push failure.
-    fn flush_bound(
+    pub(crate) fn flush_bound(
         &mut self,
         producer: &mut T1<'_>,
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
         check_cancel_opt(self.plan.cancel.as_ref())?;
-        let Some(bound) = self.bound.take() else {
+        let Some(bound) = self.bound.as_mut() else {
             return Ok(());
         };
-        if let Some(key) = bound.keys[0].as_ref().filter(|_| bound.nkeys == 1) {
-            let part = (key, bound.part_id, bound.null_count);
-            let counts = SingleCounts::Bound(self.storage.words(), &bound);
-            flush_single_key(&self.plan, counts, part, producer, sink)?;
+        let cancel_flag = self.cancel_reg.as_ref().map(T1CancelRegistration::flag);
+        if bound.nkeys == 1 {
+            flush_single_key(
+                &self.plan,
+                cancel_flag,
+                self.storage.words(),
+                bound,
+                producer,
+                sink,
+            )?;
         } else {
-            let retain_ok =
-                flush_multi_key(self.storage.words(), &self.plan, &bound, producer, sink)?;
+            let retain_ok = flush_multi_key(
+                self.storage.words(),
+                &self.plan,
+                cancel_flag,
+                bound,
+                producer,
+                sink,
+            )?;
             if !retain_ok {
                 self.declined = true;
             }
         }
+        self.bound = None;
         Ok(())
     }
 }
@@ -1427,10 +1511,11 @@ fn accumulate_four_way_fast<C: Copy + Into<u32>>(
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
     let dict_len = bound.product;
-    let o0 = (base_row & 3) * dict_len;
-    let o1 = ((base_row + 1) & 3) * dict_len;
-    let o2 = ((base_row + 2) & 3) * dict_len;
-    let o3 = ((base_row + 3) & 3) * dict_len;
+    let stride = bound.capacity;
+    let o0 = (base_row & 3) * stride;
+    let o1 = ((base_row + 1) & 3) * stride;
+    let o2 = ((base_row + 2) & 3) * stride;
+    let o3 = ((base_row + 3) & 3) * stride;
     let chunk_poll = CANCEL_POLL_INTERVAL / LIGHT_WAYS;
     let (chunks, tail) = codes.as_chunks::<LIGHT_WAYS>();
     for (chunk_idx, &[c0, c1, c2, c3]) in chunks.iter().enumerate() {
@@ -1457,7 +1542,7 @@ fn accumulate_four_way_fast<C: Copy + Into<u32>>(
                 "dictionary code {ci} exceeds dict_len {dict_len}"
             )));
         }
-        inc_u32(storage, 0, ((tail_base + idx) & 3) * dict_len + ci);
+        inc_u32(storage, 0, ((tail_base + idx) & 3) * stride + ci);
     }
     bound.counted_rows = bound.counted_rows.saturating_add(codes.len() as u64);
     Ok(())
@@ -1477,8 +1562,9 @@ fn accumulate_four_way_checked<C: Copy + Into<u32>>(
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
-    let stride = bound.product;
-    let (counted, nulls) = count_single_rows(window, stride, cancel, |row, code| {
+    let dict_len = bound.product;
+    let stride = bound.capacity;
+    let (counted, nulls) = count_single_rows(window, dict_len, cancel, |row, code| {
         inc_u32(storage, 0, (row & 3) * stride + code as usize);
     })?;
     bound.null_count = bound.null_count.saturating_add(nulls);
@@ -1539,6 +1625,7 @@ struct EmitTarget<'a, 't, S: BlockSink> {
 fn accumulate_multi_key<C: Copy + Into<u32>>(
     storage: &mut [u64],
     plan: &FrontPlan,
+    cancel_flag: Option<&AtomicBool>,
     bound: &mut BoundPart,
     window: &CodeWindow<'_, C>,
     producer: &mut T1<'_>,
@@ -1548,7 +1635,7 @@ fn accumulate_multi_key<C: Copy + Into<u32>>(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer: producer.writer(plan.cancel.as_ref()),
+        producer: producer.writer(cancel_flag),
         sink,
         rec: &mut rec,
     };
@@ -1665,15 +1752,18 @@ fn emit_multi_null_row<S: BlockSink>(
     target.producer.push(rec_slice, target.sink)
 }
 
-/// Flushes 1-key `counts` (a bound part's 4-way, dense, or sparse counters,
-/// or parked pairs) of `(key, part_id, null_count)` plus any `null_count`.
+/// Flushes a bound single-key part's 4-way, dense, or sparse counters plus
+/// any accumulated `null_count`.
 ///
-/// A [`FrontPlan::is_compact_counted`] plan stages up to 64 counted codes as
-/// `[fp_lo, fp_hi, count, rep]` records in a [`CompactCountTarget`] and
-/// writes each staged run through one [`CompactCountWriter::push_all`], so
-/// the route dispatches once per run and, once `T1` enters bypass, each
-/// staged record lands in its partition slot as four constant stores. Every
-/// other plan opens a full record per code through [`EmitTarget`].
+/// A [`FrontPlan::is_compact_counted`] plan emits each counted code directly
+/// as `[fp_lo, fp_hi, count, rep]` through [`CompactCountTarget`]. Every other
+/// plan opens a full record per code through [`EmitTarget`].
+///
+/// Each accepted code's counter is zeroed only after `emit` returns `Ok(())`;
+/// any null-entry counts folded during the walk are saved back into
+/// `bound.null_count` even on error, and `bound.null_count` is cleared only
+/// after the `NULL` group record is accepted, so retrying after a sink refusal
+/// neither loses nor duplicates contributions.
 ///
 /// # Errors
 ///
@@ -1681,37 +1771,42 @@ fn emit_multi_null_row<S: BlockSink>(
 /// fingerprint, or `T1` push failure.
 fn flush_single_key(
     plan: &FrontPlan,
-    mut counts: SingleCounts<'_>,
-    (key, part_id, mut null_count): (&RetainedKeyDict, u32, u64),
+    cancel_flag: Option<&AtomicBool>,
+    storage: &mut [u64],
+    bound: &mut BoundPart,
     producer: &mut T1<'_>,
     sink: &mut impl BlockSink,
 ) -> DataFusionResult<()> {
-    let cancel = plan.cancel.as_ref();
+    let Some(key) = bound.keys[0].as_ref() else {
+        return Ok(());
+    };
     let identity = SingleCodeIdentity::new(key);
-    if plan.is_compact_counted() {
-        let writer = CompactCountWriter::open(producer);
-        let part = (part_id, null_count);
-        let mut target = CompactCountTarget::new(writer, &identity, &mut *sink, cancel, part);
-        walk_single_counts(&mut counts, plan, &identity, &mut target)?;
-        target.flush()?;
-        null_count = target.null_count;
+    let walk_res = if plan.is_compact_counted() {
+        let writer = CompactCountWriter::open(producer, cancel_flag);
+        let part = (bound.part_id, bound.null_count);
+        let mut target = CompactCountTarget::new(writer, &identity, &mut *sink, part);
+        let res = walk_single_counts(storage, bound, plan, &identity, &mut target);
+        bound.null_count = target.null_count;
+        res
     } else {
         let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
         let mut target = SingleEmitTarget {
             emit: EmitTarget {
                 plan,
-                producer: producer.writer(cancel),
+                producer: producer.writer(cancel_flag),
                 sink: &mut *sink,
                 rec: &mut rec,
             },
             identity: &identity,
-            part_id,
-            null_count,
+            part_id: bound.part_id,
+            null_count: bound.null_count,
         };
-        walk_single_counts(&mut counts, plan, &identity, &mut target)?;
-        null_count = target.null_count;
-    }
-    if null_count == 0 {
+        let res = walk_single_counts(storage, bound, plan, &identity, &mut target);
+        bound.null_count = target.null_count;
+        res
+    };
+    walk_res?;
+    if bound.null_count == 0 {
         return Ok(());
     }
     if !plan.keys[0].nullable {
@@ -1722,60 +1817,39 @@ fn flush_single_key(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer: producer.writer(cancel),
+        producer: producer.writer(cancel_flag),
         sink,
         rec: &mut rec,
     };
-    emit_single_null_record(null_count, &mut target)
+    emit_single_null_record(bound.null_count, &mut target)?;
+    bound.null_count = 0;
+    Ok(())
 }
 
-/// Single-key counts a flush walks.
-enum SingleCounts<'s> {
-    /// A bound part's counters, zeroed as they are visited.
-    Bound(&'s mut [u64], &'s BoundPart),
-    /// `[code, count]` pairs moved off a part by [`FrontLight::park`].
-    Parked(&'s [[u32; 2]]),
-}
-
-/// Visits every counted code of `counts` as `emit.emit(code, count)`: parked
-/// pairs in order, or a bound part's counters (zeroing each) on the 4-way,
-/// dense, or sparse walk the part and its touched density select; each walk
-/// shows `emit` the code [`LIGHT_PF`] positions ahead through
-/// [`SingleCountTarget::ahead`].
+/// Visits every counted code of a bound single-key part as `emit.emit(code, count)`,
+/// selecting the 4-way, dense, or sparse walk from the part and its touched
+/// density; each walk shows `emit` the code [`LIGHT_PF`] positions ahead
+/// through [`SingleCountTarget::ahead`] and zeroes a code's counter only after
+/// `emit` accepts it.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on cancellation or code overflow, and
 /// propagates the first `emit` error.
 fn walk_single_counts(
-    counts: &mut SingleCounts<'_>,
+    storage: &mut [u64],
+    bound: &BoundPart,
     plan: &FrontPlan,
     identity: &SingleCodeIdentity<'_>,
     emit: &mut impl SingleCountTarget,
 ) -> DataFusionResult<()> {
     let cancel = plan.cancel.as_ref();
-    match counts {
-        SingleCounts::Parked(pairs) => {
-            for (i, &[code, count]) in pairs.iter().enumerate() {
-                poll_cancel_at(i, cancel)?;
-                if let Some(&[ahead, _]) = pairs.get(i + LIGHT_PF) {
-                    emit.ahead(ahead as usize);
-                }
-                emit.emit(code, u64::from(count))?;
-            }
-            Ok(())
-        }
-        SingleCounts::Bound(storage, bound) if bound.four_way => {
-            flush_single_four_way(storage, identity, cancel, emit)
-        }
-        SingleCounts::Bound(storage, bound)
-            if plan.cost.dense_on_flush(bound.touched_len, bound.product) =>
-        {
-            flush_single_dense(storage, identity, cancel, emit)
-        }
-        SingleCounts::Bound(storage, bound) => {
-            flush_single_sparse(storage, bound, identity, cancel, emit)
-        }
+    if bound.four_way {
+        flush_single_four_way(storage, bound.capacity, identity, cancel, emit)
+    } else if plan.cost.dense_on_flush(bound.touched_len, bound.product) {
+        flush_single_dense(storage, identity, cancel, emit)
+    } else {
+        flush_single_sparse(storage, bound, identity, cancel, emit)
     }
 }
 
@@ -1896,8 +1970,9 @@ impl<'b> SingleCodeIdentity<'b> {
     }
 }
 
-/// Visits 4-way single-key counts across `0..dict_len` as `emit(code, total)`
-/// and zeroes all 4 lanes.
+/// Visits 4-way single-key counts across `0..dict_len` using `stride`
+/// (`bound.capacity`) between lanes as `emit(code, total)` and zeroes all
+/// 4 lanes only after `emit` accepts the code.
 ///
 /// # Errors
 ///
@@ -1905,15 +1980,16 @@ impl<'b> SingleCodeIdentity<'b> {
 /// propagates the first `emit` error.
 fn flush_single_four_way(
     storage: &mut [u64],
+    stride: usize,
     identity: &SingleCodeIdentity<'_>,
     cancel: Option<&CancellationToken>,
     emit: &mut impl SingleCountTarget,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
     let dict_len = identity.key.dict_len;
-    let s1 = dict_len;
-    let s2 = dict_len * 2;
-    let s3 = dict_len * 3;
+    let s1 = stride;
+    let s2 = stride * 2;
+    let s3 = stride * 3;
     for code in 0..dict_len {
         poll_cancel_at(code, cancel)?;
         let pf_cnt = code + LIGHT_PF;
@@ -1933,19 +2009,19 @@ fn flush_single_four_way(
         if total == 0 {
             continue;
         }
+        let code_u32 = u32::try_from(code)
+            .map_err(|_| DataFusionError::Internal("code index exceeds u32".to_owned()))?;
+        emit.emit(code_u32, total)?;
         T1::write_u32(storage, 0, code, 0);
         T1::write_u32(storage, 0, s1 + code, 0);
         T1::write_u32(storage, 0, s2 + code, 0);
         T1::write_u32(storage, 0, s3 + code, 0);
-        let code_u32 = u32::try_from(code)
-            .map_err(|_| DataFusionError::Internal("code index exceeds u32".to_owned()))?;
-        emit.emit(code_u32, total)?;
     }
     Ok(())
 }
 
 /// Visits dense 1-way single-key counts across `0..dict_len` as
-/// `emit(code, count)` and zeroes each slot.
+/// `emit(code, count)` and zeroes each slot only after `emit` accepts it.
 ///
 /// # Errors
 ///
@@ -1971,16 +2047,16 @@ fn flush_single_dense(
         if cnt == 0 {
             continue;
         }
-        T1::write_u32(storage, 0, code, 0);
         let code_u32 = u32::try_from(code)
             .map_err(|_| DataFusionError::Internal("code index exceeds u32".to_owned()))?;
         emit.emit(code_u32, u64::from(cnt))?;
+        T1::write_u32(storage, 0, code, 0);
     }
     Ok(())
 }
 
 /// Visits sparse 1-way single-key counts across `touched[0..touched_len]` as
-/// `emit(code, count)` and zeroes each visited slot.
+/// `emit(code, count)` and zeroes each visited slot only after `emit` accepts it.
 ///
 /// # Errors
 ///
@@ -2013,8 +2089,8 @@ fn flush_single_sparse(
         if cnt == 0 {
             continue;
         }
-        T1::write_u32(storage, 0, code, 0);
         emit.emit(code_u32, u64::from(cnt))?;
+        T1::write_u32(storage, 0, code, 0);
     }
     Ok(())
 }
@@ -2045,6 +2121,7 @@ fn prefetch_multi_key_fps(bound: &BoundPart, flat_idx: usize) {
 fn flush_multi_key(
     storage: &mut [u64],
     plan: &FrontPlan,
+    cancel_flag: Option<&AtomicBool>,
     bound: &BoundPart,
     producer: &mut T1<'_>,
     sink: &mut impl BlockSink,
@@ -2053,7 +2130,7 @@ fn flush_multi_key(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer: producer.writer(plan.cancel.as_ref()),
+        producer: producer.writer(cancel_flag),
         sink,
         rec: &mut rec,
     };
@@ -2095,8 +2172,8 @@ fn flush_multi_key_dense<S: BlockSink>(
         if cnt == 0 {
             continue;
         }
-        T1::write_u32(storage, 0, flat_idx, 0);
         emit_multi_valid_tuple(bound, flat_idx, u64::from(cnt), &mut key_words, target)?;
+        T1::write_u32(storage, 0, flat_idx, 0);
     }
     Ok(())
 }
@@ -2131,8 +2208,8 @@ fn flush_multi_key_sparse<S: BlockSink>(
         if cnt == 0 {
             continue;
         }
-        T1::write_u32(storage, 0, flat_idx, 0);
         emit_multi_valid_tuple(bound, flat_idx, u64::from(cnt), &mut key_words, target)?;
+        T1::write_u32(storage, 0, flat_idx, 0);
     }
     Ok(())
 }
@@ -2334,16 +2411,17 @@ fn inc_u32(storage: &mut [u64], base_word: usize, idx: usize) {
     T1::write_u32(storage, base_word, idx, cur.wrapping_add(1));
 }
 
-/// Increments `cnt[code]` and appends `code` to `touched` when transitioning `0 -> 1`.
+/// Unconditionally stores `code` into `touched[*touched_len]`, advances
+/// `*touched_len` branchlessly when `cnt[code]` was `0`, and increments
+/// `cnt[code]`. Callers reserve one extra `u64` overrun word past the touched
+/// list (via [`FrontPlan::workspace_geometry`]) and check `u32` row overflow
+/// before accumulating.
 #[inline]
 fn bump_touched_code(storage: &mut [u64], touched_base: usize, touched_len: &mut usize, code: u32) {
-    let idx = code as usize;
-    let cur = T1::read_u32(storage, 0, idx);
-    if cur == 0 {
-        T1::write_u32(storage, touched_base, *touched_len, code);
-        *touched_len += 1;
-    }
-    T1::write_u32(storage, 0, idx, cur.wrapping_add(1));
+    let old = T1::read_u32(storage, 0, code as usize);
+    T1::write_u32(storage, touched_base, *touched_len, code);
+    *touched_len += usize::from(old == 0);
+    T1::write_u32(storage, 0, code as usize, old + 1);
 }
 
 /// Writes a `Count` slot word and marks its validity bit when present.

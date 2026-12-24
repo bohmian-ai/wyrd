@@ -55,14 +55,13 @@ use super::BLOOM_V2_BLOCK_ROWS;
 use super::BloomData;
 use super::BloomV2LayoutMetadata;
 use super::BloomV2Metadata;
-use super::MAX_ZONE_ROWS;
 use super::WyrdBloom;
-use super::WyrdBloomV1;
 use super::writer::WyrdBloomStrategy;
-use super::writer::v1_test_writer::WyrdBloomV1Strategy;
 use crate::vortex::test_session::new_session;
 
-const ROWS: usize = 2 * MAX_ZONE_ROWS + 1000;
+/// Rows per zone of the zone maps these tests write beside the filters.
+const ZONE_ROWS: usize = 8192;
+const ROWS: usize = 2 * ZONE_ROWS + 1000;
 
 #[derive(Clone, Copy, Debug)]
 enum Family {
@@ -534,20 +533,44 @@ async fn test_short_filter_segment_is_skipped() -> VortexResult<()> {
         }
     }
 
+    struct MissingSegment(TestSegments, SegmentId);
+    impl SegmentSource for MissingSegment {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            if id == self.1 {
+                return futures_util::future::ready(Err(vortex::error::vortex_err!(
+                    "segment {} not cached in RangeCache",
+                    *id
+                )))
+                .boxed();
+            }
+            self.0.request(id)
+        }
+    }
+
     let (_, rows, segments, test_segments, layout) = directory().await?;
     let session = new_session();
-    let source = Arc::new(Truncating(test_segments, segments[0]));
+    let source = Arc::new(Truncating(test_segments.clone(), segments[0]));
     let mask = prune(&session, &layout, source, eq(root(), lit(-1i32))).await?;
     assert_eq!(
         mask.true_count(),
         usize::try_from(rows)?,
         "a truncated packed segment is skipped and all rows survive for ordinary evaluation"
     );
+
+    // A segment-source I/O or CacheOnlySegments miss must NOT be swallowed as a valid
+    // unpruned result: ScanSizer relies on this error to set `fell_back = true` so the
+    // physical plan cache waits for Bloom segments to warm before caching a plan.
+    let missing = Arc::new(MissingSegment(test_segments, segments[0]));
+    let err = prune(&session, &layout, missing, eq(root(), lit(-1i32))).await;
+    assert!(
+        err.is_err(),
+        "segment-source cache miss must propagate instead of failing open as unpruned"
+    );
     Ok(())
 }
 
 /// The present values written as a Bloom column over a zone-mapped data layout, one zone map
-/// and one Bloom zone per [`MAX_ZONE_ROWS`] rows.
+/// per [`ZONE_ROWS`] rows.
 async fn write_zoned(session: &VortexSession) -> VortexResult<(TestSegments, LayoutRef)> {
     use vortex::layout::layouts::zoned::writer::ZonedLayoutOptions;
     use vortex::layout::layouts::zoned::writer::ZonedStrategy;
@@ -558,7 +581,7 @@ async fn write_zoned(session: &VortexSession) -> VortexResult<(TestSegments, Lay
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
         ZonedLayoutOptions {
-            block_size: std::num::NonZeroUsize::new(MAX_ZONE_ROWS).expect("nonzero"),
+            block_size: std::num::NonZeroUsize::new(ZONE_ROWS).expect("nonzero"),
             ..ZonedLayoutOptions::default()
         },
     );
@@ -566,7 +589,7 @@ async fn write_zoned(session: &VortexSession) -> VortexResult<(TestSegments, Lay
     let values = present_values();
     let zoned_column = ChunkedArray::try_new(
         values
-            .chunks(MAX_ZONE_ROWS)
+            .chunks(ZONE_ROWS)
             .map(|chunk| column(Family::Int32, chunk))
             .collect::<VortexResult<Vec<_>>>()?,
         DType::Primitive(PType::I32, Nullability::Nullable),
@@ -674,7 +697,7 @@ async fn test_bloom_reads_only_filters_of_zones_the_zone_maps_keep() -> VortexRe
     );
 
     // When zone maps keep the last zone, Bloom reads strictly its 1 packed segment.
-    let zone2_start = 2 * MAX_ZONE_ROWS;
+    let zone2_start = 2 * ZONE_ROWS;
     let zone2_len = ROWS - zone2_start;
     let above = i32::try_from(zone2_start - 1)? / 2;
     let probed = i32::try_from(zone2_start)? / 2;
@@ -774,50 +797,6 @@ async fn test_bloom_v2_multi_block_single_segment_lookup_and_sub_block_pruning()
     Ok(())
 }
 
-/// Legacy `wyrd.bloom.v1` layouts remain registered and readable alongside `wyrd.bloom.v2`.
-#[tokio::test]
-async fn test_bloom_v1_backwards_compatibility() -> VortexResult<()> {
-    let session = new_session();
-    let values = present_values();
-    let array = column(Family::Int32, &values)?;
-    let segments = TestSegments::default();
-    let (ptr, eof) = SequenceId::root().split();
-    let layout = WyrdBloomV1Strategy::new(
-        7,
-        0.01,
-        Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
-    )?
-    .write_stream(
-        ArrayContext::empty().into(),
-        Arc::new(segments.clone()),
-        array.to_array_stream().sequenced(ptr),
-        eof,
-        &session,
-    )
-    .await?;
-    assert_eq!(layout.encoding_id(), WyrdBloomV1.id());
-    assert!(layout.as_opt::<WyrdBloomV1>().is_some());
-
-    let mask_present = prune(
-        &session,
-        &layout,
-        Arc::new(segments.clone()),
-        eq(root(), lit(1i32)),
-    )
-    .await?;
-    assert!(mask_present.value(2), "v1 reader keeps matching zone");
-
-    let mask_absent = prune(
-        &session,
-        &layout,
-        Arc::new(segments),
-        eq(root(), lit(-1i32)),
-    )
-    .await?;
-    assert!(mask_absent.all_false(), "v1 reader prunes absent value");
-    Ok(())
-}
-
 /// The writer refuses a column type Bloom filters do not index.
 #[tokio::test]
 async fn test_unindexed_type_is_rejected() -> VortexResult<()> {
@@ -899,6 +878,7 @@ async fn test_bloom_v2_omitted_subblock_filters_under_budget_keep_matching_rows(
         1e-6,
         Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
     )?
+    .with_max_packed_bytes(4 * 1024 * 1024)
     .write_stream(
         ArrayContext::empty().into(),
         Arc::new(segments.clone()),

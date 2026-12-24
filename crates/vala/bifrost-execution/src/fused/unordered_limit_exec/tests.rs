@@ -2421,6 +2421,10 @@ async fn run_warmed_worker(
 }
 
 /// Real multi-granule Vortex Phase B proof for range exclusion and invariants.
+///
+/// # Panics
+///
+/// Panics if a disjoint morsel is scheduled or the final range is miscounted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase_b_range_exclusion_skips_disjoint_morsels_and_counts_final_range() {
     use crate::test_fixtures::{FIXTURE_TENANT as T, warehouse_objects};
@@ -2463,7 +2467,11 @@ async fn phase_b_range_exclusion_skips_disjoint_morsels_and_counts_final_range()
     let (p_s, _) = op.open_range(&vx, &store, &cfg0, 0, f0).await.expect("w");
     let mc = wh.storage().metadata_cache().expect("mc");
     let pi = lpi(mc, &path, *T, meta.size).expect("i");
-    assert_eq!(pi.value().columns[0].granules.len(), 7);
+    let resident = || {
+        let cols = &pi.value().columns;
+        (cols[0].granules.len(), cols[1].granules.len())
+    };
+    assert_eq!(resident(), (0, 0), "opening a range demands no granules");
     let (env, bad, m2) = ((&vx, &store, &meta), mk_s("99"), [gran(2), gran(6)]);
     let (r0, c) = (
         vec![gran(0), gran(2), gran(4), gran(6)],
@@ -2480,6 +2488,7 @@ async fn phase_b_range_exclusion_skips_disjoint_morsels_and_counts_final_range()
         let g = run_warmed_worker(env, rs, (k, sch), (init, None)).await;
         assert_eq!(g.expect("ok"), want);
     }
+    assert_eq!(resident(), (7, 0), "only the primary column is demanded");
     op.release();
     crate::vortex_scan::invalidate_opened_vortex_file_and_sync(&path, *T);
     let cold = run_warmed_worker(env, m2.to_vec(), (Some(7), &schema), (None, None)).await;

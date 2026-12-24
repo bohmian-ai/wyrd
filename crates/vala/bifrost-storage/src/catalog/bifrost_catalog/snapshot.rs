@@ -6,11 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use iceberg::io::object_cache::ObjectCache;
 use iceberg::table::Table;
 use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 
-use super::{PinnedIcebergFile, TableUid, digest_strings};
+use super::priming::DocumentCharge;
+use super::{PinnedIcebergFile, PrimingLease, TableUid, digest_strings};
 use crate::catalog::TenantTableBinding;
 use crate::catalog::error::BifrostCatalogError;
 
@@ -73,10 +75,19 @@ pub struct CachedPinnedSnapshot {
     pub(crate) iceberg_table: Option<Table>,
     /// Shared process-ledger ownership held for the lifetime of this cached snapshot.
     pub(super) reservation: Option<crate::resources::MetadataReservation>,
+    /// Charge of the metadata document [`Self::iceberg_table`] keeps in memory,
+    /// held here so it outlives that document's own cache entry.
+    pub(super) _document: DocumentCharge,
 }
 
 impl CachedPinnedSnapshot {
-    /// Collects and validates the immutable files of one current Iceberg snapshot.
+    /// Collects and validates the immutable files of one current Iceberg
+    /// snapshot, reading its manifests through `cache`.
+    ///
+    /// A query passes the table's shared cache, so any fallback `plan_files`
+    /// reuses the decoded manifests; boot priming passes a disabled one, so a
+    /// snapshot it then discards leaves nothing resident. The snapshot holds
+    /// `document`, the charge of `iceberg_table`'s metadata, while it lives.
     ///
     /// # Errors
     ///
@@ -84,7 +95,9 @@ impl CachedPinnedSnapshot {
     /// tenant binding, file metadata conflicts, or byte accounting overflows.
     pub(super) async fn pin(
         iceberg_table: &Table,
+        cache: &ObjectCache,
         binding: &TenantTableBinding,
+        document: DocumentCharge,
     ) -> Result<Self, BifrostCatalogError> {
         let snapshot_id = iceberg_table.metadata().current_snapshot_id();
         let mut file_paths = BTreeSet::new();
@@ -106,9 +119,6 @@ impl CachedPinnedSnapshot {
             .map(forge_publication_operation_id)
             .transpose()?
             .flatten();
-        // Read through the table's shared cache so any fallback `plan_files`
-        // reuses these decoded manifests instead of decoding again.
-        let cache = iceberg_table.object_cache();
         let manifests = match current {
             Some(snapshot) => Some(
                 cache
@@ -190,6 +200,7 @@ impl CachedPinnedSnapshot {
             has_deletes,
             iceberg_table: Some(iceberg_table.clone()),
             reservation: None,
+            _document: document,
         })
     }
 
@@ -219,6 +230,7 @@ impl CachedPinnedSnapshot {
             has_deletes: false,
             iceberg_table: None,
             reservation: None,
+            _document: None,
         }
     }
 
@@ -353,8 +365,10 @@ impl SnapshotCache {
     }
 
     /// Reserves retained bytes and inserts `snapshot` under `key`, or returns
-    /// it uncached when no ledger issuer is configured, admission refuses, or
-    /// the cache is retired.
+    /// it uncached when no ledger issuer is configured, admission refuses, the
+    /// cache is retired, or `lease` no longer admits it. An uncached snapshot
+    /// holds no reservation, so [`CachedPinnedSnapshot::charged_bytes`] tells
+    /// the two apart.
     ///
     /// An insert racing [`Self::retire`] re-checks the flag after inserting
     /// and invalidates its own entry, so retirement leaves nothing cached.
@@ -362,6 +376,7 @@ impl SnapshotCache {
         &self,
         key: SnapshotCacheKey,
         mut snapshot: CachedPinnedSnapshot,
+        lease: Option<&PrimingLease>,
     ) -> Arc<CachedPinnedSnapshot> {
         let retired = || self.retired.load(std::sync::atomic::Ordering::SeqCst);
         let Some(resources) = self.resources.as_ref().filter(|_| !retired()) else {
@@ -372,8 +387,16 @@ impl SnapshotCache {
             return Arc::new(snapshot);
         };
         snapshot.reservation = Some(reservation);
-        let shared = Arc::new(snapshot);
-        self.entries.insert(key.clone(), Arc::clone(&shared));
+        let mut shared = Arc::new(snapshot);
+        let published = PrimingLease::publish_through(lease, bytes, || {
+            self.entries.insert(key.clone(), Arc::clone(&shared));
+            Some(())
+        });
+        if published.is_none()
+            && let Some(refused) = Arc::get_mut(&mut shared)
+        {
+            refused.reservation = None;
+        }
         if retired() {
             self.entries.invalidate(&key);
         }

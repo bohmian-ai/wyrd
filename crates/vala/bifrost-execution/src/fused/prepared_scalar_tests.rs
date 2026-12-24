@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::array::{
-    Array, Float64Array, Int8Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
@@ -191,26 +192,26 @@ fn sum_plan_count_metric(plan: &dyn ExecutionPlan, metric_name: &str) -> u64 {
 }
 
 /// Builds a deterministic 30,720-row (30 x 1,024 FastLanes tiles) batch with a
-/// low-entropy nullable `Int8` column (`val`) that skips Pco, compresses with
-/// Layer-1 FastLanes BitPacking under `WYRD_2026_12_0` two-layer compaction,
+/// low-entropy nullable `Int32` column (`val`) that skips Pco, compresses with
+/// Layer-1 `wyrd.byte_for.v1` under `WYRD_2026_12_1` two-layer compaction,
 /// and wraps with the outer Zstd-3 wrapper.
 ///
 /// Returns `(batch, expected_count, expected_sum, expected_avg, expected_min, expected_max)`.
-fn build_eligible_scalar_batch() -> (RecordBatch, i64, i64, f64, i8, i8) {
+fn build_eligible_scalar_batch() -> (RecordBatch, i64, i64, f64, i32, i32) {
     let n = 30_720_usize;
     let ts: Vec<i64> = (0..i64::try_from(n).expect("fits i64"))
         .map(|i| 1_700_000_000_000_000 + i)
         .collect();
     let mut count = 0_i64;
     let mut sum = 0_i64;
-    let mut min_v = i8::MAX;
-    let mut max_v = i8::MIN;
-    let vals: Vec<Option<i8>> = (0..n)
+    let mut min_v = i32::MAX;
+    let mut max_v = i32::MIN;
+    let vals: Vec<Option<i32>> = (0..n)
         .map(|i| {
             if i % 1024 == 0 {
                 None
             } else {
-                let v = i8::try_from((i % 64) + 1).expect("fits i8");
+                let v = i32::try_from((i % 64) + 1).expect("fits i32");
                 count += 1;
                 sum += i64::from(v);
                 min_v = min_v.min(v);
@@ -226,13 +227,13 @@ fn build_eligible_scalar_batch() -> (RecordBatch, i64, i64, f64, i8, i8) {
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             false,
         ),
-        Field::new("val", DataType::Int8, true),
+        Field::new("val", DataType::Int32, true),
     ]));
     let batch = RecordBatch::try_new(
         schema,
         vec![
             Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
-            Arc::new(Int8Array::from(vals)),
+            Arc::new(Int32Array::from(vals)),
         ],
     )
     .expect("build eligible scalar batch");
@@ -331,12 +332,14 @@ async fn assert_eligible_layer1_encoding(file_bytes: &Bytes) -> vortex::file::Vo
     for (arr, _disk_len, zstd_len) in &val_leaves {
         assert!(
             zstd_len.is_some(),
-            "two-layer new-edition fixture must carry an outer Zstd wrapper so Layer-1 unwrapped segments are admitted into ImmutableFileCache"
+            "two-layer fixture must carry an outer Zstd wrapper so Layer-1 unwrapped segments are admitted into ImmutableFileCache"
         );
         assert!(
             matches!(
                 arr.encoding_id().as_ref(),
-                "fastlanes.bitpacked"
+                "wyrd.byte_for.v1"
+                    | "wyrd.delta_for.v1"
+                    | "fastlanes.bitpacked"
                     | "fastlanes.bitpacked.v2"
                     | "fastlanes.for"
                     | "fastlanes.rle"
@@ -351,18 +354,18 @@ async fn assert_eligible_layer1_encoding(file_bytes: &Bytes) -> vortex::file::Vo
 }
 
 /// Asserts exact `COUNT/SUM/AVG/MIN/MAX` scalar aggregate output for the
-/// eligible `Int8` fixture batch.
+/// eligible `Int32` fixture batch.
 ///
 /// # Panics
 ///
 /// Panics if batch count, row count, column types, or aggregate values disagree.
-fn assert_scalar_int8_aggregate_output(
+fn assert_scalar_int32_aggregate_output(
     batches: &[RecordBatch],
     expected_count: i64,
     expected_sum: i64,
     expected_avg: f64,
-    expected_min: i8,
-    expected_max: i8,
+    expected_min: i32,
+    expected_max: i32,
 ) {
     assert_eq!(batches.len(), 1, "scalar aggregate emits one batch");
     let out = &batches[0];
@@ -377,7 +380,7 @@ fn assert_scalar_int8_aggregate_output(
         .column(1)
         .as_any()
         .downcast_ref::<Int64Array>()
-        .expect("SUM(Int64) is Int64")
+        .expect("SUM(Int32) is Int64")
         .value(0);
     let avg = out
         .column(2)
@@ -388,14 +391,14 @@ fn assert_scalar_int8_aggregate_output(
     let min_v = out
         .column(3)
         .as_any()
-        .downcast_ref::<Int8Array>()
-        .expect("MIN(Int8) is Int8")
+        .downcast_ref::<Int32Array>()
+        .expect("MIN(Int32) is Int32")
         .value(0);
     let max_v = out
         .column(4)
         .as_any()
-        .downcast_ref::<Int8Array>()
-        .expect("MAX(Int8) is Int8")
+        .downcast_ref::<Int32Array>()
+        .expect("MAX(Int32) is Int32")
         .value(0);
     assert_eq!(cnt, expected_count);
     assert_eq!(total, expected_sum);
@@ -505,7 +508,10 @@ async fn prepared_scalar_real_file_consumes_prepared_tiles_and_retains_charge() 
         .await
         .expect("put eligible vortex object");
 
-    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t WHERE val IS NULL OR val >= -128";
+    // Filter on the timestamp column so the query bypasses metadata-only stats
+    // while leaving `val` un-canonicalized as `wyrd.byte_for.v1` into
+    // `PreparedPrimitive::try_new`.
+    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t WHERE wyrd_ingested_at >= '2023-01-01T00:00:00Z'";
     let (fused, batches) = execute_fused_scalar_sql(
         Arc::clone(&fixture.warehouse),
         tenant,
@@ -516,7 +522,7 @@ async fn prepared_scalar_real_file_consumes_prepared_tiles_and_retains_charge() 
     )
     .await;
 
-    assert_scalar_int8_aggregate_output(
+    assert_scalar_int32_aggregate_output(
         &batches,
         expected_count,
         expected_sum,
@@ -530,16 +536,17 @@ async fn prepared_scalar_real_file_consumes_prepared_tiles_and_retains_charge() 
     let generic_spans = sum_plan_count_metric(fused.as_ref(), GENERIC_DECODE_SPANS_METRIC);
     assert!(
         prepared_tiles > 0,
-        "eligible new-edition scalar aggregate must report {PREPARED_TILES_CONSUMED_METRIC} > 0, got {prepared_tiles}"
+        "eligible scalar aggregate must report {PREPARED_TILES_CONSUMED_METRIC} > 0, got {prepared_tiles}"
     );
     assert_eq!(
         generic_spans, 0,
-        "fully eligible new-edition scalar aggregate must report {GENERIC_DECODE_SPANS_METRIC} == 0, got {generic_spans}"
+        "fully eligible scalar aggregate must report {GENERIC_DECODE_SPANS_METRIC} == 0, got {generic_spans}"
     );
 }
 
 /// Builds a 4,096-row nullable `Float64` batch used to exercise the generic
-/// Arrow decode fallback path on legacy non-two-layer Vortex files.
+/// Arrow decode fallback path on Vortex files written without two-layer
+/// compaction.
 ///
 /// # Panics
 ///
@@ -627,7 +634,7 @@ async fn execute_baseline_scalar_sql(
 /// Real-file seam proof for Acceptance 3.2 and REQ-011 fallback accounting:
 ///
 /// Writes a real Vortex file with an intentionally unsupported encoding/type
-/// (`Float64` written under the legacy `two_layer_compact: false` strategy),
+/// (`Float64` written with `two_layer_compact: false`, as streaming ingest does),
 /// executes `COUNT/SUM/AVG/MIN/MAX` through `fuse_vortex_plans` and un-fused
 /// DataFusion, asserts exact DataFusion-equivalent SQL output, and asserts
 /// `generic_decode_spans > 0`.
@@ -958,7 +965,10 @@ async fn assert_prepared_scalar_single_file_pressure(
         .await
         .expect("put eligible vortex object");
 
-    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t WHERE val IS NULL OR val >= -128";
+    // Filter on the timestamp column so the query bypasses metadata-only stats
+    // while leaving `val` un-canonicalized as `wyrd.byte_for.v1` into
+    // `PreparedPrimitive::try_new`.
+    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t WHERE wyrd_ingested_at >= '2023-01-01T00:00:00Z'";
     let single_file = vec![(rel_path.to_owned(), file_bytes.len())];
 
     let ample_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));

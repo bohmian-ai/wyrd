@@ -79,13 +79,6 @@ impl StagingFilePublisher {
             }
         }
     }
-
-    /// Return available bounded-channel capacity for lifecycle tests.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn capacity_for_test(&self) -> usize {
-        self.sender.capacity()
-    }
 }
 
 impl StagingFileInbox {
@@ -96,34 +89,6 @@ impl StagingFileInbox {
     /// wake-ups will arrive, never that staged files are absent.
     pub async fn recv(&mut self) -> Option<StagingFileCommitted> {
         self.receiver.recv().await
-    }
-
-    /// Poll for a wake-up without waiting for Scribe persistence.
-    ///
-    /// Gated to `test`/`test-support` because its only consumers are the inline
-    /// lifecycle test and the `try_recv_for_test` wrapper; the production drain
-    /// loop uses [`StagingFileInbox::recv`].
-    ///
-    /// # Errors
-    /// Returns [`tokio::sync::mpsc::error::TryRecvError::Empty`] when no signal
-    /// is currently queued, or `Closed` after the publisher is dropped.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn try_recv(
-        &mut self,
-    ) -> Result<StagingFileCommitted, tokio::sync::mpsc::error::TryRecvError> {
-        self.receiver.try_recv()
-    }
-
-    /// Poll one advisory signal from a test-owned inbox without waiting.
-    #[cfg(any(test, feature = "test-support"))]
-    ///
-    /// # Errors
-    /// Returns [`tokio::sync::mpsc::error::TryRecvError::Empty`] when no signal
-    /// is currently queued, or `Closed` after the publisher is dropped.
-    pub fn try_recv_for_test(
-        &mut self,
-    ) -> Result<StagingFileCommitted, tokio::sync::mpsc::error::TryRecvError> {
-        self.try_recv()
     }
 }
 
@@ -181,7 +146,7 @@ mod tests {
             publisher.try_publish(StagingFileCommitted::new(binding.clone(), day)),
             StagingPublishOutcome::DroppedFull
         );
-        let _ = inbox.try_recv().expect("queued signal");
+        let _ = inbox.receiver.try_recv().expect("queued signal");
         drop(inbox);
         assert_eq!(
             publisher.try_publish(StagingFileCommitted::new(binding, day)),

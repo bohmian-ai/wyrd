@@ -25,7 +25,7 @@ use vortex::buffer::ByteBuffer;
 use vortex::file::VortexFile;
 use wyrd_spec::DataTenantId;
 
-use super::col_stats::KEY_COL_STATS;
+use super::hll::{KEY_COL_STATS_DIR, decode_stats_dir_v2};
 use super::{VortexCompressionPreset, VortexFormatError};
 use crate::parquet::footer::schema_fingerprint;
 
@@ -61,11 +61,7 @@ pub struct VortexFileIdentityV1 {
     /// Scribe's staged-member facts, present only on a recovery stage run.
     pub staged_member: Option<StagedMemberFacts>,
     /// Writer compression preset recorded when this object was sealed.
-    ///
-    /// Optional for backwards-compatible reading of objects sealed before the
-    /// preset field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compression_preset: Option<VortexCompressionPreset>,
+    pub compression_preset: VortexCompressionPreset,
 }
 
 /// Why an opened file's seal was refused.
@@ -75,7 +71,8 @@ pub enum SealRefusal {
     /// missing or names another tenant.
     #[error("Bifrost Vortex seal does not prove the reading tenant: {0}")]
     Tenant(String),
-    /// The file's schema or identity segment is missing or malformed.
+    /// The file's schema, identity or column statistics segment is missing, or
+    /// its schema or identity is malformed.
     #[error("Bifrost Vortex seal is invalid: {0}")]
     Invalid(String),
 }
@@ -89,19 +86,24 @@ pub struct VortexSeal {
     schema: SchemaRef,
     /// The exact IPC Schema message stored under [`KEY_SCHEMA`].
     schema_ipc: ByteBuffer,
-    /// Optional encoded `wyrd.col_stats.v1` per-column NDV and heavy-hitter
-    /// distribution summary stored under [`KEY_COL_STATS`].
-    col_stats: Option<ByteBuffer>,
+    /// Encoded per-column statistics directory (`wyrd.col_stats_dir.v2`).
+    col_stats: ByteBuffer,
 }
 
 impl VortexSeal {
-    /// Seals `schema` for `object_identity`, written by `tenant`.
+    /// Seals `schema` for `object_identity`, written by `tenant` with
+    /// `compression_preset`, carrying the compact `wyrd.col_stats_dir.v2`
+    /// directory (per-field HLL-10 register segments live in `wyrd.ndv.v1`
+    /// layout segments so Postscript metadata stays bounded at 4 segments for
+    /// arbitrarily wide schemas).
     #[must_use]
     pub fn new(
         schema: &SchemaRef,
         object_identity: String,
         tenant: DataTenantId,
         staged_member: Option<StagedMemberFacts>,
+        compression_preset: VortexCompressionPreset,
+        col_stats_dir: ByteBuffer,
     ) -> Self {
         let schema_ipc = ByteBuffer::from(
             IpcDataGenerator::default()
@@ -118,57 +120,49 @@ impl VortexSeal {
                 object_identity,
                 schema_fingerprint: hex::encode(schema_fingerprint(schema).0),
                 staged_member,
-                compression_preset: None,
+                compression_preset,
             },
             schema: Arc::clone(schema),
             schema_ipc,
-            col_stats: None,
+            col_stats: col_stats_dir,
         }
     }
 
-    /// Records the writer [`VortexCompressionPreset`] in this seal's identity
-    /// document.
-    #[must_use]
-    pub const fn with_compression_preset(mut self, preset: VortexCompressionPreset) -> Self {
-        self.identity.compression_preset = Some(preset);
-        self
-    }
-
-    /// Attaches encoded per-column distribution statistics (`wyrd.col_stats.v1`)
-    /// to this seal's metadata segments.
-    #[must_use]
-    pub fn with_col_stats(mut self, col_stats: ByteBuffer) -> Self {
-        self.col_stats = Some(col_stats);
-        self
-    }
-
-    /// Encoded per-column distribution statistics segment (`wyrd.col_stats.v1`),
-    /// if present on this seal.
-    #[must_use]
-    pub fn col_stats_segment(&self) -> Option<&ByteBuffer> {
-        self.col_stats.as_ref()
-    }
-
-    /// The keyed segments a writer stores with the file (`KEY_TENANT`,
-    /// `KEY_SCHEMA`, `KEY_IDENTITY`, and optional `KEY_COL_STATS`).
+    /// The 3 static keyed metadata segments (`KEY_TENANT`, `KEY_SCHEMA`,
+    /// `KEY_IDENTITY`) known before the column layout streams finish.
     ///
     /// # Errors
     ///
     /// Returns [`VortexFormatError::Seal`] when the identity cannot be encoded.
-    pub fn segments(&self) -> Result<Vec<(&'static str, ByteBuffer)>, VortexFormatError> {
+    pub(crate) fn static_segments(&self) -> Result<Vec<(String, ByteBuffer)>, VortexFormatError> {
         let identity = serde_json::to_vec(&self.identity)
             .map_err(|error| VortexFormatError::Seal(error.to_string()))?;
-        let mut segments = Vec::with_capacity(3 + usize::from(self.col_stats.is_some()));
-        segments.push((
-            KEY_TENANT,
-            ByteBuffer::copy_from(self.identity.tenant.as_bytes()),
-        ));
-        segments.push((KEY_SCHEMA, self.schema_ipc.clone()));
-        segments.push((KEY_IDENTITY, ByteBuffer::from(identity)));
-        if let Some(col_stats) = &self.col_stats {
-            segments.push((KEY_COL_STATS, col_stats.clone()));
-        }
-        Ok(segments)
+        Ok(vec![
+            (
+                KEY_TENANT.to_owned(),
+                ByteBuffer::copy_from(self.identity.tenant.as_bytes()),
+            ),
+            (KEY_SCHEMA.to_owned(), self.schema_ipc.clone()),
+            (KEY_IDENTITY.to_owned(), ByteBuffer::from(identity)),
+        ])
+    }
+
+    /// The 4 keyed metadata segments a writer stores with the file
+    /// (`KEY_TENANT`, `KEY_SCHEMA`, `KEY_IDENTITY`, `KEY_COL_STATS_DIR`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::Seal`] when the identity cannot be encoded.
+    pub fn segments(&self) -> Result<Vec<(String, ByteBuffer)>, VortexFormatError> {
+        let mut out = self.static_segments()?;
+        out.push((KEY_COL_STATS_DIR.to_owned(), self.col_stats.clone()));
+        Ok(out)
+    }
+
+    /// Replaces the column statistics directory segment once deferred parallel
+    /// column encoding completes.
+    pub(crate) fn set_col_stats(&mut self, col_stats: ByteBuffer) {
+        self.col_stats = col_stats;
     }
 
     /// The identity document.
@@ -214,12 +208,14 @@ impl VortexSeal {
     }
 
     /// Reads the seal of `file`, opened with its metadata segments, for a
-    /// read by `tenant`: [`Self::read_schema`] plus the identity document.
+    /// read by `tenant`: [`Self::read_schema`] plus the identity document and
+    /// the column statistics segment.
     ///
     /// # Errors
     ///
     /// As [`Self::read_schema`], and [`SealRefusal::Invalid`] when the
-    /// identity segment is missing or malformed.
+    /// identity segment is missing or malformed or the column statistics
+    /// segment is missing.
     pub fn read(file: &VortexFile, tenant: DataTenantId) -> Result<Self, SealRefusal> {
         let schema = Self::read_schema(file, tenant)?;
         let identity: VortexFileIdentityV1 = serde_json::from_slice(
@@ -232,7 +228,26 @@ impl VortexSeal {
             .metadata_segment(KEY_SCHEMA)
             .ok_or_else(|| SealRefusal::Invalid("the schema segment is missing".to_owned()))?
             .clone();
-        let col_stats = file.metadata_segment(KEY_COL_STATS).cloned();
+        let col_stats = file
+            .metadata_segment(KEY_COL_STATS_DIR)
+            .ok_or_else(|| {
+                SealRefusal::Invalid(
+                    "the column statistics directory segment is missing".to_owned(),
+                )
+            })?
+            .clone();
+        let entries = decode_stats_dir_v2(col_stats.as_slice()).ok_or_else(|| {
+            SealRefusal::Invalid("the column statistics directory segment is malformed".to_owned())
+        })?;
+        let expected_rows = file.footer().row_count();
+        if !entries
+            .iter()
+            .all(|entry| entry.summary.total_rows == expected_rows)
+        {
+            return Err(SealRefusal::Invalid(
+                "the column statistics directory row counts do not match the footer".to_owned(),
+            ));
+        }
         Ok(Self {
             identity,
             schema: Arc::new(schema),

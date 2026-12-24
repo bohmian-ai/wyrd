@@ -321,7 +321,7 @@ mod tests {
         let cw_words = crate::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
         let count = datafusion::physical_plan::metrics::Count::new;
         Arc::new(CountWalkScanShared {
-            scheduler: Arc::new(crate::vortex_engine::morsel::MorselScheduler::new(&spec.file_scan_config, 1)),
+            scheduler: Arc::new(crate::vortex_scan::morsel::MorselScheduler::new(&spec.file_scan_config, 1)),
             scan_pool: Arc::new(SharedFileScanPool::empty()), parallel_row_range: false, spec, layout: Arc::new(lay),
             object_store: Arc::new(object_store::memory::InMemory::new()), cancel: None, work_diag: None,
             substrate: DictGroupSubstrateMetrics { files_opened: count(), scans_built: count(), segments_scanned: count(), bytes_read: count(), input_rows: count() },
@@ -524,7 +524,7 @@ mod tests {
         let lengths: Arc<[u32]> = vals.iter().map(|v| u32::try_from(v.map_or(0, <[u8]>::len)).expect("u32")).collect();
         let empty_code = vals.iter().position(|v| *v == Some(&[])).and_then(|i| u32::try_from(i).ok());
         let built = CachedFrontCodedFingerprintsEntry::built(table, ChargedByteLengths::uncharged(lengths), raw, (empty_code, None), true, None, None);
-        let key = FlatDictKey { tenant_id: wyrd_spec::DataTenantId::new_v7(), object: ObjectIdentity::from_path("tenant/derived.vortex", None), col_id: 0, dict_slice_id: 0 };
+        let key = FlatDictKey::logical(wyrd_spec::DataTenantId::new_v7(), ObjectIdentity::from_path("tenant/derived.vortex", None), 0, 0);
         let resident = store.insert_governed(key, &built, resources, store.admission_epoch()).ok_or_else(refused)?;
         let entry = Arc::new(CachedFrontCodedFingerprintsEntry::from_resident(resident, None));
         let dtype = vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::NonNullable);

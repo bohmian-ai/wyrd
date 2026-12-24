@@ -396,6 +396,7 @@ fn front_coded_hits_write_strategy(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(rows_per_slice),
             sort_values: true,
+            ..Default::default()
         })
         .with_btrblocks_builder(
             BtrBlocksCompressorBuilder::from_session(build_session)
@@ -448,14 +449,12 @@ async fn write_persisted_front_coded_hits_fixture() -> PersistedFrontCodedHitsFi
         for arr in v_batches {
             writer.push(arr).await.expect("push slice");
         }
-        let seal = crate::vortex::VortexSeal::new(
-            &schema,
-            format!("p1-04-front-coded-{file_idx}"),
-            tenant,
-            None,
-        );
         let _ = writer
-            .finish_with_metadata(seal.segments().expect("seal segments"))
+            .finish_with_metadata(crate::test_fixtures::seal_segments(
+                &schema,
+                &format!("p1-04-front-coded-{file_idx}"),
+                tenant,
+            ))
             .await
             .expect("finish vortex");
         let file_bytes = Bytes::from(sink);
@@ -569,11 +568,16 @@ async fn run_persisted_hits_sql(
     (plan, batches)
 }
 
-/// P1-04: Persisted front-coded fixture proving (1) ordinary composite grouping
+/// Persisted front-coded fixture proving (1) ordinary composite grouping
 /// reaches lazy front-coded backing, (2) overlapping grouping/DISTINCT selects
 /// admitted general dictionary preparation without front-coded backing, (3)
 /// direct multi-DISTINCT executes fused, and (4) single/multi-DISTINCT match
 /// unfused parity across widths 1, 2, and 4 with zero pool retention.
+///
+/// # Panics
+///
+/// Panics if a query is not fused as described, differs from its unfused
+/// result, or leaves pool memory reserved.
 #[tokio::test]
 async fn grouping_column_reused_as_distinct_argument() {
     let fixture = write_persisted_front_coded_hits_fixture().await;
@@ -586,10 +590,12 @@ async fn grouping_column_reused_as_distinct_argument() {
                        FROM hits GROUP BY "MobilePhone", "MobilePhoneModel""#;
 
     // 1. Control: ordinary composite grouping reaches lazy front-coded backing.
-    let (_, ref_ctrl) = run_persisted_hits_sql(&fixture, control_sql, 2, false, None).await;
+    //    It runs on cold caches: the unfused reference decodes the dictionaries
+    //    into the file cache, and a resident decode is reused instead.
     let ctrl_probe = Arc::new(ParallelScanProbe::default());
     let (ctrl_plan, fused_ctrl) =
         run_persisted_hits_sql(&fixture, control_sql, 2, true, Some(&ctrl_probe)).await;
+    let (_, ref_ctrl) = run_persisted_hits_sql(&fixture, control_sql, 2, false, None).await;
     assert!(plan_contains_fused_distinct(&ctrl_plan));
     assert_eq!(collect_3col(fused_ctrl), collect_3col(ref_ctrl));
     assert!(
@@ -785,7 +791,7 @@ async fn run_mixed_engine(
     for (st, rb) in chunks {
         if vortex_path {
             let mut ctx = session.create_execution_ctx();
-            w.consume_vortex_chunk(st.clone(), &session, &mut ctx)?;
+            w.consume_vortex_chunk(st.clone(), &mut ctx)?;
         } else {
             w.consume_arrow_batch(rb)?;
         }
@@ -906,6 +912,36 @@ async fn typed_pair_equal_values_under_alternating_codes_push_once() -> TestResu
     assert_eq!((typed_rows, pushes, dict_int), (3_100, 1, 1));
     let rows = super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![batch]);
     assert_eq!(rows, [["a", "1"]]);
+
+    // Both singleton directions (1 -> 600 and 600 -> 1) under shifted codes
+    // retain canonical identity and push once for both layouts.
+    let single: MixedCols = (vec![Some(7)], vec![Some(0)], vec![Some(42)]);
+    let shifted600 = (vec![Some(7); 600], vec![Some(1); 600], vec![Some(42); 600]);
+    for forward in [true, false] {
+        let chunks = if forward {
+            [
+                mixed_dict_chunk(["a", "x", "y"], single.clone())?,
+                mixed_dict_chunk(["c", "a", "b"], shifted600.clone())?,
+            ]
+        } else {
+            [
+                mixed_dict_chunk(["c", "a", "b"], shifted600.clone())?,
+                mixed_dict_chunk(["a", "x", "y"], single.clone())?,
+            ]
+        };
+        let (batch, typed_rows, pushes, dict_int) =
+            run_mixed_engine(&mixed_layout(Some(DataType::Int16))?, &chunks, true, None).await?;
+        assert_eq!((typed_rows, pushes, dict_int), (601, 1, 1), "{forward}");
+        assert_eq!(
+            collect_mixed_rows(&[batch])?,
+            vec![(Some(7), Some("a".to_owned()), 1)]
+        );
+        let (batch, typed_rows, pushes, dict_int) =
+            run_mixed_engine(&mixed_layout(None)?, &chunks, true, None).await?;
+        assert_eq!((typed_rows, pushes, dict_int), (601, 1, 1), "{forward}");
+        let rows = super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![batch]);
+        assert_eq!(rows, [["a", "1"]]);
+    }
     Ok(())
 }
 
@@ -1346,7 +1382,7 @@ fn run_tile_work_fixture(worker_idx: usize) -> (usize, bool) {
     let tok = tokio_util::sync::CancellationToken::new();
     let mut w = super::EngineIngestWorker::try_new(layout, worker_idx, 16, 1_500, 1, &pool, tok)
         .expect("w");
-    w.consume_vortex_chunk(arr.into_array(), &vx, &mut ctx)
+    w.consume_vortex_chunk(arr.into_array(), &mut ctx)
         .expect("chunk");
     let res = w.finish().expect("finish");
     let out = (res.input_rows, res.group_riders.is_some());

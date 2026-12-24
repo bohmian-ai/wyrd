@@ -169,15 +169,6 @@ impl PartitionInput for MergeInput<'_> {
     }
 }
 
-/// Computes available pool headroom in bytes (`usize::MAX` if infinite).
-#[inline]
-fn pool_available_bytes(pool: &Arc<dyn MemoryPool>) -> usize {
-    match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    }
-}
-
 /// Per-owner telemetry collected from [`OwnerFold`] completion and retries.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OwnerFoldStats {
@@ -401,7 +392,7 @@ fn initial_two_round_region_bytes(
         assigned_records.saturating_mul(pair_bytes),
         max_part_records.saturating_mul(pair_bytes),
     )?;
-    let avail = pool_available_bytes(pool);
+    let avail = crate::resources::memory::pool_available_bytes(pool);
     let share = avail / plan.owners.max(1);
     let (target_bytes, joint_admitted) = if crate::engine::distinct::is_joint_direct_eligible(plan)
     {
@@ -442,7 +433,7 @@ fn next_productive_two_round_bytes(
     failure: Option<crate::engine::owner::OwnerFailureKind>,
     pool: &Arc<dyn MemoryPool>,
 ) -> Option<usize> {
-    let avail_now = pool_available_bytes(pool);
+    let avail_now = crate::resources::memory::pool_available_bytes(pool);
     let step_grow = region_bytes
         .saturating_mul(2)
         .max(region_bytes.saturating_add(4096));
@@ -689,6 +680,7 @@ fn collect_worker_inputs(
     pool: &Arc<dyn MemoryPool>,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<CollectedWorkerInputs> {
+    let _ = metrics;
     let mut stores = Vec::with_capacity(workers.len());
     let mut runs = EntryRunSet::new("DistinctEntryRuns", pool);
     let mut merged_group_riders: Option<GroupRiderTable> = None;
@@ -696,12 +688,16 @@ fn collect_worker_inputs(
     let mut text_reservations = Vec::with_capacity(workers.len());
     let mut partial_arg_reps: HashMap<[u64; 2], u64> = HashMap::new();
     let mut total_records = 0_usize;
+    #[cfg(test)]
     let mut total_bytes = 0_usize;
     let track_partial_reps = layout.spec.output_mode.is_partial() && layout.has_bytes_distinct;
 
     for w in workers {
         total_records = total_records.saturating_add(w.emitted_pairs);
-        total_bytes = total_bytes.saturating_add(w.partition_bytes);
+        #[cfg(test)]
+        {
+            total_bytes = total_bytes.saturating_add(w.partition_bytes);
+        }
         stores.push(w.partitions);
         runs.absorb(w.entry_runs)?;
         if let Some(w_gr) = w.group_riders {
@@ -719,9 +715,12 @@ fn collect_worker_inputs(
         }
     }
     total_records = total_records.saturating_add(runs.records());
-    total_bytes = total_bytes.saturating_add(runs.logical_bytes());
-    if let Some(m) = metrics {
-        m.record_owner_assignment(total_records, total_bytes);
+    #[cfg(test)]
+    {
+        total_bytes = total_bytes.saturating_add(runs.logical_bytes());
+        if let Some(m) = metrics {
+            m.record_owner_assignment(total_records, total_bytes);
+        }
     }
     Ok(CollectedWorkerInputs {
         stores: MergeStores::Workers(stores),
@@ -1601,7 +1600,7 @@ fn alloc_plain_distinct_table(
     owners: usize,
     pool: &Arc<dyn MemoryPool>,
 ) -> DataFusionResult<(Vec<u64>, FusedReservation, usize)> {
-    let avail = pool_available_bytes(pool);
+    let avail = crate::resources::memory::pool_available_bytes(pool);
     let share = avail / owners.max(1);
     let mut table_bytes = match pool.memory_limit() {
         MemoryLimit::Finite(_) => ideal_bytes.min(share).max(floor_bytes),

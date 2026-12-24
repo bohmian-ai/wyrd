@@ -500,7 +500,8 @@ async fn top_k_scan_phase2_pre_materialization_oom_refuses_before_payload_read()
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let times: Vec<i64> = (0..256_i64).collect();
-    let vals: Vec<&str> = vec!["payload_text_value"; 256];
+    let long_val = "payload_text_value".repeat(22);
+    let vals: Vec<&str> = vec![long_val.as_str(); 256];
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
@@ -523,12 +524,11 @@ async fn top_k_scan_phase2_pre_materialization_oom_refuses_before_payload_read()
     .await;
 
     // LIMIT 200 over 1 file:
-    // - Phase 1 scans only `event_time` (Int64) + row_idx (~49 KiB peak
-    //   including tile scratch + global heap, then releases both before Phase 2).
-    // - Phase 2 projected payload estimate for 200 rows x (Int64 + 6 Utf8 cols)
-    //   is `200*8 + 6*(201*4 + 200*64) = 83,224` bytes (~81.3 KiB).
-    // - A 64 KiB pool completes Phase 1 and Phase 2 task setup, then refuses
-    //   inside `fetch_phase2_file` BEFORE opening the file or materializing.
+    // - Phase 1 scans only `event_time` (Int64) + row_idx (~49 KiB peak) and
+    //   retains the opened VortexFile handle within an 80 KiB pool.
+    // - Each projected Utf8 column has exact uncompressed size ~101 KiB
+    //   (> 80 KiB pool), so Phase-2 per-column pre-admission refuses BEFORE
+    //   any Phase-2 object-store read or row materialization.
     let (fused, phase2_signal) = adm_plan_fused_phase2_signal(
         session,
         Arc::clone(&inner_store),
@@ -546,7 +546,7 @@ async fn top_k_scan_phase2_pre_materialization_oom_refuses_before_payload_read()
     });
 
     let pool: Arc<dyn MemoryPool> = Arc::new(
-        datafusion::execution::memory_pool::GreedyMemoryPool::new(64 * 1024),
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(80 * 1024),
     );
     let exec_ctx = adm_exec_ctx(
         "memory://topk-p2-pre-oom/",
@@ -1572,4 +1572,126 @@ fn topk_declines_non_physical_pushed_scan_output_columns() {
         .is_none(),
         "pushed non-column expression aliased to physical column `verdict` must decline Top-K fusion"
     );
+}
+
+/// Verifies that Phase-2 positional gather succeeds on a wide, highly
+/// compressible file whose summed projected variable-length columns exceed
+/// the query memory pool (`8 MiB > 3 MiB`) while each independently
+/// materializable column and the 10-row gathered working set fit within the
+/// pool, returning exact ordered output and settling reservations to `0`.
+///
+/// # Panics
+///
+/// Panics if the summed uncompressed column bounds do not exceed the pool, if
+/// the query fails, if output rows are wrong, if peak reservation exceeds the
+/// pool ceiling, or if `pool.reserved()` does not settle to zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topk_phase2_wide_compressible_file_succeeds_per_column_under_summed_ceiling() {
+    use object_store::ObjectStoreExt as _;
+
+    let col_names: Vec<String> = (0..16).map(|i| format!("wide_{i}")).collect();
+    let mut fields = vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("event_date", DataType::Date32, true),
+        Field::new(
+            "ingested_at",
+            DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+    ];
+    for name in &col_names {
+        fields.push(Field::new(name, DataType::Utf8, false));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let inner_store: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+
+    // 64 rows x 16 Utf8 columns of 8 KiB highly compressible strings + Date32
+    // and Timestamp(UTC): ~512 KiB uncompressed per string column (~8 MiB
+    // summed across all 16 columns), while actual 10-row gathered output is
+    // ~1.28 MiB (< 4 MiB pool).
+    let rows = 64_usize;
+    let times: Vec<i64> = (0..64_i64).rev().collect();
+    let dates: Vec<Option<i32>> = (0..64_i32)
+        .map(|i| (i % 5 != 0).then_some(15_900 + i))
+        .collect();
+    let ingested: Vec<i64> = (0..64_i64).map(|i| 1_700_000_000_000_000 + i).collect();
+    let mut arrays: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from(times)),
+        Arc::new(arrow::array::Date32Array::from(dates)),
+        Arc::new(
+            arrow::array::TimestampMicrosecondArray::from(ingested).with_timezone("UTC"),
+        ),
+    ];
+    for (ci, _) in col_names.iter().enumerate() {
+        let ch = char::from(b'A' + u8::try_from(ci).expect("ci fits u8"));
+        let pad = ch.to_string().repeat(8 * 1024);
+        let vals: Vec<String> = (0..rows).map(|r| format!("{r:04}-{pad}")).collect();
+        arrays.push(Arc::new(StringArray::from(vals)));
+    }
+    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).expect("batch");
+    let path_str = "topk_p2_wide_ok/part-0.vortex";
+    adm_write_vortex_batch(&session, &inner_store, path_str, &batch).await;
+
+    let meta = inner_store
+        .head(&object_store::path::Path::from(path_str))
+        .await
+        .expect("head");
+    let footer = crate::vortex_scan::open_session_footer(
+        &session,
+        &inner_store,
+        &PartitionedFile::from(meta),
+    )
+    .await
+    .expect("footer");
+    let summed = super::footer_varlen_uncompressed_bytes(&footer, &col_names)
+        .expect("exact footer stats for all 8 columns");
+    let pool_limit = 4 * 1024 * 1024_usize;
+    assert!(
+        summed > pool_limit,
+        "summed uncompressed bounds ({summed}) must exceed pool ({pool_limit}) to prove per-column admission"
+    );
+
+    let (fused, _phase2_signal) = adm_plan_fused_phase2_signal(
+        session,
+        Arc::clone(&inner_store),
+        schema,
+        "memory://topk-p2-wide-ok/",
+        "memory://topk-p2-wide-ok/topk_p2_wide_ok/",
+        "SELECT * FROM t ORDER BY event_time ASC LIMIT 10",
+    )
+    .await;
+
+    let peak_pool = Arc::new(crate::fused::test_support::PeakTrackingPool::new(
+        Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
+            pool_limit,
+        )),
+    ));
+    let exec_ctx = adm_exec_ctx(
+        "memory://topk-p2-wide-ok/",
+        inner_store,
+        Arc::clone(&peak_pool) as Arc<dyn MemoryPool>,
+        1,
+    );
+
+    let batches = collect(Arc::clone(&fused), exec_ctx.task_ctx())
+        .await
+        .expect("wide compressible Phase-2 gather must succeed under per-column admission");
+    let got_times: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let col = b.column(0).as_any().downcast_ref::<Int64Array>().expect("event_time");
+            (0..b.num_rows()).map(|i| col.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(got_times, (0..10_i64).collect::<Vec<_>>());
+    assert!(
+        peak_pool.peak_reserved() <= pool_limit,
+        "peak_reserved ({}) must stay within pool_limit ({pool_limit})",
+        peak_pool.peak_reserved()
+    );
+    drop(batches);
+    assert_eq!(peak_pool.reserved(), 0, "pool.reserved() must settle to 0");
 }

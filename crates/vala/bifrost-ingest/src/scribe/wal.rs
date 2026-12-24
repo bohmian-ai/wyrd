@@ -525,8 +525,6 @@ pub(crate) struct PreparedWalAppend {
 #[derive(Debug)]
 pub(crate) struct WalAppendResult {
     pub(crate) lsn: WalLsn,
-    #[cfg(feature = "bench-support")]
-    pub(crate) encoded_bytes: u64,
     pub(crate) touched_segments: Vec<Arc<WalSegment>>,
     /// Digest of the exact payload protected by this record's CRC.
     pub(crate) payload_digest: ContentDigest,

@@ -13,6 +13,7 @@ use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::prelude::{SessionConfig, SessionContext};
 
 use super::*;
+use crate::aggregate_exec::key_layout::{FixedKeySchema, KeyLayout};
 use crate::engine::owner::{
     OwnerFold, TABLE_RETRIES, fill_threshold, fold_one_round_with_recovery,
     fold_one_round_with_recovery_observed,
@@ -22,7 +23,6 @@ use crate::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm, TA
 use crate::engine::t1::{MachineFacts, PARTITION_WIDE_MIN_BITS, T1, T1Plan};
 use crate::engine::topk::{CancelFlag, CancelPoll};
 use crate::engine::{FoldDesc, SlotKind, fold_record};
-use crate::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
 
 /// Where a fixture worker's records end up after ingest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +322,43 @@ fn reset_1c_terminal_copy_budget() -> DataFusionResult<()> {
         assert_eq!(spilled == 0, mode == Residency::Resident, "{mode:?}");
     }
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A retained worker holds its `T1` storage, one record count per partition,
+/// and its spilled blocks, and nothing its ingest used along the way.
+///
+/// # Errors
+///
+/// Propagates a failed ingest.
+///
+/// # Panics
+///
+/// Panics if the pool holds more or less than that.
+#[test]
+fn retained_worker_holds_exactly_its_live_bytes() -> DataFusionResult<()> {
+    const STORAGE: usize = 256 << 10;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let desc = count_desc()?;
+    for (mode, bytes, reps) in [
+        (Residency::Resident, STORAGE, 1),
+        (Residency::Mixed, 32 << 10, 8),
+        (Residency::Spilled, STORAGE, 1),
+    ] {
+        let worker = ingest(&pool, &desc, bytes, counted(1, keys(reps)), mode)?;
+        let resident = worker.resident.as_ref().map_or(0, |r| {
+            assert_eq!(size_of_val(r.storage.buf.as_slice()), bytes, "{mode:?}");
+            bytes + size_of_val(r.records.as_ref())
+        });
+        assert_eq!(resident > 0, mode != Residency::Spilled, "{mode:?}");
+        assert_eq!(
+            pool.reserved(),
+            resident + worker.store.reserved_bytes(),
+            "{mode:?}"
+        );
+        drop(worker);
+        assert_eq!(pool.reserved(), 0, "{mode:?}");
+    }
     Ok(())
 }
 
@@ -887,6 +924,8 @@ fn probe_progress(
         filled: false,
         processed: 0,
         ops: 0,
+        compact_2x4_blocks: 0,
+        compact_2x4_records: 0,
         cand: CountCandidates::none(),
     };
     for b in block.chunks(chunk.max(1)) {
@@ -1322,7 +1361,7 @@ fn low_ndv_fixed_key_plans_fewer_partitions_and_folds_without_recovery() -> Data
     let groups = |dt| -> DataFusionResult<u64> {
         let schema = FixedKeySchema::try_new(&[(0, dt, false)], 64, false)
             .ok_or_else(|| DataFusionError::Internal("fixed key schema".to_owned()))?;
-        Ok(crate::vortex_engine::engine_exec::ingest::estimate_groups(
+        Ok(crate::aggregate_exec::ingest::estimate_groups(
             &KeyLayout::FixedU64(schema),
             rows,
         ))

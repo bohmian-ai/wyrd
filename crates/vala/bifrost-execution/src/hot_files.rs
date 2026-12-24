@@ -92,7 +92,10 @@ pub fn hot_file_scan(
         schema,
         time_column,
         options,
-        (max_partitions, None, None, None, &[]),
+        HotFileScanHints {
+            max_partitions,
+            ..HotFileScanHints::default()
+        },
     )
 }
 
@@ -123,12 +126,24 @@ fn lookup_prepared_index(
                 .and_then(|fc| {
                     fc.get_prepared_index(&crate::storage::file_cache::PreparedIndexKey {
                         tenant_id: tenant,
-                        object: crate::storage::file_cache::ObjectIdentity::from_path(path, None),
+                        object: crate::storage::dictionary::cache::warehouse_object_identity(path),
                     })
                 })
                 .map(crate::fused::top_k_scan::SharedPreparedFileIndex::from_charged)
         })
 }
+
+/// Marker extension attached alongside a [`vortex_datafusion::VortexAccessPlan`]
+/// whose row ranges were derived strictly by conservative split-level predicate
+/// pruning (`ScanSizer`).
+///
+/// Proves that every excluded row in the file fails the scan's pushed `WHERE`
+/// predicate, so whole-file predicate-evaluating operators (such as
+/// `VortexTopKScanExec`'s `whole_dict_heads` fast path) remain sound over the
+/// whole file without ever mistaking an external row-range filter for a
+/// predicate superset.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PredicateSupersetRowRanges;
 
 /// Converts one [`HotFileSource`] into a `DataFusion` [`PartitionedFile`] with
 /// relativized path, per-file statistics, optional staged lease, and sort
@@ -147,10 +162,11 @@ fn build_partitioned_file(
     objects: &HotObjects,
     schema: &SchemaRef,
     time_column: Option<&str>,
-    cached_snapshot: Option<&crate::catalog::CachedPinnedSnapshot>,
-    tenant: Option<DataTenantId>,
-    footer: Option<&crate::storage::dictionary::cache::CachedOpenedVortexFile>,
+    hints: &HotFileScanHints<'_>,
+    idx: usize,
 ) -> DataFusionResult<PartitionedFile> {
+    let footer = hints.footers.get(idx).and_then(Option::as_deref);
+    let row_ranges = hints.row_ranges.get(idx).and_then(Option::as_deref);
     let footer_pair =
         footer.map(|footer| (footer.file().footer(), footer.storage_schema().as_ref()));
     let statistics = with_footer_column_bounds(
@@ -165,8 +181,9 @@ fn build_partitioned_file(
             .map_err(|error| DataFusionError::External(Box::new(error)))?,
         HotObjects::Staged { .. } => file.location.clone(),
     };
-    let prepared_index = lookup_prepared_index(objects, &path, size, tenant);
-    let sort_evidence = cached_snapshot
+    let prepared_index = lookup_prepared_index(objects, &path, size, hints.tenant);
+    let sort_evidence = hints
+        .cached_snapshot
         .and_then(|snap| snap.sort_order_for_file(&file.location))
         .map(|order| {
             crate::fused::top_k_scan::PartSortEvidence::from_iceberg_sort_order(
@@ -186,6 +203,15 @@ fn build_partitioned_file(
     }
     if let Some(evidence) = sort_evidence {
         partitioned = partitioned.with_extension(evidence);
+    }
+    if let Some(ranges) = row_ranges
+        && !ranges.is_empty()
+    {
+        partitioned = partitioned
+            .with_extension(
+                vortex_datafusion::VortexAccessPlan::default().with_row_ranges(ranges.to_vec()),
+            )
+            .with_extension(PredicateSupersetRowRanges);
     }
     Ok(partitioned)
 }
@@ -279,10 +305,34 @@ fn with_footer_column_bounds(
 /// `None` for a file whose footer was not opened and validated.
 pub type FileFooters = [Option<Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>>];
 
+/// Each scanned file's conservative surviving physical row ranges derived from
+/// split-level pruning in scan file order, `None` when the full file survives.
+pub type FileRowRanges = [Option<Vec<std::ops::Range<u64>>>];
+
+/// Optional statistics, snapshot, tenant, footer, and pruning hints supplied to
+/// [`hot_file_scan_with_statistics`].
+#[derive(Default)]
+pub struct HotFileScanHints<'a> {
+    /// Upper bound on scan partitions after split-level sizing.
+    pub max_partitions: Option<usize>,
+    /// Verified exact merged statistics for unfiltered, delete-free scans.
+    pub exact_statistics: Option<Statistics>,
+    /// Cached pinned Iceberg snapshot providing per-file sort evidence.
+    pub cached_snapshot: Option<&'a crate::catalog::CachedPinnedSnapshot>,
+    /// Authenticated tenant scoping prepared-index lookups.
+    pub tenant: Option<DataTenantId>,
+    /// Per-file tenant-proved cached footers aligned with `files`.
+    pub footers: &'a FileFooters,
+    /// Per-file conservative surviving row ranges aligned with `files`.
+    pub row_ranges: &'a FileRowRanges,
+}
+
 /// Like [`hot_file_scan`], optionally supplying verified `exact_statistics`
 /// derived from already tenant-proved cached Vortex footers for an unfiltered,
-/// delete-free, published-only scan, and `footers`, each file's tenant-proved
-/// cached footer in `files` order (empty when none are known).
+/// delete-free, published-only scan, `footers`, each file's tenant-proved
+/// cached footer in `files` order (empty when none are known), and
+/// `row_ranges`, each file's conservative surviving row ranges from split-level
+/// pruning (empty when none were pre-pruned).
 ///
 /// Whenever `exact_statistics` is `None` (staged runs, hot files, live routes,
 /// filtered scans, or any unvalidated footer), all merged statistics remain
@@ -301,13 +351,7 @@ pub fn hot_file_scan_with_statistics(
     schema: &SchemaRef,
     time_column: Option<&str>,
     options: &Arc<ConfigOptions>,
-    (max_partitions, exact_statistics, cached_snapshot, tenant, footers): (
-        Option<usize>,
-        Option<Statistics>,
-        Option<&crate::catalog::CachedPinnedSnapshot>,
-        Option<DataTenantId>,
-        &FileFooters,
-    ),
+    hints: HotFileScanHints<'_>,
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     #[cfg(feature = "test-support")]
     iceberg_projection_probe::record(Some(
@@ -320,20 +364,10 @@ pub fn hot_file_scan_with_statistics(
     let files = files
         .into_iter()
         .enumerate()
-        .map(|(idx, file)| {
-            let footer = footers.get(idx).and_then(Option::as_deref);
-            build_partitioned_file(
-                file,
-                objects,
-                schema,
-                time_column,
-                cached_snapshot,
-                tenant,
-                footer,
-            )
-        })
+        .map(|(idx, file)| build_partitioned_file(file, objects, schema, time_column, &hints, idx))
         .collect::<DataFusionResult<Vec<_>>>()?;
-    let partitions = max_partitions
+    let partitions = hints
+        .max_partitions
         .map_or(options.execution.target_partitions, |cap| {
             cap.min(options.execution.target_partitions)
         })
@@ -352,7 +386,7 @@ pub fn hot_file_scan_with_statistics(
             *statistics = std::mem::take(statistics).to_inexact();
         }
     }
-    let statistics = exact_statistics.unwrap_or(inexact_statistics);
+    let statistics = hints.exact_statistics.unwrap_or(inexact_statistics);
     let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
         .with_file_groups(groups)
         .with_statistics(statistics)

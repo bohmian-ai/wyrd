@@ -38,17 +38,79 @@ pub fn flat_dict_fp128_builds() -> u64 {
     FLAT_DICT_FP128_BUILD_COUNT.load(Ordering::Relaxed)
 }
 
+/// Disjoint coordinate namespace inside [`FlatDictKey`] so an unmapped
+/// physical-segment fallback can never alias a mapped logical
+/// `(col_id, dict_slice_id)` dictionary in the same object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlatDictKeyKind {
+    /// Mapped logical `(col_id, dict_slice_id)` coordinates from the file layout.
+    Logical,
+    /// Unmapped fallback keyed solely by physical `segment_id`.
+    UnmappedSegment,
+}
+
 /// Key for a contiguous decoded dictionary slice ([`FlatDict`]).
+///
+/// Construct via [`Self::logical`] for layout-mapped `(col_id, dict_slice_id)`
+/// coordinates or [`Self::unmapped_segment`] when no segment-to-slice mapping
+/// is available; the two namespaces are strictly disjoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FlatDictKey {
     /// Owning tenant isolating every lookup.
     pub tenant_id: DataTenantId,
     /// Immutable warehouse object identity.
     pub object: ObjectIdentity,
-    /// Column identifier within `object`.
+    /// Column identifier within `object` (or `segment_id` for
+    /// [`FlatDictKeyKind::UnmappedSegment`]).
     pub col_id: u32,
-    /// Dictionary slice identifier within `col_id`.
+    /// Dictionary slice identifier within `col_id` (or `segment_id` for
+    /// [`FlatDictKeyKind::UnmappedSegment`]).
     pub dict_slice_id: u32,
+    /// Disjoint key namespace preventing unmapped fallback collisions.
+    kind: FlatDictKeyKind,
+}
+
+impl FlatDictKey {
+    /// Builds a key for a layout-mapped logical `(col_id, dict_slice_id)`
+    /// dictionary slice.
+    #[must_use]
+    pub const fn logical(
+        tenant_id: DataTenantId,
+        object: ObjectIdentity,
+        col_id: u32,
+        dict_slice_id: u32,
+    ) -> Self {
+        Self {
+            tenant_id,
+            object,
+            col_id,
+            dict_slice_id,
+            kind: FlatDictKeyKind::Logical,
+        }
+    }
+
+    /// Builds a disjoint key for an unmapped physical dictionary segment when
+    /// no layout mapping is present.
+    #[must_use]
+    pub const fn unmapped_segment(
+        tenant_id: DataTenantId,
+        object: ObjectIdentity,
+        segment_id: u32,
+    ) -> Self {
+        Self {
+            tenant_id,
+            object,
+            col_id: segment_id,
+            dict_slice_id: segment_id,
+            kind: FlatDictKeyKind::UnmappedSegment,
+        }
+    }
+
+    /// Returns this key's coordinate namespace ([`FlatDictKeyKind`]).
+    #[must_use]
+    pub const fn kind(&self) -> FlatDictKeyKind {
+        self.kind
+    }
 }
 
 /// Canonical mapping key `(object, values_segment_id)` for a dictionary slice.
@@ -267,6 +329,50 @@ impl NullableFlatDict {
     }
 }
 
+/// Key of a whole-column [`ColumnDict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ColumnDictKey {
+    /// Owning tenant isolating every lookup.
+    pub tenant_id: DataTenantId,
+    /// Immutable warehouse object identity.
+    pub object: ObjectIdentity,
+    /// Position of the column in the object's own schema.
+    pub column: u32,
+}
+
+/// Whole-file code table of one string or binary column that its file stores
+/// without a dictionary: one code per file row over the column's distinct
+/// values.
+///
+/// Values are strictly ascending, so codes of one table compare as their
+/// values do. It is one cache entry, unlike the per-slice [`FlatDict`] a
+/// file's own dictionary decodes into, because codes built here mean nothing
+/// without the values they index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDict {
+    /// Distinct non-NULL values, strictly ascending in byte order.
+    pub flat: FlatDict,
+    /// One code into `flat` per file row, meaningless at NULL rows.
+    pub codes: vortex::buffer::Buffer<u32>,
+    /// One bit per file row, unset at NULL rows; `None` when no row is NULL.
+    pub validity: Option<vortex::buffer::BitBuffer>,
+}
+
+impl ColumnDict {
+    /// Returns the bytes a table of `rows` codes over `entries` values of
+    /// `payload` total bytes retains, so a builder reserves exactly what
+    /// [`Self::retained_bytes`] later reports.
+    #[must_use]
+    pub fn bytes_for(rows: usize, entries: usize, payload: usize, has_nulls: bool) -> usize {
+        let validity = if has_nulls { rows.div_ceil(8) } else { 0 };
+        std::mem::size_of::<Self>()
+            .saturating_add(rows.saturating_mul(size_of::<u32>()))
+            .saturating_add(entries.saturating_add(1).saturating_mul(size_of::<u32>()))
+            .saturating_add(payload)
+            .saturating_add(validity)
+    }
+}
+
 /// Compact per-code 128-bit fingerprint table built directly from front-coded
 /// dictionary bytes without materializing an expanded string payload image.
 ///
@@ -323,21 +429,6 @@ impl DictFingerprintTable {
         }
         let idx = usize::try_from(code).ok()?;
         self.fingerprints.get(idx).copied()
-    }
-
-    /// Returns a 64-bit hash for `code` derived directly from its 128-bit
-    /// fingerprint (`fp[0]`), or `STR_NULL_HASH` for NULL codes, or `None` if
-    /// `code` is out of bounds.
-    #[inline]
-    #[must_use]
-    pub fn hash64(&self, code: u32) -> Option<u64> {
-        let idx = usize::try_from(code).ok()?;
-        let fp = *self.fingerprints.get(idx)?;
-        if self.validity.as_ref().is_some_and(|bits| !bits.value(idx)) {
-            Some(crate::storage::dictionary::hash::STR_NULL_HASH)
-        } else {
-            Some(fp[0])
-        }
     }
 
     /// Borrows the per-code 128-bit fingerprint slice (16 bytes/code).
@@ -479,6 +570,9 @@ pub enum RetainedFlatDict {
     Cached(Arc<ChargedEntry<FlatDict>>),
     /// Borrower-pinned nullable entry inside [`ImmutableFileCache`].
     CachedNullable(Arc<ChargedEntry<NullableFlatDict>>),
+    /// Borrower-pinned whole-column [`ColumnDict`] inside
+    /// [`ImmutableFileCache`], read through its all-valid values.
+    Column(Arc<ChargedEntry<ColumnDict>>),
     /// Cache-refused uncached all-valid [`FlatDict`] governed by query memory
     /// when a `MemoryPool` was bound.
     Uncached(Arc<UncachedFlatDictReservation>),
@@ -495,6 +589,7 @@ impl RetainedFlatDict {
         match self {
             Self::Cached(entry) => entry.value(),
             Self::CachedNullable(entry) => &entry.value().flat,
+            Self::Column(entry) => &entry.value().flat,
             Self::Uncached(uncached) => &uncached.flat,
             Self::UncachedNullable(uncached) => &uncached.dict.flat,
         }
@@ -505,7 +600,7 @@ impl RetainedFlatDict {
     #[must_use]
     pub fn validity(&self) -> Option<&vortex::buffer::BitBuffer> {
         match self {
-            Self::Cached(_) | Self::Uncached(_) => None,
+            Self::Cached(_) | Self::Column(_) | Self::Uncached(_) => None,
             Self::CachedNullable(entry) => entry.value().validity.as_ref(),
             Self::UncachedNullable(uncached) => uncached.dict.validity.as_ref(),
         }
@@ -558,7 +653,7 @@ impl RetainedFlatDict {
     #[must_use]
     pub fn is_charged(&self) -> bool {
         match self {
-            Self::Cached(_) | Self::CachedNullable(_) => true,
+            Self::Cached(_) | Self::CachedNullable(_) | Self::Column(_) => true,
             Self::Uncached(uncached) => uncached.reservation.is_some(),
             Self::UncachedNullable(uncached) => uncached.reservation.is_some(),
         }
@@ -570,28 +665,34 @@ impl RetainedFlatDict {
     pub fn as_cached(&self) -> Option<&Arc<ChargedEntry<FlatDict>>> {
         match self {
             Self::Cached(entry) => Some(entry),
-            Self::CachedNullable(_) | Self::Uncached(_) | Self::UncachedNullable(_) => None,
+            Self::CachedNullable(_)
+            | Self::Column(_)
+            | Self::Uncached(_)
+            | Self::UncachedNullable(_) => None,
         }
     }
 
     /// Returns `true` when this dictionary is cache-resident inside
-    /// [`ImmutableFileCache`] (either all-valid or nullable).
+    /// [`ImmutableFileCache`] (all-valid, nullable, or whole-column).
     #[inline]
     #[must_use]
     pub const fn is_cached(&self) -> bool {
-        matches!(self, Self::Cached(_) | Self::CachedNullable(_))
+        matches!(
+            self,
+            Self::Cached(_) | Self::CachedNullable(_) | Self::Column(_)
+        )
     }
 
     /// Returns the lazily cached per-entry 64-bit hash slice when this
     /// dictionary is cache-resident in [`ImmutableFileCache`], or `None` when
-    /// uncached.
+    /// uncached or whole-column, which carries only 128-bit fingerprints.
     #[inline]
     #[must_use]
     pub fn entry_hashes(&self) -> Option<&[u64]> {
         match self {
             Self::Cached(entry) => Some(entry.entry_hashes()),
             Self::CachedNullable(entry) => Some(entry.entry_hashes()),
-            Self::Uncached(_) | Self::UncachedNullable(_) => None,
+            Self::Column(_) | Self::Uncached(_) | Self::UncachedNullable(_) => None,
         }
     }
 
@@ -603,14 +704,14 @@ impl RetainedFlatDict {
         match self {
             Self::Cached(entry) => entry.entry_hashes_bytes(),
             Self::CachedNullable(entry) => entry.entry_hashes_bytes(),
-            Self::Uncached(_) | Self::UncachedNullable(_) => 0,
+            Self::Column(_) | Self::Uncached(_) | Self::UncachedNullable(_) => 0,
         }
     }
 
     /// Returns the memory-governed per-entry keyed 128-bit fingerprint table
     /// (`Arc<FlatDictFp128Table>`) for this dictionary.
     ///
-    /// For [`Self::Cached`] and [`Self::CachedNullable`], the table is built
+    /// For [`Self::Cached`], [`Self::CachedNullable`], and [`Self::Column`], the table is built
     /// lazily once via single-flight coordination on the cache entry, admitted
     /// against [`ImmutableFileCache`]'s unified byte ceiling (running CLOCK
     /// eviction if needed) and [`OracleMetadataResources`], and reused across
@@ -632,6 +733,7 @@ impl RetainedFlatDict {
         match self {
             Self::Cached(entry) => entry.entry_fp128(cancellation),
             Self::CachedNullable(entry) => entry.entry_fp128(cancellation),
+            Self::Column(entry) => entry.entry_fp128(cancellation),
             Self::Uncached(uncached) => {
                 build_uncached_flat_dict_fp128(&uncached.flat, pool, cancellation)
             }
@@ -649,6 +751,7 @@ impl RetainedFlatDict {
         match self {
             Self::Cached(entry) => entry.entry_fp128_bytes(),
             Self::CachedNullable(entry) => entry.entry_fp128_bytes(),
+            Self::Column(entry) => entry.entry_fp128_bytes(),
             Self::Uncached(_) | Self::UncachedNullable(_) => 0,
         }
     }
@@ -661,6 +764,7 @@ impl RetainedFlatDict {
         match self {
             Self::Cached(entry) => entry.retained_bytes(),
             Self::CachedNullable(entry) => entry.retained_bytes(),
+            Self::Column(entry) => entry.retained_bytes(),
             Self::Uncached(uncached) => uncached.flat.retained_bytes(),
             Self::UncachedNullable(uncached) => uncached.dict.retained_bytes(),
         }
@@ -719,8 +823,9 @@ fn build_varbin_array_from_retained(retained: RetainedFlatDict, dtype: DType) ->
 /// `Arc` clone and [`FlatDictBytesOwner`] payload) without copying offsets or
 /// rebuilding `VarBinViewArray`.
 ///
-/// For cache-resident [`RetainedFlatDict::Cached`] and
-/// [`RetainedFlatDict::CachedNullable`] entries whose [`DType`] matches
+/// For cache-resident [`RetainedFlatDict::Cached`],
+/// [`RetainedFlatDict::CachedNullable`], and [`RetainedFlatDict::Column`]
+/// entries whose [`DType`] matches
 /// [`FlatDict::is_binary`], validated `VarBinArray` views are built once per
 /// entry and reused via cheap `Arc` clone on warm hits — avoiding
 /// `VortexSession::empty()`, `simdutf8`, and monotonic-offset re-validation on
@@ -782,6 +887,30 @@ pub fn varbin_array_from_retained_flat_dict(
                         build_varbin_array_from_retained(
                             RetainedFlatDict::CachedNullable(leaf_owner),
                             effective_dtype,
+                        )
+                    })
+                    .clone();
+            }
+        }
+        RetainedFlatDict::Column(ref entry) => {
+            let dtype_matches = matches!(
+                (&dtype, entry.value().flat.is_binary),
+                (DType::Binary(_), true) | (DType::Utf8(_), false)
+            );
+            if dtype_matches {
+                let slot = match dtype.nullability() {
+                    Nullability::NonNullable => &entry.flat_dict_views.non_nullable,
+                    Nullability::Nullable => &entry.flat_dict_views.nullable,
+                };
+                return slot
+                    .get_or_init(|| {
+                        let leaf_owner = Arc::new(ChargedEntry {
+                            core: Arc::clone(&entry.core),
+                            flat_dict_views: FlatDictVarBinViews::default(),
+                        });
+                        build_varbin_array_from_retained(
+                            RetainedFlatDict::Column(leaf_owner),
+                            dtype,
                         )
                     })
                     .clone();
@@ -882,6 +1011,17 @@ impl RetainedBytes for FlatDict {
 impl RetainedBytes for NullableFlatDict {
     fn retained_bytes(&self) -> usize {
         Self::retained_bytes(self)
+    }
+}
+
+impl RetainedBytes for ColumnDict {
+    fn retained_bytes(&self) -> usize {
+        Self::bytes_for(
+            self.codes.len(),
+            self.flat.len(),
+            self.flat.bytes.capacity(),
+            self.validity.is_some(),
+        )
     }
 }
 

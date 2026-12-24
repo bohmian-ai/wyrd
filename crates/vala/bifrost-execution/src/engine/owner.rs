@@ -11,18 +11,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "owner_work.rs"]
 mod work;
+use work::OwnerWork;
 #[cfg(test)]
 pub(crate) use work::TABLE_RETRIES;
-pub(crate) use work::fill_threshold;
-use work::{OwnerWork, SubState, floor_pow2, table_cap_for, table_groups};
+pub(crate) use work::{SubState, fill_threshold, floor_pow2, table_cap_for, table_groups};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
+use datafusion::execution::memory_pool::MemoryPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::resources::memory::TrackedReservation;
 
-use super::dense::{DENSE_W_POS, DenseAreaMeta, DenseOutcome};
+use super::dense::{DenseAreaMeta, DenseIdentSubRequest, DenseOutcome, probe_dense_ident_sub};
 use super::probe::{
     CountCandidates, LeafCandidates, ResultSink, TableProbe, fold_pairs_direct_to_acc,
     reduce_count_candidates, reduce_src_into_result,
@@ -37,12 +37,10 @@ use super::t1::{
 };
 use super::topk::{
     CANCEL_POLL_INTERVAL, CancelFlag, CancelPoll, CountTopConfig, KeyTieCmp, OwnerHeader,
-    sort_count_topk, unpack_u32_pair,
+    T1CancelRegistration, sort_count_topk, unpack_u32_pair,
 };
-#[cfg(test)]
-use super::topk::{KeyTopConfig, sort_key_topk};
 use super::{RecordDesc, set_record_valid};
-use crate::storage::dictionary::key::{MAX_ROUTE_BITS, route_and_full};
+use crate::storage::dictionary::key::MAX_ROUTE_BITS;
 
 /// Maximum dense span encodable in the 23-bit span field (`2^23`).
 pub(crate) const DENSE_SPAN_MAX: u64 = 1 << 23;
@@ -158,7 +156,6 @@ fn open_round2_t1(
             ..T1BypassPolicy::default()
         },
         table_request_override: Some(hot_bytes),
-        disable_run_carry: true,
         pinned_partition_bits: Some(r2_pbits),
         ..T1Plan::default()
     };
@@ -216,6 +213,9 @@ impl ColocationMode {
 struct OwnerExec<'a> {
     region: OwnerRegion,
     cancel: CancelFlag,
+    /// Synchronous atomic cancellation registration retained once per
+    /// spill-backed two-round owner for `T1` pool flushes and drains.
+    t1_cancel: Option<T1CancelRegistration>,
     header: OwnerHeader,
     dense: Option<DenseAreaMeta>,
     colocation: ColocationMode,
@@ -320,8 +320,6 @@ impl<'a> OwnerFold<'a> {
         let layout = *region.layout();
         let n_u32 = match plan.result {
             ResultForm::CountTopK { k, .. } => u32::try_from(k).unwrap_or(u32::MAX),
-            #[cfg(test)]
-            ResultForm::KeyTopK { k } => u32::try_from(k).unwrap_or(u32::MAX),
             ResultForm::Runs => 0,
         };
         let header = OwnerHeader {
@@ -369,11 +367,15 @@ impl<'a> OwnerFold<'a> {
         };
         let key_tie_cmp = plan.resolved_key_cmp();
 
+        let t1_cancel = round2_spill
+            .is_some()
+            .then(|| T1CancelRegistration::new(cancel.token().clone()));
         Ok(Self {
             plan,
             exec: OwnerExec {
                 region,
                 cancel,
+                t1_cancel,
                 header,
                 dense,
                 colocation: if group_colocated {
@@ -666,18 +668,6 @@ impl<'a> OwnerFold<'a> {
                     key_cmp,
                 };
                 sort_count_topk(slices.result, self.exec.header.len as usize, cfg, &mut poll)?;
-                OWNER_HDR_BYTES / 8 + (self.exec.header.len as usize) * rw
-            }
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => {
-                let slices = self.exec.region.split_active_round1(0);
-                let key_cmp = &self.exec.key_tie_cmp;
-                self.exec.header.write_to(slices.result);
-                let cfg = KeyTopConfig {
-                    desc: acc_desc,
-                    key_cmp,
-                };
-                sort_key_topk(slices.result, self.exec.header.len as usize, cfg, &mut poll)?;
                 OWNER_HDR_BYTES / 8 + (self.exec.header.len as usize) * rw
             }
         };
@@ -989,6 +979,8 @@ impl OwnerExec<'_> {
             filled: false,
             processed: 0,
             ops: 0,
+            compact_2x4_blocks: 0,
+            compact_2x4_records: 0,
             cand: CountCandidates::open(plan.result, desc, &self.header, spare),
         };
         let track_work = self.work.is_some();
@@ -1001,6 +993,8 @@ impl OwnerExec<'_> {
         });
         let (probe_ops, filled, observed_n, table_len) =
             (probe.ops, probe.filled, probe.observed_n, probe.table_len);
+        let (compact_blocks, compact_records) =
+            (probe.compact_2x4_blocks, probe.compact_2x4_records);
         if let Some(w) = self.work.as_mut() {
             w.record_visit(
                 state,
@@ -1010,6 +1004,7 @@ impl OwnerExec<'_> {
                 probe_ops,
                 filled && visit_res.is_ok(),
             );
+            w.record_compact_kernel_2x4(compact_blocks, compact_records);
         }
         visit_res?;
         let cands = probe.cand.finish(table_len);
@@ -1037,10 +1032,9 @@ impl OwnerExec<'_> {
         let fit = floor_pow2(table_bytes.saturating_sub(TABLE_HDR_BYTES) / 16);
         let cap = table_cap_for(state.groups, fit)
             .inspect_err(|_| self.last_failure = Some(OwnerFailureKind::TableSaturated))?;
-        let used_bits = state.used_bits(plan.pbits);
         let full_at = fill_threshold(cap);
         let (filled, observed_n, outcome) =
-            self.fill_dense_ident_from_input(plan, state, used_bits, (cap, fit), full_at, input)?;
+            self.fill_dense_ident_from_input(plan, state, (cap, fit), full_at, input)?;
         if outcome == DenseOutcome::InvalidDomain {
             return Ok(DenseOutcome::InvalidDomain);
         }
@@ -1077,15 +1071,10 @@ impl OwnerExec<'_> {
         &mut self,
         plan: &OwnerPlan,
         state: SubState,
-        used_bits: u32,
         (cap, fit): (usize, usize),
         full_at: usize,
         input: &dyn PartitionInput,
     ) -> DataFusionResult<(bool, usize, DenseOutcome)> {
-        let pair_rw = plan.fold.record.words();
-        let pair_kw = plan.fold.record.key_words;
-        let route_words = plan.fold.record.route_words;
-        let pbits = u32::from(plan.pbits);
         let dense_meta = self
             .dense
             .as_ref()
@@ -1100,76 +1089,38 @@ impl OwnerExec<'_> {
         }
         DenseAreaMeta::set_ident(slices.dense, true);
 
-        let mut ctx = DenseIdentProbe {
-            table,
-            dense: slices.dense,
-            dense_meta,
+        let req = DenseIdentSubRequest {
             fold: &plan.fold,
-            cancel: &self.cancel,
+            pbits: plan.pbits,
+            partition: state.partition,
+            depth: state.depth,
+            reread: state.reread,
+            sub: state.sub,
             cap,
             full_at,
-            used_bits,
-            table_len: 0,
-            observed_n: 0,
-            ops: 0,
-            records: &mut self.header.records,
+            cancel: &self.cancel,
         };
-        let mut filled = false;
-        let mut domain_miss = false;
-        let mut processed = 0_usize;
-        let track_work = self.work.is_some();
-        let mut input_words = 0_usize;
-
-        let visit_res = input.visit_partition(state.partition, &mut |block| {
-            if track_work {
-                input_words = input_words.saturating_add(block.len());
-            }
-            let nrecs = block.len() / pair_rw;
-            let quiet = DenseAreaMeta::quiet_records(ctx.dense, state.depth, state.reread);
-            for (i, rec) in block.chunks_exact(pair_rw).enumerate() {
-                if processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    ctx.cancel.check_hot(processed)?;
-                }
-                processed += 1;
-                let (route_hash, full_hash) = route_and_full(&rec[..pair_kw], route_words);
-                if state.depth > 0 && route_hash.sub(pbits, u32::from(state.depth)) != state.sub {
-                    continue;
-                }
-                match ctx.probe_record(rec, full_hash, i >= quiet)? {
-                    DenseProbeStep::InsertedOrFolded => {}
-                    DenseProbeStep::TableFull => {
-                        filled = true;
-                        DenseAreaMeta::advance_stream(ctx.dense, state.depth, nrecs, Some(i));
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    DenseProbeStep::InvalidDomain => {
-                        domain_miss = true;
-                        return Ok(ControlFlow::Break(()));
-                    }
-                }
-            }
-            DenseAreaMeta::advance_stream(ctx.dense, state.depth, nrecs, None);
-            Ok(ControlFlow::Continue(()))
-        });
-        let (observed_n, probe_ops) = (ctx.observed_n, ctx.ops);
+        let (res, visit_res) = probe_dense_ident_sub(
+            &req,
+            table,
+            slices.dense,
+            dense_meta,
+            &mut self.header.records,
+            self.work.is_some(),
+            input,
+        );
         if let Some(w) = self.work.as_mut() {
             w.record_visit(
                 state,
                 cap,
                 fit,
-                input_words,
-                probe_ops,
-                filled && !domain_miss && visit_res.is_ok(),
+                res.input_words,
+                res.probe_ops,
+                res.filled && res.outcome == DenseOutcome::Ok && visit_res.is_ok(),
             );
         }
         visit_res?;
-        if domain_miss {
-            return Ok((false, observed_n, DenseOutcome::InvalidDomain));
-        }
-        if !filled {
-            slices.dense[DENSE_W_POS] = 0;
-        }
-        Ok((filled, observed_n, DenseOutcome::Ok))
+        Ok((res.filled, res.observed_n, res.outcome))
     }
 
     /// Flushes `self.header` (retaining `resume`), flushes accumulated Round-2
@@ -1192,6 +1143,10 @@ impl OwnerExec<'_> {
                 "round2 T1 pool exhausted without caller-owned spill store".to_owned(),
             ));
         };
+        if let Err(e) = self.cancel.check_boundary() {
+            self.round2_t1 = Some(r2_state);
+            return Err(e);
+        }
         let slices = self.region.split();
         self.header.write_to(slices.result);
         let mut r2_t1 = match T1::resume(slices.round2, acc_desc, r2_state) {
@@ -1201,7 +1156,8 @@ impl OwnerExec<'_> {
                 return Err(e);
             }
         };
-        let flush_res = r2_t1.flush_pool_only_with_cancel(spill, self.cancel.token());
+        let cancel_flag = self.t1_cancel.as_ref().map(T1CancelRegistration::flag);
+        let flush_res = r2_t1.flush_pool_only_with_cancel(spill, cancel_flag);
         let next_state = r2_t1.suspend();
         if let Err(e) = flush_res {
             self.round2_t1 = Some(next_state);
@@ -1621,6 +1577,7 @@ impl OwnerExec<'_> {
     /// Returns [`DataFusionError`] on missing spill store, cancellation, or
     /// flush failure.
     fn drain_round2_to_spill(&mut self, acc_desc: &RecordDesc) -> DataFusionResult<()> {
+        self.cancel.check_boundary()?;
         let r2_state = self
             .round2_t1
             .take()
@@ -1639,7 +1596,8 @@ impl OwnerExec<'_> {
                 return Err(e);
             }
         };
-        let drain_res = r2_t1.flush_and_drain_with_cancel(spill, self.cancel.token());
+        let cancel_flag = self.t1_cancel.as_ref().map(T1CancelRegistration::flag);
+        let drain_res = r2_t1.flush_and_drain_with_cancel(spill, cancel_flag);
         let next_state = r2_t1.suspend();
         self.round2_flushes = next_state.flushes;
         self.round2_t1 = Some(next_state);
@@ -1764,12 +1722,10 @@ impl OwnerExec<'_> {
         self.region.clear_dirty_table(acc_desc, dirty_prefix);
         let track_work = self.work.is_some();
         let mut input_words = 0_usize;
-        let (visit_res, filled, observed_n, live, probe_ops) = {
+        let (visit_res, (filled, observed_n, live, probe_ops), compact) = {
             let slices = self.region.split();
-            let table = &mut slices.table[..need_words];
-
             let mut probe = TableProbe {
-                table,
+                table: &mut slices.table[..need_words],
                 desc: acc_desc,
                 cancel: &self.cancel,
                 cap,
@@ -1784,6 +1740,8 @@ impl OwnerExec<'_> {
                 filled: false,
                 processed: 0,
                 ops: 0,
+                compact_2x4_blocks: 0,
+                compact_2x4_records: 0,
                 cand: CountCandidates::none(),
             };
             let visit_res = if self.round2_flushed {
@@ -1814,10 +1772,8 @@ impl OwnerExec<'_> {
             };
             (
                 visit_res,
-                probe.filled,
-                probe.observed_n,
-                probe.table_len,
-                probe.ops,
+                (probe.filled, probe.observed_n, probe.table_len, probe.ops),
+                (probe.compact_2x4_blocks, probe.compact_2x4_records),
             )
         };
         if let Some(w) = self.work.as_mut() {
@@ -1829,6 +1785,7 @@ impl OwnerExec<'_> {
                 probe_ops,
                 filled && visit_res.is_ok(),
             );
+            w.record_compact_kernel_2x4(compact.0, compact.1);
         }
         visit_res?;
 
@@ -1851,133 +1808,8 @@ impl OwnerExec<'_> {
     }
 }
 
-/// Outcome of probing a single dense-identity pair `[ri + 1, arg]` into
-/// [`DenseIdentProbe`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DenseProbeStep {
-    /// Pair was inserted into the identity table or folded into an existing slot.
-    InsertedOrFolded,
-    /// Identity table reached its fill threshold and requires reread/split.
-    TableFull,
-    /// Group key fell outside `[lo, lo + span)`, requiring full ordinary replay.
-    InvalidDomain,
-}
-
-/// Identity-mode Round-1 probe deduplicating 2-word `[ri + 1, arg]` identities
-/// in `slices.table` and forwarding unsuppressed pairs to [`DenseAreaMeta`].
-struct DenseIdentProbe<'a> {
-    table: &'a mut [u64],
-    dense: &'a mut [u64],
-    dense_meta: &'a DenseAreaMeta,
-    fold: &'a super::FoldDesc,
-    cancel: &'a CancelFlag,
-    cap: usize,
-    full_at: usize,
-    used_bits: u32,
-    table_len: usize,
-    observed_n: usize,
-    ops: usize,
-    records: &'a mut u64,
-}
-
-impl DenseIdentProbe<'_> {
-    /// Probes one identity-eligible pair record into `self.table` and updates
-    /// the dense accumulator area when `unsuppressed` is true.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation, out-of-bounds tag, or
-    /// float overflow.
-    fn probe_record(
-        &mut self,
-        rec: &[u64],
-        full_hash: crate::storage::dictionary::key::KeyHash,
-        unsuppressed: bool,
-    ) -> DataFusionResult<DenseProbeStep> {
-        let Some(ri) = self.dense_meta.resolve_slot_index(rec) else {
-            DenseAreaMeta::set_bad(self.dense);
-            return Ok(DenseProbeStep::InvalidDomain);
-        };
-        let flagged = match (
-            self.dense_meta.flags_word,
-            self.dense_meta.null_argument_bit,
-        ) {
-            (Some(fw), Some(bit)) => ((rec[fw] >> bit) & 1) != 0,
-            _ => false,
-        };
-        if flagged {
-            self.observed_n += 1;
-            if unsuppressed {
-                *self.records += 1;
-                if self
-                    .dense_meta
-                    .note_pair(self.dense, rec, self.fold, false)?
-                    == DenseOutcome::InvalidDomain
-                {
-                    return Ok(DenseProbeStep::InvalidDomain);
-                }
-            }
-            return Ok(DenseProbeStep::InsertedOrFolded);
-        }
-        let id = (ri as u64) + 1;
-        let cap_bits = self.cap.trailing_zeros();
-        let mask = self.cap - 1;
-        let mut slot = full_hash.home(cap_bits, self.used_bits);
-        for step in 0..self.cap {
-            if step > 0 && step.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                self.cancel.check_hot(step)?;
-            }
-            self.ops = self.ops.saturating_add(1);
-            let off = slot * 2;
-            if self.table[off] == 0 {
-                if self.table_len >= self.full_at {
-                    return Ok(DenseProbeStep::TableFull);
-                }
-                self.table[off] = id;
-                self.table[off + 1] = rec[1];
-                self.table_len += 1;
-                self.observed_n += 1;
-                if unsuppressed {
-                    *self.records += 1;
-                    if self
-                        .dense_meta
-                        .note_pair(self.dense, rec, self.fold, true)?
-                        == DenseOutcome::InvalidDomain
-                    {
-                        return Ok(DenseProbeStep::InvalidDomain);
-                    }
-                }
-                return Ok(DenseProbeStep::InsertedOrFolded);
-            }
-            if self.table[off] == id && self.table[off + 1] == rec[1] {
-                self.observed_n += 1;
-                if unsuppressed
-                    && self
-                        .dense_meta
-                        .note_pair(self.dense, rec, self.fold, false)?
-                        == DenseOutcome::InvalidDomain
-                {
-                    return Ok(DenseProbeStep::InvalidDomain);
-                }
-                return Ok(DenseProbeStep::InsertedOrFolded);
-            }
-            slot = (slot + 1) & mask;
-        }
-        Ok(DenseProbeStep::InsertedOrFolded)
-    }
-}
-
 /// Maximum doubling growth retries during bounded one-round owner recovery.
 const MAX_RECOVERY_GROWTH_RETRIES: usize = 6;
-
-/// Returns remaining headroom in `pool` (`usize::MAX` for infinite/unknown pools).
-#[inline]
-fn pool_available_bytes(pool: &Arc<dyn MemoryPool>) -> usize {
-    match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    }
-}
 
 /// Computes `(held_bytes, max_part_bytes, total_records)` across `parts`.
 fn measure_partition_bytes(
@@ -2107,8 +1939,6 @@ pub(crate) fn owned_result_records(words: &[u64], form: ResultForm, rw: usize) -
             let end = (RUN_OFF + total_bytes) / 8;
             (words.get(start..end).unwrap_or(&[]), 0)
         }
-        #[cfg(test)]
-        ResultForm::KeyTopK { .. } => (&[], 0),
     }
 }
 
@@ -2391,7 +2221,8 @@ fn fold_batch_with_recovery<I: PartitionInput>(
         .borrow()
         .as_ref()
         .map_or(0, OwnerRegion::reserved_bytes);
-    let avail = pool_available_bytes(ctx.pool).saturating_add(reusable_bytes);
+    let avail =
+        crate::resources::memory::pool_available_bytes(ctx.pool).saturating_add(reusable_bytes);
     if avail < min_bytes {
         drop(ctx.reusable_region.borrow_mut().take());
         if parts.len() > 1 {
@@ -2430,8 +2261,8 @@ fn fold_batch_with_recovery<I: PartitionInput>(
             None => return finish_recovery_output(ctx, fold, recycle_for_siblings, output),
             Some((DataFusionError::ResourcesExhausted(msg), failure_kind)) => {
                 let prev_region = fold.exec.region;
-                let avail_now =
-                    pool_available_bytes(ctx.pool).saturating_add(prev_region.reserved_bytes());
+                let avail_now = crate::resources::memory::pool_available_bytes(ctx.pool)
+                    .saturating_add(prev_region.reserved_bytes());
                 let step_grow = region_bytes
                     .saturating_mul(2)
                     .max(region_bytes.saturating_add(4096));
@@ -2491,3 +2322,108 @@ mod tests;
 #[cfg(test)]
 #[path = "owner_recovery_tests.rs"]
 pub(crate) mod recovery_tests;
+#[cfg(test)]
+#[path = "owner_retirement_tests.rs"]
+pub(crate) mod retirement_tests;
+
+/// Verifies `fill_dense_ident_from_input` records partial `input_words`,
+/// `probe_ops`, `root_visits`, and `saturated_visits == 0` when a partition
+/// input fails after delivering a nonempty block, and releases reservations.
+#[cfg(test)]
+#[test]
+fn dense_ident_probe_error_records_partial_work_and_releases() {
+    use super::region::{DensePlan, GroupKeyKind};
+    use super::{DistinctDesc, FoldDesc, SlotKind};
+    use crate::resources::memory::TrackedReservation;
+
+    /// Synthetic partition source delivering one nonempty block before failing.
+    struct FailAfterFirstBlock {
+        /// First block delivered before returning the injected execution error.
+        block: Vec<u64>,
+    }
+    impl PartitionInput for FailAfterFirstBlock {
+        /// Returns a fixed estimate fitting all three test records in one table.
+        fn estimated_records(&self, _: u32) -> usize {
+            16
+        }
+        /// Delivers `self.block` once, then returns an injected execution error.
+        ///
+        /// # Errors
+        ///
+        /// Propagates visitor errors or returns the injected block-2 failure.
+        fn visit_partition(
+            &self,
+            _: u32,
+            visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+        ) -> DataFusionResult<()> {
+            let _ = visitor(&self.block)?;
+            Err(DataFusionError::Execution(
+                "injected block-2 failure".to_owned(),
+            ))
+        }
+    }
+
+    let pair = RecordDesc::try_new(2, 2, &[], None, false).expect("pair");
+    let acc = RecordDesc::try_new(1, 1, &[SlotKind::Count], None, false).expect("acc");
+    let plan = OwnerPlan {
+        fold: FoldDesc {
+            record: pair,
+            accumulator: acc,
+            distinct: Some(DistinctDesc {
+                group_words: 1,
+                argument_words: 1,
+                tags: 1,
+                flags_word: None,
+                null_argument_bit: None,
+                count_slots: Arc::from([0]),
+            }),
+        },
+        pbits: 2,
+        groups: 16,
+        rows: Some(16),
+        group_key: GroupKeyKind::SignedInt,
+        result: ResultForm::Runs,
+        dense: Some(DensePlan {
+            lo: 0,
+            span: 16,
+            rider_entries: 0,
+        }),
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    };
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(4 << 20),
+    );
+    let region = OwnerRegion::try_open(TrackedReservation::new("dense_err", &pool), 1 << 20, &plan)
+        .expect("region");
+    // Three 3-word pairs: 9 words, 3 probes.
+    let input = FailAfterFirstBlock {
+        block: vec![1, 10, 1, 2, 20, 1, 3, 30, 1],
+    };
+    let schedule = [PartitionEntry {
+        partition: 0,
+        input: &input,
+    }];
+    let mut fold =
+        OwnerFold::try_open_two_round(plan, region, &schedule, None, CancellationToken::new())
+            .expect("open");
+    fold.exec.work = Some(OwnerWork::default());
+    let err = fold.fold_partition(0, &input).expect_err("must fail");
+    assert!(
+        err.to_string().contains("injected block-2 failure"),
+        "{err}"
+    );
+    let w = fold.exec.work.as_ref().expect("work");
+    assert_eq!(
+        (
+            w.root_visits,
+            w.input_words,
+            w.probe_ops,
+            w.saturated_visits
+        ),
+        (1, 9, 3, 0)
+    );
+    drop(fold);
+    assert_eq!(pool.reserved(), 0);
+}

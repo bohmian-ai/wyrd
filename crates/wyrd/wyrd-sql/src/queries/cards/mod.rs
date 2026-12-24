@@ -15,7 +15,7 @@ mod field_resolver;
 mod get;
 mod lifecycle;
 mod list;
-mod lookup;
+pub(crate) mod lookup;
 
 pub mod relationships;
 mod repository;

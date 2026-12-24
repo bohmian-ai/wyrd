@@ -422,6 +422,13 @@ async fn assert_q03_uint64_avg(
 ///
 /// # Panics
 ///
+fn find_fused_scalar_node(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    if (plan.as_ref() as &dyn std::any::Any).is::<crate::fused::FusedScalarAggregateExec>() {
+        return Some(Arc::clone(plan));
+    }
+    plan.children().into_iter().find_map(find_fused_scalar_node)
+}
+
 /// Panics if scalar fusion is skipped, types/values diverge, or pool leaks.
 async fn assert_q06_date32_minmax(
     warehouse: Arc<BifrostIcebergStorage>,
@@ -433,19 +440,35 @@ async fn assert_q06_date32_minmax(
 
     let pool_q06: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let (fused_q06, q06_batches) = execute_fused_scalar_with_pool(
-        warehouse,
+        Arc::clone(&warehouse),
         tenant,
-        schema,
-        files,
+        Arc::clone(&schema),
+        files.clone(),
         "SELECT MIN(event_date), MAX(event_date) FROM t",
         Arc::clone(&pool_q06),
         2,
     )
     .await
     .expect("q06 date32 minmax");
-    assert!(
-        plan_contains_fused_scalar(&fused_q06),
-        "Q06 Date32 MIN/MAX must fuse into FusedScalarAggregateExec"
+
+    let fused_node = find_fused_scalar_node(&fused_q06)
+        .expect("Q06 Date32 MIN/MAX must fuse into FusedScalarAggregateExec");
+    let metrics = fused_node
+        .metrics()
+        .expect("FusedScalarAggregateExec must publish metrics");
+    let segs = metrics
+        .sum_by_name("segments_scanned")
+        .expect("segments_scanned metric must be present")
+        .as_usize();
+    let rows = metrics
+        .sum_by_name("input_rows")
+        .expect("input_rows metric must be present")
+        .as_usize();
+    assert_eq!(
+        (segs, rows),
+        (0, 0),
+        "Q06 Date32 MIN/MAX must answer from metadata with 0 scanned segments and 0 decoded rows; plan:\n{}\nmetrics: {metrics:?}",
+        datafusion::physical_plan::displayable(fused_q06.as_ref()).indent(true)
     );
     assert_eq!(
         q06_batches[0].schema().field(0).data_type(),
@@ -474,6 +497,227 @@ async fn assert_q06_date32_minmax(
         15_917
     );
     assert_eq!(pool_q06.reserved(), 0);
+
+    // Filtered MIN/MAX with a real WHERE predicate must NOT strip the predicate
+    // and must return exact filtered extrema (`>= 2013-07-10` => 15_900..=15_917).
+    let pool_filtered: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let (fused_filtered, filtered_batches) = execute_fused_scalar_with_pool(
+        warehouse,
+        tenant,
+        Arc::clone(&schema),
+        files,
+        "SELECT MIN(event_date), MAX(event_date) FROM t WHERE event_date >= DATE '2013-07-10'",
+        Arc::clone(&pool_filtered),
+        2,
+    )
+    .await
+    .expect("filtered q06 date32 minmax");
+    assert!(
+        find_fused_scalar_node(&fused_filtered).is_some(),
+        "filtered Date32 MIN/MAX stays fused"
+    );
+    assert_eq!(
+        filtered_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("filtered min date32")
+            .value(0),
+        15_900
+    );
+    assert_eq!(
+        filtered_batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("filtered max date32")
+            .value(0),
+        15_917
+    );
+    assert_eq!(pool_filtered.reserved(), 0);
+    assert_dynamic_filter_producer_ownership(&schema);
+}
+
+/// Builds a partial `MIN(event_date)` aggregate over `VortexSource` with
+/// optional initial predicate `pred`, optionally runs DataFusion's real
+/// `FilterPushdown::new_post_optimization`, fuses via `fuse_vortex_plans`, and
+/// returns the surviving predicate on `FusedScalarAggregateExec`.
+fn fuse_scalar_min_with_pushdown(
+    schema: &SchemaRef,
+    col_date: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    pred: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    run_pushdown: bool,
+) -> Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+    use datafusion::config::ConfigOptions;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+    use vortex_datafusion::{VortexSource, VortexTableOptions};
+
+    let mut table_opts = VortexTableOptions::default();
+    table_opts.scan_v2 = true;
+    let base_vs = VortexSource::new(Arc::clone(schema).into(), oracle_vortex_session())
+        .with_options(table_opts);
+    let vs: Arc<dyn FileSource> = if let Some(p) = pred {
+        let updated =
+            FileSource::try_pushdown_filters(&base_vs, vec![p], &ConfigOptions::default())
+                .expect("pushdown")
+                .updated_node
+                .expect("updated source");
+        assert!(
+            updated
+                .downcast_ref::<VortexSource>()
+                .expect("VortexSource")
+                .predicate()
+                .is_some(),
+            "test predicate must be pushed into scan_v2 VortexSource before fusion"
+        );
+        updated
+    } else {
+        Arc::new(base_vs)
+    };
+    let scan = DataSourceExec::from_data_source(
+        FileScanConfigBuilder::new(ObjectStoreUrl::parse("memory://df-own").expect("url"), vs)
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "f.vortex", 4096,
+            )])])
+            .build(),
+    );
+    let min_expr = Arc::new(
+        AggregateExprBuilder::new(
+            datafusion::functions_aggregate::min_max::min_udaf(),
+            vec![Arc::clone(col_date)],
+        )
+        .schema(Arc::clone(schema))
+        .alias("min_d")
+        .build()
+        .expect("min expr"),
+    );
+    let agg: Arc<dyn ExecutionPlan> = Arc::new(
+        AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![min_expr],
+            vec![None],
+            scan,
+            Arc::clone(schema),
+        )
+        .expect("agg"),
+    );
+    let plan = if run_pushdown {
+        let mut opts = ConfigOptions::default();
+        opts.optimizer.enable_aggregate_dynamic_filter_pushdown = true;
+        let pushed = FilterPushdown::new_post_optimization()
+            .optimize(agg, &opts)
+            .expect("filter pushdown");
+        assert!(
+            !pushed.dynamic_expressions_produced().is_empty(),
+            "DataFusion post-optimization FilterPushdown must attach an owned AggregateExec dynamic filter"
+        );
+        let child_fsc = pushed.children()[0]
+            .downcast_ref::<DataSourceExec>()
+            .expect("DataSourceExec child")
+            .data_source()
+            .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>()
+            .expect("FileScanConfig");
+        assert!(
+            child_fsc
+                .file_source()
+                .downcast_ref::<VortexSource>()
+                .expect("VortexSource")
+                .predicate()
+                .is_some(),
+            "DataFusion FilterPushdown must push owned AggregateExec dynamic filter into VortexSource"
+        );
+        pushed
+    } else {
+        agg
+    };
+    let fused = fuse_vortex_plans(plan);
+    let fused_node = find_fused_scalar_node(&fused).expect("fused scalar");
+    let exec = fused_node
+        .downcast_ref::<super::super::aggregate_exec::FusedScalarAggregateExec>()
+        .expect("FusedScalarAggregateExec");
+    exec.vortex_source_predicate().cloned()
+}
+
+/// Verifies producer-identity dynamic filter stripping in scalar aggregate
+/// fusion through DataFusion's real `FilterPushdown::new_post_optimization`:
+/// owned dynamic filters are stripped, while unrelated same-column, empty-children,
+/// and `WHERE` conjuncts survive both alone and in mixed conjunctions.
+fn assert_dynamic_filter_producer_ownership(schema: &SchemaRef) {
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{
+        BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal, lit,
+    };
+    use datafusion::scalar::ScalarValue;
+
+    let date_idx = schema.index_of("event_date").expect("event_date index");
+    let col_date: Arc<dyn PhysicalExpr> = Arc::new(Column::new("event_date", date_idx));
+
+    // 1. Owned AggregateExec dynamic filter alone -> stripped completely.
+    assert!(
+        fuse_scalar_min_with_pushdown(schema, &col_date, None, true).is_none(),
+        "AggregateExec-owned DynamicFilterPhysicalExpr must be stripped"
+    );
+
+    // 2. Unrelated same-column DynamicFilterPhysicalExpr alone -> preserved.
+    let unrelated_same_col = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&col_date)],
+        lit(true),
+    ));
+    let kept_alone = fuse_scalar_min_with_pushdown(
+        schema,
+        &col_date,
+        Some(Arc::clone(&unrelated_same_col) as Arc<dyn PhysicalExpr>),
+        false,
+    )
+    .expect("unrelated same-column DynamicFilterPhysicalExpr must NOT be stripped");
+    assert_eq!(
+        kept_alone.expression_id(),
+        unrelated_same_col.expression_id()
+    );
+
+    // 3. Unrelated empty-children DynamicFilterPhysicalExpr alone -> preserved.
+    let unrelated_empty = Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)));
+    let kept_empty = fuse_scalar_min_with_pushdown(
+        schema,
+        &col_date,
+        Some(Arc::clone(&unrelated_empty) as Arc<dyn PhysicalExpr>),
+        false,
+    )
+    .expect("unrelated empty-children DynamicFilterPhysicalExpr must NOT be stripped");
+    assert_eq!(kept_empty.expression_id(), unrelated_empty.expression_id());
+
+    // 4. Mixed conjunction (`unrelated_same_col AND owned_df`) -> strips ONLY owned_df.
+    let kept_mixed_dyn = fuse_scalar_min_with_pushdown(
+        schema,
+        &col_date,
+        Some(Arc::clone(&unrelated_same_col) as Arc<dyn PhysicalExpr>),
+        true,
+    )
+    .expect("unrelated conjunct in mixed dynamic conjunction must survive");
+    assert_eq!(
+        kept_mixed_dyn.expression_id(),
+        unrelated_same_col.expression_id()
+    );
+
+    // 5. Mixed conjunction (`real_where AND owned_df`) -> strips ONLY owned_df.
+    let real_where: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_date),
+        Operator::GtEq,
+        Arc::new(Literal::new(ScalarValue::Date32(Some(15_900)))),
+    ));
+    let kept_where =
+        fuse_scalar_min_with_pushdown(schema, &col_date, Some(Arc::clone(&real_where)), true)
+            .expect("real WHERE conjunct in mixed conjunction must survive");
+    assert_eq!(format!("{kept_where}"), format!("{real_where}"));
 }
 
 /// Verifies Q03-shaped global `UInt64` `AVG` with values strictly above

@@ -453,8 +453,10 @@ fn repository_rows(query: &RepositoryListQuery) -> QueryBuilder<Postgres> {
     qb
 }
 
+/// PostgreSQL integration tests and shared SQL statement capture helper for
+/// `wyrd-sql` query modules.
 #[cfg(test)]
-pub(super) mod pg_tests {
+pub(crate) mod pg_tests {
     use std::sync::{Mutex, OnceLock};
     use std::thread::ThreadId;
 

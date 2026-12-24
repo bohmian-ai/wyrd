@@ -300,6 +300,8 @@ impl<'scope> ScanSizer<'scope> {
                 compressed_bytes: on_disk,
                 keep: true,
                 pruned_by: None,
+                kept_row_ranges: None,
+                kept_row_ranges_pruned_rows: 0,
                 fell_back: true,
             };
         };
@@ -313,6 +315,8 @@ impl<'scope> ScanSizer<'scope> {
                 compressed_bytes: 0,
                 keep: false,
                 pruned_by: Some(FilePrunedBy::Statistics),
+                kept_row_ranges: None,
+                kept_row_ranges_pruned_rows: 0,
                 fell_back: false,
             };
         }
@@ -328,6 +332,8 @@ impl<'scope> ScanSizer<'scope> {
                         compressed_bytes: 0,
                         keep: false,
                         pruned_by: Some(FilePrunedBy::Statistics),
+                        kept_row_ranges: None,
+                        kept_row_ranges_pruned_rows: 0,
                         fell_back: false,
                     };
                 }
@@ -351,6 +357,8 @@ impl<'scope> ScanSizer<'scope> {
             compressed_bytes,
             keep: true,
             pruned_by: None,
+            kept_row_ranges: None,
+            kept_row_ranges_pruned_rows: 0,
             fell_back,
         }
     }
@@ -359,9 +367,15 @@ impl<'scope> ScanSizer<'scope> {
     /// [`VortexFileSizingSummary`] and pre-converted Vortex `filter`,
     /// running `split_pruning_evaluation` only after `VortexFile::can_prune`
     /// keeps the file.
+    ///
+    /// `file` serves only resident segments. When the predicate needs evidence
+    /// that is not resident, `cold` is called once and sizing continues on the
+    /// views it returns, so a cold request reads exactly the predicate's zones
+    /// and applicable Blooms and leaves them cached for the scan.
     pub async fn size_vortex_file_with_summary(
         &self,
         file: &vortex::file::VortexFile,
+        cold: impl FnOnce() -> Option<ColdSizingEvidence>,
         summary: &crate::vortex::evidence::VortexFileSizingSummary,
         filter: &vortex::expr::Expression,
         on_disk: u64,
@@ -376,10 +390,14 @@ impl<'scope> ScanSizer<'scope> {
                 compressed_bytes: 0,
                 keep: false,
                 pruned_by: Some(FilePrunedBy::Statistics),
+                kept_row_ranges: None,
+                kept_row_ranges_pruned_rows: 0,
                 fell_back: false,
             };
         }
-        let (kept, pruned_by, fell_back) = self.kept_rows_and_cause_with_filter(file, filter).await;
+        let (kept, pruned_by, kept_row_ranges, fell_back) = self
+            .kept_rows_and_cause_with_filter(file, cold, filter)
+            .await;
         if kept == 0 {
             return VortexFileSizing {
                 size: ScanSize {
@@ -389,9 +407,18 @@ impl<'scope> ScanSizer<'scope> {
                 compressed_bytes: 0,
                 keep: false,
                 pruned_by: pruned_by.or(Some(FilePrunedBy::Statistics)),
+                kept_row_ranges: None,
+                kept_row_ranges_pruned_rows: 0,
                 fell_back,
             };
         }
+        let kept_row_ranges_pruned_rows = kept_row_ranges.as_deref().map_or(0, |ranges| {
+            let retained = ranges
+                .iter()
+                .map(|r| r.end.saturating_sub(r.start))
+                .fold(0_u64, u64::saturating_add);
+            rows.saturating_sub(retained)
+        });
         let all_columns = self.scope.columns.is_empty();
         let total_bytes = summary.uncompressed_bytes(all_columns, |name| self.scope.covers(name));
         let compressed_bytes =
@@ -407,50 +434,53 @@ impl<'scope> ScanSizer<'scope> {
             compressed_bytes,
             keep: true,
             pruned_by: None,
+            kept_row_ranges,
+            kept_row_ranges_pruned_rows,
             fell_back,
         }
     }
 
-    /// Evaluates file-level statistics and zone-map/Bloom split pruning on
-    /// `file` using the already-converted Vortex `filter`.
+    /// Evaluates file-level statistics and zone-map/Bloom split pruning using
+    /// the already-converted Vortex `filter`, returning
+    /// `(kept_rows, pruned_by, partial_kept_row_ranges, fell_back)`.
+    ///
+    /// Resident evidence in `file` answers alone when it suffices. Otherwise
+    /// the views from `cold` acquire the rest: zones of every predicate column
+    /// first, and Blooms only while those zones keep a row, because one
+    /// column's zones may exclude a file another column's Bloom would be read
+    /// for. Zones that cannot be acquired end the evaluation. Any remaining error keeps every row and reports a fallback.
     async fn kept_rows_and_cause_with_filter(
         &self,
         file: &vortex::file::VortexFile,
+        cold: impl FnOnce() -> Option<ColdSizingEvidence>,
         filter: &vortex::expr::Expression,
-    ) -> (u64, Option<FilePrunedBy>, bool) {
+    ) -> (
+        u64,
+        Option<FilePrunedBy>,
+        Option<Vec<std::ops::Range<u64>>>,
+        bool,
+    ) {
         let rows = file.row_count();
-        let kept = async {
-            if file.can_prune(filter)? {
-                return Ok((0_usize, Some(FilePrunedBy::Statistics)));
+        let mut kept = evaluate_kept_rows(file, filter).await;
+        if let Err(error) = &kept
+            && crate::vortex::evidence::is_optional_segment_unavailable(error)
+            && let Some(evidence) = cold()
+        {
+            kept = evaluate_kept_rows(&evidence.zones, filter).await;
+            if matches!(kept, Ok((rows, _, _)) if rows > 0) {
+                kept = evaluate_kept_rows(&evidence.zones_and_blooms, filter).await;
             }
-            let rows_usize = usize::try_from(rows).map_err(vortex::error::VortexError::external)?;
-            let reader = file.layout_reader()?;
-            let usage = Arc::new(vortex::layout::scan::metrics::ScanUsage::default());
-            let mask = reader
-                .split_pruning_evaluation(
-                    &(0..file.row_count()),
-                    &filter.bind(file.dtype())?,
-                    vortex::mask::Mask::new_true(rows_usize),
-                    Some(&usage),
-                )?
-                .await?;
-            let count = mask.true_count();
-            let cause = if count == 0 {
-                if usage.snapshot().splits_pruned_bloom > 0 {
-                    Some(FilePrunedBy::Bloom)
-                } else {
-                    Some(FilePrunedBy::Statistics)
-                }
-            } else {
-                None
-            };
-            Ok::<_, vortex::error::VortexError>((count, cause))
-        };
-        match kept.await {
-            Ok((kept, cause)) => (u64::try_from(kept).unwrap_or(rows), cause, false),
+        }
+        match kept {
+            Ok((kept, cause, kept_ranges)) => (
+                u64::try_from(kept).unwrap_or(rows),
+                cause,
+                kept_ranges,
+                false,
+            ),
             Err(error) => {
                 record_fallback(SizingFallback::UnreadFooter, &error.to_string());
-                (rows, None, true)
+                (rows, None, None, true)
             }
         }
     }
@@ -533,6 +563,61 @@ impl<'scope> ScanSizer<'scope> {
     }
 }
 
+/// Views of one file that acquire the predicate evidence sizing found missing.
+///
+/// Both read through the node's caches, so evidence one view acquires is
+/// resident for the other and for the scan.
+pub struct ColdSizingEvidence {
+    /// Acquires zone maps and treats every Bloom that is not resident as
+    /// absent.
+    pub zones: vortex::file::VortexFile,
+    /// Acquires zone maps and Blooms.
+    pub zones_and_blooms: vortex::file::VortexFile,
+}
+
+/// Rows a filter leaves in one file, what ruled the file out when none are
+/// left, and the surviving row ranges worth scheduling by.
+type KeptRows = (
+    usize,
+    Option<FilePrunedBy>,
+    Option<Vec<std::ops::Range<u64>>>,
+);
+
+/// Evaluates `filter` over `file`'s statistics, then its zone maps and Blooms,
+/// reading whatever `file`'s segment source serves.
+///
+/// # Errors
+///
+/// Returns the Vortex error raised binding the filter or reading evidence.
+async fn evaluate_kept_rows(
+    file: &vortex::file::VortexFile,
+    filter: &vortex::expr::Expression,
+) -> vortex::error::VortexResult<KeptRows> {
+    if file.can_prune(filter)? {
+        return Ok((0, Some(FilePrunedBy::Statistics), None));
+    }
+    let rows = usize::try_from(file.row_count()).map_err(vortex::error::VortexError::external)?;
+    let usage = Arc::new(vortex::layout::scan::metrics::ScanUsage::default());
+    let mask = file
+        .layout_reader()?
+        .split_pruning_evaluation(
+            &(0..file.row_count()),
+            &filter.bind(file.dtype())?,
+            vortex::mask::Mask::new_true(rows),
+            Some(&usage),
+        )?
+        .await?;
+    let count = mask.true_count();
+    let cause = (count == 0).then(|| {
+        if usage.snapshot().splits_pruned_bloom > 0 {
+            FilePrunedBy::Bloom
+        } else {
+            FilePrunedBy::Statistics
+        }
+    });
+    Ok((count, cause, compact_kept_row_ranges(&mask, rows)))
+}
+
 /// What a scan of some files reads: decoded bytes and the kept splits/row
 /// groups they lie in.
 ///
@@ -556,8 +641,58 @@ pub enum FilePrunedBy {
     Bloom,
 }
 
+/// Maximum disjoint surviving row ranges retained per file for
+/// `VortexAccessPlan` repartitioning. Beyond this threshold, scattered
+/// zone-map slices either collapse to their bounding envelope (if selective)
+/// or fall back to full-file scheduling so `VortexSource::repartitioned` never
+/// explodes one file into hundreds of separate `VortexOpener::open` calls.
+const MAX_RETAINED_PRUNED_ROW_RANGES: usize = 8;
+
+/// Compacts a partial split-pruning `mask` over `total_rows` into conservative
+/// surviving physical row ranges worth attaching to a `VortexAccessPlan`, or
+/// `None` when pruning eliminated less than 25% of the file or left scattered
+/// ranges spanning more than 75% of the file.
+///
+/// Exact split pruning still runs inside `VortexOpener` for every file; this
+/// retains row-range geometry only when narrowing the scan plan meaningfully
+/// improves multi-core work balance without fragmenting file opens.
+fn compact_kept_row_ranges(
+    mask: &vortex::mask::Mask,
+    total_rows: usize,
+) -> Option<Vec<std::ops::Range<u64>>> {
+    let count = mask.true_count();
+    if count == 0 || count >= total_rows {
+        return None;
+    }
+    let vortex::mask::AllOr::Some(slices) = mask.slices() else {
+        return None;
+    };
+    if slices.is_empty() {
+        return None;
+    }
+    let max_kept = total_rows.saturating_mul(3);
+    if slices.len() <= MAX_RETAINED_PRUNED_ROW_RANGES {
+        if count.saturating_mul(4) > max_kept {
+            return None;
+        }
+        return Some(
+            slices
+                .iter()
+                .map(|&(s, e)| (s as u64)..(e as u64))
+                .collect(),
+        );
+    }
+    let start = slices.first()?.0;
+    let end = slices.last()?.1;
+    let span = end.saturating_sub(start);
+    if span == 0 || span.saturating_mul(4) > max_kept {
+        return None;
+    }
+    Some(std::iter::once((start as u64)..(end as u64)).collect())
+}
+
 /// Result of sizing and pruning one Vortex file in a single pass.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VortexFileSizing {
     /// Estimated uncompressed bytes and kept split count for this file.
     pub size: ScanSize,
@@ -570,6 +705,14 @@ pub struct VortexFileSizing {
     pub keep: bool,
     /// Mechanism that ruled out this file when `keep == false`.
     pub pruned_by: Option<FilePrunedBy>,
+    /// Conservative surviving physical row ranges when zone-map/Bloom split
+    /// pruning eliminated part (but not all) of this file without fallback;
+    /// `None` when the entire file survived, was fully pruned, or fell back.
+    pub kept_row_ranges: Option<Vec<std::ops::Range<u64>>>,
+    /// Rows outside `kept_row_ranges` that pre-pruning excluded before
+    /// `VortexOpener` runs, so scan metrics can report exact
+    /// `page_index_rows_pruned` without double-counting interior rows.
+    pub kept_row_ranges_pruned_rows: u64,
     /// Whether sizing fell back because a footer or cached segment was
     /// unavailable (used by callers to discard a cold `LayoutReader`).
     pub fell_back: bool,
@@ -928,7 +1071,7 @@ mod tests {
                 if summary.needs_split_pruning(&filter_columns) =>
             {
                 sizer
-                    .size_vortex_file_with_summary(file, summary, filter, on_disk)
+                    .size_vortex_file_with_summary(file, || None, summary, filter, on_disk)
                     .await
             }
             (file, summary, filter) => {
@@ -1117,6 +1260,66 @@ mod tests {
             chunk("id"),
             "a plan's table-qualified filter prunes as the scan's own does"
         );
+
+        assert_cold_evidence_sizes_alike(
+            &file,
+            &ScanSizer::new(&ids_over, &schema),
+            compressed,
+            chunk("id"),
+        )
+        .await;
+    }
+
+    /// Asserts that a handle without its zones sizes as the resident `file`
+    /// does once the cold boundary supplies them, and keeps every row of its
+    /// two chunks when that boundary supplies none.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a resident file asks for cold evidence, or a size differs.
+    async fn assert_cold_evidence_sizes_alike(
+        file: &vortex::file::VortexFile,
+        sizer: &ScanSizer<'_>,
+        compressed: u64,
+        kept: u64,
+    ) {
+        let summary = crate::vortex::evidence::VortexFileSizingSummary::from_footer(file.footer());
+        let filter = sizer.vortex_filter(file.session()).expect("filter");
+        let unread = file.clone().with_segment_source(Arc::new(NothingResident));
+        let supplied = std::cell::Cell::new(0);
+        let supply = || {
+            supplied.set(supplied.get() + 1);
+            Some(ColdSizingEvidence {
+                zones: file.clone(),
+                zones_and_blooms: file.clone(),
+            })
+        };
+        let warm = sizer
+            .size_vortex_file_with_summary(file, supply, &summary, &filter, compressed)
+            .await;
+        assert_eq!((warm.size.bytes, supplied.get()), (kept, 0));
+        let cold = sizer
+            .size_vortex_file_with_summary(&unread, supply, &summary, &filter, compressed)
+            .await;
+        assert_eq!((cold, supplied.get()), (warm, 1));
+        let unknown = sizer
+            .size_vortex_file_with_summary(&unread, || None, &summary, &filter, compressed)
+            .await;
+        assert!(unknown.fell_back && unknown.keep);
+        assert_eq!(unknown.size.bytes, 2 * kept);
+    }
+
+    /// A segment source with nothing cached and no permission to read.
+    struct NothingResident;
+
+    impl vortex::layout::segments::SegmentSource for NothingResident {
+        fn request(
+            &self,
+            id: vortex::layout::segments::SegmentId,
+        ) -> vortex::layout::segments::SegmentFuture {
+            let error = crate::vortex::evidence::OptionalSegmentUnavailable::not_cached(*id);
+            Box::pin(async move { Err(vortex::error::VortexError::external(error)) })
+        }
     }
 
     /// A nanosecond time predicate over the hot path's mixed container
@@ -1588,11 +1791,11 @@ mod tests {
                 .vortex_filter(file.session())
                 .expect("convertible vortex filter");
             let split_sized = sizer
-                .size_vortex_file_with_summary(&file, &summary, &filter, on_disk)
+                .size_vortex_file_with_summary(&file, || None, &summary, &filter, on_disk)
                 .await;
             let production_sized = if summary.needs_split_pruning(&sizer.filter_columns()) {
                 sizer
-                    .size_vortex_file_with_summary(&file, &summary, &filter, on_disk)
+                    .size_vortex_file_with_summary(&file, || None, &summary, &filter, on_disk)
                     .await
             } else {
                 sizer.size_vortex_file_with_summary_sync(
@@ -1611,6 +1814,15 @@ mod tests {
                 production_sized.size.bytes,
                 full_id_bytes / 2,
                 "only the second chunk (10 of 20 rows) should survive id >= 100"
+            );
+            assert_eq!(
+                production_sized.kept_row_ranges.as_deref(),
+                Some(std::slice::from_ref(&(10..20))),
+                "partial split pruning must retain exact conservative surviving row ranges"
+            );
+            assert_eq!(
+                production_sized.kept_row_ranges_pruned_rows, 10,
+                "exterior rows excluded by kept_row_ranges must be accounted for page_index_rows_pruned"
             );
 
             // Contrast with a genuine single-zone file: non-Bloom/non-Variant skips
@@ -1672,5 +1884,40 @@ mod tests {
         );
         assert_eq!(payload.min_value, Precision::Absent);
         assert_eq!(payload.null_count, Precision::Exact(0));
+    }
+
+    /// `compact_kept_row_ranges` preserves selective compact masks, drops
+    /// weakly-pruned (>75% kept) masks, collapses selective fragmented masks
+    /// (>8 ranges confined to <=75%) into one bounding span, and drops
+    /// scattered fragmented masks spanning >75% of the file.
+    #[test]
+    fn compact_kept_row_ranges_bounds_fragmentation_and_selectivity() {
+        let total = 1_000_usize;
+
+        // 1. Selective few-range mask (<=8 ranges, 30% kept) -> exact ranges preserved.
+        let selective = vortex::mask::Mask::from_slices(total, vec![(100, 250), (500, 650)]);
+        assert_eq!(
+            compact_kept_row_ranges(&selective, total),
+            Some(vec![100..250, 500..650])
+        );
+
+        // 2. Weakly-pruned mask (85% kept across 2 ranges) -> None (avoid split overhead).
+        let weak = vortex::mask::Mask::from_slices(total, vec![(0, 400), (550, 1_000)]);
+        assert_eq!(compact_kept_row_ranges(&weak, total), None);
+
+        // 3. Fragmented mask (>8 ranges) confined to <=75% span -> single bounding span.
+        let confined_slices: Vec<(usize, usize)> =
+            (0..12).map(|i| (100 + i * 40, 120 + i * 40)).collect();
+        let confined = vortex::mask::Mask::from_slices(total, confined_slices);
+        assert_eq!(
+            compact_kept_row_ranges(&confined, total),
+            Some(std::iter::once(100..560).collect())
+        );
+
+        // 4. Fragmented mask (>8 ranges) scattered across >75% of the file -> None.
+        let scattered_slices: Vec<(usize, usize)> =
+            (0..12).map(|i| (i * 80, i * 80 + 20)).collect();
+        let scattered = vortex::mask::Mask::from_slices(total, scattered_slices);
+        assert_eq!(compact_kept_row_ranges(&scattered, total), None);
     }
 }

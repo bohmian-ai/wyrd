@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::RecordBatch;
+use arrow::array::{
+    Array as _, ArrayRef, BinaryArray, LargeBinaryArray, RecordBatch, StringBuilder,
+};
 use arrow::datatypes::SchemaRef;
 use iceberg::spec::{DataFileFormat, Manifest, ManifestContentType, ManifestList, TableMetadata};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -28,11 +30,13 @@ use super::state::{
 };
 use super::work_diagnostics::ORACLE_WORK_DIAGNOSTICS_ENV;
 use super::{
-    HITS_TABLE, LoadMetrics, LoadedTableContext, QUERY_DEADLINE_MS, count_hits_rows, query_limits,
-    to_gib,
+    HITS_TABLE, INGEST_BATCH_ROWS, LoadMetrics, LoadedTableContext, MAX_BULK_BATCH_BYTES,
+    QUERY_DEADLINE_MS, StartupBreakdown, bulk_prefetch_concurrency, count_hits_rows,
+    normalize_hits_batch, query_limits, split_batch_by_bytes, to_gib,
 };
 
-/// Returns the default persistent ClickBench download cache directory.
+/// Returns the default persistent ClickBench download cache directory
+/// (official monolithic `hits.parquet` cache).
 pub(super) fn default_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("WYRD_CLICKBENCH_DATA_DIR")
         && !dir.is_empty()
@@ -40,7 +44,311 @@ pub(super) fn default_data_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-    PathBuf::from(home).join(".cache/wyrd/clickbench/hits_partitioned")
+    PathBuf::from(home).join(".cache/wyrd/clickbench/hits_single")
+}
+
+/// Downloads ClickBench's official monolithic `hits.parquet` from `url` into
+/// `dest` atomically via a `.parquet.part` staging file, validates its Parquet
+/// footer, and flushes dirty pages via `sync`.
+///
+/// # Errors
+///
+/// Returns an error if the HTTP request, file write, footer validation, or
+/// atomic rename fails.
+pub(super) async fn download_single_hits_parquet(
+    url: &str,
+    dest: &Path,
+) -> Result<PathBuf, String> {
+    use futures_util::StreamExt as _;
+
+    eprintln!(
+        "[clickbench] downloading official monolithic hits.parquet from {url} into {}...",
+        dest.display()
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| format!("build HTTP client: {error}"))?;
+    let part = dest.with_extension("parquet.part");
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("GET {url}: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("GET {url} status: {error}"))?;
+    let mut out =
+        File::create(&part).map_err(|error| format!("create {}: {error}", part.display()))?;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|error| format!("read {url}: {error}"))?;
+        out.write_all(&bytes)
+            .map_err(|error| format!("write {}: {error}", part.display()))?;
+    }
+    out.flush()
+        .map_err(|error| format!("flush {}: {error}", part.display()))?;
+    drop(out);
+    if !parquet_footer_valid(&part) {
+        let _ = fs::remove_file(&part);
+        return Err("downloaded hits.parquet failed Parquet footer check".to_owned());
+    }
+    fs::rename(&part, dest)
+        .map_err(|error| format!("rename {} -> {}: {error}", part.display(), dest.display()))?;
+    sync_filesystem()?;
+    Ok(dest.to_path_buf())
+}
+
+/// Flushes dirty kernel buffers to durable storage via `sync(1)`, failing
+/// closed if `sync` cannot be executed or exits non-zero.
+///
+/// # Errors
+///
+/// Returns an error if `sync` fails to spawn or exits with a non-zero status.
+pub(super) fn sync_filesystem() -> Result<(), String> {
+    let status = std::process::Command::new("sync")
+        .status()
+        .map_err(|error| format!("spawn sync: {error}"))?;
+    if !status.success() {
+        return Err(format!("sync exited with status {status}"));
+    }
+    Ok(())
+}
+
+/// Fsyncs every regular file under `dir` and issues a global `sync`, ensuring
+/// all loaded bytes have reached durable storage before stopping the load
+/// timer.
+///
+/// # Errors
+///
+/// Returns an error if `dir` cannot be walked, any file cannot be opened or
+/// synced, or global `sync` fails.
+pub(super) fn sync_directory_and_fs(dir: &Path) -> Result<(), String> {
+    if dir.exists() {
+        walk_storage_files(dir, |_entry, path| {
+            let file = File::open(&path)
+                .map_err(|error| format!("open {} for fsync: {error}", path.display()))?;
+            file.sync_all()
+                .map_err(|error| format!("fsync {}: {error}", path.display()))?;
+            Ok(())
+        })?;
+    }
+    sync_filesystem()
+}
+
+/// Invokes the configured OS page-cache flush helper
+/// (`WYRD_CLICKBENCH_FLUSH_CACHES_CMD`, defaulting to
+/// `<repo_root>/benchmarks/clickbench/flush-caches.sh`) against `dirs` while
+/// `wyrd-server` is completely stopped.
+///
+/// Fails closed if the helper is missing, cannot be spawned, or exits non-zero.
+/// Only explicit `WYRD_CLICKBENCH_FLUSH_CACHES_CMD=none` or `0` disables
+/// flushing (non-official diagnostic use only).
+///
+/// # Errors
+///
+/// Returns an error if the flush helper is absent, cannot spawn, or exits
+/// non-zero.
+pub(super) fn flush_os_page_cache_for_dirs(dirs: &[&Path], repo_root: &Path) -> Result<(), String> {
+    let cmd = match std::env::var("WYRD_CLICKBENCH_FLUSH_CACHES_CMD") {
+        Ok(val) if val == "0" || val.eq_ignore_ascii_case("none") => {
+            return Ok(());
+        }
+        Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
+        _ => {
+            let fallback = repo_root.join("benchmarks/clickbench/flush-caches.sh");
+            if fallback.is_file() {
+                fallback
+            } else {
+                return Err(format!(
+                    "OS cache flush helper not found at {} and WYRD_CLICKBENCH_FLUSH_CACHES_CMD is unset",
+                    fallback.display()
+                ));
+            }
+        }
+    };
+    let mut command = std::process::Command::new(&cmd);
+    for dir in dirs {
+        if !dir.is_dir() {
+            return Err(format!(
+                "OS cache flush target is not an accessible directory: {}",
+                dir.display()
+            ));
+        }
+        command.arg(dir);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("spawn OS cache flush helper {}: {error}", cmd.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "OS cache flush helper {} failed (status={}): {}",
+            cmd.display(),
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Polls a spawned server on `poll_interval` until `probe` succeeds,
+/// returning `(last_attempt_start, ready_instant)` so callers can subtract
+/// half the polling gap from total startup time.
+///
+/// Fails immediately on early server exit (`check_exit` returns `Some`),
+/// server rejection (`WYRD_VALA_400_` or `WYRD_VALA_403_`), or reaching
+/// `deadline` (reporting the current failed probe's error).
+///
+/// # Errors
+///
+/// Returns an error string naming the exit status, rejection, or timeout
+/// cause.
+async fn poll_startup_probe<ExitFn, ProbeFn, ProbeFut>(
+    t0: Instant,
+    deadline: Instant,
+    poll_interval: Duration,
+    mut check_exit: ExitFn,
+    mut probe: ProbeFn,
+) -> Result<(Instant, Instant, Instant), String>
+where
+    ExitFn: FnMut() -> Result<Option<String>, String>,
+    ProbeFn: FnMut() -> ProbeFut,
+    ProbeFut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut prev_s = t0;
+    loop {
+        if let Some(status) = check_exit()? {
+            return Err(format!(
+                "wyrd-server exited during startup_time probe with {status}"
+            ));
+        }
+        let s_now = Instant::now();
+        match probe().await {
+            Ok(()) => return Ok((prev_s, s_now, Instant::now())),
+            Err(msg) => {
+                if msg.contains("WYRD_VALA_400_") || msg.contains("WYRD_VALA_403_") {
+                    return Err(format!("startup_time probe rejected by server: {msg}"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "wyrd-server did not answer startup probe within 300s (last error: {msg})"
+                    ));
+                }
+            }
+        }
+        prev_s = s_now;
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+/// Measures official ClickBench cold server `startup_time` matching
+/// `ClickHouse/ClickBench/lib/benchmark-common.sh::bench_startup_server_try`:
+/// runs three `stop -> flush OS page cache -> spawn -> 10 ms SELECT 1 poll`
+/// cycles, subtracts the fastest of three warm `SELECT 1` probes plus half the
+/// polling gap, and returns the median adjusted startup duration in seconds.
+///
+/// Also returns each sample's [`StartupBreakdown`], in run order. It sends
+/// nothing beyond the official probes, so it cannot change them.
+///
+/// # Errors
+///
+/// Returns an error if any restart, cache flush, server process, or `SELECT 1`
+/// probe fails.
+pub(super) async fn measure_cold_startup_time(
+    server: &mut LocalServer,
+    binary: &Path,
+    server_env: &[(&'static str, &'static str)],
+    repo_root: &Path,
+) -> Result<(f64, Vec<StartupBreakdown>), String> {
+    let probe_req = BifrostQueryRequest {
+        sql: format!("SELECT 1 FROM {HITS_TABLE} LIMIT 0"),
+        params: Vec::new(),
+        deadline_ms: Some(QUERY_DEADLINE_MS),
+        row_limit: None,
+        profile: false,
+    };
+    let limits = query_limits();
+    let mut breakdown = Vec::with_capacity(3);
+    let mut samples = [0.0_f64; 3];
+    for slot in &mut samples {
+        let root = repo_root.to_path_buf();
+        let t0 = server
+            .respawn_unready_after(binary, server_env, move |storage_dir, workdir| {
+                flush_os_page_cache_for_dirs(&[storage_dir, workdir], &root)
+            })
+            .await
+            .map_err(|error| format!("respawn for startup_time probe: {error}"))?;
+        let client = bench_client(server)?;
+        let bifrost = Bifrost::query_only(&client);
+        let deadline = t0 + Duration::from_secs(300);
+        let (prev_s, s, e) = poll_startup_probe(
+            t0,
+            deadline,
+            Duration::from_millis(10),
+            || {
+                server
+                    .try_wait_exit()
+                    .map(|opt| opt.map(|status| status.to_string()))
+                    .map_err(|error| format!("check server exit during startup_time: {error}"))
+            },
+            || async {
+                bifrost
+                    .collect_bounded(&probe_req, limits)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .await?;
+        let mut fastest_warm: Option<Duration> = None;
+        for _ in 0..3 {
+            let a = Instant::now();
+            bifrost
+                .collect_bounded(&probe_req, limits)
+                .await
+                .map_err(|error| {
+                    format!("warm SELECT 1 check failed during startup_time: {error}")
+                })?;
+            let dt = a.elapsed();
+            fastest_warm = Some(fastest_warm.map_or(dt, |cur| cur.min(dt)));
+        }
+        let warm = fastest_warm.unwrap_or(Duration::ZERO);
+        let gap = s.saturating_duration_since(prev_s);
+        let adjusted = e
+            .saturating_duration_since(t0)
+            .saturating_sub(warm)
+            .saturating_sub(gap / 2);
+        *slot = adjusted.as_secs_f64();
+        let sample = StartupBreakdown::new(
+            s.saturating_duration_since(t0),
+            e.saturating_duration_since(s),
+            warm,
+        );
+        eprintln!(
+            "[clickbench] startup sample: ready={:.0}ms probe={:.0}ms (estimated table resolution {:.0}ms)",
+            sample.ready_ms, sample.probe_ms, sample.table_resolution_ms_estimate
+        );
+        breakdown.push(sample);
+    }
+    samples.sort_by(f64::total_cmp);
+    eprintln!(
+        "[clickbench] startup_time median={:.3}s (adjusted samples: {:.3}s, {:.3}s, {:.3}s)",
+        samples[1], samples[0], samples[1], samples[2]
+    );
+    Ok((samples[1], breakdown))
+}
+
+impl StartupBreakdown {
+    /// Reports one sample's measured intervals and the estimate they imply.
+    fn new(ready: Duration, probe: Duration, warm_probe: Duration) -> Self {
+        let ms = |interval: Duration| interval.as_secs_f64() * 1e3;
+        Self {
+            ready_ms: ms(ready),
+            probe_ms: ms(probe),
+            warm_probe_ms: ms(warm_probe),
+            table_resolution_ms_estimate: ms(probe.saturating_sub(warm_probe)),
+        }
+    }
 }
 
 /// Checks whether `path` has a readable Parquet footer.
@@ -97,6 +405,49 @@ impl PublishedStorageMetrics {
     pub(super) const fn live_data_objects(&self) -> u64 {
         self.live_vortex_objects + self.live_parquet_objects
     }
+}
+
+/// Updates `load` with a freshly measured [`PublishedStorageMetrics`] snapshot.
+pub(super) fn apply_storage_metrics(load: &mut LoadMetrics, storage: PublishedStorageMetrics) {
+    load.data_size_bytes = storage.live_data_bytes();
+    load.published_objects = storage.live_data_objects();
+    load.live_vortex_bytes = storage.live_vortex_bytes;
+    load.live_vortex_objects = storage.live_vortex_objects;
+    load.live_parquet_bytes = storage.live_parquet_bytes;
+    load.live_parquet_objects = storage.live_parquet_objects;
+    load.total_disk_bytes = storage.total_disk_bytes;
+    load.total_vortex_bytes = storage.total_vortex_bytes;
+    load.total_vortex_objects = storage.total_vortex_objects;
+    load.storage_format = storage.format;
+}
+
+/// Lossily converts a `Binary` or `LargeBinary` column to `Utf8`.
+pub(super) fn lossy_binary_to_utf8(array: &ArrayRef) -> Result<ArrayRef, String> {
+    let mut builder = StringBuilder::with_capacity(array.len(), array.len() * 16);
+    if let Some(bin) = array.as_any().downcast_ref::<BinaryArray>() {
+        for idx in 0..bin.len() {
+            if bin.is_null(idx) {
+                builder.append_null();
+            } else {
+                builder.append_value(String::from_utf8_lossy(bin.value(idx)));
+            }
+        }
+        return Ok(Arc::new(builder.finish()));
+    }
+    if let Some(bin) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+        for idx in 0..bin.len() {
+            if bin.is_null(idx) {
+                builder.append_null();
+            } else {
+                builder.append_value(String::from_utf8_lossy(bin.value(idx)));
+            }
+        }
+        return Ok(Arc::new(builder.finish()));
+    }
+    Err(format!(
+        "unexpected binary array type {:?}",
+        array.data_type()
+    ))
 }
 
 /// Live data-file totals parsed from one Iceberg snapshot's manifests.
@@ -424,6 +775,7 @@ pub(super) fn measure_published_storage(
     }
     .to_owned();
 
+    let total_disk_bytes = measure_directory_tree_bytes(storage_dir)?;
     Ok(PublishedStorageMetrics {
         live_vortex_bytes: live.vortex_bytes,
         live_vortex_objects: live.vortex_objects,
@@ -690,23 +1042,6 @@ pub(super) async fn trigger_global_forge_compaction(
             "post-compaction row count mismatch on {HITS_TABLE}: expected {expected_rows}, got {after_rows}"
         ));
     }
-    let order_probe = BifrostQueryRequest {
-        sql: format!(
-            r#"SELECT "CounterID", "EventDate", "UserID", "EventTime" FROM {HITS_TABLE} ORDER BY "CounterID", "EventDate", "UserID", "EventTime" LIMIT 1"#
-        ),
-        params: Vec::new(),
-        deadline_ms: Some(QUERY_DEADLINE_MS),
-        row_limit: None,
-        profile: false,
-    };
-    let probe_res = bifrost
-        .collect_bounded(&order_probe, query_limits())
-        .await
-        .map_err(|error| format!("post-compaction sort-order probe failed: {error}"))?;
-    let probe_rows: usize = probe_res.batches.iter().map(RecordBatch::num_rows).sum();
-    if expected_rows > 0 && probe_rows == 0 {
-        return Err("post-compaction sort-order probe returned 0 rows".to_owned());
-    }
     let storage = measure_published_storage(&server.storage_dir())?;
     if storage.live_data_objects() == 0 {
         return Err("post-compaction storage contains 0 live published data files".to_owned());
@@ -881,6 +1216,201 @@ pub(super) fn restore_postgres_dump(dump_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Sums the total on-disk bytes of a directory tree (files + directory
+/// entries, matching `du -bs` semantics) for supplementary server state such
+/// as `.wyrd/bifrost` WAL/local files outside the object store.
+pub(super) fn measure_directory_tree_bytes(dir: &Path) -> Result<u64, String> {
+    let root_meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("stat {}: {error}", dir.display())),
+    };
+    let mut total = root_meta.len();
+    if !root_meta.is_dir() {
+        return Ok(total);
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries =
+            fs::read_dir(&cur).map_err(|error| format!("read dir {}: {error}", cur.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read dir entry: {error}"))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|error| format!("stat {}: {error}", path.display()))?;
+            total += meta.len();
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Opens `path` as a Parquet reader (optionally restricted to `row_group`),
+/// skips empty batches, normalizes each batch to `target_schema`, passes it to
+/// `on_batch`, and returns the total decoded row count.
+pub(super) fn for_each_normalized_hits_batch_in_group(
+    path: &Path,
+    row_group: Option<usize>,
+    target_schema: &SchemaRef,
+    mut on_batch: impl FnMut(RecordBatch) -> Result<(), String>,
+) -> Result<u64, String> {
+    let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|error| format!("read Parquet {}: {error}", path.display()))?
+        .with_batch_size(INGEST_BATCH_ROWS);
+    if let Some(rg) = row_group {
+        builder = builder.with_row_groups(vec![rg]);
+    }
+    let reader = builder
+        .build()
+        .map_err(|error| format!("build Parquet reader {}: {error}", path.display()))?;
+
+    let mut file_rows: u64 = 0;
+    for batch_result in reader {
+        let raw_batch = batch_result
+            .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
+        if raw_batch.num_rows() == 0 {
+            continue;
+        }
+        let batch = normalize_hits_batch(&raw_batch, target_schema)?;
+        file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
+        on_batch(batch)?;
+    }
+    Ok(file_rows)
+}
+
+/// Decodes one ClickBench Parquet file or row group into a bounded sync
+/// channel for ordered prefetch streaming into `Bifrost::bulk_load`.
+fn read_parquet_unit_to_sync(
+    path: &Path,
+    row_group: Option<usize>,
+    target_schema: &SchemaRef,
+    batch_tx: &std::sync::mpsc::SyncSender<RecordBatch>,
+) -> Result<u64, String> {
+    for_each_normalized_hits_batch_in_group(path, row_group, target_schema, |batch| {
+        for slice in split_batch_by_bytes(batch, MAX_BULK_BATCH_BYTES) {
+            if batch_tx.send(slice).is_err() {
+                return Err("bulk load prefetch channel closed".to_owned());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Reads and streams ClickBench Parquet inputs strictly in order into
+/// `batch_tx`, prefetching either partition files (`files.len() > 1`) or row
+/// groups of a single monolithic `hits.parquet` concurrently in proportion to
+/// configured CPU.
+///
+/// # Errors
+///
+/// Returns an error string when any Parquet file cannot be opened or decoded,
+/// schema normalization fails, or the bulk-load stream channel closes early.
+pub(super) fn stream_bulk_partitions_sequential(
+    files: &[PathBuf],
+    target_schema: &SchemaRef,
+    batch_tx: &tokio::sync::mpsc::Sender<Result<RecordBatch, std::io::Error>>,
+    load_started: Instant,
+) -> Result<u64, String> {
+    struct PrefetchReader {
+        idx: usize,
+        rx: std::sync::mpsc::Receiver<RecordBatch>,
+        handle: std::thread::JoinHandle<Result<u64, String>>,
+    }
+
+    let units: Vec<(PathBuf, Option<usize>)> = if let [single] = files {
+        let file =
+            File::open(single).map_err(|error| format!("open {}: {error}", single.display()))?;
+        let num_row_groups = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|error| format!("read Parquet {}: {error}", single.display()))?
+            .metadata()
+            .num_row_groups();
+        if num_row_groups > 1 {
+            (0..num_row_groups)
+                .map(|rg| (single.clone(), Some(rg)))
+                .collect()
+        } else {
+            vec![(single.clone(), None)]
+        }
+    } else {
+        files.iter().map(|p| (p.clone(), None)).collect()
+    };
+
+    let total_units = units.len();
+    let unit_label = if files.len() == 1 && total_units > 1 {
+        "row groups"
+    } else {
+        "files"
+    };
+    let mut total_rows: u64 = 0;
+    let prefetch = bulk_prefetch_concurrency(total_units);
+    let mut in_flight: std::collections::VecDeque<PrefetchReader> =
+        std::collections::VecDeque::with_capacity(prefetch);
+
+    let spawn_reader = |idx: usize, path: PathBuf, rg: Option<usize>, schema: SchemaRef| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RecordBatch>(8);
+        let handle = std::thread::Builder::new()
+            .name(format!("clickbench-parquet-{idx}"))
+            .spawn(move || read_parquet_unit_to_sync(&path, rg, &schema, &tx))
+            .map_err(|error| format!("spawn Parquet reader thread: {error}"))?;
+        Ok::<_, String>(PrefetchReader { idx, rx, handle })
+    };
+
+    let mut next_to_spawn = 0_usize;
+    while next_to_spawn < total_units && in_flight.len() < prefetch {
+        let (path, rg) = &units[next_to_spawn];
+        in_flight.push_back(spawn_reader(
+            next_to_spawn,
+            path.clone(),
+            *rg,
+            Arc::clone(target_schema),
+        )?);
+        next_to_spawn += 1;
+    }
+
+    let progress_step = (total_units / 10).max(1);
+    while let Some(PrefetchReader { idx, rx, handle }) = in_flight.pop_front() {
+        while let Ok(slice) = rx.recv() {
+            batch_tx
+                .blocking_send(Ok(slice))
+                .map_err(|_| "bulk load batch channel closed".to_owned())?;
+        }
+        let unit_rows = match handle.join() {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(error)) => {
+                let _ = batch_tx.blocking_send(Err(std::io::Error::other(error.clone())));
+                return Err(error);
+            }
+            Err(_) => {
+                let msg = "Parquet reader thread panicked".to_owned();
+                let _ = batch_tx.blocking_send(Err(std::io::Error::other(msg.clone())));
+                return Err(msg);
+            }
+        };
+        total_rows += unit_rows;
+        let done = idx + 1;
+        if done.is_multiple_of(progress_step) || done == total_units {
+            eprintln!(
+                "[clickbench] streamed {done}/{total_units} {unit_label} ({total_rows} rows, {:.1}s elapsed)",
+                load_started.elapsed().as_secs_f64()
+            );
+        }
+        if next_to_spawn < total_units {
+            let (path, rg) = &units[next_to_spawn];
+            in_flight.push_back(spawn_reader(
+                next_to_spawn,
+                path.clone(),
+                *rg,
+                Arc::clone(target_schema),
+            )?);
+            next_to_spawn += 1;
+        }
+    }
+    Ok(total_rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,14 +1489,18 @@ mod tests {
         assert_eq!(vortex_only.live_vortex_objects, 2);
         assert_eq!(vortex_only.total_vortex_bytes, 768);
         assert_eq!(vortex_only.total_vortex_objects, 2);
-        assert_eq!(vortex_only.total_disk_bytes, 768 + 1024);
+        assert_eq!(
+            vortex_only.total_disk_bytes,
+            measure_directory_tree_bytes(root.path()).expect("tree bytes")
+        );
+        assert!(vortex_only.total_disk_bytes >= 768 + 1024);
         assert_eq!(vortex_only.format, "vortex");
 
         fs::write(nested.join("part-002.parquet"), vec![4_u8; 128]).expect("write parquet");
         let mixed = measure_published_storage(root.path()).expect("measure mixed");
         assert_eq!(mixed.live_data_bytes(), 896);
         assert_eq!(mixed.live_data_objects(), 3);
-        assert_eq!(mixed.total_disk_bytes, 896 + 1024);
+        assert_eq!(mixed.total_disk_bytes, vortex_only.total_disk_bytes + 128);
         assert_eq!(mixed.format, "mixed");
     }
 
@@ -1173,5 +1707,122 @@ mod tests {
         assert!(tuned_env.contains(&("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced")));
         assert!(!tuned_env.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")));
+    }
+
+    /// Measured intervals pass through and the estimate is what a warm probe
+    /// does not repeat, never negative.
+    ///
+    /// # Panics
+    /// Panics when a field differs from the interval it reports.
+    #[test]
+    fn startup_breakdown_keeps_measurements_apart_from_the_estimate() {
+        let ms = Duration::from_millis;
+        let cold = StartupBreakdown::new(ms(500), ms(80), ms(5));
+        assert!((cold.ready_ms - 500.0).abs() < 1e-9);
+        assert!((cold.probe_ms - 80.0).abs() < 1e-9);
+        assert!((cold.table_resolution_ms_estimate - 75.0).abs() < 1e-9);
+        let primed = StartupBreakdown::new(ms(500), ms(4), ms(5));
+        assert!(primed.table_resolution_ms_estimate.abs() < 1e-9);
+    }
+
+    #[test]
+    fn flush_os_page_cache_fails_closed_when_helper_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = flush_os_page_cache_for_dirs(&[dir.path()], dir.path())
+            .expect_err("missing flush-caches.sh must fail closed");
+        assert!(err.contains("OS cache flush helper not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn poll_startup_probe_covers_success_transient_rejection_exit_and_timeout() {
+        let now = Instant::now();
+        // Immediate success.
+        let (prev_s, s, e) = poll_startup_probe(
+            now,
+            now + Duration::from_secs(5),
+            Duration::from_millis(1),
+            || Ok(None),
+            || async { Ok(()) },
+        )
+        .await
+        .expect("immediate startup succeeds");
+        assert!(s >= prev_s && e >= s);
+
+        // Repeated transient failures followed by success.
+        let mut attempts = 0_usize;
+        let _ = poll_startup_probe(
+            Instant::now(),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(1),
+            || Ok(None),
+            || {
+                attempts += 1;
+                let n = attempts;
+                async move {
+                    if n < 3 {
+                        Err(format!("connection refused attempt {n}"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .expect("transient failures recover");
+        assert_eq!(attempts, 3);
+
+        // Immediate rejection on WYRD_VALA_400_ or WYRD_VALA_403_.
+        let mut rej_attempts = 0_usize;
+        let rej = poll_startup_probe(
+            Instant::now(),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(1),
+            || Ok(None),
+            || {
+                rej_attempts += 1;
+                async { Err("WYRD_VALA_403_FORBIDDEN: bad token".to_owned()) }
+            },
+        )
+        .await
+        .expect_err("403 must reject immediately");
+        assert_eq!(rej_attempts, 1);
+        assert!(rej.contains("rejected by server"), "{rej}");
+
+        // Early server exit before probe runs.
+        let mut exit_probe_calls = 0_usize;
+        let exited = poll_startup_probe(
+            Instant::now(),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(1),
+            || Ok(Some("exit status: 1".to_owned())),
+            || {
+                exit_probe_calls += 1;
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect_err("early exit must fail");
+        assert_eq!(exit_probe_calls, 0);
+        assert!(
+            exited.contains("exited during startup_time probe"),
+            "{exited}"
+        );
+
+        // Timeout reports the current failed probe's error.
+        let past = Instant::now();
+        let timed_out = poll_startup_probe(
+            past,
+            past,
+            Duration::from_millis(1),
+            || Ok(None),
+            || async { Err("tcp connect refused".to_owned()) },
+        )
+        .await
+        .expect_err("expired deadline must time out");
+        assert!(
+            timed_out.contains("did not answer startup probe"),
+            "{timed_out}"
+        );
+        assert!(timed_out.contains("tcp connect refused"), "{timed_out}");
     }
 }

@@ -807,7 +807,11 @@ fn sortedness_owner_for_decoded_view(
             ptr: Arc::as_ptr(entry) as usize,
             weak: Arc::downgrade(entry),
         }),
-        Some(RetainedFlatDict::CachedNullable(_) | RetainedFlatDict::UncachedNullable(_)) => None,
+        Some(
+            RetainedFlatDict::CachedNullable(_)
+            | RetainedFlatDict::Column(_)
+            | RetainedFlatDict::UncachedNullable(_),
+        ) => None,
         None => {
             if let Some(digest) = decoded_view.cache_key_digest() {
                 Some(SortednessOwnerHandle::CacheDigest(digest))
@@ -1441,7 +1445,7 @@ fn decode_dict_ids(
     ids.resize(len, NULL_DICT_ID);
     let all_valid = matches!(codes_validity, Mask::AllTrue(_));
     let mut out_of_range = None;
-    crate::vortex_engine::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
+    crate::vortex_scan::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
         if !all_valid && !codes_validity.value(offset + r) {
             return;
         }
@@ -1546,7 +1550,7 @@ fn count_dict_heads(
     let mut out_of_range = None;
     #[cfg(test)]
     let mut visits = 0_usize;
-    crate::vortex_engine::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
+    crate::vortex_scan::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
         #[cfg(test)]
         {
             visits += 1;
@@ -1846,13 +1850,13 @@ impl Phase1SegmentIngestor<'_> {
         rows: SegmentRows<'_>,
         code_col: (&DictCodes, &Mask, usize),
         values: &VortexArrayRef,
-        lane: Option<&[u8]>,
+        lane: Option<&VerdictLane>,
     ) -> DataFusionResult<bool> {
         if self.spec.direct_emit_map.is_none() || self.spec.sort_options.len() != 1 {
             return Ok(false);
         }
         let Some(dict) = crate::vortex_scan::DeferredFrontCoded::detect(values, self.ctx)
-            .filter(|dict| lane.is_none_or(|lane| lane.len() == dict.len()))
+            .filter(|dict| lane.is_none_or(|lane| lane.ncodes == dict.len()))
         else {
             return Ok(false);
         };
@@ -1876,9 +1880,10 @@ impl Phase1SegmentIngestor<'_> {
         let n = self.spec.fetch.saturating_add(self.spec.skip);
         // A view renumbers its backing's codes: no seed, no shared cut.
         let shared_cut = !dict.is_view();
-        let seed_rows = match lane {
+        let lane_bits = lane.map(VerdictLane::bits);
+        let seed_rows = match lane_bits {
             _ if !shared_cut || rows.selected.is_some() => SeedRows::Filtered,
-            Some(lane) => SeedRows::Eligible(lane),
+            Some(bits) => SeedRows::Eligible(bits),
             None => SeedRows::All,
         };
         let seed = resolver.cut_seed(&dict.key(), (dict_len, n), opts.descending, seed_rows);
@@ -1887,7 +1892,7 @@ impl Phase1SegmentIngestor<'_> {
             .flatten()
             .map(|table| (table.part_for(dict.key()), table));
         let mut local_cut = cut.as_ref().map_or(seed, |(p, t)| t.current_cut(*p).min(seed));
-        crate::vortex_engine::vector::visit_dict_codes(codes, offset, rows.seg.len, self.ctx, |r, code| {
+        crate::vortex_scan::vector::visit_dict_codes(codes, offset, rows.seg.len, self.ctx, |r, code| {
             if !rows.is_selected(r) {
                 return;
             }
@@ -1902,11 +1907,11 @@ impl Phase1SegmentIngestor<'_> {
             };
             let r = rank(code);
             if u64::from(r) > local_cut { return; }
-            // In bounds: `code < dict_len == lane.len()`, checked above.
-            if lane.is_some_and(|lane| {
+            // In bounds: `code < dict_len == lane.ncodes`, checked above.
+            if lane_bits.is_some_and(|bits| {
                 #[cfg(test)]
                 DEFERRED_LANE_ACCESSES.fetch_add(1, AtomicOrdering::Relaxed);
-                lane[code as usize] == 0
+                !bits.is_selected(code as usize)
             }) {
                 return;
             }

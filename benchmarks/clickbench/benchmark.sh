@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Self-contained ClickHouse ClickBench benchmark runner for Wyrd Bifrost.
+# ClickHouse ClickBench benchmark runner for Wyrd Bifrost.
 #
 # Supports two modes:
-#   1. Official standalone mode (zero env vars, copy-and-run on any host):
-#      Uses installed `capacity` + `wyrd-server` (or downloads the latest
-#      GitHub release), sets `WYRD_USE_NATIVE_RESOURCES=1` (`tuned: no`),
-#      loads all 100 Parquet partitions (~100M rows), drops OS page cache
-#      after load when root, runs all 43 queries x TRIES=3 (1 cold + 2 hot),
-#      and writes ClickBench-format JSON to `results/<machine>.json`.
+#   1. Standalone mode (zero env vars):
+#      Uses installed `capacity` + `wyrd-server` (or builds/resolves local
+#      binaries), sets `WYRD_USE_NATIVE_RESOURCES=1` (`tuned: no`), loads
+#      monolithic `hits.parquet` (99,997,497 rows, sync inside timed load),
+#      measures cold `startup_time` (median of 3 adjusted restarts), runs all
+#      43 queries with per-query `stop -> flush-caches.sh -> start -> TRIES=3`
+#      (1 true cold + 2 hot), measures final on-disk `data_size` before
+#      shutdown, and writes dated ClickBench JSON under `results/YYYYMMDD/`.
 #   2. Local development mode (via `mise run benchmark:bifrost:clickbench`):
-#      Sets `WYRD_CLICKBENCH_AUTO_BUILD=1` and `WYRD_CPU_LIMIT` /
-#      `WYRD_MEMORY_LIMIT_BYTES`, builds `bench:build:debug` (with `--debug`)
-#      or `bench:build` (default dist), and forwards all other flags directly
-#      to `capacity clickbench`.
+#      Sets `WYRD_CLICKBENCH_AUTO_BUILD=1`, `CLICKBENCH_LINUX_CGROUP_CAP=1`,
+#      `WYRD_CPU_LIMIT=16` (8 physical cores x 2 SMT threads on Linux), and
+#      `WYRD_MEMORY_LIMIT_BYTES=34359738368` (32 GiB, zero swap) enforced
+#      fail-closed for both load and queries; builds `bench:build:debug`
+#      (`--debug`), `bench:build:release` (`--release`), or `bench:build`
+#      (default dist); and forwards all other flags to `capacity clickbench`.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,12 +25,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly REPO_ROOT
 
 readonly DEFAULT_TRIES=3
-readonly WYRD_RELEASE_REPO="${WYRD_RELEASE_REPO:-wyrd-ai/wyrd}"
 
 OUTPUT_LOG=""
-CLEANUP_STATE_DIR=""
 
-trap 'rm -f "${OUTPUT_LOG:-}"; if [[ -n "${CLEANUP_STATE_DIR:-}" ]]; then rm -rf "${CLEANUP_STATE_DIR}"; fi' EXIT
+trap 'rm -f "${OUTPUT_LOG:-}"' EXIT
 
 usage() {
   cat <<'EOF'
@@ -38,9 +40,9 @@ Standalone / official mode (zero env vars):
   benchmarks/clickbench/benchmark.sh
     - Uses installed `capacity` + `wyrd-server` or downloads the latest GitHub release
     - Uses full native host CPU and memory (WYRD_USE_NATIVE_RESOURCES=1)
-    - Downloads missing ClickBench Parquet partitions (hits_{0..99}.parquet)
-    - Drops OS page cache after load when root (or CLICKBENCH_DROP_CACHES=1)
-    - Runs all 43 queries x TRIES=3 and writes results/<machine>.json
+    - Downloads official monolithic `hits.parquet` (99,997,497 rows) if absent
+    - Flushes OS page cache before every query via `flush-caches.sh` while stopped
+    - Runs all 43 queries x TRIES=3 (1 true cold + 2 hot) and writes results/<machine>.json
 
 Local development mode (via mise):
   mise run benchmark:bifrost:clickbench -- [--debug | --release] [--files N] \
@@ -64,10 +66,10 @@ Environment variables:
   DATABASE_URL              Existing PostgreSQL DSN (if unset, wraps with local Postgres)
   TRIES                     Tries per query when CLICKBENCH_RUNS and --runs are omitted (default: 3)
   CLICKBENCH_RUNS           Equivalent to --runs <N> (overrides TRIES)
-  CLICKBENCH_DATA_DIR       Parquet cache directory (default: ~/.cache/wyrd/clickbench/hits_partitioned)
+  CLICKBENCH_DATA_DIR       Parquet cache directory (default: ~/.cache/wyrd/clickbench/hits_single)
   CLICKBENCH_RESULTS_DIR    Output directory for <machine>.json (default: benchmarks/clickbench/results)
   CLICKBENCH_MACHINE        Machine name for results/<machine>.json (default: auto-detected)
-  CLICKBENCH_DROP_CACHES    auto (default: drop when root), 1 (force), or 0 (skip)
+  CLICKBENCH_DROP_CACHES    1/auto (default: flush OS page cache via flush-caches.sh before every query), or 0 (disable; non-official)
   CLICKBENCH_REUSE_STATE    Equivalent to --reuse-state <dir>
   CLICKBENCH_FILES          Equivalent to --files <1..=100>
   CLICKBENCH_QUERIES        Equivalent to --queries <list>
@@ -75,6 +77,7 @@ Environment variables:
   CLICKBENCH_VERIFY         Set 1/true to pass --verify
   CLICKBENCH_PROFILE        Equivalent to --profile <cpu|heap>
   CLICKBENCH_ALLOW_DIRTY    Set 1/true to pass --allow-dirty
+  CLICKBENCH_LINUX_CGROUP_CAP Set 1/true on Linux to enforce WYRD_CPU_LIMIT / WYRD_MEMORY_LIMIT_BYTES via systemd-run + taskset
   CLICKBENCH_EXTRA_ARGS     Additional space-separated flags forwarded to `capacity clickbench`
 EOF
 }
@@ -107,13 +110,17 @@ extract_flag_value() {
   local needle="$1"
   shift
   local args=("$@")
-  local i
+  local i found=0 val=""
   for ((i = 0; i < ${#args[@]}; i++)); do
     if [[ "${args[$i]}" == "$needle" && $((i + 1)) -lt ${#args[@]} ]]; then
-      printf '%s\n' "${args[$((i + 1))]}"
-      return 0
+      val="${args[$((i + 1))]}"
+      found=1
     fi
   done
+  if [[ "$found" -eq 1 ]]; then
+    printf '%s\n' "$val"
+    return 0
+  fi
   return 1
 }
 
@@ -133,21 +140,124 @@ validate_canary_family() {
   esac
 }
 
-should_drop_caches() {
-  local setting="${CLICKBENCH_DROP_CACHES:-auto}"
-  is_falsy "$setting" && return 1
-  is_truthy "$setting" && return 0
-  [[ "$(id -u)" -eq 0 && -w /proc/sys/vm/drop_caches ]]
+select_smt_cpu_list() {
+  local target_vcpus="$1"
+  if command -v python3 >/dev/null 2>&1 && [[ -d /sys/devices/system/cpu ]]; then
+    python3 - "$target_vcpus" <<'PY'
+import glob, os, sys
+
+target = int(sys.argv[1])
+seen_groups = set()
+selected = []
+
+def expand_range_list(spec: str) -> list[int]:
+    out = []
+    for part in spec.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.extend(range(int(a), int(b) + 1))
+        else:
+            out.append(int(part))
+    return out
+
+def format_range_list(cpus: list[int]) -> str:
+    cpus = sorted(set(cpus))
+    if not cpus:
+        return ""
+    ranges = []
+    start = prev = cpus[0]
+    for c in cpus[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+            start = prev = c
+    ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+    return ",".join(ranges)
+
+cpu_ids = []
+for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*"):
+    base = os.path.basename(path)
+    if base[3:].isdigit():
+        cpu_ids.append(int(base[3:]))
+cpu_ids.sort()
+
+for cid in cpu_ids:
+    if len(selected) >= target:
+        break
+    sib_path = f"/sys/devices/system/cpu/cpu{cid}/topology/thread_siblings_list"
+    with open(sib_path, "r", encoding="utf-8") as fh:
+        siblings = sorted(expand_range_list(fh.read()))
+    if not siblings:
+        raise SystemExit(f"[clickbench] error: empty thread_siblings_list for cpu{cid}")
+    group_key = tuple(siblings)
+    if group_key in seen_groups:
+        continue
+    seen_groups.add(group_key)
+    for s in siblings:
+        if len(selected) < target:
+            selected.append(s)
+
+print(format_range_list(selected))
+PY
+    return 0
+  fi
+
+  echo "[clickbench] error: python3 and /sys/devices/system/cpu are required to resolve exact SMT CPU topology for ${target_vcpus} vCPUs" >&2
+  return 1
 }
 
-drop_os_page_caches() {
-  if [[ -w /proc/sys/vm/drop_caches ]]; then
-    echo "[clickbench] dropping OS page cache (sync && echo 3 > /proc/sys/vm/drop_caches)" >&2
-    sync
-    echo 3 > /proc/sys/vm/drop_caches
-  else
-    echo "[clickbench] warning: /proc/sys/vm/drop_caches is not writable (run as root to drop OS page cache)" >&2
-  fi
+verify_linux_resource_cap() {
+  local expected_mem="${1:-}"
+  local expected_cpus="${2:-}"
+  local expected_vcpus="${3:-}"
+  python3 - "$expected_mem" "$expected_cpus" "$expected_vcpus" <<'PY'
+import os, sys
+
+exp_mem, exp_cpus, exp_vcpus = sys.argv[1], sys.argv[2], sys.argv[3]
+
+if exp_cpus:
+    allowed = ""
+    with open("/proc/self/status", "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("Cpus_allowed_list:"):
+                allowed = line.split(":", 1)[1].strip()
+                break
+    if allowed != exp_cpus:
+        raise SystemExit(
+            f"[clickbench] error: effective Cpus_allowed_list='{allowed}' != expected '{exp_cpus}'"
+        )
+
+if exp_vcpus:
+    actual_vcpus = len(os.sched_getaffinity(0))
+    if actual_vcpus != int(exp_vcpus):
+        raise SystemExit(
+            f"[clickbench] error: effective sched_getaffinity count={actual_vcpus} != expected {exp_vcpus}"
+        )
+
+if exp_mem:
+    cg_rel = ""
+    with open("/proc/self/cgroup", "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("0::"):
+                cg_rel = line.split("::", 1)[1].strip()
+                break
+    if not cg_rel:
+        raise SystemExit("[clickbench] error: could not resolve cgroup v2 path from /proc/self/cgroup")
+    cg_dir = os.path.join("/sys/fs/cgroup", cg_rel.lstrip("/"))
+    mem_max = open(os.path.join(cg_dir, "memory.max"), "r", encoding="utf-8").read().strip()
+    swap_max = open(os.path.join(cg_dir, "memory.swap.max"), "r", encoding="utf-8").read().strip()
+    if mem_max != exp_mem:
+        raise SystemExit(
+            f"[clickbench] error: effective cgroup memory.max='{mem_max}' != expected '{exp_mem}'"
+        )
+    if swap_max != "0":
+        raise SystemExit(
+            f"[clickbench] error: effective cgroup memory.swap.max='{swap_max}' != expected '0'"
+        )
+PY
 }
 
 detect_machine() {
@@ -182,60 +292,6 @@ sanitize_filename() {
   printf '%s' "$1" | tr '[:upper:] /' '[:lower:]--' | tr -cd 'a-z0-9._-'
 }
 
-fetch_release_binaries() {
-  local version="${WYRD_VERSION:-latest}"
-  local os arch target cache_dir url archive
-  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  arch="$(uname -m)"
-  case "${os}/${arch}" in
-    linux/x86_64) target="x86_64-unknown-linux-gnu" ;;
-    linux/aarch64 | linux/arm64) target="aarch64-unknown-linux-gnu" ;;
-    darwin/arm64) target="aarch64-apple-darwin" ;;
-    *)
-      echo "[clickbench] unsupported platform ${os}/${arch} for release download; set WYRD_CAPACITY_BIN and WYRD_SERVER_BIN" >&2
-      return 1
-      ;;
-  esac
-
-  cache_dir="${HOME}/.cache/wyrd/releases/${version}/${target}"
-  if [[ -x "${cache_dir}/capacity" && -x "${cache_dir}/wyrd-server" ]]; then
-    CAPACITY_BIN="${cache_dir}/capacity"
-    SERVER_BIN="${SERVER_BIN:-${cache_dir}/wyrd-server}"
-    return 0
-  fi
-
-  if ! command -v curl >/dev/null 2>&1; then
-    echo "[clickbench] curl is required to download release ${version}; set WYRD_CAPACITY_BIN and WYRD_SERVER_BIN" >&2
-    return 1
-  fi
-
-  mkdir -p "$cache_dir"
-  if [[ "$version" == "latest" ]]; then
-    url="https://github.com/${WYRD_RELEASE_REPO}/releases/latest/download/wyrd-clickbench-${target}.tar.gz"
-  else
-    url="https://github.com/${WYRD_RELEASE_REPO}/releases/download/${version}/wyrd-clickbench-${target}.tar.gz"
-  fi
-  archive="${cache_dir}/wyrd-clickbench-${target}.tar.gz"
-
-  echo "[clickbench] fetching release binaries (${version}, ${target}) from ${url}..." >&2
-  if ! curl -fsSL "$url" -o "$archive"; then
-    rm -f "$archive"
-    echo "[clickbench] failed to download ${url}. Build locally with \`mise run benchmark:bifrost:clickbench\` or set WYRD_CAPACITY_BIN and WYRD_SERVER_BIN." >&2
-    return 1
-  fi
-
-  tar -xzf "$archive" -C "$cache_dir"
-  rm -f "$archive"
-
-  if [[ ! -x "${cache_dir}/capacity" || ! -x "${cache_dir}/wyrd-server" ]]; then
-    echo "[clickbench] downloaded archive did not contain executable capacity and wyrd-server in ${cache_dir}" >&2
-    return 1
-  fi
-
-  CAPACITY_BIN="${cache_dir}/capacity"
-  SERVER_BIN="${SERVER_BIN:-${cache_dir}/wyrd-server}"
-}
-
 resolve_binaries() {
   local local_bin_dir="$1"
   CAPACITY_BIN="${WYRD_CAPACITY_BIN:-}"
@@ -247,7 +303,8 @@ resolve_binaries() {
     elif command -v capacity >/dev/null 2>&1; then
       CAPACITY_BIN="$(command -v capacity)"
     else
-      fetch_release_binaries
+      echo "[clickbench] capacity binary not found in ${local_bin_dir} or PATH; build via \`mise run bench:build\` or set WYRD_CAPACITY_BIN" >&2
+      exit 1
     fi
   fi
 
@@ -256,34 +313,63 @@ resolve_binaries() {
     exit 1
   fi
 
-  if [[ -z "$SERVER_BIN" ]]; then
+  if [[ -n "$SERVER_BIN" ]]; then
+    if [[ ! -x "$SERVER_BIN" ]]; then
+      echo "[clickbench] wyrd-server binary not found or not executable: ${SERVER_BIN}" >&2
+      exit 1
+    fi
+    export WYRD_SERVER_BIN="$SERVER_BIN"
+  else
     local beside
     beside="$(dirname "$CAPACITY_BIN")/wyrd-server"
     if [[ -x "$beside" ]]; then
-      SERVER_BIN="$beside"
-    elif [[ -x "${local_bin_dir}/wyrd-server" ]]; then
-      SERVER_BIN="${local_bin_dir}/wyrd-server"
-    elif command -v wyrd-server >/dev/null 2>&1; then
-      SERVER_BIN="$(command -v wyrd-server)"
+      export WYRD_SERVER_BIN="$beside"
     fi
-  fi
-
-  if [[ -n "$SERVER_BIN" && ! -x "$SERVER_BIN" ]]; then
-    echo "[clickbench] wyrd-server binary not found or not executable: ${SERVER_BIN}" >&2
-    exit 1
-  fi
-
-  if [[ -n "$SERVER_BIN" ]]; then
-    export WYRD_SERVER_BIN="$SERVER_BIN"
   fi
 }
 
 run_capacity() {
+  local cap_cmd=("$CAPACITY_BIN" clickbench "$@")
+  if [[ "$(uname -s)" == "Linux" ]] && is_truthy "${CLICKBENCH_LINUX_CGROUP_CAP:-0}"; then
+    local cap_prefix=()
+    local expected_mem=""
+    local expected_cpus=""
+    local expected_vcpus=""
+    if [[ -n "${WYRD_MEMORY_LIMIT_BYTES:-}" ]]; then
+      if ! command -v systemd-run >/dev/null 2>&1 || ! systemd-run --user --scope true >/dev/null 2>&1; then
+        echo "[clickbench] error: CLICKBENCH_LINUX_CGROUP_CAP=1 requires functional \`systemd-run --user --scope\` to enforce MemoryMax=${WYRD_MEMORY_LIMIT_BYTES}" >&2
+        exit 1
+      fi
+      expected_mem="${WYRD_MEMORY_LIMIT_BYTES}"
+      cap_prefix+=(systemd-run --user --scope -p "MemoryMax=${WYRD_MEMORY_LIMIT_BYTES}" -p MemorySwapMax=0 --)
+    fi
+    if [[ -n "${WYRD_CPU_LIMIT:-}" ]]; then
+      if ! command -v taskset >/dev/null 2>&1; then
+        echo "[clickbench] error: CLICKBENCH_LINUX_CGROUP_CAP=1 requires \`taskset\` to enforce WYRD_CPU_LIMIT=${WYRD_CPU_LIMIT}" >&2
+        exit 1
+      fi
+      expected_cpus="$(select_smt_cpu_list "${WYRD_CPU_LIMIT}")"
+      expected_vcpus="${WYRD_CPU_LIMIT}"
+      cap_prefix+=(taskset -c "${expected_cpus}")
+    fi
+    if [[ ${#cap_prefix[@]} -gt 0 ]]; then
+      echo "[clickbench] Linux resource cap active (reads & writes): ${cap_prefix[*]}" >&2
+      local verifier_body
+      verifier_body="$(declare -f verify_linux_resource_cap)"
+      cap_cmd=(
+        "${cap_prefix[@]}"
+        bash -euo pipefail -c "${verifier_body}; verify_linux_resource_cap \"\$1\" \"\$2\" \"\$3\"; shift 3; exec \"\$@\""
+        _ "$expected_mem" "$expected_cpus" "$expected_vcpus"
+        "${cap_cmd[@]}"
+      )
+    fi
+  fi
+
   local cmd=()
   if [[ -n "${DATABASE_URL:-}" ]]; then
-    cmd=("$CAPACITY_BIN" clickbench "$@")
+    cmd=("${cap_cmd[@]}")
   elif [[ -x "${REPO_ROOT}/scripts/postgres/with-test-postgres.sh" ]]; then
-    cmd=("${REPO_ROOT}/scripts/postgres/with-test-postgres.sh" -- "$CAPACITY_BIN" clickbench "$@")
+    cmd=("${REPO_ROOT}/scripts/postgres/with-test-postgres.sh" -- "${cap_cmd[@]}")
   else
     echo "[clickbench] DATABASE_URL is unset and scripts/postgres/with-test-postgres.sh is unavailable." >&2
     echo "[clickbench] Start PostgreSQL and export DATABASE_URL, WYRD_DATABASE_URL, and WYRD_PLATFORM_DATABASE_URL." >&2
@@ -367,6 +453,11 @@ main() {
     esac
   done
 
+  if [[ "$debug_mode" -eq 1 && "$release_mode" -eq 1 ]]; then
+    echo "[clickbench] --debug and --release cannot be used together" >&2
+    exit 2
+  fi
+
   if has_flag --family "${cli_args[@]}"; then
     local cli_family
     if ! cli_family="$(extract_flag_value --family "${cli_args[@]}")"; then
@@ -407,7 +498,31 @@ main() {
     fi
   fi
 
-  export WYRD_CLICKBENCH_DATA_DIR="${CLICKBENCH_DATA_DIR:-${WYRD_CLICKBENCH_DATA_DIR:-${HOME}/.cache/wyrd/clickbench/hits_partitioned}}"
+  local requested_files="${CLICKBENCH_FILES:-}"
+  if has_flag --files "${cli_args[@]}"; then
+    requested_files="$(extract_flag_value --files "${cli_args[@]}" || true)"
+  fi
+  if [[ -n "${CLICKBENCH_DATA_DIR:-}" ]]; then
+    export WYRD_CLICKBENCH_DATA_DIR="${CLICKBENCH_DATA_DIR}"
+  elif [[ -z "${WYRD_CLICKBENCH_DATA_DIR:-}" ]]; then
+    if [[ -z "$requested_files" || "$requested_files" == "100" ]]; then
+      local default_data_dir="${HOME}/.cache/wyrd/clickbench/hits_single"
+      if [[ ! -s "${default_data_dir}/hits.parquet" && -s "${REPO_ROOT}/../.cache/clickbench/hits_single/hits.parquet" ]]; then
+        default_data_dir="$(cd "${REPO_ROOT}/../.cache/clickbench/hits_single" && pwd)"
+      elif [[ ! -s "${default_data_dir}/hits.parquet" && -s "${REPO_ROOT}/../../.cache/clickbench/hits_single/hits.parquet" ]]; then
+        default_data_dir="$(cd "${REPO_ROOT}/../../.cache/clickbench/hits_single" && pwd)"
+      fi
+      export WYRD_CLICKBENCH_DATA_DIR="${default_data_dir}"
+    else
+      export WYRD_CLICKBENCH_DATA_DIR="${HOME}/.cache/wyrd/clickbench/hits_partitioned"
+    fi
+  fi
+
+  if is_falsy "${CLICKBENCH_DROP_CACHES:-auto}"; then
+    export WYRD_CLICKBENCH_FLUSH_CACHES_CMD="none"
+  elif [[ -z "${WYRD_CLICKBENCH_FLUSH_CACHES_CMD:-}" && -x "${SCRIPT_DIR}/flush-caches.sh" ]]; then
+    export WYRD_CLICKBENCH_FLUSH_CACHES_CMD="${SCRIPT_DIR}/flush-caches.sh"
+  fi
 
   local env_args=()
   if [[ -n "${CLICKBENCH_FILES:-}" ]] && ! has_flag --files "${cli_args[@]}"; then
@@ -432,7 +547,6 @@ main() {
   if [[ -n "${CLICKBENCH_REUSE_STATE:-}" ]] \
     && ! has_flag --reuse-state "${cli_args[@]}" \
     && ! has_flag --keep-state "${cli_args[@]}" \
-    && ! has_flag --save-state "${cli_args[@]}" \
     && ! has_flag --load-only "${cli_args[@]}"; then
     env_args+=(--reuse-state "$CLICKBENCH_REUSE_STATE")
   fi
@@ -528,74 +642,36 @@ main() {
 
   OUTPUT_LOG="$(mktemp)"
   local run_status=0
+  run_capacity_logged "${all_args[@]}" || run_status=$?
 
-  if has_flag --reuse-state "${all_args[@]}"; then
-    if should_drop_caches; then
-      drop_os_page_caches
+  local is_official_run=1
+  local effective_runs=""
+  effective_runs="$(extract_flag_value --runs "${all_args[@]}" || echo "$DEFAULT_TRIES")"
+  if [[ "$selected_mode" != "default" || "$is_load_only" -eq 1 || "$debug_mode" -eq 1 || "$release_mode" -eq 1 ]] \
+    || [[ "$effective_runs" != "$DEFAULT_TRIES" ]] \
+    || has_flag --shared-server "${all_args[@]}" \
+    || has_flag --queries "${all_args[@]}" \
+    || has_flag --family "${all_args[@]}" \
+    || has_flag --reuse-state "${all_args[@]}" \
+    || has_flag --tuned "${all_args[@]}" \
+    || has_flag --allow-dirty "${all_args[@]}" \
+    || is_falsy "${CLICKBENCH_DROP_CACHES:-auto}" \
+    || [[ "${WYRD_CLICKBENCH_FLUSH_CACHES_CMD:-}" != "${SCRIPT_DIR}/flush-caches.sh" ]] \
+    || ! ([[ -w /proc/sys/vm/drop_caches ]] || (command -v sudo >/dev/null 2>&1 && sudo -n test -w /proc/sys/vm/drop_caches 2>/dev/null)); then
+    is_official_run=0
+  elif has_flag --files "${all_args[@]}"; then
+    local req_files=""
+    req_files="$(extract_flag_value --files "${all_args[@]}" || true)"
+    if [[ "$req_files" != "100" ]]; then
+      is_official_run=0
     fi
-    run_capacity_logged "${all_args[@]}" || run_status=$?
-  elif should_drop_caches && ! has_flag --load-only "${all_args[@]}"; then
-    # Fresh load with OS page-cache drop: load -> drop caches -> measured queries.
-    local state_dir=""
-    if state_dir="$(extract_flag_value --save-state "${all_args[@]}")"; then
-      :
-    elif state_dir="$(extract_flag_value --keep-state "${all_args[@]}")"; then
-      :
-    else
-      state_dir="$(mktemp -d "${TMPDIR:-/tmp}/wyrd-clickbench-state.XXXXXX")"
-      CLEANUP_STATE_DIR="$state_dir"
-    fi
-
-    local load_args=()
-    local query_args=()
-    local i=0
-    while [[ $i -lt ${#all_args[@]} ]]; do
-      case "${all_args[$i]}" in
-        --queries | --family | --runs | --control-diagnostics | --run-id | --reuse-regime)
-          query_args+=("${all_args[$i]}" "${all_args[$((i + 1))]}")
-          i=$((i + 2))
-          ;;
-        --verify | --diagnostics | --allocations | --hardware)
-          query_args+=("${all_args[$i]}")
-          i=$((i + 1))
-          ;;
-        --profile)
-          query_args+=("${all_args[$i]}" "${all_args[$((i + 1))]}")
-          i=$((i + 2))
-          ;;
-        --save-state | --keep-state)
-          i=$((i + 2))
-          ;;
-        --files | --data-dir)
-          load_args+=("${all_args[$i]}" "${all_args[$((i + 1))]}")
-          query_args+=("${all_args[$i]}" "${all_args[$((i + 1))]}")
-          i=$((i + 2))
-          ;;
-        *)
-          load_args+=("${all_args[$i]}")
-          query_args+=("${all_args[$i]}")
-          i=$((i + 1))
-          ;;
-      esac
-    done
-
-    echo "[clickbench] step 1/3: loading dataset and saving state to ${state_dir}..." >&2
-    run_capacity "${load_args[@]}" --load-only --keep-state "$state_dir"
-
-    echo "[clickbench] step 2/3: dropping OS page cache after load..." >&2
-    drop_os_page_caches
-
-    echo "[clickbench] step 3/3: running measured cold+hot queries from ${state_dir}..." >&2
-    run_capacity_logged "${query_args[@]}" --reuse-state "$state_dir" || run_status=$?
-  else
-    run_capacity_logged "${all_args[@]}" || run_status=$?
   fi
 
   local result_json_path
   result_json_path="$(awk '/^result:[[:space:]]+/ { sub(/^result:[[:space:]]+/, ""); path=$0 } END { print path }' "$OUTPUT_LOG")"
 
   if [[ -n "$result_json_path" && -f "$result_json_path" ]]; then
-    if [[ "$selected_mode" == "default" ]]; then
+    if [[ "$is_official_run" -eq 1 ]]; then
       if [[ "$run_status" -ne 0 ]]; then
         echo "[clickbench] warning: run exited with status ${run_status}; refusing to overwrite official machine results" >&2
       elif ! result_has_no_failures "$result_json_path"; then
@@ -604,13 +680,25 @@ main() {
         local machine machine_slug results_dir clickbench_json
         machine="$(detect_machine)"
         machine_slug="$(sanitize_filename "$machine")"
-        results_dir="${CLICKBENCH_RESULTS_DIR:-${SCRIPT_DIR}/results}"
-        clickbench_json="${results_dir}/${machine_slug}.json"
+        if [[ -n "${CLICKBENCH_RESULTS_DIR:-}" ]]; then
+          results_dir="${CLICKBENCH_RESULTS_DIR}"
+          clickbench_json="${results_dir}/${machine_slug}.json"
+        else
+          results_dir="${SCRIPT_DIR}/results/$(date -u +%Y%m%d)"
+          clickbench_json="${results_dir}/${machine_slug}.json"
+        fi
         emit_clickbench_json "$result_json_path" "$clickbench_json" "$machine"
         echo "clickbench_json: ${clickbench_json}"
       fi
+    elif [[ -n "${CLICKBENCH_RESULTS_DIR:-}" && "$selected_mode" == "default" && "$run_status" -eq 0 ]] && result_has_no_failures "$result_json_path"; then
+      local machine machine_slug clickbench_json
+      machine="$(detect_machine)"
+      machine_slug="$(sanitize_filename "$machine")"
+      clickbench_json="${CLICKBENCH_RESULTS_DIR}/${machine_slug}.json"
+      emit_clickbench_json "$result_json_path" "$clickbench_json" "$machine"
+      echo "clickbench_json: ${clickbench_json}"
     else
-      echo "[clickbench] diagnostic mode '${selected_mode}'; preserving official machine results (not overwritten)" >&2
+      echo "[clickbench] non-official or diagnostic run ('${selected_mode}'); preserving official machine results (not overwritten)" >&2
       echo "diagnostic_json: ${result_json_path}"
     fi
     if [[ -n "${WYRD_POST_BENCH_HOOK:-}" && -x "${WYRD_POST_BENCH_HOOK}" ]]; then

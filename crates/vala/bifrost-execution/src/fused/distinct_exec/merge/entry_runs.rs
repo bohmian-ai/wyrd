@@ -273,6 +273,7 @@ pub(crate) struct EntryRunSet {
 impl EntryRunSet {
     /// Logical bytes of one identity as the owner folds it: the 3-word
     /// `[lo, hi, 1]` record, whose implicit count the runs never store.
+    #[cfg(test)]
     const LOGICAL_RECORD_BYTES: usize = 3 * std::mem::size_of::<u64>();
 
     /// Creates an empty set charging its pins to `pool` as `name`.
@@ -388,6 +389,7 @@ impl EntryRunSet {
     /// # Panics
     ///
     /// Never panics.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn logical_bytes(&self) -> usize {
         self.records().saturating_mul(Self::LOGICAL_RECORD_BYTES)

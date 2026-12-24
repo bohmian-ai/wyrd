@@ -41,73 +41,6 @@ struct CachedWorkerDict {
     claim: (u64, u64),
 }
 
-/// Parked single-key counts a finished worker publishes for its peers.
-type ParkedCodes = crate::engine::front_light::fold::ParkedCodes;
-
-/// Finished-worker consolidation shared by one execution's [`FrontLight`]
-/// scan workers: how many have yet to publish, and per immutable dictionary
-/// the one single-key part parked for a peer to fold by code.
-///
-/// A worker leaves `remaining` only once its counts are parked under its
-/// dictionary or it is the last worker taking every parked part, so the last
-/// worker sees every part a peer published and each emits once. `parked`
-/// holds capacity for every worker up front and each worker inserts at most
-/// once, so [`Self::step`] never allocates or drops under [`FrontFold`].
-struct FoldSlots {
-    /// Workers that have not yet published.
-    remaining: usize,
-    /// Folded part parked per dictionary, awaiting a peer or the last worker.
-    parked: HashMap<DictIdentity, ParkedCodes>,
-}
-
-/// Lock around [`FoldSlots`], held only for one O(1) [`FoldSlots::step`].
-type FrontFold = std::sync::Mutex<FoldSlots>;
-
-/// What a finishing worker does after one [`FoldSlots::step`].
-enum FoldStep {
-    /// Last worker: every part still parked, to fold if over its own
-    /// dictionary or emit on its own representative otherwise.
-    Last(HashMap<DictIdentity, ParkedCodes>),
-    /// A peer's part over this worker's dictionary, to fold by code.
-    Absorb(ParkedCodes),
-    /// Nothing parked for this dictionary yet: park this worker's part.
-    Park,
-    /// Published, or nothing to publish: this worker is done.
-    Done,
-}
-
-impl FoldSlots {
-    /// Opens consolidation for `workers` scan workers.
-    fn new(workers: usize) -> Self {
-        Self { remaining: workers, parked: HashMap::with_capacity(workers) }
-    }
-
-    /// Takes one O(1) step for a worker counting dictionary `id` (`None`
-    /// when it has no part to publish) holding parked part `own`: the last
-    /// worker takes every parked part; otherwise a part parked over `id` is
-    /// taken to fold, else `own` is parked and the worker leaves.
-    fn step(&mut self, id: Option<DictIdentity>, own: &mut Option<ParkedCodes>) -> FoldStep {
-        if self.remaining <= 1 {
-            self.remaining = 0;
-            return FoldStep::Last(std::mem::take(&mut self.parked));
-        }
-        let Some(id) = id else {
-            self.remaining -= 1;
-            return FoldStep::Done;
-        };
-        if let Some(peer) = self.parked.remove(&id) {
-            return FoldStep::Absorb(peer);
-        }
-        let Some(parked) = own.take() else {
-            return FoldStep::Park;
-        };
-        // `remove` just missed `id`, so `insert` displaces nothing.
-        self.parked.insert(id, parked);
-        self.remaining -= 1;
-        FoldStep::Done
-    }
-}
-
 /// Diagnostic counters for `push_arrow_fallback`, scoped per single-key scan worker.
 #[derive(Default, Clone, Copy)]
 struct FallbackDiag { calls: u64, elapsed_ns: u64 }
@@ -283,75 +216,23 @@ impl FrontLightWorkerState<'_> {
         Ok(part_id)
     }
 
-    /// Folds this finished worker's bound single-key part with peers over the
-    /// same immutable dictionary before [`FrontLight::finish`] flushes what
-    /// stays bound, so each touched code reaches `T1` once across them.
-    ///
-    /// See [`Self::publish_front`].
+    /// Flushes any bound [`FrontLight`] part when a genuinely new scheduled
+    /// claim begins, then records `(seq, rows)` and consumes `batch`.
     ///
     /// # Errors
     ///
-    /// Propagates [`Self::publish_front`] errors.
-    fn fold_front(&mut self, fold: &FrontFold) -> DataFusionResult<()> {
-        self.publish_front(fold, None)
-    }
-
-    /// Publishes this worker's single-key part, bound or already parked as
-    /// `own`, through `fold`.
-    ///
-    /// Parts fold by code only under the same [`DictIdentity`] (the
-    /// dictionary's canonical identity, never just equal codes), keeping the
-    /// absorbing part's representative. A peer's part parked over this
-    /// dictionary folds in (rebinding `own` first); then this worker parks
-    /// the result and leaves, or as the last worker folds or emits every part
-    /// still parked. A part the pool refuses to park stays bound and flushes
-    /// on finish, as does a fold whose rows would overflow a `u32` counter.
-    /// `fold`'s lock is held only for [`FoldSlots::step`]; folding, parking,
-    /// emitting, and dropping run outside it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Internal`] on a poisoned `fold` lock and
-    /// propagates [`FrontLight::park`], [`FrontLight::unpark`],
-    /// [`FrontLight::absorb`], and [`FrontLight::emit_parked`] errors.
-    fn publish_front(
+    /// Propagates [`FrontLight::flush_bound`] and [`Self::consume_scan_batch`]
+    /// errors.
+    fn consume_claim_batch(
         &mut self,
-        fold: &FrontFold,
-        mut own: Option<ParkedCodes>,
+        batch: VortexScanBatch,
+        (seq, rows): (u64, u64),
     ) -> DataFusionResult<()> {
-        let pid = own.as_ref().map(ParkedCodes::part_id).or_else(|| self.front.bound_part_id());
-        let mut id = pid.and_then(|pid| {
-            let mut dicts = self.dict_cache.values();
-            dicts.find(|c| c.single_part_id == Some(pid)).map(|c| c.dict_slice.identity_key())
-        });
-        loop {
-            let step = fold
-                .lock()
-                .map_err(|_| DataFusionError::Internal("front fold lock poisoned".to_owned()))?
-                .step(id, &mut own);
-            match step {
-                FoldStep::Done => return Ok(()),
-                FoldStep::Park => match self.front.park(&self.shared.pool)? {
-                    Some(parked) => own = Some(parked),
-                    None => id = None,
-                },
-                FoldStep::Absorb(peer) => {
-                    own.take().map_or(Ok(()), |o| self.front.unpark(o))?;
-                    self.front.absorb(peer, &mut self.t1, &mut self.store)?;
-                }
-                FoldStep::Last(parked) => {
-                    own.take().map_or(Ok(()), |o| self.front.unpark(o))?;
-                    for (key, peer) in parked {
-                        if Some(key) == id {
-                            self.front.absorb(peer, &mut self.t1, &mut self.store)?;
-                        } else {
-                            self.front.emit_parked(peer, &mut self.t1, &mut self.store)?;
-                        }
-                    }
-                    return Ok(());
-                }
-            }
+        if self.claim_seq != 0 && self.claim_seq != seq {
+            self.front.flush_bound(&mut self.t1, &mut self.store)?;
         }
+        (self.claim_seq, self.claim_rows) = (seq, rows);
+        self.consume_scan_batch(batch)
     }
 
     /// Routes one [`VortexScanBatch`] into [`FrontLight`] or fallback row emission.
@@ -384,7 +265,7 @@ impl FrontLightWorkerState<'_> {
     ///
     /// Propagates Vortex peel/slice errors or leaf consumption errors.
     fn consume_vortex_chunk(&mut self, chunk: &vortex::array::ArrayRef) -> DataFusionResult<()> {
-        use crate::vortex_engine::vector::{peel_chunked_and_slice, slice_validity};
+        use crate::vortex_scan::vector::{peel_chunked_and_slice, slice_validity};
         use vortex::array::arrays::StructArray;
         use vortex::array::arrays::struct_::StructArrayExt as _;
         use vortex::array::validity::Validity;
@@ -439,7 +320,7 @@ impl FrontLightWorkerState<'_> {
         base_anc: &vortex::array::validity::Validity,
     ) -> DataFusionResult<()> {
         use crate::engine::front_light::MAX_LIGHT_KEYS;
-        use crate::vortex_engine::vector::slice_validity;
+        use crate::vortex_scan::vector::slice_validity;
         use vortex::array::validity::Validity;
 
         let nkeys = spans_per_key.len();
@@ -618,7 +499,8 @@ impl FrontLightWorkerState<'_> {
             c.claim.1
         });
         let claim_rows = delivered.max(self.claim_rows);
-        let route = self.admit_single_claim(claim_rows, values.len())?;
+        let first_window_rows = span_len.min(TILE_ROWS) as u64;
+        let route = self.admit_single_claim(claim_rows, first_window_rows, values.len())?;
         if route == SingleClaimRoute::Direct {
             return self.consume_single_direct_from(id_key, &prep, 0);
         }
@@ -659,7 +541,7 @@ impl FrontLightWorkerState<'_> {
                 dict_len, dict_id, dict_validity: win_dv, fingerprints: CodeFingerprints::Binding(Arc::clone(&binding)),
             };
             let out = (&mut self.t1, &mut self.store);
-            let decision = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| codes.feed(&mut self.front, key, (part_id, claim_rows), out))?;
+            let decision = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| codes.feed(&mut self.front, key, (part_id, claim_rows, tile_len as u64), out))?;
             if matches!(decision, FrontDecision::Declined) {
                 return self.consume_single_direct_from(id_key, &prep, off);
             }
@@ -672,11 +554,13 @@ impl FrontLightWorkerState<'_> {
         Ok(true)
     }
 
-    /// Routes one single-key claim of `claim_rows` rows over a `dict_len`-code
-    /// dictionary on
+    /// Routes one single-key claim of `claim_rows` rows and `window_rows`
+    /// first-window rows over a `dict_len`-code dictionary on
     /// [`FrontPlan::single_claim_route`](crate::engine::front_light::FrontPlan::single_claim_route).
-    /// An eligible claim first grows [`FrontLight`] storage to the words it
-    /// needs (up to [`LIGHT_MAX_CODES`](crate::engine::front_light::LIGHT_MAX_CODES)
+    /// Single-key admission uses `claim_rows`, while 4-way workspace sizing
+    /// uses `window_rows`. An eligible claim first grows [`FrontLight`]
+    /// storage to the words it needs (up to
+    /// [`LIGHT_MAX_CODES`](crate::engine::front_light::LIGHT_MAX_CODES)
     /// codes), charging the query pool before allocating; a refused charge
     /// leaves storage unchanged, so the claim routes direct.
     ///
@@ -687,11 +571,12 @@ impl FrontLightWorkerState<'_> {
     fn admit_single_claim(
         &mut self,
         claim_rows: u64,
+        window_rows: u64,
         dict_len: usize,
     ) -> DataFusionResult<crate::engine::front_light::SingleClaimRoute> {
         let shared = self.shared;
         let plan = &shared.layout.front_plan;
-        if let Some(words) = plan.single_claim_words(claim_rows, dict_len) {
+        if let Some(words) = plan.single_claim_words(claim_rows, window_rows, dict_len) {
             self.front.try_grow(
                 words,
                 (&mut self.t1, &mut self.store),
@@ -699,7 +584,7 @@ impl FrontLightWorkerState<'_> {
                 ("FusedDictGroupExec[front_grow]", &shared.pool),
             )?;
         }
-        Ok(plan.single_claim_route(self.front.storage_words(), claim_rows, dict_len))
+        Ok(plan.single_claim_route(self.front.storage_words(), claim_rows, window_rows, dict_len))
     }
 
     /// Prepares code lanes, dictionary bindings, and shared `part_id` for `key_slices`.
@@ -788,7 +673,8 @@ impl FrontLightWorkerState<'_> {
             let win = CodeWindow { part_id, claim_rows: span_len as u64, window_rows: tile_len as u64, bounds: 0..tile_len, selection: None, keys: &key_wins };
             let decision = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| self.front.consume(win, &mut self.t1, &mut self.store))?;
             if matches!(decision, FrontDecision::Declined) {
-                push_declined_window_rows(&self.shared.layout, part_id, &key_wins, tile_len, &mut self.t1, &mut self.store)?;
+                let cancel_flag = self.front.cancel_flag();
+                push_declined_window_rows(&self.shared.layout, part_id, &key_wins, tile_len, &mut self.t1, &mut self.store, cancel_flag)?;
             } else if let Some(diag) = self.shared.work_diag.as_ref() {
                 diag.code_domain_rows.add(tile_len);
             }
@@ -995,7 +881,8 @@ impl FrontLightWorkerState<'_> {
             codes: &[0_u32; MAX_LIGHT_KEYS][..nkeys],
             count: len as u64,
         };
-        push_engine_row_rec(&self.shared.layout, &row, &mut self.t1, &mut self.store)
+        let mut writer = self.t1.writer(self.front.cancel_flag());
+        push_engine_row_rec(&self.shared.layout, &row, &mut writer, &mut self.store)
     }
 
     /// Pushes fallback string/binary Arrow columns once into `T1` (`K = 1..=16`).
@@ -1028,6 +915,10 @@ impl FrontLightWorkerState<'_> {
         let part_id = self.register_part(source, arrow_part_bytes(cols))?;
         let nkeys = cols.len();
         if nkeys == 1 && self.shared.layout.desc.key_words == 2 {
+            let mut writer = crate::engine::front_light::CompactCountWriter::open(
+                &mut self.t1,
+                self.front.cancel_flag(),
+            );
             for row in 0..len {
                 let row_u32 = u32::try_from(row).map_err(|_| {
                     DataFusionError::Execution("Arrow row index exceeds u32".to_owned())
@@ -1036,15 +927,15 @@ impl FrontLightWorkerState<'_> {
                 if anc_valid && let Some(b) = arrow_bytes_at(&cols[0], row)? {
                     let fp = fp128_bytes(b);
                     let rep_word =
-                        crate::engine::key::CodeRepresentative::new(part_id, row_u32)
-                            .word();
-                    self.t1.push(&[fp[0], fp[1], 1, rep_word], &mut self.store)?;
+                        crate::engine::key::CodeRepresentative::new(part_id, row_u32).word();
+                    writer.push(fp, 1, rep_word, &mut self.store)?;
                 } else {
                     self.null_rows = self.null_rows.saturating_add(1);
                 }
             }
             return Ok(());
         }
+        let mut writer = self.t1.writer(self.front.cancel_flag());
         let mut keys = [0_u64; MAX_LIGHT_KEYS * 2 + 1];
         let mut row_codes = [0_u32; MAX_LIGHT_KEYS];
         for row in 0..len {
@@ -1071,7 +962,7 @@ impl FrontLightWorkerState<'_> {
                 codes: &row_codes[..nkeys],
                 count: 1,
             };
-            push_engine_row_rec(&self.shared.layout, &row_rec, &mut self.t1, &mut self.store)?;
+            push_engine_row_rec(&self.shared.layout, &row_rec, &mut writer, &mut self.store)?;
         }
         Ok(())
         })();
@@ -1095,11 +986,17 @@ struct EngineRowWrite<'a> {
     count: u64,
 }
 
-/// Encodes one single- or multi-key group record and pushes it into `t1`.
+/// Encodes one single- or multi-key group record and pushes it through the
+/// retained `T1Writer`.
+///
+/// # Errors
+///
+/// Propagates cancellation, overflow, sink refusal, or pool exhaustion errors
+/// from [`crate::engine::t1::T1Writer::push`].
 fn push_engine_row_rec(
     layout: &EngineCountLayout,
     row: &EngineRowWrite<'_>,
-    t1: &mut crate::engine::t1::T1<'_>,
+    writer: &mut crate::engine::t1::T1Writer<'_, '_>,
     sink: &mut impl crate::engine::t1::BlockSink,
 ) -> DataFusionResult<()> {
     use crate::engine::key::CodeRepresentative;
@@ -1129,10 +1026,16 @@ fn push_engine_row_rec(
     if row.null_bits != 0 {
         set_record_null_seen(&layout.desc, rec_slice);
     }
-    t1.push(rec_slice, sink)
+    writer.push(rec_slice, sink)
 }
 
-/// Emits one declined single- or multi-key code window directly through `T1::push`.
+/// Emits one declined single- or multi-key code window through one retained,
+/// cancellation-aware `T1Writer`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on an out-of-range dictionary code
+/// or missing fingerprint, and propagates errors from [`push_engine_row_rec`].
 fn push_declined_window_rows(
     layout: &EngineCountLayout,
     part_id: u32,
@@ -1140,10 +1043,12 @@ fn push_declined_window_rows(
     rows: usize,
     t1: &mut crate::engine::t1::T1<'_>,
     sink: &mut impl crate::engine::t1::BlockSink,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> DataFusionResult<()> {
     use crate::engine::front_light::{CodeFingerprints, MAX_LIGHT_KEYS};
 
     let nkeys = key_wins.len();
+    let mut writer = t1.writer(cancel_flag);
     let mut keys = [0_u64; MAX_LIGHT_KEYS * 2 + 1];
     let mut row_codes = [0_u32; MAX_LIGHT_KEYS];
     for row in 0..rows {
@@ -1190,7 +1095,7 @@ fn push_declined_window_rows(
             codes: &row_codes[..nkeys],
             count: 1,
         };
-        push_engine_row_rec(layout, &row_rec, t1, sink)?;
+        push_engine_row_rec(layout, &row_rec, &mut writer, sink)?;
     }
     Ok(())
 }
@@ -1281,8 +1186,7 @@ fn alloc_worker_engine_scratch(
 }
 
 /// Executes one parallel [`FrontLight`] scan worker over claimed [`Morsel`]s,
-/// folding its last single-key part with peers through `fold` (see
-/// [`FrontLightWorkerState::fold_front`]) before flushing.
+/// converting its bound part locally into `T1` at part change and completion.
 ///
 /// The seed and every later claim are consumed by this worker and never
 /// rescheduled. On early error or when the owning execution drops this
@@ -1298,7 +1202,6 @@ async fn run_front_light_scan_worker(
     worker_idx: usize,
     seed: GroupedWorkerSeed,
     shared: Arc<FrontLightScanShared>,
-    fold: Arc<FrontFold>,
 ) -> DataFusionResult<FrontLightWorkerOutput> {
     use crate::engine::front_light::FrontLight;
     use crate::engine::t1::T1;
@@ -1314,7 +1217,10 @@ async fn run_front_light_scan_worker(
 
     let (t1_storage, front_storage) = scratch.buf[..shared.t1_words + shared.front_words].split_at_mut(shared.t1_words);
     let t1 = T1::try_open(t1_storage, &shared.layout.desc, shared.t1_plan)?;
-    let front = FrontLight::try_open(front_storage, shared.layout.front_plan.clone())?;
+    let front = FrontLight::try_open(
+        front_storage,
+        shared.layout.front_plan.clone().with_cancel(shared.cancel.clone()),
+    )?;
     let ctx = shared.vortex_source.vortex_session().create_execution_ctx();
     let mut part_charge = RetainedPartCharge::new(&shared.pool);
     let (multi_u32_scratch, multi_mask_scratch) = alloc_key_tile_scratch(shared.key_scan_cols.len(), &mut part_charge)?;
@@ -1356,15 +1262,11 @@ async fn run_front_light_scan_worker(
             &shared.file_scan_config,
             shared.cancel.as_ref(),
             &mut scan_counts,
-            |batch, (seq, rows)| {
-                (worker.claim_seq, worker.claim_rows) = (seq, rows);
-                worker.consume_scan_batch(batch)
-            },
+            |batch, claim| worker.consume_claim_batch(batch, claim),
         )
         .await?;
     worker.scan_counts = scan_counts;
     record_worker_substrate_metrics(&shared, &worker);
-    worker.fold_front(&fold)?;
 
     let FrontLightWorkerState {
         mut t1,
@@ -1805,6 +1707,10 @@ fn resolve_candidate_rows_batched(
                     };
                     out_res.try_grow(lo.resolved_bytes.as_ref().map_or(0, Vec::len))?;
                     hi.resolved_bytes.clone_from(&lo.resolved_bytes);
+                    #[cfg(test)]
+                    if let Some(metrics) = render_metrics {
+                        metrics.payload_resolutions.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             continue;
@@ -1823,11 +1729,19 @@ fn resolve_candidate_rows_batched(
             Some(ResolvedPartBytes::Borrowed(bytes)) => {
                 out_res.try_grow(bytes.len())?;
                 rows[row_idx].resolved_bytes = Some(bytes.to_vec());
+                #[cfg(test)]
+                if let Some(metrics) = render_metrics {
+                    metrics.payload_resolutions.fetch_add(1, Ordering::Relaxed);
+                }
                 prev = Some((src_key, code, Some(row_idx)));
             }
             Some(ResolvedPartBytes::Scratch) => {
                 out_res.try_grow(scratch.len())?;
                 rows[row_idx].resolved_bytes = Some(scratch.clone());
+                #[cfg(test)]
+                if let Some(metrics) = render_metrics {
+                    metrics.payload_resolutions.fetch_add(1, Ordering::Relaxed);
+                }
                 prev = Some((src_key, code, Some(row_idx)));
             }
             None => {
@@ -1939,20 +1853,22 @@ fn reduce_and_emit_engine_top_k(
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<RetainedBatches> {
     let cand = ReservedCandidates { rows: candidates, res: FusedReservation::new("test_cand", pool) };
-    reduce_and_emit_engine_top_k_reserved(cand, shared, tk, pool)
+    reduce_and_emit_engine_top_k_with_offset_reserved(cand, shared, tk, 0, pool)
 }
 
 /// Applies late global Top-K tie resolution ONLY on boundary-tied candidates,
-/// sorts final winners, and renders `<= tk.limit` rows via batched dictionary
-/// decoding.
+/// sorts final winners, consumes `top_k_offset` once after full aggregation
+/// and cutoff tie resolution, and renders only the surviving visible winners
+/// via batched dictionary decoding.
 ///
 /// # Errors
 ///
 /// Propagates cancellation, memory refusal, or string resolution errors.
-fn reduce_and_emit_engine_top_k_reserved(
+fn reduce_and_emit_engine_top_k_with_offset_reserved(
     mut candidates: ReservedCandidates<EngineCandidateRow>,
     shared: &EngineMergeShared,
     tk: DictTopKSpec,
+    top_k_offset: usize,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<RetainedBatches> {
     if candidates.rows.is_empty() {
@@ -2022,8 +1938,13 @@ fn reduce_and_emit_engine_top_k_reserved(
         });
     }
 
+    if top_k_offset >= candidates.rows.len() {
+        return Ok(RetainedBatches::empty(Arc::clone(
+            &shared.spec.output_schema,
+        )));
+    }
     let batch = build_engine_output_batch(
-        &mut candidates.rows,
+        &mut candidates.rows[top_k_offset..],
         shared,
         &mut fc_scratch,
         &mut out_res,
@@ -2115,7 +2036,8 @@ async fn run_engine_merge_phase(
     exec_cancel: &CancellationToken,
 ) -> DataFusionResult<MergeWorkerOut<EngineCandidateRow>> {
     let mut merge_join = JoinSet::new();
-    let span = crate::diagnostics::work_diagnostics_enabled().then(tracing::Span::current);
+    let span = crate::diagnostics::work_diagnostics_enabled()
+        .then(|| tracing::info_span!(target: "bifrost_execution::work_diag", "front_light_merge"));
     for m_idx in 0..merge_workers {
         let (s, sp) = (Arc::clone(&merge_shared), span.clone());
         merge_join.spawn(async move {
@@ -2151,7 +2073,13 @@ fn finalize_engine_batches(
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<RetainedBatches> {
     if let Some(tk) = ctx.top_k {
-        return reduce_and_emit_engine_top_k_reserved(merged.candidates, merge_shared, tk, pool);
+        return reduce_and_emit_engine_top_k_with_offset_reserved(
+            merged.candidates,
+            merge_shared,
+            tk,
+            ctx.top_k_offset,
+            pool,
+        );
     }
     if merged.batches.is_empty() {
         return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));
@@ -2245,10 +2173,9 @@ async fn launch_front_light_workers(
     let worker_count = bundle.seeds.len();
     let next_part_id = Arc::clone(&shared_scan.next_part_id);
     let mut scan_join = JoinSet::new();
-    let fold = Arc::new(std::sync::Mutex::new(FoldSlots::new(worker_count)));
     let span = fallback_diag.is_some().then(tracing::Span::current);
     for (worker_idx, seed) in bundle.seeds {
-        let fut = run_front_light_scan_worker(worker_idx, seed, Arc::clone(&shared_scan), Arc::clone(&fold));
+        let fut = run_front_light_scan_worker(worker_idx, seed, Arc::clone(&shared_scan));
         if let Some(sp) = span.clone() {
             use tracing::Instrument as _;
             scan_join.spawn(FALLBACK_DIAG.scope(std::cell::Cell::new(FallbackDiag::default()), fut).instrument(sp));

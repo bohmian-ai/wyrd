@@ -40,8 +40,10 @@ pub struct CachedOpenedVortexFile {
     pub owner: Weak<FileMetadataCache>,
     /// Retained bytes charged to the Oracle metadata memory ledger.
     pub charged_bytes: usize,
-    /// Prepared file and granule statistics index published once resolved via
-    /// a live governed scan, shared with execution-facing `ChargedOpenedFileMetadata`.
+    /// Footer-level file facts published when the file is validated, shared with
+    /// execution-facing `ChargedOpenedFileMetadata`. Each column's granule
+    /// statistics are attached to them only when a consumer demands the field,
+    /// and stay charged as their own `ImmutableFileCache` entry.
     pub prepared_index: Arc<OnceLock<Arc<ChargedEntry<PreparedFileIndex>>>>,
     /// Shared memory ledger reservation held while any `Arc` owner (either
     /// this entry or a handed-out execution-facing `ChargedOpenedFileMetadata`) retains it.
@@ -419,10 +421,40 @@ impl OpenedVortexFileCache {
     /// Inserts a validated `entry` for `(path, tenant)` and evicts least-recently
     /// used entries when total weighted bytes exceed [`OPENED_VORTEX_FILE_CACHE_BYTES`].
     pub fn insert(&self, path: &Path, tenant: DataTenantId, entry: Arc<CachedOpenedVortexFile>) {
+        let _ = self.insert_inner(None, path, tenant, entry);
+    }
+
+    /// Atomically inserts `entry` for `(path, tenant)` only when no entry for
+    /// `owner` with the exact `size` is already resident under the write lock.
+    ///
+    /// Returns `true` when `entry` was inserted and `false` when an equivalent
+    /// entry was already present (preserving it untouched), when `owner` is
+    /// retired, or when `entry` exceeds [`OPENED_VORTEX_FILE_CACHE_BYTES`].
+    #[must_use]
+    pub fn insert_if_absent(
+        &self,
+        owner: &Arc<FileMetadataCache>,
+        path: &Path,
+        tenant: DataTenantId,
+        size: u64,
+        entry: Arc<CachedOpenedVortexFile>,
+    ) -> bool {
+        self.insert_inner(Some((owner, size)), path, tenant, entry)
+    }
+
+    /// Inserts `entry` under the write lock, optionally declining to overwrite
+    /// an existing entry matching `(owner, size)`.
+    fn insert_inner(
+        &self,
+        keep_existing: Option<(&Arc<FileMetadataCache>, u64)>,
+        path: &Path,
+        tenant: DataTenantId,
+        entry: Arc<CachedOpenedVortexFile>,
+    ) -> bool {
         let weight = u64::try_from(entry.charged_bytes).unwrap_or(u64::MAX);
         if weight > OPENED_VORTEX_FILE_CACHE_BYTES {
             self.profile.record_refusal();
-            return;
+            return false;
         }
         let key = OpenedVortexFileKey {
             path: Box::<str>::from(path.as_ref()),
@@ -440,7 +472,17 @@ impl OpenedVortexFileCache {
                 .iter()
                 .any(|retired| retired.ptr_eq(&entry.owner))
             {
-                return;
+                return false;
+            }
+            if let Some((owner, size)) = keep_existing
+                && let Some(existing) = guard.entries.get(&key)
+                && std::ptr::eq(existing.entry.owner.as_ptr(), Arc::as_ptr(owner))
+                && existing.entry.object_meta().size == size
+            {
+                existing
+                    .last_access
+                    .store(tick, std::sync::atomic::Ordering::Relaxed);
+                return false;
             }
             if let Some(prev) = guard.entries.insert(
                 key,
@@ -482,6 +524,7 @@ impl OpenedVortexFileCache {
             }
         }
         drop(evicted);
+        true
     }
 
     /// Evicts every entry belonging to `owner` synchronously and releases map
@@ -850,7 +893,11 @@ impl FrontCodedFingerprintsStore {
     pub fn census(&self) -> (u64, usize, usize) {
         let state = lock_fingerprint_store(&self.state);
         let count = |kind| state.entries.keys().filter(|(_, k)| *k == kind).count();
-        (state.next_flight, count(FingerprintSlotKind::Runs), count(FingerprintSlotKind::Fp128))
+        (
+            state.next_flight,
+            count(FingerprintSlotKind::Runs),
+            count(FingerprintSlotKind::Fp128),
+        )
     }
 
     /// Returns any resident fingerprint table slot's entry, for borrower
@@ -960,9 +1007,7 @@ impl FrontCodedFingerprintsStore {
         self.front_coded_profile.record_hit();
         self.fingerprint_profile.record_hit();
         #[cfg(any(test, feature = "test-support"))]
-        crate::storage::dictionary::diagnostics::record_warm_resident_reuse(
-            entry.table_identity(),
-        );
+        crate::storage::dictionary::diagnostics::record_warm_resident_reuse(entry.table_identity());
         Some(entry)
     }
 
@@ -1218,25 +1263,6 @@ impl FrontCodedFingerprintsStore {
             .filter(|slot| slot.fp128().is_some())
             .count()
     }
-
-    /// Returns `(table_identity, active_external_borrowers)` for every resident
-    /// fingerprint table currently cached, where `active_external_borrowers`
-    /// excludes the cache's own `Arc` reference.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn resident_identities(&self) -> Vec<(usize, usize)> {
-        lock_fingerprint_store(&self.state)
-            .entries
-            .values()
-            .filter_map(ResidentFingerprintSlot::fp128)
-            .map(|entry| {
-                (
-                    entry.table_identity(),
-                    Arc::strong_count(entry).saturating_sub(1),
-                )
-            })
-            .collect()
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1314,4 +1340,101 @@ pub fn segment_cache_key_for_meta(meta: &ObjectMeta) -> (ObjectIdentity, Arc<str
 #[must_use]
 pub fn warehouse_object_identity(path: &str) -> ObjectIdentity {
     segment_cache_key_for_meta(&PartitionedFile::new(path, 0).object_meta).0
+}
+
+#[cfg(test)]
+mod opened_file_cache_tests {
+    use std::sync::{Arc, OnceLock};
+
+    use arrow::array::{Int64Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig};
+    use object_store::path::Path;
+    use vortex_datafusion::CachedVortexMetadata;
+    use wyrd_spec::DataTenantId;
+
+    use super::{CachedOpenedVortexFile, FileMetadataCache, OpenedVortexFileCache};
+    use crate::vortex::tests::{open, write_sealed};
+
+    /// Builds a validated [`CachedOpenedVortexFile`] bound to `owner` and `size`.
+    fn entry_for(
+        owner: &Arc<FileMetadataCache>,
+        path: &str,
+        tenant: DataTenantId,
+        size: u64,
+    ) -> Arc<CachedOpenedVortexFile> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1_i64, 2]))],
+        )
+        .expect("batch");
+        let bytes = write_sealed(&batch, &[], tenant);
+        let file = Arc::new(open(bytes));
+        let file_metadata: Arc<dyn datafusion::execution::cache::cache_manager::FileMetadata> =
+            Arc::new(CachedVortexMetadata::new(&file));
+        let sizing_summary =
+            crate::vortex::evidence::VortexFileSizingSummary::from_footer(file.footer());
+        let object_meta = PartitionedFile::new(path.to_owned(), size).object_meta;
+        Arc::new(CachedOpenedVortexFile {
+            file,
+            file_metadata,
+            storage_schema: schema,
+            sizing_summary,
+            dict_slice_coords: Arc::from([]),
+            object_meta,
+            store: None,
+            owner: Arc::downgrade(owner),
+            charged_bytes: 1_024,
+            prepared_index: Arc::new(OnceLock::new()),
+            reservation: None,
+        })
+    }
+
+    /// Proves [`OpenedVortexFileCache::insert_if_absent`] declines to overwrite
+    /// a resident same-owner, same-size entry under the write lock while
+    /// replacing a stale-size entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `insert_if_absent` overwrites the existing entry, fails to
+    /// insert into an empty slot, or fails to replace a stale-size slot.
+    #[test]
+    fn insert_if_absent_preserves_existing_same_owner_entry() {
+        let cache = OpenedVortexFileCache::new();
+        let owner = CacheManager::try_new(&CacheManagerConfig::default())
+            .expect("cache manager")
+            .get_file_metadata_cache();
+        let tenant = DataTenantId::new_v7();
+        let path_str = "tenant/table/part-0.vortex";
+        let path = Path::from(path_str);
+
+        let first = entry_for(&owner, path_str, tenant, 4_096);
+        let second = entry_for(&owner, path_str, tenant, 4_096);
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        assert!(cache.insert_if_absent(&owner, &path, tenant, 4_096, Arc::clone(&first)));
+        assert!(
+            !cache.insert_if_absent(&owner, &path, tenant, 4_096, Arc::clone(&second)),
+            "same-owner same-size entry must not be overwritten"
+        );
+        let resident = cache
+            .get_for_owner(&owner, &path, tenant)
+            .expect("resident entry");
+        assert!(
+            Arc::ptr_eq(&resident, &first),
+            "existing entry pointer must remain untouched"
+        );
+
+        let newer = entry_for(&owner, path_str, tenant, 8_192);
+        assert!(
+            cache.insert_if_absent(&owner, &path, tenant, 8_192, Arc::clone(&newer)),
+            "different-size entry must replace stale slot"
+        );
+        let replaced = cache
+            .get_for_owner(&owner, &path, tenant)
+            .expect("replaced entry");
+        assert!(Arc::ptr_eq(&replaced, &newer));
+    }
 }

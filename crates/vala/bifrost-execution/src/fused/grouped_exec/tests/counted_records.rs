@@ -22,7 +22,7 @@ fn counted_flush_enters_bypass_with_exact_duplicate_and_cross_segment_groups() {
         let bound = w.front.bound_counted_rows_mut().copied();
         assert_eq!(bound, Some(2_048), "the second claim counts in FrontLight");
         assert_eq!(w.direct_writes, (0, 0, 0), "no claim streams direct");
-        assert!(w.t1.is_bypass_4w_eligible() && w.t1.flushes() > 0, "the first flush entered bypass");
+        assert!(w.t1.is_bypass() && w.t1.flushes() > 0, "the first flush entered bypass");
     });
     assert_eq!(groups, 19_000 + 960, "duplicates and shared fingerprints merge");
 }
@@ -273,5 +273,269 @@ fn direct_span_low_word_collisions_between_unequal_keys_match_counted_route() ->
         drop((w.lane, w.dict_cache, w.part_charge, shared));
         assert_eq!(merge_fl_worker_store_to_map((st, state, std::mem::take(&mut t1_buf)), parts, lay, spec, &pool), counted, "compact={compact}");
     }
+    Ok(())
+}
+
+/// Drains every partition of `store` into `(part -> records)` preserving
+/// delivery order and asserting no word retains `poison`.
+///
+/// # Errors
+///
+/// Propagates partition visit errors.
+///
+/// # Panics
+///
+/// Panics if any emitted word equals `poison`.
+fn collect_raw_store_records(
+    store: &crate::engine::block_store::BlockStore,
+    parts: usize,
+    rw: usize,
+    poison: u64,
+) -> datafusion::error::Result<BTreeMap<u32, Vec<Vec<u64>>>> {
+    use crate::engine::owner::PartitionInput as _;
+    let mut by_part = BTreeMap::<u32, Vec<Vec<u64>>>::new();
+    for p in 0..u32::try_from(parts).expect("parts") {
+        let mut recs = Vec::new();
+        store.visit_partition(p, &mut |span| {
+            for r in span.chunks_exact(rw) {
+                assert!(!r.contains(&poison), "poison leaked into part {p}: {r:?}");
+                recs.push(r.to_vec());
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        if !recs.is_empty() {
+            by_part.insert(p, recs);
+        }
+    }
+    Ok(by_part)
+}
+
+/// Builds the expected partition-routed raw records for the 3 valid runs
+/// (`(0, 2)`, `(2, 3)`, `(3, 2)`) plus the 1 masked NULL row (for 6w/7w).
+fn expected_direct_span_raw_records(
+    fps: &[[u64; 2]],
+    part_id: u32,
+    rw: usize,
+    route_words: usize,
+    pbits: u32,
+) -> BTreeMap<u32, Vec<Vec<u64>>> {
+    use crate::engine::MINCODE_NONE;
+    use crate::engine::key::CodeRepresentative;
+    use crate::storage::dictionary::key::KeyHash;
+
+    let mut want = BTreeMap::<u32, Vec<Vec<u64>>>::new();
+    for (code, rows) in [(0_u32, 2_u64), (2, 3), (3, 2)] {
+        let fp = fps[code as usize];
+        let rep = CodeRepresentative::new(part_id, code).word();
+        let rec = match rw {
+            4 => vec![fp[0], fp[1], rows, rep],
+            6 => vec![fp[0], fp[1], 0, rows, rep, 0b11],
+            7 => vec![fp[0], fp[1], 0, rows, rep, rows, 0b111],
+            _ => unreachable!("unexpected rw {rw}"),
+        };
+        let p = KeyHash::of(&rec[..route_words]).partition(pbits);
+        want.entry(p).or_default().push(rec);
+    }
+    if rw == 6 || rw == 7 {
+        let null_rec = if rw == 6 {
+            vec![0, 0, 1, 1, MINCODE_NONE, 0b01 | (1 << 8)]
+        } else {
+            vec![0, 0, 1, 1, MINCODE_NONE, 0, 0b101 | (1 << 8)]
+        };
+        let p = KeyHash::of(&null_rec[..route_words]).partition(pbits);
+        want.entry(p).or_default().push(null_rec);
+    }
+    want
+}
+
+/// Forced bypass independently exercises direct-to-slot emission over poisoned
+/// slab storage for compact 4-word (`(4,2)`), nullable 6-word (`(6,3)`), and
+/// nullable 7-word (`(7,3)`) direct spans, verifying every raw emitted record
+/// word (fingerprint, representative, validity, count, partition routing),
+/// merged counts, zero `push_fixed` calls, positive `direct_slot_bypass_calls`,
+/// and `0 B` tracked memory settlement.
+///
+/// # Errors
+///
+/// Propagates worker, claim, `FrontLight`, and `T1` failures.
+///
+/// # Panics
+///
+/// Panics if raw records, bypass counters, merged counts, or memory teardown differ.
+#[test]
+fn direct_span_emits_direct_slot_bypass_for_4w_6w_7w() -> datafusion::error::Result<()> {
+    use crate::engine::t1::{T1, T1BypassPolicy, T1Plan};
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    const POISON: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    let bypass_plan = T1Plan {
+        policy: T1BypassPolicy {
+            declared_bypass: true,
+            ..T1BypassPolicy::default()
+        },
+        ..T1Plan::default()
+    };
+    let dict = VarBinViewArray::from_iter_str(["a", "b", "c", "a"]).into_array();
+    let codes = PrimitiveArray::from_iter([0_u32, 0, 1, 2, 2, 2, 3, 3]).into_array();
+    let mask = Validity::Array(
+        BoolArray::from_iter([true, true, false, true, true, true, true, true]).into_array(),
+    );
+    let layouts = [
+        (vec![DictGroupAggKind::CountStar], true, 4_usize, 2_usize),
+        (vec![DictGroupAggKind::CountStar], false, 6, 3),
+        (
+            vec![DictGroupAggKind::CountStar, DictGroupAggKind::CountSameCol],
+            false,
+            7,
+            3,
+        ),
+    ];
+    for (aggs, compact, want_rw, want_kw) in layouts {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let (spec, lay, shared) = make_fl_worker_test_shared(aggs, compact, &pool);
+        assert_eq!((lay.desc.words, lay.desc.key_words), (want_rw, want_kw));
+        let (mut t1_buf, mut fl_buf) = (vec![POISON; 4_096], vec![0_u64; 1_024]);
+        let t1 = T1::try_open(&mut t1_buf, &lay.desc, bypass_plan)?;
+        assert!(t1.is_bypass());
+        let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
+        let id = w
+            .ensure_cached_dict_binding(&dict, true)?
+            .ok_or_else(|| DataFusionError::Internal("binding".to_owned()))?;
+        let (prep, _res) = w
+            .prepare_dict_code_lane(codes.clone(), std::slice::from_ref(&mask))?
+            .ok_or_else(|| DataFusionError::Internal("code lane".to_owned()))?;
+        let fps = w.dict_cache[&id]
+            .binding
+            .valid_fingerprints()
+            .ok_or_else(|| DataFusionError::Internal("fps".to_owned()))?
+            .to_vec();
+        let part_id = w.register_or_get_tuple_part(&[id])?;
+        assert!(w.stream_direct_runs(
+            part_id,
+            super::DirectCodeRuns::new(&fps, 4),
+            None,
+            &prep,
+            0,
+        )?);
+        assert_eq!(w.direct_writes, (0, 3, 0), "rw={want_rw}");
+        assert_eq!(w.t1.direct_slot_bypass_calls(), 3, "rw={want_rw}");
+        assert_eq!(w.t1.fixed_push_calls(), 0, "rw={want_rw}");
+        let (mut st, mut t1, parts, null_rows) = (w.store, w.t1, w.local_parts, w.null_rows);
+        w.front.finish(&mut t1, &mut st)?;
+        t1.flush_and_drain(&mut st)?;
+        let t1_geo = t1.geometry();
+        let raw = collect_raw_store_records(&st, t1_geo.parts, want_rw, POISON)?;
+        let want_raw = expected_direct_span_raw_records(
+            &fps,
+            part_id,
+            want_rw,
+            lay.desc.route_words.min(lay.desc.key_words),
+            u32::from(t1_geo.pbits),
+        );
+        assert_eq!(raw, want_raw, "raw word-for-word partition parity rw={want_rw}");
+        let state = t1.suspend();
+        drop((w.lane, w.dict_cache, w.part_charge, shared));
+        let got = merge_fl_worker_store_to_map(
+            (st, state, std::mem::take(&mut t1_buf)),
+            parts,
+            lay,
+            spec,
+            &pool,
+        );
+        let mut want = BTreeMap::from([
+            (Some("a".to_owned()), (4, 4)),
+            (Some("c".to_owned()), (3, 3)),
+        ]);
+        if compact {
+            assert_eq!(null_rows, 1);
+        } else if want_rw == 6 {
+            want.insert(None, (1, 1));
+        } else {
+            want.insert(None, (1, 0));
+        }
+        assert_eq!(got, want, "rw={want_rw}");
+        assert_eq!(pool.reserved(), 0, "rw={want_rw} leaked memory");
+    }
+    Ok(())
+}
+
+/// Compact 4-word Arrow fallback under forced bypass over poisoned slab storage
+/// emits through `CompactCountWriter` -> `T1Writer::emit_fixed`, writes exact
+/// raw words and partitions (fingerprint, count, representative, routing),
+/// preserves null accounting and merged counts, and settles tracked memory to `0 B`.
+///
+/// # Errors
+///
+/// Propagates worker, fallback, `FrontLight`, and `T1` failures.
+///
+/// # Panics
+///
+/// Panics if raw records, direct-slot counters, merged counts, or memory teardown differ.
+#[test]
+fn direct_span_compact_arrow_fallback_emits_direct_slot_bypass() -> datafusion::error::Result<()> {
+    use crate::engine::key::CodeRepresentative;
+    use crate::engine::t1::{T1, T1BypassPolicy, T1Plan};
+    use crate::storage::dictionary::key::{KeyHash, fp128_bytes};
+    use arrow::array::StringArray;
+
+    const POISON: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    let bypass_plan = T1Plan {
+        policy: T1BypassPolicy {
+            declared_bypass: true,
+            ..T1BypassPolicy::default()
+        },
+        ..T1Plan::default()
+    };
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (spec, lay, shared) =
+        make_fl_worker_test_shared(vec![DictGroupAggKind::CountStar], true, &pool);
+    let (mut t1_buf, mut fl_buf) = (vec![POISON; 4_096], vec![0_u64; 1_024]);
+    let t1 = T1::try_open(&mut t1_buf, &lay.desc, bypass_plan)?;
+    let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
+    let arr: arrow::array::ArrayRef = Arc::new(StringArray::from(vec![
+        Some("x"),
+        None,
+        Some("y"),
+        Some("x"),
+    ]));
+    w.push_arrow_fallback(&[arr], None)?;
+    assert_eq!(w.t1.direct_slot_bypass_calls(), 3);
+    assert_eq!(w.t1.fixed_push_calls(), 0);
+    assert_eq!(w.null_rows, 1);
+    let (mut st, mut t1, parts) = (w.store, w.t1, w.local_parts);
+    w.front.finish(&mut t1, &mut st)?;
+    t1.flush_and_drain(&mut st)?;
+    let t1_geo = t1.geometry();
+    let raw = collect_raw_store_records(&st, t1_geo.parts, 4, POISON)?;
+    let mut want_raw = BTreeMap::<u32, Vec<Vec<u64>>>::new();
+    let route_words = lay.desc.route_words.min(lay.desc.key_words);
+    let pbits = u32::from(t1_geo.pbits);
+    for (row, val) in [(0_u32, b"x" as &[u8]), (2, b"y"), (3, b"x")] {
+        let fp = fp128_bytes(val);
+        let rep = CodeRepresentative::new(0, row).word();
+        let rec = vec![fp[0], fp[1], 1, rep];
+        let p = KeyHash::of(&rec[..route_words]).partition(pbits);
+        want_raw.entry(p).or_default().push(rec);
+    }
+    assert_eq!(raw, want_raw, "arrow fallback raw word-for-word parity");
+    let state = t1.suspend();
+    drop((w.lane, w.dict_cache, w.part_charge, shared));
+    let got = merge_fl_worker_store_to_map(
+        (st, state, std::mem::take(&mut t1_buf)),
+        parts,
+        lay,
+        spec,
+        &pool,
+    );
+    assert_eq!(
+        got,
+        BTreeMap::from([
+            (Some("x".to_owned()), (2, 2)),
+            (Some("y".to_owned()), (1, 1)),
+        ])
+    );
+    assert_eq!(pool.reserved(), 0, "arrow fallback leaked memory");
     Ok(())
 }

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! `wyrd.bloom.v2` (and backwards-compatible `wyrd.bloom.v1`): split-block Bloom filters over one
-//! column.
+//! `wyrd.bloom.v2`: split-block Bloom filters over one column.
 //!
-//! [`WyrdBloom`] (`wyrd.bloom.v2`) is the default layout written by [`writer::WyrdBloomStrategy`].
+//! [`WyrdBloom`] is the layout written by [`writer::WyrdBloomStrategy`].
 //! It wraps the column's ordinary data layout as its only child and stores **at most one packed
 //! segment** per column containing:
 //! - a 16-byte header (`magic = "WBL2"`, `algorithm`, `summary_len`, `block_count`),
@@ -18,16 +17,16 @@
 //! segment/cache lookup even for multi-gigabyte compacted files, and non-matching files are
 //! rejected by the file-level summary filter without touching any sub-block.
 //!
-//! [`WyrdBloomV1`] (`wyrd.bloom.v1`) remains registered so previously written per-zone Bloom files
-//! continue to decode and prune identically.
-//!
 //! A directory that does not decode or does not validate leaves the column without Bloom filters,
 //! as Parquet skips a Bloom header it cannot read: the file still opens and every predicate is
 //! evaluated by the data child.
 
+pub mod auto;
 mod plan;
 mod reader;
 pub mod writer;
+
+pub use auto::{AutoBloomData, WyrdAutoBloom, WyrdAutoBloomLayout};
 
 use std::sync::Arc;
 
@@ -58,22 +57,19 @@ use vortex::scan::plan::PlanRef;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
-use crate::vortex::bloom::reader::BloomV1Reader;
 use crate::vortex::bloom::reader::BloomV2Reader;
-
-/// The most rows one `wyrd.bloom.v1` Bloom zone covers.
-pub const MAX_ZONE_ROWS: usize = 8192;
 
 /// The most rows one `wyrd.bloom.v2` coarse Bloom sub-block covers (256K rows).
 pub const BLOOM_V2_BLOCK_ROWS: usize = 262_144;
 
 /// Initial size in bytes of the `wyrd.bloom.v2` file-level summary filter before folding to the
-/// target false-positive probability at EOF (2 MiB).
-pub(crate) const BLOOM_V2_SUMMARY_INITIAL_BYTES: usize = 2 * 1024 * 1024;
+/// target false-positive probability at EOF (4 MiB).
+pub(crate) const BLOOM_V2_SUMMARY_INITIAL_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum packed segment size in bytes for one `wyrd.bloom.v2` column (4 MiB, matching
-/// `RangeCache::MAX_CACHED_RANGE_BYTES` so every Bloom segment stays cacheable).
-pub(crate) const BLOOM_V2_MAX_PACKED_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum packed segment size in bytes for one `wyrd.bloom.v2` column (32 MiB, matching
+/// `RangeCache::MAX_CACHED_RANGE_BYTES` so every Bloom segment stays cacheable while retaining
+/// per-block bitsets on 1.75 GiB Vortex parts).
+pub(crate) const BLOOM_V2_MAX_PACKED_BYTES: usize = crate::storage::MAX_CACHED_RANGE_BYTES;
 
 /// Magic header prefix of a `wyrd.bloom.v2` packed segment.
 pub(crate) const PACKED_MAGIC: [u8; 4] = *b"WBL2";
@@ -85,13 +81,27 @@ pub(crate) const PACKED_HEADER_BYTES: usize = 16;
 /// The only Bloom algorithm version: Parquet's split-block filter with XXH64, seed zero.
 pub const ALGORITHM_V1: u32 = 1;
 
-/// The physical type families a `wyrd.bloom.v1` / `wyrd.bloom.v2` filter indexes.
+/// The physical type families a Bloom filter (`wyrd.bloom.v2` or `wyrd.auto_bloom.v1`) indexes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BloomType {
-    /// Non-nullable or nullable `i32`.
+    /// Non-nullable or nullable `i8`.
+    Int8,
+    /// Non-nullable or nullable `i16`.
+    Int16,
+    /// Non-nullable or nullable `i32` (or equality-preserving `i32`-backed temporal extension).
     Int32,
-    /// Non-nullable or nullable `i64`.
+    /// Non-nullable or nullable `i64` (or equality-preserving `i64`-backed temporal extension).
     Int64,
+    /// Non-nullable or nullable `u8`.
+    UInt8,
+    /// Non-nullable or nullable `u16`.
+    UInt16,
+    /// Non-nullable or nullable `u32`.
+    UInt32,
+    /// Non-nullable or nullable `u64`.
+    UInt64,
+    /// Non-nullable or nullable `bool`.
+    Bool,
     /// UTF-8 strings.
     Utf8,
     /// Variable-length binary.
@@ -101,12 +111,25 @@ pub enum BloomType {
     FixedSizeBinary(u32),
 }
 
+/// Returns whether a Vortex extension dtype has equality-preserving integer
+/// storage semantics suitable for Bloom equality pruning.
+fn is_equality_safe_temporal_ext(ext_id: &str) -> bool {
+    matches!(ext_id, "vortex.date" | "vortex.time" | "vortex.timestamp")
+}
+
 impl BloomType {
     /// The family of `dtype`, or `None` if Bloom filters do not index it.
     pub fn for_dtype(dtype: &DType) -> Option<Self> {
         match dtype {
+            DType::Bool(_) => Some(Self::Bool),
+            DType::Primitive(PType::I8, _) => Some(Self::Int8),
+            DType::Primitive(PType::I16, _) => Some(Self::Int16),
             DType::Primitive(PType::I32, _) => Some(Self::Int32),
             DType::Primitive(PType::I64, _) => Some(Self::Int64),
+            DType::Primitive(PType::U8, _) => Some(Self::UInt8),
+            DType::Primitive(PType::U16, _) => Some(Self::UInt16),
+            DType::Primitive(PType::U32, _) => Some(Self::UInt32),
+            DType::Primitive(PType::U64, _) => Some(Self::UInt64),
             DType::Utf8(_) => Some(Self::Utf8),
             DType::Binary(_) => Some(Self::Binary),
             DType::FixedSizeList(element, width, _)
@@ -114,30 +137,53 @@ impl BloomType {
             {
                 Some(Self::FixedSizeBinary(*width))
             }
-            DType::Extension(ext) => Self::for_dtype(ext.storage_dtype())
-                .filter(|kind| matches!(kind, Self::FixedSizeBinary(_))),
+            DType::Extension(ext) => {
+                if is_equality_safe_temporal_ext(ext.id().as_ref()) {
+                    Self::for_dtype(ext.storage_dtype())
+                        .filter(|kind| matches!(kind, Self::Int32 | Self::Int64))
+                } else if ext.id().as_ref() == "vortex.uuid" {
+                    Self::for_dtype(ext.storage_dtype())
+                        .filter(|kind| matches!(kind, Self::FixedSizeBinary(16)))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
 
     /// The `(code, fixed width)` this family is serialized as.
-    fn to_code(self) -> (i32, u32) {
+    pub(super) fn to_code(self) -> (i32, u32) {
         match self {
             Self::Int32 => (1, 0),
             Self::Int64 => (2, 0),
             Self::Utf8 => (3, 0),
             Self::Binary => (4, 0),
             Self::FixedSizeBinary(width) => (5, width),
+            Self::Int8 => (6, 0),
+            Self::Int16 => (7, 0),
+            Self::UInt8 => (8, 0),
+            Self::UInt16 => (9, 0),
+            Self::UInt32 => (10, 0),
+            Self::UInt64 => (11, 0),
+            Self::Bool => (12, 0),
         }
     }
 
-    fn from_code(code: i32, width: u32) -> VortexResult<Self> {
+    pub(super) fn from_code(code: i32, width: u32) -> VortexResult<Self> {
         Ok(match (code, width) {
             (1, 0) => Self::Int32,
             (2, 0) => Self::Int64,
             (3, 0) => Self::Utf8,
             (4, 0) => Self::Binary,
             (5, width) => Self::FixedSizeBinary(width),
+            (6, 0) => Self::Int8,
+            (7, 0) => Self::Int16,
+            (8, 0) => Self::UInt8,
+            (9, 0) => Self::UInt16,
+            (10, 0) => Self::UInt32,
+            (11, 0) => Self::UInt64,
+            (12, 0) => Self::Bool,
             _ => vortex_bail!("Unknown Bloom physical type {code} with width {width}"),
         })
     }
@@ -148,36 +194,59 @@ impl BloomType {
         if literal.is_null() || !literal.dtype().eq_ignore_nullability(column) {
             return None;
         }
+        let storage_scalar = match literal.dtype() {
+            DType::Extension(_) => literal.as_extension().to_storage_scalar(),
+            _ => literal.clone(),
+        };
         match self {
-            Self::Int32 => literal
+            Self::Bool => storage_scalar.as_bool().value().map(BloomValue::Bool),
+            Self::Int8 => storage_scalar
+                .as_primitive()
+                .typed_value::<i8>()
+                .map(BloomValue::Int8),
+            Self::Int16 => storage_scalar
+                .as_primitive()
+                .typed_value::<i16>()
+                .map(BloomValue::Int16),
+            Self::Int32 => storage_scalar
                 .as_primitive()
                 .typed_value::<i32>()
                 .map(BloomValue::Int32),
-            Self::Int64 => literal
+            Self::Int64 => storage_scalar
                 .as_primitive()
                 .typed_value::<i64>()
                 .map(BloomValue::Int64),
-            Self::Utf8 => literal
+            Self::UInt8 => storage_scalar
+                .as_primitive()
+                .typed_value::<u8>()
+                .map(BloomValue::UInt8),
+            Self::UInt16 => storage_scalar
+                .as_primitive()
+                .typed_value::<u16>()
+                .map(BloomValue::UInt16),
+            Self::UInt32 => storage_scalar
+                .as_primitive()
+                .typed_value::<u32>()
+                .map(BloomValue::UInt32),
+            Self::UInt64 => storage_scalar
+                .as_primitive()
+                .typed_value::<u64>()
+                .map(BloomValue::UInt64),
+            Self::Utf8 => storage_scalar
                 .as_utf8()
                 .value()
                 .map(|value| BloomValue::Owned(value.as_bytes().to_vec())),
-            Self::Binary => literal
+            Self::Binary => storage_scalar
                 .as_binary()
                 .value()
                 .map(|value| BloomValue::Owned(value.to_vec())),
-            Self::FixedSizeBinary(_) => {
-                let storage = match literal.dtype() {
-                    DType::Extension(_) => literal.as_extension().to_storage_scalar(),
-                    _ => literal.clone(),
-                };
-                storage
-                    .as_list()
-                    .elements()?
-                    .iter()
-                    .map(|byte| byte.as_primitive().typed_value::<u8>())
-                    .collect::<Option<Vec<u8>>>()
-                    .map(BloomValue::Owned)
-            }
+            Self::FixedSizeBinary(_) => storage_scalar
+                .as_list()
+                .elements()?
+                .iter()
+                .map(|byte| byte.as_primitive().typed_value::<u8>())
+                .collect::<Option<Vec<u8>>>()
+                .map(BloomValue::Owned),
         }
     }
 }
@@ -188,10 +257,24 @@ impl BloomType {
 /// value inserted by the writer is always found by a lookup for the same value.
 #[derive(Clone, Debug)]
 pub enum BloomValue<'a> {
+    /// A `bool`, hashed as `[0u8]` or `[1u8]`.
+    Bool(bool),
+    /// An `i8`, hashed as little-endian two's-complement byte.
+    Int8(i8),
+    /// An `i16`, hashed as little-endian two's-complement bytes.
+    Int16(i16),
     /// An `i32`, hashed as little-endian two's-complement bytes.
     Int32(i32),
     /// An `i64`, hashed as little-endian two's-complement bytes.
     Int64(i64),
+    /// A `u8`, hashed as 1 byte.
+    UInt8(u8),
+    /// A `u16`, hashed as little-endian bytes.
+    UInt16(u16),
+    /// A `u32`, hashed as little-endian bytes.
+    UInt32(u32),
+    /// A `u64`, hashed as little-endian bytes.
+    UInt64(u64),
     /// UTF-8 or binary value bytes, hashed exactly.
     Bytes(&'a [u8]),
     /// Owned UTF-8 or binary value bytes, hashed exactly.
@@ -202,8 +285,15 @@ impl BloomValue<'_> {
     /// Call `f` with the bytes this value is hashed as.
     pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         match self {
+            Self::Bool(value) => f(&[u8::from(*value)]),
+            Self::Int8(value) => f(&value.to_le_bytes()),
+            Self::Int16(value) => f(&value.to_le_bytes()),
             Self::Int32(value) => f(&value.to_le_bytes()),
             Self::Int64(value) => f(&value.to_le_bytes()),
+            Self::UInt8(value) => f(&value.to_le_bytes()),
+            Self::UInt16(value) => f(&value.to_le_bytes()),
+            Self::UInt32(value) => f(&value.to_le_bytes()),
+            Self::UInt64(value) => f(&value.to_le_bytes()),
             Self::Bytes(bytes) => f(bytes),
             Self::Owned(bytes) => f(bytes),
         }
@@ -250,7 +340,7 @@ pub fn filter_bytes(values: u64, fpp: f64) -> VortexResult<usize> {
 }
 
 /// Returns whether `len` is a valid Parquet split-block Bloom filter bitset length.
-fn is_valid_bitset_length(len: usize) -> bool {
+pub(super) fn is_valid_bitset_length(len: usize) -> bool {
     (BITSET_MIN_LENGTH..=BITSET_MAX_LENGTH).contains(&len) && len.is_power_of_two()
 }
 
@@ -677,323 +767,6 @@ impl BloomV2LayoutMetadata {
             packed_segment_length,
             segment,
             blocks: blocks.into(),
-        })
-    }
-}
-
-// ============================================================================
-// wyrd.bloom.v1 — Backwards-compatible per-zone Bloom layout (read support)
-// ============================================================================
-
-/// One `wyrd.bloom.v1` Bloom zone: a run of rows and its filter.
-#[derive(Clone, Debug)]
-pub struct BloomZone {
-    /// The first row of the zone.
-    pub start: u64,
-    /// The number of rows in the zone.
-    pub count: u64,
-    /// The number of non-null values in the zone.
-    pub values: u64,
-    /// The filter bitset length in bytes, zero exactly when the zone has no values.
-    pub bitset_length: usize,
-    /// The filter segment, present exactly when the zone has values.
-    pub segment: Option<SegmentId>,
-}
-
-/// The validated directory of a `wyrd.bloom.v1` layout.
-#[derive(Clone, Debug)]
-pub struct BloomV1Data {
-    field_id: i32,
-    kind: BloomType,
-    fpp: f64,
-    zones: Arc<[BloomZone]>,
-}
-
-impl BloomV1Data {
-    /// The column's field ID.
-    #[must_use]
-    pub fn field_id(&self) -> i32 {
-        self.field_id
-    }
-
-    /// The column's physical type family.
-    #[must_use]
-    pub fn kind(&self) -> BloomType {
-        self.kind
-    }
-
-    /// The false-positive probability every filter was sized for.
-    #[must_use]
-    pub fn fpp(&self) -> f64 {
-        self.fpp
-    }
-
-    /// The zones, in row order.
-    #[must_use]
-    pub fn zones(&self) -> &[BloomZone] {
-        &self.zones
-    }
-}
-
-/// The backwards-compatible `wyrd.bloom.v1` layout vtable.
-#[derive(Clone, Debug)]
-pub struct WyrdBloomV1;
-
-/// A column with legacy per-zone `wyrd.bloom.v1` Bloom filters over its data child.
-pub type WyrdBloomV1Layout = Layout<WyrdBloomV1>;
-
-impl VTable for WyrdBloomV1 {
-    /// The validated directory, or `None` when the column has no readable Bloom filters.
-    type LayoutData = Option<BloomV1Data>;
-    type Metadata = BloomMetadata;
-
-    fn id(&self) -> LayoutId {
-        static ID: CachedId = CachedId::new("wyrd.bloom.v1");
-        *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        let Some(layout) = Option::as_ref(layout) else {
-            return BloomMetadata(BloomLayoutMetadata::default());
-        };
-        let (physical_type, fixed_width) = layout.kind.to_code();
-        let mut segment = 0;
-        let zones = layout
-            .zones
-            .iter()
-            .map(|zone| BloomZoneMetadata {
-                row_start: zone.start,
-                row_count: zone.count,
-                value_count: zone.values,
-                bitset_length: zone.bitset_length as u64,
-                segment: zone.segment.map(|_| {
-                    segment += 1;
-                    segment - 1
-                }),
-            })
-            .collect();
-        BloomMetadata(BloomLayoutMetadata {
-            field_id: layout.field_id,
-            physical_type,
-            fixed_width,
-            fpp: layout.fpp,
-            algorithm: ALGORITHM_V1,
-            zones,
-        })
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &VortexResult<BloomLayoutMetadata>,
-    ) -> VortexResult<Self::LayoutData> {
-        let directory = match metadata {
-            Ok(metadata) => metadata.validate(args.dtype, args.row_count, &args.segment_ids),
-            Err(error) => Err(vortex_err!("Bloom directory does not decode: {error}")),
-        };
-        let data = match directory {
-            Ok(directory) => Some(directory),
-            Err(error) => {
-                tracing::debug!(%error, "reading a column with a malformed Bloom directory as unindexed");
-                None
-            }
-        };
-        vortex_ensure_eq!(
-            args.children.nchildren(),
-            1,
-            "Bloom layout must have exactly one data child"
-        );
-        let child = args.children.child(0, args.dtype)?;
-        vortex_ensure_eq!(
-            child.row_count(),
-            args.row_count,
-            "Bloom data child row count does not match parent"
-        );
-        Ok(data)
-    }
-
-    fn child_dtype(layout: &Layout<Self>, _slot: usize) -> VortexResult<DType> {
-        Ok(layout.dtype().clone())
-    }
-
-    fn child_type(_layout: &Layout<Self>, _slot: usize) -> LayoutChildType {
-        LayoutChildType::Transparent("data".into())
-    }
-
-    fn new_reader(
-        layout: &Layout<Self>,
-        name: Arc<str>,
-        segment_source: Arc<dyn SegmentSource>,
-        session: &VortexSession,
-        ctx: &LayoutReaderContext,
-    ) -> VortexResult<LayoutReaderRef> {
-        Ok(Arc::new(BloomV1Reader::try_new(
-            layout.clone(),
-            name,
-            segment_source,
-            session,
-            ctx,
-        )?))
-    }
-
-    fn new_plan(layout: &Layout<Self>) -> VortexResult<PlanRef> {
-        let data = layout
-            .slot(0)?
-            .ok_or_else(|| vortex_err!("Bloom v1 layout has no data child"))?;
-        data.new_plan()
-    }
-}
-
-/// The serialized directory of the `wyrd.bloom.v1` layout.
-///
-/// Decoding never fails the layout: bytes that are not a directory reach
-/// [`WyrdBloomV1::deserialize`] as an error, which reads the column as having no Bloom filters.
-#[derive(Debug)]
-pub struct BloomMetadata(pub BloomLayoutMetadata);
-
-impl SerializeMetadata for BloomMetadata {
-    fn serialize(self) -> Vec<u8> {
-        self.0.encode_to_vec()
-    }
-}
-
-impl DeserializeMetadata for BloomMetadata {
-    type Output = VortexResult<BloomLayoutMetadata>;
-
-    fn deserialize(metadata: &[u8]) -> VortexResult<Self::Output> {
-        Ok(BloomLayoutMetadata::decode(metadata).map_err(Into::into))
-    }
-}
-
-/// Serialized directory of the `wyrd.bloom.v1` layout.
-#[derive(Clone, prost::Message)]
-pub struct BloomLayoutMetadata {
-    /// The column's field ID.
-    #[prost(int32, tag = "1")]
-    field_id: i32,
-    /// The physical type family code.
-    #[prost(int32, tag = "2")]
-    physical_type: i32,
-    /// The value width of a fixed-width binary family, otherwise zero.
-    #[prost(uint32, tag = "3")]
-    fixed_width: u32,
-    /// The false-positive probability every filter was sized for.
-    #[prost(double, tag = "4")]
-    fpp: f64,
-    /// The Bloom algorithm version.
-    #[prost(uint32, tag = "5")]
-    algorithm: u32,
-    /// The zones, in row order.
-    #[prost(message, repeated, tag = "6")]
-    zones: Vec<BloomZoneMetadata>,
-}
-
-/// Serialized directory entry for one `wyrd.bloom.v1` Bloom zone.
-#[derive(Clone, prost::Message)]
-pub struct BloomZoneMetadata {
-    #[prost(uint64, tag = "1")]
-    row_start: u64,
-    #[prost(uint64, tag = "2")]
-    row_count: u64,
-    #[prost(uint64, tag = "3")]
-    value_count: u64,
-    #[prost(uint64, tag = "4")]
-    bitset_length: u64,
-    /// The index of the zone's filter among the layout's segments.
-    #[prost(uint32, optional, tag = "5")]
-    segment: Option<u32>,
-}
-
-impl BloomLayoutMetadata {
-    /// Validate the `wyrd.bloom.v1` directory against the column `dtype`, its `row_count` and
-    /// the layout's `segments`, before any filter is read.
-    fn validate(
-        &self,
-        dtype: &DType,
-        row_count: u64,
-        segments: &[SegmentId],
-    ) -> VortexResult<BloomV1Data> {
-        let kind = BloomType::from_code(self.physical_type, self.fixed_width)?;
-        vortex_ensure!(
-            BloomType::for_dtype(dtype) == Some(kind),
-            "Bloom physical type {kind:?} does not index column type {dtype}"
-        );
-        vortex_ensure_eq!(
-            self.algorithm,
-            ALGORITHM_V1,
-            "Unsupported Bloom algorithm version"
-        );
-        filter_bytes(0, self.fpp)?;
-
-        let mut zones = Vec::with_capacity(self.zones.len());
-        let mut next_row = 0u64;
-        let mut next_segment = 0u32;
-        for (idx, zone) in self.zones.iter().enumerate() {
-            vortex_ensure!(
-                zone.row_start == next_row,
-                "Bloom zone {idx} starts at row {} instead of {next_row}",
-                zone.row_start
-            );
-            vortex_ensure!(
-                zone.row_count > 0 && zone.row_count <= MAX_ZONE_ROWS as u64,
-                "Bloom zone {idx} has {} rows, outside 1..={MAX_ZONE_ROWS}",
-                zone.row_count
-            );
-            vortex_ensure!(
-                zone.value_count <= zone.row_count,
-                "Bloom zone {idx} has more values than rows"
-            );
-            let segment = if zone.value_count == 0 {
-                vortex_ensure!(
-                    zone.bitset_length == 0 && zone.segment.is_none(),
-                    "Bloom zone {idx} has no values but has a filter"
-                );
-                None
-            } else {
-                let expected = filter_bytes(zone.value_count, self.fpp)?;
-                vortex_ensure!(
-                    zone.bitset_length == expected as u64,
-                    "Bloom zone {idx} filter is {} bytes, expected {expected}",
-                    zone.bitset_length
-                );
-                vortex_ensure!(
-                    zone.segment == Some(next_segment),
-                    "Bloom zone {idx} filter segment {:?} is not segment {next_segment}",
-                    zone.segment
-                );
-                let segment = segments
-                    .get(next_segment as usize)
-                    .copied()
-                    .ok_or_else(|| vortex_err!("Bloom zone {idx} filter segment is missing"))?;
-                next_segment += 1;
-                Some(segment)
-            };
-            zones.push(BloomZone {
-                start: zone.row_start,
-                count: zone.row_count,
-                values: zone.value_count,
-                bitset_length: usize::try_from(zone.bitset_length)?,
-                segment,
-            });
-            next_row = next_row
-                .checked_add(zone.row_count)
-                .ok_or_else(|| vortex_err!("Bloom zone rows overflow"))?;
-        }
-        vortex_ensure_eq!(
-            next_row,
-            row_count,
-            "Bloom zones do not cover the column rows"
-        );
-        vortex_ensure_eq!(
-            next_segment as usize,
-            segments.len(),
-            "Bloom layout has segments no zone uses"
-        );
-        Ok(BloomV1Data {
-            field_id: self.field_id,
-            kind,
-            fpp: self.fpp,
-            zones: zones.into(),
         })
     }
 }

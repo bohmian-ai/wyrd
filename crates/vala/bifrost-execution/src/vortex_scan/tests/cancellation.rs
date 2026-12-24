@@ -10,12 +10,7 @@ fn r3_assert_flat_dict_zero_copy(file_cache: &ImmutableFileCache, path: &Path, n
     use vortex::array::dtype::{DType, Nullability};
 
     let cached_entry = file_cache
-        .get_flat_dict(&FlatDictKey {
-            tenant_id: *FIXTURE_TENANT,
-            object: ObjectIdentity::from_path(path.as_ref(), None),
-            col_id: 501,
-            dict_slice_id: 0,
-        })
+        .get_flat_dict(&FlatDictKey::logical(*FIXTURE_TENANT, ObjectIdentity::from_path(path.as_ref(), None), 501, 0))
         .expect("col 501 slice 0 FlatDict must be resident");
     let expected_bytes_ptr = cached_entry.value().bytes.as_ptr();
     let expected_offsets_ptr = cached_entry.value().offsets.as_ptr();
@@ -43,7 +38,7 @@ fn r3_assert_flat_dict_zero_copy(file_cache: &ImmutableFileCache, path: &Path, n
     );
 }
 
-/// Asserts warm-read hot-path counters (`0` builds, `0` legacy fallbacks, `0`
+/// Asserts warm-read hot-path counters (`0` builds, `0` fallbacks, `0`
 /// prefix scans, `> 0` hits, and `0` cache byte delta) for one `nullable` case.
 ///
 /// # Panics
@@ -62,9 +57,9 @@ fn r3_assert_warm_read_invariants(
         "nullable={nullable}: warm read must execute 0 FlatDict builds"
     );
     assert_eq!(
-        after_warm.legacy_dict_fallbacks - after_cold.legacy_dict_fallbacks,
+        after_warm.dict_fallbacks - after_cold.dict_fallbacks,
         0,
-        "nullable={nullable}: warm read must execute 0 legacy fallbacks"
+        "nullable={nullable}: warm read must execute 0 fallbacks"
     );
     assert_eq!(
         after_warm.prefix_scans - after_cold.prefix_scans,
@@ -114,7 +109,7 @@ async fn r3_verify_warm_read_case(nullable: bool) {
                WHERE cat_b = 'beta-dept-03-long-prefix-for-front-code' GROUP BY cat_a"
         .to_owned();
 
-    // Cold read: builds FlatDicts with prefix scans, zero legacy fallbacks.
+    // Cold read: builds FlatDicts with prefix scans, zero fallbacks.
     warehouse.storage().clear_data_cache_for_test();
     opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
     let before_cold = file_cache.dict_hot_path_stats();
@@ -138,7 +133,7 @@ async fn r3_verify_warm_read_case(nullable: bool) {
         "nullable={nullable}: cold query must run 1 prefix scan per cold front-coded dict"
     );
     assert_eq!(
-        after_cold.legacy_dict_fallbacks - before_cold.legacy_dict_fallbacks,
+        after_cold.dict_fallbacks - before_cold.dict_fallbacks,
         0,
         "nullable={nullable}: all-valid front-coded dicts must not fall back"
     );
@@ -228,7 +223,7 @@ async fn r3_verify_layer1_refusal_case() {
         "Layer-1 refusal must preserve SegmentIdentity into flat_dicts ({dict_after_q1:?})"
     );
     assert_eq!(
-        dict_after_q1.legacy_dict_fallbacks - dict_before.legacy_dict_fallbacks,
+        dict_after_q1.dict_fallbacks - dict_before.dict_fallbacks,
         0,
         "Layer-1 refusal must not silently bypass FlatDict caching"
     );
@@ -252,8 +247,8 @@ async fn r3_verify_layer1_refusal_case() {
     );
     assert_eq!(dict_after_q2.prefix_scans, dict_after_q1.prefix_scans);
     assert_eq!(
-        dict_after_q2.legacy_dict_fallbacks,
-        dict_after_q1.legacy_dict_fallbacks
+        dict_after_q2.dict_fallbacks,
+        dict_after_q1.dict_fallbacks
     );
     assert!(dict_after_q2.flat_dict_hits > dict_after_q1.flat_dict_hits);
     assert_eq!(flat_bytes_after_q2, flat_bytes_after_q1);
@@ -263,13 +258,13 @@ async fn r3_verify_layer1_refusal_case() {
 /// for `FrontCodedDictCache` + `ImmutableFileCache`:
 /// - Parameterized over (a) non-nullable `Utf8` and (b) nullable `Utf8`
 ///   all-valid: warm reads assert `flat_dict_builds == 0`,
-///   `legacy_dict_fallbacks == 0`, `prefix_scans == 0`, `flat_dict_hits > 0`,
+///   `dict_fallbacks == 0`, `prefix_scans == 0`, `flat_dict_hits > 0`,
 ///   and warm `flat_dicts` byte delta `== 0`, plus zero-copy `as_ptr()`
 ///   identity on Vortex `VarBinArray` payload bytes and `Buffer<u32>` offsets.
 /// - Case (e): Layer-1 unwrapped-segment cache refusal (`cap = 0`) with a
 ///   bound query `MemoryPool` preserves `SegmentIdentity` via
 ///   `SegmentExternalOwner::tag_buffer`, so `FrontCodedDictCache` still
-///   admits into `flat_dicts` with `legacy_dict_fallbacks == 0` and hits on
+///   admits into `flat_dicts` with `dict_fallbacks == 0` and hits on
 ///   the warm repeat query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_warm_read_invariants_and_layer1_refusal_matrix() {

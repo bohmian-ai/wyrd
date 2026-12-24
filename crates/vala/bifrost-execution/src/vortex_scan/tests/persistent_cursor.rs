@@ -89,11 +89,11 @@ impl CursorFixture {
         &self,
         file: usize,
         rows: std::ops::Range<u64>,
-    ) -> Result<crate::vortex_engine::morsel::Morsel, Box<dyn std::error::Error>> {
+    ) -> Result<crate::vortex_scan::morsel::Morsel, Box<dyn std::error::Error>> {
         let mut part = self.fsc.file_groups[0].files().get(file).ok_or("file")?.clone();
         let plan = vortex_datafusion::VortexAccessPlan::default().with_row_range(rows);
         part.extensions.insert(plan);
-        Ok(crate::vortex_engine::morsel::Morsel::new(0, part, 1))
+        Ok(crate::vortex_scan::morsel::Morsel::new(0, part, 1))
     }
 
     /// The scan source as a [`VortexSource`].
@@ -121,9 +121,9 @@ impl CursorFixture {
     fn scheduler(
         &self,
         workers: usize,
-    ) -> Result<Arc<crate::vortex_engine::morsel::MorselScheduler>, Box<dyn std::error::Error>>
+    ) -> Result<Arc<crate::vortex_scan::morsel::MorselScheduler>, Box<dyn std::error::Error>>
     {
-        use crate::vortex_engine::morsel::MorselScheduler;
+        use crate::vortex_scan::morsel::MorselScheduler;
 
         let vs = self.vortex()?;
         let pool: Arc<dyn MemoryPool> =
@@ -252,7 +252,7 @@ fn checked_ids(
 /// Returns an error when the window fails or a row's values are wrong.
 async fn read_window(
     cursor: &mut worker_cursor::WorkerScanCursor<'_>,
-    morsel: crate::vortex_engine::morsel::Morsel,
+    morsel: crate::vortex_scan::morsel::Morsel,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
     let cancel = CancellationToken::new();
@@ -271,12 +271,12 @@ async fn read_window(
 ///
 /// Returns an error when a window fails or a row's values are wrong.
 async fn drain_worker(
-    sched: &Arc<crate::vortex_engine::morsel::MorselScheduler>,
+    sched: &Arc<crate::vortex_scan::morsel::MorselScheduler>,
     worker: usize,
     cursor: &mut worker_cursor::WorkerScanCursor<'_>,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
-    use crate::vortex_engine::morsel::MorselScheduler;
+    use crate::vortex_scan::morsel::MorselScheduler;
 
     let mut ids = Vec::new();
     while let Some(claim) = MorselScheduler::claim_for_worker(sched, worker) {
@@ -516,7 +516,7 @@ async fn reset_1b_fused_cursor_consumers() -> Result<(), Box<dyn std::error::Err
 /// disjoint and complete, or a window runs without a reader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reset_1b_steal_disjoint_coverage() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::vortex_engine::morsel::{Morsel, MorselScheduler};
+    use crate::vortex_scan::morsel::{Morsel, MorselScheduler};
     use vortex::scan::selection::Selection;
     use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
@@ -634,7 +634,7 @@ async fn reset_1b_boundary_rebinds() -> Result<(), Box<dyn std::error::Error>> {
 /// changes after reuse and release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reset_1b_held_output_survives_recycle() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::vortex_engine::morsel::MorselScheduler;
+    use crate::vortex_scan::morsel::MorselScheduler;
 
     let fx = CursorFixture::new("reset_1b_held", 1, false).await?;
     let sched = fx.scheduler(2)?;
@@ -817,7 +817,7 @@ async fn reset_1b_fused_cursor_operators() -> Result<(), Box<dyn std::error::Err
             "77142,77143,77143,77143,77143".to_owned(),
         ),
         (
-            "SELECT s FROM t ORDER BY s LIMIT 3",
+            "SELECT s FROM t WHERE k <> 3 ORDER BY s LIMIT 3",
             "VortexTopKScanExec",
             ["file-0-0"; 3].join(","),
         ),

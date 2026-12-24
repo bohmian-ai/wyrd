@@ -10,86 +10,31 @@ use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::block_store::BlockStore;
-use crate::engine::dense::is_dense_identity_eligible;
-use crate::engine::distinct::{
-    copy_accumulator_key_words, fold_pair_into_distinct_accumulator,
-    init_distinct_accumulator_in_place,
+use crate::engine::dense::{
+    DenseAreaMeta, DenseIdentSubRequest, DenseOutcome, is_dense_identity_eligible,
+    probe_dense_ident_sub,
 };
-use crate::engine::owner::{DENSE_SPAN_MAX, PartitionInput, dense_pays, fill_threshold};
-use crate::engine::region::{GRANT_FLOOR_BYTES, GroupKeyKind, OWNER_TABLE_CAP_DEFAULT};
+use crate::engine::owner::{
+    DENSE_SPAN_MAX, PartitionInput, SubState, dense_pays, fill_threshold, floor_pow2,
+    table_cap_for, table_groups,
+};
+use crate::engine::probe::{hash_fixed, keys_equal};
+use crate::engine::region::{
+    GRANT_FLOOR_BYTES, GroupKeyKind, OWNER_TABLE_CAP_DEFAULT, dense_area_bytes,
+};
 use crate::engine::t1::{
     BLOCK_HALVED_MIN, T1, T1_HDR_BYTES, T1PhasePlan, T1Plan, T1PushOutcome, T1State, t1_open_bytes,
     t1_request_bytes,
 };
-use crate::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag};
-use crate::engine::{
-    DistinctDesc, FoldDesc, MINCODE_NONE, RecordDesc, SlotKind, copy_words, fold_record,
-    fold_slot_between, record_null_seen, record_valid, set_record_null_seen, set_record_valid,
-};
+use crate::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag, T1CancelRegistration};
+use crate::engine::{RecordDesc, SlotKind, copy_words, fold_record};
 use crate::fused::memory::FusedReservation;
 use crate::resources::memory::TrackedReservation;
-use crate::storage::dictionary::key::{KeyHash, KeyHashStream, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
+use crate::resources::memory::pool_available_bytes;
+use crate::storage::dictionary::key::{KeyHash, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
 
 use super::merge::{OwnerFoldStats, ResplitPartBatcher};
 use super::plan::DistinctEngineLayout;
-
-/// Recursive radix subdivision state for Round-1 pair deduplication.
-#[derive(Clone, Copy)]
-struct R1SubState {
-    partition: u32,
-    depth: u8,
-    reread: u8,
-    sub: u64,
-    est: usize,
-    groups: usize,
-}
-
-impl R1SubState {
-    #[inline]
-    const fn root(partition: u32, est: usize, groups: usize) -> Self {
-        Self {
-            partition,
-            depth: 0,
-            reread: 0,
-            sub: 0,
-            est,
-            groups,
-        }
-    }
-
-    #[inline]
-    const fn should_reread(self) -> bool {
-        self.groups < self.est && self.reread == 0
-    }
-
-    #[inline]
-    const fn into_reread(self) -> Self {
-        Self {
-            reread: 1,
-            groups: self.est,
-            ..self
-        }
-    }
-
-    #[inline]
-    const fn child(self, branch: u64, observed_n: usize) -> Self {
-        let child_groups = observed_n / 8 + 1;
-        let est_div = self.est / 8 + 1;
-        let child_est = if est_div > child_groups {
-            est_div
-        } else {
-            child_groups
-        };
-        Self {
-            partition: self.partition,
-            depth: self.depth + 1,
-            reread: 0,
-            sub: (self.sub << 3) | branch,
-            est: child_est,
-            groups: child_groups,
-        }
-    }
-}
 
 /// Computes the per-owner dense workspace grant from remaining pool headroom.
 #[inline]
@@ -110,13 +55,9 @@ fn owner_dense_grant(owners: usize, pool: &Arc<dyn MemoryPool>) -> usize {
 struct DenseDomainSpec {
     lo: i64,
     span: u32,
-    slots_len: usize,
-    acc_rw: usize,
+    slot_span: u32,
     total_bytes: usize,
     owner_rows: u64,
-    has_group_flags: bool,
-    flags_word: Option<usize>,
-    null_arg_bit: Option<u32>,
 }
 
 impl DenseDomainSpec {
@@ -156,14 +97,9 @@ impl DenseDomainSpec {
             }
         }
         let slot_span = span.checked_add(u32::from(layout.has_group_flags))?;
-        let slots_len = usize::try_from(slot_span).ok()?;
-        let acc_rw = layout.fold.accumulator.words();
-        let slot_bytes = slots_len.checked_mul(4)?;
-        let total_bytes = slots_len
-            .checked_mul(acc_rw)?
-            .checked_mul(8)?
-            .checked_add(slot_bytes)?;
-        let acc_bytes = u64::try_from(acc_rw.checked_mul(8)?).ok()?;
+        let acc_bytes_usize = layout.fold.accumulator.words().checked_mul(8)?;
+        let total_bytes = dense_area_bytes(slot_span, 0, acc_bytes_usize)?;
+        let acc_bytes = u64::try_from(acc_bytes_usize).ok()?;
         let grant = u64::try_from(owner_dense_grant(owners, pool)).ok()?;
         if !dense_pays(u64::from(slot_span), acc_bytes, owner_rows, grant) {
             return None;
@@ -171,126 +107,10 @@ impl DenseDomainSpec {
         Some(Self {
             lo,
             span,
-            slots_len,
-            acc_rw,
+            slot_span,
             total_bytes,
             owner_rows,
-            has_group_flags: layout.has_group_flags,
-            flags_word: distinct.flags_word,
-            null_arg_bit: distinct.null_argument_bit,
         })
-    }
-}
-
-/// Returns the accumulator width of a rider-free single-tag dense fold whose
-/// accumulator is `[group, group_flags, sentinel, count]` (4 words) or the
-/// identity `[group, sentinel, count]` (3 words), or `None` otherwise.
-fn rider_free_acc_words(fold: &FoldDesc, distinct: &DistinctDesc) -> Option<usize> {
-    let acc = &fold.accumulator;
-    let kw = 1 + usize::from(distinct.flags_word.is_some());
-    (fold.record.riding_slots() == 0
-        && distinct.tags == 1
-        && distinct.group_words == 1
-        && acc.validity.is_none()
-        && acc.key_words == kw
-        && acc.words() == kw + 2)
-        .then_some(kw + 2)
-}
-
-/// Opens a rider-free accumulator for `pair` with distinct `count`; the first
-/// `acc_rw` words (from [`rider_free_acc_words`]) are the record.
-///
-/// `pair` starts with the group word and, when `distinct.flags_word` is set,
-/// carries the pair flags at that word; the `NULL`-argument bit is cleared
-/// so only group nullness reaches the accumulator.
-///
-/// # Panics
-///
-/// Panics if `pair` is empty or shorter than `distinct.flags_word + 1`.
-#[inline]
-fn rider_free_acc_init(pair: &[u64], distinct: &DistinctDesc, count: u64) -> [u64; 4] {
-    match distinct.flags_word {
-        Some(fw) => {
-            let clear = distinct.null_argument_bit.map_or(0, |bit| 1_u64 << bit);
-            [pair[0], pair[fw] & !clear, 1, count]
-        }
-        None => [pair[0], 1, count, 0],
-    }
-}
-
-/// Reusable tentative dense accumulator workspace backed by a [`FusedReservation`].
-struct OwnedTentativeDense {
-    slots: Vec<u32>,
-    accs: Vec<u64>,
-    res: FusedReservation,
-}
-
-impl OwnedTentativeDense {
-    fn try_open(
-        spec: DenseDomainSpec,
-        label: &'static str,
-        owners: usize,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> DataFusionResult<Option<Self>> {
-        let avail = pool_available_bytes(pool);
-        if avail / owners.max(1) < spec.total_bytes.saturating_add(64 << 10) {
-            return Ok(None);
-        }
-        let acc_bytes = u64::try_from(spec.acc_rw.saturating_mul(8)).unwrap_or(u64::MAX);
-        let grant = u64::try_from(owner_dense_grant(owners, pool)).unwrap_or(u64::MAX);
-        if !dense_pays(spec.slots_len as u64, acc_bytes, spec.owner_rows, grant) {
-            return Ok(None);
-        }
-        let mut res = FusedReservation::new(label, pool);
-        if res.sync_exact(spec.total_bytes).is_err() {
-            return Ok(None);
-        }
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(spec.slots_len).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("R1 dense tent slots alloc failed: {e}"))
-        })?;
-        slots.resize(spec.slots_len, 0);
-        let mut accs = Vec::new();
-        accs.try_reserve_exact(spec.slots_len * spec.acc_rw)
-            .map_err(|e| {
-                DataFusionError::ResourcesExhausted(format!("R1 dense tent accs alloc failed: {e}"))
-            })?;
-        let actual_bytes = slots
-            .capacity()
-            .saturating_mul(4)
-            .saturating_add(accs.capacity().saturating_mul(8));
-        if actual_bytes > res.reserved() && res.sync_exact(actual_bytes).is_err() {
-            return Ok(None);
-        }
-        Ok(Some(Self { slots, accs, res }))
-    }
-
-    fn reset(&mut self) {
-        if !self.accs.is_empty() {
-            self.slots.fill(0);
-            self.accs.clear();
-        }
-    }
-
-    fn into_dense_sink(
-        self,
-        layout: Arc<DistinctEngineLayout>,
-        spec: DenseDomainSpec,
-        r2_target: (u8, usize),
-        owners: usize,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> R2DenseSink {
-        R2DenseSink {
-            layout,
-            lo: spec.lo,
-            span: spec.span,
-            r2_target,
-            owners,
-            pool: Arc::clone(pool),
-            res: self.res,
-            slots: self.slots,
-            accs: self.accs,
-        }
     }
 }
 
@@ -309,7 +129,6 @@ struct R1OwnerCtx<'a, P: PartitionInput> {
     dense_ident_disabled: bool,
     table: &'a mut Vec<u64>,
     table_dirty_words: usize,
-    tentative: Option<OwnedTentativeDense>,
     r2_headroom: &'a mut Option<FusedReservation>,
     sink: &'a mut Option<R2StageSink>,
     stats: &'a mut OwnerFoldStats,
@@ -317,87 +136,18 @@ struct R1OwnerCtx<'a, P: PartitionInput> {
     cancel: &'a CancelFlag,
 }
 
-/// Returns available pool headroom in bytes (`usize::MAX` if unbounded).
-#[inline]
-fn pool_available_bytes(pool: &Arc<dyn MemoryPool>) -> usize {
-    match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    }
-}
-
-/// Computes `floor_pow2(x.max(1))`.
-#[inline]
-const fn floor_pow2(x: usize) -> usize {
-    if x <= 1 {
-        1
-    } else {
-        1_usize << (usize::BITS - 1 - x.leading_zeros())
-    }
-}
-
-/// Computes open-addressed table slot capacity clamped to `[64.min(fit), fit]`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if `fit < 2`.
-#[inline]
-fn table_cap_for(groups: usize, fit: usize) -> DataFusionResult<usize> {
-    let cap = groups
-        .saturating_mul(2)
-        .checked_next_power_of_two()
-        .unwrap_or(fit)
-        .max(64)
-        .min(fit);
-    if cap < 2 {
-        return Err(DataFusionError::ResourcesExhausted(
-            "R1 pair owner table capacity below 2".to_owned(),
-        ));
-    }
-    Ok(cap)
-}
-
-/// Compares `KW` fixed key words without calling dynamic slice `memcmp`.
-#[inline]
-#[must_use]
-fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
-    match KW {
-        1 => a[0] == b[0],
-        2 => a[0] == b[0] && a[1] == b[1],
-        3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
-        4 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3],
-        _ => a[..KW] == b[..KW],
-    }
-}
-
-/// Computes `KeyHash` over `KW` leading words without dynamic slice loop bounds.
-#[inline]
-#[must_use]
-fn hash_fixed<const KW: usize>(words: &[u64]) -> KeyHash {
-    match KW {
-        1 => KeyHash::word(words[0]),
-        2 => {
-            let mut s = KeyHashStream::new(2);
-            s.push(words[0]);
-            s.push(words[1]);
-            s.finish()
+impl<P: PartitionInput> R1OwnerCtx<'_, P> {
+    /// Clears the dirty prefix of `self.table` up to `need_words` and grows
+    /// the slice if needed, updating `self.table_dirty_words`.
+    fn prepare_table_words(&mut self, need_words: usize) {
+        let dirty_prefix = need_words.min(self.table_dirty_words.min(self.table.len()));
+        if dirty_prefix > 0 {
+            self.table[..dirty_prefix].fill(0);
         }
-        3 => {
-            let mut s = KeyHashStream::new(3);
-            s.push(words[0]);
-            s.push(words[1]);
-            s.push(words[2]);
-            s.finish()
+        if self.table.len() < need_words {
+            self.table.resize(need_words, 0);
         }
-        4 => {
-            let mut s = KeyHashStream::new(4);
-            s.push(words[0]);
-            s.push(words[1]);
-            s.push(words[2]);
-            s.push(words[3]);
-            s.finish()
-        }
-        _ => KeyHash::of(&words[..KW]),
+        self.table_dirty_words = self.table_dirty_words.max(need_words);
     }
 }
 
@@ -653,20 +403,13 @@ fn alloc_r1_pair_table(
 /// `(filled, table_len, observed_n)`.
 fn probe_r1_pair_sub<P: PartitionInput>(
     ctx: &mut R1OwnerCtx<'_, P>,
-    sub: R1SubState,
+    sub: SubState,
     cap: usize,
 ) -> DataFusionResult<(bool, usize, usize)> {
     let pair_desc = &ctx.layout.fold.record;
     let rw = pair_desc.words();
     let need_words = cap * rw;
-    let dirty_prefix = need_words.min(ctx.table_dirty_words.min(ctx.table.len()));
-    if dirty_prefix > 0 {
-        ctx.table[..dirty_prefix].fill(0);
-    }
-    if ctx.table.len() < need_words {
-        ctx.table.resize(need_words, 0);
-    }
-    ctx.table_dirty_words = ctx.table_dirty_words.max(need_words);
+    ctx.prepare_table_words(need_words);
     let pure_dedup =
         pair_desc.riding_slots() == 0 && pair_desc.validity.is_none() && pair_desc.slots.len() <= 1;
     let used_bits = u32::from(ctx.pbits) + u32::from(sub.depth) * SUB_SPLIT_BITS;
@@ -692,540 +435,97 @@ fn probe_r1_pair_sub<P: PartitionInput>(
     Ok((probe.filled, probe.table_len, probe.observed_n))
 }
 
-/// Borrowed target for tentative dense group accumulators during a single
-/// sub-partition probe.
-enum TentativeDenseTarget<'a> {
-    Owned {
-        slots: &'a mut [u32],
-        accs: &'a mut Vec<u64>,
-    },
-    TableTail {
-        slots_words: &'a mut [u64],
-        accs: &'a mut [u64],
-        groups: usize,
-    },
-}
-
-impl TentativeDenseTarget<'_> {
-    #[inline]
-    fn read_slot(&self, ri: usize) -> u32 {
-        match self {
-            Self::Owned { slots, .. } => slots[ri],
-            Self::TableTail { slots_words, .. } => T1::read_u32(slots_words, 0, ri),
-        }
-    }
-
-    /// Rider-free single-group accumulator update for `acc_rw`-word dense
-    /// accumulators laid out by [`rider_free_acc_words`].
-    ///
-    /// `ri` is the pair's dense domain slot, and the accumulator's distinct
-    /// count is its last word. A `TableTail` target's `accs` holds one
-    /// `acc_rw`-word record per domain slot that can open.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `ri` is out of bounds for the slot table, `acc_rw` exceeds
-    /// `4`, or a `TableTail` target's `accs` cannot hold the next record.
-    #[inline]
-    fn note_pair_rider_free(
-        &mut self,
-        (ri, pair): (usize, &[u64]),
-        distinct: &DistinctDesc,
-        acc_rw: usize,
-        is_new_pair: bool,
-    ) {
-        let slot_1based = self.read_slot(ri);
-        if slot_1based == 0 {
-            let init = rider_free_acc_init(pair, distinct, u64::from(is_new_pair));
-            let words = &init[..acc_rw];
-            match self {
-                Self::Owned { slots, accs } => {
-                    let next_g = accs.len() / acc_rw + 1;
-                    accs.extend_from_slice(words);
-                    slots[ri] = u32::try_from(next_g).unwrap_or(u32::MAX);
-                }
-                Self::TableTail {
-                    slots_words,
-                    accs,
-                    groups,
-                } => {
-                    let start = *groups * acc_rw;
-                    *groups += 1;
-                    T1::write_u32(
-                        slots_words,
-                        0,
-                        ri,
-                        u32::try_from(*groups).unwrap_or(u32::MAX),
-                    );
-                    accs[start..start + acc_rw].copy_from_slice(words);
-                }
-            }
-            return;
-        }
-        if is_new_pair {
-            let off = slot_1based as usize * acc_rw - 1;
-            match self {
-                Self::Owned { accs, .. } => accs[off] = accs[off].wrapping_add(1),
-                Self::TableTail { accs, .. } => accs[off] = accs[off].wrapping_add(1),
-            }
-        }
-    }
-
-    /// Folds one Round-1 `pair` into the dense accumulator for domain slot
-    /// `ri`, initializing the slot on first sight, counting `is_new_pair`
-    /// distinct identities, and folding ordinary riders.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if a rider slot fold fails.
-    fn note_pair(
-        &mut self,
-        ri: usize,
-        pair: &[u64],
-        fold: &FoldDesc,
-        distinct: &DistinctDesc,
-        is_new_pair: bool,
-    ) -> DataFusionResult<()> {
-        let pair_desc = &fold.record;
-        let acc_desc = &fold.accumulator;
-        if let Some(acc_rw) = rider_free_acc_words(fold, distinct) {
-            self.note_pair_rider_free((ri, pair), distinct, acc_rw, is_new_pair);
-            return Ok(());
-        }
-        let acc_rw = acc_desc.words();
-        let mut slot_1based = self.read_slot(ri);
-        if slot_1based == 0 {
-            let acc_dst = match self {
-                Self::Owned { slots, accs } => {
-                    let next_g = accs.len() / acc_rw + 1;
-                    let start = accs.len();
-                    accs.resize(start + acc_rw, 0);
-                    let s_u32 = u32::try_from(next_g).unwrap_or(u32::MAX);
-                    slots[ri] = s_u32;
-                    slot_1based = s_u32;
-                    &mut accs[start..start + acc_rw]
-                }
-                Self::TableTail {
-                    slots_words,
-                    accs,
-                    groups,
-                } => {
-                    let start = *groups * acc_rw;
-                    *groups += 1;
-                    let s_u32 = u32::try_from(*groups).unwrap_or(u32::MAX);
-                    T1::write_u32(slots_words, 0, ri, s_u32);
-                    slot_1based = s_u32;
-                    let dst = &mut accs[start..start + acc_rw];
-                    dst.fill(0);
-                    dst
-                }
-            };
-            copy_accumulator_key_words(
-                pair,
-                acc_desc,
-                distinct,
-                &mut acc_dst[..acc_desc.key_words],
-            );
-            if acc_desc.validity.is_none() {
-                for slot in &*acc_desc.slots {
-                    if slot.kind == SlotKind::MinCode {
-                        acc_dst[slot.offset] = MINCODE_NONE;
-                    }
-                }
-            }
-            acc_dst[acc_desc.sentinel()] = 1;
-            set_record_valid(acc_desc, acc_dst, 0);
-        }
-
-        let off = (slot_1based as usize - 1) * acc_rw;
-        let acc_dst = match self {
-            Self::Owned { accs, .. } => &mut accs[off..off + acc_rw],
-            Self::TableTail { accs, .. } => &mut accs[off..off + acc_rw],
-        };
-        if is_new_pair {
-            let count_slot = distinct.count_slots[0];
-            let c_off = acc_desc.slots[count_slot].offset;
-            acc_dst[c_off] = acc_dst[c_off].wrapping_add(1);
-            set_record_valid(acc_desc, acc_dst, count_slot);
-        }
-        if pair_desc.riding_slots() > 0 {
-            if record_null_seen(pair_desc, pair) {
-                set_record_null_seen(acc_desc, acc_dst);
-            }
-            let has_validity = pair_desc.validity.is_some();
-            for j in 0..pair_desc.riding_slots() {
-                if has_validity && !record_valid(pair_desc, pair, j) {
-                    continue;
-                }
-                fold_slot_between(acc_desc, acc_dst, 2 + j, pair_desc, pair, j)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Fused Round-1 compact 2-word identity probe `[ri + 1, arg]` writing
-/// observed group accumulators directly into [`TentativeDenseTarget`].
-struct R1DenseIdentProbe<'a> {
-    ident_table: &'a mut [u64],
-    tent: TentativeDenseTarget<'a>,
-    fold: &'a FoldDesc,
-    distinct: &'a DistinctDesc,
-    spec: DenseDomainSpec,
-    cancel: &'a CancelFlag,
-    cap: usize,
-    full_at: usize,
-    used_bits: u32,
-    pbits: u32,
-    depth: u32,
-    sub: u64,
-    table_len: usize,
-    observed_n: usize,
-    filled: bool,
-    domain_miss: bool,
-    processed: usize,
-    ops: usize,
-}
-
-impl R1DenseIdentProbe<'_> {
-    /// Probes every pair in `block` through the key-width-specialized
-    /// [`Self::visit_block_spec`], breaking when the identity table fills or a
-    /// key leaves the dense domain.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation or accumulator fold failure.
-    fn visit_block(&mut self, block: &[u64]) -> DataFusionResult<ControlFlow<()>> {
-        match self.fold.record.key_words {
-            2 => self.visit_block_spec::<2>(block),
-            3 => self.visit_block_spec::<3>(block),
-            _ => self.visit_block_spec::<0>(block),
-        }
-    }
-
-    /// [`Self::visit_block`] specialized for `KW` key words (`0` = any width):
-    /// skips pairs outside this probe's sub-partition, folds flagged (NULL-argument)
-    /// pairs into their tentative accumulator, and inserts the rest into the dense
-    /// identity table, breaking when the table reaches `full_at` or a key leaves
-    /// the dense domain.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation or accumulator fold failure.
-    fn visit_block_spec<const KW: usize>(
-        &mut self,
-        block: &[u64],
-    ) -> DataFusionResult<ControlFlow<()>> {
-        let pair_rw = self.fold.record.words();
-        let kw = self.fold.record.key_words;
-        let cap = self.cap;
-        let cap_bits = cap.trailing_zeros();
-        let mask = cap - 1;
-        let full_at = self.full_at;
-        let rider_free = rider_free_acc_words(self.fold, self.distinct);
-
-        for rec in block.chunks_exact(pair_rw) {
-            if self.processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                self.cancel.check_hot(self.processed)?;
-            }
-            self.processed += 1;
-
-            let full_hash = if KW == 0 {
-                KeyHash::of(&rec[..kw])
-            } else {
-                hash_fixed::<KW>(rec)
-            };
-            if self.depth > 0 && full_hash.sub(self.pbits, self.depth) != self.sub {
-                continue;
-            }
-            let Some(ri) = R2DenseSink::resolve_slot_index_for(
-                self.distinct,
-                self.spec.has_group_flags,
-                self.spec.lo,
-                self.spec.span,
-                rec,
-            ) else {
-                self.domain_miss = true;
-                return Ok(ControlFlow::Break(()));
-            };
-            let flagged = match (self.spec.flags_word, self.spec.null_arg_bit) {
-                (Some(fw), Some(bit)) => ((rec[fw] >> bit) & 1) != 0,
-                _ => false,
-            };
-            if flagged {
-                self.observed_n += 1;
-                if let Some(acc_rw) = rider_free {
-                    if self.tent.read_slot(ri) == 0 {
-                        self.tent
-                            .note_pair_rider_free((ri, rec), self.distinct, acc_rw, false);
-                    }
-                } else {
-                    self.tent
-                        .note_pair(ri, rec, self.fold, self.distinct, false)?;
-                }
-                continue;
-            }
-            let id = (ri as u64) + 1;
-            let mut slot = full_hash.home(cap_bits, self.used_bits);
-            for _ in 0..cap {
-                if self.ops.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    self.cancel.check_hot(self.ops)?;
-                }
-                self.ops += 1;
-                let off = slot * 2;
-                if self.ident_table[off] == 0 {
-                    if self.table_len >= full_at {
-                        self.filled = true;
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    self.ident_table[off] = id;
-                    self.ident_table[off + 1] = rec[1];
-                    self.table_len += 1;
-                    self.observed_n += 1;
-                    if let Some(acc_rw) = rider_free {
-                        self.tent
-                            .note_pair_rider_free((ri, rec), self.distinct, acc_rw, true);
-                    } else {
-                        self.tent
-                            .note_pair(ri, rec, self.fold, self.distinct, true)?;
-                    }
-                    break;
-                }
-                if self.ident_table[off] == id && self.ident_table[off + 1] == rec[1] {
-                    self.observed_n += 1;
-                    if rider_free.is_none() {
-                        self.tent
-                            .note_pair(ri, rec, self.fold, self.distinct, false)?;
-                    }
-                    break;
-                }
-                slot = (slot + 1) & mask;
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-}
-
-/// Outcome of probing one sub-partition in fused dense-identity mode.
-enum DenseIdentProbeOutcome {
-    /// Sub-partition completed without overflow or out-of-domain keys.
-    Committed { table_len: usize, observed_n: usize },
-    /// Identity hash table saturated; tentative state was discarded cleanly.
-    TableFull { observed_n: usize },
-    /// Key fell outside `[lo, lo + span)`; tentative state was discarded cleanly.
-    DomainMiss,
-    /// Tentative workspace could not be reserved; caller should use ordinary path.
-    Declined,
-}
-
-/// Selects and prepares either `ctx.table` tail or an [`OwnedTentativeDense`]
-/// workspace for one sub-partition dense-identity probe.
-fn prepare_dense_ident_workspace<P: PartitionInput>(
+/// Probes one sub-partition through the shared [`probe_dense_ident_sub`]
+/// owner, updating `ctx.sink`'s persistent [`DenseAreaMeta`] workspace in place
+/// without clearing accumulators across fills, rereads, or splits.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, capacity below 2, missing
+/// dense sink, input failure, float overflow, or 63-bit route exhaustion.
+fn fold_r1_dense_ident_sub<P: PartitionInput>(
     ctx: &mut R1OwnerCtx<'_, P>,
-    ident_words: usize,
-    tail_need: usize,
-    spec: DenseDomainSpec,
-) -> DataFusionResult<Option<(bool, Option<OwnedTentativeDense>)>> {
-    let use_table_tail =
-        matches!(ctx.sink, Some(R2StageSink::Dense(_))) && tail_need <= ctx.table.capacity();
-    let owned_tent = if use_table_tail {
-        None
-    } else if let Some(mut t) = ctx.tentative.take() {
-        t.reset();
-        Some(t)
-    } else {
-        let label = if ctx.sink.is_none() {
-            "DistinctR2Dense"
-        } else {
-            "DistinctR2DenseTentative"
-        };
-        let Some(t) = OwnedTentativeDense::try_open(spec, label, ctx.owners, ctx.pool)? else {
-            return Ok(None);
-        };
-        Some(t)
-    };
-    let need_table_words = if use_table_tail {
-        tail_need
-    } else {
-        ident_words
-    };
-    let dirty_ident = ident_words.min(ctx.table_dirty_words.min(ctx.table.len()));
-    if dirty_ident > 0 {
-        ctx.table[..dirty_ident].fill(0);
-    }
-    if ctx.table.len() < need_table_words {
-        ctx.table.resize(need_table_words, 0);
-    }
-    ctx.table_dirty_words = ctx.table_dirty_words.max(need_table_words);
-    Ok(Some((use_table_tail, owned_tent)))
-}
+    sub: SubState,
+    dense_records: &mut u64,
+    max_active_ident_bytes: &mut usize,
+) -> DataFusionResult<DenseOutcome> {
+    ctx.cancel.check_boundary()?;
+    let cap = table_cap_for(sub.groups, ctx.ident_fit)?;
+    let need_words = cap * 2;
+    ctx.prepare_table_words(need_words);
 
-/// Commits tentative dense accumulators from a completed sub-partition into
-/// `ctx.sink` without walking the identity hash table.
-fn commit_dense_ident_result<P: PartitionInput>(
-    ctx: &mut R1OwnerCtx<'_, P>,
-    spec: DenseDomainSpec,
-    acc_slice_range: Option<(usize, usize)>,
-    owned_tent: Option<OwnedTentativeDense>,
-) -> DataFusionResult<()> {
-    if let Some((acc_start, acc_end)) = acc_slice_range {
-        if acc_end > acc_start {
-            let Some(R2StageSink::Dense(dense)) = ctx.sink.as_mut() else {
-                return Err(DataFusionError::Internal(
-                    "table-tail dense probe missing R2DenseSink".to_owned(),
-                ));
-            };
-            dense.merge_tentative_accs(&ctx.table[acc_start..acc_end], ctx.cancel)?;
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                ctx.stats.dense_r1_converted = true;
-            }
-        }
-        return Ok(());
-    }
-    let Some(mut t) = owned_tent else {
-        return Ok(());
+    let Some(R2StageSink::Dense(dense)) = ctx.sink.as_mut() else {
+        return Err(DataFusionError::Internal(
+            "dense identity fold missing active R2DenseSink".to_owned(),
+        ));
     };
-    if t.accs.is_empty() {
-        t.reset();
-        ctx.tentative = Some(t);
-        return Ok(());
-    }
-    match ctx.sink.as_mut() {
-        None => {
-            drop(ctx.r2_headroom.take());
-            let dense = t.into_dense_sink(
-                Arc::clone(ctx.layout),
-                spec,
-                ctx.r2_target,
-                ctx.owners,
-                ctx.pool,
-            );
-            *ctx.sink = Some(R2StageSink::Dense(dense));
-        }
-        Some(R2StageSink::Dense(dense)) => {
-            dense.merge_tentative_accs(&t.accs, ctx.cancel)?;
-            t.reset();
-            ctx.tentative = Some(t);
-        }
-        Some(R2StageSink::Ordinary(_)) => {
-            return Err(DataFusionError::Internal(
-                "owned tentative dense unexpectedly paired with ordinary sink".to_owned(),
-            ));
-        }
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        ctx.stats.dense_r1_converted = true;
-    }
-    Ok(())
-}
-
-/// Runs one fused compact-identity + tentative dense-accumulator probe over `sub`
-/// and commits observed accumulators to `ctx.sink` only on full completion.
-fn try_probe_r1_dense_ident_sub<P: PartitionInput>(
-    ctx: &mut R1OwnerCtx<'_, P>,
-    sub: R1SubState,
-    cap: usize,
-    spec: DenseDomainSpec,
-) -> DataFusionResult<DenseIdentProbeOutcome> {
-    let ident_words = cap * 2;
-    let slot_words = spec.slots_len.div_ceil(2);
-    let tail_need = ident_words + slot_words + spec.slots_len * spec.acc_rw;
-    let Some((use_table_tail, mut owned_tent)) =
-        prepare_dense_ident_workspace(ctx, ident_words, tail_need, spec)?
-    else {
-        return Ok(DenseIdentProbeOutcome::Declined);
+    DenseAreaMeta::set_ident(&mut dense.buf, true);
+    let req = DenseIdentSubRequest {
+        fold: &ctx.layout.fold,
+        pbits: ctx.pbits,
+        partition: sub.partition,
+        depth: sub.depth,
+        reread: sub.reread,
+        sub: sub.sub,
+        cap,
+        full_at: fill_threshold(cap),
+        cancel: ctx.cancel,
     };
-
-    let (ident_table, tent_target) = if use_table_tail {
-        let (ident_table, rest) = ctx.table[..tail_need].split_at_mut(ident_words);
-        let (slots_words, accs) = rest.split_at_mut(slot_words);
-        slots_words.fill(0);
-        (
-            ident_table,
-            TentativeDenseTarget::TableTail {
-                slots_words,
-                accs,
-                groups: 0,
-            },
-        )
-    } else {
-        let t = owned_tent.as_mut().expect("owned tentative dense");
-        (
-            &mut ctx.table[..ident_words],
-            TentativeDenseTarget::Owned {
-                slots: &mut t.slots,
-                accs: &mut t.accs,
-            },
-        )
-    };
-
-    let (table_len, observed_n, tail_range) = {
-        let distinct = ctx.layout.fold.distinct.as_ref().expect("distinct desc");
-        let used_bits = u32::from(ctx.pbits) + u32::from(sub.depth) * SUB_SPLIT_BITS;
-        let mut probe = R1DenseIdentProbe {
-            ident_table,
-            tent: tent_target,
-            fold: &ctx.layout.fold,
-            distinct,
-            spec,
-            cancel: ctx.cancel,
-            cap,
-            full_at: fill_threshold(cap),
-            used_bits,
-            pbits: u32::from(ctx.pbits),
-            depth: u32::from(sub.depth),
-            sub: sub.sub,
-            table_len: 0,
-            observed_n: 0,
-            filled: false,
-            domain_miss: false,
-            processed: 0,
-            ops: 0,
-        };
-        let visit_res = ctx
-            .input
-            .visit_partition(sub.partition, &mut |block| probe.visit_block(block));
-        if let Err(e) = visit_res {
-            if let Some(mut t) = owned_tent {
-                t.reset();
-                ctx.tentative = Some(t);
-            }
-            return Err(e);
+    let (res, visit_res) = probe_dense_ident_sub(
+        &req,
+        &mut ctx.table[..need_words],
+        &mut dense.buf,
+        &dense.meta,
+        dense_records,
+        false,
+        ctx.input,
+    );
+    *max_active_ident_bytes = (*max_active_ident_bytes).max(res.active_ident_bytes);
+    visit_res?;
+    if res.outcome == DenseOutcome::InvalidDomain {
+        return Ok(DenseOutcome::InvalidDomain);
+    }
+    if !res.filled {
+        return Ok(DenseOutcome::Ok);
+    }
+    ctx.stats.insert_failures += 1;
+    if sub.should_reread() {
+        return fold_r1_dense_ident_sub(
+            ctx,
+            sub.into_reread(),
+            dense_records,
+            max_active_ident_bytes,
+        );
+    }
+    if sub.next_used_bits(ctx.pbits) > MAX_ROUTE_BITS {
+        return Err(DataFusionError::ResourcesExhausted(
+            "R1 dense-ident owner exhausted 63-bit route depth".to_owned(),
+        ));
+    }
+    ctx.stats.sub_retries += 1;
+    for branch in 0..8_u64 {
+        if fold_r1_dense_ident_sub(
+            ctx,
+            sub.child(branch, res.observed_n),
+            dense_records,
+            max_active_ident_bytes,
+        )? == DenseOutcome::InvalidDomain
+        {
+            return Ok(DenseOutcome::InvalidDomain);
         }
-        if probe.domain_miss {
-            drop(owned_tent);
-            return Ok(DenseIdentProbeOutcome::DomainMiss);
-        }
-        if probe.filled {
-            let observed_n = probe.observed_n;
-            if let Some(mut t) = owned_tent {
-                t.reset();
-                ctx.tentative = Some(t);
-            }
-            return Ok(DenseIdentProbeOutcome::TableFull { observed_n });
-        }
-        let tail_range = match probe.tent {
-            TentativeDenseTarget::TableTail { groups, .. } => {
-                let start = ident_words + slot_words;
-                Some((start, start + groups * spec.acc_rw))
-            }
-            TentativeDenseTarget::Owned { .. } => None,
-        };
-        (probe.table_len, probe.observed_n, tail_range)
-    };
-    commit_dense_ident_result(ctx, spec, tail_range, owned_tent)?;
-    Ok(DenseIdentProbeOutcome::Committed {
-        table_len,
-        observed_n,
-    })
+    }
+    Ok(DenseOutcome::Ok)
 }
 
 /// Ordinary Round-1 pair-table deduplication + conversion for `sub`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, capacity below 2, input
+/// failure, sink open/push failure, or 63-bit route exhaustion.
 fn fold_r1_pair_sub_ordinary<P: PartitionInput>(
     ctx: &mut R1OwnerCtx<'_, P>,
-    sub: R1SubState,
+    sub: SubState,
 ) -> DataFusionResult<()> {
     ctx.cancel.check_boundary()?;
     let cap = table_cap_for(sub.groups, ctx.fit)?;
@@ -1242,11 +542,11 @@ fn fold_r1_pair_sub_ordinary<P: PartitionInput>(
                 let opened = R2StageSink::try_open(
                     Arc::clone(ctx.layout),
                     ctx.r2_target,
-                    ctx.stats.groups_folded.max(16),
-                    ctx.owner_rows,
+                    (ctx.stats.groups_folded.max(16), ctx.owner_rows),
                     ctx.owners,
                     !ctx.dense_ident_disabled,
                     ctx.pool,
+                    ctx.cancel.token(),
                 )?;
                 #[cfg(any(test, feature = "test-support"))]
                 if matches!(opened, R2StageSink::Dense(_)) {
@@ -1261,13 +561,9 @@ fn fold_r1_pair_sub_ordinary<P: PartitionInput>(
 
     ctx.stats.insert_failures += 1;
     if sub.should_reread() {
-        let reread_cap = table_cap_for(sub.est, ctx.fit)?;
-        if reread_cap > cap {
-            return fold_r1_pair_sub_ordinary(ctx, sub.into_reread());
-        }
+        return fold_r1_pair_sub_ordinary(ctx, sub.into_reread());
     }
-    let next_bits = u32::from(ctx.pbits) + (u32::from(sub.depth) + 1) * SUB_SPLIT_BITS;
-    if next_bits > MAX_ROUTE_BITS {
+    if sub.next_used_bits(ctx.pbits) > MAX_ROUTE_BITS {
         return Err(DataFusionError::ResourcesExhausted(
             "R1 pair owner exhausted 63-bit route depth".to_owned(),
         ));
@@ -1279,63 +575,70 @@ fn fold_r1_pair_sub_ordinary<P: PartitionInput>(
     Ok(())
 }
 
-/// Deduplicates one partition (using fused compact identity + dense accumulator
-/// when the integer domain fits, or ordinary pair probing + conversion otherwise)
-/// and commits completed group accumulators directly to `ctx.sink`.
-fn fold_r1_pair_sub<P: PartitionInput>(
+/// Ensures the persistent [`R2DenseSink`] is open for `spec`, returning
+/// `Ok(true)` when active or `Ok(false)` if reservation headroom declined it.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if dense buffer allocation or header
+/// initialization fails.
+fn ensure_r1_dense_sink<P: PartitionInput>(
     ctx: &mut R1OwnerCtx<'_, P>,
-    sub: R1SubState,
-) -> DataFusionResult<()> {
-    ctx.cancel.check_boundary()?;
-    let Some(spec) = ctx.dense_spec else {
-        return fold_r1_pair_sub_ordinary(ctx, sub);
-    };
+    spec: DenseDomainSpec,
+) -> DataFusionResult<bool> {
+    if matches!(ctx.sink, Some(R2StageSink::Dense(_))) {
+        return Ok(true);
+    }
     if ctx.dense_ident_disabled || matches!(ctx.sink, Some(R2StageSink::Ordinary(_))) {
-        return fold_r1_pair_sub_ordinary(ctx, sub);
+        return Ok(false);
     }
+    drop(ctx.r2_headroom.take());
+    if let Some(dense) = R2DenseSink::try_open_with_spec(
+        Arc::clone(ctx.layout),
+        spec,
+        ctx.r2_target,
+        ctx.owners,
+        ctx.pool,
+    )? {
+        *ctx.sink = Some(R2StageSink::Dense(dense));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            ctx.stats.dense_r1_converted = true;
+        }
+        Ok(true)
+    } else {
+        ctx.dense_ident_disabled = true;
+        Ok(false)
+    }
+}
 
-    let cap = table_cap_for(sub.groups, ctx.ident_fit)?;
-    match try_probe_r1_dense_ident_sub(ctx, sub, cap, spec)? {
-        DenseIdentProbeOutcome::Committed {
-            table_len,
-            observed_n,
-        } => {
-            ctx.stats.groups_folded += u64::try_from(table_len).unwrap_or(u64::MAX);
-            ctx.stats.records_folded += u64::try_from(observed_n).unwrap_or(u64::MAX);
-            Ok(())
+/// Discards any tentative dense state and replays `parts[..=up_to]` through
+/// the ordinary Round-1 route so no partial dense output is ever committed.
+///
+/// # Errors
+///
+/// Propagates cancellation, capacity, input, or sink errors from ordinary replay.
+fn replay_invalid_domain_ordinary<P: PartitionInput>(
+    ctx: &mut R1OwnerCtx<'_, P>,
+    parts: &[u32],
+    up_to: usize,
+    rec_bytes: usize,
+) -> DataFusionResult<()> {
+    // Discard affected dense state before replaying all prior
+    // partitions through the ordinary route (zero partial commit).
+    drop(ctx.sink.take());
+    ctx.dense_ident_disabled = true;
+    ctx.stats.groups_folded = 0;
+    ctx.stats.records_folded = 0;
+    for &replay_p in &parts[..=up_to] {
+        let r_est = ctx.input.estimated_records(replay_p);
+        if r_est == 0 {
+            continue;
         }
-        DenseIdentProbeOutcome::Declined => fold_r1_pair_sub_ordinary(ctx, sub),
-        DenseIdentProbeOutcome::DomainMiss => {
-            ctx.dense_ident_disabled = true;
-            if matches!(ctx.sink, Some(R2StageSink::Dense(_)))
-                && let Some(R2StageSink::Dense(dense)) = ctx.sink.take()
-            {
-                let ord = dense.into_ordinary(ctx.cancel)?;
-                *ctx.sink = Some(R2StageSink::Ordinary(Box::new(ord)));
-            }
-            fold_r1_pair_sub_ordinary(ctx, sub)
-        }
-        DenseIdentProbeOutcome::TableFull { observed_n } => {
-            ctx.stats.insert_failures += 1;
-            if sub.should_reread() {
-                let reread_cap = table_cap_for(sub.est, ctx.ident_fit)?;
-                if reread_cap > cap {
-                    return fold_r1_pair_sub(ctx, sub.into_reread());
-                }
-            }
-            let next_bits = u32::from(ctx.pbits) + (u32::from(sub.depth) + 1) * SUB_SPLIT_BITS;
-            if next_bits > MAX_ROUTE_BITS {
-                return Err(DataFusionError::ResourcesExhausted(
-                    "R1 dense-ident owner exhausted 63-bit route depth".to_owned(),
-                ));
-            }
-            ctx.stats.sub_retries += 1;
-            for branch in 0..8_u64 {
-                fold_r1_pair_sub(ctx, sub.child(branch, observed_n))?;
-            }
-            Ok(())
-        }
+        let r_root_g = table_groups(r_est, ctx.pbits, rec_bytes);
+        fold_r1_pair_sub_ordinary(ctx, SubState::root(replay_p, r_est, r_root_g))?;
     }
+    Ok(())
 }
 
 /// Executes Round-1 pair deduplication over `parts` directly into a reusable
@@ -1355,6 +658,28 @@ pub(crate) fn fold_and_convert_owner_r1(
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
 ) -> DataFusionResult<(Option<BlockStore>, OwnerFoldStats)> {
+    let (store, stats, _) = fold_and_convert_owner_r1_measured(
+        layout, r1_shape, input, parts, r2_target, pool, cancel,
+    )?;
+    Ok((store, stats))
+}
+
+/// Shared body of [`fold_and_convert_owner_r1`] that also returns the peak
+/// active 2-word identity slice width observed by `probe_dense_ident_sub`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, memory exhaustion, overflow, or
+/// route-depth saturation.
+fn fold_and_convert_owner_r1_measured(
+    layout: &Arc<DistinctEngineLayout>,
+    r1_shape: (u8, usize),
+    input: &impl PartitionInput,
+    parts: &[u32],
+    r2_target: (u8, usize),
+    pool: &Arc<dyn MemoryPool>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<(Option<BlockStore>, OwnerFoldStats, usize)> {
     let (pbits, owners) = r1_shape;
     let mut total_assigned = 0_usize;
     let mut max_part = 0_usize;
@@ -1364,7 +689,7 @@ pub(crate) fn fold_and_convert_owner_r1(
         max_part = max_part.max(n);
     }
     if total_assigned == 0 {
-        return Ok((None, OwnerFoldStats::default()));
+        return Ok((None, OwnerFoldStats::default(), 0));
     }
 
     let mut r2_headroom = Some(FusedReservation::new("DistinctR2Headroom", pool));
@@ -1381,11 +706,6 @@ pub(crate) fn fold_and_convert_owner_r1(
     let fit = floor_pow2((table_bytes / 8) / rw.max(1));
     let ident_fit = floor_pow2((table_bytes / 8) / 2);
     let dense_spec = DenseDomainSpec::compute(layout, true, owner_rows, owners, pool);
-    let cap_cap = if pbits >= 11 {
-        usize::MAX
-    } else {
-        (1_usize << 20) / rec_bytes
-    };
 
     let mut sink: Option<R2StageSink> = None;
     let mut stats = OwnerFoldStats {
@@ -1394,6 +714,7 @@ pub(crate) fn fold_and_convert_owner_r1(
         ..OwnerFoldStats::default()
     };
 
+    let mut max_active_ident_bytes = 0_usize;
     let cancel_flag = CancelFlag::new(cancel.clone());
     {
         let mut ctx = R1OwnerCtx {
@@ -1409,20 +730,41 @@ pub(crate) fn fold_and_convert_owner_r1(
             dense_ident_disabled: false,
             table: &mut table,
             table_dirty_words: 0,
-            tentative: None,
             r2_headroom: &mut r2_headroom,
             sink: &mut sink,
             stats: &mut stats,
             pool,
             cancel: &cancel_flag,
         };
-        for &p in parts {
+        let mut dense_records = 0_u64;
+        for (p_idx, &p) in parts.iter().enumerate() {
             let est = input.estimated_records(p);
             if est == 0 {
                 continue;
             }
-            let root_g = est.min(cap_cap);
-            fold_r1_pair_sub(&mut ctx, R1SubState::root(p, est, root_g))?;
+            let root_g = table_groups(est, pbits, rec_bytes);
+            let sub = SubState::root(p, est, root_g);
+            if let Some(spec) = ctx.dense_spec
+                && ensure_r1_dense_sink(&mut ctx, spec)?
+            {
+                let outcome = fold_r1_dense_ident_sub(
+                    &mut ctx,
+                    sub,
+                    &mut dense_records,
+                    &mut max_active_ident_bytes,
+                )?;
+                if outcome == DenseOutcome::InvalidDomain {
+                    replay_invalid_domain_ordinary(&mut ctx, parts, p_idx, rec_bytes)?;
+                    continue;
+                }
+                if let Some(R2StageSink::Dense(dense)) = ctx.sink.as_mut() {
+                    DenseAreaMeta::reset_partition_fills(&mut dense.buf);
+                    ctx.stats.groups_folded = u64::from(DenseAreaMeta::groups(&dense.buf));
+                    ctx.stats.records_folded = dense_records;
+                }
+                continue;
+            }
+            fold_r1_pair_sub_ordinary(&mut ctx, sub)?;
         }
     }
 
@@ -1433,7 +775,7 @@ pub(crate) fn fold_and_convert_owner_r1(
         Some(s) => Some(s.finish(&cancel_flag)?),
         None => None,
     };
-    Ok((r2_store, stats))
+    Ok((r2_store, stats, max_active_ident_bytes))
 }
 
 /// Stage-1 -> Stage-2 sink selecting observed-only dense indexing when bounded
@@ -1447,11 +789,11 @@ impl R2StageSink {
     fn try_open(
         layout: Arc<DistinctEngineLayout>,
         r2_target: (u8, usize),
-        est_groups: u64,
-        owner_rows: u64,
+        (est_groups, owner_rows): (u64, u64),
         owners: usize,
         allow_dense: bool,
         pool: &Arc<dyn MemoryPool>,
+        cancel: &CancellationToken,
     ) -> DataFusionResult<Self> {
         if allow_dense
             && let Some(dense) =
@@ -1460,7 +802,7 @@ impl R2StageSink {
             return Ok(Self::Dense(dense));
         }
         Ok(Self::Ordinary(Box::new(R2AccumulatorSink::try_open(
-            layout, r2_target, est_groups, owners, pool,
+            layout, r2_target, est_groups, owners, pool, cancel,
         )?)))
     }
 
@@ -1503,20 +845,17 @@ impl R2StageSink {
     }
 }
 
-/// Observed-only dense accumulator sink eliminating Stage-1->Stage-2 `T1`
-/// hashing for bounded signed-integer group domains, backed by a single
-/// [`FusedReservation`].
+/// Observed-only dense accumulator sink backed by [`DenseAreaMeta`] and a
+/// single [`FusedReservation`] charging `216 + 8 * ceil(S / 2) + 8 * S * A`.
 struct R2DenseSink {
     layout: Arc<DistinctEngineLayout>,
-    lo: i64,
-    span: u32,
+    meta: DenseAreaMeta,
     r2_target: (u8, usize),
     owners: usize,
     pool: Arc<dyn MemoryPool>,
-    slots: Vec<u32>,
-    accs: Vec<u64>,
-    /// Charge for `slots` and `accs`; declared last so both vectors drop
-    /// before it releases on every exit, including `finish` and errors.
+    buf: Vec<u64>,
+    /// Charge for `buf`; declared last so `buf` drops before it releases on
+    /// every exit, including `finish` and errors.
     res: FusedReservation,
 }
 
@@ -1531,120 +870,56 @@ impl R2DenseSink {
         let Some(spec) = DenseDomainSpec::compute(layout, false, owner_rows, owners, pool) else {
             return Ok(None);
         };
+        Self::try_open_with_spec(Arc::clone(layout), spec, r2_target, owners, pool)
+    }
+
+    /// Opens a dense sink for an already-admitted [`DenseDomainSpec`],
+    /// returning `Ok(None)` if pool headroom or reservation refuses it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if buffer allocation or header setup fails.
+    fn try_open_with_spec(
+        layout: Arc<DistinctEngineLayout>,
+        spec: DenseDomainSpec,
+        r2_target: (u8, usize),
+        owners: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Option<Self>> {
         let avail = pool_available_bytes(pool);
         if avail / owners.max(1) < spec.total_bytes.saturating_add(64 << 10) {
+            return Ok(None);
+        }
+        let acc_bytes =
+            u64::try_from(layout.fold.accumulator.words().saturating_mul(8)).unwrap_or(u64::MAX);
+        let grant = u64::try_from(owner_dense_grant(owners, pool)).unwrap_or(u64::MAX);
+        if !dense_pays(u64::from(spec.slot_span), acc_bytes, spec.owner_rows, grant) {
             return Ok(None);
         }
         let mut res = FusedReservation::new("DistinctR2Dense", pool);
         if res.sync_exact(spec.total_bytes).is_err() {
             return Ok(None);
         }
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(spec.slots_len).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("R2 dense slots alloc failed: {e}"))
+        let total_words = spec.total_bytes / 8;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(total_words).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("R2 dense alloc failed: {e}"))
         })?;
-        slots.resize(spec.slots_len, 0);
-        let acc_cap_words = spec.slots_len * spec.acc_rw;
-        let mut accs = Vec::new();
-        accs.try_reserve_exact(acc_cap_words).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("R2 dense accs alloc failed: {e}"))
-        })?;
-        let actual_bytes = slots
-            .capacity()
-            .saturating_mul(4)
-            .saturating_add(accs.capacity().saturating_mul(8));
+        let actual_bytes = buf.capacity().saturating_mul(8);
         if actual_bytes > res.reserved() && res.sync_exact(actual_bytes).is_err() {
             return Ok(None);
         }
+        buf.resize(total_words, 0);
+        let meta = DenseAreaMeta::open_from_desc(&mut buf, spec.lo, spec.span, 0, &layout.fold)?;
         Ok(Some(Self {
-            layout: Arc::clone(layout),
-            lo: spec.lo,
-            span: spec.span,
+            layout,
+            meta,
             r2_target,
             owners,
             pool: Arc::clone(pool),
+            buf,
             res,
-            slots,
-            accs,
         }))
-    }
-
-    #[inline]
-    fn resolve_slot_index_for(
-        distinct: &crate::engine::DistinctDesc,
-        has_group_flags: bool,
-        lo: i64,
-        span: u32,
-        pair: &[u64],
-    ) -> Option<usize> {
-        if has_group_flags
-            && let Some(fw) = distinct.flags_word
-            && (pair[fw] & 1) != 0
-        {
-            return usize::try_from(span).ok();
-        }
-        let key_i64 = i64::from_ne_bytes(pair[0].to_ne_bytes());
-        let ri_u64 = key_i64.wrapping_sub(lo).cast_unsigned();
-        if ri_u64 >= u64::from(span) {
-            return None;
-        }
-        usize::try_from(ri_u64).ok()
-    }
-
-    #[inline]
-    fn resolve_acc_slot_index_for(
-        distinct: &DistinctDesc,
-        has_group_flags: bool,
-        lo: i64,
-        span: u32,
-        acc: &[u64],
-    ) -> Option<usize> {
-        if has_group_flags && distinct.flags_word.is_some() && (acc[distinct.group_words] & 1) != 0
-        {
-            return usize::try_from(span).ok();
-        }
-        let key_i64 = i64::from_ne_bytes(acc[0].to_ne_bytes());
-        let ri_u64 = key_i64.wrapping_sub(lo).cast_unsigned();
-        if ri_u64 >= u64::from(span) {
-            return None;
-        }
-        usize::try_from(ri_u64).ok()
-    }
-
-    fn merge_tentative_accs(
-        &mut self,
-        tent_accs: &[u64],
-        cancel: &CancelFlag,
-    ) -> DataFusionResult<()> {
-        let acc_desc = &self.layout.fold.accumulator;
-        let distinct = self.layout.fold.distinct.as_ref().expect("distinct desc");
-        let acc_rw = acc_desc.words();
-        let has_group_flags = self.layout.has_group_flags;
-        for (idx, tent_acc) in tent_accs.chunks_exact(acc_rw).enumerate() {
-            if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                cancel.check_hot(idx)?;
-            }
-            let ri = Self::resolve_acc_slot_index_for(
-                distinct,
-                has_group_flags,
-                self.lo,
-                self.span,
-                tent_acc,
-            )
-            .ok_or_else(|| {
-                DataFusionError::Internal("tentative dense accumulator out of domain".to_owned())
-            })?;
-            let s = self.slots[ri];
-            if s == 0 {
-                let next_idx = self.accs.len() / acc_rw;
-                self.accs.extend_from_slice(tent_acc);
-                self.slots[ri] = u32::try_from(next_idx + 1).unwrap_or(u32::MAX);
-            } else {
-                let off = (s as usize - 1) * acc_rw;
-                fold_record(acc_desc, &mut self.accs[off..off + acc_rw], tent_acc)?;
-            }
-        }
-        Ok(())
     }
 
     /// Moves the dense accumulators into a fresh [`R2AccumulatorSink`],
@@ -1656,21 +931,21 @@ impl R2DenseSink {
     /// replay failure.
     fn drain_to_ordinary(&mut self, cancel: &CancelFlag) -> DataFusionResult<R2AccumulatorSink> {
         let acc_rw = self.layout.fold.accumulator.words();
-        let accs = core::mem::take(&mut self.accs);
-        let accs_bytes = accs.capacity().saturating_mul(size_of::<u64>());
-        self.slots.clear();
-        self.slots.shrink_to_fit();
-        self.res.sync_exact(accs_bytes)?;
-        let est = u64::try_from((accs.len() / acc_rw).max(16)).unwrap_or(16);
+        let n = DenseAreaMeta::groups(&self.buf) as usize;
+        let start = self.meta.idx_words;
+        let end = start + n * acc_rw;
+        let est = u64::try_from(n.max(16)).unwrap_or(16);
         let mut ord = R2AccumulatorSink::try_open(
             Arc::clone(&self.layout),
             self.r2_target,
             est,
             self.owners,
             &self.pool,
+            cancel.token(),
         )?;
-        ord.push_raw_accs(&accs, cancel)?;
-        drop(accs);
+        ord.push_raw_accs(&self.buf[start..end], cancel)?;
+        self.buf.clear();
+        self.buf.shrink_to_fit();
         self.res.sync_exact(0)?;
         Ok(ord)
     }
@@ -1680,6 +955,7 @@ impl R2DenseSink {
     /// # Errors
     ///
     /// Propagates [`Self::drain_to_ordinary`] failures.
+    #[cfg(test)]
     fn into_ordinary(mut self, cancel: &CancelFlag) -> DataFusionResult<R2AccumulatorSink> {
         self.drain_to_ordinary(cancel)
     }
@@ -1692,11 +968,6 @@ impl R2DenseSink {
     ///
     /// Returns [`DataFusionError`] on cancellation, accumulator init or fold
     /// failure, or when draining into the ordinary sink fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the layout lacks its distinct descriptor, which every distinct
-    /// layout carries.
     fn push_dedup_table_or_fallback(
         &mut self,
         table: &[u64],
@@ -1704,13 +975,8 @@ impl R2DenseSink {
         cancel: &CancelFlag,
     ) -> DataFusionResult<Option<R2AccumulatorSink>> {
         let pair_desc = &self.layout.fold.record;
-        let acc_desc = &self.layout.fold.accumulator;
-        let distinct = self.layout.fold.distinct.as_ref().expect("distinct desc");
         let pair_rw = pair_desc.words();
         let sentinel = pair_desc.sentinel();
-        let acc_rw = acc_desc.words();
-        let has_group_flags = self.layout.has_group_flags;
-        let rider_free = rider_free_acc_words(&self.layout.fold, distinct).is_some();
         let mut miss_slot = None;
 
         for (slot_idx, pair) in table[..cap * pair_rw].chunks_exact(pair_rw).enumerate() {
@@ -1720,50 +986,13 @@ impl R2DenseSink {
             if pair[sentinel] == 0 {
                 continue;
             }
-            let Some(ri) =
-                Self::resolve_slot_index_for(distinct, has_group_flags, self.lo, self.span, pair)
-            else {
+            if self
+                .meta
+                .note_pair(&mut self.buf, pair, &self.layout.fold, true)?
+                == DenseOutcome::InvalidDomain
+            {
                 miss_slot = Some(slot_idx);
                 break;
-            };
-            let s = self.slots[ri];
-            if rider_free {
-                let flagged = match (distinct.flags_word, distinct.null_argument_bit) {
-                    (Some(fw), Some(bit)) => ((pair[fw] >> bit) & 1) != 0,
-                    _ => false,
-                };
-                if s == 0 {
-                    let next_idx = self.accs.len() / acc_rw;
-                    let init = rider_free_acc_init(pair, distinct, u64::from(!flagged));
-                    self.accs.extend_from_slice(&init[..acc_rw]);
-                    self.slots[ri] = u32::try_from(next_idx + 1).unwrap_or(u32::MAX);
-                } else if !flagged {
-                    let off = s as usize * acc_rw - 1;
-                    self.accs[off] = self.accs[off].wrapping_add(1);
-                }
-                continue;
-            }
-            if s == 0 {
-                let next_idx = self.accs.len() / acc_rw;
-                let start = self.accs.len();
-                self.accs.resize(start + acc_rw, 0);
-                init_distinct_accumulator_in_place(
-                    pair,
-                    pair_desc,
-                    acc_desc,
-                    distinct,
-                    &mut self.accs[start..start + acc_rw],
-                )?;
-                self.slots[ri] = u32::try_from(next_idx + 1).unwrap_or(u32::MAX);
-            } else {
-                let off = (s as usize - 1) * acc_rw;
-                fold_pair_into_distinct_accumulator(
-                    pair,
-                    pair_desc,
-                    acc_desc,
-                    distinct,
-                    &mut self.accs[off..off + acc_rw],
-                )?;
             }
         }
 
@@ -1780,6 +1009,9 @@ impl R2DenseSink {
         let (r2_pbits, r2_num_parts) = self.r2_target;
         let acc_desc = &self.layout.fold.accumulator;
         let acc_rw = acc_desc.words();
+        let n = DenseAreaMeta::groups(&self.buf) as usize;
+        let start = self.meta.idx_words;
+        let end = start + n * acc_rw;
         let mut r2_store = BlockStore::new(
             r2_num_parts,
             acc_rw,
@@ -1788,7 +1020,7 @@ impl R2DenseSink {
         let mut batcher =
             ResplitPartBatcher::try_new(r2_num_parts, acc_rw, "DistinctR2DenseBatch", &self.pool)?;
         let pbits = u32::from(r2_pbits);
-        for (idx, acc) in self.accs.chunks_exact(acc_rw).enumerate() {
+        for (idx, acc) in self.buf[start..end].chunks_exact(acc_rw).enumerate() {
             if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
                 cancel.check_hot(idx)?;
             }
@@ -1905,8 +1137,9 @@ fn r2_accumulator_phase_at(
 /// Owner-local Round-2 accumulator [`T1`] + partitioned [`BlockStore`] sink
 /// consuming deduplicated Round-1 owner-table slots directly in place.
 ///
-/// The sink holds no cancellation state: every push, flush, and drain polls the
-/// caller's query [`CancelFlag`] and hands its [`CancellationToken`] to `T1`.
+/// Retains one owner-lifetime [`T1CancelRegistration`] so every `T1` push,
+/// pool flush, and drain polls the worker-local atomic flag without
+/// per-operation allocations or shared token locks.
 struct R2AccumulatorSink {
     /// Shared layout supplying the Round-1 pair and Round-2 accumulator descriptors.
     layout: Arc<DistinctEngineLayout>,
@@ -1918,11 +1151,14 @@ struct R2AccumulatorSink {
     t1_state: T1State,
     /// Partitioned Round-2 accumulator spill receiving `T1` pool flushes.
     r2_store: BlockStore,
+    /// Owner-lifetime synchronous atomic cancellation registration for `T1`.
+    cancel_reg: T1CancelRegistration,
 }
 
 impl R2AccumulatorSink {
     /// Opens an owner-local Round-2 accumulator [`T1`] and [`BlockStore`]
-    /// under the common Round-2 routing `r2_target`.
+    /// under the common Round-2 routing `r2_target`, registering `cancel`
+    /// once for the sink's lifetime.
     ///
     /// The phase comes from [`r2_accumulator_phase`]; a refused charge halves
     /// the opening, and every candidate, initial or reduced, passes through
@@ -1941,6 +1177,7 @@ impl R2AccumulatorSink {
         est_groups: u64,
         owners: usize,
         pool: &Arc<dyn MemoryPool>,
+        cancel: &CancellationToken,
     ) -> DataFusionResult<Self> {
         let (r2_pbits, r2_num_parts) = r2_target;
         let acc_desc = &layout.fold.accumulator;
@@ -1991,16 +1228,17 @@ impl R2AccumulatorSink {
             t1_res,
             t1_state,
             r2_store,
+            cancel_reg: T1CancelRegistration::new(cancel.clone()),
         })
     }
 
     /// Converts live deduplicated pairs in `table[skip_slot * pair_rw .. cap * pair_rw]`
     /// directly in place into `r2_t1` without building an intermediate `scratch_acc`.
     ///
-    /// Checks the query token on entry, polls `cancel` through
-    /// [`CancelFlag::check_hot`] every [`CANCEL_POLL_INTERVAL`] slots (with its
-    /// periodic token fallback), and passes the query token to every `T1` push
-    /// and pool flush.
+    /// Checks `cancel` on entry, polls `cancel` through
+    /// [`CancelFlag::check_hot`] every [`CANCEL_POLL_INTERVAL`] slots, passes
+    /// the no-flush token to [`T1::try_push_distinct_pair`], and passes the
+    /// retained atomic flag to every `T1` pool flush.
     ///
     /// # Errors
     ///
@@ -2024,6 +1262,7 @@ impl R2AccumulatorSink {
         let pair_rw = pair_desc.words();
         let sentinel = pair_desc.sentinel();
         cancel.check_boundary()?;
+        let cancel_flag = Some(self.cancel_reg.flag());
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
         let mut res = Ok(());
 
@@ -2044,7 +1283,7 @@ impl R2AccumulatorSink {
             let push_step = match r2_t1.try_push_distinct_pair(pair, pair_desc, distinct, token) {
                 Ok(T1PushOutcome::Ok) => Ok(()),
                 Ok(T1PushOutcome::PoolFull) => r2_t1
-                    .flush_pool_only_with_cancel(&mut self.r2_store, token)
+                    .flush_pool_only_with_cancel(&mut self.r2_store, cancel_flag)
                     .and_then(|()| r2_t1.try_push_distinct_pair(pair, pair_desc, distinct, token))
                     .and_then(|outcome| match outcome {
                         T1PushOutcome::Ok => Ok(()),
@@ -2064,8 +1303,8 @@ impl R2AccumulatorSink {
     }
 
     /// Pushes pre-accumulated records (used when `R2DenseSink` falls back on
-    /// an out-of-domain key), polling `cancel` per record interval and at
-    /// every flush, drain, and eviction.
+    /// an out-of-domain key), polling `cancel` per record interval and
+    /// passing the retained atomic flag to every `T1` flush, drain, and eviction.
     ///
     /// # Errors
     ///
@@ -2074,8 +1313,8 @@ impl R2AccumulatorSink {
     fn push_raw_accs(&mut self, accs: &[u64], cancel: &CancelFlag) -> DataFusionResult<()> {
         let acc_desc = &self.layout.fold.accumulator;
         let acc_rw = acc_desc.words();
+        let cancel_flag = Some(self.cancel_reg.flag());
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
-        let token = Some(cancel.token());
         for (idx, acc) in accs.chunks_exact(acc_rw).enumerate() {
             let step = if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
                 cancel.check_hot(idx)
@@ -2083,7 +1322,7 @@ impl R2AccumulatorSink {
                 Ok(())
             };
             if let Err(err) =
-                step.and_then(|()| r2_t1.push_cancellable(acc, &mut self.r2_store, token))
+                step.and_then(|()| r2_t1.push_cancellable(acc, &mut self.r2_store, cancel_flag))
             {
                 self.t1_state = r2_t1.suspend();
                 return Err(err);
@@ -2094,16 +1333,17 @@ impl R2AccumulatorSink {
     }
 
     /// Drains live accumulator slots and flushes every buffered block into
-    /// `r2_store`, then releases `t1_res`; `T1` polls the query token of
-    /// `cancel` at drain-slot, partition, and block transitions.
+    /// `r2_store`, then releases `t1_res`; `T1` polls the retained atomic
+    /// cancellation signal at drain-slot, partition, and block transitions.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] on cancellation or spill failure.
     fn finish(mut self, cancel: &CancelFlag) -> DataFusionResult<BlockStore> {
+        cancel.check_boundary()?;
         let acc_desc = &self.layout.fold.accumulator;
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
-        r2_t1.flush_and_drain_with_cancel(&mut self.r2_store, cancel.token())?;
+        r2_t1.flush_and_drain_with_cancel(&mut self.r2_store, Some(self.cancel_reg.flag()))?;
         drop(self.t1_storage);
         drop(self.t1_res);
         Ok(self.r2_store)
@@ -2332,5 +1572,721 @@ pub(super) mod tests {
         phase.fit_backoff_floor(&desc, crate::engine::t1::T1_PHASE_MIN_BYTES);
         let admitted = phase.admit_open_bytes(&desc, 33_696).expect("admits 33688");
         assert_eq!(admitted, 33_688);
+    }
+
+    /// Memory pool wrapper recording per-consumer growth calls and optionally
+    /// refusing the first growth of one named consumer after admission.
+    #[derive(Debug)]
+    struct RecordingPool {
+        inner: Arc<dyn MemoryPool>,
+        grows: std::sync::Mutex<Vec<(String, usize)>>,
+        refuse_consumer: Option<&'static str>,
+        refused_attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingPool {
+        /// Creates a recording pool with a finite `limit` in bytes.
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(GreedyMemoryPool::new(limit)),
+                grows: std::sync::Mutex::new(Vec::new()),
+                refuse_consumer: None,
+                refused_attempts: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        /// Creates a recording pool that refuses `try_grow` for `consumer`.
+        fn refusing(limit: usize, consumer: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(GreedyMemoryPool::new(limit)),
+                grows: std::sync::Mutex::new(Vec::new()),
+                refuse_consumer: Some(consumer),
+                refused_attempts: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        /// Returns the recorded successful growth sizes for `consumer`.
+        fn grows_for(&self, consumer: &str) -> Vec<usize> {
+            self.grows
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(c, _)| *c == consumer)
+                .map(|(_, n)| *n)
+                .collect()
+        }
+    }
+
+    impl std::fmt::Display for RecordingPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RecordingPool({})", self.inner)
+        }
+    }
+
+    impl MemoryPool for RecordingPool {
+        fn name(&self) -> &'static str {
+            "RecordingPool"
+        }
+        fn grow(&self, r: &MemoryReservation, n: usize) {
+            self.grows
+                .lock()
+                .expect("lock")
+                .push((r.consumer().name().to_owned(), n));
+            self.inner.grow(r, n);
+        }
+        fn shrink(&self, r: &MemoryReservation, n: usize) {
+            self.inner.shrink(r, n);
+        }
+        fn try_grow(&self, r: &MemoryReservation, n: usize) -> datafusion::error::Result<()> {
+            if self.refuse_consumer == Some(r.consumer().name()) {
+                self.refused_attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(datafusion::error::DataFusionError::ResourcesExhausted(
+                    format!("injected refusal for {}", r.consumer().name()),
+                ));
+            }
+            self.inner.try_grow(r, n)?;
+            self.grows
+                .lock()
+                .expect("lock")
+                .push((r.consumer().name().to_owned(), n));
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+        fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    /// Lazy multi-block [`PartitionInput`] streaming `total_rows` true 2-word
+    /// non-null pairs in fixed-size blocks without buffering the dataset.
+    struct StreamingPlainInput {
+        /// Total number of pair records streamed across all blocks.
+        total_rows: usize,
+        /// Number of records emitted per delivered block slice.
+        block_rows: usize,
+        /// Number of distinct groups `[0, span)`.
+        span: u64,
+        /// Distinct argument values cycled within each group.
+        distinct_per_group: u64,
+    }
+
+    impl super::PartitionInput for StreamingPlainInput {
+        /// Returns `self.total_rows` as the partition record estimate.
+        fn estimated_records(&self, _: u32) -> usize {
+            self.total_rows
+        }
+
+        /// Streams generated 3-word `[group, arg, sentinel]` records in chunks
+        /// of `self.block_rows` until `self.total_rows` or `Break(())`.
+        ///
+        /// # Errors
+        ///
+        /// Propagates any error returned by `visitor`.
+        fn visit_partition(
+            &self,
+            _: u32,
+            visitor: &mut dyn FnMut(&[u64]) -> datafusion::error::Result<std::ops::ControlFlow<()>>,
+        ) -> datafusion::error::Result<()> {
+            let mut buf = Vec::with_capacity(self.block_rows * 3);
+            let mut emitted = 0_usize;
+            while emitted < self.total_rows {
+                let take = (self.total_rows - emitted).min(self.block_rows);
+                buf.clear();
+                for j in 0..take {
+                    let idx = (emitted + j) as u64;
+                    let grp = idx % self.span;
+                    let arg = (idx / self.span) % self.distinct_per_group;
+                    buf.extend_from_slice(&[grp, arg, 1]);
+                }
+                if visitor(&buf)?.is_break() {
+                    break;
+                }
+                emitted += take;
+            }
+            Ok(())
+        }
+    }
+
+    /// Builds a plain non-null 2-word grouped distinct layout (2 key words,
+    /// 3 record words, no flags word, 3 accumulator words).
+    fn build_plain_2word_layout(
+        dense_domain: Option<(i64, u32)>,
+        colocated: bool,
+    ) -> Arc<super::super::plan::DistinctEngineLayout> {
+        use super::super::plan::{DistinctEngineLayout, KeyNullability};
+        use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+        use crate::fused::spec::AggregateOutputMode;
+        use arrow::datatypes::DataType;
+        let spec = FusedDistinctSpec {
+            group_cols: vec![(0, DataType::Int32)],
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                val_kind: DistinctValKind::I64,
+                data_type: DataType::Int64,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        Arc::new(
+            DistinctEngineLayout::try_new_with_nullability(
+                &spec,
+                None,
+                (colocated, false),
+                KeyNullability::ProvenNonNull,
+            )
+            .expect("plain non-null layout")
+            .with_domain_hints(Some(32), dense_domain),
+        )
+    }
+
+    /// Decodes rider-free plain 2-word accumulators `[group, sentinel, count]`.
+    fn decode_plain_r2_accs(
+        layout: &super::super::plan::DistinctEngineLayout,
+        store: &super::BlockStore,
+        parts: usize,
+    ) -> std::collections::BTreeMap<i64, u64> {
+        use crate::engine::owner::PartitionInput as _;
+        let rw = layout.fold.accumulator.words();
+        let mut out = std::collections::BTreeMap::new();
+        for p in 0..parts {
+            let _ = store.visit_partition(u32::try_from(p).unwrap_or(0), &mut |blk| {
+                for acc in blk.chunks_exact(rw) {
+                    let g = i64::from_ne_bytes(acc[0].to_ne_bytes());
+                    *out.entry(g).or_insert(0) += acc[rw - 1];
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            });
+        }
+        out
+    }
+
+    /// Reference map accumulating `(distinct_uids, sum, count_star, avg_sum, avg_count)` per group.
+    type RiderRefMap = std::collections::HashMap<
+        Option<i64>,
+        (std::collections::HashSet<i64>, i64, i64, f64, u64),
+    >;
+
+    /// Expected decoded accumulator tuple map matching `decode_r2_rider_accs`.
+    type RiderOutMap = std::collections::HashMap<Option<i64>, (i64, i64, i64, f64, u64)>;
+
+    /// Asserts true 2-word non-null identity layout, 128-byte ring size, exact
+    /// active vs retained governor charges, duplicate suppression, and genuine
+    /// 2-word hash-collision handling.
+    fn assert_plain_dense_accounting_and_collision(cancel: &tokio_util::sync::CancellationToken) {
+        use std::collections::BTreeMap;
+
+        assert_eq!(
+            core::mem::size_of::<crate::engine::dense::DenseIdentRing>(),
+            128
+        );
+        let plain = build_plain_2word_layout(Some((0, 16)), false);
+        let distinct = plain.fold.distinct.as_ref().expect("distinct");
+        assert_eq!(plain.fold.record.key_words, 2);
+        assert_eq!(plain.fold.record.words(), 3);
+        assert_eq!(distinct.flags_word, None);
+        assert_eq!(plain.fold.accumulator.key_words, 1);
+        assert_eq!(plain.fold.accumulator.words(), 3);
+        assert!(!plain.has_group_flags);
+        assert!(super::is_dense_identity_eligible(
+            &plain.fold.record,
+            &plain.fold.accumulator,
+            distinct,
+        ));
+        let mut p_in = crate::engine::owner::InMemoryPartitionInput::new(plain.fold.record.words());
+        let mut blk = Vec::new();
+        let home_a = super::hash_fixed::<2>(&[1, 10]).home(6, 2);
+        let mut arg_b = 11_u64;
+        while super::hash_fixed::<2>(&[1, arg_b]).home(6, 2) != home_a {
+            arg_b += 1;
+        }
+        for &(g, u) in &[
+            (0_u64, 1_u64),
+            (1, 10),
+            (1, arg_b),
+            (1, 10),
+            (1, arg_b),
+            (15, 999),
+        ] {
+            blk.extend_from_slice(&[g, u, 1]);
+        }
+        p_in.push_block(0, blk);
+        let rec_pool = RecordingPool::new(16 << 20);
+        let pool: Arc<dyn MemoryPool> = rec_pool.clone();
+        let (store, stats, active_ident_bytes) = super::fold_and_convert_owner_r1_measured(
+            &plain,
+            (2, 1),
+            &p_in,
+            &[0],
+            (3, 8),
+            &pool,
+            cancel,
+        )
+        .expect("plain dense");
+        assert!(stats.dense_r1_converted);
+        let expected_dense_bytes = 216 + 8 * 16_usize.div_ceil(2) + 8 * 16 * 3;
+        assert_eq!(expected_dense_bytes, 664);
+        assert_eq!(
+            rec_pool.grows_for("DistinctR2Dense"),
+            vec![expected_dense_bytes]
+        );
+        // Active identity slice at cap=64 is 16*64=1024 B, served inside the
+        // single retained 3-word pair backing allocation (64*24=1536 B).
+        assert_eq!(active_ident_bytes, 16 * 64);
+        assert_eq!(stats.cap_bytes, 64 * 24);
+        assert_eq!(rec_pool.grows_for("DistinctR1PairTable"), vec![64 * 24]);
+        assert!(stats.cap_bytes > active_ident_bytes);
+        assert_eq!(
+            decode_plain_r2_accs(&plain, store.as_ref().expect("store"), 8),
+            BTreeMap::from([(0, 1), (1, 2), (15, 1)]),
+            "duplicates must not increment distinct count and collisions must both count"
+        );
+        drop(store);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Asserts that `groups < est` performs exactly one same-depth reread even
+    /// when grant clamping leaves root and reread table capacities equal.
+    fn assert_grant_clamped_reread_fires_once(cancel: &tokio_util::sync::CancellationToken) {
+        use std::cell::Cell;
+        use std::collections::BTreeMap;
+
+        let plain = build_plain_2word_layout(Some((0, 16)), false);
+        let mut raw = crate::engine::owner::InMemoryPartitionInput::new(3);
+        let mut blk = Vec::with_capacity(8_000 * 3);
+        for grp in 0..16_u64 {
+            for arg in 0..500_u64 {
+                blk.extend_from_slice(&[grp, arg, 1]);
+            }
+        }
+        raw.push_block(0, blk);
+        let visits = Cell::new(0_usize);
+        let est_in = crate::engine::owner::recovery_tests::FixedEst {
+            inner: &raw,
+            est: Some(60_000),
+            visits: Some(&visits),
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 << 10));
+        let retries_before =
+            crate::engine::owner::TABLE_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+        let (store, stats) =
+            super::fold_and_convert_owner_r1(&plain, (2, 2), &est_in, &[0], (3, 8), &pool, cancel)
+                .expect("clamped reread");
+        let retries_after =
+            crate::engine::owner::TABLE_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(stats.dense_r1_converted);
+        assert!(retries_after > retries_before);
+        // 1 root + 1 same-depth reread + 8 child branches = 10 visits.
+        assert_eq!(
+            (visits.get(), stats.insert_failures, stats.sub_retries),
+            (10, 2, 1)
+        );
+        let got = decode_plain_r2_accs(&plain, store.as_ref().expect("store"), 8);
+        let exp: BTreeMap<i64, u64> = (0..16_i64).map(|g| (g, 500)).collect();
+        assert_eq!(got, exp);
+        drop(store);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Streams 100,000,000 true 2-word non-null pairs lazily across multi-block
+    /// chunks under a constrained grant that forces real subdivision/replay,
+    /// verifying retries, exact R2 counts, folded count, and zero leaked memory.
+    fn assert_streaming_2word_scale(cancel: &tokio_util::sync::CancellationToken) {
+        use std::collections::BTreeMap;
+        let plain = build_plain_2word_layout(Some((0, 64)), false);
+        let input = StreamingPlainInput {
+            total_rows: 100_000_000,
+            block_rows: 65_536,
+            span: 64,
+            distinct_per_group: 128,
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 << 10));
+        let (store, stats) =
+            super::fold_and_convert_owner_r1(&plain, (2, 2), &input, &[0], (3, 8), &pool, cancel)
+                .expect("streaming scale");
+        assert!(stats.dense_r1_converted);
+        assert!(
+            stats.insert_failures >= 1,
+            "expected constrained-grant fill"
+        );
+        assert!(stats.sub_retries >= 1, "expected constrained-grant split");
+        assert_eq!(stats.records_folded, 100_000_000);
+        let got = decode_plain_r2_accs(&plain, store.as_ref().expect("store"), 8);
+        let exp: BTreeMap<i64, u64> = (0..64_i64).map(|g| (g, 128)).collect();
+        assert_eq!(got, exp);
+        drop(store);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Finds two nonzero groups whose `route_hash.sub(2, 1)` values differ.
+    fn find_sibling_groups() -> [i32; 2] {
+        use super::KeyHash;
+        let mut sibling_g = [0_i32; 2];
+        let mut found = [false; 2];
+        for g in 1_i32..16 {
+            let b = usize::from(KeyHash::word(i64::from(g).cast_unsigned()).sub(2, 1) != 0);
+            if !found[b] {
+                sibling_g[b] = g;
+                found[b] = true;
+            }
+        }
+        assert!(found[0] && found[1]);
+        sibling_g
+    }
+
+    /// Appends one rider row to `buf` and updates the reference accumulator map.
+    fn push_rider_ref_row(
+        layout: &super::super::plan::DistinctEngineLayout,
+        buf: &mut Vec<u64>,
+        expected: &mut RiderRefMap,
+        row: (Option<i32>, Option<i64>, Option<i64>, Option<i16>),
+    ) {
+        let (grp, uid_opt, sum_opt, avg_opt) = row;
+        buf.extend_from_slice(&encode_r1_rider_pair(
+            layout, grp, uid_opt, sum_opt, avg_opt,
+        ));
+        let entry = expected.entry(grp.map(i64::from)).or_default();
+        if let Some(uid) = uid_opt {
+            entry.0.insert(uid);
+        }
+        if let Some(sv) = sum_opt {
+            entry.1 += sv;
+        }
+        entry.2 += 1;
+        if let Some(av) = avg_opt {
+            entry.3 += f64::from(av);
+            entry.4 += 1;
+        }
+    }
+
+    /// Builds a 3-block partition 0 plus partition 1 fixture exercising deep
+    /// split replay, mixed route-prefix siblings, null groups/args, and
+    /// duplicate rider rows across fill boundaries.
+    fn build_deep_split_fixture(
+        layout: &super::super::plan::DistinctEngineLayout,
+        sibling_g: [i32; 2],
+    ) -> (crate::engine::owner::InMemoryPartitionInput, RiderOutMap) {
+        let mut raw = crate::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+        let mut expected = RiderRefMap::new();
+        let (mut b0, mut b1, mut b2) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..4_500_i64 {
+            let g = if i % 41 == 0 {
+                None
+            } else if i % 7 == 0 {
+                Some(0)
+            } else if i % 3 == 0 {
+                Some(sibling_g[1])
+            } else {
+                Some(i32::try_from(i % 16).expect("i32"))
+            };
+            let u = if i % 17 == 0 { None } else { Some(i % 24) };
+            let s = Some((i % 13) + 1);
+            let a = (i % 11 != 0).then_some(i16::try_from((i % 9) + 1).expect("i16"));
+            let dst = if i < 1_500 {
+                &mut b0
+            } else if i < 3_000 {
+                &mut b1
+            } else {
+                &mut b2
+            };
+            push_rider_ref_row(layout, dst, &mut expected, (g, u, s, a));
+        }
+        raw.push_block(0, b0);
+        raw.push_block(0, b1);
+        raw.push_block(0, b2);
+        let mut p1_blk = Vec::new();
+        for i in 0..200_i64 {
+            let g = if i % 10 == 0 {
+                None
+            } else {
+                Some(i32::try_from(i % 16).expect("i32"))
+            };
+            let u = (i % 13 != 0).then_some(10_000 + (i % 20));
+            push_rider_ref_row(layout, &mut p1_blk, &mut expected, (g, u, Some(5), Some(7)));
+        }
+        raw.push_block(1, p1_blk);
+        let exp_out = expected
+            .into_iter()
+            .map(|(k, (s, sum_v, cs, av_s, av_c))| {
+                (
+                    k,
+                    (i64::try_from(s.len()).expect("len"), sum_v, cs, av_s, av_c),
+                )
+            })
+            .collect();
+        (raw, exp_out)
+    }
+
+    /// Asserts direct prefix-vs-full-key routing (`route_words == 1 < key_words == 3`)
+    /// through `probe_dense_ident_sub`.
+    fn assert_prefix_vs_full_key_routing(
+        layout: &super::super::plan::DistinctEngineLayout,
+        sibling_g: [i32; 2],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        use super::KeyHash;
+        let (target_g, other_g) = (sibling_g[0], sibling_g[1]);
+        let target_sub = KeyHash::word(i64::from(target_g).cast_unsigned()).sub(2, 1);
+        assert_ne!(
+            KeyHash::word(i64::from(other_g).cast_unsigned()).sub(2, 1),
+            target_sub
+        );
+        let mut keep_u = 1_i64;
+        while super::hash_fixed::<3>(&[
+            i64::from(target_g).cast_unsigned(),
+            keep_u.cast_unsigned(),
+            0,
+        ])
+        .sub(2, 1)
+            == target_sub
+        {
+            keep_u += 1;
+        }
+        let mut drop_u = 1_i64;
+        while super::hash_fixed::<3>(&[
+            i64::from(other_g).cast_unsigned(),
+            drop_u.cast_unsigned(),
+            0,
+        ])
+        .sub(2, 1)
+            != target_sub
+        {
+            drop_u += 1;
+        }
+        let mut pfx_in =
+            crate::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+        let mut pfx_blk = Vec::new();
+        pfx_blk.extend_from_slice(&encode_r1_rider_pair(
+            layout,
+            Some(target_g),
+            Some(keep_u),
+            Some(42),
+            Some(7),
+        ));
+        pfx_blk.extend_from_slice(&encode_r1_rider_pair(
+            layout,
+            Some(other_g),
+            Some(drop_u),
+            Some(99),
+            Some(9),
+        ));
+        pfx_in.push_block(0, pfx_blk);
+        let area_words =
+            crate::engine::region::dense_area_bytes(17, 0, layout.fold.accumulator.words() * 8)
+                .expect("area")
+                / 8;
+        let mut dense_buf = vec![0_u64; area_words];
+        let meta = super::DenseAreaMeta::open_from_desc(&mut dense_buf, 0, 16, 0, &layout.fold)
+            .expect("open meta");
+        let mut ident_table = vec![0_u64; 64 * 2];
+        let mut recs = 0_u64;
+        let cf = super::CancelFlag::new(cancel.clone());
+        let req = super::DenseIdentSubRequest {
+            fold: &layout.fold,
+            pbits: 2,
+            partition: 0,
+            depth: 1,
+            reread: 0,
+            sub: target_sub,
+            cap: 64,
+            full_at: 56,
+            cancel: &cf,
+        };
+        let (res, visit_res) = super::probe_dense_ident_sub(
+            &req,
+            &mut ident_table,
+            &mut dense_buf,
+            &meta,
+            &mut recs,
+            false,
+            &pfx_in,
+        );
+        visit_res.expect("prefix probe");
+        assert_eq!(res.outcome, super::DenseOutcome::Ok);
+        assert_eq!(
+            (recs, super::DenseAreaMeta::groups(&dense_buf)),
+            (1, 1),
+            "subdivision must filter by route prefix, not full key"
+        );
+        let acc_g = i64::from_ne_bytes(dense_buf[meta.idx_words].to_ne_bytes());
+        assert_eq!(acc_g, i64::from(target_g));
+    }
+
+    /// Asserts invalid-domain discard-before-replay, sparse-domain decline,
+    /// observed `DistinctR2Dense` reservation refusal after admission, and
+    /// cancellation release.
+    fn assert_fallback_and_cancel_paths(
+        layout: &Arc<super::super::plan::DistinctEngineLayout>,
+        raw: &crate::engine::owner::InMemoryPartitionInput,
+        pool2: &Arc<dyn MemoryPool>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        use super::super::tests::{
+            build_r1_rider_pair_layout_with_colocation, decode_r2_rider_accs,
+        };
+        use super::fold_and_convert_owner_r1;
+        use std::collections::BTreeMap;
+
+        // Invalid-domain discard-before-replay (zero partial commit).
+        let mut bad_in =
+            crate::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+        bad_in.push_block(
+            0,
+            encode_r1_rider_pair(layout, Some(2), Some(10), Some(11), Some(3)),
+        );
+        bad_in.push_block(
+            1,
+            encode_r1_rider_pair(layout, Some(2), Some(20), Some(22), Some(4)),
+        );
+        bad_in.push_block(
+            1,
+            encode_r1_rider_pair(layout, Some(2), Some(20), Some(5), Some(2)),
+        );
+        bad_in.push_block(
+            1,
+            encode_r1_rider_pair(layout, Some(77), Some(30), Some(9), Some(6)),
+        );
+        let (store_bad, _) =
+            fold_and_convert_owner_r1(layout, (2, 1), &bad_in, &[0, 1], (3, 8), pool2, cancel)
+                .expect("invalid domain replay");
+        let got_bad = decode_r2_rider_accs(layout, store_bad.as_ref().expect("store_bad"), 8);
+        assert_eq!(got_bad.get(&Some(2)), Some(&(2, 38, 3, 9.0, 3)));
+        assert_eq!(got_bad.get(&Some(77)), Some(&(1, 9, 1, 6.0, 1)));
+        drop(store_bad);
+        assert_eq!(pool2.reserved(), 0);
+
+        // Sparse domain declines dense cleanly.
+        let sparse = build_plain_2word_layout(Some((0, 1_000_000)), false);
+        let mut sp_in =
+            crate::engine::owner::InMemoryPartitionInput::new(sparse.fold.record.words());
+        sp_in.push_block(0, vec![0, 1, 1, 999_999, 2, 1]);
+        let (store_sp, stats_sp) =
+            fold_and_convert_owner_r1(&sparse, (2, 1), &sp_in, &[0], (3, 8), pool2, cancel)
+                .expect("sparse");
+        assert!(!stats_sp.dense_r1_converted);
+        assert_eq!(
+            decode_plain_r2_accs(&sparse, store_sp.as_ref().expect("sp"), 8),
+            BTreeMap::from([(0, 1), (999_999, 1)])
+        );
+        drop(store_sp);
+        assert_eq!(pool2.reserved(), 0);
+
+        // Observed `DistinctR2Dense` reservation refusal AFTER admission falls
+        // back cleanly to the ordinary route with zero retained bytes.
+        let refusing = RecordingPool::refusing(16 << 20, "DistinctR2Dense");
+        let refuse_pool: Arc<dyn MemoryPool> = refusing.clone();
+        let small_dom = build_r1_rider_pair_layout_with_colocation(Some((0, 16)), true);
+        let mut rf_in =
+            crate::engine::owner::InMemoryPartitionInput::new(small_dom.fold.record.words());
+        for i in 0..16_i32 {
+            rf_in.push_block(
+                0,
+                encode_r1_rider_pair(&small_dom, Some(i), Some(i64::from(i)), Some(3), Some(5)),
+            );
+        }
+        let (store_rf, stats_rf) = fold_and_convert_owner_r1(
+            &small_dom,
+            (2, 1),
+            &rf_in,
+            &[0],
+            (3, 8),
+            &refuse_pool,
+            cancel,
+        )
+        .expect("refused dense fallback");
+        assert!(
+            refusing
+                .refused_attempts
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "expected actual DistinctR2Dense reservation refusal after admission"
+        );
+        assert!(!stats_rf.dense_r1_converted);
+        let got_rf = decode_r2_rider_accs(&small_dom, store_rf.as_ref().expect("rf"), 8);
+        let exp_rf: std::collections::HashMap<Option<i64>, (i64, i64, i64, f64, u64)> =
+            (0..16_i64).map(|g| (Some(g), (1, 3, 1, 5.0, 1))).collect();
+        assert_eq!(got_rf, exp_rf);
+        drop(store_rf);
+        assert_eq!(refuse_pool.reserved(), 0);
+
+        // Cancellation returns query cancelled and releases all reservations.
+        let pre_cancel = tokio_util::sync::CancellationToken::new();
+        pre_cancel.cancel();
+        let Err(err) =
+            fold_and_convert_owner_r1(layout, (2, 1), raw, &[0], (3, 8), pool2, &pre_cancel)
+        else {
+            panic!("cancelled dense fold must fail");
+        };
+        assert!(err.to_string().contains("query cancelled"), "{err}");
+        assert_eq!(pool2.reserved(), 0);
+    }
+
+    /// Exercises `fold_and_convert_owner_r1` through the single shared
+    /// `DenseAreaMeta` + 16-entry full-key hash ring owner across true 2-word
+    /// non-null and 3-word nullable layouts, governor byte accounting,
+    /// grant-clamped same-depth reread, streaming 100M-row scale,
+    /// mixed-sibling multi-depth fill/split replay, prefix-vs-full-key routing,
+    /// forced hash collisions, null groups/args, fill-depth separation,
+    /// multi-partition accumulator survival, sparse/invalid domain fallback,
+    /// observed reservation refusal, and cancellation.
+    #[test]
+    fn distinct_identity_owner_split_replay_100m() {
+        use super::super::tests::{
+            build_r1_rider_pair_layout_with_colocation, decode_r2_rider_accs,
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert_plain_dense_accounting_and_collision(&cancel);
+        assert_grant_clamped_reread_fires_once(&cancel);
+        assert_streaming_2word_scale(&cancel);
+
+        let layout = build_r1_rider_pair_layout_with_colocation(Some((0, 16)), true);
+        assert_eq!(layout.fold.record.route_words, 1);
+        assert_eq!(layout.fold.record.key_words, 3);
+        let sibling_g = find_sibling_groups();
+        let (raw, exp2) = build_deep_split_fixture(&layout, sibling_g);
+
+        let est_in = crate::engine::owner::recovery_tests::FixedEst {
+            inner: &raw,
+            est: Some(32),
+            visits: None,
+        };
+        let pool2: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let (store2, stats2) = super::fold_and_convert_owner_r1(
+            &layout,
+            (2, 1),
+            &est_in,
+            &[0, 1],
+            (3, 8),
+            &pool2,
+            &cancel,
+        )
+        .expect("deep split replay");
+        assert!(stats2.dense_r1_converted);
+        assert!(stats2.sub_retries >= 1);
+        assert!(stats2.insert_failures >= 2);
+        let got2 = decode_r2_rider_accs(&layout, store2.as_ref().expect("store2"), 8);
+        let total_cs: i64 = got2.values().map(|v| v.2).sum();
+        assert_eq!((stats2.records_folded, total_cs), (4_700, 4_700));
+        assert_eq!(got2, exp2);
+        drop(store2);
+        assert_eq!(pool2.reserved(), 0);
+
+        assert_prefix_vs_full_key_routing(&layout, sibling_g, &cancel);
+
+        // Distinct fill-depth slots (`fills[0..3]`) must never alias across depths.
+        let mut hdr = vec![0_u64; 32];
+        super::DenseAreaMeta::advance_stream(&mut hdr, 0, 200, Some(100));
+        super::DenseAreaMeta::advance_stream(&mut hdr, 1, 400, Some(300));
+        super::DenseAreaMeta::advance_stream(&mut hdr, 2, 600, Some(500));
+        assert_eq!(super::DenseAreaMeta::quiet_records(&hdr, 1, 0), 100);
+        assert_eq!(super::DenseAreaMeta::quiet_records(&hdr, 1, 1), 300);
+        assert_eq!(super::DenseAreaMeta::quiet_records(&hdr, 2, 0), 300);
+        assert_eq!(super::DenseAreaMeta::quiet_records(&hdr, 2, 1), 500);
+        super::DenseAreaMeta::reset_partition_fills(&mut hdr);
+        assert_eq!(super::DenseAreaMeta::quiet_records(&hdr, 2, 1), 0);
+
+        assert_fallback_and_cancel_paths(&layout, &raw, &pool2, &cancel);
     }
 }

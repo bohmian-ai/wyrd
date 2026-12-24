@@ -75,8 +75,7 @@ fn admit_fp128_test_dict(
 ///
 /// Panics if concurrent workers diverge, capacities mismatch, or hashes differ.
 fn assert_fp128_single_flight_dict(
-    q1_reg: &crate::vortex_engine::german_str::SharedBorrowedDictRegistry,
-    q1_ctx: &mut vortex::array::ExecutionCtx,
+    q1_pool: &Arc<dyn MemoryPool>,
     retained: &RetainedFlatDict,
     dict_idx: usize,
     dict_entries: usize,
@@ -84,29 +83,17 @@ fn assert_fp128_single_flight_dict(
 ) -> Arc<crate::storage::file_cache::FlatDictFp128Table> {
     use std::sync::Barrier;
 
-    use vortex::array::dtype::{DType, Nullability};
-
-    let dtype = DType::Utf8(if retained.has_nulls() {
-        Nullability::Nullable
-    } else {
-        Nullability::NonNullable
-    });
-    let vb_arr = varbin_array_from_retained_flat_dict(retained.clone(), dtype);
-    let (slot, decoded) = q1_reg
-        .get_or_decode_varbinview(&vb_arr, q1_ctx)
-        .expect("q1 register dict");
     let barrier = Barrier::new(4);
     let worker_fps: Vec<Arc<crate::storage::file_cache::FlatDictFp128Table>> =
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(4);
             for _ in 0..4 {
                 let bar_ref = &barrier;
-                let dec_ref = &decoded;
                 handles.push(scope.spawn(move || {
                     bar_ref.wait();
-                    q1_reg
-                        .entry_fp128_for_decoded(slot, dec_ref)
-                        .expect("q1 single-flight entry_fp128_for_decoded")
+                    retained
+                        .entry_fp128(q1_pool, None)
+                        .expect("q1 single-flight entry_fp128")
                 }));
             }
             handles
@@ -143,7 +130,7 @@ fn assert_fp128_single_flight_dict(
     Arc::clone(&worker_fps[0])
 }
 
-/// Verifies Query 2 with a fresh pool and registry reuses every Query 1
+/// Verifies Query 2 with a fresh pool reuses every Query 1
 /// `Arc<FlatDictFp128Table>` with zero additional builds and drains its pool.
 ///
 /// # Panics
@@ -155,14 +142,10 @@ fn verify_fp128_query2_warm_reuse(
     q1_fps: &[Arc<crate::storage::file_cache::FlatDictFp128Table>],
 ) {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use vortex::array::dtype::{DType, Nullability};
 
-    use crate::vortex_engine::german_str::SharedBorrowedDictRegistry;
     use crate::storage::file_cache::flat_dict_fp128_builds;
 
     let q2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-    let q2_reg = SharedBorrowedDictRegistry::new(&q2_pool, false);
-    let mut q2_ctx = oracle_vortex_session().create_execution_ctx();
     let before_q2_builds = flat_dict_fp128_builds();
     for (d, key) in keys.iter().enumerate() {
         let retained = if d >= 2 {
@@ -178,17 +161,8 @@ fn verify_fp128_query2_warm_reuse(
         } else {
             RetainedFlatDict::Cached(cache.get_flat_dict(key).expect("warm flat dict hit"))
         };
-        let dtype = DType::Utf8(if retained.has_nulls() {
-            Nullability::Nullable
-        } else {
-            Nullability::NonNullable
-        });
-        let vb_arr = varbin_array_from_retained_flat_dict(retained, dtype);
-        let (slot, decoded) = q2_reg
-            .get_or_decode_varbinview(&vb_arr, &mut q2_ctx)
-            .expect("q2 register dict");
-        let fps = q2_reg
-            .entry_fp128_for_decoded(slot, &decoded)
+        let fps = retained
+            .entry_fp128(&q2_pool, None)
             .expect("q2 warm fp128 hit");
         assert!(
             Arc::ptr_eq(&q1_fps[d], &fps),
@@ -200,7 +174,6 @@ fn verify_fp128_query2_warm_reuse(
         0,
         "query 2 over warm ImmutableFileCache must perform 0 Fp128 builds"
     );
-    drop(q2_reg);
     assert_eq!(q2_pool.reserved(), 0, "query 2 MemoryPool must drain to 0");
 }
 
@@ -212,14 +185,10 @@ fn verify_fp128_query2_warm_reuse(
 /// Panics if pool charging, build count, or drop draining assertions fail.
 fn verify_fp128_uncached_pool_charging(dict_entries: usize, expected_fp_bytes: usize) {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use vortex::array::dtype::{DType, Nullability};
 
-    use crate::vortex_engine::german_str::SharedBorrowedDictRegistry;
     use crate::storage::file_cache::flat_dict_fp128_builds;
 
     let uncached_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-    let uncached_reg = SharedBorrowedDictRegistry::new(&uncached_pool, false);
-    let mut u_ctx = oracle_vortex_session().create_execution_ctx();
     let (u_flat, _) = build_fp128_test_flat_dict("uncached", dict_entries, false);
     let (u_nflat, u_nval) = build_fp128_test_flat_dict("uncached_null", dict_entries, true);
     let u_retained = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
@@ -235,29 +204,18 @@ fn verify_fp128_uncached_pool_charging(dict_entries: usize, expected_fp_bytes: u
             reservation: None,
         }));
     let before_uncached = flat_dict_fp128_builds();
-    let u_arr =
-        varbin_array_from_retained_flat_dict(u_retained, DType::Utf8(Nullability::NonNullable));
-    let (u_slot, u_dec) = uncached_reg
-        .get_or_decode_varbinview(&u_arr, &mut u_ctx)
-        .expect("register uncached dict");
-    let u_before_res = uncached_pool.reserved();
-    let u_fps = uncached_reg
-        .entry_fp128_for_decoded(u_slot, &u_dec)
+    let u_fps = u_retained
+        .entry_fp128(&uncached_pool, None)
         .expect("uncached fp128");
     assert_eq!(u_fps.len(), dict_entries);
     assert_eq!(
-        uncached_pool.reserved() - u_before_res,
+        uncached_pool.reserved(),
         expected_fp_bytes,
         "RetainedFlatDict::Uncached must charge exact Fp128 bytes to query MemoryPool"
     );
-    let un_arr =
-        varbin_array_from_retained_flat_dict(u_nretained, DType::Utf8(Nullability::Nullable));
-    let (un_slot, un_dec) = uncached_reg
-        .get_or_decode_varbinview(&un_arr, &mut u_ctx)
-        .expect("register uncached nullable dict");
     let un_before_res = uncached_pool.reserved();
-    let un_fps = uncached_reg
-        .entry_fp128_for_decoded(un_slot, &un_dec)
+    let un_fps = u_nretained
+        .entry_fp128(&uncached_pool, None)
         .expect("uncached nullable fp128");
     assert_eq!(un_fps.len(), dict_entries);
     assert_eq!(
@@ -268,13 +226,10 @@ fn verify_fp128_uncached_pool_charging(dict_entries: usize, expected_fp_bytes: u
     assert_eq!(flat_dict_fp128_builds() - before_uncached, 2);
     drop(u_fps);
     drop(un_fps);
-    drop(u_dec);
-    drop(un_dec);
-    drop(uncached_reg);
     assert_eq!(
         uncached_pool.reserved(),
         0,
-        "dropping uncached registry must drain query MemoryPool to 0"
+        "dropping uncached tables must drain query MemoryPool to 0"
     );
 }
 
@@ -337,18 +292,8 @@ fn verify_fp128_unpooled_clock_eviction_and_refusal(
     let d2_bytes = f2.retained_bytes();
     let tight_cache_budget = (d1_bytes + d2_bytes).max(d2_bytes + expected_fp_bytes);
     let unpooled_cache = ImmutableFileCache::new(tight_cache_budget, None);
-    let k1 = FlatDictKey {
-        tenant_id: tenant,
-        object: obj,
-        col_id: 901,
-        dict_slice_id: 0,
-    };
-    let k2 = FlatDictKey {
-        tenant_id: tenant,
-        object: obj,
-        col_id: 902,
-        dict_slice_id: 0,
-    };
+    let k1 = FlatDictKey::logical(tenant, obj, 901, 0);
+    let k2 = FlatDictKey::logical(tenant, obj, 902, 0);
     let _e1 = admit_fp128_test_dict(&unpooled_cache, k1, f1, None);
     let e2 = admit_fp128_test_dict(&unpooled_cache, k2, f2, None);
     let _fp2 = e2
@@ -394,12 +339,7 @@ fn verify_fp128_entry_identity_across_clear(
     dict_entries: usize,
     expected_fp_bytes: usize,
 ) {
-    let k1 = FlatDictKey {
-        tenant_id: tenant,
-        object: obj,
-        col_id: 901,
-        dict_slice_id: 0,
-    };
+    let k1 = FlatDictKey::logical(tenant, obj, 901, 0);
     let id_cache = ImmutableFileCache::new(64 << 20, None);
     let (fa, _) = build_fp128_test_flat_dict("entry_a", dict_entries, false);
     let (fb, _) = build_fp128_test_flat_dict("entry_b", dict_entries, false);
@@ -524,7 +464,6 @@ fn run_fp128_query1_single_flight(
     Vec<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
     usize,
 ) {
-    use crate::vortex_engine::german_str::SharedBorrowedDictRegistry;
     use crate::storage::file_cache::flat_dict_fp128_builds;
 
     let dict_count = retained_dicts.len();
@@ -533,21 +472,12 @@ fn run_fp128_query1_single_flight(
         .expect("oracle snapshot")
         .oracle_memory_used_bytes;
     let accounted_after_dicts = cache.flat_dicts_accounted_bytes().0;
-    let q1_reg = SharedBorrowedDictRegistry::new(q1_pool, false);
-    let mut q1_ctx = oracle_vortex_session().create_execution_ctx();
     let before_q1_builds = flat_dict_fp128_builds();
     let q1_fps: Vec<_> = retained_dicts
         .iter()
         .enumerate()
         .map(|(d, retained)| {
-            assert_fp128_single_flight_dict(
-                &q1_reg,
-                &mut q1_ctx,
-                retained,
-                d,
-                dict_entries,
-                expected_fp_bytes,
-            )
+            assert_fp128_single_flight_dict(q1_pool, retained, d, dict_entries, expected_fp_bytes)
         })
         .collect();
     assert_eq!(
@@ -569,7 +499,6 @@ fn run_fp128_query1_single_flight(
         dict_count * expected_fp_bytes,
         "query 1 cached Fp128 tables must charge exact bytes to OracleMetadataResources"
     );
-    drop(q1_reg);
     assert_eq!(
         q1_pool.reserved(),
         0,
@@ -653,12 +582,7 @@ fn verify_part1_cross_query_fp128_cache() {
     let mut keys = Vec::with_capacity(D);
     let mut retained_dicts = Vec::with_capacity(D);
     for d in 0..D {
-        let key = FlatDictKey {
-            tenant_id: tenant,
-            object: obj,
-            col_id: u32::try_from(100 + d).expect("col_id"),
-            dict_slice_id: 0,
-        };
+        let key = FlatDictKey::logical(tenant, obj, u32::try_from(100 + d).expect("col_id"), 0);
         keys.push(key);
         let (flat, validity) = build_fp128_test_flat_dict(&format!("col{d}"), DICT_ENTRIES, d >= 2);
         retained_dicts.push(admit_fp128_test_dict(&cache, key, flat, validity));
@@ -1421,6 +1345,7 @@ async fn write_prod_group_vortex_file(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(128_000),
             sort_values: true,
+            ..Default::default()
         })
         .with_btrblocks_builder(
             BtrBlocksCompressorBuilder::from_session(&prod_vx_session)
@@ -1435,14 +1360,12 @@ async fn write_prod_group_vortex_file(
         .with_strategy(prod_strategy)
         .writer(&mut sink, vx_dtype);
     writer.push(vx_arr).await.expect("push prod batch");
-    let seal = crate::vortex::VortexSeal::new(
-        prod_schema,
-        "dictionary-reuse-prod".to_owned(),
-        tenant,
-        None,
-    );
     let _ = writer
-        .finish_with_metadata(seal.segments().expect("seal segments"))
+        .finish_with_metadata(crate::test_fixtures::seal_segments(
+            prod_schema,
+            "dictionary-reuse-prod",
+            tenant,
+        ))
         .await
         .expect("finish prod vortex");
     let file_bytes = Bytes::from(sink);
@@ -1586,14 +1509,12 @@ async fn write_prod_multi_chunk_vortex_file(
         .push(multi_vx_arr)
         .await
         .expect("push multi batch");
-    let multi_seal = crate::vortex::VortexSeal::new(
-        prod_schema,
-        "dictionary-reuse-multi".to_owned(),
-        tenant,
-        None,
-    );
     let _ = multi_writer
-        .finish_with_metadata(multi_seal.segments().expect("multi seal segments"))
+        .finish_with_metadata(crate::test_fixtures::seal_segments(
+            prod_schema,
+            "dictionary-reuse-multi",
+            tenant,
+        ))
         .await
         .expect("finish multi vortex");
     let multi_file_bytes = Bytes::from(multi_sink);

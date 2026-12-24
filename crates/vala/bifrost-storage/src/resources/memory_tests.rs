@@ -1,4 +1,4 @@
-//! Unit tests for Oracle memory reservations, region depot, and phase grants.
+//! Unit tests for Oracle memory reservations, and region depot.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -6,16 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{
-    GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
-};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use futures_util::StreamExt as _;
 
 use super::{
-    MAX_OWNER_REGION_BYTES, MergePhaseGrant, OwnerRegionShare, PooledBytes, PooledVec, REGION_MIN,
-    RegionDepot, RetainedBatchStream, RetainedBatches, TrackedReservation,
-    UNKNOWN_POOL_FALLBACK_GRANT_BYTES, count_reservation_work, estimate_flat_tag_table_bytes,
+    PooledBytes, PooledVec, REGION_MIN, RegionDepot, RetainedBatchStream, RetainedBatches,
+    TrackedReservation, estimate_flat_tag_table_bytes,
 };
 
 /// Worker and scatter credits stay distinct from the directory holding them.
@@ -609,449 +606,6 @@ fn region_depot_reuses_compatible_storage_across_key_types() {
     assert_depot_fit_before_recharge_overlap_and_lru(&fit_depot);
 }
 
-/// Reported [`MemoryLimit`] mode for [`CustomLimitPool`].
-#[derive(Clone, Copy, Debug)]
-enum CustomLimitKind {
-    /// Reports [`MemoryLimit::Unknown`].
-    Unknown,
-    /// Reports [`MemoryLimit::Infinite`].
-    Infinite,
-}
-
-/// Test-only [`MemoryPool`] reporting a caller-chosen [`MemoryLimit`]
-/// (`Unknown` or `Infinite`) while tracking exact reserved bytes and
-/// optionally enforcing a hidden byte ceiling.
-#[derive(Debug)]
-struct CustomLimitPool {
-    /// Reported [`MemoryLimit`] kind returned by [`MemoryPool::memory_limit`].
-    reported_limit: CustomLimitKind,
-    /// Optional internal byte cap enforced by `try_grow`.
-    hidden_cap: Option<usize>,
-    /// Bytes currently reserved across all consumers.
-    reserved: AtomicUsize,
-}
-
-impl CustomLimitPool {
-    /// Creates a test pool reporting `reported_limit` with an optional
-    /// internal `hidden_cap`.
-    fn shared(reported_limit: CustomLimitKind, hidden_cap: Option<usize>) -> Arc<dyn MemoryPool> {
-        Arc::new(Self {
-            reported_limit,
-            hidden_cap,
-            reserved: AtomicUsize::new(0),
-        })
-    }
-}
-
-impl std::fmt::Display for CustomLimitPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "CustomLimitPool(limit={:?}, reserved={})",
-            self.reported_limit,
-            self.reserved.load(AtomicOrdering::Relaxed)
-        )
-    }
-}
-
-impl MemoryPool for CustomLimitPool {
-    fn name(&self) -> &'static str {
-        "CustomLimitPool"
-    }
-
-    fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
-        self.reserved.fetch_add(additional, AtomicOrdering::AcqRel);
-    }
-
-    fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
-        self.reserved.fetch_sub(shrink, AtomicOrdering::AcqRel);
-    }
-
-    fn try_grow(
-        &self,
-        _reservation: &MemoryReservation,
-        additional: usize,
-    ) -> DataFusionResult<()> {
-        let mut current = self.reserved.load(AtomicOrdering::Acquire);
-        loop {
-            let next = current.saturating_add(additional);
-            if let Some(cap) = self.hidden_cap
-                && next > cap
-            {
-                return Err(DataFusionError::ResourcesExhausted(format!(
-                    "custom pool hidden cap {cap} exceeded by {next}"
-                )));
-            }
-            match self.reserved.compare_exchange_weak(
-                current,
-                next,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    fn reserved(&self) -> usize {
-        self.reserved.load(AtomicOrdering::Acquire)
-    }
-
-    fn memory_limit(&self) -> MemoryLimit {
-        match self.reported_limit {
-            CustomLimitKind::Unknown => MemoryLimit::Unknown,
-            CustomLimitKind::Infinite => MemoryLimit::Infinite,
-        }
-    }
-}
-
-/// Verifies [`MergePhaseGrant`] admits once for a finite pool, divides
-/// cleanly across active outer and nested inner owners via
-/// [`OwnerRegionShare::sub_share`] without re-sampling `pool.reserved()`,
-/// and enforces 8-byte alignment.
-#[test]
-fn merge_phase_grant_divides_once_across_outer_and_inner_owners() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100_005));
-    let (grant_res, counts) =
-        count_reservation_work(|| MergePhaseGrant::acquire(&pool, "merge_outer_inner", 4, 0, None));
-    let grant = grant_res.expect("finite pool grant must succeed");
-    assert_eq!(
-        counts.pool_growth_calls, 1,
-        "phase grant must admit working set with a single pool reservation call"
-    );
-    assert_eq!(grant.active_owners(), 4);
-
-    // 100_005 / 4 = 25_001 -> REGION_MIN (4096)-aligned = 24_576; 24_576 * 4 = 98_304.
-    let outer: OwnerRegionShare = grant.owner_share();
-    assert_eq!(outer.owner_count(), 4);
-    assert_eq!(outer.bytes(), 24_576);
-    assert_eq!(outer.bytes() & (REGION_MIN - 1), 0);
-    assert_eq!(grant.admitted_bytes(), 98_304);
-    assert_eq!(grant.reserved_bytes(), 98_304);
-    assert_eq!(pool.reserved(), 98_304);
-
-    // Nested inner parallelism divides the existing share cleanly without
-    // re-sampling the pool (zero reservation work, invariant holds).
-    let (inner, inner_counts) = count_reservation_work(|| outer.sub_share(3));
-    assert_eq!(inner_counts.pool_growth_calls, 0);
-    assert_eq!(inner_counts.reservation_attempts, 0);
-    assert_eq!(inner.owner_count(), 12);
-    // 24_576 / 3 = 8_192 -> 8-byte aligned = 8_192.
-    assert_eq!(inner.bytes(), 8_192);
-    assert_eq!(inner.bytes() & 7, 0);
-    assert!(inner.bytes() * inner.owner_count() <= grant.admitted_bytes());
-
-    // Zero inner_owners clamps safely to 1.
-    assert_eq!(outer.sub_share(0), outer);
-
-    drop(grant);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// Verifies retained bytes (source backing, routing descriptors,
-/// destination reservations, outstanding output ownership) are deducted
-/// before reserving the merge-phase working set so the pool is never
-/// oversubscribed.
-#[test]
-fn merge_phase_grant_deducts_retained_bytes_to_prevent_oversubscription() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
-    // Simulate 16 KiB already reserved by an ingest/source owner.
-    let mut existing = TrackedReservation::new("ingest_retained", &pool);
-    existing.sync_exact(16 * 1024).expect("reserve 16 KiB");
-
-    // Reserve another 24 KiB for retained routing + output descriptors.
-    let retained = 24 * 1024;
-    let grant = MergePhaseGrant::acquire(&pool, "merge_retained", 2, retained, None)
-        .expect("grant with retained deduction must succeed");
-    assert_eq!(grant.retained_bytes(), retained);
-
-    // Remaining headroom: 64 KiB - 16 KiB - 24 KiB = 24 KiB -> 12 KiB per owner.
-    assert_eq!(grant.admitted_bytes(), 24 * 1024);
-    assert_eq!(grant.owner_share().bytes(), 12 * 1024);
-    assert_eq!(grant.owner_share().owner_count(), 2);
-    assert_eq!(pool.reserved(), 16 * 1024 + 24 * 1024);
-
-    // The 24 KiB headroom left for retained structures is actually available.
-    let mut dest = TrackedReservation::new("dest_output", &pool);
-    dest.sync_exact(retained)
-        .expect("deducted retained headroom must remain available in pool");
-    assert_eq!(pool.reserved(), 64 * 1024);
-
-    drop(dest);
-    drop(grant);
-    assert_eq!(pool.reserved(), 16 * 1024);
-
-    // When retained_bytes exceeds remaining headroom, admitted bytes is 0.
-    let zero_grant = MergePhaseGrant::acquire(&pool, "merge_retained_exceeds", 2, 60 * 1024, None)
-        .expect("oversubscribed retained deduction must yield 0, not error");
-    assert_eq!(zero_grant.admitted_bytes(), 0);
-    assert_eq!(zero_grant.owner_share().bytes(), 0);
-    assert_eq!(zero_grant.reserved_bytes(), 0);
-    assert_eq!(pool.reserved(), 16 * 1024);
-
-    drop(zero_grant);
-
-    // Explicit `Some(requested)` probe MUST deduct `retained_bytes` BEFORE
-    // admitting: 64 KiB pool - 16 KiB reserved - 24 KiB retained = 24 KiB max.
-    let capped_req =
-        MergePhaseGrant::acquire(&pool, "merge_retained_req", 2, retained, Some(40 * 1024))
-            .expect("explicit request with retained deduction must succeed");
-    assert!(
-        capped_req.admitted_bytes() <= 24 * 1024,
-        "explicit request must never starve retained_bytes: got {}",
-        capped_req.admitted_bytes()
-    );
-    let mut dest2 = TrackedReservation::new("dest_output_req", &pool);
-    dest2
-        .sync_exact(retained)
-        .expect("retained headroom must remain available after explicit-request grant");
-    assert!(pool.reserved() <= 64 * 1024);
-    drop(dest2);
-    drop(capped_req);
-
-    drop(existing);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// Verifies an exhausted finite pool yields `0` admitted bytes with no
-/// artificial upward floor and refuses in-grant charges cleanly.
-#[test]
-fn merge_phase_grant_exhausted_finite_pool_yields_zero_admitted_bytes() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024));
-    let mut holder = TrackedReservation::new("exhaust_pool", &pool);
-    holder.sync_exact(32 * 1024).expect("fill pool");
-
-    let grant = MergePhaseGrant::acquire(&pool, "merge_exhausted", 4, 0, Some(16 * 1024))
-        .expect("exhausted pool must yield 0-byte grant");
-    assert_eq!(grant.admitted_bytes(), 0);
-    assert_eq!(grant.owner_share().bytes(), 0);
-    assert_eq!(grant.owner_share().owner_count(), 4);
-    assert_eq!(grant.reserved_bytes(), 0);
-    assert_eq!(pool.reserved(), 32 * 1024);
-
-    // Zero-byte charge succeeds; any non-zero charge fails cleanly.
-    grant
-        .try_charge_within_grant(0)
-        .expect("zero-byte charge succeeds");
-    let err = grant
-        .try_charge_within_grant(8)
-        .expect_err("non-zero charge on 0-byte grant must fail");
-    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-    assert_eq!(grant.charged_bytes(), 0);
-    assert_eq!(pool.reserved(), 32 * 1024);
-
-    drop(grant);
-    drop(holder);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// Verifies [`MemoryLimit::Unknown`] never grants multi-GiB headroom,
-/// honors explicit `requested_working_bytes`, backs off cleanly against a
-/// hidden cap when `requested_working_bytes` is `None`, and settles to 0.
-#[test]
-fn merge_phase_grant_unknown_limit_bounds_conservatively_without_multi_gib_grant() {
-    // 1. Unknown limit with no hidden cap and no explicit request:
-    //    bounded by UNKNOWN_POOL_FALLBACK_GRANT_BYTES (64 MiB), never ~4 GiB.
-    let unknown_pool = CustomLimitPool::shared(CustomLimitKind::Unknown, None);
-    let grant = MergePhaseGrant::acquire(&unknown_pool, "merge_unknown_default", 4, 0, None)
-        .expect("unknown pool default fallback must succeed");
-    assert_eq!(grant.admitted_bytes(), UNKNOWN_POOL_FALLBACK_GRANT_BYTES);
-    assert!(
-        grant.owner_share().bytes() < MAX_OWNER_REGION_BYTES / 16,
-        "unknown pool must never pretend ~4 GiB is free"
-    );
-    assert_eq!(
-        grant.owner_share().bytes(),
-        (UNKNOWN_POOL_FALLBACK_GRANT_BYTES / 4) & !7
-    );
-    assert_eq!(unknown_pool.reserved(), grant.admitted_bytes());
-    drop(grant);
-    assert_eq!(unknown_pool.reserved(), 0);
-
-    // 2. Unknown limit with explicit requested_working_bytes honors request.
-    let bounded_grant = MergePhaseGrant::acquire(
-        &unknown_pool,
-        "merge_unknown_requested",
-        2,
-        0,
-        Some(512 * 1024),
-    )
-    .expect("unknown pool with explicit request must succeed");
-    assert_eq!(bounded_grant.admitted_bytes(), 512 * 1024);
-    assert_eq!(bounded_grant.owner_share().bytes(), 256 * 1024);
-    assert_eq!(unknown_pool.reserved(), 512 * 1024);
-    drop(bounded_grant);
-    assert_eq!(unknown_pool.reserved(), 0);
-
-    // 3. Unknown limit with a hidden 1 MiB ceiling:
-    //    - None request backs off cleanly into <= 1 MiB.
-    //    - Explicit 2 MiB request fails cleanly with ResourcesExhausted.
-    let capped_unknown = CustomLimitPool::shared(CustomLimitKind::Unknown, Some(1024 * 1024));
-    let backoff_grant =
-        MergePhaseGrant::acquire(&capped_unknown, "merge_unknown_backoff", 4, 0, None)
-            .expect("unknown pool with hidden cap must back off cleanly");
-    assert!(backoff_grant.admitted_bytes() > 0);
-    assert!(backoff_grant.admitted_bytes() <= 1024 * 1024);
-    assert_eq!(capped_unknown.reserved(), backoff_grant.admitted_bytes());
-    drop(backoff_grant);
-    assert_eq!(capped_unknown.reserved(), 0);
-
-    let capped_req_grant = MergePhaseGrant::acquire(
-        &capped_unknown,
-        "merge_unknown_over_cap",
-        2,
-        0,
-        Some(2 * 1024 * 1024),
-    )
-    .expect("explicit request above hidden unknown cap must back off into available headroom");
-    assert!(capped_req_grant.admitted_bytes() > 0);
-    assert!(capped_req_grant.admitted_bytes() <= 1024 * 1024);
-    assert_eq!(capped_unknown.reserved(), capped_req_grant.admitted_bytes());
-    drop(capped_req_grant);
-    assert_eq!(capped_unknown.reserved(), 0);
-}
-
-/// Verifies [`MemoryLimit::Infinite`] caps per-owner share at
-/// [`MAX_OWNER_REGION_BYTES`] (or `requested_working_bytes`), tracks actual
-/// usage on the phase reservation without fabricating multi-GiB upfront
-/// reservations, and releases 100% on `release_grant` / drop.
-#[test]
-fn merge_phase_grant_infinite_limit_caps_share_and_tracks_actual_usage() {
-    let inf_pool = CustomLimitPool::shared(CustomLimitKind::Infinite, None);
-    let mut grant = MergePhaseGrant::acquire(&inf_pool, "merge_infinite", 2, 0, None)
-        .expect("infinite pool grant must succeed");
-    assert_eq!(grant.owner_share().bytes(), MAX_OWNER_REGION_BYTES);
-    assert_eq!(grant.owner_share().owner_count(), 2);
-    assert_eq!(
-        inf_pool.reserved(),
-        0,
-        "infinite pool must not fabricate multi-GiB upfront reservation"
-    );
-
-    grant
-        .try_charge_within_grant(128 * 1024)
-        .expect("track actual usage on infinite grant");
-    assert_eq!(grant.charged_bytes(), 128 * 1024);
-    assert_eq!(grant.reserved_bytes(), 128 * 1024);
-    assert_eq!(inf_pool.reserved(), 128 * 1024);
-
-    grant.release_within_grant(64 * 1024);
-    assert_eq!(grant.charged_bytes(), 64 * 1024);
-    assert_eq!(inf_pool.reserved(), 64 * 1024);
-
-    grant.release_grant();
-    assert_eq!(grant.charged_bytes(), 0);
-    assert_eq!(grant.reserved_bytes(), 0);
-    assert_eq!(grant.admitted_bytes(), 0);
-    assert_eq!(inf_pool.reserved(), 0);
-
-    // Requested working bytes caps the infinite share.
-    let req_grant = MergePhaseGrant::acquire(&inf_pool, "merge_infinite_req", 4, 0, Some(4096))
-        .expect("infinite pool with requested cap must succeed");
-    assert_eq!(req_grant.owner_share().bytes(), 1024);
-    assert_eq!(req_grant.admitted_bytes(), 4096);
-    req_grant
-        .try_charge_within_grant(4096)
-        .expect("charge up to requested cap");
-    assert_eq!(inf_pool.reserved(), 4096);
-    let over = req_grant
-        .try_charge_within_grant(8)
-        .expect_err("charge past infinite grant cap must fail");
-    assert!(matches!(over, DataFusionError::ResourcesExhausted(_)));
-    drop(req_grant);
-    assert_eq!(inf_pool.reserved(), 0);
-}
-
-/// Verifies peak reserved bytes stay within the admitted phase grant with
-/// zero double-charging across concurrent owners, and settle to `0` on
-/// explicit `release_grant`, normal drop, error return, and async
-/// cancellation.
-#[tokio::test]
-async fn merge_phase_grant_no_double_charge_and_settles_on_drop_error_and_cancel() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
-
-    // 1. No double-charging: concurrent charges within admitted grant make
-    //    zero additional pool calls and keep pool.reserved() == admitted.
-    {
-        let mut grant =
-            MergePhaseGrant::acquire(&pool, "merge_no_double_charge", 4, 0, Some(32 * 1024))
-                .expect("admit 32 KiB");
-        assert_eq!(pool.reserved(), 32 * 1024);
-
-        let ((), counts) = count_reservation_work(|| {
-            for _ in 0..4 {
-                grant
-                    .try_charge_within_grant(8 * 1024)
-                    .expect("each owner charges its 8 KiB share");
-            }
-        });
-        assert_eq!(
-            counts.pool_growth_calls, 0,
-            "in-grant charges must not double-charge the MemoryPool"
-        );
-        assert_eq!(grant.charged_bytes(), 32 * 1024);
-        assert_eq!(pool.reserved(), 32 * 1024);
-
-        let over = grant
-            .try_charge_within_grant(8)
-            .expect_err("exceeding phase grant must fail cleanly");
-        assert!(matches!(over, DataFusionError::ResourcesExhausted(_)));
-        assert_eq!(pool.reserved(), 32 * 1024);
-
-        grant.release_within_grant(16 * 1024);
-        assert_eq!(grant.charged_bytes(), 16 * 1024);
-        assert_eq!(pool.reserved(), 32 * 1024);
-
-        grant.release_grant();
-        assert_eq!(pool.reserved(), 0);
-    }
-    assert_eq!(pool.reserved(), 0);
-
-    // 2. Error propagation settles reserved bytes to 0.
-    let err_run = || -> DataFusionResult<()> {
-        let grant = MergePhaseGrant::acquire(&pool, "merge_error_path", 2, 0, Some(16 * 1024))?;
-        assert_eq!(pool.reserved(), 16 * 1024);
-        grant.try_charge_within_grant(16 * 1024)?;
-        // Exceeding the grant returns Err via `?`, dropping `grant`.
-        grant.try_charge_within_grant(8)?;
-        Ok(())
-    };
-    assert!(matches!(
-        err_run(),
-        Err(DataFusionError::ResourcesExhausted(_))
-    ));
-    assert_eq!(
-        pool.reserved(),
-        0,
-        "error return must settle phase grant reservation to 0"
-    );
-
-    // 3. Async cancellation drops the phase grant and settles to 0.
-    let pool_cancel = Arc::clone(&pool);
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        let grant =
-            MergePhaseGrant::acquire(&pool_cancel, "merge_cancel_path", 2, 0, Some(24 * 1024))
-                .expect("admit 24 KiB");
-        grant
-            .try_charge_within_grant(12 * 1024)
-            .expect("charge 12 KiB");
-        let _ = tx.send(());
-        std::future::pending::<()>().await;
-        drop(grant);
-    });
-    rx.await.expect("task acquired grant");
-    assert_eq!(pool.reserved(), 24 * 1024);
-    handle.abort();
-    let _ = handle.await;
-    assert_eq!(
-        pool.reserved(),
-        0,
-        "cancelled task must release 100% of phase grant bytes"
-    );
-}
-
 #[test]
 fn reservation_over_capacity_returns_error_without_mutation() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
@@ -1122,17 +676,15 @@ fn region_depot_drops_over_half_pool_budget_and_parks_under() {
 fn region_depot_parks_beside_unspent_reservation_headroom() {
     let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let (depot, pool) = RegionDepot::for_pool(raw);
-    let grant = MergePhaseGrant::acquire(&pool, "beside", 1, 0, Some(40 << 20)).expect("grant");
-    grant.try_charge_within_grant(8 << 20).expect("charge");
+    let mut held = TrackedReservation::new("beside", &pool);
+    held.sync(40 << 20).expect("held");
     let r = depot.take(4 << 20);
     let again = depot.take(4 << 20);
-    grant.release_within_grant(4 << 20);
     depot.put(again);
     assert_eq!(depot.entries(), 0, "without beside, over C/2 drops");
-    grant.release_within_grant(4 << 20);
-    depot.parking_beside(grant.unspent_bytes(), || depot.put(r));
+    depot.parking_beside(held.reserved(), || depot.put(r));
     assert_eq!(depot.entries(), 1, "beside unspent headroom parks");
-    drop(grant);
+    drop(held);
     depot.trim();
     assert_eq!(pool.reserved(), 0);
 }
@@ -1141,17 +693,16 @@ fn region_depot_parks_beside_unspent_reservation_headroom() {
 fn region_depot_mid_statement_return_reuses_without_alloc() {
     let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let (depot, pool) = RegionDepot::for_pool(raw);
-    let grant = MergePhaseGrant::acquire(&pool, "mid", 1, 0, Some(40 << 20)).expect("grant");
-    grant.try_charge_within_grant(4 << 20).expect("charge");
+    let mut held = TrackedReservation::new("mid", &pool);
+    held.sync(40 << 20).expect("held");
     let r = depot.take(4 << 20);
-    grant.release_within_grant(4 << 20);
-    depot.parking_beside(grant.unspent_bytes(), || depot.put(r));
+    depot.parking_beside(held.reserved(), || depot.put(r));
     assert_eq!(depot.entries(), 1);
     let before_takes = depot.takes();
     let r2 = depot.take(4 << 20);
     assert_eq!(depot.takes(), before_takes + 1);
     drop(r2);
-    drop(grant);
+    drop(held);
     depot.trim();
     assert_eq!(pool.reserved(), 0);
 }
@@ -1165,10 +716,10 @@ fn governor_pressure_trims_depot_for_admission() {
     assert_eq!(depot.entries(), 1);
     let mut hog = TrackedReservation::new("hog", &pool);
     hog.sync(44 << 20).expect("hog");
-    let grant = MergePhaseGrant::acquire(&pool, "admit", 1, 0, Some(16 << 20)).expect("admit");
-    assert_eq!(grant.reserved_bytes(), 16 << 20);
+    let mut admitted = TrackedReservation::new("admit", &pool);
+    admitted.sync(16 << 20).expect("admit");
     assert_eq!(depot.entries(), 0);
-    drop(grant);
+    drop(admitted);
     drop(hog);
     assert_eq!(pool.reserved(), 0);
 }
@@ -1285,20 +836,6 @@ fn region_depot_concurrent_take_put_trim_never_wraps() {
     depot.trim();
     assert_eq!(depot.entries(), 0);
     assert_eq!(depot.parked_bytes(), 0);
-}
-
-#[test]
-fn independent_grants_enforce_separate_budgets() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
-    let a = MergePhaseGrant::acquire(&pool, "a", 1, 0, Some(8 << 20)).expect("a");
-    let b = MergePhaseGrant::acquire(&pool, "b", 1, 0, Some(4 << 20)).expect("b");
-    let a_before = a.charged_bytes();
-    assert!(b.try_charge_within_grant(16 << 20).is_err());
-    assert_eq!(a.charged_bytes(), a_before);
-    drop(b);
-    assert_eq!(pool.reserved(), a.reserved_bytes());
-    drop(a);
-    assert_eq!(pool.reserved(), 0);
 }
 
 /// Runs `count` bounded `Vec<T>` checkouts of exact `(elems, max_bytes)` and
@@ -1613,27 +1150,27 @@ fn warm_depot_t1_leases_stay_within_half_grant() {
 #[test]
 fn governed_root_reclaims_parked_buffers_before_refusing_and_drops_to_zero() {
     const MIB: usize = 1 << 20;
-    let (root, pool) = crate::resources::GovernedMemoryRoot::view_for_test(64 * MIB);
+    let (root, pool) = crate::resources::GovernedMemoryRoot::view_for_test(256 * MIB);
     let depot = Arc::clone(root.region_depot());
     for _ in 0..4 {
         depot.put_initialized_u64_vec(vec![0_u64; 2 * MIB / 8]);
     }
     assert_eq!((depot.parked_bytes(), root.reserved()), (8 * MIB, 8 * MIB));
     let mut occupant = TrackedReservation::new("occupant", &pool);
-    occupant.sync_exact(56 * MIB).expect("fits beside parked");
+    occupant.sync_exact(248 * MIB).expect("fits beside parked");
     assert_eq!(depot.parked_bytes(), 8 * MIB, "no reclaim while it fits");
     occupant
-        .sync_exact(59 * MIB)
+        .sync_exact(251 * MIB)
         .expect("reclaims parked bytes");
     assert_eq!(depot.parked_bytes(), 4 * MIB, "trims only the deficit");
-    assert_eq!(root.reserved(), 63 * MIB);
-    occupant.sync_exact(64 * MIB).expect("reclaims the rest");
-    assert_eq!((depot.parked_bytes(), root.reserved()), (0, 64 * MIB));
+    assert_eq!(root.reserved(), 255 * MIB);
+    occupant.sync_exact(256 * MIB).expect("reclaims the rest");
+    assert_eq!((depot.parked_bytes(), root.reserved()), (0, 256 * MIB));
     assert!(matches!(
-        occupant.sync_exact(64 * MIB + 1),
+        occupant.sync_exact(256 * MIB + 1),
         Err(DataFusionError::ResourcesExhausted(_))
     ));
-    assert_eq!(root.reserved(), 64 * MIB, "a refusal holds nothing");
+    assert_eq!(root.reserved(), 256 * MIB, "a refusal holds nothing");
     drop(occupant);
     assert_eq!(root.reserved(), 0);
     depot.put_initialized_u64_vec(vec![0_u64; 2 * MIB / 8]);
@@ -1669,17 +1206,17 @@ fn take_m(d: &RegionDepot, m: usize) -> Vec<u64> {
     d.try_take_initialized_u64_bounded(m * M / 8, m * M)
         .expect("kept")
 }
-/// Shared governed root enforces `C / 8` (`12 MiB` on `96 MiB`), evicting oldest.
+/// Shared governed root enforces `C / 32` (`3 MiB` on `96 MiB`), evicting oldest.
 /// # Panics
 /// Panics if soft-cap accounting or oldest-first eviction disagrees.
 #[test]
-fn governed_root_enforces_one_eighth_soft_ceiling_and_evicts_oldest() {
+fn governed_root_enforces_one_thirty_second_soft_ceiling_and_evicts_oldest() {
     let (root, _) = root96();
     let d = root.region_depot();
-    let ptrs: Vec<_> = (1_u64..=5).map(|t| put_m(d, 3, t)).collect();
-    assert_eq!(d.max_bytes(), 12 * M);
-    assert_eq!(stats(d, root.reserved()), (4, 12 * M, 12 * M, 1));
-    let kept: Vec<_> = (0..4).map(|_| take_m(d, 3)).collect();
+    let ptrs: Vec<_> = (1_u64..=4).map(|t| put_m(d, 1, t)).collect();
+    assert_eq!(d.max_bytes(), 3 * M);
+    assert_eq!(stats(d, root.reserved()), (3, 3 * M, 3 * M, 1));
+    let kept: Vec<_> = (0..3).map(|_| take_m(d, 1)).collect();
     let ps: Vec<_> = kept.iter().map(Vec::as_ptr).collect();
     assert!(!ps.contains(&ptrs[0]) && !kept.iter().any(|b| b[0] == 1));
     assert!(ptrs[1..].iter().all(|p| ps.contains(p)));
@@ -1696,7 +1233,7 @@ fn for_pool_keeps_one_sixth_soft_ceiling() {
     assert_eq!(d.max_bytes(), 16 * M);
     assert_eq!(stats(&d, pool.reserved()), (5, 15 * M, 15 * M, 0));
 }
-/// Refuses `> C / 2` without leak; keeps sole newest over `C / 8` until replaced.
+/// Refuses `> C / 2` without leak; keeps sole newest over `C / 32` (up to `C / 2`) until replaced.
 /// # Panics
 /// Panics if oversized parking leaks or the sole-newest rule is violated.
 #[test]
@@ -1720,21 +1257,21 @@ fn governed_root_refuses_over_half_and_preserves_sole_newest() {
 fn governed_root_transfers_reservation_on_exact_reuse_and_return() {
     let (root, pool) = root96();
     let d = root.region_depot();
-    put_m(d, 3, 1);
-    let newest = put_m(d, 3, 42);
+    put_m(d, 1, 1);
+    let newest = put_m(d, 1, 42);
     let mut occ = TrackedReservation::new("occ", &pool);
-    occ.sync_exact(88 * M).expect("occupant");
+    occ.sync_exact(94 * M).expect("occupant");
     let mut r = TrackedReservation::new("reuse", &pool);
-    let b = d.try_take_initialized_u64_vec(3 * M / 8, &mut r);
+    let b = d.try_take_initialized_u64_vec(M / 8, &mut r);
     let b = b.expect("hit");
     let got = (b.as_ptr(), b[0], d.takes(), d.allocs());
     assert_eq!(got, (newest, 42, 1, 0));
-    assert_eq!((d.trims(), r.reserved()), (1, 3 * M));
-    assert_eq!(stats(d, root.reserved()), (0, 0, 91 * M, 1));
+    assert_eq!((d.trims(), r.reserved()), (1, M));
+    assert_eq!(stats(d, root.reserved()), (0, 0, 95 * M, 1));
     drop(occ);
     d.put_initialized_u64_vec(b);
     drop(r);
-    assert_eq!(stats(d, root.reserved()), (1, 3 * M, 3 * M, 1));
+    assert_eq!(stats(d, root.reserved()), (1, M, M, 1));
 }
 /// Concurrent checkout/return/trim settles on `retire()`, rejects late puts, drops.
 /// # Panics

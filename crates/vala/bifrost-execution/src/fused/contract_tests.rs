@@ -36,11 +36,8 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use tokio::sync::{Notify, RwLock, watch};
 use url::Url;
-use vortex::array::IntoArray as _;
-use vortex::arrow::ArrowSessionExt as _;
-use vortex::file::WriteOptionsSessionExt as _;
-use vortex::io::object_store::ObjectStoreWrite;
 use vortex_datafusion::VortexFormat;
+use wyrd_spec::DataTenantId;
 
 use super::planner::fuse_vortex_plans;
 use super::test_support::{
@@ -51,13 +48,14 @@ use super::{
     FusedDictGroupExec, FusedDistinctRidersExec, FusedScalarAggregateExec, FusedTwoPassTopKExec,
     FusedUnorderedLimitExec, VortexTopKScanExec,
 };
+use crate::aggregate_exec::VortexAggregateExec;
 use crate::diagnostics::{
     BYTES_READ_METRIC, DICT_SLICES_MATERIALIZED_METRIC, FILES_OPENED_METRIC,
     FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, HASHES_COMPUTED_METRIC,
     SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC, TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
     enable_work_diagnostics_for_test,
 };
-use crate::vortex_engine::VortexAggregateExec;
+use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
 
 /// Object-store URL authority shared by the contract fixture and execution
 /// contexts.
@@ -108,9 +106,31 @@ fn contract_fixture_schema() -> SchemaRef {
     ]))
 }
 
+/// Stores `batch` at `path` as the file streaming ingest would write.
+///
+/// # Panics
+///
+/// Panics if writing the file or storing it fails.
+async fn put_vortex_file(raw_store: &Arc<dyn ObjectStore>, path: &str, batch: &RecordBatch) {
+    let mut writer = BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        batch.schema_ref(),
+        path,
+        VortexWriterOptions::default(),
+    )
+    .expect("open fixture writer");
+    writer.write(batch).expect("write fixture batch");
+    let (_, _, bytes) = writer
+        .finish(DataTenantId::new_v7(), None)
+        .expect("finish fixture file");
+    raw_store
+        .put(&ObjectPath::from(path), bytes.into())
+        .await
+        .expect("store fixture file");
+}
+
 /// Writes one [`ROWS_PER_FILE`]-row Vortex fixture file into `raw_store`.
 async fn write_contract_fixture_file(
-    session: &vortex::session::VortexSession,
     raw_store: &Arc<dyn ObjectStore>,
     schema: &SchemaRef,
     file_idx: usize,
@@ -168,22 +188,7 @@ async fn write_contract_fixture_file(
     )
     .expect("build contract fixture RecordBatch");
 
-    let vx_arr = session
-        .arrow()
-        .from_arrow_record_batch(batch.clone(), &batch.schema())
-        .expect("convert fixture batch to Vortex");
-    let path = ObjectPath::from(format!("parts/part-{file_idx}.vortex"));
-    let mut writer = ObjectStoreWrite::new(Arc::clone(raw_store), &path)
-        .await
-        .expect("open Vortex object-store writer");
-    session
-        .write_options()
-        .write(&mut writer, vx_arr.into_array().to_array_stream())
-        .await
-        .expect("write Vortex fixture file");
-    vortex::io::VortexWrite::shutdown(&mut writer)
-        .await
-        .expect("shutdown Vortex fixture writer");
+    put_vortex_file(raw_store, &format!("parts/part-{file_idx}.vortex"), &batch).await;
 }
 
 impl ContractFixture {
@@ -210,14 +215,7 @@ impl ContractFixture {
         let schema = contract_fixture_schema();
 
         for file_idx in 0..FIXTURE_FILES {
-            write_contract_fixture_file(
-                &session,
-                &raw_store,
-                &schema,
-                file_idx,
-                interleave_event_time,
-            )
-            .await;
+            write_contract_fixture_file(&raw_store, &schema, file_idx, interleave_event_time).await;
         }
 
         let plan_rt = RuntimeEnvBuilder::new()
@@ -1546,11 +1544,7 @@ async fn fused_operator_plan_pinning_and_split_file_warm_reuse() {
 
 /// Writes a 4-file, 100,000-row skewed Vortex fixture (80% heavy group + 32
 /// small groups) into `raw_store`.
-async fn write_skew_distinct_fixture(
-    session: &vortex::session::VortexSession,
-    raw_store: &Arc<dyn ObjectStore>,
-    schema: &SchemaRef,
-) {
+async fn write_skew_distinct_fixture(raw_store: &Arc<dyn ObjectStore>, schema: &SchemaRef) {
     let files = 4usize;
     let rows_per_file = 25_000usize;
     for file_idx in 0..files {
@@ -1574,22 +1568,7 @@ async fn write_skew_distinct_fixture(
             ],
         )
         .expect("build skew batch");
-        let vx_arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("convert skew batch to Vortex");
-        let path = ObjectPath::from(format!("parts/skew-{file_idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(raw_store), &path)
-            .await
-            .expect("open skew writer");
-        session
-            .write_options()
-            .write(&mut writer, vx_arr.into_array().to_array_stream())
-            .await
-            .expect("write skew Vortex file");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown skew writer");
+        put_vortex_file(raw_store, &format!("parts/skew-{file_idx}.vortex"), &batch).await;
     }
 }
 
@@ -1635,7 +1614,7 @@ async fn fused_distinct_skew_heavy_group_sql_contract() {
         Field::new("grp", DataType::Utf8, false),
         Field::new("user_id", DataType::Int64, false),
     ]));
-    write_skew_distinct_fixture(&session, &raw_store, &schema).await;
+    write_skew_distinct_fixture(&raw_store, &schema).await;
 
     let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         256 * 1024 * 1024,

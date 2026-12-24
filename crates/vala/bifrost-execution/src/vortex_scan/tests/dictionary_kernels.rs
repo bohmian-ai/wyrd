@@ -29,6 +29,7 @@ async fn write_dict_kernel_vortex_file(
             max_ndv_ratio: Some(0.65),
             max_rows: Some(max_dict_rows),
             sort_values: true,
+            ..Default::default()
         })
         .with_btrblocks_builder(
             BtrBlocksCompressorBuilder::from_session(vx_session)
@@ -57,9 +58,12 @@ async fn write_dict_kernel_vortex_file(
     for arr in v_batches {
         writer.push(arr).await.expect("push batch");
     }
-    let seal = crate::vortex::VortexSeal::new(schema, label.to_owned(), *FIXTURE_TENANT, None);
     let _ = writer
-        .finish_with_metadata(seal.segments().expect("seal segments"))
+        .finish_with_metadata(crate::test_fixtures::seal_segments(
+            schema,
+            label,
+            *FIXTURE_TENANT,
+        ))
         .await
         .expect("finish");
     Bytes::from(sink)
@@ -257,7 +261,7 @@ async fn verify_front_coded_lengths_warm_and_registry(
 ) {
     use vortex::layout::layouts::dict::FrontCodedDictCache as _;
 
-    use crate::vortex_engine::dict_eval::SharedDictEvalRegistry;
+    use crate::vortex_scan::dict_eval::SharedDictEvalRegistry;
 
     let (r1, r2) = tokio::join!(
         cache.decode_front_coded_async(tagged_utf8.clone(), session),
@@ -654,8 +658,8 @@ async fn verify_front_coded_lengths_sql_part2(long_ascii_prefix: &str, long_utf8
             "length-only query {q_idx} must perform ZERO full FlatDict string expansions"
         );
         assert_eq!(
-            stats.legacy_dict_fallbacks, 0,
-            "length-only query {q_idx} must have 0 legacy dictionary fallbacks"
+            stats.dict_fallbacks, 0,
+            "length-only query {q_idx} must have 0 dictionary fallbacks"
         );
     }
     let sql_decodes_after =
@@ -760,7 +764,7 @@ fn build_q27_dict_pool_and_batches(
 
 /// Writes the Q27 fixture batches to a warehouse Vortex file and verifies both
 /// `OCTET_LENGTH` and `LENGTH` Q27 SQL queries match DataFusion with zero
-/// `FlatDict` expansion and zero legacy fallbacks.
+/// `FlatDict` expansion and zero fallbacks.
 ///
 /// # Panics
 ///
@@ -832,8 +836,8 @@ async fn verify_q27_sql_parity_without_expansion(
             "Q27 query {q_idx} must perform ZERO full FlatDict string expansions"
         );
         assert_eq!(
-            stats.legacy_dict_fallbacks, 0,
-            "Q27 query {q_idx} must have 0 legacy dictionary fallbacks"
+            stats.dict_fallbacks, 0,
+            "Q27 query {q_idx} must have 0 dictionary fallbacks"
         );
     }
 }
@@ -1144,12 +1148,12 @@ fn verify_q27_bitpacked_codes_oom_and_charging(
     );
 }
 
-/// Builds a 3-row sliced `ArrowFallback` [`crate::vortex_engine::vector::DecodedSegment`]
+/// Builds a 3-row sliced `ArrowFallback` [`crate::vortex_scan::vector::DecodedSegment`]
 /// covering nullable `Int32`, non-null `Int64`, and nullable `Float64` arrays.
-fn build_arrow_fallback_test_segment() -> crate::vortex_engine::vector::DecodedSegment {
+fn build_arrow_fallback_test_segment() -> crate::vortex_scan::vector::DecodedSegment {
     use arrow::array::{Float64Array, Int32Array};
 
-    use crate::vortex_engine::vector::{DecodedSegment, VortexColumn};
+    use crate::vortex_scan::vector::{DecodedSegment, VortexColumn};
 
     let i32_arr: arrow::array::ArrayRef = Arc::new(Int32Array::from(vec![
         Some(-7),
@@ -1187,17 +1191,17 @@ fn build_arrow_fallback_test_segment() -> crate::vortex_engine::vector::DecodedS
 }
 
 /// Verifies hoisted `ArrowFallback` slice fast paths in
-/// `pack_fixed_col_into_u128` and `resolve_{i64,u64,f64}_segment` for both
+/// `pack_fixed_col_into_u128` and `resolve_u64_segment` for both
 /// non-null and nullable primitive Arrow arrays.
 ///
 /// # Panics
 ///
 /// Panics if packing or segment resolution outputs or validity flags mismatch.
 fn verify_hoisted_arrow_fallback_pack_and_resolve(vx_session: &VortexSession) {
-    use crate::vortex_engine::key_layout::FixedKeyCol;
-    use crate::vortex_engine::vector::{
-        DictValuesCache, PackColMode, pack_fixed_col_into_u128, resolve_f64_segment,
-        resolve_i64_segment, resolve_u64_segment,
+    use crate::aggregate_exec::key_layout::FixedKeyCol;
+    use crate::vortex_scan::vector::{
+        DictValuesCache, PackColMode, pack_fixed_col_into_u128, read_f64_col_row, read_i64_col_row,
+        resolve_u64_segment,
     };
 
     let mut exec_ctx = vx_session.create_execution_ctx();
@@ -1230,19 +1234,20 @@ fn verify_hoisted_arrow_fallback_pack_and_resolve(vx_session: &VortexSession) {
     assert_eq!(packed, vec![0u128, 42u128, 1_000_003u128]);
     assert_eq!(valid, vec![0u8, 1, 1]);
 
-    let mut i64_vals = Vec::new();
-    let i64_nulls = resolve_i64_segment(
-        &seg.columns[0],
-        3,
-        &mut dict_cache,
-        &mut exec_ctx,
-        &mut i64_vals,
-        &mut valid,
-    )
-    .expect("resolve arrow i32");
-    assert!(i64_nulls);
-    assert_eq!(i64_vals, vec![0, 42, 1_000_003]);
-    assert_eq!(valid, vec![0, 1, 1]);
+    let i64_vals: Vec<_> = (0..3)
+        .map(|row| {
+            read_i64_col_row(&seg.columns[0], row, &mut dict_cache, &mut exec_ctx)
+                .expect("read arrow i32")
+        })
+        .collect();
+    assert_eq!(i64_vals, [None, Some(42), Some(1_000_003)]);
+    let f64_vals: Vec<_> = (0..3)
+        .map(|row| {
+            read_f64_col_row(&seg.columns[2], row, &mut dict_cache, &mut exec_ctx)
+                .expect("read arrow f64")
+        })
+        .collect();
+    assert_eq!(f64_vals, [None, Some(3.25), Some(4.0)]);
 
     let mut u64_vals = Vec::new();
     let u64_nulls = resolve_u64_segment(
@@ -1256,20 +1261,6 @@ fn verify_hoisted_arrow_fallback_pack_and_resolve(vx_session: &VortexSession) {
     .expect("resolve arrow i64 as u64");
     assert!(!u64_nulls);
     assert_eq!(u64_vals, vec![20, 30, 40]);
-
-    let mut f64_vals = Vec::new();
-    let f64_nulls = resolve_f64_segment(
-        &seg.columns[2],
-        3,
-        &mut dict_cache,
-        &mut exec_ctx,
-        &mut f64_vals,
-        &mut valid,
-    )
-    .expect("resolve arrow f64");
-    assert!(f64_nulls);
-    assert_eq!(f64_vals, vec![0.0, 3.25, 4.0]);
-    assert_eq!(valid, vec![0, 1, 1]);
 }
 
 /// Deterministic realistic-scale Q27 test verifying that:
@@ -1283,7 +1274,7 @@ fn verify_hoisted_arrow_fallback_pack_and_resolve(vx_session: &VortexSession) {
 ///    Vortex's built-in scalar-fn pushdown declines), with zero full
 ///    `FlatDict` string expansion (`flat_dict_builds == 0`) and
 ///    `pool.reserved() == 0`;
-/// 3. `pack_fixed_col_into_u128` and `resolve_{i64,u64,f64}_segment`
+/// 3. `pack_fixed_col_into_u128` and `resolve_u64_segment`
 ///    hoisted `ArrowFallback` slice fast paths match expected values for
 ///    both non-null and nullable primitive Arrow arrays.
 #[tokio::test]

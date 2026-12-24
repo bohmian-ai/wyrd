@@ -278,12 +278,6 @@ impl Default for MetricOutputWidths {
     }
 }
 
-/// Return the canonical user-column schema of `bifrost.metrics.points`.
-#[must_use]
-pub fn canonical_metric_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(canonical_arrow_fields(METRIC_FIELDS)))
-}
-
 /// Validate a supplied canonical metric batch, including its per-kind shape.
 ///
 /// This extends the shared ledger validation with the one rule the ledger

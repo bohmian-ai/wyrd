@@ -5,10 +5,14 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::memory_pool::MemoryPool;
+use tokio_util::sync::CancellationToken;
 
 use crate::resources::memory::{RegionDepot, TrackedReservation};
 
 use super::owner::PartitionInput;
+use super::spill::{SealedSpillRun, SpillStore};
 use super::t1::BlockSink;
 
 /// Minimum chunk target (`64 KiB` in `u64` words) for initial bump storage.
@@ -305,6 +309,15 @@ struct PartSlabs {
     records: usize,
 }
 
+/// Optional governed disk-spill context attached to [`BlockStore`].
+struct BlockStoreSpillCtx {
+    disk_manager: Arc<DiskManager>,
+    pool: Arc<dyn MemoryPool>,
+    cancel: Option<CancellationToken>,
+    active: Option<Mutex<SpillStore>>,
+    sealed: Option<Arc<SealedSpillRun>>,
+}
+
 /// Bounded production block store whose partitions append spans into shared
 /// admitted chunks, so partition metadata changes once per flushed block.
 ///
@@ -326,6 +339,8 @@ pub(crate) struct BlockStore {
     /// to deliver; while nonzero, a fresh shared chunk is capped to it so a
     /// small final drain never opens a default-sized chunk.
     expected_words: usize,
+    /// Optional governed disk-spill context for out-of-core partition blocks.
+    spill: Option<BlockStoreSpillCtx>,
     /// Words [`PartitionInput::visit_partition`] has handed to visitors.
     #[cfg(test)]
     replayed_words: std::sync::atomic::AtomicU64,
@@ -406,9 +421,53 @@ impl BlockStore {
             total_records: 0,
             depot,
             expected_words: 0,
+            spill: None,
             #[cfg(test)]
             replayed_words: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Attaches a governed [`DiskManager`] so memory exhaustion during
+    /// [`BlockSink::flush_block`] transitions excess blocks to disk spill.
+    #[must_use]
+    pub(crate) fn with_spill_manager(
+        mut self,
+        disk_manager: Arc<DiskManager>,
+        pool: Arc<dyn MemoryPool>,
+        cancel: Option<CancellationToken>,
+    ) -> Self {
+        self.spill = Some(BlockStoreSpillCtx {
+            disk_manager,
+            pool,
+            cancel,
+            active: None,
+            sealed: None,
+        });
+        self
+    }
+
+    /// Flushes and seals any active disk-backed [`SpillStore`] before
+    /// partition refill begins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if cancelled or flushing the spill file fails.
+    pub(crate) fn seal_spill(&mut self) -> DataFusionResult<()> {
+        if let Some(ctx) = self.spill.as_mut()
+            && let Some(active) = ctx.active.take()
+        {
+            let store = active
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ctx.sealed = Some(store.seal(ctx.cancel.as_ref())?);
+        }
+        Ok(())
+    }
+
+    /// Returns the sealed disk run excess blocks moved to, if any (for tests).
+    #[cfg(test)]
+    pub(crate) fn sealed_spill(&self) -> Option<&Arc<SealedSpillRun>> {
+        self.spill.as_ref().and_then(|ctx| ctx.sealed.as_ref())
     }
 
     /// Returns the words visitors have read back from this store (for tests).
@@ -426,6 +485,7 @@ impl BlockStore {
     }
 
     /// Returns currently reserved bytes governing this store.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn reserved_bytes(&self) -> usize {
@@ -789,6 +849,29 @@ impl BlockSink for BlockStore {
             }
             self.chunks.truncate(chunks_len);
             self.shared_chunk = shared;
+            if matches!(err, DataFusionError::ResourcesExhausted(_))
+                && let Some(ctx) = self.spill.as_mut()
+            {
+                let store_mutex = if let Some(active) = ctx.active.as_mut() {
+                    active
+                } else {
+                    let opened = SpillStore::new(
+                        &ctx.disk_manager,
+                        self.num_parts,
+                        self.rec_words,
+                        &ctx.pool,
+                    )?;
+                    ctx.active.insert(Mutex::new(opened))
+                };
+                store_mutex
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .write_block(part, records, ctx.cancel.as_ref())?;
+                self.parts[part_idx].records += count;
+                self.total_records += count;
+                self.expected_words = self.expected_words.saturating_sub(records.len());
+                return Ok(());
+            }
             return Err(err);
         }
         self.parts[part_idx].records += count;
@@ -844,6 +927,24 @@ impl PartitionInput for BlockStore {
         partition: u32,
         visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
     ) -> DataFusionResult<()> {
+        if let Some(ctx) = self.spill.as_ref()
+            && let Some(sealed) = ctx.sealed.as_ref()
+        {
+            let mut stopped = false;
+            sealed.visit_partition_with_cancel(partition, ctx.cancel.as_ref(), &mut |slice| {
+                #[cfg(test)]
+                self.replayed_words
+                    .fetch_add(slice.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let flow = visitor(slice)?;
+                if matches!(flow, ControlFlow::Break(())) {
+                    stopped = true;
+                }
+                Ok(flow)
+            })?;
+            if stopped {
+                return Ok(());
+            }
+        }
         let Ok(p_idx) = usize::try_from(partition) else {
             return Ok(());
         };
@@ -986,6 +1087,35 @@ mod tests {
         store.flush_block(0, &big, 5_000).expect("retry");
         assert_eq!(visible(&store), [first, big].concat());
         assert_eq!(store.total_records(), 5_010);
+    }
+
+    /// The partition directory is charged before it is allocated: one byte
+    /// short refuses and keeps nothing, and an exact fit holds exactly it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the charge differs from the directory's size.
+    #[test]
+    fn directory_is_charged_before_it_is_allocated() {
+        const PARTS: usize = 2_048;
+        let bytes = PARTS * size_of::<PartSlabs>();
+        for limit in [bytes - 1, bytes] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            let res = TrackedReservation::new("bs_directory", &pool);
+            let mut store = BlockStore::new(PARTS, 2, res).expect("store");
+            assert_eq!(pool.reserved(), 0, "nothing is held before the first flush");
+            let opened = store.ensure_directory();
+            if limit == bytes {
+                opened.expect("exact fit");
+                assert_eq!((store.parts.len(), pool.reserved()), (PARTS, bytes));
+            } else {
+                assert!(matches!(
+                    opened,
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ));
+                assert_eq!((store.parts.capacity(), pool.reserved()), (0, 0));
+            }
+        }
     }
 
     /// Dirty scratch keeps its initialized length and contents across layouts

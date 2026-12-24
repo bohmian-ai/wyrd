@@ -34,6 +34,11 @@ test-support = [
 name = "wyrd-server"
 path = "src/main.rs"
 
+[[test]]
+name = "allocator_startup"
+path = "tests/allocator_startup.rs"
+harness = false
+
 [dependencies]
 wyrd-benchmark = { workspace = true }
 mimalloc = { workspace = true }

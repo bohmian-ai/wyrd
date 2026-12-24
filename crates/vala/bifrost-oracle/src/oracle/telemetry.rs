@@ -77,10 +77,6 @@ pub(crate) enum OracleAdmissionOutcome {
 }
 
 impl OracleAdmissionOutcome {
-    /// Every admission outcome used by benchmark telemetry fixtures.
-    #[cfg(feature = "bench-support")]
-    pub(crate) const ALL: [Self; 2] = [Self::Admitted, Self::Rejected];
-
     /// Return the canonical label value.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -109,16 +105,6 @@ pub(crate) enum OracleAdmissionReason {
 }
 
 impl OracleAdmissionReason {
-    /// Every wire value, projected by the benchmark label-domain contract.
-    #[cfg(feature = "bench-support")]
-    pub(crate) const ALL: [Self; 5] = [
-        Self::ClassCapacity,
-        Self::QueueFull,
-        Self::QueueDeadline,
-        Self::Membership,
-        Self::Shutdown,
-    ];
-
     /// Every `(outcome, reason)` pair an admission branch can emit.
     ///
     /// Oracle pre-registers exactly these series at zero, so an impossible
@@ -177,10 +163,6 @@ pub enum FragmentOutcome {
 }
 
 impl FragmentOutcome {
-    /// Every fragment outcome used by benchmark telemetry fixtures.
-    #[cfg(feature = "bench-support")]
-    pub(crate) const ALL: [Self; 2] = [Self::Success, Self::Failed];
-
     /// Returns the canonical low-cardinality metric label.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {

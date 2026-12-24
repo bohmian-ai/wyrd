@@ -29,9 +29,11 @@ use wyrd_sql::{MIGRATION_LEASE_WAIT, PoolConfig, SqlError, WyrdPostgres};
 /// Process-wide allocator for the server binary and its Monty workers.
 ///
 /// mimalloc serves every allocation; a worker process also counts its heap
-/// against its session's memory budget (see [`worker`]). Only this binary
-/// references mimalloc: a library that did would link mimalloc, and its
-/// load-time initialization, into every embedder such as the Python SDK.
+/// against its session's memory budget (see [`worker`]). Only the `wyrd-server`
+/// crate references mimalloc (this binary installs the global allocator and
+/// `wyrd_server::app::allocator` owns its purge helpers); no shared or client
+/// library depends on mimalloc, so embedders such as the Python SDK never link
+/// mimalloc or its load-time initialization.
 #[global_allocator]
 static GLOBAL: CountingMiMalloc = CountingMiMalloc;
 
@@ -388,34 +390,68 @@ fn run_process_entry(serve: impl FnOnce()) -> std::process::ExitCode {
 /// The worker check runs before any runtime, CLI, or telemetry exists, so a
 /// worker process holds only the interpreter thread and its own heap count.
 fn main() -> std::process::ExitCode {
-    run_process_entry(server_main)
+    // First, so the startup target covers the allocator, runtime, and CLI.
+    let boot_started = std::time::Instant::now();
+    // SAFETY: `main` runs once on the single OS main thread before any worker
+    // threads or Tokio runtime exist.
+    #[expect(
+        unsafe_code,
+        reason = "mimalloc option defaults require single-threaded main() startup"
+    )]
+    unsafe {
+        wyrd_server::app::allocator::configure_mimalloc_purging();
+    }
+    run_process_entry(|| server_main(boot_started))
 }
 
-/// Run the Wyrd server binary.
+/// Dispatches the parsed CLI subcommand or installs serve-mode process hooks
+/// before invoking `run_serve`.
 ///
-/// The CLI is parsed before any telemetry or serve initialization so the
-/// default serve path stays exactly what it was before the administrative
-/// subcommands existed; each subcommand owns its own exit code.
+/// # Errors
 ///
-/// # Panics
-/// Panics when argument parsing fails, which `clap` reports to the terminal
-/// before exiting.
-#[tokio::main]
-async fn server_main() {
-    // Parse the CLI before any telemetry/serve init so the serve path on the
-    // `None` arm stays byte-for-byte today's `run()`.
-    let cli = Cli::parse();
-    let result = match cli.command {
+/// Returns [`BootExit`] if serving or an administrative subcommand fails.
+async fn dispatch_command<F, Fut>(
+    command: Option<Command>,
+    mode: Option<ServeMode>,
+    run_serve: F,
+) -> Result<(), BootExit>
+where
+    F: FnOnce(Option<ServeMode>, fn() -> u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), BootExit>>,
+{
+    match command {
         None => {
+            wyrd_server::app::allocator::install_allocator_purge_hook();
             bifrost_oracle::oracle::register_process_rss_sampler(process_peak_rss_bytes);
-            Box::pin(run(cli.mode, committed_bytes)).await
+            run_serve(mode, committed_bytes).await
         }
         Some(Command::Init) => init().await,
         Some(Command::RecoverRoot) => recover_root().await,
         Some(Command::Migrate) => migrate().await,
         Some(Command::Setup(args)) => setup(args).await,
         Some(Command::CheckSpa) => check_spa().await,
-    };
+    }
+}
+
+/// Run the Wyrd server binary.
+///
+/// The CLI is parsed before any telemetry or serve initialization so the
+/// default serve path stays exactly what it was before the administrative
+/// subcommands existed; each subcommand owns its own exit code. `boot_started`
+/// is when the process was entered.
+///
+/// # Panics
+/// Panics when argument parsing fails, which `clap` reports to the terminal
+/// before exiting.
+#[tokio::main]
+async fn server_main(boot_started: std::time::Instant) {
+    // Parse the CLI before any telemetry/serve init so the serve path on the
+    // `None` arm stays byte-for-byte today's `run()`.
+    let cli = Cli::parse();
+    let result = dispatch_command(cli.command, cli.mode, |mode, committed| {
+        Box::pin(run(mode, committed, boot_started))
+    })
+    .await;
 
     let exit_code = match result {
         Ok(()) => 0,
@@ -1076,5 +1112,26 @@ mod tests {
             });
             assert!(ran);
         }
+    }
+
+    /// Verifies the production serve dispatch arm (`None` subcommand) installs
+    /// the allocator purge hook before invoking the server runner.
+    #[tokio::test]
+    async fn serve_dispatch_installs_allocator_purge_hook() {
+        wyrd_server::app::server::clear_allocator_purge_hook_for_test();
+        assert!(!wyrd_server::app::server::has_registered_allocator_purge_hook());
+
+        let mut saw_hook_before_run = false;
+        let res = super::dispatch_command(None, None, |_mode, _committed| {
+            saw_hook_before_run = wyrd_server::app::server::has_registered_allocator_purge_hook();
+            async { Ok(()) }
+        })
+        .await;
+        assert!(res.is_ok(), "serve dispatch must succeed");
+        assert!(
+            saw_hook_before_run,
+            "serve dispatch must register allocator purge hook before invoking app::run"
+        );
+        wyrd_server::app::server::clear_allocator_purge_hook_for_test();
     }
 }

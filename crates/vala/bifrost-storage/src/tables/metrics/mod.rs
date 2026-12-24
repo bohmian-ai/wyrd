@@ -5,9 +5,7 @@ pub mod projection;
 pub mod series;
 
 pub use points::PointsTable;
-pub use projection::{
-    MetricOutputWidths, canonical_metric_schema, project_resource_metrics, validate_metric_points,
-};
+pub use projection::{MetricOutputWidths, project_resource_metrics, validate_metric_points};
 pub use series::SeriesTable;
 
 #[cfg(test)]

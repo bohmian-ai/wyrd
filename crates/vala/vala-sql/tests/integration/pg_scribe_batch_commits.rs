@@ -78,6 +78,11 @@ pub(crate) mod pg_tests {
             (output, Self(summaries))
         }
 
+        /// Returns the total number of SQL statements recorded in this capture.
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+
         /// Counts executed statements whose summary starts with `prefix`.
         pub(crate) fn count(&self, prefix: &str) -> usize {
             self.0

@@ -6,10 +6,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Pinned DataFusion `MetricValue::Count` name for selected rows consumed by
-/// fused `COUNT(DISTINCT)` + rider state when work diagnostics are enabled.
-pub(crate) const FUSED_DISTINCT_RIDER_ROWS_METRIC: &str = "fused_distinct_rider_rows";
-
 /// Point-in-time snapshot of all 14 distinct-operator execution counters.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,19 +58,31 @@ pub struct DistinctMetricsSnapshot {
 
 /// Atomic telemetry collector shared across workers and merge owners of one
 /// [`super::FusedDistinctRidersExec`] execution.
+///
+/// Only the 7 counters read by [`Self::work_diag_counts`] compile in
+/// production; the 10 snapshot-only counters are compiled under `#[cfg(test)]`.
 #[derive(Debug, Default)]
 pub(crate) struct DistinctExecutionMetrics {
+    #[cfg(test)]
     input_rows: AtomicU64,
+    #[cfg(test)]
     qualifying_rows: AtomicU64,
+    #[cfg(test)]
     local_duplicate_hits: AtomicU64,
     emitted_pairs: AtomicU64,
+    #[cfg(test)]
     owner_partition_rows: AtomicU64,
+    #[cfg(test)]
     owner_partition_bytes: AtomicU64,
+    #[cfg(test)]
     owner_scratch_capacity: AtomicU64,
+    #[cfg(test)]
     owner_scratch_reuses: AtomicU64,
+    #[cfg(test)]
     dedup_occupancy: AtomicU64,
     bounded_insert_failures: AtomicU64,
     subdivision_retries: AtomicU64,
+    #[cfg(test)]
     rider_contributions: AtomicU64,
     #[cfg(test)]
     pub(crate) rescattered_pairs: AtomicU64,
@@ -82,6 +90,7 @@ pub(crate) struct DistinctExecutionMetrics {
     group_routed: AtomicU64,
     resplit_triggered: AtomicU64,
     region_growth_retries: AtomicU64,
+    #[cfg(test)]
     pair_record_words: AtomicU64,
     #[cfg(test)]
     round2_spilled_records: AtomicU64,
@@ -99,32 +108,37 @@ impl DistinctExecutionMetrics {
     /// Records ingest-phase worker counters in one batch update.
     pub(crate) fn record_ingest(
         &self,
-        input_rows: usize,
-        qualifying_rows: usize,
-        local_duplicate_hits: usize,
+        #[cfg(test)] input_rows: usize,
+        #[cfg(test)] qualifying_rows: usize,
+        #[cfg(test)] local_duplicate_hits: usize,
         emitted_pairs: usize,
-        rider_contributions: usize,
+        #[cfg(test)] rider_contributions: usize,
     ) {
-        self.input_rows
-            .fetch_add(to_u64(input_rows), Ordering::Relaxed);
-        self.qualifying_rows
-            .fetch_add(to_u64(qualifying_rows), Ordering::Relaxed);
-        self.local_duplicate_hits
-            .fetch_add(to_u64(local_duplicate_hits), Ordering::Relaxed);
         self.emitted_pairs
             .fetch_add(to_u64(emitted_pairs), Ordering::Relaxed);
-        self.rider_contributions
-            .fetch_add(to_u64(rider_contributions), Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            self.input_rows
+                .fetch_add(to_u64(input_rows), Ordering::Relaxed);
+            self.qualifying_rows
+                .fetch_add(to_u64(qualifying_rows), Ordering::Relaxed);
+            self.local_duplicate_hits
+                .fetch_add(to_u64(local_duplicate_hits), Ordering::Relaxed);
+            self.rider_contributions
+                .fetch_add(to_u64(rider_contributions), Ordering::Relaxed);
+        }
     }
 
     /// Records the pair record width, in `u64` words, one ingest worker
     /// executed with; the snapshot keeps the widest.
+    #[cfg(test)]
     pub(crate) fn record_pair_record_words(&self, words: usize) {
         self.pair_record_words
             .fetch_max(to_u64(words), Ordering::Relaxed);
     }
 
     /// Records scheduled owner-partition volume (`rows` and admitted `bytes`).
+    #[cfg(test)]
     pub(crate) fn record_owner_assignment(&self, rows: usize, bytes: usize) {
         self.owner_partition_rows
             .fetch_add(to_u64(rows), Ordering::Relaxed);
@@ -132,15 +146,9 @@ impl DistinctExecutionMetrics {
             .fetch_add(to_u64(bytes), Ordering::Relaxed);
     }
 
-    /// Records owner scratch capacity, reuse count, occupancy, bounded failures,
-    /// subdivision retries, and, in tests, Round-2 spill and replay volume.
+    /// Records owner telemetry counters: bounded failures, subdivision retries,
+    /// region-growth retries, and, in tests, scratch/occupancy/Round-2 counters.
     pub(crate) fn record_owner_telemetry(&self, stats: &super::merge::OwnerFoldStats) {
-        self.owner_scratch_capacity
-            .fetch_max(to_u64(stats.cap_bytes), Ordering::Relaxed);
-        self.owner_scratch_reuses
-            .fetch_add(stats.scratch_reuses, Ordering::Relaxed);
-        self.dedup_occupancy
-            .fetch_max(stats.groups_folded, Ordering::Relaxed);
         self.bounded_insert_failures
             .fetch_add(stats.insert_failures, Ordering::Relaxed);
         self.subdivision_retries
@@ -149,6 +157,12 @@ impl DistinctExecutionMetrics {
             .fetch_add(stats.region_growth_retries, Ordering::Relaxed);
         #[cfg(test)]
         {
+            self.owner_scratch_capacity
+                .fetch_max(to_u64(stats.cap_bytes), Ordering::Relaxed);
+            self.owner_scratch_reuses
+                .fetch_add(stats.scratch_reuses, Ordering::Relaxed);
+            self.dedup_occupancy
+                .fetch_max(stats.groups_folded, Ordering::Relaxed);
             self.round2_spilled_records
                 .fetch_add(stats.round2_spilled_records, Ordering::Relaxed);
             self.round2_replayed_words

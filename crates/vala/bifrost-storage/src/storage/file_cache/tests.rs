@@ -8,10 +8,10 @@ use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 
 use super::{
-    CacheAdmissionOutcome, CacheOutcome, ConditionEntry, ConditionKey, DictEvalEntry,
-    DictFilterKey, ExprFallibility, FlatDict, FlatDictKey, GranuleMatch, GranuleStats,
-    ImmutableFileCache, ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey,
-    StatScalar, UnwrappedSegment, UnwrappedSegmentKey, flat_dict::VARBIN_ARRAY_BUILD_COUNT,
+    CacheAdmissionError, CacheAdmissionOutcome, CacheOutcome, ChargedEntry, ColumnDict,
+    ColumnDictKey, DemandedGranules, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache,
+    ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, StatScalar,
+    UnwrappedSegment, UnwrappedSegmentKey, flat_dict::VARBIN_ARRAY_BUILD_COUNT,
 };
 
 /// Creates a fresh synthetic tenant identifier for unit tests.
@@ -20,6 +20,10 @@ fn tenant() -> DataTenantId {
 }
 
 /// Verifies tenant isolation for unwrapped segments and prepared file indexes.
+///
+/// # Panics
+///
+/// Panics if one tenant's entry is served to the other.
 fn assert_segment_and_index_tenant_isolation(
     cache: &ImmutableFileCache,
     tenant_a: DataTenantId,
@@ -80,7 +84,7 @@ fn assert_segment_and_index_tenant_isolation(
                             dict_code_range: None,
                             exact: true,
                         },
-                        granules: Vec::new(),
+                        granules: DemandedGranules::default(),
                     }],
                 })
             },
@@ -98,101 +102,17 @@ fn assert_segment_and_index_tenant_isolation(
     );
 }
 
-/// Verifies tenant isolation for dictionary filters and per-file granule
-/// condition masks.
-fn assert_filter_and_condition_tenant_isolation(
+/// Verifies tenant isolation for flat dictionaries.
+fn assert_flat_dict_tenant_isolation(
     cache: &ImmutableFileCache,
     tenant_a: DataTenantId,
     tenant_b: DataTenantId,
     obj: ObjectIdentity,
-    expr_hash: [u8; 32],
-) {
-    // 4. dict_filter_cache
-    let filter_a = cache
-        .get_or_insert_dict_filter(
-            DictFilterKey {
-                tenant_id: tenant_a,
-                object: obj,
-                col_id: 3,
-                dict_slice_id: 0,
-                expr_hash,
-            },
-            ExprFallibility::Infallible,
-            64,
-            || -> Result<_, ()> {
-                Ok(DictEvalEntry::BitVec {
-                    words: vec![0b10],
-                    len: 2,
-                })
-            },
-        )
-        .expect("filter a")
-        .expect("infallible admitted");
-    assert!(filter_a.is_cached());
-    assert!(
-        cache
-            .get_dict_filter(&DictFilterKey {
-                tenant_id: tenant_b,
-                object: obj,
-                col_id: 3,
-                dict_slice_id: 0,
-                expr_hash,
-            })
-            .is_none(),
-        "tenant B must never observe tenant A's dict filter"
-    );
-
-    // 5. condition_cache
-    let cond_a = cache
-        .get_or_insert_condition(
-            ConditionKey {
-                tenant_id: tenant_a,
-                object: obj,
-                predicate_hash: expr_hash,
-                visibility_epoch: 1,
-            },
-            128,
-            || -> Result<_, ()> {
-                Ok(ConditionEntry::new(vec![
-                    GranuleMatch::All(8_192),
-                    GranuleMatch::None,
-                ]))
-            },
-        )
-        .expect("cond a");
-    assert!(cond_a.is_cached());
-    assert_eq!(cond_a.value().part_total(), 8_192);
-    assert!(
-        cache
-            .get_condition(&ConditionKey {
-                tenant_id: tenant_b,
-                object: obj,
-                predicate_hash: expr_hash,
-                visibility_epoch: 1,
-            })
-            .is_none(),
-        "tenant B must never observe tenant A's condition entry"
-    );
-}
-
-/// Verifies tenant isolation for flat dictionaries, dictionary filters, and
-/// per-file granule condition masks.
-fn assert_dict_filter_and_condition_tenant_isolation(
-    cache: &ImmutableFileCache,
-    tenant_a: DataTenantId,
-    tenant_b: DataTenantId,
-    obj: ObjectIdentity,
-    expr_hash: [u8; 32],
 ) {
     // 3. FlatDict
     let dict_a = cache
         .get_or_insert_flat_dict(
-            FlatDictKey {
-                tenant_id: tenant_a,
-                object: obj,
-                col_id: 3,
-                dict_slice_id: 0,
-            },
+            FlatDictKey::logical(tenant_a, obj, 3, 0),
             128,
             || -> Result<_, ()> {
                 Ok(FlatDict {
@@ -210,33 +130,25 @@ fn assert_dict_filter_and_condition_tenant_isolation(
     assert_eq!(dict_a.value().byte_len(1), Some(5));
     assert!(
         cache
-            .get_flat_dict(&FlatDictKey {
-                tenant_id: tenant_b,
-                object: obj,
-                col_id: 3,
-                dict_slice_id: 0,
-            })
+            .get_flat_dict(&FlatDictKey::logical(tenant_b, obj, 3, 0))
             .is_none(),
         "tenant B must never observe tenant A's FlatDict"
     );
-
-    assert_filter_and_condition_tenant_isolation(cache, tenant_a, tenant_b, obj, expr_hash);
 }
 
 /// Verifies that two tenants with identical object identities, segment ids,
-/// column ids, expression hashes, and predicate hashes never share or see
-/// one another's cached entries across all five entry classes.
+/// and column ids never share or see one another's cached entries in any
+/// entry class.
 #[test]
-fn two_tenant_cache_isolation_across_all_five_entry_classes() {
+fn two_tenant_cache_isolation_across_all_entry_classes() {
     let oracle = crate::resources::OracleResources::for_test();
     let cache = ImmutableFileCache::new(8 << 20, Some(oracle.metadata()));
     let tenant_a = tenant();
     let tenant_b = tenant();
     let obj = ObjectIdentity::from_path("warehouse/hits/part-000.vortex", Some("v1"));
-    let expr_hash = *blake3::hash(b"like:%google%").as_bytes();
 
     assert_segment_and_index_tenant_isolation(&cache, tenant_a, tenant_b, obj);
-    assert_dict_filter_and_condition_tenant_isolation(&cache, tenant_a, tenant_b, obj, expr_hash);
+    assert_flat_dict_tenant_isolation(&cache, tenant_a, tenant_b, obj);
     cache.clear();
 }
 
@@ -517,54 +429,6 @@ fn concurrent_single_flight_coalesces_misses_and_recovers_on_error() {
     assert!(recovered.is_cached());
 }
 
-/// Verifies `dict_filter_cache` rejects fallible expressions without
-/// caching, and `condition_cache` populates all-none entries on Bloom
-/// misses with `part_total() == 0`.
-#[test]
-fn dict_filter_rejects_fallible_and_condition_cache_tracks_bloom_misses() {
-    let cache = ImmutableFileCache::new(4 << 20, None);
-    let t = tenant();
-    let obj = ObjectIdentity::from_path("warehouse/cond/part-000.vortex", None);
-    let expr_hash = *blake3::hash(b"cast_int_div").as_bytes();
-    let mut called = false;
-    let res = cache
-        .get_or_insert_dict_filter(
-            DictFilterKey {
-                tenant_id: t,
-                object: obj,
-                col_id: 1,
-                dict_slice_id: 0,
-                expr_hash,
-            },
-            ExprFallibility::Fallible,
-            64,
-            || -> Result<_, ()> {
-                called = true;
-                Ok(DictEvalEntry::Transform(vec![1, 2, 3]))
-            },
-        )
-        .expect("fallible check succeeds");
-    assert!(res.is_none(), "fallible expressions must be rejected");
-    assert!(!called, "builder must not be invoked for fallible expr");
-
-    // Bloom miss populates ConditionEntry::all_none with part_total == 0.
-    let bloom_key = ConditionKey {
-        tenant_id: t,
-        object: obj,
-        predicate_hash: *blake3::hash(b"userid=12345").as_bytes(),
-        visibility_epoch: 0,
-    };
-    let bloom_entry = cache
-        .get_or_insert_condition(bloom_key, 128, || -> Result<_, ()> {
-            Ok(ConditionEntry::all_none(16))
-        })
-        .expect("bloom miss admitted");
-    assert!(bloom_entry.is_cached());
-    assert_eq!(bloom_entry.value().part_total(), 0);
-    assert_eq!(bloom_entry.value().granules.len(), 16);
-    assert!(cache.get_condition(&bloom_key).is_some());
-}
-
 /// Proves that concurrent distinct keys cannot exceed the unified cache
 /// ceiling because `in_flight_bytes + resident_bytes` is reserved
 /// atomically before starting each build and decremented via RAII on
@@ -725,7 +589,7 @@ async fn cancelled_waiter_wakes_promptly_sync_and_async() {
     let release_clone = Arc::clone(&release_leader);
     let leader_task = tokio::spawn(async move {
         leader_cache
-            .get_or_insert_unwrapped_segment_async(key, 128, None, || async move {
+            .try_get_or_insert_unwrapped_segment_async(key, 128, None, || async move {
                 entered_clone.notify_one();
                 release_clone.notified().await;
                 Ok::<_, ()>(UnwrappedSegment {
@@ -746,7 +610,7 @@ async fn cancelled_waiter_wakes_promptly_sync_and_async() {
     });
     let started = std::time::Instant::now();
     let async_res = cache
-        .get_or_insert_unwrapped_segment_async(key, 128, Some(&async_cancel), || async {
+        .try_get_or_insert_unwrapped_segment_async(key, 128, Some(&async_cancel), || async {
             Ok::<_, ()>(UnwrappedSegment {
                 bytes: vortex::buffer::ByteBuffer::copy_from(b"should-not-run"),
             })
@@ -767,7 +631,7 @@ async fn cancelled_waiter_wakes_promptly_sync_and_async() {
     let sync_cache = Arc::clone(&cache);
     let sync_handle = thread::spawn(move || {
         let sync_started = std::time::Instant::now();
-        let res = sync_cache.get_or_insert_unwrapped_segment_cancellable(
+        let res = sync_cache.try_get_or_insert_unwrapped_segment_cancellable(
             key,
             128,
             &sync_cancel,
@@ -793,7 +657,95 @@ async fn cancelled_waiter_wakes_promptly_sync_and_async() {
         .await
         .expect("leader joined")
         .expect("leader ok");
-    assert!(leader_res.is_cached());
+    assert!(matches!(leader_res, CacheAdmissionOutcome::Cached(_)));
+}
+
+/// Concurrent callers of one metadata read, or of one field's statistics, run
+/// it once even when the cache declines to keep the result.
+///
+/// # Panics
+///
+/// Panics if a follower repeats the read or the build.
+#[tokio::test]
+async fn followers_share_a_result_the_cache_declines_to_keep() {
+    use super::{FieldMetadataKey, MetadataKind, PreparedColumnKey, TestFlightPause};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vortex::buffer::ByteBuffer;
+
+    let cache = ImmutableFileCache::new(4 << 20, None);
+    let tenant_id = tenant();
+    let object = ObjectIdentity::from_path("warehouse/declined/part-000.vortex", None);
+
+    let hook = TestFlightPause::new();
+    cache.set_prepared_index_pause(Some(Arc::clone(&hook)));
+    let key = FieldMetadataKey {
+        tenant_id,
+        object,
+        field: 3,
+        kind: MetadataKind::Bloom,
+        segment: 7,
+    };
+    let reads = AtomicUsize::new(0);
+    // Nothing is ever resident: the byte cache declined the segment.
+    let read = || {
+        cache.read_field_metadata(
+            key,
+            64,
+            || None,
+            || async {
+                reads.fetch_add(1, Ordering::SeqCst);
+                hook.wait_for_waiters(2).await;
+                Ok::<_, ()>(ByteBuffer::copy_from(b"oversized"))
+            },
+        )
+    };
+    let (a, b, c) = tokio::join!(read(), read(), read());
+    for shared in [a, b, c] {
+        assert_eq!(
+            shared.expect("read").expect("admitted").as_slice(),
+            b"oversized"
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    let hook = TestFlightPause::new();
+    hook.release();
+    cache.set_prepared_index_pause(Some(Arc::clone(&hook)));
+    cache.set_prepared_indexes_cap_for_test(Some(1_024));
+    let key = PreparedColumnKey {
+        tenant_id,
+        object,
+        field: 3,
+    };
+    let builds = AtomicUsize::new(0);
+    let build = || {
+        cache.try_get_or_insert_prepared_column_async(key, 64, None, || async {
+            builds.fetch_add(1, Ordering::SeqCst);
+            hook.wait_for_waiters(2).await;
+            Ok::<_, ()>(oversized_granules())
+        })
+    };
+    let (a, b, c) = tokio::join!(build(), build(), build());
+    assert!(matches!(a, Ok(CacheAdmissionOutcome::Uncached(_))));
+    assert!(matches!(b, Ok(CacheAdmissionOutcome::Refused)));
+    assert!(matches!(c, Ok(CacheAdmissionOutcome::Refused)));
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+}
+
+/// Granule statistics retaining more than one kibibyte.
+fn oversized_granules() -> super::PreparedColumnGranules {
+    super::PreparedColumnGranules(vec![GranuleStats {
+        row_range: (0, 8_192),
+        min: Some(StatScalar::Bytes(vec![0; 2_048])),
+        max: None,
+        non_null: None,
+        null_count: None,
+        nan_count: None,
+        sum_i128: None,
+        sum_overflow: false,
+        dict_code_range: None,
+        exact: false,
+    }])
 }
 
 /// Verifies `varbin_array_from_retained_flat_dict` pairs non-nullable and
@@ -1047,12 +999,7 @@ fn flat_dict_varbin_views_reuse_buffers_without_revalidation_or_cycles() {
             DType::Binary(Nullability::Nullable),
         ),
     ] {
-        let key = FlatDictKey {
-            tenant_id: t,
-            object: obj,
-            col_id,
-            dict_slice_id: 0,
-        };
+        let key = FlatDictKey::logical(t, obj, col_id, 0);
         assert_flat_dict_varbin_view_case(
             &oracle,
             &cache,
@@ -1121,12 +1068,7 @@ async fn unified_budget_shares_large_dicts_indexes_and_segments_without_shard_wa
     let obj = ObjectIdentity::from_path("warehouse/hits/unified-000.vortex", None);
 
     // 1. Admit 68 MiB-class FlatDict (> 128 MiB / 32 = 4 MiB, > 22% static split = 28 MiB).
-    let dict_key = FlatDictKey {
-        tenant_id: t,
-        object: obj,
-        col_id: 10,
-        dict_slice_id: 0,
-    };
+    let dict_key = FlatDictKey::logical(t, obj, 10, 0);
     let dict_outcome = cache
         .try_get_or_insert_flat_dict_cancellable(dict_key, 68 << 20, None, || {
             Ok::<_, ()>(FlatDict {
@@ -1201,12 +1143,12 @@ fn flat_dict_entry_hashes_cached_and_shared_across_views() {
     };
 
     let cache = ImmutableFileCache::new(1 << 20, None);
-    let key = FlatDictKey {
-        tenant_id: tenant(),
-        object: ObjectIdentity::from_path("warehouse/hits/hash_cache.vortex", None),
-        col_id: 11,
-        dict_slice_id: 0,
-    };
+    let key = FlatDictKey::logical(
+        tenant(),
+        ObjectIdentity::from_path("warehouse/hits/hash_cache.vortex", None),
+        11,
+        0,
+    );
     let entries = ["", "https://example.com/a", "https://example.com/b"];
     let mut offsets = vec![0_u32];
     let mut bytes = Vec::new();
@@ -1260,5 +1202,370 @@ fn flat_dict_entry_hashes_cached_and_shared_across_views() {
         hashes.as_ptr(),
         extracted_hashes.as_ptr(),
         "cached leaf view must share exact entry_hashes allocation"
+    );
+}
+
+/// Fills a two-value [`ColumnDict`] of three rows with a NULL middle row.
+fn sample_column_dict() -> ColumnDict {
+    ColumnDict {
+        flat: FlatDict {
+            offsets: vortex::buffer::Buffer::from(vec![0_u32, 0, 5]),
+            bytes: b"value".to_vec(),
+            is_sorted: true,
+            empty_code: Some(0),
+            is_binary: false,
+        },
+        codes: vortex::buffer::Buffer::from(vec![1_u32, 0, 0]),
+        validity: Some([true, false, true].into_iter().collect()),
+    }
+}
+
+/// Builds or joins the table under `key`, claiming `bytes` for it and
+/// counting completed prepares in `prepared`.
+///
+/// # Errors
+///
+/// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires first.
+async fn open_column_dict(
+    cache: &ImmutableFileCache,
+    key: ColumnDictKey,
+    bytes: usize,
+    cancel: &tokio_util::sync::CancellationToken,
+    prepared: &AtomicUsize,
+) -> Result<CacheAdmissionOutcome<ColumnDict>, CacheAdmissionError<()>> {
+    cache
+        .try_get_or_build_column_dict_async(key, Some(cancel), || async {
+            prepared.fetch_add(1, Ordering::SeqCst);
+            Ok((bytes, || Ok(sample_column_dict())))
+        })
+        .await
+}
+
+/// Unwraps the resident entry of a build that must have been admitted.
+///
+/// # Panics
+///
+/// Panics when the build failed or was not admitted.
+fn resident(
+    outcome: Result<CacheAdmissionOutcome<ColumnDict>, CacheAdmissionError<()>>,
+) -> Arc<ChargedEntry<ColumnDict>> {
+    match outcome {
+        Ok(CacheAdmissionOutcome::Cached(entry)) => entry,
+        other => panic!("the table must be admitted: {other:?}"),
+    }
+}
+
+/// One leader builds a whole-column table while concurrent openers wait and
+/// share its entry, a cancelled waiter leaves at once, other tenants, objects
+/// and columns miss it, and its exact bytes plus one fingerprint per value are
+/// charged until the last borrower drops.
+///
+/// # Panics
+///
+/// Panics when a table is built twice, aliased, or mischarged.
+#[tokio::test]
+async fn column_dict_builds_once_for_concurrent_openers() {
+    use super::TestFlightPause;
+    use super::entries::RetainedBytes as _;
+    use tokio_util::sync::CancellationToken;
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || {
+        oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes
+    };
+    let idle = used();
+    let cache = Arc::new(ImmutableFileCache::new(1 << 20, Some(oracle.metadata())));
+    let bytes = sample_column_dict().retained_bytes();
+    let key = ColumnDictKey {
+        tenant_id: tenant(),
+        object: ObjectIdentity::from_path("warehouse/column/part-000.vortex", None),
+        column: 3,
+    };
+    let (live, prepared) = (CancellationToken::new(), Arc::new(AtomicUsize::new(0)));
+    let first = resident(open_column_dict(&cache, key, bytes, &live, &prepared).await);
+    assert_eq!(first.value(), &sample_column_dict());
+    assert_eq!(first.retained_bytes(), bytes, "the reservation is exact");
+    assert_eq!(used(), idle + bytes);
+    let table = first.entry_fp128(None).expect("fingerprints");
+    assert_eq!(table.len(), 2, "one fingerprint per distinct value");
+    assert_eq!(used(), idle + bytes + table.charged_bytes());
+    for other in [
+        ColumnDictKey {
+            tenant_id: tenant(),
+            ..key
+        },
+        ColumnDictKey { column: 4, ..key },
+        ColumnDictKey {
+            object: ObjectIdentity::from_path("warehouse/column/part-001.vortex", None),
+            ..key
+        },
+    ] {
+        assert!(
+            cache.get_column_dict(&other).is_none(),
+            "{other:?} aliases {key:?}"
+        );
+    }
+    drop((first, table));
+    cache.clear();
+    assert_eq!(
+        used(),
+        idle,
+        "clearing releases the table and its fingerprints"
+    );
+
+    prepared.store(0, Ordering::SeqCst);
+    let pause = TestFlightPause::new();
+    cache.set_flat_dict_pause(Some(Arc::clone(&pause)));
+    let open = |cancel: CancellationToken| {
+        let (cache, prepared) = (Arc::clone(&cache), Arc::clone(&prepared));
+        tokio::spawn(async move { open_column_dict(&cache, key, bytes, &cancel, &prepared).await })
+    };
+    let leader = open(live.clone());
+    pause.wait_leader_entered().await;
+    let cancelled = CancellationToken::new();
+    let waiters = [open(live.clone()), open(live.clone())];
+    let leaving = open(cancelled.clone());
+    pause.wait_for_waiters(3).await;
+    cancelled.cancel();
+    assert_eq!(
+        leaving
+            .await
+            .expect("join")
+            .expect_err("a cancelled waiter leaves"),
+        CacheAdmissionError::Cancelled
+    );
+    pause.release();
+    let led = resident(leader.await.expect("join"));
+    for waiter in waiters {
+        assert!(Arc::ptr_eq(&led, &resident(waiter.await.expect("join"))));
+    }
+    assert_eq!(
+        prepared.load(Ordering::SeqCst),
+        1,
+        "waiters reuse the one build"
+    );
+}
+
+/// A leader that fails, is refused its bytes, or is dropped mid-build leaves
+/// no entry and no charge, and the waiter behind it builds the table instead.
+///
+/// # Panics
+///
+/// Panics when a waiter inherits its leader's failure or a charge remains.
+#[tokio::test]
+async fn column_dict_build_passes_to_a_waiter_when_its_leader_stops() {
+    use super::TestFlightPause;
+    use super::entries::RetainedBytes as _;
+    use tokio_util::sync::CancellationToken;
+
+    /// How the leader of one round stops.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stop {
+        /// Its preparation returns an error.
+        Fails,
+        /// The cache refuses the bytes it asks for.
+        Refused,
+        /// Its future is dropped before the table exists.
+        Dropped,
+    }
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || {
+        oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes
+    };
+    let idle = used();
+    let cache = Arc::new(ImmutableFileCache::new(1 << 20, Some(oracle.metadata())));
+    let bytes = sample_column_dict().retained_bytes();
+    let live = CancellationToken::new();
+    for (column, stop) in (0_u32..).zip([Stop::Fails, Stop::Refused, Stop::Dropped]) {
+        let key = ColumnDictKey {
+            tenant_id: tenant(),
+            object: ObjectIdentity::from_path("warehouse/column/stops.vortex", None),
+            column,
+        };
+        let probe = open_column_dict(&cache, key, 2 << 20, &live, &AtomicUsize::new(0)).await;
+        assert!(
+            matches!(probe, Ok(CacheAdmissionOutcome::Refused)),
+            "{stop:?}: {probe:?}"
+        );
+        assert_eq!(
+            (used(), cache.accounted_bytes()),
+            (idle, (0, 0)),
+            "{stop:?}"
+        );
+        let built =
+            resident(open_column_dict(&cache, key, bytes, &live, &AtomicUsize::new(0)).await);
+        drop(built);
+        cache.clear();
+
+        let pause = TestFlightPause::new();
+        cache.set_flat_dict_pause(Some(Arc::clone(&pause)));
+        let leader = {
+            let (cache, live) = (Arc::clone(&cache), live.clone());
+            tokio::spawn(async move {
+                cache
+                    .try_get_or_build_column_dict_async(key, Some(&live), || async {
+                        match stop {
+                            Stop::Fails => Err(()),
+                            Stop::Refused => Ok((2 << 20, || Ok(sample_column_dict()))),
+                            Stop::Dropped => std::future::pending().await,
+                        }
+                    })
+                    .await
+            })
+        };
+        pause.wait_leader_entered().await;
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let (cache, live) = (Arc::clone(&cache), live.clone());
+            let prepared = Arc::clone(&prepared);
+            tokio::spawn(
+                async move { open_column_dict(&cache, key, bytes, &live, &prepared).await },
+            )
+        };
+        pause.wait_for_waiters(1).await;
+        pause.release();
+        if stop == Stop::Dropped {
+            leader.abort();
+        }
+        let entry = resident(waiter.await.expect("join"));
+        assert_eq!(
+            prepared.load(Ordering::SeqCst),
+            1,
+            "{stop:?}: the waiter builds"
+        );
+        match leader.await {
+            Ok(outcome) => match stop {
+                Stop::Fails => assert_eq!(outcome.err(), Some(CacheAdmissionError::Build(()))),
+                _ => assert!(
+                    matches!(outcome, Ok(CacheAdmissionOutcome::Refused)),
+                    "{stop:?}"
+                ),
+            },
+            Err(join) => assert!(join.is_cancelled() && stop == Stop::Dropped),
+        }
+        assert_eq!(
+            used(),
+            idle + bytes,
+            "{stop:?}: only the waiter's table is charged"
+        );
+        drop(entry);
+        cache.clear();
+        assert_eq!(
+            (used(), cache.accounted_bytes()),
+            (idle, (0, 0)),
+            "{stop:?}"
+        );
+    }
+}
+
+/// Verifies [`ImmutableFileCache::remove_unwrapped_segment`] removes only the
+/// targeted tenant/object/segment entry, preserves live borrowers' Oracle
+/// metadata reservations until drop, and returns the live Oracle metadata pool
+/// charge to exact baseline once every borrower drops.
+#[test]
+fn remove_unwrapped_segment_drops_entry_and_releases_reservation() {
+    use vortex::buffer::ByteBuffer;
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let oracle_used = || {
+        oracle
+            .snapshot()
+            .expect("oracle snapshot")
+            .oracle_memory_used_bytes
+    };
+    let baseline_used = oracle_used();
+    let cache = ImmutableFileCache::new(8 << 20, Some(oracle.metadata()));
+    let tenant = DataTenantId::new_v7();
+    let obj = ObjectIdentity::from_path("s3://bucket/dict_evict.vortex", None);
+    let key_a = UnwrappedSegmentKey {
+        tenant_id: tenant,
+        object: obj,
+        segment_id: 1,
+    };
+    let key_b = UnwrappedSegmentKey {
+        tenant_id: tenant,
+        object: obj,
+        segment_id: 2,
+    };
+    let payload_len = 64 << 10;
+    let outcome_a = cache
+        .get_or_insert_unwrapped_segment(key_a, payload_len, || -> Result<_, ()> {
+            Ok(UnwrappedSegment {
+                bytes: ByteBuffer::from(vec![1_u8; payload_len]),
+            })
+        })
+        .expect("admit a");
+    let borrowed_a = match outcome_a {
+        CacheOutcome::Cached(entry) => entry,
+        CacheOutcome::Uncached(_) => panic!("expected cached entry a"),
+    };
+    let outcome_b = cache
+        .get_or_insert_unwrapped_segment(key_b, payload_len, || -> Result<_, ()> {
+            Ok(UnwrappedSegment {
+                bytes: ByteBuffer::from(vec![2_u8; payload_len]),
+            })
+        })
+        .expect("admit b");
+    let borrowed_b = match outcome_b {
+        CacheOutcome::Cached(entry) => entry,
+        CacheOutcome::Uncached(_) => panic!("expected cached entry b"),
+    };
+
+    let entry_bytes = borrowed_a.retained_bytes();
+    assert_eq!(borrowed_b.retained_bytes(), entry_bytes);
+    assert_eq!(
+        cache.unwrapped_segments_accounted_bytes().0,
+        entry_bytes * 2
+    );
+    assert_eq!(
+        oracle_used(),
+        baseline_used + entry_bytes * 2,
+        "Oracle metadata pool must charge both resident entries"
+    );
+
+    // Removing `a` drops cache residency for `a`, but the live borrower keeps
+    // its Oracle metadata reservation active until `borrowed_a` drops.
+    assert!(cache.remove_unwrapped_segment(&key_a));
+    assert!(!cache.remove_unwrapped_segment(&key_a));
+    assert!(!cache.contains_unwrapped_segment(&key_a));
+    assert!(cache.contains_unwrapped_segment(&key_b));
+    assert_eq!(cache.unwrapped_segments_accounted_bytes().0, entry_bytes);
+    assert_eq!(
+        oracle_used(),
+        baseline_used + entry_bytes * 2,
+        "live borrower of evicted entry must keep its Oracle reservation"
+    );
+    assert_eq!(borrowed_a.value().bytes.len(), payload_len);
+
+    // Dropping `borrowed_a` releases `a`'s Oracle metadata reservation.
+    drop(borrowed_a);
+    assert_eq!(
+        oracle_used(),
+        baseline_used + entry_bytes,
+        "dropping evicted borrower must release its Oracle reservation"
+    );
+
+    // Removing `b` drops cache residency while `borrowed_b` keeps its Oracle
+    // reservation alive until explicitly dropped.
+    assert!(cache.remove_unwrapped_segment(&key_b));
+    assert_eq!(cache.unwrapped_segments_accounted_bytes(), (0, 0));
+    assert_eq!(cache.accounted_bytes(), (0, 0));
+    assert_eq!(
+        oracle_used(),
+        baseline_used + entry_bytes,
+        "live borrower `b` must retain its Oracle reservation after removal"
+    );
+    drop(borrowed_b);
+    assert_eq!(
+        oracle_used(),
+        baseline_used,
+        "Oracle metadata pool must return to exact baseline after all borrowers drop"
     );
 }

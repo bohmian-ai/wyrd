@@ -29,13 +29,16 @@ history lives in git; this document states one architecture.
 Vortex is Bifrost's only persisted data-file format. Scribe stages and
 publishes Vortex data, BulkIngest writes Vortex data, Forge promotes or
 rewrites Vortex data, and Oracle reads Vortex data under the pinned Iceberg
-cut. Iceberg v3 remains the metadata and publication authority. Supported
-older Vortex editions remain readable. A deployment must use a Vortex
+cut. Iceberg v3 remains the metadata and publication authority. Bifrost
+writes and reads the single current Vortex edition owned by
+`bifrost_storage::vortex::edition`, and refuses any file that requires an
+unrecognized edition. Persisted codec, layout, and index choices live in that
+edition owner rather than this document. A deployment must use a Vortex
 warehouse. Converting an existing Parquet warehouse requires a separate
 migration decision before deployment.
 
 Tenant and schema identity, Variant semantics, declared pruning, resource
-bounds, durability and fenced publication apply to every edition. The caller
+bounds, durability and fenced publication apply to every file. The caller
 has no storage-format selector.
 
 ## System boundary
@@ -244,9 +247,8 @@ independently sorted immutable Vortex parts — with zero local `/tmp` spill and
 one Vortex encode pass — whose key ranges may overlap across sibling parts,
 atomically committed and stamped with the pinned Iceberg `sort_order_id`.
 Cross-part consolidation is independent Forge maintenance, never a synchronous
-bulk-ingest rewrite. New Vortex writes target immutable edition
-`WYRD_2026_12_0` (adding `vortex.sum_v2` granule/file stats and two-layer disk
-compression) while keeping `WYRD_2026_11_0` frozen for backward reads.
+bulk-ingest rewrite. Vortex writes target the single current edition owned by
+`bifrost_storage::vortex::edition`.
 
 This is an in-baseline persisted-contract replacement with no release
 migration, backfill, compatibility alias, automatic reset or dual authority.
@@ -1665,14 +1667,18 @@ charge, arbitrates what all live queries hold together. No role holds a fixed
 share or a precharge. An Oracle-serving node's Vortex metadata cache and
 warehouse byte-range cache have byte ceilings, `metadata_cache_bytes` and
 `data_cache_bytes`, not reservations: each cached entry is charged to the
-Oracle memory root at its retained size while anyone holds it, so an empty
-cache withholds nothing, and an evicted footer or range a scan still holds
-stays charged until its last reference drops. An entry the root cannot cover
-is not cached, so cache growth never displaces active work. A zero ceiling sets up no cache. `metadata_cache_bytes` defaults to a twentieth
-of managed memory within 32 MiB..512 MiB (explicit 1 MiB..1 GiB) and may not
-exceed an eighth of managed memory; `data_cache_bytes` defaults to an eighth of
-managed memory within 32 MiB..8 GiB (explicit 1 MiB..8 GiB) and may not exceed
-a quarter of managed memory.
+Oracle memory root at its retained size while anyone holds it, and an evicted
+footer or range a scan still holds stays charged until its last reference
+drops. An entry the root cannot cover is not cached, so cache growth never
+displaces active work. Oracle may perform bounded, tenant-scoped metadata
+priming before readiness (cuts, snapshots, footers, seals, and compact
+file-level facts — never query results) charged to `metadata_cache_bytes` and
+invalidated on catalog change. A zero ceiling sets up no cache.
+`metadata_cache_bytes` defaults to a twentieth of managed memory within
+32 MiB..512 MiB (explicit 1 MiB..1 GiB) and may not exceed an eighth of
+managed memory; `data_cache_bytes` defaults to an eighth of managed memory
+within 32 MiB..8 GiB (explicit 1 MiB..8 GiB) and may not exceed a quarter of
+managed memory.
 
 The byte-range cache keeps the exact byte ranges Oracle scans read from
 warehouse objects, which are written once under unique names and never
@@ -1680,9 +1686,9 @@ rewritten, so a cached range never goes stale; staged scratch objects are read
 uncached. A scan answered from the cache still counts the bytes in
 `bytes_scanned`, and before its first cached range of an object it confirms the
 object exists, so a pinned object that vanished still fails the attempt as a
-stale object rather than being answered from memory. An idle role holds
-nothing, and every charge returns when its owner ends. Aggregate governed reservations therefore cannot sum above
-the Bifrost cap.
+stale object rather than being answered from memory. Every charge returns when
+its owner ends, and aggregate governed reservations cannot sum above the
+Bifrost cap.
 
 The cap composes under the process plan. Process memory is the host's
 physical memory as `sysinfo` reports it, the same way on every platform, and
@@ -1744,25 +1750,27 @@ growth refuse sooner. Dependency allocations outside cooperative reservation
 fall in the server minimum; the pool is the Bifrost safety boundary, not a
 guarantee against operating-system OOM.
 
-Query parallelism comes from CPU and scanned bytes, not memory. The node's
-effective CPU and the pinned input's locality cap it:
+Query parallelism comes from CPU, locality, and surviving work, not memory.
+The node's effective CPU and the pinned input's locality cap it:
 `cpu + (4 * cpu - cpu) * (1 - local_ratio)`, never below two, where
 `local_ratio` is the pinned bytes held in the local hot tier. Before physical
-planning, the Oracle leader narrows that cap to the bytes the query scans: one
-partition per started `WYRD_BIFROST_ORACLE_PARTITION_SCAN_BYTES` (24 MiB by
-default), at least one. Scanned bytes are measured by one owner,
-`scan_sizing::ScanSizer`, on every tier: the query's projected columns in the
-units its filters cannot rule out by their recorded bounds, counted in decoded
-bytes. A Vortex unit is a prunable span of a published file, hot file, or staged
-run, counted by its recorded uncompressed column sizes (a file whose
-footer cannot be read counts its size on disk); a memtable unit is an append
-batch, counted by each column's Arrow data, recorded once at append so sizing
-adds stored numbers. Oracle sizes published and hot
-files; each Scribe reports its memtable batches and staged runs for the same
-columns and filters, and its follower sizes its memtable leaf from the batches
-it actually keeps. Neither the grant nor the pinned file count changes it.
-Where the rule cannot apply (a filter conjunct that does not plan, a footer
-not read, a batch column without a recorded size) sizing counts it in
+planning, the Oracle leader narrows that cap to the surviving work the query
+actually scans — using surviving granules for sparse selective scans and
+decoded scan bytes (bounded by `WYRD_BIFROST_ORACLE_PARTITION_SCAN_BYTES` when
+configured) for broader scans, at least one partition when work survives.
+Scanned work is measured by one owner, `scan_sizing::ScanSizer`, on every
+tier: the query's projected columns in the units its filters cannot rule out
+by their recorded bounds (acquiring demanded column zone statistics when
+missing on cold reads). A Vortex unit is a prunable span of a published file,
+hot file, or staged run, counted by its recorded uncompressed column sizes (a
+file whose footer cannot be read counts its size on disk); a memtable unit is
+an append batch, counted by each column's Arrow data, recorded once at append
+so sizing adds stored numbers. Oracle sizes published and hot files; each
+Scribe reports its memtable batches and staged runs for the same columns and
+filters, and its follower sizes its memtable leaf from the batches it actually
+keeps. Neither the grant nor the pinned file count changes it. Where the rule
+cannot apply (a filter conjunct that does not plan, a footer not read, a batch
+column without a recorded size) sizing counts it in
 `bifrost_scan_sizing_fallback_total{reason}`; Oracle counts the scan units it
 sized in `oracle_query_row_groups_sized_total`, read beside
 `oracle_query_row_groups_scanned_total`, and the query capacity benchmark
@@ -1781,10 +1789,10 @@ reservation of half the grant's partition share, capped at the `DataFusion`
 default so a spilling sort can always merge; it does not reshape or rebuild
 the physical plan.
 
-Pinned published and hot scan leaves honor that partition count. The pinned
-files are laid end to end and cut into equal contiguous byte ranges, one per
-partition. The Vortex scan uses the assigned file ranges to cover each pinned
-row exactly once across all partitions.
+Pinned published and hot scan leaves honor that partition count and assign
+surviving work across partitions (aligned to granules, dictionary slices, or
+file ranges as required by the scan operator) so that every surviving pinned
+row is covered exactly once across all partitions.
 
 Operators and exchange consumers share that issued query ceiling without
 separate sublimits. Admission refuses before dispatch when checked graph counts

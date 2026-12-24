@@ -21,7 +21,6 @@ use vortex::encodings::elias_fano::{EliasFano, EliasFanoArrayExt as _};
 use vortex::encodings::fastlanes::{
     BitPacked, BitPackedArrayExt as _, Delta, DeltaArrayExt as _, FoR, FoRArrayExt as _, RLE,
 };
-use vortex::encodings::fsst::FSST;
 use vortex::encodings::sequence::Sequence;
 use vortex::encodings::sparse::{Sparse, SparseExt as _};
 use vortex::encodings::zigzag::ZigZag;
@@ -194,31 +193,6 @@ fn hash_bitpacked_node(
     hash_buffer_handle(bp.packed(), hasher, buf_count, require_origin)
 }
 
-/// Hashes an [`FSST`] node's symbol table, symbol lengths, and codes buffer.
-fn hash_fsst_node(
-    node: &VortexArrayRef,
-    fsst: &vortex::array::ArrayView<'_, FSST>,
-    hasher: &mut blake3::Hasher,
-    buf_count: &mut usize,
-    require_origin: bool,
-) -> bool {
-    write_meta_frame(
-        hasher,
-        format_args!(
-            "\x1ffsst:nsym={},meta={}",
-            fsst.n_symbols(),
-            NodeMetaDisplay(node)
-        ),
-    );
-    hasher.update(b"\x1dsym:");
-    for sym in fsst.symbols() {
-        hasher.update(&sym.to_u64().to_le_bytes());
-    }
-    hasher.update(b"\x1dsymlen:");
-    hasher.update(fsst.symbol_lengths());
-    hash_buffer_handle(fsst.codes_bytes_handle(), hasher, buf_count, require_origin)
-}
-
 /// Hashes audited encodings that own one or more host payload buffers,
 /// returning `Some(ok)` when `node` matches a buffered encoding or `None`
 /// otherwise.
@@ -278,15 +252,6 @@ fn hash_buffered_audited_node(
         );
         return Some(hash_buffer_handle(
             bytebool.buffer(),
-            hasher,
-            buf_count,
-            require_origin,
-        ));
-    }
-    if let Some(fsst) = node.as_opt::<FSST>() {
-        return Some(hash_fsst_node(
-            node,
-            &fsst,
             hasher,
             buf_count,
             require_origin,
@@ -752,7 +717,7 @@ fn collect_stable_segment_identities(
 /// `(DataTenantId, ObjectIdentity, SegmentId)` provenance without recursive
 /// array-tree metadata formatting or encoding allow-list rejections.
 ///
-/// Works uniformly for `OnPair`, `FSST`, `Zstd`, `Pco`, and any Layer-1
+/// Works uniformly for `OnPair`, `Zstd`, `Pco`, and any Layer-1
 /// unwrapped dictionary encoding carrying [`SegmentIdentity`].
 pub(super) fn extract_stable_segment_dict_key(
     source: &VortexArrayRef,
@@ -807,7 +772,7 @@ pub(super) fn extract_onpair_key(source: &VortexArrayRef) -> Option<DecodedOnPai
 }
 
 /// Computes a [`DecodedOnPairKey`] for a compressed string dictionary array
-/// (`OnPair`, `FSST`, `Zstd`, `Pco`, or any segment-identified Layer-1
+/// (`OnPair`, `Zstd`, `Pco`, or any segment-identified Layer-1
 /// unwrapped encoding) in [`DecodedDictRepr::Decoded`] representation.
 ///
 /// Prefers O(1) stable `(DataTenantId, ObjectIdentity, SegmentId)` keying when
@@ -825,9 +790,7 @@ pub(super) fn extract_decoded_dict_key(source: &VortexArrayRef) -> Option<Decode
             repr: DecodedDictRepr::Decoded,
         });
     }
-    if source.as_opt::<FSST>().is_some()
-        || matches!(source.encoding_id().as_ref(), "vortex.zstd" | "vortex.pco")
-    {
+    if matches!(source.encoding_id().as_ref(), "vortex.zstd" | "vortex.pco") {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"wyrd.decoded_dict_encoded.v1\0");
         let mut node_count = 0usize;

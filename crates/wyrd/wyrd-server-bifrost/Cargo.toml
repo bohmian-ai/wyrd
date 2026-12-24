@@ -10,7 +10,7 @@ publish = false
 description = "Server-side Bifrost role lifecycle, composition, Oracle peer integration, and authorized query settlement."
 
 [features]
-bench = ["bifrost-oracle/bench-support"]
+bench = []
 cloud = ["bifrost-oracle/cloud"]
 test-support = [
     "dep:iceberg",

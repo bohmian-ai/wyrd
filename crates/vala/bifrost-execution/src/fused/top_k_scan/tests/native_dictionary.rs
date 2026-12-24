@@ -16,7 +16,7 @@ fn url_filter(expr: &Arc<dyn PhysicalExpr>, pool: &Arc<dyn MemoryPool>) -> Phase
         expr: Arc::clone(expr),
         schema: Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)])),
         seg_col: 0,
-        verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(pool),
+        verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(pool),
     }
 }
 
@@ -170,7 +170,7 @@ fn ingest_lazy_lanes(
     exec: &VortexTopKScanExec,
     session: &VortexSession,
     segs: &[DecodedSegment],
-    lanes: &[Option<&[u8]>],
+    lanes: &[Option<&VerdictLane>],
     pool: &Arc<dyn MemoryPool>,
     resolver: &mut SpanProbeDictResolver,
 ) -> DataFusionResult<Vec<Option<String>>> {
@@ -412,24 +412,23 @@ async fn reset_1e_lazy_sorted_dictionary() -> Result<(), Box<dyn std::error::Err
     let rows: Vec<String> = (0..4096).map(|r| keys[r * 7 % 300].clone()).collect();
     let table = Arc::new(LazySqlTable::new(rows.iter().cloned().map(Some).collect()).await?);
     let file_cache = table.warehouse.storage().immutable_file_cache().ok_or("file cache")?;
-    let proofs = global_sortedness_proof_runs();
-    for (descending, expansions, renders) in [(false, 1, 0), (false, 0, 301), (false, 0, 1), (true, 0, 12)] {
+    for descending in [false, false, false, true] {
         let dir = if descending { "DESC" } else { "ASC" };
         let sql = format!("SELECT s FROM t ORDER BY s {dir} LIMIT 4 OFFSET 1");
         let builds = file_cache.dict_hot_path_stats().flat_dict_builds;
-        let before = crate::vortex_scan::rendered_front_coded_entries();
         let (plan, got) = run_lazy_sql(&table, &sql).await?;
-        let rendered = crate::vortex_scan::rendered_front_coded_entries() - before;
         let exec = find_top_k(&plan).ok_or("admits VortexTopKScanExec")?;
         assert!(exec.spec.direct_emit_map.is_some(), "{sql}");
         let opts = SortOptions { descending, nulls_first: false };
         let want = reference_window(rows.iter().cloned().map(Some).collect(), 1, 4, opts);
         assert_eq!(got, want, "{sql}");
-        assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds - builds, expansions, "{sql}");
-        assert_eq!(rendered, renders, "{sql}: rendered entries");
+        let whole = exec.spec.head_work.whole_snapshot();
+        assert!(whole.admitted && whole.ranking_code_visits == 0, "{sql}");
+        assert_eq!(whole.tallied_parts, whole.selected_parts, "{sql}");
+        assert_eq!(whole.unselected_part_visits, 0, "{sql}");
+        assert_eq!(whole.duplicate_part_claims, 0, "{sql}");
+        assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds - builds, 0, "{sql}");
     }
-    let proofs = global_sortedness_proof_runs() - proofs;
-    assert_eq!(proofs, 2, "one proof each for the expanded and the lazy dictionary");
     Ok(())
 }
 
@@ -635,12 +634,7 @@ async fn reset_1e_cut_slot_collision() -> Result<(), Box<dyn std::error::Error>>
     assert!(table.admit(p, 30, CUT_NO_SEED), "a lost entry costs work, never rows");
     assert_eq!(table.entry(q)[1], tag(p));
     drop(table);
-    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey {
-        tenant_id: *crate::test_fixtures::FIXTURE_TENANT,
-        object: crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-cut-iso", None),
-        col_id: 7,
-        dict_slice_id,
-    };
+    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey::logical(*crate::test_fixtures::FIXTURE_TENANT, crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-cut-iso", None), 7, dict_slice_id);
     let mut iso = PartCutTable::try_new(2, 0, MemoryConsumer::new("cut_iso").register(&pool)).ok_or("iso")?;
     let part = iso.part_for(key(0));
     assert!(iso.admit(part, 1, CUT_NO_SEED) && iso.admit(part, 2, CUT_NO_SEED));
@@ -827,12 +821,7 @@ fn assert_cut_saturation_and_reset(pool: &Arc<dyn MemoryPool>) -> Result<(), &'s
     }
     assert_eq!(cut_rest_calls(1, 0), 1);
     assert_eq!(cut_rest_calls(1 << 20, u64::MAX), CUT_REST_MAX);
-    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey {
-        tenant_id: *crate::test_fixtures::FIXTURE_TENANT,
-        object: crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-ids", None),
-        col_id: 7,
-        dict_slice_id,
-    };
+    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey::logical(*crate::test_fixtures::FIXTURE_TENANT, crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-ids", None), 7, dict_slice_id);
     let held = pool.reserved();
     let ids: Vec<_> = [0, 1, 0, 2, 1].map(|slice| table.part_for(key(slice))).into();
     assert_eq!((ids[2], ids[4]), (ids[0], ids[1]), "a revisited slice keeps its id");
@@ -1487,7 +1476,7 @@ async fn reset_1e_fused_lane_heads() -> Result<(), Box<dyn std::error::Error>> {
         segs.push(seg);
         rows.extend(row_values(domain, codes));
     }
-    let lanes: Vec<Option<&[u8]>> = lanes.iter().map(|l| Some(l.lane.as_slice::<u8>())).collect();
+    let lanes: Vec<Option<&VerdictLane>> = lanes.iter().map(Some).collect();
     for (descending, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
         let opts = SortOptions { descending, nulls_first };
         let exec = lazy_exec(1, 4, opts).await?;
@@ -1563,7 +1552,7 @@ async fn reset_1e_eligible_seed_walks_lane_once() -> Result<(), Box<dyn std::err
         let key = crate::vortex_scan::DeferredFrontCoded::detect(raw, &ctx).ok_or("deferred")?.key();
         resolver.full_domain.push((key, None));
     }
-    let lanes: Vec<Option<&[u8]>> = (0..SEGMENTS).map(|i| Some(resolved[i % 2].lane.as_slice::<u8>())).collect();
+    let lanes: Vec<Option<&VerdictLane>> = (0..SEGMENTS).map(|i| Some(&resolved[i % 2])).collect();
     let exec = lazy_exec(0, 3, SortOptions::default()).await?;
     let (seeded, walks) = (seeded_cut_segments(), ELIGIBLE_SEED_WALKS.load(AtomicOrdering::Relaxed));
     let got = ingest_lazy_lanes(&exec, &session, &segs, &lanes, &pool, &mut resolver)?;
@@ -1617,10 +1606,16 @@ async fn assert_fused_lane_dispatch(nullable: bool, require_fused: bool) -> Resu
         let sql = format!("SELECT s FROM t WHERE s <> '' ORDER BY s {order} LIMIT 3 OFFSET 1");
         let before = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed);
         let (plan, got) = run_lazy_sql(&table, &sql).await?;
-        assert!(find_top_k(&plan).is_some(), "{sql}: plans the fused Top-K");
+        let exec = find_top_k(&plan).ok_or("plans the fused Top-K")?;
         assert_eq!(got, datafusion_strings(&rows, &sql).await?, "{sql}");
+        let w = exec.spec.head_work.whole_snapshot();
+        let whole_ok = w.admitted
+            && w.ranking_code_visits == 0
+            && w.tallied_parts == w.selected_parts
+            && w.unselected_part_visits == 0
+            && w.duplicate_part_claims == 0;
         let dispatched = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed) > before;
-        assert!(run == 0 || dispatched || !require_fused, "{sql}: takes the fused lane walk");
+        assert!(run == 0 || whole_ok || dispatched || !require_fused, "{sql}: takes whole_dict_heads or fused lane walk");
     }
     Ok(())
 }
@@ -1672,7 +1667,7 @@ async fn phase1_row_filter_reuses_dictionary_verdicts_and_rejects_nulls() {
         )),
         schema: Arc::clone(&schema),
         seg_col: 0,
-        verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+        verdicts: crate::vortex_scan::dict_eval::SharedDictEvalRegistry::new(&pool),
     };
     let (a, b, c) = (
         "https://google.com/a",
@@ -1740,18 +1735,22 @@ async fn topk_work_compressed_dict_and_verdict_reuse_attribution() {
     let eq = |s: &'static str| -> Arc<dyn PhysicalExpr> {
         Arc::new(BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::Eq, lit(s)))
     };
-    for (expr, want) in [
-        (url_like(false, false, "%google%"), vec![false, false, true, false, false]),
-        (url_like(true, false, "%google%"), vec![true, true, false, false, true]),
-        (eq("https://2.google/x"), vec![false, false, true, false, false]),
-        (url_like(false, false, "https://1%"), vec![false, true, false, false, false]),
-        (url_like(false, false, "%/x"), vec![false, true, true, false, true]),
-        (eq(""), vec![true, false, false, false, false]),
+    let neq = |s: &'static str| -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::NotEq, lit(s)))
+    };
+    for (expr, want, expected_work) in [
+        (url_like(false, false, "%google%"), vec![false, false, true, false, false], (64, 0, 0, 1, 0)),
+        (url_like(true, false, "%google%"), vec![true, true, false, false, true], (64, 0, 0, 1, 0)),
+        (eq("https://2.google/x"), vec![false, false, true, false, false], (64, 0, 0, 1, 0)),
+        (url_like(false, false, "https://1%"), vec![false, true, false, false, false], (64, 0, 0, 1, 0)),
+        (url_like(false, false, "%/x"), vec![false, true, true, false, true], (64, 0, 0, 1, 0)),
+        (eq(""), vec![true, false, false, false, false], (0, 64, 0, 1, 0)),
+        (neq(""), vec![false, true, true, false, true], (0, 64, 0, 1, 0)),
     ] {
         let f = url_filter(&expr, &pool);
         let mut w = TopKWork::default();
         assert_eq!(select_seg(&f, &seg, &mut ctx, Some(&mut w)).await.expect("sel"), want);
-        assert_eq!((w.rebuilt_onpair_entries, w.direct_entries, w.deferred_entries, w.lane_builds, w.lane_reuses), (64, 0, 0, 1, 0));
+        assert_eq!((w.rebuilt_onpair_entries, w.direct_entries, w.deferred_entries, w.lane_builds, w.lane_reuses), expected_work);
     }
     assert_eq!(pool.reserved(), 0);
 }
@@ -1784,13 +1783,21 @@ fn topk_work_deferred_eligibility_and_disabled_control() -> Result<(), Box<dyn s
                 r
             };
             let _on = crate::diagnostics::enable_work_diagnostics_for_test().await;
-            let (_, on_rows) = run_lazy_sql(&tbl_nn, sql).instrument(tracing::info_span!("req", req_id = 1_u64)).await?;
+            let (nn_plan, on_rows) = run_lazy_sql(&tbl_nn, sql).instrument(tracing::info_span!("req", req_id = 1_u64)).await?;
             assert_eq!(off_rows, on_rows);
+            let nn_whole = find_top_k(&nn_plan).map(|e| e.spec.head_work.whole_snapshot());
             let nn = handle.take_events();
-            assert!(!nn.is_empty() && DiagEventCapture::sum_u64(&nn, "fused_lane_segments") > 0 && DiagEventCapture::sum_u64(&nn, "fused_lane_rows") > 0);
-            let _ = run_lazy_sql(&tbl_null, sql).instrument(tracing::info_span!("req", req_id = 2_u64)).await?;
+            assert!(
+                nn_whole.is_some_and(|w| w.admitted && w.ranking_code_visits == 0 && w.tallied_parts == w.selected_parts && w.unselected_part_visits == 0 && w.duplicate_part_claims == 0)
+                    || (!nn.is_empty() && DiagEventCapture::sum_u64(&nn, "fused_lane_segments") > 0 && DiagEventCapture::sum_u64(&nn, "fused_lane_rows") > 0)
+            );
+            let (nu_plan, _) = run_lazy_sql(&tbl_null, sql).instrument(tracing::info_span!("req", req_id = 2_u64)).await?;
+            let nu_whole = find_top_k(&nu_plan).map(|e| e.spec.head_work.whole_snapshot());
             let nu = handle.take_events();
-            assert!(!nu.is_empty() && DiagEventCapture::sum_u64(&nu, "fused_lane_segments") == 0 && DiagEventCapture::sum_u64(&nu, "fallback_segments") > 0);
+            assert!(
+                nu_whole.is_some_and(|w| w.admitted && w.ranking_code_visits == 0 && w.tallied_parts == w.selected_parts && w.unselected_part_visits == 0 && w.duplicate_part_claims == 0)
+                    || (!nu.is_empty() && DiagEventCapture::sum_u64(&nu, "fused_lane_segments") == 0 && DiagEventCapture::sum_u64(&nu, "fallback_segments") > 0)
+            );
             Ok(())
         })
     })
@@ -1856,8 +1863,7 @@ async fn w3a_sorted_cutoff_skips_lane_and_checks_bounds_first() -> Result<(), Bo
     let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
     let codes: Vec<Option<u32>> = (0..u32::try_from(N)?).map(Some).collect();
     let seg = make_code_segment(&raws[0], &codes);
-    let mut lane = vec![0_u8; N];
-    lane[..10].fill(1);
+    let lane = VerdictLane::from_bools((0..N).map(|i| i < 10));
     let exec = lazy_exec(0, 10, SortOptions::default()).await?;
     let before = DEFERRED_LANE_ACCESSES.load(AtomicOrdering::Relaxed);
     let got = ingest_lazy_lanes(&exec, &session, &[seg], &[Some(&lane)], &pool, &mut lazy_resolver(&pool))?;
@@ -1871,7 +1877,7 @@ async fn w3a_sorted_cutoff_skips_lane_and_checks_bounds_first() -> Result<(), Bo
     let (s_sess, s_raws) = crate::vortex_scan::deferred_front_coded_fixture(&[(&small_entries[..], "w3a-ties.vortex")], &fixture_pool)?;
     let tie_codes: Vec<Option<u32>> = [0, 1, 2, 2, 2, 3, 30, 31, 31, 31, 29, 28].into_iter().map(Some).collect();
     let tie_seg = make_code_segment(&s_raws[0], &tie_codes);
-    let all_on = vec![1_u8; 32];
+    let all_on = VerdictLane::from_bools(std::iter::repeat_n(true, 32));
     for (opts, skip, fetch) in [
         (SortOptions::default(), 1, 4),
         (SortOptions { descending: true, nulls_first: false }, 1, 4),
@@ -1918,7 +1924,7 @@ async fn w3a_cutoff_isolation_and_fallbacks() -> Result<(), Box<dyn std::error::
     let unsorted = [Some("z"), Some("a"), Some("m")];
     let (u_sess, u_raws) = crate::vortex_scan::deferred_front_coded_fixture(&[(&unsorted[..], "w3a-unsorted.vortex")], &fixture_pool)?;
     let u_seg = make_code_segment(&u_raws[0], &[Some(0), Some(1), Some(2)]);
-    let u_lane = [1_u8; 3];
+    let u_lane = VerdictLane::from_bools([true; 3]);
     let err = ingest_lazy_lanes(&exec, &u_sess, &[u_seg], &[Some(&u_lane)], &pool, &mut lazy_resolver(&pool))
         .expect_err("unsorted dict must decline fused walk");
     assert!(err.to_string().contains("declined"), "{err}");
@@ -1932,10 +1938,500 @@ async fn w3a_cutoff_isolation_and_fallbacks() -> Result<(), Box<dyn std::error::
     ]).ok_or("sort2")?;
     let exec2 = VortexTopKScanExec::try_new(sort2, 0, 2, fsc, vs, schema2, None).ok_or("exec2")?;
     let seg_ok = make_code_segment(&raws[0], &[Some(0), Some(1)]);
-    let ok_lane = [1_u8; 20];
+    let ok_lane = VerdictLane::from_bools(std::iter::repeat_n(true, 20));
     let err2 = ingest_lazy_lanes(&exec2, &session, &[seg_ok], &[Some(&ok_lane)], &pool, &mut lazy_resolver(&pool))
         .expect_err("secondary sort key must decline fused walk");
     assert!(err2.to_string().contains("declined"), "{err2}");
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Builds a positively certified `DType::Utf8` `VarBin` dictionary backed by
+/// [`RetainedFlatDict`] so `extract_retained_flat_dict_any` returns `Some` and
+/// NULL entries may carry arbitrary payload bytes (such as `b"google"`).
+///
+/// # Panics
+///
+/// Panics if an offset overflows `u32`.
+fn certified_flat_varbin_with_null_bytes(entries: &[Option<&[u8]>]) -> VortexArrayRef {
+    use vortex::dtype::{DType, Nullability};
+    let (mut offsets, mut bytes, mut valid) = (Vec::with_capacity(entries.len() + 1), Vec::new(), Vec::with_capacity(entries.len()));
+    offsets.push(0_u32);
+    for entry in entries {
+        bytes.extend_from_slice(entry.unwrap_or(b"google"));
+        valid.push(entry.is_some());
+        offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
+    }
+    let has_nulls = valid.iter().any(|&v| !v);
+    let flat = FlatDict {
+        offsets: Buffer::<u32>::from(offsets),
+        bytes,
+        is_sorted: false,
+        empty_code: None,
+        is_binary: false,
+    };
+    let retained = if has_nulls {
+        RetainedFlatDict::UncachedNullable(Arc::new(
+            crate::storage::file_cache::UncachedNullableFlatDictReservation {
+                dict: crate::storage::file_cache::NullableFlatDict {
+                    flat,
+                    validity: Some(vortex::buffer::BitBuffer::from_iter(valid)),
+                },
+                reservation: None,
+            },
+        ))
+    } else {
+        RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation { flat, reservation: None }))
+    };
+    crate::storage::file_cache::varbin_array_from_retained_flat_dict(
+        retained,
+        DType::Utf8(if has_nulls { Nullability::Nullable } else { Nullability::NonNullable }),
+    )
+}
+
+/// Builds an uncertified `DType::Utf8` `VarBin` array via `VarBinBuilder` (which
+/// leaves UTF-8 validation to its caller) containing a valid matching entry and
+/// a malformed non-matching `b"\xff\xfe"` entry.
+fn uncertified_utf8_varbin_with_bad_entry(ctx: &ExecutionCtx) -> VortexArrayRef {
+    use vortex::array::builders::{ArrayBuilder as _, VarBinBuilder};
+    use vortex::dtype::{DType, Nullability};
+    let mut builder = VarBinBuilder::<u32>::with_capacity_in(DType::Utf8(Nullability::NonNullable), 2, ctx.allocator());
+    builder.append_value(b"https://google.com/ok");
+    builder.append_value(b"\xff\xfe");
+    builder.finish().into_array()
+}
+
+/// Builds an uncertified `DType::Utf8` `VarBinView` array via `new_handle`
+/// containing a valid matching entry and a malformed non-matching `b"\xff\xfe"`
+/// entry.
+fn uncertified_utf8_varbinview_with_bad_entry() -> VortexArrayRef {
+    use vortex::array::arrays::varbinview::BinaryView;
+    use vortex::array::buffer::BufferHandle;
+    use vortex::buffer::ByteBuffer;
+    use vortex::dtype::{DType, Nullability};
+    let long_ok = b"https://google.com/valid-utf8";
+    let views = Buffer::<BinaryView>::from_iter([
+        BinaryView::make_view(long_ok, 0, 0),
+        BinaryView::new_inlined(b"\xff\xfe"),
+    ]);
+    let buf = BufferHandle::new_host(ByteBuffer::from(long_ok.to_vec()));
+    VarBinViewArray::new_handle(
+        BufferHandle::new_host(views.into_byte_buffer()),
+        Arc::from([buf]),
+        DType::Utf8(Nullability::NonNullable),
+        Validity::NonNullable,
+    )
+    .into_array()
+}
+
+/// Verifies positive UTF-8 provenance enforcement (uncertified `VarBin` and
+/// `VarBinView` with malformed nonmatching bytes reject under both `LIKE` and
+/// `NOT LIKE`, plus `Binary` and `OnPair` checks), packed `u64` verdict sizing
+/// (65 entries -> 16 bytes, cleared tail bits, NULL complement, code bounds),
+/// empty/all-NULL/sliced/complex fallbacks, and tight-pool OOM settlement.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup, matching, or reference checks fail.
+///
+/// # Panics
+///
+/// Panics if any verdict, byte size, tail bit, counter, or pool check fails.
+#[tokio::test]
+async fn q23_provenance_and_packed_verdicts() -> Result<(), Box<dyn std::error::Error>> {
+    use vortex::dtype::{DType, Nullability};
+    let pool = small_pool();
+    let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let load = |c: &AtomicUsize| c.load(AtomicOrdering::Relaxed);
+
+    // Uncertified UTF-8 VarBin and VarBinView MUST reject malformed nonmatching
+    // entries under both LIKE and NOT LIKE.
+    let bad_vb = uncertified_utf8_varbin_with_bad_entry(&ctx);
+    let bad_view = uncertified_utf8_varbinview_with_bad_entry();
+    let bad_bin_offsets = vortex::array::arrays::PrimitiveArray::from_iter([0_u32, 18, 20]).into_array();
+    let bad_bin = vortex::array::arrays::VarBinArray::new(
+        bad_bin_offsets,
+        vortex::buffer::ByteBuffer::from(b"https://google.com\xff\xfe".to_vec()),
+        DType::Binary(Nullability::NonNullable),
+        Validity::NonNullable,
+        &mut ctx,
+    )
+    .into_array();
+    for (label, values) in [("uncertified_varbin", &bad_vb), ("uncertified_view", &bad_view), ("binary_varbin", &bad_bin)] {
+        for neg in [false, true] {
+            let filter = url_filter(&url_like(neg, false, "%google%"), &pool);
+            let (u0, s0) = (load(&ROW_FILTER_UTF8_VALIDATED_ROWS), load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS));
+            let err = lane_rows(&filter, values, &[Some(0), Some(1)], &mut ctx)
+                .await
+                .expect_err("malformed nonmatching entry must fail");
+            assert!(matches!(&err, DataFusionError::Execution(m) if m.contains("dictionary entry:")), "{label} neg={neg}: {err}");
+            assert!(load(&ROW_FILTER_UTF8_VALIDATED_ROWS) > u0, "{label} neg={neg}: must validate UTF-8");
+            assert_eq!(load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS), s0, "{label} neg={neg}: must not take contiguous certified scan");
+        }
+    }
+
+    // 65-entry certified VarBin dictionary: packed size MUST be exactly 16 B,
+    // tail bits 1..64 of word 1 MUST remain 0, NULLs (even carrying b"google")
+    // MUST stay 0 in both polarities, cross-entry decoys and overlapping "a"/"aa"
+    // must evaluate accurately, and code 65 must error out of range.
+    let mut entries: Vec<Option<&[u8]>> = vec![
+        Some(b"goo"),
+        Some(b"gle"),
+        None,
+        Some(b""),
+        Some(b""),
+        Some(b"google"),
+        Some(b"a"),
+        Some(b"aa"),
+    ];
+    while entries.len() < 64 {
+        entries.push(Some(b"plain-entry"));
+    }
+    entries.push(Some(b"tail-64-entry"));
+    assert_eq!(entries.len(), 65);
+    let str_e: Vec<Option<&str>> = entries.iter().map(|e| e.map(|b| std::str::from_utf8(b).expect("utf8"))).collect();
+    let vb = certified_flat_varbin_with_null_bytes(&entries);
+    let codes: Vec<Option<u32>> = (0..65_u32).map(Some).chain([None]).collect();
+    for (pat, neg) in [("%google%", false), ("%google%", true), ("%aa%", false), ("%aa%", true)] {
+        let expr = url_like(neg, false, pat);
+        let filter = url_filter(&expr, &pool);
+        let seg = make_code_segment(&vb, &codes);
+        let (u0, s0) = (load(&ROW_FILTER_UTF8_VALIDATED_ROWS), load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS));
+        let lane = filter.resolve_lane(&seg, &mut ctx, &CancellationToken::new(), None).await?.ok_or("lane")?;
+        assert_eq!(lane.byte_len(), 16, "{pat} neg={neg}: 65 entries -> 16 packed bytes");
+        assert_eq!(lane.words()[1] & !1_u64, 0, "{pat} neg={neg}: tail bits 1..64 must be cleared");
+        let mut selected = Vec::new();
+        filter.select_rows(&seg, Some(&lane), &mut selected, &mut ctx, None)?;
+        assert_eq!(selected, reference_rows(&expr, &str_e, &codes)?, "{pat} neg={neg}");
+        assert_eq!((load(&ROW_FILTER_UTF8_VALIDATED_ROWS) - u0, load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS) - s0), (0, 1), "{pat} neg={neg}");
+        let oob_err = filter.select_rows(&make_code_segment(&vb, &[Some(65)]), Some(&lane), &mut selected, &mut ctx, None).expect_err("code 65 out of range");
+        assert!(matches!(&oob_err, DataFusionError::Execution(m) if m.contains("out of range")), "{oob_err}");
+        drop((lane, filter));
+    }
+
+    // All-valid 65-entry NOT LIKE: tail mask `keep` is the sole guard keeping bits 1..64 clear.
+    let nn_entries: Vec<Option<&[u8]>> = (0..65).map(|i| Some(if i == 0 { b"google".as_slice() } else { b"plain".as_slice() })).collect();
+    let nn_vb = certified_flat_varbin_with_null_bytes(&nn_entries);
+    let nn_filter = url_filter(&url_like(true, false, "%google%"), &pool);
+    let nn_lane = nn_filter.resolve_lane(&make_code_segment(&nn_vb, &[Some(0)]), &mut ctx, &CancellationToken::new(), None).await?.ok_or("nn lane")?;
+    assert_eq!((nn_lane.byte_len(), nn_lane.words()[1] & !1_u64), (16, 0), "all-valid 65-entry NOT LIKE tail bits must be cleared");
+    drop((nn_lane, nn_filter));
+
+    // All-NULL, empty, sliced certified VarBin, OnPair, complex ILIKE, and OOM.
+    let (all_null, empty_vb, sliced) = (
+        certified_flat_varbin_with_null_bytes(&[None, None, None]),
+        certified_flat_varbin_with_null_bytes(&[]),
+        vb.slice(0..2)?,
+    );
+    for neg in [false, true] {
+        let f = url_filter(&url_like(neg, false, "%google%"), &pool);
+        assert_eq!(lane_rows(&f, &all_null, &[Some(0), Some(1), Some(2), None], &mut ctx).await?, vec![false; 4]);
+        assert_eq!(lane_rows(&f, &empty_vb, &[], &mut ctx).await?, Vec::<bool>::new());
+        assert_eq!(lane_rows(&f, &sliced, &[Some(0), Some(1)], &mut ctx).await?, reference_rows(&url_like(neg, false, "%google%"), &str_e[..2], &[Some(0), Some(1)])?);
+    }
+    let expr = url_like(false, false, "%google%");
+    let onpair_e: Vec<Option<String>> = (0..64).map(|i| Some(format!("https://{i}.{}/x", ["google", "bing"][i % 2]))).collect();
+    let onpair = vortex_onpair::onpair_compress(&VarBinViewArray::from_iter_nullable_str(onpair_e.iter().map(Option::as_deref)).into_array(), vortex_onpair::Config::default(), &mut ctx)?;
+    let (u0, s0) = (load(&ROW_FILTER_UTF8_VALIDATED_ROWS), load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS));
+    assert_eq!(lane_rows(&url_filter(&expr, &pool), &onpair, &[Some(0), Some(1), Some(2)], &mut ctx).await?, vec![true, false, true]);
+    assert_eq!((load(&ROW_FILTER_UTF8_VALIDATED_ROWS) - u0, load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS) - s0), (64, 0));
+    let (complex, s0) = (url_like(false, true, "%google%"), load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS));
+    assert_eq!(lane_rows(&url_filter(&complex, &pool), &vb, &codes, &mut ctx).await?, reference_rows(&complex, &str_e, &codes)?);
+    assert_eq!(load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS), s0);
+    let tiny: Arc<dyn MemoryPool> = Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(4));
+    assert!(matches!(lane_rows(&url_filter(&expr, &tiny), &vb, &codes, &mut ctx).await, Err(DataFusionError::ResourcesExhausted(_))));
+    assert_eq!((tiny.reserved(), pool.reserved()), (0, 0));
+    Ok(())
+}
+
+/// Skewed payload test proving adaptive rare-pair recounting fires, switches
+/// away from the static-rarest false-candidate pair, reduces waste, preserves
+/// exact matches on both polarities, and releases the pool.
+///
+/// # Errors
+///
+/// Returns an error if matching or reference evaluation fails.
+///
+/// # Panics
+///
+/// Panics if recounting, pair switching, parity, or pool settlement fail.
+#[tokio::test]
+async fn q23_adaptive_rare_pair_recount_on_skewed_payload() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = small_pool();
+    let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    // Static BYTE_RANK picks ('z', 'x') for "zxaeb"; the skewed payload repeats
+    // "zx___" everywhere so every 16-byte block wastes candidates until recount
+    // switches to the genuinely rare bytes ('a', 'b').
+    let noise: String = "zx___zx___zx___zx___zx___zx___zx___zx___".to_owned();
+    let mut owned: Vec<String> = (0..1_024).map(|i| format!("{noise}-{i:04}")).collect();
+    owned[777] = format!("{noise}-zxaeb-hit");
+    let entries: Vec<Option<&[u8]>> = owned.iter().map(|s| Some(s.as_bytes())).collect();
+    let str_e: Vec<Option<&str>> = owned.iter().map(|s| Some(s.as_str())).collect();
+    let vb = certified_flat_varbin_with_null_bytes(&entries);
+    let codes: Vec<Option<u32>> = (0..u32::try_from(owned.len())?).map(Some).collect();
+    let load = |c: &AtomicUsize| c.load(AtomicOrdering::Relaxed);
+    for neg in [false, true] {
+        let expr = url_like(neg, false, "%zxaeb%");
+        let (sc0, calls0, rc0, sw0, u0) = (
+            load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS),
+            load(&ROW_FILTER_CONTIGUOUS_SCAN_CALLS),
+            load(&ROW_FILTER_RARE_PAIR_RECOUNTS),
+            load(&ROW_FILTER_RARE_PAIR_PAIR_SWITCHES),
+            load(&ROW_FILTER_UTF8_VALIDATED_ROWS),
+        );
+        let got = lane_rows(&url_filter(&expr, &pool), &vb, &codes, &mut ctx).await?;
+        assert_eq!(got, reference_rows(&expr, &str_e, &codes)?, "neg={neg}");
+        assert_eq!(load(&ROW_FILTER_UTF8_VALIDATED_ROWS) - u0, 0, "neg={neg}: certified VarBin skips re-validation");
+        assert_eq!(load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS) - sc0, 1, "neg={neg}: single whole-buffer scan");
+        assert!(load(&ROW_FILTER_CONTIGUOUS_SCAN_CALLS) - calls0 < 16, "neg={neg}: whole-buffer search calls, never per-entry");
+        assert!(load(&ROW_FILTER_RARE_PAIR_RECOUNTS) > rc0, "neg={neg}: adaptive recount must fire");
+        assert!(load(&ROW_FILTER_RARE_PAIR_PAIR_SWITCHES) > sw0, "neg={neg}: recount must switch away from false-candidate pair");
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Realistic-scale production-boundary test for Q23 contiguous certified
+/// dictionary contains scan and late payload gather: persists two Vortex files
+/// totaling 32,768 rows / 16,384 unique dictionary entries with cross-entry
+/// decoys, self-overlapping `"a"`/`"aa"` decoys, empty/NULL entries, tied
+/// `event_time` values across files, and unique payloads. Exercises BOTH exact
+/// Q23 (`ORDER BY event_time LIMIT 10`) and secondary-key tie control
+/// (`ORDER BY event_time, uniq LIMIT 10`) for `LIKE` and `NOT LIKE`, asserting
+/// zero repeated UTF-8 validation, single whole-buffer adaptive scan per file,
+/// packed verdict bytes (`<= 1,024 B` per 8,192-entry dict), exact 10 payload
+/// rows gathered, and DataFusion parity.
+///
+/// # Errors
+///
+/// Returns an error if persistence, planning, execution, or verification fail.
+///
+/// # Panics
+///
+/// Panics if any counter, metric, or parity assertion fails.
+#[tokio::test]
+async fn q23_contiguous_dictionary_contains_late_gather_100m() -> Result<(), Box<dyn std::error::Error>> {
+    const DICT_ENTRIES: usize = 8_192;
+    const ROWS_PER_FILE: usize = 16_384;
+    let _diagnostics = crate::diagnostics::enable_work_diagnostics_for_test().await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("uniq", DataType::Int64, false),
+        Field::new("payload", DataType::Int64, true),
+        Field::new("url", DataType::Utf8, true),
+    ]));
+    let files = [0_i64, 1].map(|f| {
+        let url = |i: usize| match i % DICT_ENTRIES {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some("https://goo".to_owned()),
+            3 => Some("gle.com/decoy".to_owned()),
+            4 => Some("a".to_owned()),
+            5 => Some("aa".to_owned()),
+            k if k == 6 || k % 2_048 == 17 => Some(format!("https://sub.google.org/path-{f}-{k:04}")),
+            k if k % 1_024 == 19 => Some(format!("http://x.example/aa-{f}-{k:04}")),
+            k => Some(format!("https://example.net/item-{f}-{k:04}/segment")),
+        };
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..ROWS_PER_FILE).map(|i| i64::try_from((i * 13) % 32).unwrap_or(0)))),
+                Arc::new(Int64Array::from_iter_values((0..ROWS_PER_FILE).map(|i| f * 100_000 + i64::try_from(i).unwrap_or(0)))),
+                Arc::new(Int64Array::from_iter((0..ROWS_PER_FILE).map(|i| (i % 19 != 7).then_some(f * 1_000_000 + i64::try_from(i).unwrap_or(0))))),
+                Arc::new(StringArray::from_iter((0..ROWS_PER_FILE).map(url))),
+            ],
+        )
+        .expect("q23 batch")
+    });
+    let table = Arc::new(LazySqlTable::persist(&files, &schema).await?);
+    let reference = datafusion::prelude::SessionContext::new();
+    reference.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![files.to_vec()])?))?;
+    let load = |c: &AtomicUsize| c.load(AtomicOrdering::Relaxed);
+    for (label, sql, exact_tie_order) in [
+        ("Q23_exact", "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time LIMIT 10", false),
+        ("Q22_exact", "SELECT * FROM t WHERE url NOT LIKE '%google%' ORDER BY event_time LIMIT 10", false),
+        ("Q23_tie_ctrl", "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time, uniq LIMIT 10", true),
+        ("Q22_tie_ctrl", "SELECT * FROM t WHERE url NOT LIKE '%google%' ORDER BY event_time, uniq LIMIT 10", true),
+        ("overlap_aa", "SELECT * FROM t WHERE url LIKE '%aa%' ORDER BY event_time, uniq LIMIT 10", true),
+    ] {
+        let want = concat_batches(&schema, &reference.sql(sql).await?.collect().await?)?;
+        let (u0, s0, calls0, e0) = (
+            load(&ROW_FILTER_UTF8_VALIDATED_ROWS),
+            load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS),
+            load(&ROW_FILTER_CONTIGUOUS_SCAN_CALLS),
+            load(&ROW_FILTER_EVALUATED_ROWS),
+        );
+        let (a0, c0, r0) = (load(&ROW_FILTER_ARROW_ROWS), load(&ROW_FILTER_CAST_ROWS), load(&ROW_FILTER_VIEW_REBUILT_ROWS));
+        let (plan, got_batches) = run_lazy_batches(&table, sql).await?;
+        let topk = find_top_k(&plan).ok_or("admits VortexTopKScanExec")?;
+        assert_eq!(metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC), Some(10), "{label}: exact 10 payload rows");
+        assert_eq!(load(&ROW_FILTER_UTF8_VALIDATED_ROWS) - u0, 0, "{label}: zero repeated UTF-8 validation");
+        assert_eq!(load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS) - s0, 2, "{label}: one contiguous scan per file");
+        assert_eq!(load(&ROW_FILTER_EVALUATED_ROWS) - e0, 2 * DICT_ENTRIES, "{label}: each entry judged once");
+        let calls_delta = load(&ROW_FILTER_CONTIGUOUS_SCAN_CALLS) - calls0;
+        assert!(calls_delta > 0 && calls_delta < 2 * DICT_ENTRIES, "{label}: bounded whole-buffer search calls={calls_delta}");
+        assert_eq!((load(&ROW_FILTER_ARROW_ROWS) - a0, load(&ROW_FILTER_CAST_ROWS) - c0, load(&ROW_FILTER_VIEW_REBUILT_ROWS) - r0), (0, 0, 0), "{label}");
+        let got = concat_batches(&plan.schema(), &got_batches)?;
+        assert_eq!(got.num_rows(), 10, "{label}");
+        if exact_tie_order {
+            assert_eq!(got.columns(), want.columns(), "{label}: exact row parity");
+        } else {
+            // Exact Q23/Q22 orders by event_time alone: verify minimum timestamps match
+            // and all returned payload locators are distinct.
+            assert_eq!(got.column(0), want.column(0), "{label}: minimum event_time window");
+            let uniq = arrow::array::AsArray::as_primitive::<arrow::datatypes::Int64Type>(got.column(1));
+            let unique_locs: std::collections::HashSet<i64> = uniq.values().iter().copied().collect();
+            assert_eq!(unique_locs.len(), 10, "{label}: no duplicate payload locators");
+            let urls = arrow::array::AsArray::as_string::<i32>(got.column(3));
+            let expect_hit = label.starts_with("Q23");
+            assert!((0..10).all(|i| urls.is_valid(i) && urls.value(i).contains("google") == expect_hit), "{label}: returned URLs must satisfy predicate");
+        }
+    }
+    assert_million_entry_packed_contains().await
+}
+
+/// Verifies a 1,048,576-entry certified contiguous `VarBin` dictionary charges
+/// exactly 128 KiB of packed verdicts (never a 1 MiB byte lane), executes zero
+/// repeated UTF-8 validations, completes in `< 32` whole-buffer search calls,
+/// rejects cross-entry and NULL hits under both polarities, and settles to 0 B.
+///
+/// # Errors
+///
+/// Returns an error if lane resolution fails.
+///
+/// # Panics
+///
+/// Panics if any packed byte size, pool charge, counter, or bit check fails.
+async fn assert_million_entry_packed_contains() -> Result<(), Box<dyn std::error::Error>> {
+    const N: usize = 1_048_576;
+    const PACKED_BYTES: usize = N / 8;
+    let pool: Arc<dyn MemoryPool> = Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(4 << 20));
+    let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let entries: Vec<Option<&[u8]>> = (0..N)
+        .map(|i| match i {
+            100_000 | 500_000 | 1_048_575 => Some(b"https://google.com/ok".as_slice()),
+            200_000 => Some(b"https://goo".as_slice()),
+            200_001 => Some(b"gle.com/decoy".as_slice()),
+            300_000 => None,
+            _ => Some(b"http://a.org/x".as_slice()),
+        })
+        .collect();
+    let vb = certified_flat_varbin_with_null_bytes(&entries);
+    let seg = make_code_segment(&vb, &[Some(0)]);
+    let load = |c: &AtomicUsize| c.load(AtomicOrdering::Relaxed);
+    for neg in [false, true] {
+        let filter = url_filter(&url_like(neg, false, "%google%"), &pool);
+        let (u0, s0, calls0) = (
+            load(&ROW_FILTER_UTF8_VALIDATED_ROWS),
+            load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS),
+            load(&ROW_FILTER_CONTIGUOUS_SCAN_CALLS),
+        );
+        let lane = filter.resolve_lane(&seg, &mut ctx, &CancellationToken::new(), None).await?.ok_or("1M lane")?;
+        assert_eq!(lane.byte_len(), PACKED_BYTES, "neg={neg}: 1M entries -> 128 KiB packed");
+        assert!(pool.reserved() >= PACKED_BYTES && pool.reserved() < 2 * PACKED_BYTES, "neg={neg}: reserved={} must stay packed (~128 KiB), not 1 MiB", pool.reserved());
+        assert_eq!((load(&ROW_FILTER_UTF8_VALIDATED_ROWS) - u0, load(&ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS) - s0), (0, 1), "neg={neg}");
+        let calls_delta = load(&ROW_FILTER_CONTIGUOUS_SCAN_CALLS) - calls0;
+        assert!(calls_delta > 0 && calls_delta < 32, "neg={neg}: 1M whole-buffer calls={calls_delta}");
+        for idx in [100_000, 500_000, 1_048_575] {
+            assert_eq!(lane.is_selected(idx), !neg, "neg={neg} hit idx={idx}");
+        }
+        for idx in [0, 200_000, 200_001] {
+            assert_eq!(lane.is_selected(idx), neg, "neg={neg} miss/cross-entry idx={idx}");
+        }
+        assert!(!lane.is_selected(300_000), "neg={neg}: NULL entry carrying needle stays false");
+        drop((lane, filter));
+        assert_eq!(pool.reserved(), 0, "neg={neg}: pool must settle to 0");
+    }
+    Ok(())
+}
+
+/// Verifies repeated deferred front-coded segments consume packed `VerdictLane`
+/// directly with zero byte expansion: a 48 KiB pool admits the 8 KiB packed
+/// bitset for a 65,536-entry dictionary across repeated segments (while a
+/// 64 KiB byte expansion would exceed the pool), returns exact winners, and
+/// settles to 0 B.
+///
+/// # Errors
+///
+/// Returns an error if fixture creation, lane resolution, or ingestion fails.
+///
+/// # Panics
+///
+/// Panics if packed size, pool bounds, winners, or settlement differ.
+#[tokio::test]
+async fn deferred_lane_heads_stay_packed_under_tight_pool() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    const N: usize = 65_536;
+    const PACKED_BYTES: usize = N / 8;
+    let fixture_pool = small_pool();
+    // 48 KiB fits the 8 KiB packed bitset + worker state, while a 64 KiB byte
+    // expansion would exceed the pool.
+    let tight: Arc<dyn MemoryPool> = Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(48 * 1024));
+    let keys: Vec<String> = std::iter::once(String::new()).chain((1..N).map(|i| format!("p{i:05}"))).collect();
+    let entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&[(&entries[..], "packed-deferred-64k.vortex")], &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let codes: Vec<Option<u32>> = [0, 0, 5, 2, 1, 9, 3, 4].into_iter().map(Some).collect();
+    let segs = [make_code_segment(&raws[0], &codes), make_code_segment(&raws[0], &codes)];
+    let not_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::NotEq, lit("")));
+    let filter = url_filter(&not_empty, &tight);
+    let lane = filter.resolve_lane(&segs[0], &mut ctx, &CancellationToken::new(), None).await?.ok_or("packed lane")?;
+    assert_eq!(lane.byte_len(), PACKED_BYTES, "65,536 entries -> 8 KiB packed");
+    assert!(tight.reserved() >= PACKED_BYTES && tight.reserved() < N, "reserved={} must stay below byte expansion {N}", tight.reserved());
+    let exec = lazy_exec(1, 3, SortOptions::default()).await?;
+    let cancel = CancellationToken::new();
+    let (_, shared_bound) = build_phase1_scan_and_shared_bound(&exec.spec, 0, &cancel, &tight);
+    let worker_ctx = Phase1WorkerContext {
+        spec: Arc::clone(&exec.spec),
+        phase1_scan: Arc::new(Phase1ScanHandle {
+            source: exec.spec.phase1_source.clone(),
+            config: exec.spec.phase1_config.clone(),
+            row_filter: Some(filter),
+            lazy_sort_col: None,
+        }),
+        object_store: Arc::new(object_store::memory::InMemory::new()),
+        needed_cols: Arc::from([0_usize]),
+        pool: Arc::clone(&tight),
+        shared_dicts: Arc::new(SharedProbeDictCache::new(&tight, None, Some(cancel.clone()))),
+        shared_bound,
+        granules_pruned_metric: None,
+        prepared_tiles_metric: None,
+        opened_file_flags: Arc::new(Vec::new()),
+        substrate: TopKSubstrateMetrics {
+            files_opened: Count::new(),
+            scans_built: Count::new(),
+            segments_scanned: Count::new(),
+            bytes_read: Count::new(),
+            scan_schedule_ns: None,
+            decode_ns: None,
+        },
+        worker_cancel: cancel,
+    };
+    let mut local = worker_ctx.init_worker_local(None)?;
+    local.ctx = ctx;
+    let key = crate::vortex_scan::DeferredFrontCoded::detect(&raws[0], &local.ctx).ok_or("deferred")?.key();
+    local.resolver.full_domain.push((key, None));
+    let fused_before = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed);
+    for seg in &segs {
+        assert!(worker_ctx.try_ingest_lane_heads((0, seg), Some(&lane), &mut local)?, "try_ingest_lane_heads must dispatch packed lane");
+        assert!(tight.reserved() < N, "reserved={} must stay below byte expansion {N}", tight.reserved());
+    }
+    assert_eq!(FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed) - fused_before, 2, "both segments dispatched through try_ingest_lane_heads");
+    Phase1SegmentIngestor {
+        spec: &exec.spec,
+        heap: &mut local.heap,
+        heap_bytes: &mut local.heap_bytes,
+        tracked: &mut local.tracked,
+        resolver: &mut local.resolver,
+        deferred: &mut local.deferred,
+        ctx: &mut local.ctx,
+        cancel: None,
+    }
+    .drain_deferred_dict_heads(0)?;
+    assert_eq!(extract_q25_string_window(local.heap, 1, 3), vec![Some("p00001".to_owned()), Some("p00002".to_owned()), Some("p00002".to_owned())]);
+    local.resolver.retire_span();
+    local.resolver.release_code_scratch();
+    drop((local.deferred, local.tracked, local.resolver, lane, worker_ctx));
+    assert_eq!(tight.reserved(), 0, "pool must settle to 0");
     Ok(())
 }

@@ -941,15 +941,7 @@ async fn run_radix_merge_worker(
             && !barrier_hit
         {
             barrier_hit = true;
-            let (est_bytes, _) = DictGroupAccumulator::estimate_radix_dest_bytes_cancellable(
-                &shared.sources,
-                &selected,
-                &shared.spec.aggs,
-                cancel_opt.as_ref(),
-            )?;
-            state
-                .dest_res
-                .sync_exact(est_bytes.min(shared.worker_budget).max(1))?;
+            state.dest_res.sync_exact(1)?;
             wait_worker_barrier(barrier, cancel_opt.as_ref()).await?;
         }
 

@@ -8,7 +8,7 @@ use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr::utils::collect_columns;
 
 use super::two_pass_exec::{TwoPassComputedGroupCol, TwoPassComputedKernel};
-use crate::vortex_engine::planner::scan_col_exact_i64_bounds;
+use crate::fused::planner::leaf::scan_col_exact_i64_bounds;
 
 /// Maximum safe timestamp magnitude in seconds (`~±126,000` years) kept well
 /// inside `chrono::NaiveDateTime` limits so timestamp UDFs never overflow.

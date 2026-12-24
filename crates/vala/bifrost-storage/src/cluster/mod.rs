@@ -466,22 +466,6 @@ impl ClusterRegistry {
         .await
     }
 
-    /// Registers one Oracle role and advances only the Oracle fence for this node.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClusterError`] when registration or the initial fenced ready
-    /// heartbeat cannot complete.
-    pub async fn register_oracle(
-        &self,
-        address: &str,
-        capabilities: OracleCapabilitiesV1,
-    ) -> Result<RegisteredRole, ClusterError> {
-        let registered = self.reserve_oracle(address, capabilities).await?;
-        self.activate(&registered).await?;
-        Ok(registered)
-    }
-
     /// Reserves one independently fenced Oracle row without advertising readiness.
     ///
     /// The returned fence may construct the private worker and admission owner,
@@ -633,21 +617,6 @@ impl ClusterRegistry {
     /// the composite key, or [`ClusterError::Sql`] for membership failures.
     pub async fn heartbeat(&self, registered: &RegisteredRole) -> Result<(), ClusterError> {
         self.set_readiness(registered, true).await
-    }
-
-    /// Applies one injected readiness-heartbeat tick for deterministic lifecycle tests.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClusterError::StaleFence`] if a replacement owns the role, or
-    /// [`ClusterError::Sql`] when the injected heartbeat cannot be persisted.
-    #[cfg(feature = "test-support")]
-    pub async fn heartbeat_readiness_for_test(
-        &self,
-        registered: &RegisteredRole,
-        ready: bool,
-    ) -> Result<(), ClusterError> {
-        self.set_readiness(registered, ready).await
     }
 
     /// Fenced-activates a reserved role after all serving dependencies are ready.

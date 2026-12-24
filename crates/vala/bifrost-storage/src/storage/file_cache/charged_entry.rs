@@ -11,7 +11,7 @@ use super::clock_state::{
     CACHE_KIND_COUNT, CacheStats, MAX_POOL_EVICTION_ROUNDS, UnifiedCacheKey, UnifiedCacheState,
 };
 use super::flat_dict::{
-    FlatDict, FlatDictFp128Table, Fp128TableReservation, NullableFlatDict,
+    ColumnDict, FlatDict, FlatDictFp128Table, Fp128TableReservation, NullableFlatDict,
     build_flat_dict_fp128_vec, fp128_table_bytes,
 };
 use crate::resources::{MetadataReservation, OracleMetadataResources};
@@ -649,6 +649,41 @@ impl ChargedEntry<FlatDict> {
     ) -> DataFusionResult<Arc<FlatDictFp128Table>> {
         self.core.entry_fp128.get_or_init(
             &self.core.value,
+            self.core.cache_owner.as_ref(),
+            self.core.cache_key,
+            self.core.entry_id,
+            self.core.resources.as_ref(),
+            cancellation,
+        )
+    }
+
+    /// Returns the heap bytes currently retained by the initialized
+    /// [`Self::entry_fp128`] table (`0` before first access).
+    #[inline]
+    #[must_use]
+    pub fn entry_fp128_bytes(&self) -> usize {
+        self.core.entry_fp128.cached_bytes()
+    }
+}
+
+impl ChargedEntry<ColumnDict> {
+    /// Returns the single-flight, memory-governed keyed 128-bit fingerprint of
+    /// every distinct value of this [`ColumnDict`], hashed on first access and
+    /// reused until the entry is evicted or cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if cache ceiling,
+    /// metadata reservation, or `try_reserve_exact` fails, or
+    /// [`DataFusionError::Execution`] if `cancellation` fires or the slot lock
+    /// is poisoned.
+    #[inline]
+    pub fn entry_fp128(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> DataFusionResult<Arc<FlatDictFp128Table>> {
+        self.core.entry_fp128.get_or_init(
+            &self.core.value.flat,
             self.core.cache_owner.as_ref(),
             self.core.cache_key,
             self.core.entry_id,

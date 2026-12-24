@@ -6,7 +6,7 @@
 //! unmasked shortcut), prepares eligible integer columns once via
 //! [`PreparedPrimitive::try_new`], and decodes `<=1,024`-row tiles into
 //! caller-owned [`PrimitiveTileScratch`] buffers with zero per-tile heap
-//! allocation. Unsupported encodings and legacy editions fall back cleanly to
+//! allocation. Unsupported encodings fall back cleanly to
 //! generic Arrow decoding with ancestor validity conjoined.
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -34,10 +34,10 @@ use super::aggregate::update::{
 };
 use super::memory::FusedReservation;
 use super::spec::FusedScalarSpec;
-use crate::vortex_engine::vector::{
+use crate::vortex_scan::prepared_lanes::df_vortex_err;
+use crate::vortex_scan::vector::{
     peel_chunked_and_slice, slice_validity, unwrap_prim_extension, unwrap_shared,
 };
-use crate::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Minimum governed scratch reservation floor (`4 KiB`) so every active scalar
 /// execution retains a nonzero query memory charge even when no integer
@@ -70,8 +70,7 @@ pub(crate) fn reserve_high_water(
 pub(crate) struct WorkDiagnosticCounts {
     /// Number of `<=1,024`-row tiles decoded via [`PreparedPrimitive::decode_tile`].
     pub(crate) prepared_tiles_consumed: Count,
-    /// Number of spans decoded via generic Arrow fallback (unsupported encodings
-    /// or legacy editions).
+    /// Number of spans decoded via generic Arrow fallback (unsupported encodings).
     pub(crate) generic_decode_spans: Count,
 }
 
@@ -333,7 +332,7 @@ fn estimate_dtype_decoded_bytes(dtype: &DType, span_len: usize, encoded_bytes: u
         DType::Bool(_) => span_len.div_ceil(8),
         DType::Utf8(_) | DType::Binary(_) => {
             // Arrow StringView/BinaryView allocates 16-byte view headers per row
-            // plus owned byte buffers; FSST symbol codes can expand up to 8x
+            // plus owned byte buffers; compressed strings can expand up to 8x
             // during canonicalization.
             span_len
                 .saturating_mul(16)
@@ -525,7 +524,7 @@ fn consume_vortex_chunk(
 
 /// Consumes one [`VortexScanBatch`] into `scan_ctx.acc`, using
 /// [`PreparedPrimitive`] zero-allocation tiles for eligible integer columns and
-/// generic Arrow fallback for unsupported encodings or legacy editions.
+/// generic Arrow fallback for unsupported encodings.
 ///
 /// Always conjoins ancestor `StructArray` validity onto every column span,
 /// accounts preparation and fallback auxiliary buffers against
@@ -1014,8 +1013,8 @@ fn try_consume_prepared_primitive(
     }
 }
 
-/// Generic Arrow fallback for unsupported encodings, floats, strings, or
-/// legacy editions: pre-admits a decoded-size bound BEFORE `execute_arrow`
+/// Generic Arrow fallback for unsupported encodings, floats, and strings:
+/// pre-admits a decoded-size bound BEFORE `execute_arrow`
 /// allocates buffers, refines to actual Arrow memory while live, and releases
 /// on drop.
 ///

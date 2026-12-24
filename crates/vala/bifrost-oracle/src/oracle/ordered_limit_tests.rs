@@ -137,7 +137,9 @@ fn sum_recorder_profile_metric(
 ///
 /// Returns a `VortexError` when layout traversal fails.
 fn find_dict_layout(layout: &LayoutRef) -> VortexResult<Option<LayoutRef>> {
-    if layout.is::<vortex::layout::layouts::dict::Dict>() {
+    if layout.is::<vortex::layout::layouts::dict::Dict>()
+        || layout.is::<vortex::layout::layouts::dict::IndexedDict>()
+    {
         return Ok(Some(layout.clone()));
     }
     for child in layout.children()? {

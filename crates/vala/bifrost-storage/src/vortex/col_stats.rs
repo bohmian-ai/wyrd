@@ -1,6 +1,7 @@
 //! Per-column streaming cardinality (NDV) and heavy-hitter skew (`top_q16`)
 //! sketches computed during Bifrost Vortex file writes and persisted in the
-//! optional [`KEY_COL_STATS`] (`wyrd.col_stats.v1`) metadata segment.
+//! required [`KEY_COL_STATS_DIR`] (`wyrd.col_stats_dir.v2`) directory alongside
+//! independently addressable `wyrd.ndv.v1` dense HLL-10 register segments.
 //!
 //! Each supported primitive, temporal, boolean, string, binary, or dictionary
 //! top-level column maintains:
@@ -19,21 +20,26 @@
 //! computed once per batch, keeping sampling strictly uniform and independent
 //! of batch boundaries.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BinaryViewArray, BooleanArray,
-    DictionaryArray, FixedSizeBinaryArray, LargeBinaryArray, LargeStringArray, PrimitiveArray,
-    StringArray, StringViewArray,
+    Array, ArrowPrimitiveType, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
+    FixedSizeBinaryArray, LargeBinaryArray, LargeStringArray, PrimitiveArray, StringArray,
+    StringViewArray,
 };
+#[cfg(test)]
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, DataType, Date32Type, Date64Type, Decimal128Type,
-    DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType,
-    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
-    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, Date32Type, Date64Type, Decimal128Type, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float32Type, Float64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
+use arrow::datatypes::{DataType, Schema};
+#[cfg(test)]
 use arrow::record_batch::RecordBatch;
 use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
@@ -41,13 +47,13 @@ use twox_hash::XxHash3_128;
 use vortex::buffer::ByteBuffer;
 
 use super::VortexFormatError;
-
-/// Metadata key storing the serialized [`ColumnSketchSummary`] entries in a
-/// sealed Bifrost Vortex object.
-pub const KEY_COL_STATS: &str = "wyrd.col_stats.v1";
-
-/// Binary magic header for `wyrd.col_stats.v1` metadata segments.
-const COL_STATS_MAGIC: [u8; 4] = *b"WCS1";
+use super::hll::{
+    ColumnStatsDirEntry, FieldHllIdentity, HLL_ALGO_DENSE, HLL_HASH_XXH64_V1, HLL_PRECISION,
+    encode_stats_dir_v2, hll_type_tag,
+};
+#[cfg(test)]
+use super::hll::{canonical_f32_bytes, canonical_f64_bytes};
+use crate::tables::fields::PARQUET_FIELD_ID;
 
 /// Maximum uniform reservoir sample size per file (`32,768` rows, `<= 256 KiB`
 /// per column), matching PostgreSQL `ANALYZE` target sample scale.
@@ -103,8 +109,14 @@ fn to_nonzero_hash64(hash128: u128) -> u64 {
 
 /// Hashes a canonical byte slice into a non-zero 64-bit digest.
 #[inline]
-fn hash_bytes_nonzero(bytes: &[u8]) -> u64 {
+pub(super) fn hash_canonical_bytes(bytes: &[u8]) -> u64 {
     to_nonzero_hash64(XxHash3_128::oneshot(bytes))
+}
+
+/// Hashes a canonical byte slice into a non-zero 64-bit digest.
+#[inline]
+fn hash_bytes_nonzero(bytes: &[u8]) -> u64 {
+    hash_canonical_bytes(bytes)
 }
 
 /// Compact per-column cardinality and heavy-hitter skew summary persisted in
@@ -187,50 +199,22 @@ impl ReservoirState {
         self.next_pick = self.next_pick.saturating_add(skip).saturating_add(1);
         slot
     }
-
-    /// Observes one standalone row index and returns the reservoir action to apply.
-    fn step_one(&mut self) -> ReservoirAction {
-        let row = self.total_rows;
-        self.total_rows = self.total_rows.saturating_add(1);
-        if row < RESERVOIR_CAP_U64 {
-            if row + 1 == RESERVOIR_CAP_U64 {
-                self.init_algorithm_l();
-            }
-            return ReservoirAction::Append;
-        }
-        if row == self.next_pick {
-            return ReservoirAction::Replace(self.advance_and_pick_slot());
-        }
-        ReservoirAction::Skip
-    }
 }
 
-/// Action returned by [`ReservoirState::step_one`] for a standalone observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReservoirAction {
-    /// Do not retain this row in the reservoir.
-    Skip,
-    /// Append this row while the initial reservoir fills up to capacity.
-    Append,
-    /// Replace the existing entry at the selected reservoir slot.
-    Replace(usize),
-}
-
-/// Streaming per-column uniform reservoir (`<= 32,768` non-zero `u64` hashes,
-/// `0` = NULL sentinel) used to compute NDV and MCV skew (`top_q16`).
+/// Streaming per-column bounded uniform reservoir (`<= 32,768` non-zero `u64`
+/// hashes, `0` = NULL sentinel) for MCV skew (`top_q16`) and fast single-file
+/// point NDV estimation.
 #[derive(Debug, Clone)]
 pub struct ColumnSketch {
     /// Top-level column name.
     name: String,
-    /// Uniform reservoir of sampled 64-bit hashes (`0` for NULL rows).
+    /// Uniform reservoir of sampled 64-bit hashes (`0` for NULL rows) for
+    /// heavy-hitter skew (`top_q16`).
     sample_hashes: Vec<u64>,
     /// Exact count of non-null values observed across all rows.
     non_null_rows: u64,
     /// Total rows observed across all batches (nulls included).
     total_rows: u64,
-    /// Fallback reservoir state when driven directly via [`Self::observe_bytes`]
-    /// or [`Self::observe_hash`] outside [`TableColumnSketches`].
-    direct_reservoir: ReservoirState,
 }
 
 impl ColumnSketch {
@@ -242,14 +226,7 @@ impl ColumnSketch {
             sample_hashes: Vec::new(),
             non_null_rows: 0,
             total_rows: 0,
-            direct_reservoir: ReservoirState::new(),
         }
-    }
-
-    /// Records `rows` rows observed in the batch header before inspecting
-    /// individual non-null values directly via [`Self::observe_bytes`].
-    pub fn record_batch_rows(&mut self, rows: u64) {
-        self.total_rows = self.total_rows.saturating_add(rows);
     }
 
     /// Records exact `total_rows` and `non_null_rows` for one batch before
@@ -257,25 +234,6 @@ impl ColumnSketch {
     pub(crate) fn record_batch_counts(&mut self, total_rows: u64, non_null_rows: u64) {
         self.total_rows = self.total_rows.saturating_add(total_rows);
         self.non_null_rows = self.non_null_rows.saturating_add(non_null_rows);
-    }
-
-    /// Observes one non-null canonical value byte slice via the standalone
-    /// reservoir.
-    pub fn observe_bytes(&mut self, bytes: &[u8]) {
-        self.observe_hash(XxHash3_128::oneshot(bytes));
-    }
-
-    /// Observes one precomputed 128-bit value digest for one non-null row via
-    /// the standalone reservoir, incrementing exact `non_null_rows`.
-    pub fn observe_hash(&mut self, hash: u128) {
-        self.non_null_rows = self.non_null_rows.saturating_add(1);
-        match self.direct_reservoir.step_one() {
-            ReservoirAction::Skip => {}
-            ReservoirAction::Append => self.apply_sample(None, to_nonzero_hash64(hash)),
-            ReservoirAction::Replace(slot) => {
-                self.apply_sample(Some(slot), to_nonzero_hash64(hash));
-            }
-        }
     }
 
     /// Appends one sample hash (`0` = NULL) during initial reservoir fill.
@@ -346,6 +304,8 @@ impl ColumnSketch {
 
         let scaled = (u128::from(max_run) << 16) / u128::from(total_samples);
         let top_q16 = u16::try_from(scaled.min(u128::from(u16::MAX))).unwrap_or(u16::MAX);
+        // Exact distinct count when every row fit in the reservoir; otherwise
+        // extrapolate from the uniform reservoir spectrum.
         let ndv = if self.total_rows <= RESERVOIR_CAP_U64 || s >= self.non_null_rows {
             d_s.clamp(1, self.non_null_rows)
         } else if d_s == s {
@@ -361,14 +321,6 @@ impl ColumnSketch {
             extrapolate_sampled_ndv(spectrum, self.non_null_rows).clamp(1, self.non_null_rows)
         };
         (ndv, top_q16)
-    }
-
-    /// Computes the distinct-count estimate (`ndv`), exact when
-    /// `total_rows <= 32,768` or `d_s == s`, and occupancy-extrapolated
-    /// otherwise.
-    #[must_use]
-    pub fn estimated_ndv(&self) -> u64 {
-        self.compute_distribution().0
     }
 
     /// Computes `top_q16`, the heaviest single non-null value's share of total
@@ -495,9 +447,10 @@ fn extrapolate_sampled_ndv(spectrum: SampleSpectrum, non_null_rows: u64) -> u64 
         .clamp(spectrum.distinct, non_null_rows)
 }
 
-/// Per-file streaming accumulator holding one [`ColumnSketch`] for each
-/// supported top-level column in a table schema, driven by a single shared
-/// Algorithm L uniform reservoir schedule.
+/// Test-only Arrow `RecordBatch` reference accumulator mirroring the exact
+/// Algorithm L uniform reservoir schedule used by [`ColumnSketchFeeder`],
+/// retained solely for bit-identity unit tests.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct TableColumnSketches {
     /// `(schema_column_index, sketch)` pairs in logical schema order.
@@ -508,6 +461,7 @@ pub(crate) struct TableColumnSketches {
     sample_ops: Vec<SampleOp>,
 }
 
+#[cfg(test)]
 impl TableColumnSketches {
     /// Initializes streaming sketches for every supported primitive, boolean,
     /// temporal, string, or binary column in `schema`.
@@ -561,8 +515,8 @@ impl TableColumnSketches {
         self.reservoir.total_rows = batch_end;
     }
 
-    /// Folds one written Arrow [`RecordBatch`] into every tracked column sketch
-    /// using the shared uniform Algorithm L reservoir.
+    /// Folds one Arrow [`RecordBatch`] into every tracked column sketch for
+    /// standalone test reference parity.
     pub(crate) fn observe_batch(&mut self, batch: &RecordBatch) {
         let batch_rows = batch.num_rows();
         if batch_rows == 0 {
@@ -602,18 +556,80 @@ impl TableColumnSketches {
             .map(|(_, sketch)| sketch.summary())
             .collect()
     }
-
-    /// Encodes all tracked column summaries into a `wyrd.col_stats.v1`
-    /// [`ByteBuffer`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VortexFormatError::Seal`] if a column name or column count
-    /// exceeds the wire format's integer bounds.
-    pub fn encode_segment(&self) -> Result<ByteBuffer, VortexFormatError> {
-        encode_column_stats(&self.summaries())
-    }
 }
+
+/// Shared collector receiving finalized per-column [`ColumnSketchSummary`]
+/// values from parallel column layout streams (`WyrdAutoBloomStrategy` /
+/// `WyrdNdvStrategy`) before `DeferredColStatsStrategy` writes `WCD2`.
+pub(crate) type SharedColStatsCollector = Arc<Mutex<HashMap<String, ColumnSketchSummary>>>;
+
+/// Returns the verified per-column [`FieldHllIdentity`] map for every
+/// sketchable top-level column in `schema`.
+#[must_use]
+pub(crate) fn sketchable_ndv_identities(schema: &Schema) -> HashMap<String, FieldHllIdentity> {
+    let mut out = HashMap::new();
+    for field in schema.fields() {
+        if !is_sketchable_data_type(field.data_type()) {
+            continue;
+        }
+        let field_id = field
+            .metadata()
+            .get(PARQUET_FIELD_ID)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        out.insert(
+            field.name().clone(),
+            FieldHllIdentity {
+                algo: HLL_ALGO_DENSE,
+                precision: HLL_PRECISION,
+                hash_id: HLL_HASH_XXH64_V1,
+                type_tag: hll_type_tag(field.data_type()),
+                field_id,
+            },
+        );
+    }
+    out
+}
+
+/// Encodes `WCD2` (`KEY_COL_STATS_DIR`) in logical schema order from per-column
+/// summaries collected during the single parallel Vortex encode pass.
+///
+/// # Errors
+///
+/// Returns [`VortexFormatError::Seal`] if encoding fails.
+pub(crate) fn encode_collected_stats_dir(
+    schema: &Schema,
+    collected: &HashMap<String, ColumnSketchSummary>,
+) -> Result<ByteBuffer, VortexFormatError> {
+    let mut dir_entries = Vec::new();
+    for field in schema.fields() {
+        if !is_sketchable_data_type(field.data_type()) {
+            continue;
+        }
+        let summary = collected
+            .get(field.name())
+            .cloned()
+            .unwrap_or_else(|| ColumnSketch::new(field.name().as_str()).summary());
+        let field_id = field
+            .metadata()
+            .get(PARQUET_FIELD_ID)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        let identity = FieldHllIdentity {
+            algo: HLL_ALGO_DENSE,
+            precision: HLL_PRECISION,
+            hash_id: HLL_HASH_XXH64_V1,
+            type_tag: hll_type_tag(field.data_type()),
+            field_id,
+        };
+        dir_entries.push(ColumnStatsDirEntry { summary, identity });
+    }
+    encode_stats_dir_v2(&dir_entries)
+}
+
+#[path = "col_stats_feeder.rs"]
+mod feeder;
+pub(crate) use feeder::{ColumnSketchFeeder, SampleSlot, hash_sketch_bytes};
 
 /// Returns whether `dt` is a scalar or dictionary-encoded column supported by
 /// [`ColumnSketch`].
@@ -670,6 +686,7 @@ fn is_sketchable_data_type(dt: &DataType) -> bool {
 }
 
 /// Sampling plan for observing an Arrow column array in a batch.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum SamplePlan<'a> {
     /// Observe every row by appending to the reservoir.
@@ -680,11 +697,13 @@ enum SamplePlan<'a> {
 
 /// Canonical little-endian byte encoding for integer, date, time, timestamp,
 /// duration, and decimal primitives.
+#[cfg(test)]
 trait CanonicalBytes {
     /// Returns the non-zero 64-bit digest of `self`'s canonical bytes.
     fn hash_value(self) -> u64;
 }
 
+#[cfg(test)]
 macro_rules! impl_canonical_bytes {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -697,35 +716,25 @@ macro_rules! impl_canonical_bytes {
     };
 }
 
+#[cfg(test)]
 impl_canonical_bytes!(i8, i16, i32, i64, u8, u16, u32, u64, i128);
 
 /// Canonicalizes `f32` (`-0.0` -> `+0.0`, all NaNs -> canonical NaN bits).
+#[cfg(test)]
 fn canonical_f32_bits(value: f32) -> [u8; 4] {
-    let bits = if value == 0.0 {
-        0.0_f32.to_bits()
-    } else if value.is_nan() {
-        f32::NAN.to_bits()
-    } else {
-        value.to_bits()
-    };
-    bits.to_le_bytes()
+    canonical_f32_bytes(value)
 }
 
 /// Canonicalizes `f64` (`-0.0` -> `+0.0`, all NaNs -> canonical NaN bits).
+#[cfg(test)]
 fn canonical_f64_bits(value: f64) -> [u8; 8] {
-    let bits = if value == 0.0 {
-        0.0_f64.to_bits()
-    } else if value.is_nan() {
-        f64::NAN.to_bits()
-    } else {
-        value.to_bits()
-    };
-    bits.to_le_bytes()
+    canonical_f64_bytes(value)
 }
 
-/// Shared reservoir sampler handling both exhaustive and Algorithm L plans,
-/// writing `0` for NULL rows so the reservoir remains uniformly representative
-/// of the entire row population.
+/// Applies the bounded Algorithm L reservoir plan to `array`, touching only
+/// sampled rows once the reservoir is full (`SamplePlan::Ops`) so per-batch
+/// write-thread overhead stays O(sample_ops) instead of O(rows * columns).
+#[cfg(test)]
 fn observe_with_plan(
     sketch: &mut ColumnSketch,
     array: &dyn Array,
@@ -733,56 +742,91 @@ fn observe_with_plan(
     hash_at: impl Fn(usize) -> u64,
 ) {
     let has_nulls = array.null_count() > 0;
+    let len = array.len();
     match plan {
         SamplePlan::All => {
             if !has_nulls {
-                for idx in 0..array.len() {
+                for idx in 0..len {
                     sketch.push_sample(hash_at(idx));
                 }
                 return;
             }
-            for idx in 0..array.len() {
+            for idx in 0..len {
                 let h = if array.is_valid(idx) { hash_at(idx) } else { 0 };
                 sketch.push_sample(h);
             }
         }
         SamplePlan::Ops(ops) => {
             if !has_nulls {
-                for &op in ops {
-                    if op.row < array.len() {
-                        sketch.apply_sample(op.slot, hash_at(op.row));
-                    }
+                for op in ops {
+                    sketch.apply_sample(op.slot, hash_at(op.row));
                 }
                 return;
             }
-            for &op in ops {
-                if op.row < array.len() {
-                    let h = if array.is_valid(op.row) {
-                        hash_at(op.row)
-                    } else {
-                        0
-                    };
-                    sketch.apply_sample(op.slot, h);
-                }
+            for op in ops {
+                let h = if array.is_valid(op.row) {
+                    hash_at(op.row)
+                } else {
+                    0
+                };
+                sketch.apply_sample(op.slot, h);
             }
         }
     }
 }
 
-/// Observes a primitive Arrow array whose native type implements [`CanonicalBytes`].
+/// Observes a primitive Arrow array whose native type implements [`CanonicalBytes`],
+/// skipping redundant `XxHash3_128` work on consecutive identical values while
+/// preserving bit-identical reservoir digests.
+#[cfg(test)]
 fn observe_primitive<T>(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_>)
 where
     T: ArrowPrimitiveType,
-    T::Native: CanonicalBytes,
+    T::Native: CanonicalBytes + PartialEq,
 {
     let Some(typed) = array.as_any().downcast_ref::<PrimitiveArray<T>>() else {
         return;
     };
     let values = typed.values();
-    observe_with_plan(sketch, array, plan, |idx| values[idx].hash_value());
+    let has_nulls = array.null_count() > 0;
+    let mut prev: Option<(T::Native, u64)> = None;
+    let mut hash_at = |idx: usize| -> u64 {
+        let v = values[idx];
+        if let Some((pv, ph)) = prev
+            && pv == v
+        {
+            return ph;
+        }
+        let h = v.hash_value();
+        prev = Some((v, h));
+        h
+    };
+    match plan {
+        SamplePlan::All => {
+            for idx in 0..array.len() {
+                let h = if !has_nulls || array.is_valid(idx) {
+                    hash_at(idx)
+                } else {
+                    0
+                };
+                sketch.push_sample(h);
+            }
+        }
+        SamplePlan::Ops(ops) => {
+            for op in ops {
+                let h = if !has_nulls || array.is_valid(op.row) {
+                    hash_at(op.row)
+                } else {
+                    0
+                };
+                sketch.apply_sample(op.slot, h);
+            }
+        }
+    }
 }
 
 /// Observes an `f32` Arrow array.
+#[cfg(test)]
 fn observe_f32(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_>) {
     let Some(typed) = array.as_any().downcast_ref::<PrimitiveArray<Float32Type>>() else {
         return;
@@ -794,6 +838,7 @@ fn observe_f32(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_
 }
 
 /// Observes an `f64` Arrow array.
+#[cfg(test)]
 fn observe_f64(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_>) {
     let Some(typed) = array.as_any().downcast_ref::<PrimitiveArray<Float64Type>>() else {
         return;
@@ -805,6 +850,7 @@ fn observe_f64(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_
 }
 
 /// Observes a boolean Arrow array.
+#[cfg(test)]
 fn observe_boolean(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_>) {
     let Some(typed) = array.as_any().downcast_ref::<BooleanArray>() else {
         return;
@@ -820,17 +866,112 @@ fn observe_boolean(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePla
     });
 }
 
-/// Observes a variable-width or fixed-width byte-slice Arrow array.
+/// Fast 7-bit set index for stack-resident 2-way exact-match byte hash caching
+/// in [`observe_byte_accessor`].
+#[cfg(test)]
+#[inline]
+fn byte_cache_set_index(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut h = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if len >= 8 {
+        let head = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let tail = u64::from_le_bytes([
+            bytes[len - 8],
+            bytes[len - 7],
+            bytes[len - 6],
+            bytes[len - 5],
+            bytes[len - 4],
+            bytes[len - 3],
+            bytes[len - 2],
+            bytes[len - 1],
+        ]);
+        h ^= head.rotate_left(17) ^ tail;
+    } else {
+        for &b in bytes {
+            h = h.rotate_left(7) ^ u64::from(b);
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    usize::try_from(h & 127).unwrap_or(0)
+}
+
+/// Two-way set-associative slot for stack-resident exact-match byte hash caching.
+#[cfg(test)]
+type ByteHashCacheSet<'a> = [Option<(&'a [u8], u64)>; 2];
+
+/// Observes a variable-width or fixed-width byte-slice Arrow array using a
+/// zero-heap stack-resident 2-way exact-match hash cache (`128 × 2` entries)
+/// plus consecutive-duplicate skipping while preserving bit-identical
+/// `XxHash3_128` reservoir digests.
+#[cfg(test)]
 fn observe_byte_accessor<'a>(
     sketch: &mut ColumnSketch,
     array: &'a dyn Array,
     plan: SamplePlan<'_>,
     value_at: impl Fn(usize) -> &'a [u8],
 ) {
-    observe_with_plan(sketch, array, plan, |idx| hash_bytes_nonzero(value_at(idx)));
+    let has_nulls = array.null_count() > 0;
+    let mut cache: [ByteHashCacheSet<'a>; 128] = [[None; 2]; 128];
+    let mut next_way = [0_u8; 128];
+    let mut prev: Option<(&'a [u8], u64)> = None;
+    let mut hash_at = |idx: usize| -> u64 {
+        let bytes = value_at(idx);
+        if let Some((pb, ph)) = prev
+            && pb == bytes
+        {
+            return ph;
+        }
+        let set = byte_cache_set_index(bytes);
+        let ways = &mut cache[set];
+        if let Some((cb, ch)) = ways[0]
+            && cb == bytes
+        {
+            prev = Some((bytes, ch));
+            return ch;
+        }
+        if let Some((cb, ch)) = ways[1]
+            && cb == bytes
+        {
+            prev = Some((bytes, ch));
+            return ch;
+        }
+        let h = hash_bytes_nonzero(bytes);
+        let way = usize::from(next_way[set] & 1);
+        next_way[set] = next_way[set].wrapping_add(1);
+        ways[way] = Some((bytes, h));
+        prev = Some((bytes, h));
+        h
+    };
+    match plan {
+        SamplePlan::All => {
+            for idx in 0..array.len() {
+                let h = if !has_nulls || array.is_valid(idx) {
+                    hash_at(idx)
+                } else {
+                    0
+                };
+                sketch.push_sample(h);
+            }
+        }
+        SamplePlan::Ops(ops) => {
+            for op in ops {
+                let h = if !has_nulls || array.is_valid(op.row) {
+                    hash_at(op.row)
+                } else {
+                    0
+                };
+                sketch.apply_sample(op.slot, h);
+            }
+        }
+    }
 }
 
 /// Observes any string, binary, or fixed-size-binary Arrow array.
+#[cfg(test)]
 fn observe_bytes_array(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_>) {
     match array.data_type() {
         DataType::Utf8 => {
@@ -872,205 +1013,8 @@ fn observe_bytes_array(sketch: &mut ColumnSketch, array: &dyn Array, plan: Sampl
     }
 }
 
-/// Collects optional non-zero 64-bit hashes for a primitive dictionary values array.
-fn collect_primitive_hashes<T>(values: &dyn Array) -> Option<Vec<u64>>
-where
-    T: ArrowPrimitiveType,
-    T::Native: CanonicalBytes,
-{
-    let typed = values.as_any().downcast_ref::<PrimitiveArray<T>>()?;
-    let has_nulls = typed.null_count() > 0;
-    Some(
-        typed
-            .values()
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                if !has_nulls || typed.is_valid(i) {
-                    v.hash_value()
-                } else {
-                    0
-                }
-            })
-            .collect(),
-    )
-}
-
-/// Collects optional non-zero 64-bit hashes for a byte-slice dictionary values array.
-fn collect_byte_hashes<'a>(
-    values: &'a dyn Array,
-    value_at: impl Fn(usize) -> &'a [u8],
-) -> Vec<u64> {
-    let has_nulls = values.null_count() > 0;
-    (0..values.len())
-        .map(|i| {
-            if !has_nulls || values.is_valid(i) {
-                hash_bytes_nonzero(value_at(i))
-            } else {
-                0
-            }
-        })
-        .collect()
-}
-
-/// Collects optional non-zero 64-bit hashes for `f32` or `f64` dictionary values.
-fn collect_float_hashes(values: &dyn Array) -> Option<Vec<u64>> {
-    let has_nulls = values.null_count() > 0;
-    match values.data_type() {
-        DataType::Float32 => {
-            let a = values
-                .as_any()
-                .downcast_ref::<PrimitiveArray<Float32Type>>()?;
-            Some(
-                a.values()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| {
-                        if !has_nulls || a.is_valid(i) {
-                            hash_bytes_nonzero(&canonical_f32_bits(v))
-                        } else {
-                            0
-                        }
-                    })
-                    .collect(),
-            )
-        }
-        DataType::Float64 => {
-            let a = values
-                .as_any()
-                .downcast_ref::<PrimitiveArray<Float64Type>>()?;
-            Some(
-                a.values()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| {
-                        if !has_nulls || a.is_valid(i) {
-                            hash_bytes_nonzero(&canonical_f64_bits(v))
-                        } else {
-                            0
-                        }
-                    })
-                    .collect(),
-            )
-        }
-        _ => None,
-    }
-}
-
-/// Collects optional non-zero 64-bit hashes for temporal/duration dictionary values.
-fn collect_temporal_hashes(values: &dyn Array) -> Option<Vec<u64>> {
-    use arrow::datatypes::TimeUnit;
-    match values.data_type() {
-        DataType::Date32 => collect_primitive_hashes::<Date32Type>(values),
-        DataType::Date64 => collect_primitive_hashes::<Date64Type>(values),
-        DataType::Time32(TimeUnit::Second) => collect_primitive_hashes::<Time32SecondType>(values),
-        DataType::Time32(TimeUnit::Millisecond) => {
-            collect_primitive_hashes::<Time32MillisecondType>(values)
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            collect_primitive_hashes::<Time64MicrosecondType>(values)
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            collect_primitive_hashes::<Time64NanosecondType>(values)
-        }
-        DataType::Timestamp(TimeUnit::Second, _) => {
-            collect_primitive_hashes::<TimestampSecondType>(values)
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            collect_primitive_hashes::<TimestampMillisecondType>(values)
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            collect_primitive_hashes::<TimestampMicrosecondType>(values)
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            collect_primitive_hashes::<TimestampNanosecondType>(values)
-        }
-        DataType::Duration(TimeUnit::Second) => {
-            collect_primitive_hashes::<DurationSecondType>(values)
-        }
-        DataType::Duration(TimeUnit::Millisecond) => {
-            collect_primitive_hashes::<DurationMillisecondType>(values)
-        }
-        DataType::Duration(TimeUnit::Microsecond) => {
-            collect_primitive_hashes::<DurationMicrosecondType>(values)
-        }
-        DataType::Duration(TimeUnit::Nanosecond) => {
-            collect_primitive_hashes::<DurationNanosecondType>(values)
-        }
-        _ => None,
-    }
-}
-
-/// Computes pre-hashed digests (`0` = NULL) for every slot of a dictionary values array.
-fn collect_value_hashes(values: &ArrayRef) -> Option<Vec<u64>> {
-    let raw = values.as_ref();
-    match raw.data_type() {
-        DataType::Boolean => {
-            let a = raw.as_any().downcast_ref::<BooleanArray>()?;
-            let has_nulls = a.null_count() > 0;
-            let false_h = hash_bytes_nonzero(&[0_u8]);
-            let true_h = hash_bytes_nonzero(&[1_u8]);
-            Some(
-                (0..a.len())
-                    .map(|i| {
-                        if !has_nulls || a.is_valid(i) {
-                            if a.value(i) { true_h } else { false_h }
-                        } else {
-                            0
-                        }
-                    })
-                    .collect(),
-            )
-        }
-        DataType::Int8 => collect_primitive_hashes::<Int8Type>(raw),
-        DataType::Int16 => collect_primitive_hashes::<Int16Type>(raw),
-        DataType::Int32 => collect_primitive_hashes::<Int32Type>(raw),
-        DataType::Int64 => collect_primitive_hashes::<Int64Type>(raw),
-        DataType::UInt8 => collect_primitive_hashes::<UInt8Type>(raw),
-        DataType::UInt16 => collect_primitive_hashes::<UInt16Type>(raw),
-        DataType::UInt32 => collect_primitive_hashes::<UInt32Type>(raw),
-        DataType::UInt64 => collect_primitive_hashes::<UInt64Type>(raw),
-        DataType::Decimal128(_, _) => collect_primitive_hashes::<Decimal128Type>(raw),
-        DataType::Float32 | DataType::Float64 => collect_float_hashes(raw),
-        DataType::Date32
-        | DataType::Date64
-        | DataType::Time32(_)
-        | DataType::Time64(_)
-        | DataType::Timestamp(_, _)
-        | DataType::Duration(_) => collect_temporal_hashes(raw),
-        DataType::Utf8 => {
-            let a = raw.as_any().downcast_ref::<StringArray>()?;
-            Some(collect_byte_hashes(raw, |i| a.value(i).as_bytes()))
-        }
-        DataType::LargeUtf8 => {
-            let a = raw.as_any().downcast_ref::<LargeStringArray>()?;
-            Some(collect_byte_hashes(raw, |i| a.value(i).as_bytes()))
-        }
-        DataType::Utf8View => {
-            let a = raw.as_any().downcast_ref::<StringViewArray>()?;
-            Some(collect_byte_hashes(raw, |i| a.value(i).as_bytes()))
-        }
-        DataType::Binary => {
-            let a = raw.as_any().downcast_ref::<BinaryArray>()?;
-            Some(collect_byte_hashes(raw, |i| a.value(i)))
-        }
-        DataType::LargeBinary => {
-            let a = raw.as_any().downcast_ref::<LargeBinaryArray>()?;
-            Some(collect_byte_hashes(raw, |i| a.value(i)))
-        }
-        DataType::BinaryView => {
-            let a = raw.as_any().downcast_ref::<BinaryViewArray>()?;
-            Some(collect_byte_hashes(raw, |i| a.value(i)))
-        }
-        DataType::FixedSizeBinary(_) => {
-            let a = raw.as_any().downcast_ref::<FixedSizeBinaryArray>()?;
-            Some(collect_byte_hashes(raw, |i| a.value(i)))
-        }
-        _ => None,
-    }
-}
-
 /// Hashes one primitive element at `idx`, returning `0` if invalid.
+#[cfg(test)]
 fn hash_primitive_at<T>(values: &dyn Array, idx: usize) -> u64
 where
     T: ArrowPrimitiveType,
@@ -1087,6 +1031,7 @@ where
 }
 
 /// Hashes one temporal/duration element at `idx`, returning `0` if invalid.
+#[cfg(test)]
 fn hash_temporal_at(values: &dyn Array, idx: usize) -> u64 {
     use arrow::datatypes::TimeUnit;
     match values.data_type() {
@@ -1131,6 +1076,7 @@ fn hash_temporal_at(values: &dyn Array, idx: usize) -> u64 {
 }
 
 /// Hashes one string/binary element at `idx`, returning `0` if invalid.
+#[cfg(test)]
 fn hash_bytes_at(values: &dyn Array, idx: usize) -> u64 {
     if values.is_null(idx) {
         return 0;
@@ -1171,6 +1117,7 @@ fn hash_bytes_at(values: &dyn Array, idx: usize) -> u64 {
 
 /// Hashes one scalar dictionary value slot at `idx` on demand (`0` = NULL),
 /// avoiding scanning the full dictionary values array under reservoir sampling.
+#[cfg(test)]
 fn hash_scalar_at(values: &dyn Array, idx: usize) -> u64 {
     if idx >= values.len() || values.is_null(idx) {
         return 0;
@@ -1207,9 +1154,15 @@ fn hash_scalar_at(values: &dyn Array, idx: usize) -> u64 {
     }
 }
 
-/// Observes a typed Arrow [`DictionaryArray<K>`], pre-hashing dictionary values
-/// when the dictionary is no larger than the sample count and hashing on demand
-/// otherwise so dictionary columns never bypass the `32,768` reservoir cap.
+/// Maximum dictionary size cached in a heap `Vec<u64>` during reservoir
+/// observation; larger dictionaries use a zero-heap 256-slot stack cache.
+#[cfg(test)]
+const MAX_DICT_HEAP_CACHE: usize = 4_096;
+
+/// Observes a typed Arrow [`DictionaryArray<K>`], reusing each referenced
+/// dictionary value's hash across the bounded `32,768`-row reservoir without
+/// rehashing repeated codes or unboundedly allocating on sparse dictionaries.
+#[cfg(test)]
 fn observe_dict_typed<K: ArrowDictionaryKeyType>(
     sketch: &mut ColumnSketch,
     array: &dyn Array,
@@ -1223,44 +1176,71 @@ fn observe_dict_typed<K: ArrowDictionaryKeyType>(
     let keys = dict.keys();
     let has_nulls = keys.null_count() > 0;
     let raw_keys = keys.values();
-    let sample_budget = match plan {
-        SamplePlan::All => raw_keys.len().min(RESERVOIR_CAP),
-        SamplePlan::Ops(ops) => ops.len().min(RESERVOIR_CAP),
-    };
     let values = dict.values();
-    let prehashed = (values.len() <= sample_budget)
-        .then(|| collect_value_hashes(values))
-        .flatten();
+    let dict_len = values.len();
 
-    let hash_row = |idx: usize| -> u64 {
-        if has_nulls && !keys.is_valid(idx) {
-            return 0;
-        }
-        let Some(key_idx) = raw_keys[idx].to_usize() else {
-            return 0;
-        };
-        match &prehashed {
-            Some(table) => table.get(key_idx).copied().unwrap_or(0),
-            None => hash_scalar_at(values.as_ref(), key_idx),
-        }
+    let mut heap_cache = if dict_len <= MAX_DICT_HEAP_CACHE {
+        Some(vec![u64::MAX; dict_len])
+    } else {
+        None
     };
+    let mut stack_cache: [(u32, u64); 256] = [(u32::MAX, 0); 256];
+    let mut resolve_code = |key_idx: usize| -> u64 {
+        if let Some(ref mut cached) = heap_cache {
+            let Some(slot) = cached.get_mut(key_idx) else {
+                return 0;
+            };
+            if *slot == u64::MAX {
+                *slot = hash_scalar_at(values.as_ref(), key_idx);
+            }
+            return *slot;
+        }
+        if key_idx >= dict_len {
+            return 0;
+        }
+        let code_u32 = u32::try_from(key_idx).unwrap_or(u32::MAX);
+        let slot = (key_idx.wrapping_mul(0x9E37_79B9) >> 24) & 255;
+        if code_u32 != u32::MAX && stack_cache[slot].0 == code_u32 {
+            return stack_cache[slot].1;
+        }
+        let h = hash_scalar_at(values.as_ref(), key_idx);
+        if code_u32 != u32::MAX {
+            stack_cache[slot] = (code_u32, h);
+        }
+        h
+    };
+
     match plan {
         SamplePlan::All => {
             for idx in 0..raw_keys.len() {
-                sketch.push_sample(hash_row(idx));
+                let h = if has_nulls && !keys.is_valid(idx) {
+                    0
+                } else if let Some(key_idx) = raw_keys[idx].to_usize() {
+                    resolve_code(key_idx)
+                } else {
+                    0
+                };
+                sketch.push_sample(h);
             }
         }
         SamplePlan::Ops(ops) => {
-            for &op in ops {
-                if op.row < raw_keys.len() {
-                    sketch.apply_sample(op.slot, hash_row(op.row));
-                }
+            for op in ops {
+                let idx = op.row;
+                let h = if has_nulls && !keys.is_valid(idx) {
+                    0
+                } else if let Some(key_idx) = raw_keys[idx].to_usize() {
+                    resolve_code(key_idx)
+                } else {
+                    0
+                };
+                sketch.apply_sample(op.slot, h);
             }
         }
     }
 }
 
 /// Dispatches an Arrow dictionary array across key integer widths.
+#[cfg(test)]
 fn observe_dictionary(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_>) {
     let DataType::Dictionary(key_dt, _) = array.data_type() else {
         return;
@@ -1280,6 +1260,7 @@ fn observe_dictionary(sketch: &mut ColumnSketch, array: &dyn Array, plan: Sample
 
 /// Observes one Arrow column array under `plan` without modifying
 /// `sketch.non_null_rows`.
+#[cfg(test)]
 fn observe_array_with_plan(sketch: &mut ColumnSketch, array: &dyn Array, plan: SamplePlan<'_>) {
     match array.data_type() {
         DataType::Boolean => observe_boolean(sketch, array, plan),
@@ -1342,125 +1323,6 @@ fn observe_array_with_plan(sketch: &mut ColumnSketch, array: &dyn Array, plan: S
         DataType::Dictionary(_, _) => observe_dictionary(sketch, array, plan),
         _ => {}
     }
-}
-
-/// Observes one standalone Arrow column array into `sketch` using the bounded
-/// Algorithm L reservoir (`<= RESERVOIR_CAP` samples), updating `total_rows`
-/// and `non_null_rows` in `O(1)` via `logical_null_count`.
-pub fn observe_array(sketch: &mut ColumnSketch, array: &dyn Array) {
-    let rows = u64::try_from(array.len()).unwrap_or(u64::MAX);
-    let nulls = u64::try_from(array.logical_null_count()).unwrap_or(rows);
-    sketch.total_rows = sketch.total_rows.saturating_add(rows);
-    sketch.non_null_rows = sketch
-        .non_null_rows
-        .saturating_add(rows.saturating_sub(nulls));
-    let mut ops = Vec::with_capacity(array.len().min(RESERVOIR_CAP));
-    for row in 0..array.len() {
-        match sketch.direct_reservoir.step_one() {
-            ReservoirAction::Append => ops.push(SampleOp { row, slot: None }),
-            ReservoirAction::Replace(slot) => ops.push(SampleOp {
-                row,
-                slot: Some(slot),
-            }),
-            ReservoirAction::Skip => {}
-        }
-    }
-    observe_array_with_plan(sketch, array, SamplePlan::Ops(&ops));
-}
-
-/// Encodes `summaries` into the compact `wyrd.col_stats.v1` binary wire format.
-///
-/// Layout: `b"WCS1" | u32_le(count) | [u16_le(name_len) | name_utf8 | u64_le(ndv)
-/// | u16_le(top_q16) | u64_le(non_null_rows) | u64_le(total_rows)]...`
-///
-/// # Errors
-///
-/// Returns [`VortexFormatError::Seal`] when `summaries.len()` exceeds `u32::MAX`
-/// or a column name exceeds `u16::MAX` bytes.
-pub fn encode_column_stats(
-    summaries: &[ColumnSketchSummary],
-) -> Result<ByteBuffer, VortexFormatError> {
-    let count = u32::try_from(summaries.len())
-        .map_err(|_| VortexFormatError::Seal("too many column stats entries".to_owned()))?;
-    let mut buf = Vec::with_capacity(8 + summaries.len().saturating_mul(40));
-    buf.extend_from_slice(&COL_STATS_MAGIC);
-    buf.extend_from_slice(&count.to_le_bytes());
-    for col in summaries {
-        let name_bytes = col.name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
-            VortexFormatError::Seal(format!("column name {} exceeds 65535 bytes", col.name))
-        })?;
-        buf.extend_from_slice(&name_len.to_le_bytes());
-        buf.extend_from_slice(name_bytes);
-        buf.extend_from_slice(&col.ndv.to_le_bytes());
-        buf.extend_from_slice(&col.top_q16.to_le_bytes());
-        buf.extend_from_slice(&col.non_null_rows.to_le_bytes());
-        buf.extend_from_slice(&col.total_rows.to_le_bytes());
-    }
-    Ok(ByteBuffer::from(buf))
-}
-
-/// Returns whether a decoded [`ColumnSketchSummary`] satisfies all structural
-/// count invariants.
-const fn summary_invariants_valid(col: &ColumnSketchSummary) -> bool {
-    if col.non_null_rows > col.total_rows || col.ndv > col.non_null_rows {
-        return false;
-    }
-    if col.non_null_rows == 0 && (col.ndv != 0 || col.top_q16 != 0) {
-        return false;
-    }
-    true
-}
-
-/// Decodes a `wyrd.col_stats.v1` binary payload, returning `None` if the magic,
-/// length, UTF-8, trailing-byte, duplicate-column, or count-invariant checks
-/// fail.
-#[must_use]
-pub fn decode_column_stats(bytes: &[u8]) -> Option<Vec<ColumnSketchSummary>> {
-    if bytes.len() < 8 || bytes.get(..4)? != COL_STATS_MAGIC {
-        return None;
-    }
-    let count = usize::try_from(u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?)).ok()?;
-    let mut cursor = 8_usize;
-    let mut out = Vec::with_capacity(count.min(1024));
-    let mut seen_names = HashSet::with_capacity(count.min(1024));
-    for _ in 0..count {
-        let name_len = usize::from(u16::from_le_bytes(
-            bytes.get(cursor..cursor.checked_add(2)?)?.try_into().ok()?,
-        ));
-        cursor += 2;
-        let name_end = cursor.checked_add(name_len)?;
-        let name = std::str::from_utf8(bytes.get(cursor..name_end)?)
-            .ok()?
-            .to_owned();
-        if !seen_names.insert(name.clone()) {
-            return None;
-        }
-        cursor = name_end;
-        let ndv = u64::from_le_bytes(bytes.get(cursor..cursor.checked_add(8)?)?.try_into().ok()?);
-        cursor += 8;
-        let top_q16 =
-            u16::from_le_bytes(bytes.get(cursor..cursor.checked_add(2)?)?.try_into().ok()?);
-        cursor += 2;
-        let non_null_rows =
-            u64::from_le_bytes(bytes.get(cursor..cursor.checked_add(8)?)?.try_into().ok()?);
-        cursor += 8;
-        let total_rows =
-            u64::from_le_bytes(bytes.get(cursor..cursor.checked_add(8)?)?.try_into().ok()?);
-        cursor += 8;
-        let summary = ColumnSketchSummary {
-            name,
-            ndv,
-            top_q16,
-            non_null_rows,
-            total_rows,
-        };
-        if !summary_invariants_valid(&summary) {
-            return None;
-        }
-        out.push(summary);
-    }
-    (cursor == bytes.len()).then_some(out)
 }
 
 /// Merges per-file [`ColumnSketchSummary`] entries for a single column across
@@ -1538,92 +1400,54 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
 
-    use super::{
-        ColumnSketch, ColumnSketchSummary, TableColumnSketches, decode_column_stats,
-        encode_column_stats, merge_column_sketches,
+    use super::super::hll::{
+        ColumnStatsDirEntry, FieldHllIdentity, HLL_ALGO_DENSE, HLL_HASH_XXH64_V1, HLL_PRECISION,
+        decode_stats_dir_v2, encode_stats_dir_v2,
     };
+    use super::{ColumnSketchSummary, TableColumnSketches, merge_column_sketches};
 
-    #[test]
-    fn hll_high_cardinality_uniform_i64_within_five_percent() {
-        let mut sketch = ColumnSketch::new("id");
-        let n = 50_000_i64;
-        sketch.record_batch_rows(50_000);
-        for v in 0..n {
-            sketch.observe_bytes(&v.to_le_bytes());
+    fn dir_entry(summary: ColumnSketchSummary) -> ColumnStatsDirEntry {
+        ColumnStatsDirEntry {
+            summary,
+            identity: FieldHllIdentity {
+                algo: HLL_ALGO_DENSE,
+                precision: HLL_PRECISION,
+                hash_id: HLL_HASH_XXH64_V1,
+                type_tag: 5,
+                field_id: 1,
+            },
         }
-        let summary = sketch.summary();
-        assert_eq!(summary.non_null_rows, 50_000);
-        assert_eq!(summary.total_rows, 50_000);
-        let rel_err = (summary.ndv as f64 - 50_000.0).abs() / 50_000.0;
-        assert!(
-            rel_err <= 0.05,
-            "expected NDV within 5% of 50000, got {} (rel_err={rel_err:.4})",
-            summary.ndv
-        );
-        assert!(
-            summary.top_q16 <= 16,
-            "uniform column must have tiny top_q16, got {}",
-            summary.top_q16
-        );
-    }
-
-    #[test]
-    fn space_saving_skewed_empty_string_reports_85_percent_top_q16() {
-        let mut sketch = ColumnSketch::new("phrase");
-        let total = 20_000_usize;
-        let heavy = 17_000_usize; // 85%
-        sketch.record_batch_rows(total as u64);
-        for i in 0..total {
-            if i < heavy {
-                sketch.observe_bytes(b"");
-            } else {
-                sketch.observe_bytes(format!("term-{i}").as_bytes());
-            }
-        }
-        let summary = sketch.summary();
-        assert_eq!(summary.non_null_rows, 20_000);
-        // 85% * 65536 = 55705.6
-        assert!(
-            (55_000..=56_000).contains(&summary.top_q16),
-            "expected top_q16 near 55705 (85%), got {}",
-            summary.top_q16
-        );
-        assert!(
-            summary.ndv > 2_500 && summary.ndv < 3_500,
-            "expected NDV near 3001, got {}",
-            summary.ndv
-        );
     }
 
     #[test]
     fn binary_codec_round_trips_and_rejects_corruption() {
-        let summaries = vec![
-            ColumnSketchSummary {
+        let entries = vec![
+            dir_entry(ColumnSketchSummary {
                 name: "id".to_owned(),
                 ndv: 50_000,
                 top_q16: 1,
                 non_null_rows: 50_000,
                 total_rows: 50_000,
-            },
-            ColumnSketchSummary {
+            }),
+            dir_entry(ColumnSketchSummary {
                 name: "phrase".to_owned(),
                 ndv: 3_001,
                 top_q16: 55_705,
                 non_null_rows: 19_000,
                 total_rows: 20_000,
-            },
+            }),
         ];
-        let encoded = encode_column_stats(&summaries).expect("encode");
-        let decoded = decode_column_stats(encoded.as_slice()).expect("decode");
-        assert_eq!(decoded, summaries);
-        assert!(decode_column_stats(b"").is_none());
-        assert!(decode_column_stats(b"BAD1\x00\x00\x00\x00").is_none());
+        let encoded = encode_stats_dir_v2(&entries).expect("encode");
+        let decoded = decode_stats_dir_v2(encoded.as_slice()).expect("decode");
+        assert_eq!(decoded, entries);
+        assert!(decode_stats_dir_v2(b"").is_none());
+        assert!(decode_stats_dir_v2(b"BAD1\x00\x00\x00\x00").is_none());
         let mut truncated = encoded.as_slice().to_vec();
         truncated.pop();
-        assert!(decode_column_stats(&truncated).is_none());
+        assert!(decode_stats_dir_v2(&truncated).is_none());
         let mut trailing = encoded.as_slice().to_vec();
         trailing.push(0);
-        assert!(decode_column_stats(&trailing).is_none());
+        assert!(decode_stats_dir_v2(&trailing).is_none());
     }
 
     #[test]
@@ -1801,13 +1625,14 @@ mod tests {
             ],
         ];
         for case in bad_cases {
-            let encoded = encode_column_stats(&case).expect("encode");
-            assert!(decode_column_stats(encoded.as_slice()).is_none());
+            let entries: Vec<ColumnStatsDirEntry> = case.into_iter().map(dir_entry).collect();
+            let encoded = encode_stats_dir_v2(&entries).expect("encode");
+            assert!(decode_stats_dir_v2(encoded.as_slice()).is_none());
         }
     }
 
     #[test]
-    fn mixed_empty_legacy_file_preserves_ndv_while_mismatched_field_id_excludes() {
+    fn mixed_empty_file_preserves_ndv_while_mismatched_field_id_excludes() {
         use datafusion::common::stats::Precision as DfPrecision;
         use wyrd_spec::DataTenantId;
 
@@ -1826,25 +1651,15 @@ mod tests {
         )
         .expect("batch");
         let empty = RecordBatch::new_empty(Arc::clone(&schema1));
-        let legacy_segs = crate::vortex::VortexSeal::new(
-            &schema1,
-            crate::vortex::tests::FIXTURE_OBJECT.to_owned(),
-            tenant,
-            None,
-        )
-        .segments()
-        .expect("legacy");
         let f_main =
             crate::vortex::tests::open(crate::vortex::tests::write_sealed(&non_empty, &[], tenant));
-        let f_empty_legacy = crate::vortex::tests::open(crate::vortex::tests::write_with_segments(
-            &empty,
-            legacy_segs,
-        ));
+        let f_empty =
+            crate::vortex::tests::open(crate::vortex::tests::write_sealed(&empty, &[], tenant));
         let f_other_id =
             crate::vortex::tests::open(crate::vortex::tests::write_sealed(&non_empty, &[], tenant));
         let stats = crate::vortex::evidence::exact_vortex_statistics_from_files(
             &schema1,
-            &[(&f_main, &schema1), (&f_empty_legacy, &schema1)],
+            &[(&f_main, &schema1), (&f_empty, &schema1)],
         )
         .expect("stats");
         assert!(matches!(
@@ -1907,21 +1722,22 @@ mod tests {
             crate::vortex::evidence::read_column_distribution_stats(&file).expect("valid stats");
         assert_eq!(summaries[0].total_rows, 2);
 
-        let wrong_rows = encode_column_stats(&[ColumnSketchSummary {
+        let wrong_rows = encode_stats_dir_v2(&[dir_entry(ColumnSketchSummary {
             name: "id".to_owned(),
             ndv: 2,
             top_q16: 32_768,
             non_null_rows: 2,
             total_rows: 99,
-        }])
+        })])
         .expect("encode");
         let tampered_segs = crate::vortex::VortexSeal::new(
             &schema,
             crate::vortex::tests::FIXTURE_OBJECT.to_owned(),
             tenant,
             None,
+            crate::vortex::VortexCompressionPreset::default(),
+            wrong_rows,
         )
-        .with_col_stats(wrong_rows)
         .segments()
         .expect("segments");
         let tampered = crate::vortex::tests::open(crate::vortex::tests::write_with_segments(
@@ -1929,6 +1745,8 @@ mod tests {
             tampered_segs,
         ));
         assert!(crate::vortex::evidence::read_column_distribution_stats(&tampered).is_none());
+        assert!(crate::vortex::evidence::try_read_column_stats_dir(&tampered).is_err());
+        assert!(crate::vortex::VortexSeal::read(&tampered, tenant).is_err());
     }
 
     #[test]
@@ -2052,16 +1870,177 @@ mod tests {
         assert!(s.ndv >= 70_000 && s.ndv <= 90_000, "ndv={}", s.ndv);
     }
 
+    /// Repeated nullable batches count every row, only the non-null ones as
+    /// values, and the one repeated value as half of all rows.
+    ///
+    /// # Panics
+    /// Panics when a count or the sampled skew differs.
     #[test]
-    fn observe_array_repeated_nullable_counts_total_and_non_null_rows() {
-        let arr = Int64Array::from(vec![Some(1), None]);
-        let mut sketch = ColumnSketch::new("n");
-        super::observe_array(&mut sketch, &arr);
-        super::observe_array(&mut sketch, &arr);
-        let s = sketch.summary();
+    fn repeated_nullable_batches_count_total_and_non_null_rows() {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![Some(1), None]))],
+        )
+        .expect("batch");
+        let mut sketches = TableColumnSketches::new(&schema);
+        sketches.observe_batch(&batch);
+        sketches.observe_batch(&batch);
+        let s = &sketches.summaries()[0];
         assert_eq!(s.total_rows, 4);
         assert_eq!(s.non_null_rows, 2);
         assert_eq!(s.ndv, 1);
         assert_eq!(s.top_q16, 32_768);
+    }
+
+    fn build_cached_equivalence_batch(
+        schema: &Arc<Schema>,
+        urls: &[String],
+        big_dict_vals: &Arc<dyn arrow::array::Array>,
+        offset: usize,
+        len: usize,
+    ) -> RecordBatch {
+        use arrow::array::DictionaryArray;
+
+        let ids: Vec<Option<i64>> = (0..len)
+            .map(|i| {
+                let g = offset + i;
+                if g.is_multiple_of(19) {
+                    None
+                } else if g.is_multiple_of(3) {
+                    Some(42)
+                } else {
+                    Some(i64::try_from((g / 4) % 500).expect("i64"))
+                }
+            })
+            .collect();
+        let str_vals: Vec<Option<&str>> = (0..len)
+            .map(|i| {
+                let g = offset + i;
+                if g.is_multiple_of(23) {
+                    None
+                } else if g.is_multiple_of(4) {
+                    Some(urls[0].as_str())
+                } else {
+                    Some(urls[(g * 13 + 5) % urls.len()].as_str())
+                }
+            })
+            .collect();
+        let dict_keys: Vec<Option<i32>> = (0..len)
+            .map(|i| {
+                let g = offset + i;
+                if g.is_multiple_of(29) {
+                    None
+                } else {
+                    Some(i32::try_from(((g * 7) % 12) * 600).expect("i32"))
+                }
+            })
+            .collect();
+        let dict = DictionaryArray::new(
+            arrow::array::Int32Array::from(dict_keys),
+            Arc::clone(big_dict_vals),
+        );
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(str_vals)),
+                Arc::new(dict),
+            ],
+        )
+        .expect("batch")
+    }
+
+    /// P1.2a witness: fused column observation with primitive duplicate-skipping,
+    /// stack-resident 2-way byte hash caching, and bounded sparse dictionary
+    /// caching produces bit-identical `ndv`, `top_q16`, `non_null_rows`, and
+    /// `total_rows` to naive row-by-row `XxHash3_128` reservoir hashing.
+    #[test]
+    fn cached_fused_sketches_match_uncached_reference_for_ndv_and_top_q16() {
+        use super::{ColumnSketch, hash_bytes_nonzero};
+        use arrow::array::{Array, DictionaryArray};
+        use arrow::datatypes::Int32Type;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("url", DataType::Utf8, true),
+            Field::new(
+                "sparse_dict",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ]));
+        let urls: Vec<String> = (0..64)
+            .map(|i| format!("https://example.invalid/hits/page-{i:03}/index.html"))
+            .collect();
+        let big_dict_vals: Arc<dyn Array> = Arc::new(StringArray::from_iter_values(
+            (0..8_192).map(|i| format!("dict-entry-{i:05}")),
+        ));
+
+        let batches = [
+            build_cached_equivalence_batch(&schema, &urls, &big_dict_vals, 0, 20_000),
+            build_cached_equivalence_batch(&schema, &urls, &big_dict_vals, 20_000, 25_000),
+        ];
+        let mut multi = TableColumnSketches::new(&schema);
+        for rb in &batches {
+            multi.observe_batch(rb);
+        }
+        assert_eq!(multi.summaries()[0].total_rows, 45_000);
+        assert_eq!(multi.columns[0].1.sample_hashes.len(), super::RESERVOIR_CAP);
+
+        let single = build_cached_equivalence_batch(&schema, &urls, &big_dict_vals, 0, 20_000);
+        let mut actual = TableColumnSketches::new(&schema);
+        actual.observe_batch(&single);
+
+        let id_arr = single
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let url_arr = single
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("url");
+        let dict_arr = single
+            .column(2)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .expect("dict");
+        let dict_str = dict_arr
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("dict str");
+
+        let mut ref_id = ColumnSketch::new("id".to_owned());
+        let mut ref_url = ColumnSketch::new("url".to_owned());
+        let mut ref_dict = ColumnSketch::new("sparse_dict".to_owned());
+        ref_id.record_batch_counts(20_000, 20_000 - id_arr.logical_null_count() as u64);
+        ref_url.record_batch_counts(20_000, 20_000 - url_arr.logical_null_count() as u64);
+        ref_dict.record_batch_counts(20_000, 20_000 - dict_arr.logical_null_count() as u64);
+        for idx in 0..20_000 {
+            ref_id.push_sample(if id_arr.is_valid(idx) {
+                hash_bytes_nonzero(&id_arr.value(idx).to_le_bytes())
+            } else {
+                0
+            });
+            ref_url.push_sample(if url_arr.is_valid(idx) {
+                hash_bytes_nonzero(url_arr.value(idx).as_bytes())
+            } else {
+                0
+            });
+            ref_dict.push_sample(if dict_arr.keys().is_valid(idx) {
+                let k = usize::try_from(dict_arr.keys().value(idx)).expect("usize");
+                hash_bytes_nonzero(dict_str.value(k).as_bytes())
+            } else {
+                0
+            });
+        }
+        assert_eq!(
+            actual.summaries(),
+            vec![ref_id.summary(), ref_url.summary(), ref_dict.summary()],
+            "cached/deduped observation must produce bit-identical ndv and top_q16"
+        );
     }
 }

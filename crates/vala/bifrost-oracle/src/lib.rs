@@ -9,15 +9,13 @@
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-#[cfg(feature = "bench-support")]
-pub mod bench_support;
 pub mod bulk;
 
 pub use bifrost_forge::forge;
 pub use bulk::{BulkIngest, BulkIngestConfig, BulkIngestError, BulkLoadRequest};
 pub mod gate;
 pub mod oracle;
-pub use crate::oracle::vortex_engine::{dict_eval, german_str, morsel};
+pub use bifrost_execution::vortex_scan::{dict_eval, morsel};
 pub use bifrost_ingest::scribe;
 use bifrost_storage::otlp_contract;
 pub(crate) use bifrost_storage::profile;

@@ -66,7 +66,7 @@ use crate::diagnostics::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC,
     SEGMENTS_SCANNED_METRIC,
 };
-use crate::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
+use crate::vortex_scan::morsel::{Morsel, MorselScheduler, RunningClaim, file_scanned_bytes};
 use crate::vortex_scan::prepared_lanes::df_vortex_err;
 use crate::vortex_scan::{WorkerScanCursor, partitionable_file_rows};
 
@@ -87,6 +87,9 @@ pub(crate) struct TopKRenderMetrics {
     pub(crate) eliminated_output_renderings: AtomicUsize,
     /// Surviving output rows whose string payload was materialized.
     pub(crate) output_payload_renderings: AtomicUsize,
+    /// Non-null candidate payloads actually resolved inside
+    /// `resolve_candidate_rows_batched` (including intra-batch deduped copies).
+    pub(crate) payload_resolutions: AtomicUsize,
     /// Boundary-tied candidates decoded solely for lexical tie comparison.
     pub(crate) tie_comparison_decodes: AtomicUsize,
     /// Maximum entries decoded from any front-coded restart block.
@@ -159,6 +162,10 @@ pub struct FusedDictGroupExec {
     /// `SortExec(ORDER BY count DESC, fetch = limit + offset)`. Applied ONLY
     /// when `output_mode != Partial`.
     top_k: Option<DictTopKSpec>,
+    /// Output row offset consumed once during final `FrontLight` count-DESC
+    /// candidate rendering when `HAVING` and secondary sort keys are absent.
+    /// Applied only after full aggregation and cutoff tie resolution.
+    top_k_offset: usize,
     /// Optional `HAVING COUNT(*) >= min_count` lower bound pushed from an
     /// enclosing `FilterExec`. Applied ONLY when `output_mode != Partial` so
     /// pruned groups never materialize output keys or deferred extrema.
@@ -193,6 +200,7 @@ impl FusedDictGroupExec {
         Self {
             spec: Arc::new(spec),
             top_k: None,
+            top_k_offset: 0,
             having_count_floor: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -234,6 +242,26 @@ impl FusedDictGroupExec {
         self.top_k
     }
 
+    /// Configures an optional output row offset consumed once during final
+    /// `FrontLight` count-DESC candidate rendering so skipped entries are never
+    /// decoded or materialized into Arrow.
+    ///
+    /// Valid only alongside a `Single`/`Final` `FrontLight`-eligible
+    /// count-DESC [`DictTopKSpec`] without `HAVING` or a secondary sort key.
+    #[must_use]
+    pub(crate) fn with_top_k_offset(mut self, top_k_offset: usize) -> Self {
+        self.top_k_offset = top_k_offset;
+        self
+    }
+
+    /// Returns the configured output row offset consumed once during final
+    /// candidate rendering (`0` when offset remains on an outer operator).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn top_k_offset(&self) -> usize {
+        self.top_k_offset
+    }
+
     /// Returns the configured optional `HAVING COUNT(*) >= min_count` floor.
     #[inline]
     #[must_use]
@@ -255,6 +283,11 @@ impl FusedDictGroupExec {
         Self {
             spec: Arc::clone(&self.spec),
             top_k,
+            top_k_offset: if top_k.is_some() {
+                self.top_k_offset
+            } else {
+                0
+            },
             having_count_floor: self.having_count_floor,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -308,6 +341,7 @@ impl FusedDictGroupExec {
         let exec = Self {
             spec: Arc::new(spec),
             top_k: None,
+            top_k_offset: 0,
             having_count_floor: None,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -317,6 +351,7 @@ impl FusedDictGroupExec {
         };
         Arc::new(
             exec.with_top_k(self.top_k())
+                .with_top_k_offset(self.top_k_offset())
                 .with_having_count_floor(self.having_count_floor()),
         )
     }
@@ -331,6 +366,7 @@ impl Debug for FusedDictGroupExec {
             .field("aggs", &self.spec.aggs.len())
             .field("has_filter", &self.spec.has_filter)
             .field("top_k", &self.top_k)
+            .field("top_k_offset", &self.top_k_offset)
             .field("having_count_floor", &self.having_count_floor)
             .finish_non_exhaustive()
     }
@@ -349,6 +385,9 @@ impl DisplayAs for FusedDictGroupExec {
         )?;
         if let Some(top_k) = self.top_k {
             write!(f, ", top_k_limit={}", top_k.limit)?;
+        }
+        if self.top_k_offset > 0 {
+            write!(f, ", top_k_offset={}", self.top_k_offset)?;
         }
         if let Some(floor) = self.having_count_floor {
             write!(f, ", having_min_count={}", floor.min_count)?;
@@ -397,6 +436,7 @@ impl ExecutionPlan for FusedDictGroupExec {
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
             top_k: self.top_k,
+            top_k_offset: self.top_k_offset,
             having_count_floor: self.having_count_floor,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -410,6 +450,7 @@ impl ExecutionPlan for FusedDictGroupExec {
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
             top_k: self.top_k,
+            top_k_offset: self.top_k_offset,
             having_count_floor: self.having_count_floor,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -437,6 +478,7 @@ impl ExecutionPlan for FusedDictGroupExec {
 
         let spec = Arc::clone(&self.spec);
         let top_k = self.top_k;
+        let top_k_offset = self.top_k_offset;
         let having_count_floor = self.having_count_floor;
         #[cfg(test)]
         let test_hooks = self.test_hooks.clone();
@@ -484,6 +526,7 @@ impl ExecutionPlan for FusedDictGroupExec {
                 context,
                 partition_filter,
                 top_k,
+                top_k_offset,
                 having_count_floor,
                 work_diag,
                 substrate,
@@ -786,7 +829,7 @@ pub(crate) fn prove_compact_front_coded_binding(
         }
         if !expr_proven_independent_of_col(pred, table_col_idx, field.name(), file_schema) {
             if allow_derived_and_same_col_aggs
-                && crate::vortex_engine::dict_eval::expr_uses_col_only_for_emptiness_or_nullability(
+                && crate::vortex_scan::dict_eval::expr_uses_col_only_for_emptiness_or_nullability(
                     pred,
                     table_col_idx,
                     field.name(),
@@ -1383,7 +1426,7 @@ impl SharedFileScanPool {
 }
 
 /// Estimates the rows `file` schedules for worker sizing and row-range
-/// eligibility, without IO: [`crate::vortex_engine::morsel::planned_file_rows`]
+/// eligibility, without IO: [`crate::vortex_scan::morsel::planned_file_rows`]
 /// (which may be an inexact statistic), else (only for an unplanned whole
 /// file) already-cached opened Vortex file metadata. Never a physical scan
 /// bound: row partitioning uses [`partitionable_file_rows`].
@@ -1392,14 +1435,14 @@ fn resolve_known_file_rows(
     vortex_source: &VortexSource,
     object_store: &Arc<dyn ObjectStore>,
 ) -> Option<u64> {
-    if let Some(rows) = crate::vortex_engine::morsel::planned_file_rows(file) {
+    if let Some(rows) = crate::vortex_scan::morsel::planned_file_rows(file) {
         return Some(rows);
     }
     let planned = file
         .extensions
         .get::<VortexAccessPlan>()
         .is_some_and(|p| p.selection().is_some());
-    if planned || file.range.is_some() {
+    if planned {
         return None;
     }
     crate::vortex_scan::lookup_cached_opened_vortex_file(
@@ -1412,6 +1455,10 @@ fn resolve_known_file_rows(
 
 /// Returns `true` when `filtered_config` benefits from independent intra-file
 /// row-range parallel scans instead of coalesced [`SharedFileScanPool`] streams.
+///
+/// `MorselScheduler::try_new_row_partitioned_reserved` coalesces DataFusion's
+/// contiguous full-file byte splits before partitioning by row range, so
+/// byte-split large files and skewed multi-file layouts remain eligible.
 fn is_parallel_row_range_eligible(
     filtered_config: &FileScanConfig,
     vortex_source: &VortexSource,
@@ -1421,34 +1468,46 @@ fn is_parallel_row_range_eligible(
     if target_partitions <= 1 {
         return false;
     }
-    let mut total_files = 0_usize;
+    let mut seen_paths: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut unique_files = 0_usize;
     let mut total_bytes = 0_u64;
+    let mut max_file_bytes = 0_u64;
     let mut max_file_rows = 0_u64;
     let mut any_rows_known = false;
     for fg in &filtered_config.file_groups {
         for file in fg.files() {
-            if file.range.is_some() {
-                return false;
-            }
             if let Some(plan) = file.extensions.get::<VortexAccessPlan>()
                 && plan.selection().is_some()
                 && plan.row_ranges().is_none()
             {
                 return false;
             }
-            total_files = total_files.saturating_add(1);
-            total_bytes = total_bytes.saturating_add(file.object_meta.size);
+            if seen_paths.insert(file.object_meta.location.as_ref()) {
+                unique_files = unique_files.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(file.object_meta.size);
+                max_file_bytes = max_file_bytes.max(file.object_meta.size);
+            }
             if let Some(rows) = resolve_known_file_rows(file, vortex_source, object_store) {
                 any_rows_known = true;
                 max_file_rows = max_file_rows.max(rows);
             }
         }
     }
-    if total_files == 0 || total_files >= target_partitions {
+    if unique_files == 0 {
+        return false;
+    }
+    let per_worker_bytes = total_bytes.div_ceil(target_partitions as u64).max(1);
+    let avg_bytes = total_bytes / (unique_files as u64).max(1);
+    let skew_threshold = per_worker_bytes
+        .saturating_mul(3)
+        .div_ceil(2)
+        .max(avg_bytes);
+    let has_skewed_oversized = max_file_bytes > skew_threshold;
+    if unique_files >= target_partitions && !has_skewed_oversized {
         return false;
     }
     max_file_rows >= MIN_PARALLEL_INTRA_FILE_ROWS
-        || (total_files == 1 && !any_rows_known && total_bytes >= 1024 * 1024)
+        || (unique_files == 1 && !any_rows_known && total_bytes >= 1024 * 1024)
 }
 
 /// Computes an adaptive worker budget bounded by `target_partitions`, input
@@ -1673,6 +1732,9 @@ impl GroupedMorselCursor {
                     }
                     return Some(m);
                 }
+                // Explicitly drop the exhausted active claim before installing
+                // a new claim on `self.worker_idx`'s slot.
+                self.active_claim = None;
                 self.active_claim = self.seed_claim.take().or_else(|| {
                     MorselScheduler::claim_for_worker(&self.scheduler, self.worker_idx)
                 });

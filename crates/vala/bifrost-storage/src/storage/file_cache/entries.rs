@@ -1,6 +1,10 @@
 //! Tenant-isolated entry keys and payload types stored in [`super::ImmutableFileCache`].
 
+use std::sync::{Arc, OnceLock};
+
 use wyrd_spec::DataTenantId;
+
+use super::charged_entry::ChargedEntry;
 
 /// Internal trait computing exact retained heap bytes for a cached value so
 /// admission always charges actual retained memory rather than caller estimates.
@@ -74,13 +78,54 @@ impl RetainedBytes for UnwrappedSegment {
     }
 }
 
-/// Key for decoded per-file footer and `8,192`-row granule statistics.
+/// Key for the footer-level facts of one immutable file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PreparedIndexKey {
     /// Owning tenant isolating every lookup.
     pub tenant_id: DataTenantId,
     /// Immutable warehouse object identity.
     pub object: ObjectIdentity,
+}
+
+/// Key for the decoded granule statistics of one top-level field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PreparedColumnKey {
+    /// Owning tenant isolating every lookup.
+    pub tenant_id: DataTenantId,
+    /// Immutable warehouse object identity.
+    pub object: ObjectIdentity,
+    /// Physical top-level field position within the file.
+    pub field: u32,
+}
+
+/// Optional per-field metadata a file stores in its own segments, each
+/// requested only by the consumer that needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetadataKind {
+    /// Zone-map statistics of the field's values or dictionary codes.
+    Zones,
+    /// Equality Bloom filters (`wyrd.auto_bloom.v1` and `wyrd.bloom.v2`).
+    Bloom,
+    /// HLL-10 distinct-count registers (`wyrd.ndv.v1`).
+    Ndv,
+}
+
+/// Identity of one in-flight metadata segment read.
+///
+/// `field` and `kind` name what the segment describes; `segment` separates the
+/// segments of a field whose layout is chunked, so they are read in parallel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FieldMetadataKey {
+    /// Owning tenant isolating every flight.
+    pub tenant_id: DataTenantId,
+    /// Immutable warehouse object identity.
+    pub object: ObjectIdentity,
+    /// Physical top-level field position within the file.
+    pub field: u32,
+    /// Metadata the segment holds.
+    pub kind: MetadataKind,
+    /// Vortex segment identifier within `object`.
+    pub segment: u32,
 }
 
 /// Comparable scalar bound stored in [`GranuleStats`].
@@ -118,8 +163,7 @@ pub struct GranuleStats {
     pub min: Option<StatScalar>,
     /// Maximum non-null value in the granule, when known.
     pub max: Option<StatScalar>,
-    /// Count of non-null rows in the granule, or `None` when absent in legacy
-    /// or metadata-less files.
+    /// Count of non-null rows in the granule, or `None` when unknown.
     pub non_null: Option<u32>,
     /// Count of null rows in the granule, or `None` when absent/unknown.
     pub null_count: Option<u32>,
@@ -146,36 +190,94 @@ impl GranuleStats {
     }
 }
 
-/// Decoded per-column file and granule statistics inside [`PreparedFileIndex`].
+/// Decoded granule statistics of one top-level field, cached and charged
+/// independently of the file's facts and of every other field.
+#[derive(Debug, Clone)]
+pub struct PreparedColumnGranules(pub Vec<GranuleStats>);
+
+impl RetainedBytes for PreparedColumnGranules {
+    fn retained_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(GranuleStats::retained_bytes)
+            .fold(std::mem::size_of::<Self>(), usize::saturating_add)
+    }
+}
+
+/// A field's granule statistics, empty until a consumer demands the field.
+///
+/// Dereferences to the granules in row order. The slot shares the field's
+/// [`PreparedColumnGranules`] cache entry, whose own reservation covers it, so
+/// a demand made through one handle is visible to every plan and scan holding
+/// the same file facts.
+#[derive(Debug, Clone, Default)]
+pub struct DemandedGranules(OnceLock<Arc<ChargedEntry<PreparedColumnGranules>>>);
+
+impl DemandedGranules {
+    /// Returns `true` once the field's granule statistics were attached.
+    #[must_use]
+    pub fn is_resident(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// Attaches the field's cached granule statistics; a later call for the
+    /// same immutable file keeps the first entry.
+    pub fn attach(&self, granules: Arc<ChargedEntry<PreparedColumnGranules>>) {
+        let _ = self.0.set(granules);
+    }
+}
+
+impl std::ops::Deref for DemandedGranules {
+    type Target = [GranuleStats];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.get().map_or(&[], |entry| entry.value().0.as_slice())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl From<Vec<GranuleStats>> for DemandedGranules {
+    /// Wraps fixture statistics as already demanded, without a reservation.
+    fn from(granules: Vec<GranuleStats>) -> Self {
+        let value = PreparedColumnGranules(granules);
+        let bytes = value.retained_bytes();
+        let slot = Self::default();
+        slot.attach(Arc::new(ChargedEntry::new(
+            value, bytes, None, None, None, None,
+        )));
+        slot
+    }
+}
+
+/// Per-column facts inside [`PreparedFileIndex`].
 #[derive(Debug, Clone)]
 pub struct PreparedColumnStats {
     /// Column index or field id.
     pub col_id: u32,
     /// File-level rolled-up statistics.
     pub file_stats: GranuleStats,
-    /// Per-granule (`8,192`-row) statistics in granule order.
-    pub granules: Vec<GranuleStats>,
+    /// Per-granule (`8,192`-row) statistics in granule order, once demanded.
+    pub granules: DemandedGranules,
 }
 
 impl PreparedColumnStats {
-    /// Estimates retained heap bytes for this column's statistics.
+    /// Estimates retained heap bytes for this column's facts, excluding its
+    /// granules, which carry their own charge.
     #[must_use]
     fn retained_bytes(&self) -> usize {
-        let granule_bytes: usize = self.granules.iter().map(GranuleStats::retained_bytes).sum();
-        std::mem::size_of::<Self>()
-            .saturating_add(self.file_stats.retained_bytes())
-            .saturating_add(granule_bytes)
+        std::mem::size_of::<Self>().saturating_add(self.file_stats.retained_bytes())
     }
 }
 
-/// Prepared footer and per-granule statistics index for one immutable file.
+/// Footer-level facts of one immutable file, with a slot per column for the
+/// granule statistics consumers demand later.
 #[derive(Debug, Clone)]
 pub struct PreparedFileIndex {
     /// Total rows in the file.
     pub row_count: u64,
     /// Nominal rows per granule (`8,192`).
     pub granule_rows: u32,
-    /// Per-column file and granule statistics.
+    /// Per-column facts in physical field order.
     pub columns: Vec<PreparedColumnStats>,
 }
 
@@ -193,178 +295,6 @@ impl PreparedFileIndex {
 }
 
 impl RetainedBytes for PreparedFileIndex {
-    fn retained_bytes(&self) -> usize {
-        Self::retained_bytes(self)
-    }
-}
-
-/// Fallibility classification for dictionary-lifted expressions.
-///
-/// Fallible expressions (e.g., checked casts or divisions that can error on an
-/// unused dictionary entry) must never be cached in `dict_filter_cache`
-/// (matching `dict/reader.rs:150`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExprFallibility {
-    /// Expression is total and cannot fail on any dictionary entry.
-    Infallible,
-    /// Expression may fail on some dictionary entries and must not be cached.
-    Fallible,
-}
-
-/// Key for `dict_filter_cache` entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DictFilterKey {
-    /// Owning tenant isolating every lookup.
-    pub tenant_id: DataTenantId,
-    /// Immutable warehouse object identity.
-    pub object: ObjectIdentity,
-    /// Column identifier within `object`.
-    pub col_id: u32,
-    /// Dictionary slice identifier within `col_id`.
-    pub dict_slice_id: u32,
-    /// Canonical BLAKE3 hash of the normalized predicate or transform expr.
-    pub expr_hash: [u8; 32],
-}
-
-/// Cached per-dictionary predicate bitset or code transform table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DictEvalEntry {
-    /// Compact 64-bit word bitset over dictionary codes for infallible predicates.
-    BitVec {
-        /// Packed match bits (`1` = matching code).
-        words: Vec<u64>,
-        /// Number of dictionary entries covered.
-        len: usize,
-    },
-    /// Per-code remapped integer / target-code table.
-    Transform(Vec<u32>),
-}
-
-impl DictEvalEntry {
-    /// Estimates retained heap bytes for this entry.
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        let payload = match self {
-            Self::BitVec { words, .. } => words.capacity().saturating_mul(size_of::<u64>()),
-            Self::Transform(codes) => codes.capacity().saturating_mul(size_of::<u32>()),
-        };
-        std::mem::size_of::<Self>().saturating_add(payload)
-    }
-}
-
-impl RetainedBytes for DictEvalEntry {
-    fn retained_bytes(&self) -> usize {
-        Self::retained_bytes(self)
-    }
-}
-
-/// Key for `condition_cache` per-file predicate evaluation results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ConditionKey {
-    /// Owning tenant isolating every lookup.
-    pub tenant_id: DataTenantId,
-    /// Immutable warehouse object identity.
-    pub object: ObjectIdentity,
-    /// Canonical BLAKE3 hash of the normalized predicate.
-    pub predicate_hash: [u8; 32],
-    /// Delete/visibility epoch invalidating stale row masks when deletes change.
-    pub visibility_epoch: u64,
-}
-
-/// Per-granule match summary stored inside [`ConditionEntry`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GranuleMatch {
-    /// Zero rows in this granule match (including Bloom misses).
-    None,
-    /// Every row in this granule (`row_count` rows) matches.
-    All(u32),
-    /// Partial match storing both dense bitmap and sparse `u16` row indices.
-    Mixed {
-        /// Dense 64-bit word bitmap over `[0..granule_rows)`.
-        bitmap: Vec<u64>,
-        /// Sorted matching row offsets within the granule.
-        sparse: Vec<u16>,
-        /// Exact count of matching rows in this granule.
-        count: u32,
-    },
-}
-
-impl GranuleMatch {
-    /// Returns the number of matching rows in this granule.
-    #[must_use]
-    pub const fn match_count(&self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::All(rows) | Self::Mixed { count: rows, .. } => *rows,
-        }
-    }
-
-    /// Estimates heap bytes owned by this granule match.
-    #[must_use]
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::None | Self::All(_) => 0,
-            Self::Mixed { bitmap, sparse, .. } => bitmap
-                .capacity()
-                .saturating_mul(size_of::<u64>())
-                .saturating_add(sparse.capacity().saturating_mul(size_of::<u16>())),
-        }
-    }
-}
-
-/// Cached per-file predicate match state across all granules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConditionEntry {
-    /// Per-granule match classification in granule order.
-    pub granules: Vec<GranuleMatch>,
-    /// Precomputed total matching rows across the entire file/part.
-    total_rows: u64,
-}
-
-impl ConditionEntry {
-    /// Constructs a [`ConditionEntry`] from per-granule match results.
-    #[must_use]
-    pub fn new(granules: Vec<GranuleMatch>) -> Self {
-        let total_rows = granules
-            .iter()
-            .map(|granule| u64::from(granule.match_count()))
-            .sum();
-        Self {
-            granules,
-            total_rows,
-        }
-    }
-
-    /// Constructs an all-zero [`ConditionEntry`] (e.g., on a Bloom miss).
-    #[must_use]
-    pub fn all_none(granule_count: usize) -> Self {
-        Self {
-            granules: vec![GranuleMatch::None; granule_count],
-            total_rows: 0,
-        }
-    }
-
-    /// Returns the total matching rows across the file/part.
-    #[must_use]
-    pub const fn part_total(&self) -> u64 {
-        self.total_rows
-    }
-
-    /// Estimates retained heap bytes for this condition entry.
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        let vec_bytes = self
-            .granules
-            .capacity()
-            .saturating_mul(size_of::<GranuleMatch>());
-        let inner_bytes: usize = self.granules.iter().map(GranuleMatch::heap_bytes).sum();
-        std::mem::size_of::<Self>()
-            .saturating_add(vec_bytes)
-            .saturating_add(inner_bytes)
-    }
-}
-
-impl RetainedBytes for ConditionEntry {
     fn retained_bytes(&self) -> usize {
         Self::retained_bytes(self)
     }

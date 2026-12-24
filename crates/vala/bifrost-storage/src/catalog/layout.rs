@@ -63,9 +63,6 @@ pub const BIFROST_PARTITION_SPEC_ID: i32 = 0;
 /// file that names it is asserting the order it was actually written in.
 pub const BIFROST_SORT_ORDER_ID: i32 = 1;
 
-/// Iceberg schema id table creation installs.
-pub const BIFROST_SCHEMA_ID: i32 = 0;
-
 /// Time-partition granularity owned by the engine.
 ///
 /// Bifrost v1 admits exactly these two Iceberg-native transforms on the
@@ -426,20 +423,6 @@ impl<'a> TimeColumnValues<'a> {
         }?;
         Some(self.precision().floor_micros(value))
     }
-
-    /// Returns the inclusive microsecond interval covering every non-null
-    /// value, or `None` when there is none.
-    ///
-    /// A nanosecond maximum is ceiled so the interval still contains it.
-    #[must_use]
-    pub fn micros_bounds(self) -> Option<(i64, i64)> {
-        let (min, max) = match self {
-            Self::Micros(array) => (arrow::compute::min(array)?, arrow::compute::max(array)?),
-            Self::Nanos(array) => (arrow::compute::min(array)?, arrow::compute::max(array)?),
-        };
-        let precision = self.precision();
-        Some((precision.floor_micros(min), precision.ceil_micros(max)))
-    }
 }
 
 /// Sort direction of one canonical sort key.
@@ -792,9 +775,8 @@ impl LayoutPartitionField {
 
 /// The canonical, fully resolved physical layout of one table.
 ///
-/// Construct it only through [`PhysicalLayout::resolve`] or
-/// [`PhysicalLayout::from_stored_wire`]; both guarantee a valid UTC time
-/// column, a bounded partition list holding exactly one time field, a
+/// Construct it only through [`PhysicalLayout::resolve`], which guarantees a
+/// valid UTC time column, a bounded partition list holding exactly one time field, a
 /// non-empty bounded sort order, and a bounded, typed Bloom set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalLayout {
@@ -870,8 +852,7 @@ impl PhysicalLayout {
     /// Re-resolves a stored declaration against the physical schema of one
     /// artifact about to be written.
     ///
-    /// This is the write-side counterpart of [`Self::from_stored_wire`]. The
-    /// catalog stores a layout canonicalized over the table's full registered
+    /// The catalog stores a layout canonicalized over the table's full registered
     /// schema, which always carries the complete managed column set. A sealed
     /// generation's physical schema may legitimately be narrower — `run_id` is
     /// only stamped for native payloads — so byte equality against the stored
@@ -894,32 +875,6 @@ impl PhysicalLayout {
         stored: &PhysicalLayoutWire,
     ) -> Result<Self, BifrostError> {
         Self::resolve(table, schema, Some(stored))
-    }
-
-    /// Rebuilds a layout from its persisted control JSON and re-validates it
-    /// against the stored schema.
-    ///
-    /// Persisted JSON is always the fully populated canonical form written by
-    /// the catalog itself, so it is resolved through [`Self::resolve`] and then
-    /// required to canonicalize to itself. A row that does not is the
-    /// physical-drift signal for a hand-edited or corrupted control row.
-    ///
-    /// # Errors
-    /// Returns [`BifrostError::InvalidPhysicalLayout`] when the stored JSON is
-    /// not a valid declaration, and [`BifrostError::PhysicalDrift`] when it is
-    /// valid but not canonical.
-    pub fn from_stored_wire(
-        table: &str,
-        schema: &Schema,
-        stored: &PhysicalLayoutWire,
-    ) -> Result<Self, BifrostError> {
-        let resolved = Self::resolve(table, schema, Some(stored))?;
-        if &resolved.to_wire() != stored {
-            return Err(BifrostError::PhysicalDrift {
-                detail: format!("stored physical layout for {table} is not canonical"),
-            });
-        }
-        Ok(resolved)
     }
 
     /// Rebuilds the layout one table version's Iceberg metadata declares.
@@ -1085,18 +1040,6 @@ impl PhysicalLayout {
     #[must_use]
     pub fn bloom_columns(&self) -> &[String] {
         &self.bloom_columns
-    }
-
-    /// Buckets one time-column value into its exact partition.
-    ///
-    /// # Errors
-    /// Returns [`TimePartitionError::StartOutOfRange`] when the instant's
-    /// partition boundaries or Iceberg transform value are not representable.
-    pub fn partition_of(
-        &self,
-        instant: DateTime<Utc>,
-    ) -> Result<TimePartition, TimePartitionError> {
-        self.granularity().bucket(instant)
     }
 
     /// Projects the canonical layout onto the public wire shape.
@@ -1549,20 +1492,6 @@ impl TimePartition {
         self.start_utc
             .checked_add_signed(self.granularity.span())
             .expect("TimeGranularity::bucket refuses partitions without a representable end")
-    }
-
-    /// Reports whether this partition is still open at `now`.
-    ///
-    /// A partition is open while wall-clock time has not yet passed its
-    /// exclusive end boundary, so Scribe may still publish new files into it.
-    /// Forge uses this instead of a caller-threaded "current day" so the
-    /// predicate stays correct for every registered granularity.
-    ///
-    /// # Panics
-    /// Panics under the same unreachable condition as [`Self::end_utc`].
-    #[must_use]
-    pub fn is_open_at(self, now: DateTime<Utc>) -> bool {
-        now < self.end_utc()
     }
 
     /// Returns the signed epoch-microsecond start used by durable encodings.
@@ -2042,7 +1971,7 @@ mod tests {
             assert_eq!(stored.partition_by, partition_by);
             assert_eq!(layout.dimensions().count(), partition_by.len() - 1);
             assert_eq!(
-                PhysicalLayout::from_stored_wire(TABLE, schema, &stored)
+                PhysicalLayout::resolve(TABLE, schema, Some(&stored))
                     .expect("canonical layout re-resolves")
                     .to_wire(),
                 stored

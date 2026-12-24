@@ -66,9 +66,10 @@ fn snapshot_cache_charges_ledger_handles_refusal_and_retains_until_drop() {
         has_deletes: false,
         iceberg_table: None,
         reservation: None,
+        _document: None,
     };
 
-    let held = cache.insert(key.clone(), make_snapshot());
+    let held = cache.insert(key.clone(), make_snapshot(), None);
     let after_insert = used();
     assert!(
         after_insert > idle,
@@ -91,7 +92,7 @@ fn snapshot_cache_charges_ledger_handles_refusal_and_retains_until_drop() {
         .metadata()
         .try_reserve_metadata(cap.saturating_sub(idle))
         .expect("exhaust ledger room");
-    let uncached = cache.insert(key.clone(), make_snapshot());
+    let uncached = cache.insert(key.clone(), make_snapshot(), None);
     assert_eq!(uncached.snapshot_id, Some(1));
     assert!(
         cache.get(&key).is_none(),
@@ -133,6 +134,7 @@ fn snapshot_cache_retire_releases_charges_and_refuses_late_inserts() {
     drop(cache.insert(
         cached.clone(),
         super::CachedPinnedSnapshot::empty_for_test(),
+        None,
     ));
     assert!(cache.get(&cached).is_some(), "admitted snapshot is cached");
     assert!(used() > idle, "the cached entry charges the ledger");
@@ -145,11 +147,158 @@ fn snapshot_cache_retire_releases_charges_and_refuses_late_inserts() {
     let late = cache.insert(
         late_key.clone(),
         super::CachedPinnedSnapshot::empty_for_test(),
+        None,
     );
     assert_eq!(late.snapshot_id, Some(1), "late insert still serves");
     assert_eq!(late.charged_bytes(), 0, "late insert holds no reservation");
     assert!(cache.get(&late_key).is_none(), "late insert is not cached");
     assert_eq!(used(), idle, "late insert charges nothing");
+}
+
+/// A snapshot whose lease ended or whose bytes exceed the priming budget is
+/// returned uncached and leaves no charge once dropped, while an admitted one
+/// is a hit for the next reader and costs the budget what it charges.
+///
+/// # Panics
+/// Panics when a ledger snapshot fails or an admission assertion fails.
+#[test]
+fn a_leased_snapshot_is_cached_only_while_admitted() {
+    use std::sync::Arc;
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || {
+        oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes
+    };
+    let idle = used();
+    let cache = super::SnapshotCache::new(super::SNAPSHOT_CACHE_MAX_BYTES, Some(oracle.metadata()));
+    let tenant = wyrd_spec::DataTenantId::new_v7();
+    let key = (
+        tenant,
+        crate::catalog::TableUid::new_v7(),
+        "s3://bucket/v1.metadata.json".to_owned(),
+        Some(1),
+    );
+    let lease = |budget: &Arc<super::PrimingBudget>| {
+        super::PrimingLease::for_test(
+            tenant,
+            crate::catalog::TableRef::new(crate::namespaces::BifrostNamespace::Datasets, "primed"),
+            Arc::clone(budget),
+        )
+    };
+    let insert = |lease: &super::PrimingLease| {
+        cache.insert(
+            key.clone(),
+            super::CachedPinnedSnapshot::empty_for_test(),
+            Some(lease),
+        )
+    };
+
+    let tight = Arc::new(super::PrimingBudget::new(1, None));
+    assert_eq!(
+        insert(&lease(&tight)).charged_bytes(),
+        0,
+        "a refused snapshot reports itself uncached"
+    );
+    assert!(tight.is_exhausted());
+    assert!(
+        cache.get(&key).is_none(),
+        "an over-budget snapshot is dropped"
+    );
+    assert_eq!(used(), idle, "a refused snapshot leaves no charge");
+
+    let roomy = Arc::new(super::PrimingBudget::new(1 << 20, None));
+    let ended = lease(&roomy);
+    ended.invalidate_for_test();
+    drop(insert(&ended));
+    assert!(cache.get(&key).is_none(), "a stale snapshot is dropped");
+    assert_eq!((used(), roomy.spent()), (idle, 0));
+
+    let admitted = insert(&lease(&roomy));
+    assert!(cache.get(&key).is_some());
+    assert_eq!(roomy.spent(), admitted.charged_bytes());
+    assert_eq!(used(), idle + roomy.spent());
+}
+
+/// A metadata document is charged while anything keeps it in memory: a
+/// snapshot pinned from it holds the charge after the document's own entry is
+/// gone. A document the budget or an ended lease refuses is neither cached nor
+/// charged.
+///
+/// # Panics
+/// Panics when the fixture metadata does not parse, a ledger snapshot fails,
+/// or an admission assertion fails.
+#[test]
+fn a_snapshot_keeps_its_metadata_document_charged() {
+    use mini_moka::sync::ConcurrentCacheExt as _;
+    use std::sync::Arc;
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || {
+        oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes
+    };
+    let idle = used();
+    let metadata: iceberg::spec::TableMetadataRef = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+            "location": "s3://bucket/t",
+            "last-sequence-number": 0,
+            "last-updated-ms": 1,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"}]}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}]
+        }))
+        .expect("metadata parses"),
+    );
+    let documents = super::MetadataCache::new(8);
+    let publish = |budget: &Arc<super::PrimingBudget>, ended: bool| {
+        let table =
+            crate::catalog::TableRef::new(crate::namespaces::BifrostNamespace::Datasets, "primed");
+        let lease = super::PrimingLease::for_test(
+            wyrd_spec::DataTenantId::new_v7(),
+            table,
+            Arc::clone(budget),
+        );
+        if ended {
+            lease.invalidate_for_test();
+        }
+        lease.publish_metadata(&documents, "v1", &metadata)
+    };
+    let budget = |limit| Arc::new(super::PrimingBudget::new(limit, Some(oracle.metadata())));
+
+    let (tight, roomy) = (budget(1), budget(1 << 20));
+    assert!(publish(&tight, false).is_none() && publish(&roomy, true).is_none());
+    assert!(documents.get(&"v1".to_owned()).is_none());
+    assert_eq!((used(), tight.spent(), roomy.spent()), (idle, 0, 0));
+
+    let charge = publish(&roomy, false);
+    assert!(charge.is_some() && roomy.spent() > 0);
+    assert_eq!(used(), idle + roomy.spent());
+    let snapshot = super::CachedPinnedSnapshot {
+        _document: charge,
+        ..super::CachedPinnedSnapshot::empty_for_test()
+    };
+    documents.invalidate(&"v1".to_owned());
+    documents.sync();
+    assert_eq!(
+        used(),
+        idle + roomy.spent(),
+        "the snapshot keeps the document"
+    );
+    drop(snapshot);
+    assert_eq!(used(), idle);
 }
 
 /// A declared compaction type is written under Forge's own property in

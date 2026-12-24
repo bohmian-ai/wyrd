@@ -1,8 +1,6 @@
-//! E07 per-code dictionary walk, derived fingerprint table, and parted `HAVING` reduction.
+//! E07 per-code dictionary walk and parted `HAVING` reduction.
 //! All state is strictly execution-scoped in caller scratch (`&mut [u64]`), safe Rust only.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -15,8 +13,6 @@ use super::t1::{BlockSink, T1};
 use super::topk::check_cancel;
 use super::{FrontDecision, RecordDesc, SlotKind, fold_record, open_record_keys, set_record_valid};
 use crate::storage::dictionary::derive::DerivedLengthMetric;
-#[cfg(test)]
-use crate::storage::dictionary::key::FingerprintKeys;
 use crate::storage::dictionary::key::KeyHash;
 
 /// Specific reason a CountWalk span declined code-domain execution.
@@ -101,11 +97,6 @@ pub(crate) const PERCODE_SAMPLE_COUNTERS: usize = 3;
 pub(crate) const PERCODE_SAMPLE_WINDOW_ROWS: u64 = 4_096;
 /// Packed serial decline weights: `(202 << 32) | 347` (`0x015b`).
 pub(crate) const REFERENCE_DECLINE_WEIGHTS: u64 = (202_u64 << 32) | 0x015b_u64;
-/// Fault bit index inside packed 32-bit per-code verdict entries.
-pub(crate) const PC_F_VERDICT: u32 = 31;
-/// Bitmask covering the 31-bit keep weight in packed per-code verdict entries.
-pub(crate) const PC_F_LOW: u32 = (1_u32 << PC_F_VERDICT) - 1;
-
 const HEADER_NRECS: usize = 0;
 const HEADER_NTOUCH: usize = 1;
 const HEADER_NCODES: usize = 2;
@@ -165,400 +156,6 @@ pub(crate) const fn serial_declines(
     lhs >= rhs
 }
 
-/// Identity of an expression bound to a dictionary part within one execution.
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ExprBindingKey {
-    /// Expression family discriminator (identity, prefix-delim, custom tag).
-    pub(crate) tag: u8,
-    /// Signed integer parameter (e.g. delimiter occurrence count).
-    pub(crate) param: i64,
-    /// Exact literal bytes parameterizing the expression (e.g. delimiter bytes).
-    pub(crate) delim: Box<[u8]>,
-    /// Required length semantic.
-    pub(crate) length_metric: DerivedLengthMetric,
-}
-
-#[cfg(test)]
-impl ExprBindingKey {
-    /// Builds a direct-value identity binding.
-    #[must_use]
-    pub(crate) fn identity(m: DerivedLengthMetric) -> Self {
-        Self::custom(0, 0, &[], m)
-    }
-
-    /// Builds a prefix-delimiter expression binding.
-    #[must_use]
-    pub(crate) fn prefix_delim(d: &[u8], param: i64, m: DerivedLengthMetric) -> Self {
-        Self::custom(1, param, d, m)
-    }
-
-    /// Builds a tagged opaque expression binding with exact parameter bytes.
-    #[must_use]
-    pub(crate) fn custom(
-        tag: u8,
-        param: i64,
-        bytes: &[u8],
-        length_metric: DerivedLengthMetric,
-    ) -> Self {
-        Self {
-            tag,
-            param,
-            delim: bytes.into(),
-            length_metric,
-        }
-    }
-}
-
-/// Bound dictionary part identity within an execution.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DictBindingId {
-    /// Segment/dictionary identity token.
-    pub(crate) dict_id: u64,
-    /// Partition identifier owning the dictionary.
-    pub(crate) part_id: u32,
-    /// Cardinality of the bound dictionary.
-    pub(crate) ncodes: u32,
-}
-
-/// Outcome of evaluating one dictionary code for a derived expression.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DerivedEval<'a> {
-    /// Valid derived byte slice.
-    Value(&'a [u8]),
-    /// Explicit SQL NULL output.
-    Null,
-    /// SQL evaluation fault with preserved diagnostic message.
-    Fault(&'a str),
-}
-
-/// Per-dictionary-part derived fingerprint table built once per `(part, expr)`.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct DerivedFingerprintTable {
-    #[cfg(test)]
-    binding: DictBindingId,
-    #[cfg(test)]
-    expr: ExprBindingKey,
-    fps: Vec<[u64; 2]>,
-    #[cfg(test)]
-    lengths: Vec<u32>,
-    #[cfg(test)]
-    fault_words: Vec<u64>,
-    null_words: Vec<u64>,
-}
-
-#[cfg(test)]
-impl DerivedFingerprintTable {
-    /// Builds a derived fingerprint table over `ncodes` using `eval(code)`.
-    ///
-    /// # Errors
-    /// Propagates [`Self::build_reserved`] errors.
-    #[cfg(test)]
-    pub(crate) fn build<'a>(
-        binding: DictBindingId,
-        expr: ExprBindingKey,
-        keys: FingerprintKeys,
-        eval: impl FnMut(u32) -> DerivedEval<'a>,
-    ) -> DataFusionResult<Self> {
-        Self::build_reserved(binding, expr, keys, eval, None, None)
-    }
-
-    /// Builds a derived fingerprint table under `reservation`, polling `cancel`.
-    ///
-    /// # Errors
-    /// Returns plan errors on domain overflow, resource-exhaustion on refusal, or execution errors.
-    pub(crate) fn build_reserved<'a>(
-        binding: DictBindingId,
-        expr: ExprBindingKey,
-        keys: FingerprintKeys,
-        mut eval: impl FnMut(u32) -> DerivedEval<'a>,
-        mut reservation: Option<&mut TrackedReservation>,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<Self> {
-        let n = binding.ncodes as usize;
-        if n > PERCODE_CODE_DOMAIN {
-            return Err(DataFusionError::Plan(format!(
-                "cardinality {n} > {PERCODE_CODE_DOMAIN}"
-            )));
-        }
-        let bm_w = n.div_ceil(64);
-        let base_bytes = derived_table_base_bytes(n, bm_w)?;
-        if let Some(res) = reservation.as_deref_mut() {
-            res.try_grow(base_bytes)?;
-        }
-        let (mut fps, mut null_words) = (vec![[0_u64; 2]; n], vec![0_u64; bm_w]);
-        #[cfg(test)]
-        let (mut lengths, mut fault_words, mut prev_len) = (vec![0_u32; n], vec![0_u64; bm_w], 0);
-        let (mut prev_bytes, mut has_prev, mut prev_fp) = (Vec::<u8>::new(), false, [0_u64; 2]);
-        let build_res = (|| -> DataFusionResult<()> {
-            for (code, fp_slot) in fps.iter_mut().enumerate() {
-                if code.trailing_zeros() >= 10
-                    && let Some(token) = cancel
-                {
-                    check_cancel(token)?;
-                }
-                match eval(u32::try_from(code).unwrap_or(0)) {
-                    DerivedEval::Value(bytes) if has_prev && prev_bytes.as_slice() == bytes => {
-                        #[cfg(test)]
-                        (lengths[code] = prev_len);
-                        *fp_slot = prev_fp;
-                    }
-                    DerivedEval::Value(bytes) => {
-                        let len = measure_derived_length(bytes, expr.length_metric)?;
-                        let fp = keys.fingerprint(bytes);
-                        update_prev_bytes(&mut prev_bytes, bytes, reservation.as_deref_mut())?;
-                        (has_prev, prev_fp, *fp_slot) = (true, fp, fp);
-                        #[cfg(test)]
-                        ((prev_len, lengths[code]) = (len, len));
-                        let _ = len;
-                    }
-                    DerivedEval::Null => {
-                        set_bit(&mut null_words, code);
-                        has_prev = false;
-                    }
-                    DerivedEval::Fault(_) => {
-                        #[cfg(test)]
-                        set_bit(&mut fault_words, code);
-                        has_prev = false;
-                    }
-                }
-            }
-            Ok(())
-        })();
-        let cap = prev_bytes.capacity();
-        drop(prev_bytes);
-        if let Some(res) = reservation.filter(|_| cap > 0) {
-            let _ = res.sync(res.reserved().saturating_sub(cap));
-        }
-        build_res?;
-        #[cfg(test)]
-        return Ok(Self {
-            binding,
-            expr,
-            fps,
-            lengths,
-            fault_words,
-            null_words,
-        });
-        #[cfg(not(test))]
-        Ok(Self { fps, null_words })
-    }
-
-    /// Returns the derived `[lo, hi]` fingerprint slice.
-    #[inline]
-    #[must_use]
-    pub(crate) fn fingerprints(&self) -> &[[u64; 2]] {
-        &self.fps
-    }
-
-    /// Returns `true` if `code` evaluated to SQL NULL (`[0, 0]` + null bit).
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_null(&self, code: u32) -> bool {
-        test_bit(&self.null_words, code as usize)
-    }
-}
-
-/// Computes exact byte allocation for derived table arrays and bitmaps.
-///
-/// # Errors
-/// Returns [`DataFusionError::Plan`] on arithmetic overflow.
-#[cfg(test)]
-fn derived_table_base_bytes(ncodes: usize, bitmap_words: usize) -> DataFusionResult<usize> {
-    let fp_b = ncodes.checked_mul(size_of::<[u64; 2]>());
-    #[cfg(test)]
-    let (bm_cnt, extra_b) = (2_usize, ncodes.checked_mul(size_of::<u32>()));
-    #[cfg(not(test))]
-    let (bm_cnt, extra_b) = (1_usize, Some(0_usize));
-    let bm_b = bitmap_words.checked_mul(size_of::<u64>() * bm_cnt);
-    fp_b.and_then(|f| bm_b.and_then(|b| f.checked_add(b)))
-        .and_then(|s| extra_b.and_then(|e| s.checked_add(e)))
-        .ok_or_else(|| DataFusionError::Plan("derived table byte total overflow".to_owned()))
-}
-
-/// Copies `bytes` into `prev_bytes`, admitting any capacity growth under
-/// `reservation` before allocating.
-///
-/// # Errors
-/// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` denies
-/// scratch growth.
-#[inline]
-#[cfg(test)]
-fn update_prev_bytes(
-    prev_bytes: &mut Vec<u8>,
-    bytes: &[u8],
-    mut reservation: Option<&mut TrackedReservation>,
-) -> DataFusionResult<()> {
-    let old_cap = prev_bytes.capacity();
-    if bytes.len() > old_cap {
-        let new_cap = bytes.len().max(old_cap.saturating_mul(2));
-        if let Some(res) = reservation.as_deref_mut() {
-            res.try_grow(new_cap.saturating_sub(old_cap))?;
-        }
-        prev_bytes.reserve_exact(new_cap.saturating_sub(prev_bytes.len()));
-        let actual_cap = prev_bytes.capacity();
-        if actual_cap > new_cap
-            && let Some(res) = reservation
-        {
-            res.try_grow(actual_cap - new_cap)?;
-        }
-    }
-    prev_bytes.clear();
-    prev_bytes.extend_from_slice(bytes);
-    Ok(())
-}
-
-/// Execution-local binding scope storing derived tables keyed strictly by
-/// `(DictBindingId, ExprBindingKey)`. Never shared across executions or queries.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct DerivedBindingScope {
-    tables: HashMap<(DictBindingId, ExprBindingKey), Arc<DerivedFingerprintTable>>,
-    reservation: Option<TrackedReservation>,
-    #[cfg(test)]
-    build_count: usize,
-}
-
-#[cfg(test)]
-impl DerivedBindingScope {
-    /// Creates an empty execution-local derived binding scope governed by `reservation`.
-    #[must_use]
-    pub(crate) fn with_reservation(reservation: TrackedReservation) -> Self {
-        Self {
-            tables: HashMap::new(),
-            reservation: Some(reservation),
-            #[cfg(test)]
-            build_count: 0,
-        }
-    }
-
-    /// Returns an existing derived table for `(binding, expr)` in this execution,
-    /// or builds and stores it once under the scope's [`TrackedReservation`].
-    ///
-    /// # Errors
-    /// Propagates errors from [`DerivedFingerprintTable::build_reserved`] and
-    /// reservation refusal on map entry admission.
-    pub(crate) fn get_or_build<'a>(
-        &mut self,
-        binding: DictBindingId,
-        expr: ExprBindingKey,
-        keys: FingerprintKeys,
-        eval: impl FnMut(u32) -> DerivedEval<'a>,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<Arc<DerivedFingerprintTable>> {
-        if let Some(token) = cancel {
-            check_cancel(token)?;
-        }
-        let lookup = (binding, expr.clone());
-        if let Some(existing) = self.tables.get(&lookup) {
-            return Ok(Arc::clone(existing));
-        }
-        if let Some(res) = self.reservation.as_mut() {
-            let k_sz = size_of::<(
-                (DictBindingId, ExprBindingKey),
-                Arc<DerivedFingerprintTable>,
-            )>();
-            let t_sz = size_of::<DerivedFingerprintTable>().saturating_add(expr.delim.len());
-            res.try_grow(k_sz.saturating_add(1).saturating_add(t_sz))?;
-        }
-        let tbl = DerivedFingerprintTable::build_reserved(
-            binding,
-            expr,
-            keys,
-            eval,
-            self.reservation.as_mut(),
-            cancel,
-        )?;
-        let table = Arc::new(tbl);
-        #[cfg(test)]
-        (self.build_count += 1);
-        self.tables.insert(lookup, Arc::clone(&table));
-        Ok(table)
-    }
-
-    /// Drops all retained tables and releases the scope's reservation (called on
-    /// segment/part boundaries, execution teardown, cancel, or OOM).
-    pub(crate) fn clear(&mut self) {
-        self.tables.clear();
-        if let Some(res) = self.reservation.as_mut() {
-            let _ = res.sync_exact(0);
-        }
-    }
-}
-
-/// Measures `bytes` length under `metric`.
-///
-/// # Errors
-/// Returns [`DataFusionError::Execution`] if `metric` is `CharLength` on
-/// invalid UTF-8 or if the resulting length overflows `u32`.
-#[cfg(test)]
-fn measure_derived_length(bytes: &[u8], metric: DerivedLengthMetric) -> DataFusionResult<u32> {
-    let len = match metric {
-        DerivedLengthMetric::None => 0,
-        DerivedLengthMetric::ByteLength => bytes.len(),
-        DerivedLengthMetric::CharLength => {
-            let s = std::str::from_utf8(bytes).map_err(|_| {
-                DataFusionError::Execution("invalid UTF-8 for char_length".to_owned())
-            })?;
-            s.chars().count()
-        }
-    };
-    u32::try_from(len)
-        .map_err(|_| DataFusionError::Execution("derived length exceeds u32".to_owned()))
-}
-
-#[cfg(test)]
-#[inline]
-fn set_bit(words: &mut [u64], idx: usize) {
-    words[idx / 64] |= 1_u64 << (idx % 64);
-}
-
-#[inline]
-fn test_bit(words: &[u64], idx: usize) -> bool {
-    let word_idx = idx / 64;
-    word_idx < words.len() && ((words[word_idx] >> (idx % 64)) & 1) != 0
-}
-
-/// Length information carried by a [`DerivedWindow`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum LengthLane<'a> {
-    /// Per-selected-row lengths aligned with `sel` (or `codes`).
-    PerRow(&'a [u32]),
-    /// Per-dictionary-code lengths indexed by `code`.
-    #[cfg(test)]
-    PerCode(&'a [u32]),
-}
-
-/// Per-code filter/verdict lane passed into [`CountWalk::consume`].
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum PerCodeVerdict<'a> {
-    /// Every row keeps with unit verdict weight `1`.
-    AllKeep,
-    /// Packed 32-bit per-code entries (`bit 31 = fault`, `bits 0..31 = keep weight`).
-    PerCode(&'a [u32]),
-}
-
-#[cfg(test)]
-impl PerCodeVerdict<'_> {
-    /// Returns `(keep_weight, is_faulted)` for `code`.
-    #[inline]
-    fn inspect(self, code: usize) -> (u64, bool) {
-        match self {
-            Self::AllKeep => (1, false),
-            Self::PerCode(words) => {
-                let raw = words.get(code).copied().unwrap_or(0);
-                let faulted = (raw >> PC_F_VERDICT) & 1 != 0;
-                let weight = u64::from(raw & PC_F_LOW);
-                (weight, faulted)
-            }
-        }
-    }
-}
-
 /// Prepared window passed to [`CountWalk::consume`].
 #[derive(Clone, Copy)]
 pub(crate) struct DerivedWindow<'a> {
@@ -566,53 +163,15 @@ pub(crate) struct DerivedWindow<'a> {
     pub(crate) part_id: u32,
     /// Dictionary cardinality (`ncodes <= PERCODE_CODE_DOMAIN`).
     pub(crate) ncodes: usize,
-    /// Dictionary codes for the window rows (or pre-selected codes when `sel` is `None`).
+    /// Selected, non-null dictionary codes of the window rows.
     pub(crate) codes: &'a [u32],
-    /// Optional row indices selecting a subset of `codes`.
-    pub(crate) sel: Option<&'a [u32]>,
-    /// Optional row-level validity bitmap (`None` = all valid).
-    pub(crate) row_valid: Option<&'a [u64]>,
     /// Derived `[lo, hi]` 128-bit fingerprints indexed by dictionary code.
     pub(crate) derived_fps: &'a [[u64; 2]],
-    /// Optional derived per-code lengths.
-    pub(crate) derived_lengths: Option<&'a [u32]>,
-    /// Length lane for the window.
-    pub(crate) length_lane: LengthLane<'a>,
-    /// Length semantics carried by the lane.
+    /// Derived lengths indexed by dictionary code, read only when the plan
+    /// requires a length.
+    pub(crate) derived_lengths: &'a [u32],
+    /// Length semantics carried by `derived_lengths`.
     pub(crate) length_metric: DerivedLengthMetric,
-    /// Per-code verdict/filter lane.
-    #[cfg(test)]
-    pub(crate) verdict: PerCodeVerdict<'a>,
-    /// `true` if all codes in this window are non-null and within `0..ncodes`.
-    pub(crate) all_codes_valid: bool,
-    /// `true` if the predicate/verdict condition cache covers this segment.
-    pub(crate) condition_cache_covered: bool,
-}
-
-#[cfg(test)]
-impl<'a> DerivedWindow<'a> {
-    /// Builds a [`DerivedWindow`] bound to a [`DerivedFingerprintTable`].
-    #[must_use]
-    pub(crate) fn from_table(
-        part_id: u32,
-        codes: &'a [u32],
-        table: &'a DerivedFingerprintTable,
-    ) -> Self {
-        Self {
-            part_id,
-            ncodes: table.binding.ncodes as usize,
-            codes,
-            sel: None,
-            row_valid: None,
-            derived_fps: &table.fps,
-            derived_lengths: Some(&table.lengths),
-            length_lane: LengthLane::PerCode(&table.lengths),
-            length_metric: table.expr.length_metric,
-            verdict: PerCodeVerdict::AllKeep,
-            all_codes_valid: true,
-            condition_cache_covered: true,
-        }
-    }
 }
 
 /// Aggregate slot update semantics driven by [`CountWalk`].
@@ -622,8 +181,6 @@ pub(crate) enum CountWalkSlotOp {
     RowCount,
     /// Weighted sum of string lengths (`SumI64` / `SumU64`).
     SumLength,
-    /// Weighted sum of per-code verdict values (`SumI64` / `SumU64`).
-    SumVerdict,
     /// Minimum string length (`MinI64` / `MinU64`).
     MinLength,
     /// Maximum string length (`MaxI64` / `MaxU64`).
@@ -700,7 +257,6 @@ struct WeightedRun {
     image: [u64; 2],
     rows: u64,
     weighted_len: u64,
-    weighted_verdict: u64,
     min_len: u64,
     max_len: u64,
     first_code: u32,
@@ -727,63 +283,19 @@ pub(crate) struct CountWalkStats {
     pub(crate) declined: bool,
 }
 
-/// Deterministic identity hasher for bounded `u32` dictionary codes.
-#[derive(Default)]
-struct IdentityCodeHasher(u64);
-
-impl Hasher for IdentityCodeHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 << 8) | u64::from(b);
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = u64::from(i);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
 /// Auxiliary per-code buffers governed under [`CountWalkAux::res`].
 #[derive(Default)]
 struct CountWalkAux {
     res: Option<TrackedReservation>,
-    code_lengths: Vec<u32>,
-    extra_meta: HashMap<u32, (u64, u64), BuildHasherDefault<IdentityCodeHasher>>,
-    extra_meta_peak_bytes: usize,
     part_fps: Vec<[u64; 2]>,
     part_lens: Vec<u32>,
-    part_verdicts: Vec<u32>,
 }
 
 impl CountWalkAux {
     /// Returns tracked byte capacity of auxiliary per-code buffers.
     fn bytes(&self) -> usize {
-        let cur = crate::resources::hashmap_bytes::hashmap_backing_bytes::<u32, (u64, u64)>(
-            self.extra_meta.capacity(),
-        );
-        self.code_lengths.capacity() * size_of::<u32>()
-            + self.extra_meta_peak_bytes.max(cur)
-            + self.part_fps.capacity() * size_of::<[u64; 2]>()
+        self.part_fps.capacity() * size_of::<[u64; 2]>()
             + self.part_lens.capacity() * size_of::<u32>()
-            + self.part_verdicts.capacity() * size_of::<u32>()
-    }
-
-    /// Admits `add_bytes` against the optional auxiliary reservation.
-    ///
-    /// # Errors
-    /// Returns [`DataFusionError::ResourcesExhausted`] if admission is denied.
-    fn admit(&mut self, add_bytes: usize) -> DataFusionResult<()> {
-        if let Some(res) = self.res.as_mut() {
-            res.try_grow(add_bytes)?;
-        }
-        Ok(())
     }
 
     /// Synchronizes the auxiliary reservation to live byte capacity.
@@ -800,42 +312,32 @@ impl CountWalkAux {
 
     /// Releases all auxiliary per-code buffers and zeroes their reservation.
     fn clear(&mut self) {
-        (self.code_lengths, self.extra_meta) = (Vec::new(), HashMap::default());
-        self.extra_meta_peak_bytes = 0;
-        (self.part_fps, self.part_lens, self.part_verdicts) = (Vec::new(), Vec::new(), Vec::new());
+        (self.part_fps, self.part_lens) = (Vec::new(), Vec::new());
         if let Some(res) = self.res.as_mut() {
             let _ = res.sync_exact(0);
         }
     }
 }
 
-/// Copies `src` into `dst` (optionally padding to `pad.0`), polling `cancel` every `<= 1,024` items.
+/// Copies `src` into `dst`, polling `cancel` every `<= 1,024` items.
 ///
 /// # Errors
 /// Returns execution errors on cancellation or resource-exhaustion on reservation denial.
 fn copy_part_vec<T: Copy>(
     dst: &mut Vec<T>,
     src: &[T],
-    pad: Option<(usize, T)>,
     res: &mut Option<TrackedReservation>,
     cancel: &CancellationToken,
 ) -> DataFusionResult<()> {
-    let target = pad.map_or(src.len(), |(n, _)| src.len().max(n));
-    let (need, cur) = (target * size_of::<T>(), dst.capacity() * size_of::<T>());
+    let (need, cur) = (size_of_val(src), dst.capacity() * size_of::<T>());
     if let Some(r) = res.as_mut().filter(|_| need > cur) {
         r.try_grow(need - cur)?;
     }
     dst.clear();
-    dst.reserve_exact(target);
+    dst.reserve_exact(src.len());
     for chunk in src.chunks(1_024) {
         check_cancel(cancel)?;
         dst.extend_from_slice(chunk);
-    }
-    if let Some((_, fill)) = pad {
-        while dst.len() < target {
-            check_cancel(cancel)?;
-            dst.resize((dst.len() + 1_024).min(target), fill);
-        }
     }
     Ok(())
 }
@@ -912,7 +414,7 @@ impl<'a> CountWalk<'a> {
         Ok(FrontDecision::Consumed)
     }
 
-    /// Validates `window`, settles prior mode/part transitions, preflights, and prepares lengths.
+    /// Validates `window`, settles prior mode/part transitions, and preflights its codes.
     ///
     /// # Errors
     /// Propagates cancellation, auxiliary admission, or downstream `T1` spill failures.
@@ -926,9 +428,7 @@ impl<'a> CountWalk<'a> {
         if self.storage[HEADER_FLAGS] & FLAG_DECLINED != 0 {
             return Ok(Some(FrontDecision::Declined));
         }
-        let bad = !window.condition_cache_covered
-            || !window.all_codes_valid
-            || window.ncodes > PERCODE_CODE_DOMAIN
+        let bad = window.ncodes > PERCODE_CODE_DOMAIN
             || window.derived_fps.len() < window.ncodes
             || (self.plan.requires_length
                 && window.length_metric != self.plan.expected_length_metric);
@@ -956,10 +456,6 @@ impl<'a> CountWalk<'a> {
         self.storage[HEADER_FLAGS] |= FLAG_HAS_PART;
         if let Some(d) = self.preflight_selected_rows(window, (out.0, out.1))? {
             return Ok(Some(d));
-        }
-        if !self.prepare_lengths(window)? {
-            self.settle_and_decline(out)?;
-            return Ok(Some(FrontDecision::Declined));
         }
         Ok(None)
     }
@@ -1014,7 +510,7 @@ impl<'a> CountWalk<'a> {
         }
     }
 
-    /// Checks selected kept rows for faults, `[0, 0]` images, or out-of-range codes.
+    /// Checks the window's codes for `[0, 0]` images or out-of-range codes.
     ///
     /// # Errors
     /// Propagates cancellation or `T1` spill failures on pre-decline flush.
@@ -1023,80 +519,17 @@ impl<'a> CountWalk<'a> {
         window: &DerivedWindow<'_>,
         out: (&mut T1<'_>, &mut impl BlockSink),
     ) -> DataFusionResult<Option<FrontDecision>> {
-        let n = window.sel.map_or(window.codes.len(), <[u32]>::len);
-        for i in 0..n {
+        for (i, &code) in window.codes.iter().enumerate() {
             if i & 1023 == 1023 {
                 check_cancel(&self.plan.cancel)?;
             }
-            let row_idx = window.sel.map_or(i, |s| s[i] as usize);
-            if window.row_valid.is_some_and(|v| !test_bit(v, row_idx)) {
-                continue;
-            }
-            let code = window.codes[row_idx] as usize;
-            #[cfg(test)]
-            let (weight, verdict_fault) = window.verdict.inspect(code);
-            #[cfg(not(test))]
-            let (weight, verdict_fault) = (1_u64, false);
-            let bad = code >= window.ncodes || verdict_fault;
-            if bad || (weight != 0 && window.derived_fps[code] == [0, 0]) {
+            let code = code as usize;
+            if code >= window.ncodes || window.derived_fps[code] == [0, 0] {
                 self.settle_and_decline(out)?;
                 return Ok(Some(FrontDecision::Declined));
             }
         }
         Ok(None)
-    }
-
-    /// Resolves per-row lengths into `aux.code_lengths`, polling cancel every `<= 1,024` steps.
-    ///
-    /// # Errors
-    /// Returns execution errors on cancellation or resource-exhaustion on denied admission.
-    fn prepare_lengths(&mut self, window: &DerivedWindow<'_>) -> DataFusionResult<bool> {
-        let is_per_code = {
-            #[cfg(test)]
-            {
-                matches!(window.length_lane, LengthLane::PerCode(_))
-            }
-            #[cfg(not(test))]
-            false
-        };
-        if !self.plan.requires_length || window.derived_lengths.is_some() || is_per_code {
-            return Ok(true);
-        }
-        #[cfg(test)]
-        let LengthLane::PerRow(row_lens) = window.length_lane else {
-            return Ok(false);
-        };
-        #[cfg(not(test))]
-        let LengthLane::PerRow(row_lens) = window.length_lane;
-        let n = window.sel.map_or(window.codes.len(), <[u32]>::len);
-        if row_lens.len() < n {
-            return Ok(false);
-        }
-        if self.aux.code_lengths.len() < window.ncodes {
-            let (dst, res, c) = (
-                &mut self.aux.code_lengths,
-                &mut self.aux.res,
-                &self.plan.cancel,
-            );
-            copy_part_vec(dst, &[], Some((window.ncodes, u32::MAX)), res, c)?;
-            self.aux.sync()?;
-        }
-        for (i, &len) in row_lens[..n].iter().enumerate() {
-            if i & 1023 == 1023 {
-                check_cancel(&self.plan.cancel)?;
-            }
-            let row_idx = window.sel.map_or(i, |s| s[i] as usize);
-            if window.row_valid.is_some_and(|v| !test_bit(v, row_idx)) {
-                continue;
-            }
-            let slot = &mut self.aux.code_lengths[window.codes[row_idx] as usize];
-            if *slot == u32::MAX {
-                *slot = len;
-            } else if *slot != len {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     /// Populates active-part tables once per part under `self.aux`.
@@ -1109,47 +542,17 @@ impl<'a> CountWalk<'a> {
             copy_part_vec(
                 &mut self.aux.part_fps,
                 &window.derived_fps[..n],
-                None,
                 &mut self.aux.res,
                 cancel,
             )?;
         }
-        #[cfg(test)]
-        let len_src = if !self.plan.requires_length {
-            None
-        } else if let Some(lens) = window.derived_lengths {
-            Some(&lens[..n])
-        } else if let LengthLane::PerCode(lens) = window.length_lane {
-            Some(&lens[..n])
-        } else {
-            None
-        };
-        #[cfg(not(test))]
-        let len_src = self
-            .plan
-            .requires_length
-            .then_some(window.derived_lengths)
-            .flatten()
-            .map(|lens| &lens[..n]);
-        if let Some(src) = len_src
-            && self.aux.part_lens.len() < n
-        {
+        if self.plan.requires_length && self.aux.part_lens.len() < n {
             copy_part_vec(
                 &mut self.aux.part_lens,
-                src,
-                None,
+                &window.derived_lengths[..n],
                 &mut self.aux.res,
                 cancel,
             )?;
-        }
-        #[cfg(test)]
-        if self.plan.slot_ops.contains(&CountWalkSlotOp::SumVerdict)
-            && let PerCodeVerdict::PerCode(words) = window.verdict
-            && self.aux.part_verdicts.len() < n
-        {
-            let slice = &words[..words.len().min(n)];
-            let (dst, res) = (&mut self.aux.part_verdicts, &mut self.aux.res);
-            copy_part_vec(dst, slice, Some((n, 0)), res, cancel)?;
         }
         self.aux.sync()
     }
@@ -1164,25 +567,11 @@ impl<'a> CountWalk<'a> {
         touched: bool,
         out: (&mut T1<'_>, &mut impl BlockSink),
     ) -> DataFusionResult<()> {
-        let has_verdict = self.plan.slot_ops.contains(&CountWalkSlotOp::SumVerdict);
-        let req_len = self.plan.requires_length;
-        let n = window.sel.map_or(window.codes.len(), <[u32]>::len);
-        for i in 0..n {
+        for (i, &code_u32) in window.codes.iter().enumerate() {
             if i & 1023 == 1023 {
                 check_cancel(&self.plan.cancel)?;
             }
-            let row_idx = window.sel.map_or(i, |s| s[i] as usize);
-            if window.row_valid.is_some_and(|v| !test_bit(v, row_idx)) {
-                continue;
-            }
-            let code = window.codes[row_idx] as usize;
-            #[cfg(test)]
-            let (weight, _) = window.verdict.inspect(code);
-            #[cfg(not(test))]
-            let weight = 1_u64;
-            if weight == 0 {
-                continue;
-            }
+            let code = code_u32 as usize;
             let mut prev = self.read_count(code);
             if prev == u32::MAX {
                 if touched {
@@ -1196,20 +585,12 @@ impl<'a> CountWalk<'a> {
                 if self.ntouch() >= PERCODE_TOUCHED_LIST {
                     self.fold_touched_list((out.0, out.1))?;
                 }
-                let c_u32 = u32::try_from(code).unwrap_or(0);
-                let len = if !req_len {
-                    0
-                } else if let Some(lens) = window.derived_lengths {
-                    u64::from(lens[code])
+                let len = if self.plan.requires_length {
+                    window.derived_lengths[code]
                 } else {
-                    match window.length_lane {
-                        #[cfg(test)]
-                        LengthLane::PerCode(lens) => u64::from(lens[code]),
-                        LengthLane::PerRow(_) => u64::from(self.aux.code_lengths[code]),
-                    }
+                    0
                 };
-                let f = self.pack_touched_meta(c_u32, len, weight, req_len, has_verdict)?;
-                self.append_touched(window.derived_fps[code], f, c_u32);
+                self.append_touched(window.derived_fps[code], len, code_u32);
                 self.write_count(code, 1);
                 if self.ntouch() >= PERCODE_TOUCHED_LIST {
                     self.fold_touched_list((out.0, out.1))?;
@@ -1284,8 +665,6 @@ impl<'a> CountWalk<'a> {
             return Ok(());
         }
         let part_id = u32::try_from(self.storage[HEADER_PART]).unwrap_or(u32::MAX);
-        let has_verdict = self.plan.slot_ops.contains(&CountWalkSlotOp::SumVerdict);
-        let req_len = self.plan.requires_length;
         let mut active: Option<WeightedRun> = None;
         for code in 0..ncodes {
             if code & 1023 == 1023 {
@@ -1296,20 +675,13 @@ impl<'a> CountWalk<'a> {
                 continue;
             }
             self.write_count(code, 0);
-            let len = if !req_len {
-                0
-            } else if !self.aux.part_lens.is_empty() {
+            let len = if self.plan.requires_length {
                 u64::from(self.aux.part_lens[code])
             } else {
-                u64::from(self.aux.code_lengths.get(code).copied().unwrap_or(0))
-            };
-            let weight = if has_verdict && !self.aux.part_verdicts.is_empty() {
-                u64::from(self.aux.part_verdicts[code] & PC_F_LOW)
-            } else {
-                1
+                0
             };
             let c_u32 = u32::try_from(code).unwrap_or(0);
-            let run_in = (c_u32, self.aux.part_fps[code], u64::from(cnt), len, weight);
+            let run_in = (c_u32, self.aux.part_fps[code], u64::from(cnt), len);
             self.step_weighted_run(&mut active, Some(run_in), part_id, (out.0, out.1))?;
         }
         self.step_weighted_run(&mut active, None, part_id, out)?;
@@ -1332,8 +704,6 @@ impl<'a> CountWalk<'a> {
         let (chunks, _) = self.storage[TOUCHED_BASE_WORDS..end].as_chunks_mut::<3>();
         sort_touched_by_code(chunks, &self.plan.cancel)?;
         let part_id = u32::try_from(self.storage[HEADER_PART]).unwrap_or(u32::MAX);
-        let has_verdict = self.plan.slot_ops.contains(&CountWalkSlotOp::SumVerdict);
-        let req_len = self.plan.requires_length;
         let (mut total_rows, mut active) = (0_u64, None);
         for idx in 0..ntouch {
             if idx & 1023 == 1023 {
@@ -1352,9 +722,7 @@ impl<'a> CountWalk<'a> {
             self.write_count(code_u32 as usize, 0);
             let rows = u64::from(cnt);
             total_rows += rows;
-            let f = u32::try_from(w2 >> 32).unwrap_or(0);
-            let (len, weight) = self.unpack_touched_meta(code_u32, f, req_len, has_verdict);
-            let run_in = (code_u32, img, rows, len, weight);
+            let run_in = (code_u32, img, rows, w2 >> 32);
             self.step_weighted_run(&mut active, Some(run_in), part_id, (out.0, out.1))?;
         }
         self.step_weighted_run(&mut active, None, part_id, out)?;
@@ -1373,11 +741,11 @@ impl<'a> CountWalk<'a> {
     fn step_weighted_run(
         &mut self,
         active: &mut Option<WeightedRun>,
-        next: Option<(u32, [u64; 2], u64, u64, u64)>,
+        next: Option<(u32, [u64; 2], u64, u64)>,
         part_id: u32,
         out: (&mut T1<'_>, &mut impl BlockSink),
     ) -> DataFusionResult<()> {
-        let Some((code, img, rows, len, weight)) = next else {
+        let Some((code, img, rows, len)) = next else {
             return active
                 .take()
                 .map_or(Ok(()), |r| self.record_run(r, part_id, out));
@@ -1387,7 +755,6 @@ impl<'a> CountWalk<'a> {
         {
             run.rows += rows;
             run.weighted_len += rows * len;
-            run.weighted_verdict += rows * weight;
             run.min_len = run.min_len.min(len);
             run.max_len = run.max_len.max(len);
             run.last_code = code;
@@ -1396,12 +763,10 @@ impl<'a> CountWalk<'a> {
         if let Some(done_run) = active.take() {
             self.record_run(done_run, part_id, out)?;
         }
-        let (wl, wv) = (rows * len, rows * weight);
         *active = Some(WeightedRun {
             image: img,
             rows,
-            weighted_len: wl,
-            weighted_verdict: wv,
+            weighted_len: rows * len,
             min_len: len,
             max_len: len,
             first_code: code,
@@ -1410,76 +775,14 @@ impl<'a> CountWalk<'a> {
         Ok(())
     }
 
-    /// Appends one `[lo, hi, (f << 32) | code]` entry to the `4,096`-entry touched log.
+    /// Appends one `[lo, hi, (len << 32) | code]` entry to the `4,096`-entry touched log.
     #[inline]
-    fn append_touched(&mut self, img: [u64; 2], f: u32, code: u32) {
+    fn append_touched(&mut self, img: [u64; 2], len: u32, code: u32) {
         let idx = self.ntouch();
         let off = TOUCHED_BASE_WORDS + idx * PERCODE_TOUCHED_ENTRY_WORDS;
         (self.storage[off], self.storage[off + 1]) = (img[0], img[1]);
-        self.storage[off + 2] = (u64::from(f) << 32) | u64::from(code);
+        self.storage[off + 2] = (u64::from(len) << 32) | u64::from(code);
         self.storage[HEADER_NTOUCH] = (idx + 1) as u64;
-    }
-
-    /// Packs length and verdict metadata, falling back to `aux.extra_meta` when needed.
-    ///
-    /// # Errors
-    /// Returns [`DataFusionError::ResourcesExhausted`] if auxiliary admission is denied.
-    fn pack_touched_meta(
-        &mut self,
-        code: u32,
-        len: u64,
-        weight: u64,
-        req_len: bool,
-        has_sum_verdict: bool,
-    ) -> DataFusionResult<u32> {
-        let inline = match (req_len, has_sum_verdict) {
-            (true, true) if weight == 1 && len <= u64::from(PC_F_LOW) => {
-                Some((1_u32 << PC_F_VERDICT) | u32::try_from(len).unwrap_or(0))
-            }
-            (true, true) => None,
-            (false, true) => u32::try_from(weight).ok(),
-            (true, false) => u32::try_from(len).ok(),
-            (false, false) => Some(0),
-        };
-        if let Some(f) = inline {
-            return Ok(f);
-        }
-        if !self.aux.extra_meta.contains_key(&code)
-            && self.aux.extra_meta.len() >= self.aux.extra_meta.capacity()
-        {
-            let next_phys = crate::resources::hashmap_bytes::hashmap_next_backing_bytes::<
-                u32,
-                (u64, u64),
-            >(self.aux.extra_meta.capacity());
-            self.aux.admit(next_phys)?;
-        }
-        self.aux.extra_meta.insert(code, (len, weight));
-        let phys = crate::resources::hashmap_bytes::hashmap_backing_bytes::<u32, (u64, u64)>(
-            self.aux.extra_meta.capacity(),
-        );
-        self.aux.extra_meta_peak_bytes = self.aux.extra_meta_peak_bytes.max(phys);
-        self.aux.sync()?;
-        Ok(0)
-    }
-
-    /// Unpacks length and verdict metadata from `aux.extra_meta` or inline touched flags.
-    #[inline]
-    fn unpack_touched_meta(
-        &mut self,
-        code: u32,
-        f: u32,
-        req_len: bool,
-        has_sum_verdict: bool,
-    ) -> (u64, u64) {
-        if let Some(pair) = self.aux.extra_meta.remove(&code) {
-            return pair;
-        }
-        match (req_len, has_sum_verdict) {
-            (true, true) => (u64::from(f & PC_F_LOW), 1),
-            (false, true) => (0, u64::from(f)),
-            (true, false) => (u64::from(f), 1),
-            (false, false) => (0, 1),
-        }
     }
 
     /// Inserts or folds a completed [`WeightedRun`] into the per-code hash map.
@@ -1578,7 +881,6 @@ impl<'a> CountWalk<'a> {
             src[off] = match op {
                 CountWalkSlotOp::RowCount => run.rows,
                 CountWalkSlotOp::SumLength => run.weighted_len,
-                CountWalkSlotOp::SumVerdict => run.weighted_verdict,
                 CountWalkSlotOp::MinLength => run.min_len,
                 CountWalkSlotOp::MaxLength => run.max_len,
                 CountWalkSlotOp::MinCode => min_c,
@@ -1786,8 +1088,6 @@ pub(crate) struct PartHavingEntry {
 /// resolving `MIN(text)` only for surviving multi-part groups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PartHavingWinner<T> {
-    /// Canonical key image with `part` cleared (`0`).
-    pub(crate) key_image: [u64; 2],
     /// Summed group count across all parts.
     pub(crate) total_count: u64,
     /// Summed rider value across all parts.
@@ -1872,7 +1172,6 @@ pub(crate) fn reduce_parted_having_into<T>(
             }
             let rendered = render_winner(best)?;
             on_winner(PartHavingWinner {
-                key_image: img,
                 total_count: cnt,
                 total_rider: rider,
                 winning_rep: best,
@@ -1882,37 +1181,6 @@ pub(crate) fn reduce_parted_having_into<T>(
         i = j;
     }
     Ok(())
-}
-
-/// Reduces `(image, part)` partial entries under `floor` across parts, checking cancel per group.
-///
-/// # Errors
-/// Returns [`DataFusionError::Execution`] on cancellation or callback errors.
-#[cfg(test)]
-pub(crate) fn reduce_parted_having<T>(
-    entries: &mut [PartHavingEntry],
-    floor: PartHavingFloor,
-    cancel: &CancellationToken,
-    compare_bytes: impl FnMut(
-        CodeRepresentative,
-        CodeRepresentative,
-    ) -> DataFusionResult<std::cmp::Ordering>,
-    render_winner: impl FnMut(CodeRepresentative) -> DataFusionResult<T>,
-) -> DataFusionResult<Vec<PartHavingWinner<T>>> {
-    let mut winners = Vec::new();
-    let cancel_flag = super::topk::CancelFlag::new(cancel.clone());
-    reduce_parted_having_into(
-        entries,
-        floor,
-        &cancel_flag,
-        compare_bytes,
-        render_winner,
-        |w| {
-            winners.push(w);
-            Ok(())
-        },
-    )?;
-    Ok(winners)
 }
 
 #[cfg(test)]

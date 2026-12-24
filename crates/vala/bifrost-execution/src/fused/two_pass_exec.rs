@@ -106,6 +106,7 @@ use super::memory::{
 use super::merge::{RiderKind, RiderState};
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use super::work_diagnostics_enabled;
+use crate::aggregate_exec::state::{AccSlot, AggKind};
 use crate::diagnostics::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
     GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
@@ -114,14 +115,12 @@ use crate::resources::memory::RegionDepot;
 use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 use crate::storage::dictionary::onpair::varbinview_bytes_at;
 use crate::storage::file_cache::extract_retained_flat_dict;
-use crate::vortex_engine::agg_state::{AccSlot, AggKind};
-use crate::vortex_engine::german_str::StrStore;
-use crate::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
-use crate::vortex_engine::vector::{
+use crate::vortex_scan::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
+use crate::vortex_scan::prepared_lanes::df_vortex_err;
+use crate::vortex_scan::vector::{
     peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
     unwrap_shared,
 };
-use crate::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Metric name recording Pass-1 projected column count (always `1` because
 /// scalar-only projection fails closed) when work diagnostics are enabled.
@@ -1279,9 +1278,10 @@ async fn execute_two_pass_top_k(
 
     // Pass 2: route every engine-eligible two-pass shape through the bounded
     // `oracle/engine/` pipeline (`T1` + `BlockStore` + parallel `OwnerFold`).
-    if supports_engine_pass2(&spec) {
+    if let Ok(Some(layout)) = EnginePass2Layout::try_from_spec(&spec) {
         return execute_engine_pass2(EnginePass2Args {
             spec,
+            layout: Arc::new(layout),
             object_store,
             pool,
             admission,
@@ -1400,7 +1400,6 @@ fn merge_and_emit_multi_partition_winners(
         output_reservation,
         0,
     )?;
-    let empty_store = StrStore::new(&[], &[]);
     let scalar_pos = spec.scalar_group_pos;
     let mut inline_buf = [0u8; INLINE_STR_MAX];
     let mut seen = 0usize;
@@ -1426,7 +1425,6 @@ fn merge_and_emit_multi_partition_winners(
                 (part_idx, row_idx),
                 &acc_slots,
                 |_| scalar_val,
-                &empty_store,
                 output_reservation,
                 0,
             )?;

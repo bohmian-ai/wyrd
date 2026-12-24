@@ -4,6 +4,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -38,6 +39,87 @@ use wyrd_server_foundation::ServeMode;
 use wyrd_server_registry::cards::reconciler;
 
 type BoxWorker = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Interval between non-forced expired-arena allocator purge sweeps.
+const ALLOCATOR_PURGE_TICK: Duration = Duration::from_millis(50);
+
+/// Optional process-wide non-forced allocator purge callback registered by the
+/// server binary (the sole crate that links the global allocator).
+static ALLOCATOR_PURGE_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Registers the server binary's non-forced expired-arena allocator purge hook
+/// (for example `mi_collect(false)`).
+///
+/// The background [`allocator_purge_loop`] invokes this hook periodically so
+/// freed OS pages whose purge delay has elapsed return promptly to the OS
+/// across idle worker threads without forcing hot-page re-faults on query paths.
+pub fn register_allocator_purge_hook(hook: fn()) {
+    ALLOCATOR_PURGE_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
+/// Returns whether an allocator purge hook has been registered via
+/// [`register_allocator_purge_hook`].
+#[must_use]
+pub fn has_registered_allocator_purge_hook() -> bool {
+    registered_allocator_purge_hook().is_some()
+}
+
+/// Clears any registered allocator purge hook for test isolation.
+#[doc(hidden)]
+pub fn clear_allocator_purge_hook_for_test() {
+    ALLOCATOR_PURGE_HOOK.store(std::ptr::null_mut(), Ordering::Release);
+}
+
+/// Returns the currently registered allocator purge hook, if any.
+fn registered_allocator_purge_hook() -> Option<fn()> {
+    let ptr = ALLOCATOR_PURGE_HOOK.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ALLOCATOR_PURGE_HOOK` is only ever populated by
+    // `register_allocator_purge_hook` with a `fn()` pointer.
+    #[expect(unsafe_code, reason = "recover fn() stored in AtomicPtr")]
+    let hook: fn() = unsafe { std::mem::transmute(ptr) };
+    Some(hook)
+}
+
+/// Spawns the supervised `allocator_purge` worker into `set` when an allocator
+/// purge hook was registered via [`register_allocator_purge_hook`].
+///
+/// Returns `true` when the worker was spawned and `false` when no hook is
+/// installed.
+fn spawn_allocator_purge_worker(
+    set: &mut JoinSet<TaskExit>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let Some(purge_hook) = registered_allocator_purge_hook() else {
+        return false;
+    };
+    set.spawn(worker_task(
+        TaskId::Worker("allocator_purge"),
+        allocator_purge_loop(ALLOCATOR_PURGE_TICK, purge_hook, shutdown.clone()),
+    ));
+    true
+}
+
+/// Runs `hook` on `tick` until `shutdown` fires, skipping missed ticks rather
+/// than bursting after CPU contention.
+async fn allocator_purge_loop(
+    tick: Duration,
+    hook: fn(),
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut ticks = tokio::time::interval(tick);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick so startup does not execute a redundant sweep.
+    ticks.tick().await;
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            _ = ticks.tick() => hook(),
+        }
+    }
+}
 
 /// Reports whether Tokio's runtime clock still has shutdown budget remaining.
 fn shutdown_deadline_active(deadline: std::time::Instant) -> bool {
@@ -602,6 +684,7 @@ impl BoundServer {
         publish_initial_health(&self.state.health.readiness, &mut self.reporter).await;
 
         // Core workers.
+        let _ = spawn_allocator_purge_worker(&mut set, &shutdown);
         set.spawn(worker_task(
             TaskId::Worker("readiness"),
             readiness_loop(
@@ -1058,9 +1141,11 @@ fn load_peer_tls(
 }
 
 #[cfg(test)]
-mod pg_tests {
+/// Builds an auth-configured [`AppState`] with lazy Postgres pools and a local
+/// tempdir signer for unit-testing [`WyrdServer`] and [`BoundServer`] lifecycle
+/// without a live database.
+fn test_state_with_auth() -> AppState {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use tempfile::tempdir;
@@ -1068,47 +1153,49 @@ mod pg_tests {
     use wyrd_auth_verify::{Kid, TokenVerifier, WyrdAuthVerifySettings, public_key_from_pem};
     use wyrd_storage::{LocalSigner, StorageHandle};
 
-    use super::*;
-    use crate::config::WyrdServerConfig;
     use wyrd_server_auth::ServerAuth;
     use wyrd_server_foundation::ServerPostgres;
 
-    fn test_state_with_auth() -> AppState {
-        let app_pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
-        let postgres = Arc::new(ServerPostgres::from_parts(
-            wyrd_sql::WyrdPostgres::from_pools(app_pool.clone(), None),
-            vala_sql::ValaPostgres::from_pool(app_pool.clone()),
-        ));
-        let root = tempdir().expect("temp dir");
-        let signer = LocalSigner::new(root.path().to_path_buf()).expect("local signer");
-        let kid = Kid::new("k1").expect("kid is valid");
-        let pem = IssuingKey::generate_ephemeral_pem().expect("ephemeral key generates");
-        let raw_issuing_key =
-            IssuingKey::from_ed_pem(pem, kid.clone(), "wyrd").expect("ephemeral issuing key loads");
-        let pub_pem = raw_issuing_key
-            .verifying_key_pem()
-            .expect("public key derives from ephemeral key");
-        let issuing_key = Arc::new(raw_issuing_key);
-        let mut keys = HashMap::new();
-        keys.insert(
-            kid,
-            Arc::new(public_key_from_pem(pub_pem.as_bytes()).expect("public key loads")),
-        );
-        let verifier = Arc::new(TokenVerifier::new(
-            keys,
-            "wyrd",
-            WyrdAuthVerifySettings::default(),
-        ));
-        let storage = Arc::new(StorageHandle::new(signer));
-        let bifrost = wyrd_server_bifrost::Bifrost::test_shell(Arc::clone(&verifier));
-        let mut owners = crate::test_support::shell_owners(postgres, storage, bifrost);
-        *owners.auth.auth_mut_for_test() = ServerAuth {
-            issuing_key: Some(issuing_key),
-            token_verifier: Some(verifier),
-            ..ServerAuth::default()
-        };
-        AppState::from_owners_for_test(owners)
-    }
+    let app_pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+    let postgres = Arc::new(ServerPostgres::from_parts(
+        wyrd_sql::WyrdPostgres::from_pools(app_pool.clone(), None),
+        vala_sql::ValaPostgres::from_pool(app_pool),
+    ));
+    let root = tempdir().expect("temp dir");
+    let signer = LocalSigner::new(root.path().to_path_buf()).expect("local signer");
+    let kid = Kid::new("k1").expect("kid is valid");
+    let pem = IssuingKey::generate_ephemeral_pem().expect("ephemeral key generates");
+    let raw_issuing_key =
+        IssuingKey::from_ed_pem(pem, kid.clone(), "wyrd").expect("ephemeral issuing key loads");
+    let pub_pem = raw_issuing_key
+        .verifying_key_pem()
+        .expect("public key derives from ephemeral key");
+    let issuing_key = Arc::new(raw_issuing_key);
+    let mut keys = HashMap::new();
+    keys.insert(
+        kid,
+        Arc::new(public_key_from_pem(pub_pem.as_bytes()).expect("public key loads")),
+    );
+    let verifier = Arc::new(TokenVerifier::new(
+        keys,
+        "wyrd",
+        WyrdAuthVerifySettings::default(),
+    ));
+    let storage = Arc::new(StorageHandle::new(signer));
+    let bifrost = wyrd_server_bifrost::Bifrost::test_shell(Arc::clone(&verifier));
+    let mut owners = crate::test_support::shell_owners(postgres, storage, bifrost);
+    *owners.auth.auth_mut_for_test() = ServerAuth {
+        issuing_key: Some(issuing_key),
+        token_verifier: Some(verifier),
+        ..ServerAuth::default()
+    };
+    AppState::from_owners_for_test(owners)
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::config::WyrdServerConfig;
 
     /// Proves every production shutdown phase shares one deadline and later phases are skipped.
     #[cfg(any(test, feature = "test-support"))]
@@ -1230,5 +1317,139 @@ mod tests {
         tokio::time::advance(Duration::from_secs(40)).await;
         let later = tokio::time::Instant::now().into_std();
         assert_eq!(outbox_shutdown_deadline(deadline), later);
+    }
+
+    /// Serializes unit tests that mutate the process-global
+    /// `ALLOCATOR_PURGE_HOOK` static when run under `cargo test`.
+    static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Verifies [`super::register_allocator_purge_hook`] +
+    /// [`super::spawn_allocator_purge_worker`] installs the supervised
+    /// `allocator_purge` worker in the server `JoinSet`, skips an immediate
+    /// startup tick, fires periodically, and exits cleanly upon cancellation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the hook fails to register, the worker is not spawned, ticks
+    /// prematurely/fails to tick, or continues after cancellation.
+    #[tokio::test(start_paused = true)]
+    async fn allocator_purge_worker_ticks_and_stops_on_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TICKS: AtomicUsize = AtomicUsize::new(0);
+        /// Increments `TICKS` on each simulated allocator purge tick.
+        fn count_tick() {
+            TICKS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        TICKS.store(0, Ordering::SeqCst);
+        super::clear_allocator_purge_hook_for_test();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut set: tokio::task::JoinSet<super::TaskExit> = tokio::task::JoinSet::new();
+        assert!(
+            !super::spawn_allocator_purge_worker(&mut set, &shutdown),
+            "unregistered hook must not spawn a purge worker"
+        );
+
+        super::register_allocator_purge_hook(count_tick);
+        assert!(
+            super::spawn_allocator_purge_worker(&mut set, &shutdown),
+            "registered hook must spawn supervised allocator_purge worker"
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(
+            TICKS.load(Ordering::SeqCst),
+            0,
+            "purge loop must skip immediate startup tick"
+        );
+        for expected in 1..=3 {
+            tokio::time::advance(Duration::from_millis(55)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                TICKS.load(Ordering::SeqCst) >= expected,
+                "expected at least {expected} purge ticks, got {}",
+                TICKS.load(Ordering::SeqCst)
+            );
+        }
+        shutdown.cancel();
+        let exit = set
+            .join_next()
+            .await
+            .expect("worker present")
+            .expect("worker joins cleanly");
+        assert!(
+            matches!(exit.id, super::TaskId::Worker("allocator_purge")),
+            "unexpected task id: {:?}",
+            exit.id
+        );
+        assert!(exit.outcome.is_ok(), "worker exited with error");
+        let after = TICKS.load(Ordering::SeqCst);
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(TICKS.load(Ordering::SeqCst), after);
+        super::clear_allocator_purge_hook_for_test();
+    }
+
+    /// Runs the real production [`super::BoundServer::run`] supervisor loop
+    /// under paused Tokio time and verifies it spawns and ticks the registered
+    /// `allocator_purge` worker before exiting cleanly on shutdown.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the server fails to bind/run or the registered purge hook is
+    /// not ticked by `BoundServer::run`.
+    #[tokio::test(start_paused = true)]
+    async fn bound_server_run_drives_registered_allocator_purge_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static BOUND_TICKS: AtomicUsize = AtomicUsize::new(0);
+        /// Increments `BOUND_TICKS` on each purge tick from `BoundServer::run`.
+        fn count_bound_tick() {
+            BOUND_TICKS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        BOUND_TICKS.store(0, Ordering::SeqCst);
+        super::register_allocator_purge_hook(count_bound_tick);
+
+        let state = super::test_state_with_auth();
+        let shutdown = state.shutdown_token.clone();
+
+        let mut config = crate::config::WyrdServerConfig::default();
+        config.http.bind = "127.0.0.1:0".parse().expect("static bind is valid");
+        config.metrics.enabled = false;
+        config.role = wyrd_server_foundation::ServerTarget::Direct;
+
+        let server = super::WyrdServer::new(config, state).expect("test server builds");
+        let bound = server
+            .bind(wyrd_server_foundation::ServeMode::Http)
+            .await
+            .expect("HTTP binds");
+
+        let driver = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            for _ in 0..4 {
+                tokio::time::advance(Duration::from_millis(55)).await;
+                tokio::task::yield_now().await;
+            }
+            shutdown.cancel();
+        });
+
+        let result = bound.run().await;
+        driver.await.expect("driver joins");
+        super::clear_allocator_purge_hook_for_test();
+
+        assert!(
+            result.is_ok(),
+            "BoundServer::run must exit cleanly on shutdown: {result:?}"
+        );
+        assert!(
+            BOUND_TICKS.load(Ordering::SeqCst) >= 3,
+            "BoundServer::run must drive registered allocator purge worker (ticks={})",
+            BOUND_TICKS.load(Ordering::SeqCst)
+        );
     }
 }

@@ -7,6 +7,8 @@
  * (configured with the same `WYRD_PUBLIC_URL`), configures Keycloak and Dex,
  * and launches this file via the shared Vitest launcher.
  */
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { chromium, type Browser as Chromium, type Page } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
@@ -22,6 +24,10 @@ type Journey = {
   offAdminKey: string;
   offReaderKey: string;
   switchTenants: { keycloak: string; second: string; peer: string };
+  /** The peer tenant's owner key, the replacement tenant, and that tenant's owner key. */
+  peerOwnerKey: string;
+  replacementTenant: string;
+  replacementOwnerKey: string;
   /** Each provider's login form fields: Keycloak's admin and reader, and Dex's user. */
   users: Record<'admin' | 'reader' | 'dex', Record<string, string>>;
 };
@@ -33,6 +39,8 @@ if (!journey?.origin || !journey?.servers || journey.servers.length < 2) {
 
 const keycloakIssuer = process.env.WYRD_KEYCLOAK_ISSUER ?? 'http://localhost:8180/realms/wyrd-test';
 const dexIssuer = process.env.WYRD_DEX_ISSUER ?? 'http://localhost:5556';
+/** Keycloak's second realm: another issuer with its own `alice` at the same email address. */
+const secondIssuer = `${keycloakIssuer.replace(/\/$/, '')}-2`;
 const jwt = /eyJ[\w-]+\.[\w-]+\./;
 const sessionCookie = (tenant: string) => `wyrd_session_${tenant}`;
 const journeyTimeout = 60_000;
@@ -123,7 +131,7 @@ class DirectBrowser {
   async go(
     replica: 0 | 1,
     path: string,
-    options: { method?: 'GET' | 'POST' | 'DELETE'; json?: unknown; origin?: string } = {},
+    options: { method?: 'GET' | 'POST' | 'PUT' | 'DELETE'; json?: unknown; origin?: string } = {},
   ): Promise<Response> {
     const method = options.method ?? (options.json !== undefined ? 'POST' : 'GET');
     const headers = new Headers({ accept: 'application/json, text/html', ...hostileForwarding });
@@ -187,7 +195,14 @@ class DirectBrowser {
     const page = await context.newPage();
     page.setDefaultTimeout(10_000);
     await page.goto(journey!.origin + path, { waitUntil: 'networkidle' });
-    return { page, close: () => context.close() };
+    return {
+      page,
+      close: async () => {
+        // Requests still in flight belong to a page nobody is reading any more.
+        await context.unrouteAll({ behavior: 'ignoreErrors' });
+        await context.close();
+      },
+    };
   }
 }
 
@@ -394,6 +409,77 @@ async function expectNoSecrets(browser: DirectBrowser, tenant: string, session: 
   }
 }
 
+const signInSettings = (tenant: string) => `/t/${tenant}/settings/sign-in`;
+const identity = (tenant: string, path: string) => `/v1/tenants/${encodeURIComponent(tenant)}/identity${path}`;
+const oidc = (tenant: string, path: string) => identity(tenant, `/oidc${path}`);
+
+type Connection = { id: string; issuer: string; revision: string };
+type Connections = { active?: Connection | null; candidate?: Connection | null };
+type Policy = { require_company_sso: boolean; revision: number; connection?: { id: string; revision: string } | null; users_without_company_identity: number };
+
+async function readJson<T>(browser: DirectBrowser, replica: 0 | 1, path: string): Promise<T> {
+  const response = await browser.go(replica, path);
+  expect(response.status, await response.clone().text()).toBe(200);
+  return (await response.json()) as T;
+}
+
+/** Create a local human in `tenant` and sign it in by password. */
+async function localLogin(tenant: string, adminKey: string, name: string, role: string, replica: 0 | 1) {
+  const username = `${tenant}-${name}-${crypto.randomUUID().slice(0, 8)}`;
+  await createHumanUser(journey!.servers[1], tenant, adminKey, username, LOCAL_PASSWORD, [{ role, scope: 'all' }]);
+  const browser = new DirectBrowser();
+  const login = await browser.go(replica, '/auth/browser/password/login', { json: { tenant, username, password: LOCAL_PASSWORD } });
+  expect(login.status, await login.clone().text()).toBe(200);
+  return { browser, username, session: browser.cookies.get(sessionCookie(tenant))! };
+}
+
+/** Assert a session cookie value is dead on both replicas, whatever its browser did since. */
+async function expectSessionDead(tenant: string, session: string) {
+  for (const replica of [0, 1] as const) {
+    const held = new DirectBrowser();
+    held.cookies.set(sessionCookie(tenant), session);
+    await expectSessionEnded(held, replica, tenant);
+  }
+}
+
+/** Fill the connection step for a public client at `issuer` and save it. */
+async function stagePublicClient(page: Page, issuer: string) {
+  await page.getByLabel('Issuer URL').fill(issuer);
+  await page.getByLabel('Client ID').fill('wyrd-human');
+  await page.getByRole('button', { name: /^Client authentication / }).click();
+  await page.getByText('Public client, no secret', { exact: true }).last().click();
+  await page.getByRole('button', { name: 'Save details' }).click();
+  await page.getByText('Not tested', { exact: true }).waitFor();
+}
+
+/** Hold one sign-in state to its study's widths in both themes, keeping the images when a directory is named. */
+async function holdStudy(page: Page, state: string) {
+  const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+  if (out) mkdirSync(out, { recursive: true });
+  for (const theme of ['dark', 'light'] as const) {
+    await page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+    for (const [width, height] of [
+      [1280, 800],
+      [390, 844],
+      [1440, 900],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `${state} ${theme} ${width}`).toBeLessThanOrEqual(width);
+      if (out) await page.screenshot({ path: join(out, `sign-in-${state}-${theme}-${width}.png`), animations: 'disabled' });
+    }
+  }
+}
+
+/** Open an ending's confirmation from Connection management. */
+async function askToEnd(page: Page, action: 'Deactivate' | 'Remove') {
+  const button = page.getByRole('button', { name: action, exact: true });
+  if (!(await button.isVisible())) await page.getByText('Connection management', { exact: true }).click();
+  await button.click();
+  const dialog = page.getByRole('dialog');
+  await expect.poll(() => dialog.textContent()).toContain('Company sessions end immediately.');
+  return dialog;
+}
+
 test('production SSO crosses replicas', async () => {
   const sso = journey.ssoTenant;
 
@@ -533,7 +619,50 @@ test('production SSO crosses replicas', async () => {
   }
   expect((await second.go(1, `/auth/browser/session?tenant=${sso}`)).status).toBe(200);
   expect((await second.go(0, `/auth/browser/session?tenant=${sso}`)).status).toBe(200);
-}, journeyTimeout + 30_000);
+
+  // A reader signed in through the same connection may not read or end it.
+  const bob = new DirectBrowser();
+  const bobSession = await ssoLogin(bob, journey.users.reader, 1, 0);
+  const bobPage = await bob.render(1, signInSettings(sso));
+  try {
+    await expect.poll(() => bobPage.page.locator('main').innerText()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await bobPage.page.getByText('Connection management').count()).toBe(0);
+  } finally {
+    await bobPage.close();
+  }
+  expect((await bob.go(0, oidc(sso, '/active/deactivate'), { method: 'POST' })).status).toBe(403);
+
+  // Cancelling either ending sends nothing; confirming deactivation ends every company session on both replicas.
+  const secondSession = second.cookies.get(sessionCookie(sso))!;
+  const { page: settings, close: closeSettings } = await alice.render(1, signInSettings(sso));
+  try {
+    const writes: string[] = [];
+    settings.on('request', (request) => {
+      if (request.method() !== 'GET') writes.push(`${request.method()} ${new URL(request.url()).pathname}`);
+    });
+    for (const action of ['Deactivate', 'Remove'] as const) {
+      const dialog = await askToEnd(settings, action);
+      await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect.poll(() => settings.getByRole('dialog').count()).toBe(0);
+    }
+    expect(writes).toEqual([]);
+    expect((await readJson<Connections>(alice, 0, oidc(sso, '/connections'))).active).toBeTruthy();
+    expect((await bob.go(0, `/auth/browser/session?tenant=${sso}`)).status).toBe(200);
+
+    const dialog = await askToEnd(settings, 'Deactivate');
+    await dialog.getByRole('button', { name: 'Deactivate company SSO', exact: true }).click();
+    await expect.poll(() => new URL(settings.url()).pathname).toBe(`/t/${sso}/login`);
+    expect(writes).toEqual([`POST ${oidc(sso, '/active/deactivate')}`]);
+  } finally {
+    await closeSettings();
+  }
+  for (const ended of [session, bobSession, secondSession]) await expectSessionDead(sso, ended);
+
+  // The headless key still works and sees no active connection.
+  const after = await asKey(journey.ssoAdminKey, 'GET', '/identity/oidc/connections');
+  expect(after.status).toBe(200);
+  expect(((await after.json()) as Connections).active ?? null).toBeNull();
+}, journeyTimeout + 60_000);
 
 test('OIDC-off credential UI', async () => {
   const tenant = journey.apiKeyTenant;
@@ -593,6 +722,36 @@ test('OIDC-off credential UI', async () => {
   expect(readerDenied.status).toBe(403);
   const adminHeadless = await asKey(journey.offAdminKey, 'GET', '/identity/oidc/connections');
   expect(adminHeadless.status).toBe(200);
+
+  // A local viewer may not administer sign-in.
+  const viewer = await localLogin(tenant, journey.offAdminKey, 'viewer', 'viewer', 1);
+  expect((await viewer.browser.go(0, oidc(tenant, '/active/deactivate'), { method: 'POST' })).status).toBe(403);
+
+  // A local administrator, with no provider active, stages a first connection from Settings.
+  const admin = await localLogin(tenant, journey.offAdminKey, 'admin', 'admin', 0);
+  const { page: settings, close: closeSettings } = await admin.browser.render(0, signInSettings(tenant));
+  try {
+    await settings.getByRole('button', { name: 'Set up', exact: true }).click();
+    expect(await settings.getByLabel('Redirect URI').inputValue()).toBe(`${journey.origin}/auth/callback`);
+    await settings.getByRole('button', { name: 'I’ve registered it' }).click();
+    await stagePublicClient(settings, keycloakIssuer);
+    expect(await settings.content()).not.toContain(journey.offAdminKey);
+  } finally {
+    await closeSettings();
+  }
+  const staged = (await readJson<Connections>(admin.browser, 1, oidc(tenant, '/connections'))).candidate;
+  expect(staged?.issuer.replace(/\/$/, '')).toBe(keycloakIssuer.replace(/\/$/, ''));
+
+  // Another tenant's administrator cannot sign in here, and the staged connection is untouched.
+  const foreign = await localLogin(journey.ssoTenant, journey.ssoAdminKey, 'foreign', 'admin', 0);
+  const crossed = new DirectBrowser();
+  const other = await crossed.go(1, '/auth/browser/password/login', { json: { tenant, username: foreign.username, password: LOCAL_PASSWORD } });
+  expect(other.status).toBe(401);
+  expect(crossed.cookies.size).toBe(0);
+  crossed.cookies.set(sessionCookie(tenant), foreign.session);
+  // The server hides a workspace from another workspace's session rather than confirming it exists.
+  expect((await crossed.go(0, oidc(tenant, '/connections'))).status).toBe(404);
+  expect((await readJson<Connections>(admin.browser, 0, oidc(tenant, '/connections'))).candidate).toEqual(staged);
 }, journeyTimeout);
 
 test('production multi-provider tenant switch', async () => {
@@ -758,3 +917,187 @@ test('production SSO account settings', async () => {
     await close();
   }
 }, journeyTimeout);
+
+test('production provider replacement settings', async () => {
+  const tenant = journey.replacementTenant;
+  const alice = new DirectBrowser();
+  const oldSession = await ssoLogin(alice, journey.users.admin, 0, 1, tenant);
+  const connections = (replica: 0 | 1) => readJson<Connections>(alice, replica, oidc(tenant, '/connections'));
+  const old = (await connections(1)).active!;
+
+  // The provider's return to the public origin reaches the other replica through the forwarder.
+  activeReplica = 1;
+  const { page, close } = await alice.render(0, signInSettings(tenant));
+  try {
+    // Stage a replacement from the active connection, then discard it: the active one never changes.
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    await page.getByRole('button', { name: 'Replace connection' }).click();
+    expect(await page.getByLabel('Issuer URL').inputValue()).toBe(old.issuer);
+    await stagePublicClient(page, secondIssuer);
+    expect((await connections(1)).candidate).toBeTruthy();
+    await page.getByRole('button', { name: 'Discard candidate' }).click();
+    await page.getByRole('region', { name: 'Sign-in methods' }).waitFor();
+    const discarded = await connections(1);
+    expect(discarded.candidate ?? null).toBeNull();
+    expect(discarded.active).toEqual(old);
+
+    // Stage again and test it with one real sign-in in its own tab, which starts no Wyrd session.
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    await page.getByRole('button', { name: 'Replace connection' }).click();
+    // Without a group mapping, the replacement grants nobody a role.
+    await page.getByLabel('Group roles').fill('');
+    await stagePublicClient(page, secondIssuer);
+    const cookies = async () => (await page.context().cookies(journey.origin)).filter(({ name }) => name.startsWith('wyrd_'));
+    const held = await cookies();
+    const [provider] = await Promise.all([page.waitForEvent('popup'), page.getByRole('button', { name: 'Test sign-in', exact: true }).click()]);
+    await provider.waitForURL((url) => url.href.startsWith(secondIssuer));
+    await submitProviderFormInBrowser(provider, journey.users.admin);
+    await provider.getByText('Connection test complete').waitFor();
+    await provider.close();
+    expect(await cookies()).toEqual(held);
+    await page.getByRole('button', { name: 'Check result' }).click();
+    await page.getByText(/^Test passed/).waitFor();
+
+    // Activation needs a live recovery key of this workspace; any other changes nothing.
+    const recovery = page.getByLabel('Recovery API key');
+    const activate = page.getByRole('button', { name: 'Activate company SSO' });
+    expect(await recovery.getAttribute('type')).toBe('password');
+    for (const key of ['wyrd_not_a_key', journey.ssoAdminKey]) {
+      await recovery.fill(key);
+      const [answer] = await Promise.all([page.waitForResponse((response) => response.url().endsWith('/candidate/activate')), activate.click()]);
+      expect(answer.status()).toBe(409);
+      await page.getByRole('alert').first().waitFor();
+      expect((await connections(1)).active).toEqual(old);
+    }
+
+    // The right key replaces the connection, which ends the session that did it.
+    await recovery.fill(journey.replacementOwnerKey);
+    await activate.click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenant}/login`);
+    expect(await page.content()).not.toContain(journey.replacementOwnerKey);
+  } finally {
+    await close();
+  }
+  await expectSessionDead(tenant, oldSession);
+
+  // The second realm's alice has the same email address and none of the old authority.
+  const replaced = new DirectBrowser();
+  const replacedSession = await ssoLogin(replaced, journey.users.admin, 1, 0, tenant, secondIssuer);
+  expect((await replaced.go(1, oidc(tenant, '/active/deactivate'), { method: 'POST' })).status).toBe(403);
+  expect((await replaced.go(0, oidc(tenant, `/connections/${old.id}`), { method: 'DELETE' })).status).toBe(403);
+
+  // The headless key is unaffected; it removes the retired connection exactly once.
+  const listed = (await (await asKey(journey.replacementOwnerKey, 'GET', '/identity/oidc/connections')).json()) as Connections;
+  expect(listed.active?.issuer.replace(/\/$/, '')).toBe(secondIssuer);
+  expect((await asKey(journey.replacementOwnerKey, 'DELETE', `/identity/oidc/connections/${old.id}`)).status).toBe(204);
+  expect((await asKey(journey.replacementOwnerKey, 'DELETE', `/identity/oidc/connections/${old.id}`)).status).toBe(404);
+  expect((await replaced.go(0, `/auth/browser/session?tenant=${tenant}`)).status).toBe(200);
+  await expectBrowserKeyLoginRefused(tenant, journey.replacementOwnerKey);
+
+  // A local administrator cancels, then confirms, removing the active connection.
+  const owner = await localLogin(tenant, journey.replacementOwnerKey, 'owner', 'admin', 0);
+  const removal = await owner.browser.render(1, signInSettings(tenant));
+  try {
+    const cancelled = await askToEnd(removal.page, 'Remove');
+    expect(await cancelled.textContent()).toContain('The connection and its client secret will be deleted.');
+    await cancelled.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect.poll(() => removal.page.getByRole('dialog').count()).toBe(0);
+    expect((await replaced.go(1, `/auth/browser/session?tenant=${tenant}`)).status).toBe(200);
+    const confirmed = await askToEnd(removal.page, 'Remove');
+    await confirmed.getByRole('button', { name: 'Remove company SSO', exact: true }).click();
+    await removal.page.getByRole('button', { name: 'Set up', exact: true }).waitFor();
+  } finally {
+    await removal.close();
+  }
+  const gone = await readJson<Connections>(owner.browser, 0, oidc(tenant, '/connections'));
+  expect([gone.active ?? null, gone.candidate ?? null]).toEqual([null, null]);
+  await expectSessionDead(tenant, replacedSession);
+  expect((await owner.browser.go(1, `/auth/browser/session?tenant=${tenant}`)).status).toBe(200);
+}, journeyTimeout + 60_000);
+
+test('production required company SSO settings', async () => {
+  const tenant = journey.switchTenants.peer;
+  const alice = new DirectBrowser();
+  await ssoLogin(alice, journey.users.admin, 0, 1, tenant);
+  const bob = new DirectBrowser();
+  await ssoLogin(bob, journey.users.reader, 1, 0, tenant);
+  const local = await localLogin(tenant, journey.peerOwnerKey, 'admin', 'admin', 0);
+  const policy = (replica: 0 | 1) => readJson<Policy>(alice, replica, identity(tenant, '/login-policy'));
+  const before = await policy(1);
+  expect(before.require_company_sso).toBe(false);
+  expect(before.users_without_company_identity).toBeGreaterThan(0);
+  const people = `${before.users_without_company_identity} ${before.users_without_company_identity === 1 ? 'person' : 'people'}`;
+  const stale = { require_company_sso: false, expected_revision: before.revision, expected_connection: before.connection };
+
+  // A reader and a key are refused, and a password session cannot prove a company sign-in.
+  expect((await bob.go(0, identity(tenant, '/login-policy'), { method: 'PUT', json: { ...stale, require_company_sso: true } })).status).toBe(403);
+  await expectBrowserKeyLoginRefused(tenant, journey.peerOwnerKey);
+  const unproven = await local.browser.render(1, signInSettings(tenant));
+  try {
+    await unproven.page.getByRole('button', { name: 'Require SSO', exact: true }).click();
+    const dialog = unproven.page.getByRole('dialog');
+    await dialog.getByRole('checkbox').check();
+    await dialog.getByRole('button', { name: 'Require company SSO', exact: true }).click();
+    await expect.poll(() => dialog.textContent()).toContain('WYRD_AUTH_403_RECENT_LOGIN_REQUIRED');
+    expect(await dialog.getByRole('link', { name: 'Sign in through company SSO' }).getAttribute('href')).toBe(`/t/${tenant}/login`);
+  } finally {
+    await unproven.close();
+  }
+  expect(await policy(0)).toEqual(before);
+
+  const { page, close } = await alice.render(0, signInSettings(tenant));
+  try {
+    // The people who would lose access are counted before anything is asked, and the change needs an explicit acknowledgement.
+    await expect.poll(() => page.locator('main').innerText()).toContain(`${people} could lose access`);
+    await holdStudy(page, 'active');
+    await page.getByRole('button', { name: 'Require SSO', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await expect.poll(() => dialog.textContent()).toContain(`${people} will lose access to`);
+    expect(await dialog.textContent()).toContain('If the provider goes offline, other methods stay blocked.');
+    await holdStudy(page, 'confirm');
+    const require = dialog.getByRole('button', { name: 'Require company SSO', exact: true });
+    expect(await require.isDisabled()).toBe(true);
+    await dialog.getByRole('checkbox').check();
+    await require.click();
+    await page.getByRole('button', { name: 'Allow other methods', exact: true }).waitFor();
+    expect(await page.locator('main').innerText()).toContain('requires company SSO.');
+    await holdStudy(page, 'required');
+
+    // The other replica holds the change, and the password session ended on both.
+    const required = await policy(1);
+    expect(required.require_company_sso).toBe(true);
+    expect(required.revision).toBe(before.revision + 1);
+    await expectSessionDead(tenant, local.session);
+    for (const replica of [0, 1] as const) {
+      const refused = await new DirectBrowser().go(replica, '/auth/browser/password/login', {
+        json: { tenant, username: local.username, password: LOCAL_PASSWORD },
+      });
+      expect(refused.status).toBeGreaterThanOrEqual(400);
+      expect(refused.headers.getSetCookie()).toEqual([]);
+    }
+    expect((await asKey(journey.peerOwnerKey, 'GET', '/identity/oidc/connections')).status).toBe(200);
+
+    // A signed-out visitor is offered company SSO alone.
+    const visitor = await new DirectBrowser().render(1, `/t/${tenant}/login`);
+    try {
+      await visitor.page.getByRole('button', { name: 'Sign in with SSO', exact: true }).waitFor();
+      expect(await visitor.page.getByLabel('Password', { exact: true }).count()).toBe(0);
+    } finally {
+      await visitor.close();
+    }
+
+    // A change read before this one is refused and changes nothing.
+    const conflict = await alice.go(1, identity(tenant, '/login-policy'), { method: 'PUT', json: stale });
+    expect(conflict.status).toBe(409);
+    expect(await policy(0)).toEqual(required);
+
+    // The requirement is lifted the same way, by the fresh company sign-in.
+    await page.getByRole('button', { name: 'Allow other methods', exact: true }).click();
+    await dialog.getByRole('checkbox').check();
+    await dialog.getByRole('button', { name: 'Allow other methods', exact: true }).click();
+    await page.getByRole('button', { name: 'Require SSO', exact: true }).waitFor();
+    expect((await policy(1)).require_company_sso).toBe(false);
+  } finally {
+    await close();
+  }
+}, journeyTimeout + 30_000);

@@ -122,6 +122,9 @@ function canonicalSearch(parse: (search: RawSearch) => SearchResult<object>) {
   };
 }
 
+/** A search value kept only when it is nonempty text. */
+const optionalText = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
+
 /** Keep the supplied search; `ValidatedSearch` decides whether the page may read it. */
 const suppliedSearch = (search: Record<string, unknown>): Record<string, unknown> => search;
 
@@ -428,6 +431,43 @@ export function createSpaRouter(controller: SessionController) {
     component: () => accountEntry.render({ controller }),
   });
 
+  const signInEntry = createGuardedLoader(() => import('./routes/tenant/SignInPage'), getRouter);
+  const tenantSignInRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/sign-in',
+    validateSearch: (search: Record<string, unknown>) => ({
+      setup: search.setup === 'register' || search.setup === 'connection' || search.setup === 'candidate' ? search.setup : undefined,
+    }),
+    beforeLoad: signInEntry.guard,
+    component: () => signInEntry.render({}),
+  });
+
+  const secretsEntry = createGuardedLoader(() => import('./routes/tenant/SecretsPage'), getRouter);
+  const tenantSecretsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/secrets',
+    validateSearch: (search: Record<string, unknown>) => ({
+      keys: optionalText(search.keys),
+      connections: optionalText(search.connections),
+      issuers: optionalText(search.issuers),
+      secret: optionalText(search.secret),
+    }),
+    beforeLoad: secretsEntry.guard,
+    component: () => secretsEntry.render({}),
+  });
+
+  const expirationEntry = createGuardedLoader(() => import('./routes/tenant/ExpirationPage'), getRouter);
+  const tenantExpirationRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/expiration',
+    validateSearch: (search: Record<string, unknown>) => ({
+      cursor: optionalText(search.cursor),
+      table: optionalText(search.table),
+    }),
+    beforeLoad: expirationEntry.guard,
+    component: () => expirationEntry.render({}),
+  });
+
   // Honest destination routes for the remaining 6 rail links (no fabricated data).
   const placeholderEntry = createGuardedLoader(() => import('./routes/tenant/PlaceholderPage'), getRouter);
   const placeholder = (path: string, title: string) =>
@@ -453,6 +493,9 @@ export function createSpaRouter(controller: SessionController) {
       tenantHomeRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
+      tenantSignInRoute,
+      tenantSecretsRoute,
+      tenantExpirationRoute,
       tenantVerifyRoute,
       tenantExecutionRoute,
       tenantObserveRoute,

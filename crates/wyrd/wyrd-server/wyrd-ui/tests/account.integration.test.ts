@@ -2135,6 +2135,249 @@ test('Provider login verifies advertised order, mandatory SSO, real completion r
   }
 }, 120_000);
 
+/** Sign a fresh workspace administrator in on `path`. */
+async function signInAsAdmin(page: Page, fixture: Fixture, tenant: TenantFixture, path: string) {
+  const username = `settings-admin-${crypto.randomUUID().slice(0, 8)}`;
+  await createHumanUser(fixture.server, tenant.key, tenant.adminKey, username, fixture.humanPassword, [{ role: 'admin', scope: 'all' }]);
+  await signInOnPage(page, fixture.server, username, fixture.humanPassword, path);
+}
+
+/** Every `/v1` and `/auth` request a page sends, as `METHOD path?query`. */
+function apiRequests(page: Page): string[] {
+  const sent: string[] = [];
+  page.on('request', (request) => {
+    const { pathname, search } = new URL(request.url());
+    if (/^\/(v1|auth|platform)\//.test(pathname)) sent.push(`${request.method()} ${pathname}${search}`);
+  });
+  return sent;
+}
+
+test('Data expiration sets and clears one table rule with one request each and rereads nothing', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const path = `/t/${tenant.key}/settings/expiration`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    await signInAsAdmin(page, fixture, tenant, path);
+    const list = page.getByRole('table', { name: 'Data expiration' });
+    const inherited = list.locator('tbody tr').filter({ has: page.getByRole('cell', { name: 'Inherit', exact: true }) });
+    await inherited.first().waitFor();
+    const name = (await inherited.first().getByRole('button').innerText()).trim();
+    const row = list.locator('tbody tr').filter({ has: page.getByRole('button', { name, exact: true }) });
+    const original = await row.locator('td').allInnerTexts();
+    const [, namespace, table] = /^(.+)\.([^.]+)$/.exec(name)!;
+    const rule = `/v1/tenants/${tenant.key}/bifrost/tables/${namespace}/${table}/expiration`;
+
+    // Opening a table reads nothing; each change is one write, answered by the row it returns.
+    await page.waitForLoadState('networkidle');
+    const sent = apiRequests(page);
+    await row.getByRole('button').click();
+    const inspector = page.getByRole('complementary', { name: 'Table expiration' });
+    await inspector.getByRole('radio', { name: 'Set a period' }).check();
+    expect(await inspector.getByRole('button', { name: 'Save rule' }).isEnabled()).toBe(true);
+    await inspector.getByLabel('Amount').fill('0');
+    expect(await inspector.getByRole('button', { name: 'Save rule' }).isDisabled()).toBe(true);
+    await inspector.getByLabel('Amount').fill('400');
+    await inspector.getByRole('button', { name: /^Unit / }).click();
+    await page.getByText('days', { exact: true }).last().click();
+    await inspector.getByRole('button', { name: 'Save rule' }).click();
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual([name, '400 days', '400 days', 'Table rule']);
+    await page.waitForLoadState('networkidle');
+    expect(sent.map((request) => request.split(' ')[0])).toEqual(['PUT']);
+    expect(decodeURIComponent(sent[0])).toBe(`PUT ${rule}`);
+
+    await inspector.getByRole('radio', { name: 'Inherit default' }).check();
+    await inspector.getByRole('button', { name: 'Use default' }).click();
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual(original);
+    await page.waitForLoadState('networkidle');
+    expect(sent.map(decodeURIComponent)).toEqual([`PUT ${rule}`, `DELETE ${rule}`]);
+
+    // The server holds the cleared rule, and the link reopens the same table.
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual(original);
+    expect(await inspector.getByRole('radio', { name: 'Inherit default' }).isChecked()).toBe(true);
+
+    // The workspace default changes every table without a rule, and clearing it restores them.
+    const fallback = page.getByTestId('workspace-default');
+    const saveDefault = async (choice: string, amount?: string) => {
+      await page.getByRole('button', { name: 'Edit default' }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('radio', { name: choice }).check();
+      if (amount) await dialog.getByLabel('Amount').fill(amount);
+      await dialog.getByRole('button', { name: 'Save default' }).click();
+      await expect.poll(() => page.getByRole('dialog').count()).toBe(0);
+    };
+    await saveDefault('Set a period', '500');
+    await expect.poll(() => fallback.innerText()).toBe('500 days');
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual([name, 'Inherit', '500 days', 'Workspace default']);
+    await saveDefault('Use each table’s default');
+    await expect.poll(() => row.locator('td').allInnerTexts()).toEqual(original);
+    expect(errors).toEqual([]);
+
+    // A role that only reads expiration sees the same rules with nothing to change them; a viewer is refused.
+    const token = await exchangeApiKey(fixture.server, tenant.adminKey);
+    const role = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/access/roles/expiration_reader`, {
+      method: 'PUT',
+      headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ operations: [{ resource: 'table_expiration', action: 'read' }] }),
+    });
+    expect(role.status, await role.clone().text()).toBeLessThan(300);
+    const reader = `expiration-reader-${crypto.randomUUID().slice(0, 8)}`;
+    await createHumanUser(fixture.server, tenant.key, tenant.adminKey, reader, fixture.humanPassword, [{ role: 'expiration_reader', scope: 'all' }]);
+    const reading = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(reading, fixture.server, reader, fixture.humanPassword, path);
+    await reading.getByRole('button', { name, exact: true }).click();
+    const readOnly = reading.getByRole('complementary', { name: 'Table expiration' });
+    await expect.poll(() => readOnly.innerText()).toContain('In force now');
+    await reading.waitForLoadState('networkidle');
+    expect(await readOnly.getByRole('radio').count()).toBe(0);
+    expect(await reading.getByRole('button', { name: 'Edit default' }).count()).toBe(0);
+
+    const viewer = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(viewer, fixture.server, tenant.username, fixture.humanPassword, path);
+    await expect.poll(() => viewer.locator('main').innerText()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(await viewer.getByRole('table').count()).toBe(0);
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
+
+test('Secrets adds, replaces, renews and revokes a provider key without ever showing its value', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const path = `/t/${tenant.key}/settings/secrets`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const values = [`first-${crypto.randomUUID()}`, `second-${crypto.randomUUID()}`];
+    const echoed: string[] = [];
+    page.on('response', async (response) => {
+      if (!response.url().includes('/v1/')) return;
+      const body = await response.text().catch(() => '');
+      if (values.some((value) => body.includes(value))) echoed.push(response.url());
+    });
+    const sent = apiRequests(page);
+    await signInAsAdmin(page, fixture, tenant, path);
+    const table = page.getByRole('table', { name: 'Secrets' });
+    const group = (name: string) => table.getByRole('rowgroup', { name });
+    for (const name of ['Gateway provider keys', 'Notification connections', 'Company SSO', 'Trusted issuers']) {
+      await expect.poll(() => group(name).innerText()).toContain('None stored');
+    }
+    // Four owners, one read each, and no workspace discovery beside the shell's own session read.
+    await page.waitForLoadState('networkidle');
+    const settings = sent.filter((request) => /credentials|connections|issuers/.test(request));
+    expect(settings.map((request) => request.split(' ')[0]), settings.join('\n')).toEqual(['GET', 'GET', 'GET', 'GET']);
+    expect(sent.filter((request) => request === 'GET /auth/browser/session')).toEqual([]);
+
+    const name = `openai-${crypto.randomUUID().slice(0, 8)}`;
+    await page.getByRole('button', { name: 'Add provider key' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Name', { exact: true }).fill(name);
+    const value = dialog.getByLabel('API key', { exact: true });
+    expect(await value.getAttribute('type')).toBe('password');
+    await value.fill(values[0]);
+    await dialog.getByRole('button', { name: 'Save key' }).click();
+    const row = group('Gateway provider keys').getByRole('row').filter({ hasText: name });
+    await expect.poll(() => row.innerText()).toContain('Active');
+
+    await row.getByRole('button').click();
+    const inspector = page.getByRole('complementary', { name: 'Secret details' });
+    expect(await inspector.innerText()).toContain('Managed by Wyrd');
+    sent.length = 0;
+    await inspector.getByRole('button', { name: 'Replace', exact: true }).click();
+    expect(await dialog.getByLabel('New API key', { exact: true }).inputValue()).toBe('');
+    await dialog.getByLabel('New API key', { exact: true }).fill(values[1]);
+    await dialog.getByRole('button', { name: 'Replace', exact: true }).click();
+    await page.getByText(`${name} replaced. The new value is in use.`).waitFor();
+    await inspector.getByRole('button', { name: 'Renew encryption' }).click();
+    await dialog.getByRole('button', { name: 'Renew encryption' }).click();
+    await page.getByText(`Encryption renewed for ${name}. Its value is unchanged.`).waitFor();
+    await inspector.getByRole('button', { name: 'Revoke', exact: true }).click();
+    expect(await dialog.innerText()).toContain('Revocation is permanent.');
+    await dialog.getByRole('button', { name: 'Revoke key' }).click();
+    await expect.poll(() => row.innerText()).toContain('Revoked');
+    expect(await inspector.getByRole('button', { name: /Replace|Renew|Revoke/ }).count()).toBe(0);
+
+    // Each change rereads only the gateway keys.
+    await page.waitForLoadState('networkidle');
+    expect(sent.filter((request) => request.startsWith('GET')).every((request) => /gateway/.test(request)), sent.join('\n')).toBe(true);
+    const kept = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, location.href, document.documentElement.outerHTML]));
+    for (const secret of values) expect(kept).not.toContain(secret);
+    expect(echoed).toEqual([]);
+    expect(errors).toEqual([]);
+
+    // A viewer is refused by each owner on its own, and no refused owner looks empty.
+    const viewer = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(viewer, fixture.server, tenant.username, fixture.humanPassword, path);
+    const refused = viewer.getByRole('rowgroup', { name: 'Trusted issuers' });
+    await expect.poll(() => refused.innerText()).toContain('Trusted issuers unavailable');
+    expect(await refused.innerText()).not.toContain('None stored');
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
+
+test('Settings security studies hold at 1280, 1440, and 390 in both themes', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[1];
+  const settings = `/t/${tenant.key}/settings`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+    if (out) mkdirSync(out, { recursive: true });
+    await signInAsAdmin(page, fixture, tenant, `${settings}/sign-in`);
+    const capture = async (study: string) => {
+      for (const theme of ['dark', 'light'] as const) {
+        await page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+        for (const [width, height] of [
+          [1440, 900],
+          [1280, 800],
+          [390, 844],
+        ] as const) {
+          await page.setViewportSize({ width, height });
+          expect(await page.evaluate(() => document.documentElement.scrollWidth), `${study} ${theme} ${width}`).toBeLessThanOrEqual(width);
+          expect(await page.locator('h1').isVisible(), `${study} ${theme} ${width} h1`).toBe(true);
+          if (out) await page.screenshot({ path: join(out, `${study}-${theme}-${width}.png`), animations: 'disabled' });
+        }
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+    };
+
+    // The rail keeps Account first; the sidebar reaches each Security page and marks the open one.
+    const sidebar = page.locator('aside[aria-label="Workspace sidebar"]');
+    const rail = page.locator('aside[aria-label="Product rail"]');
+    expect(await rail.getByRole('link', { name: 'Settings', exact: true }).getAttribute('href')).toBe(`${settings}/account`);
+    await page.getByRole('region', { name: 'Sign-in methods' }).waitFor();
+    await capture('sign-in');
+    await page.getByRole('button', { name: 'Set up', exact: true }).click();
+    await page.getByLabel('Redirect URI').waitFor();
+    await capture('sign-in-setup');
+
+    await sidebar.getByRole('link', { name: 'Secrets', exact: true }).click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`${settings}/secrets`);
+    expect(await sidebar.getByRole('link', { name: 'Secrets', exact: true }).getAttribute('aria-current')).toBe('page');
+    await expect.poll(() => page.getByRole('rowgroup', { name: 'Trusted issuers' }).innerText()).toContain('None stored');
+    await capture('secrets');
+
+    await sidebar.getByRole('link', { name: 'Data expiration', exact: true }).click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`${settings}/expiration`);
+    const first = page.getByRole('table', { name: 'Data expiration' }).locator('tbody tr').first();
+    await first.waitFor();
+    await capture('expiration');
+    await first.getByRole('button').click();
+    await page.getByRole('complementary', { name: 'Table expiration' }).waitFor();
+    await capture('expiration-open');
+    expect(errors).toEqual([]);
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
+
 test('Account pages 51 active personal credentials across the 50-row boundary without rediscovery or unrelated counts', async () => {
   const fixture = loadFixture();
   const tenant = fixture.tenants[0];

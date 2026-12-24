@@ -26,18 +26,21 @@ use wyrd_spec::analytics::{
 use wyrd_spec::auth::{
     AbsoluteUrl, AccessCounts, AccessQuery, AccessSummary, BrowserLoginRequest,
     BrowserLoginResponse, BrowserLogoutRequest, BrowserSessionQuery, BrowserSessionView,
-    BrowserSessionsResponse, CallbackQuery, ContactRequest, ContactVerifyRequest,
+    BrowserSessionsResponse, CallbackQuery, ConnectionActivate, ConnectionInput,
+    ConnectionTestRequest, ConnectionTestResponse, ContactRequest, ContactVerifyRequest,
     CreateGroupRequest, CreateRoleBindingRequest, CreateServicePrincipalRequest,
     CreateServicePrincipalResponse, CreateUserCredentialRequest, CredentialListQuery,
     CredentialListResponse, CurrentUserProfile, DiscoveryPage, DiscoveryQuery, DiscoveryRequest,
-    DiscoveryVerifyRequest, GatewayAccess, GroupList, IssuedCredential, IssuerUrl,
-    LoginInitResponse, LoginMethodsQuery, LoginMethodsResponse, PasswordChangeRequest,
+    DiscoveryVerifyRequest, GatewayAccess, GroupList, HumanConnectionView,
+    HumanConnectionsResponse, IssuedCredential, IssuerUrl, LoginInitResponse, LoginMethodsQuery,
+    LoginMethodsResponse, LoginPolicyChange, LoginPolicyView, PasswordChangeRequest,
     PasswordLoginRequest, PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest,
     PermissionCatalog, PrincipalChoicePage, PrincipalChoiceQuery, PrincipalKindTag, PrincipalPage,
-    PrincipalQuery, ProofStatusResponse, PutRoleRequest, RevokePrincipalRequest, RoleBindingList,
-    RoleBindingQuery, RoleList, RoleQuery, SignupBeginRequest, SignupCompleteRequest,
-    SignupCompleteResponse, SignupProofResponse, SignupVerifyRequest, TokenAudience, TokenRequest,
-    TokenResponse,
+    PrincipalQuery, ProofStatusResponse, PutRoleRequest, ReplaceTrustedIssuerSecretRequest,
+    RevokePrincipalRequest, RoleBindingList, RoleBindingQuery, RoleList, RoleQuery,
+    SignupBeginRequest, SignupCompleteRequest, SignupCompleteResponse, SignupProofResponse,
+    SignupVerifyRequest, TokenAudience, TokenRequest, TokenResponse, TrustedIssuerPage,
+    TrustedIssuerQuery,
 };
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::artifact::{ArtifactSpec, FrameworkAdapterRef};
@@ -111,7 +114,8 @@ use wyrd_spec::observe::{
     TraceSpanSummary, TraceSpansPageRequest, TraceSpansPageResponse,
 };
 use wyrd_spec::operator_connection::{
-    CreateOperatorConnectionRequest, OperatorConnectionView, UpdateOperatorConnectionRequest,
+    CreateOperatorConnectionRequest, OperatorConnectionPage, OperatorConnectionQuery,
+    OperatorConnectionView, UpdateOperatorConnectionRequest,
 };
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
@@ -160,7 +164,10 @@ use wyrd_spec::vala::api::{
     SortDirectionWire, SortKeyWire, TableStatus, TimeGranularityWire, TimeUnit,
     ValidatePredicateRequest, ValidatePredicateResponse,
 };
-use wyrd_spec::vala::expiration::ExpirationHorizon;
+use wyrd_spec::vala::expiration::{
+    ExpirationHorizon, PutTableExpirationRequest, TableExpirationList, TableExpirationListQuery,
+    TenantDefaultRetention,
+};
 use wyrd_spec::vala::query_profile::{
     GetQueryProfileRequest, QueryExecutionProfile, QueryProfileHistoryEntry,
 };
@@ -502,12 +509,28 @@ fn contracts() -> Value {
         (PrincipalQuery, Sdk, Input),
         (PrincipalChoicePage, Sdk, Output),
         (PrincipalChoiceQuery, Sdk, Output),
+        // Company sign-in, trusted issuers, and data expiration settings.
+        (HumanConnectionsResponse, Spa, Output),
+        (HumanConnectionView, Spa, Output),
+        (ConnectionInput, Spa, Input),
+        (ConnectionTestRequest, Spa, Input),
+        (ConnectionTestResponse, Spa, Output),
+        (ConnectionActivate, Spa, Input),
+        (LoginPolicyView, Spa, Output),
+        (LoginPolicyChange, Spa, Input),
+        (TrustedIssuerQuery, Spa, Input),
+        (TrustedIssuerPage, Spa, Output),
+        (ReplaceTrustedIssuerSecretRequest, Spa, Input),
+        (TableExpirationListQuery, Spa, Input),
+        (TableExpirationList, Spa, Output),
+        (PutTableExpirationRequest, Spa, Input),
+        (TenantDefaultRetention, Spa, Output),
         // Security and Gateway.
         (SecretRef, SchemaOnly, Output),
         (TlsConfig, SchemaOnly, Output),
         (GatewayAccess, SchemaOnly, Output),
-        (ProviderCredentialWrite, SchemaOnly, Output),
-        (ProviderCredentialView, Sdk, Output),
+        (ProviderCredentialWrite, Spa, Input),
+        (ProviderCredentialView, Both, Output),
         (ProviderDeployment, Sdk, Input),
         (GatewayFallbackPolicy, Sdk, Input),
         (GatewayFallbackOverride, SchemaOnly, Output),
@@ -518,12 +541,12 @@ fn contracts() -> Value {
         (GatewayCallPayloadV1, SchemaOnly, Output),
         (GatewayAttemptSpanFieldsV1, SchemaOnly, Output),
         (GatewayStatusView, Sdk, Output),
-        (GatewayViewQuery, Sdk, Output),
+        (GatewayViewQuery, Both, Output),
         (GatewayOverviewView, Sdk, Output),
         (GatewayDeploymentsView, Sdk, Output),
         (GatewayControlsView, Sdk, Output),
         (GatewayPricingView, Sdk, Output),
-        (ProviderCredentialInventory, Sdk, Output),
+        (ProviderCredentialInventory, Both, Output),
         (GatewayGovernancePatch, Sdk, Output),
         (GatewayPriceVersionWrite, Sdk, Output),
         (GatewayModelPricing, Sdk, Output),
@@ -621,8 +644,10 @@ fn contracts() -> Value {
         (ExecutionReviewAssociationResponse, Spa, Output),
         (ExecutionPublicationTextResponse, Spa, Output),
         (CreateOperatorConnectionRequest, Sdk, Input),
-        (UpdateOperatorConnectionRequest, Sdk, Input),
-        (OperatorConnectionView, Sdk, Output),
+        (UpdateOperatorConnectionRequest, Both, Input),
+        (OperatorConnectionView, Both, Output),
+        (OperatorConnectionQuery, Spa, Input),
+        (OperatorConnectionPage, Spa, Output),
         (GithubConnectResponse, Sdk, Output),
         (GithubConnectionView, Sdk, Output),
         (GithubPullRequestReviewRequest, Sdk, Output),

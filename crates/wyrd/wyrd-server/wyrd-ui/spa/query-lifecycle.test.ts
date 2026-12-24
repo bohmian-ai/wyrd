@@ -863,3 +863,25 @@ test('protected analytical 401 notifies active SessionController while 403 refus
   unsub();
   controller.dispose();
 });
+
+test('a 401 on any change ends the session once, while a refused change does not', async () => {
+  const controller = new SessionController();
+  controller.bindIdentity('board-a', 'user-1');
+  let expirySignals = 0;
+  const unsub = controller.onUnauthenticated(() => {
+    expirySignals += 1;
+  });
+  const change = (status: number, code: string, kind: 'refused' | 'unauthenticated') =>
+    controller.queryClient
+      .getMutationCache()
+      .build(controller.queryClient, { mutationFn: () => Promise.reject(new SpaHttpError(status, { code, title: 'Refused' }, kind)) })
+      .execute(undefined);
+
+  await expect(change(403, 'WYRD_AUTH_403_RECENT_LOGIN_REQUIRED', 'refused')).rejects.toThrow();
+  expect(expirySignals).toBe(0);
+  await expect(change(401, 'WYRD_AUTH_401_UNAUTHENTICATED', 'unauthenticated')).rejects.toThrow();
+  expect(expirySignals).toBe(1);
+
+  unsub();
+  controller.dispose();
+});

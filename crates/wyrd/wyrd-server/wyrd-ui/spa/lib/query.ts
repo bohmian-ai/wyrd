@@ -2,7 +2,7 @@
  * Session-owned TanStack Query configuration owning freshness, inactive
  * retention, retry, and resource-refusal policy.
  */
-import { QueryCache, QueryClient, type Query } from '@tanstack/react-query';
+import { MutationCache, QueryCache, QueryClient, type Query } from '@tanstack/react-query';
 import { isAbortError, isWithdrawn, SpaHttpError } from './problems';
 
 /** Exact freshness (`staleTime`) and inactive retention (`gcTime`) tiers. */
@@ -55,7 +55,7 @@ function suppressRefusedResource(error: unknown, query: Query<unknown, unknown, 
 
 /** Options for [`createSessionQueryClient`]. */
 export interface SessionQueryClientOptions {
-  /** Invoked when a protected query fails with confirmed authentication expiry (`401`). */
+  /** Invoked when a protected query or mutation fails with confirmed authentication expiry (`401`). */
   readonly onUnauthenticated?: () => void;
 }
 
@@ -71,6 +71,11 @@ export function createSessionQueryClient(options: SessionQueryClientOptions = {}
         if (error instanceof SpaHttpError && error.kind === 'unauthenticated') {
           options.onUnauthenticated?.();
         }
+      },
+    }),
+    mutationCache: new MutationCache({
+      onError(error) {
+        if (error instanceof SpaHttpError && error.kind === 'unauthenticated') options.onUnauthenticated?.();
       },
     }),
     defaultOptions: {

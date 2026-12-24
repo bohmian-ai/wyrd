@@ -50,6 +50,8 @@ const SWITCH_SECOND_TENANT: &str = "ui-switch-second";
 /// Switch tenant on the same Keycloak issuer and client as
 /// [`SWITCH_KEYCLOAK_TENANT`], for same-issuer cross-tenant refusal.
 const SWITCH_PEER_TENANT: &str = "ui-switch-peer";
+/// Tenant whose Active Keycloak connection is replaced by the second realm.
+const REPLACEMENT_TENANT: &str = "ui-replacement";
 /// The password of each board/account tenant's local User, `<service>-human`.
 const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
 /// The client-address header trusted ingress supplies.
@@ -67,6 +69,9 @@ const ACCOUNT_CORE_CASES: &[&str] = &[
     "Invitations and direct admin reset codes enforce acceptance, revocation, single use, and no auto-login",
     "Account pages 51 active personal credentials across the 50-row boundary without rediscovery or unrelated counts",
     "Rust deep link, ambiguous cookies, foreign origin mutation, workspace switch, and sign-out enforce embedded host isolation",
+    "Data expiration sets and clears one table rule with one request each and rereads nothing",
+    "Secrets adds, replaces, renews and revokes a provider key without ever showing its value",
+    "Settings security studies hold at 1280, 1440, and 390 in both themes",
 ];
 
 /// Provider-dependent Account cases run under `test:identity:ui`.
@@ -255,6 +260,8 @@ const PRODUCTION_AUTH_CASES: &[&str] = &[
     "OIDC-off credential UI",
     "production multi-provider tenant switch",
     "production SSO account settings",
+    "production provider replacement settings",
+    "production required company SSO settings",
 ];
 
 /// Active onboarding Chromium cases in `tests/onboarding.integration.test.ts`.
@@ -925,11 +932,20 @@ async fn production_ui_journey() {
         DEX_ALICE,
     )
     .await;
-    sso_tenant(
+    let peer_owner_key = sso_tenant(
         &srv,
         &server,
         &host,
         SWITCH_PEER_TENANT,
+        keycloak_connection(),
+        KEYCLOAK_ALICE,
+    )
+    .await;
+    let replacement_owner_key = sso_tenant(
+        &srv,
+        &server,
+        &host,
+        REPLACEMENT_TENANT,
         keycloak_connection(),
         KEYCLOAK_ALICE,
     )
@@ -950,6 +966,9 @@ async fn production_ui_journey() {
             "second": SWITCH_SECOND_TENANT,
             "peer": SWITCH_PEER_TENANT,
         },
+        "peerOwnerKey": peer_owner_key,
+        "replacementTenant": REPLACEMENT_TENANT,
+        "replacementOwnerKey": replacement_owner_key,
         "users": {
             "admin": { "username": "alice", "password": "alice-password" },
             "reader": { "username": "bob", "password": "wyrd-test" },

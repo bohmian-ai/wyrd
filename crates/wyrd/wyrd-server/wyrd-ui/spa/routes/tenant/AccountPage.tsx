@@ -227,6 +227,8 @@ export default function AccountPage({ controller }: { controller: SessionControl
       setCurrentPassword('');
       setNewPassword('');
       setIssuedSecret(null);
+      // The revoked session must not be reread here: that 401 would replace this redirect with an expiry one.
+      controller.markRedirecting();
       controller.resetForIdentityChange({ tenant: tenantKey, event: 'password-changed', broadcast: true });
       window.location.replace(`${base}/login`);
     } catch (cause) {

@@ -25,6 +25,20 @@ This review covered planning only. No CI execution or implementation was assesse
   - **F1 (closed):** Added clean locked `2026.12.15` `mise run gate:checks` startup proof and base reproduction of the two `pg_verify_search.rs` Clippy errors in [TASK-001](tasks/TASK-001-locked-startup.md); lockfile hashes remained unchanged.
   - **CI Rocky PATH repair (PASS, `gpt-6.3-astra` high):** PR #253 run `51507344942` job `159180378161` (`rocky bundle (amd64)`) installed all five mise tools cleanly and then failed before `scripts/build.sh bundle` started (`exec: "sh": executable file not found in $PATH`) because `rockylinux:9` omits `PATH` from `Config.Env`. Seeding system directories into `GITHUB_PATH` at the end of `Install Rocky build packages` in `.github/workflows/lints-test.yml` and `.github/workflows/release.yml` passed independent review (`PASS`, verified against `actions/runner` v2.339.1 prepend ordering); hosted Rocky bundle start confirmation follows on the updated PR run.
 
+## TASK-002 — Show where CI time and runner minutes go
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-002-runtime-and-cost` (base `origin/main` `dc99bf229a6952bd959072d6c7dd22d461656811`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (F1–F5 closed; typed domain records verified; no open local findings)
+- **CI / human approval:** Pending PR publication, Actions summary observation, and merge approval (separate from local PASS)
+- **Verified scope:** Shared typed `.github/scripts/ci_report.py` (`StepRecord`, `JobRecord`, `RunRecord`, `LaneOutcome`) lane runner and timing/cost analyzer wired into `.github/workflows/lints-test.yml` (`ci` + `ci complete` with job-level `actions: read`), `.github/workflows/nightly.yml` (`gate` + `postgres`), `mise.toml`, `TESTING.md`, and 14 unit tests in `.github/scripts/tests/test_ci_report.py` (all passing under `mise run check:ci-selection`, `ruff`, `ty`), plus verified live run breakdowns for `51511789208` (116m25s elapsed, 636.7 occupied runner-minutes), retry `40353367016`, queue-cancelled `40930496165`, and scoped PR `40759184466`.
+- **Closed findings:**
+  - **F1 (closed):** `ci-complete` grants `contents: read` and `actions: read` alone.
+  - **F2 (closed):** Restricted zero occupancy to skipped or queue-cancelled jobs, preserved measured durations with omitted/null metadata, normalized explicit `None` step names, and added exhaustive omitted/null field regression tests.
+  - **F3 (closed):** Required explicit successful `detect changes` for `scoped PR`, preserved `PR (scope unknown)` and partial subtotals on early runs, and narrowed the local wrapper-kill claim.
+  - **F4 (closed):** Rejected malformed/falsy non-list `steps` and boolean IDs/attempts with `ValueError`.
+  - **F5 (closed):** Kept omitted/null job names empty internally so distinct unnamed jobs with identical timestamps are never collapsed while named rerun deduplication stays intact.
+
 ## TASK-003 — Restore ordinary Oracle integration coverage
 
 - **Candidate:** Working tree on `task/ci-recovery/TASK-003-oracle-coverage` (base `origin/main` `dc99bf229a6952bd959072d6c7dd22d461656811`)

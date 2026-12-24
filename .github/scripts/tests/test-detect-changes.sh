@@ -342,7 +342,7 @@ job() {
 # on Linux and macOS, and the full gate also selects them.
 ci_job="$(job lints-test.yml ci)"
 if grep -q 'fromJSON(needs.changes.outputs.ci_jobs)' <<< "$ci_job" \
-  && grep -q "for lane in \$CI_LANES" <<< "$ci_job" \
+  && grep -q 'run: python3 .github/scripts/ci_report.py lanes \$CI_LANES$' <<< "$ci_job" \
   && grep -q 'WYRD_TEST_PACKAGES' <<< "$ci_job"; then
   ok "ci runs each selected job's lanes in parallel"
 else
@@ -354,7 +354,7 @@ for workflow in lints-test.yml:ci nightly.yml:gate; do
   block="$(job "${workflow%%:*}" "${workflow#*:}")"
   if grep -q "runs-on: \${{ matrix.job.runs_on && format('runs-on={0}/runner=8cpu-linux-x64/ram=16/volume=100gb/extras=s3-cache', github.run_id) || 'ubuntu-24.04' }}" <<< "$block" \
     && grep -q 'if: matrix.job.runs_on' <<< "$block" \
-    && grep -q "for lane in \$CI_LANES" <<< "$block"; then
+    && grep -q 'run: python3 .github/scripts/ci_report.py lanes \$CI_LANES$' <<< "$block"; then
     ok "$workflow runs only the planned RunsOn job on RunsOn, lane by lane"
   else
     fail "$workflow must run only the planned RunsOn job on RunsOn, lane by lane"

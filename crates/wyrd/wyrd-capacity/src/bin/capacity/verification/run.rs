@@ -3023,10 +3023,8 @@ mod tests {
                     panic!("{agent} {sequence}: one call: {call}");
                 };
                 assert_eq!(code["function"]["name"], "wyrd_tool");
-                let call: serde_json::Value = serde_json::from_str(
-                    code["function"]["arguments"].as_str().expect("arguments"),
-                )
-                .expect("JSON arguments");
+                let raw = code["function"]["arguments"].as_str().expect("arguments");
+                let call: serde_json::Value = serde_json::from_str(raw).expect("JSON arguments");
                 assert_eq!(call["tool"], "code.run");
                 let source = call["arguments"]["source"].as_str().expect("source");
                 assert!(

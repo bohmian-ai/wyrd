@@ -29,8 +29,8 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use skald_agent::{
-    CompactionMethod, Journal, JournalError, JournalEvent, Role, SessionId, SessionMemory,
-    SessionTurn, WyrdGatewayCall, WyrdGatewayCaller,
+    CompactionMethod, Journal, JournalEvent, Role, SessionId, SessionMemory, SessionTurn,
+    WyrdGatewayCall, WyrdGatewayCaller,
 };
 use skald_prompt::{
     OpenAiChatOptions, OpenAiResponsesOptions, Prompt, openai_chat, openai_responses,
@@ -98,7 +98,10 @@ use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
 use crate::pg_hosted_artifacts::user as caller_with;
+use recording_journal::RecordingJournal;
 use wyrd_testing::server_journeys::{roomy, worker, workspaces};
+
+mod recording_journal;
 
 /// How long a Bifrost read may take to reflect an acknowledged Experiment Run.
 const VISIBLE: Duration = Duration::from_secs(60);
@@ -273,69 +276,6 @@ async fn wait_visible(experiments: &Experiments, run_id: &RunId) -> RunRecord {
             "run {run_id} did not become visible within {VISIBLE:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// In-memory [`Journal`] capturing shared Skald Agent events.
-#[derive(Default)]
-struct RecordingJournal {
-    /// Captured journal events in append order.
-    events: Mutex<Vec<JournalEvent>>,
-}
-
-impl RecordingJournal {
-    /// Return a cloned snapshot of all recorded journal events.
-    ///
-    /// # Panics
-    /// Panics if the mutex is poisoned.
-    fn snapshot(&self) -> Vec<JournalEvent> {
-        self.events.lock().expect("unpoisoned").clone()
-    }
-
-    /// The one recorded result of `call_id`.
-    ///
-    /// # Errors
-    /// Returns the stable code the tool call failed with.
-    ///
-    /// # Panics
-    /// Panics when the call has no single result or its failure has no code.
-    #[track_caller]
-    fn outcome(&self, call_id: &str) -> Result<(), String> {
-        let results = self
-            .snapshot()
-            .into_iter()
-            .filter_map(|event| match event {
-                JournalEvent::ToolResult {
-                    call_id: id,
-                    ok,
-                    output,
-                    ..
-                } if id == call_id => Some((ok, output)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let [(ok, output)] = results.as_slice() else {
-            panic!("{call_id} must have exactly one result: {results:?}");
-        };
-        if *ok {
-            return Ok(());
-        }
-        Err(output["code"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{call_id} failed without a code: {output}"))
-            .to_owned())
-    }
-}
-
-#[async_trait]
-impl Journal for RecordingJournal {
-    /// Append `event` to the in-memory log.
-    ///
-    /// # Errors
-    /// Never fails.
-    async fn append(&self, event: JournalEvent) -> Result<(), JournalError> {
-        self.events.lock().expect("unpoisoned").push(event);
-        Ok(())
     }
 }
 

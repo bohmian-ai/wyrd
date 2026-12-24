@@ -71,6 +71,10 @@ use wyrd_testing::verification::VerificationFixture;
 use crate::pg_hosted_artifacts::{NoRegistry, answer, reviewer, saturable, user};
 use wyrd_testing::server_journeys::{roomy, worker, workspaces};
 
+use object_storage::{exhaust_object_storage, measure_storage};
+
+mod object_storage;
+
 /// One leased execution of a fresh in-process server, written through the
 /// Bifrost execution state its claim holds.
 struct Leased {
@@ -871,44 +875,6 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
         .shutdown()
         .await
         .expect("test server shuts down");
-}
-
-/// Runs the hourly storage reconciliation of the fixture tenant now, so its
-/// budgets are judged against the bytes it stores at this moment.
-///
-/// # Panics
-/// Panics when the reconciliation fails.
-async fn measure_storage(server: &WyrdTestServer) {
-    let now = chrono::Utc::now();
-    let hour =
-        chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
-    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
-        server.state().registry().clone(),
-        server.operator_pool(),
-    )
-    .reconcile_tenant(server.data_tenant_id(), hour, now)
-    .await
-    .expect("the storage reconciler measures the tenant");
-}
-
-/// Sets the fixture tenant's own object-storage budget, with
-/// `on_exhaustion`, to 10 bytes and publishes 10 measured bytes, exhausting
-/// it.
-///
-/// # Panics
-/// Panics when the usage cannot be published.
-async fn exhaust_object_storage(server: &WyrdTestServer, on_exhaustion: &str) {
-    let state = server.state();
-    let rules = json!({ "object_storage": { "bytes": 10, "on_exhaustion": on_exhaustion } });
-    state
-        .tenant_policies
-        .set_usage_for_test(
-            &state.postgres,
-            server.data_tenant_id(),
-            &serde_json::from_value(rules).expect("valid resource rules"),
-            10,
-        )
-        .await;
 }
 
 /// An exhausted object-storage `reject` budget refuses a new `/work` File

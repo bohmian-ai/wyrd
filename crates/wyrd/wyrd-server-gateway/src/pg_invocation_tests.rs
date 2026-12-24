@@ -1,7 +1,7 @@
 //! Postgres-backed proofs for governed gateway invocation, cross-replica
 //! admission, and ledger settlement.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs::Permissions;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::PermissionsExt as _;
@@ -26,7 +26,6 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
 use wiremock::matchers::{body_partial_json, header, method, path};
@@ -69,6 +68,10 @@ use wyrd_server_http::WyrdErrorResponse;
 use wyrd_server_http::middleware::body_limit::BodyCustody;
 use wyrd_server_outbox::capture::object_path;
 use wyrd_server_outbox::recording::RecordingScribe;
+
+use observers::{SeriesRecorder, TraceBuffer};
+
+mod observers;
 
 /// Dispatch recording the CPU lane context each attempt runs in, then
 /// waiting until released, as an attempt waits on its provider.
@@ -5306,128 +5309,6 @@ async fn gateway_capture_policy_change_affects_only_later_admissions() {
         metadata.as_u64().expect("a version") < disabled.as_u64().expect("a version"),
         "the in-flight call keeps the earlier Metadata version"
     );
-}
-
-/// Recorder keeping every registered metric series and each gauge's value.
-#[derive(Default)]
-struct SeriesRecorder {
-    /// Every registered series rendered as `name{label=value,...}`.
-    series: Mutex<BTreeSet<String>>,
-    /// Gauge values by rendered series.
-    gauges: Mutex<HashMap<String, Arc<metrics::atomics::AtomicU64>>>,
-}
-
-impl SeriesRecorder {
-    /// Records `key` and returns its rendered series.
-    fn register(&self, key: &metrics::Key) -> String {
-        let mut labels = key
-            .labels()
-            .map(|label| format!("{}={}", label.key(), label.value()))
-            .collect::<Vec<_>>();
-        labels.sort();
-        let rendered = format!("{}{{{}}}", key.name(), labels.join(","));
-        self.series.lock().expect("series").insert(rendered.clone());
-        rendered
-    }
-
-    /// Current value of the gauge `series`, or zero when never registered.
-    fn gauge(&self, series: &str) -> f64 {
-        self.gauges
-            .lock()
-            .expect("gauges")
-            .get(series)
-            .map_or(0.0, |value| {
-                f64::from_bits(value.load(std::sync::atomic::Ordering::Relaxed))
-            })
-    }
-}
-
-impl metrics::Recorder for SeriesRecorder {
-    /// Ignores descriptions.
-    fn describe_counter(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-    /// Ignores descriptions.
-    fn describe_gauge(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-    /// Ignores descriptions.
-    fn describe_histogram(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-    /// Records the series of a counter.
-    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
-        self.register(key);
-        metrics::Counter::noop()
-    }
-    /// Records the series of a gauge and tracks its value.
-    fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
-        let series = self.register(key);
-        metrics::Gauge::from_arc(Arc::clone(
-            self.gauges
-                .lock()
-                .expect("gauges")
-                .entry(series)
-                .or_default(),
-        ))
-    }
-    /// Records the series of a histogram.
-    fn register_histogram(
-        &self,
-        key: &metrics::Key,
-        _: &metrics::Metadata<'_>,
-    ) -> metrics::Histogram {
-        self.register(key);
-        metrics::Histogram::noop()
-    }
-}
-
-/// Shared buffer receiving formatted trace output.
-#[derive(Clone, Default)]
-struct TraceBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl TraceBuffer {
-    /// Everything written so far.
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().expect("trace buffer")).into_owned()
-    }
-}
-
-impl std::io::Write for TraceBuffer {
-    /// Appends formatted trace output.
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("trace buffer")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    /// Nothing is buffered outside the shared vector.
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for TraceBuffer {
-    type Writer = Self;
-
-    /// Hands out a handle to the shared buffer.
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
 }
 
 /// Integrated security and observability proof over a real provider adapter

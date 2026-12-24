@@ -73,6 +73,10 @@ use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::{ExecutionRow, VerificationFixture};
 
+use sent_batches::{sent_result_id, sent_values};
+
+mod sent_batches;
+
 /// Upper bound on every wait for the runtime to make progress.
 ///
 /// A due binding's occurrence is claimed only 30 seconds after its window
@@ -2233,39 +2237,6 @@ async fn expired_lease_is_reclaimed_and_the_stale_holder_is_fenced() {
         "the stale holder changes nothing"
     );
     fresh.stop().await;
-}
-
-/// The `result_id` every row of one submitted result batch carries.
-///
-/// # Panics
-/// Panics when [`sent_values`] does, or the batch's rows name more than one
-/// result.
-fn sent_result_id(sent: &SentBatch) -> String {
-    let mut ids = sent_values(sent, "result_id");
-    assert_eq!(ids.len(), 1, "one batch names one result: {ids:?}");
-    ids.pop_first().expect("one result identity")
-}
-
-/// The distinct rendered values of `column` across one submitted batch.
-///
-/// # Panics
-/// Panics when the batch is not an Arrow IPC stream with `column`.
-fn sent_values(sent: &SentBatch, column: &str) -> std::collections::BTreeSet<String> {
-    let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(&sent.bytes), None)
-        .expect("a sent batch is an Arrow IPC stream");
-    let mut values = std::collections::BTreeSet::new();
-    for batch in reader {
-        let batch = batch.expect("the stream decodes");
-        let array = batch
-            .column_by_name(column)
-            .unwrap_or_else(|| panic!("a {column} column"));
-        for row in 0..batch.num_rows() {
-            values.insert(
-                arrow::util::display::array_value_to_string(array, row).expect("the value renders"),
-            );
-        }
-    }
-    values
 }
 
 /// An attempt whose result was staged but whose settlement never commits

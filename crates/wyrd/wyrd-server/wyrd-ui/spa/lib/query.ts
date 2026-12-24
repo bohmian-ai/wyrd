@@ -3,7 +3,7 @@
  * retention, retry, and resource-refusal policy.
  */
 import { QueryCache, QueryClient, type Query } from '@tanstack/react-query';
-import { isAbortError, SpaHttpError } from './problems';
+import { isAbortError, isWithdrawn, SpaHttpError } from './problems';
 
 /** Exact freshness (`staleTime`) and inactive retention (`gcTime`) tiers. */
 export const CACHE_TIERS = {
@@ -40,7 +40,8 @@ export function retryDelay(attemptIndex: number): number {
 }
 
 /**
- * Drop what a now-refused resource previously disclosed, for that exact key only.
+ * Drop what a now-withdrawn resource (`401`, `403` or `404`) previously disclosed,
+ * for that exact key only, so a later failure of another kind cannot show it again.
  *
  * The entry stays in its error state instead of being removed: an observed query
  * that disappears is rebuilt and refetched by its observer, which would be
@@ -48,8 +49,7 @@ export function retryDelay(attemptIndex: number): number {
  * session itself are untouched.
  */
 function suppressRefusedResource(error: unknown, query: Query<unknown, unknown, unknown>): void {
-  if (!(error instanceof SpaHttpError) || error.kind !== 'refused') return;
-  if (query.state.data === undefined) return;
+  if (!isWithdrawn(error) || query.state.data === undefined) return;
   query.setState({ data: undefined, dataUpdatedAt: 0, status: 'error', error });
 }
 

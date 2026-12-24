@@ -1068,10 +1068,411 @@ def seed_rum(base_url: str, api_key: str, run_salt: str, sample_trace_ids: list[
     return total_events
 
 
+def seed_saved_analytics(base_url: str, api_key: str) -> tuple[int, int, int]:
+    """Idempotently seed realistic saved queries, charts, and dashboards for dev review."""
+    try:
+        token = exchange_access_token(base_url, api_key)
+    except Exception as exc:
+        print(f"Skipping saved analytics seed (token exchange failed): {exc}", file=sys.stderr)
+        return (0, 0, 0)
+
+    auth_headers = {
+        "Content-Type": "application/json",
+        "X-Wyrd-Access-Token": f"Bearer {token}",
+    }
+
+    existing_titles: set[tuple[str, str]] = set()
+    listed_kinds: set[str] = set()
+    for kind in ("query", "chart", "dashboard"):
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        ok = True
+        while True:
+            params = f"kind={kind}&include_archived=true"
+            if cursor:
+                params += f"&after={urllib.parse.quote(cursor, safe='')}"
+            req = urllib.request.Request(
+                f"{base_url.rstrip('/')}/v1/tenants/dev/analytics/assets?{params}",
+                method="GET",
+                headers=auth_headers,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    for item in data.get("assets", []):
+                        existing_titles.add((kind, str(item.get("title", ""))))
+                    next_cursor = data.get("next_cursor")
+                    if not next_cursor or next_cursor in seen_cursors:
+                        break
+                    seen_cursors.add(str(next_cursor))
+                    cursor = str(next_cursor)
+            except Exception as exc:
+                print(f"Warning: could not list existing {kind} assets; skipping {kind} seeding: {exc}", file=sys.stderr)
+                ok = False
+                break
+        if ok:
+            listed_kinds.add(kind)
+
+    def create_asset(payload: dict[str, Any]) -> str | None:
+        kind = str(payload["definition"]["kind"])
+        title = str(payload["title"])
+        if kind not in listed_kinds or (kind, title) in existing_titles:
+            return None
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/v1/tenants/dev/analytics/assets",
+            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            method="POST",
+            headers=auth_headers,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                created = json.loads(resp.read().decode("utf-8"))
+                existing_titles.add((kind, title))
+                return str(created.get("summary", {}).get("id") or created.get("id") or title)
+        except urllib.error.HTTPError as err:
+            print(
+                f"Failed to seed {kind} '{title}' ({err.code}): {err.read().decode('utf-8', 'replace')}",
+                file=sys.stderr,
+            )
+            return None
+
+    queries: list[dict[str, Any]] = [
+        {
+            "title": "Span latency by operation",
+            "description": "P50, P95, P99 and max duration across service operations.",
+            "association": {"service_family": {"name": "support-desk"}},
+            "definition": {
+                "kind": "query",
+                "spec": {
+                    "sql": (
+                        "SELECT service_name, name AS operation, count(*) AS spans,\n"
+                        "  count(*) FILTER (WHERE status_code = 2) AS errors,\n"
+                        "  round(approx_percentile_cont(duration_nano, 0.50) / 1e6, 1) AS p50_ms,\n"
+                        "  round(approx_percentile_cont(duration_nano, 0.95) / 1e6, 1) AS p95_ms,\n"
+                        "  round(max(duration_nano) / 1e6, 1) AS max_ms\n"
+                        "FROM bifrost.traces.spans\n"
+                        "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                        "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                        "GROUP BY service_name, name\n"
+                        "ORDER BY p95_ms DESC\n"
+                        "LIMIT 50"
+                    ),
+                    "parameters": [
+                        {"binding": "range_start"},
+                        {"binding": "range_end"},
+                    ],
+                },
+            },
+        },
+        {
+            "title": "Support desk model token usage",
+            "description": "Recent LLM spans with input and output token counts.",
+            "association": {"service_family": {"name": "support-desk"}},
+            "definition": {
+                "kind": "query",
+                "spec": {
+                    "sql": (
+                        "SELECT service_name, gen_ai_request_model,\n"
+                        "  gen_ai_usage_input_tokens, gen_ai_usage_output_tokens,\n"
+                        "  round(duration_nano / 1e6, 1) AS duration_ms,\n"
+                        "  start_time_unix_nano\n"
+                        "FROM bifrost.traces.spans\n"
+                        "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                        "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                        "  AND gen_ai_request_model IS NOT NULL\n"
+                        "ORDER BY start_time_unix_nano DESC\n"
+                        "LIMIT 100"
+                    ),
+                    "parameters": [
+                        {"binding": "range_start"},
+                        {"binding": "range_end"},
+                    ],
+                },
+            },
+        },
+        {
+            "title": "Policy desk verification failures",
+            "description": "Warning and error log records emitted across services.",
+            "association": {"service_family": {"name": "policy-desk"}},
+            "definition": {
+                "kind": "query",
+                "spec": {
+                    "sql": (
+                        "SELECT time_unix_nano, service_name, severity_text, body_text\n"
+                        "FROM bifrost.logs.records\n"
+                        "WHERE time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                        "  AND time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                        "  AND severity_number >= 13\n"
+                        "ORDER BY time_unix_nano DESC\n"
+                        "LIMIT 100"
+                    ),
+                    "parameters": [
+                        {"binding": "range_start"},
+                        {"binding": "range_end"},
+                    ],
+                },
+            },
+        },
+        {
+            "title": "Slowest browser API requests",
+            "description": "Top storefront browser API calls ranked by p75 duration.",
+            "association": {"service_family": {"name": "support-desk"}},
+            "definition": {
+                "kind": "query",
+                "spec": {
+                    "sql": (
+                        "SELECT name AS endpoint, method, count(*) AS requests,\n"
+                        "  round(approx_percentile_cont(duration_ms, 0.75), 1) AS p75_ms\n"
+                        "FROM bifrost.rum.events\n"
+                        "WHERE kind = 'resource' AND duration_ms IS NOT NULL\n"
+                        "  AND wyrd_ingested_at >= CAST($1 AS TIMESTAMP)\n"
+                        "  AND wyrd_ingested_at < CAST($2 AS TIMESTAMP)\n"
+                        "GROUP BY name, method\n"
+                        "ORDER BY p75_ms DESC\n"
+                        "LIMIT 25"
+                    ),
+                    "parameters": [
+                        {"binding": "range_start"},
+                        {"binding": "range_end"},
+                    ],
+                },
+            },
+        },
+        {
+            "title": "Service error breakdown",
+            "description": "Total spans and error counts grouped by service.",
+            "definition": {
+                "kind": "query",
+                "spec": {
+                    "sql": (
+                        "SELECT service_name, count(*) AS spans,\n"
+                        "  count(*) FILTER (WHERE status_code = 2) AS errors\n"
+                        "FROM bifrost.traces.spans\n"
+                        "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                        "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                        "GROUP BY service_name\n"
+                        "ORDER BY errors DESC, spans DESC"
+                    ),
+                    "parameters": [
+                        {"binding": "range_start"},
+                        {"binding": "range_end"},
+                    ],
+                },
+            },
+        },
+    ]
+
+    charts: list[dict[str, Any]] = [
+        {
+            "title": "Span volume over time",
+            "description": "Five-minute trace throughput across services.",
+            "association": {"service_family": {"name": "support-desk"}},
+            "definition": {
+                "kind": "chart",
+                "spec": {
+                    "query": {
+                        "inline": {
+                            "sql": (
+                                "SELECT date_bin(INTERVAL '5 minutes', start_time_unix_nano, TIMESTAMP '1970-01-01 00:00:00Z') AS bucket,\n"
+                                "  service_name, count(*) AS spans\n"
+                                "FROM bifrost.traces.spans\n"
+                                "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                "GROUP BY bucket, service_name\n"
+                                "ORDER BY bucket ASC"
+                            ),
+                            "parameters": [
+                                {"binding": "range_start"},
+                                {"binding": "range_end"},
+                            ],
+                        }
+                    },
+                    "unit": "spans",
+                    "visualization": {
+                        "type": "timeseries",
+                        "x": "bucket",
+                        "y": ["spans"],
+                        "series": "service_name",
+                    },
+                },
+            },
+        },
+        {
+            "title": "P95 latency by service",
+            "description": "95th percentile span latency per service.",
+            "association": {"service_family": {"name": "support-desk"}},
+            "definition": {
+                "kind": "chart",
+                "spec": {
+                    "query": {
+                        "inline": {
+                            "sql": (
+                                "SELECT service_name,\n"
+                                "  round(approx_percentile_cont(duration_nano, 0.95) / 1e6, 1) AS p95_ms\n"
+                                "FROM bifrost.traces.spans\n"
+                                "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                "GROUP BY service_name\n"
+                                "ORDER BY p95_ms DESC"
+                            ),
+                            "parameters": [
+                                {"binding": "range_start"},
+                                {"binding": "range_end"},
+                            ],
+                        }
+                    },
+                    "unit": "ms",
+                    "visualization": {
+                        "type": "bar",
+                        "x": "service_name",
+                        "y": ["p95_ms"],
+                    },
+                },
+            },
+        },
+        {
+            "title": "Log volume by severity",
+            "description": "Stacked log counts across severity levels.",
+            "association": {"service_family": {"name": "policy-desk"}},
+            "definition": {
+                "kind": "chart",
+                "spec": {
+                    "query": {
+                        "inline": {
+                            "sql": (
+                                "SELECT date_bin(INTERVAL '10 minutes', time_unix_nano, TIMESTAMP '1970-01-01 00:00:00Z') AS bucket,\n"
+                                "  severity_text, count(*) AS logs\n"
+                                "FROM bifrost.logs.records\n"
+                                "WHERE time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                "  AND time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                "GROUP BY bucket, severity_text\n"
+                                "ORDER BY bucket ASC"
+                            ),
+                            "parameters": [
+                                {"binding": "range_start"},
+                                {"binding": "range_end"},
+                            ],
+                        }
+                    },
+                    "unit": "logs",
+                    "visualization": {
+                        "type": "timeseries",
+                        "x": "bucket",
+                        "y": ["logs"],
+                        "series": "severity_text",
+                        "mark": "bar",
+                    },
+                },
+            },
+        },
+        {
+            "title": "Storefront API latency (p75)",
+            "description": "P75 resource duration across storefront browser API endpoints.",
+            "association": {"service_family": {"name": "support-desk"}},
+            "definition": {
+                "kind": "chart",
+                "spec": {
+                    "query": {
+                        "inline": {
+                            "sql": (
+                                "SELECT name AS endpoint,\n"
+                                "  round(approx_percentile_cont(duration_ms, 0.75), 1) AS p75_ms\n"
+                                "FROM bifrost.rum.events\n"
+                                "WHERE kind = 'resource' AND duration_ms IS NOT NULL\n"
+                                "  AND wyrd_ingested_at >= CAST($1 AS TIMESTAMP)\n"
+                                "  AND wyrd_ingested_at < CAST($2 AS TIMESTAMP)\n"
+                                "GROUP BY name\n"
+                                "ORDER BY p75_ms DESC"
+                            ),
+                            "parameters": [
+                                {"binding": "range_start"},
+                                {"binding": "range_end"},
+                            ],
+                        }
+                    },
+                    "unit": "ms",
+                    "visualization": {
+                        "type": "bar",
+                        "x": "endpoint",
+                        "y": ["p75_ms"],
+                    },
+                },
+            },
+        },
+        {
+            "title": "Total spans in window",
+            "description": "Single-stat span count across the selected window.",
+            "definition": {
+                "kind": "chart",
+                "spec": {
+                    "query": {
+                        "inline": {
+                            "sql": (
+                                "SELECT count(*) AS total_spans\n"
+                                "FROM bifrost.traces.spans\n"
+                                "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)"
+                            ),
+                            "parameters": [
+                                {"binding": "range_start"},
+                                {"binding": "range_end"},
+                            ],
+                        }
+                    },
+                    "unit": "spans",
+                    "visualization": {
+                        "type": "stat",
+                        "y": "total_spans",
+                    },
+                },
+            },
+        },
+        {
+            "title": "Policy desk span latency",
+            "description": "Median and P95 latency over time across services.",
+            "association": {"service_family": {"name": "policy-desk"}},
+            "definition": {
+                "kind": "chart",
+                "spec": {
+                    "query": {
+                        "inline": {
+                            "sql": (
+                                "SELECT date_bin(INTERVAL '5 minutes', start_time_unix_nano, TIMESTAMP '1970-01-01 00:00:00Z') AS bucket,\n"
+                                "  round(approx_percentile_cont(duration_nano, 0.50) / 1e6, 1) AS p50_ms,\n"
+                                "  round(approx_percentile_cont(duration_nano, 0.95) / 1e6, 1) AS p95_ms\n"
+                                "FROM bifrost.traces.spans\n"
+                                "WHERE start_time_unix_nano >= CAST($1 AS TIMESTAMP)\n"
+                                "  AND start_time_unix_nano < CAST($2 AS TIMESTAMP)\n"
+                                "GROUP BY bucket\n"
+                                "ORDER BY bucket ASC"
+                            ),
+                            "parameters": [
+                                {"binding": "range_start"},
+                                {"binding": "range_end"},
+                            ],
+                        }
+                    },
+                    "unit": "ms",
+                    "visualization": {
+                        "type": "timeseries",
+                        "x": "bucket",
+                        "y": ["p50_ms", "p95_ms"],
+                    },
+                },
+            },
+        },
+    ]
+
+    q_created = sum(1 for item in queries if create_asset(item))
+    c_created = sum(1 for item in charts if create_asset(item))
+    return (q_created, c_created, 0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Seed multi-hour OTLP traces, logs, metrics, and RUM into dev:full.")
     parser.add_argument("--hours", type=float, default=6.0, help="Lookback window in hours (default: 6)")
     parser.add_argument("--buckets", type=int, default=36, help="Number of time buckets across the window (default: 36)")
+    parser.add_argument("--only-analytics", action="store_true", help="Only seed saved queries and charts")
     parser.add_argument(
         "--server",
         default=os.environ.get("WYRD_PUBLIC_URL", "http://127.0.0.1:8080"),
@@ -1080,6 +1481,10 @@ def main() -> int:
     args = parser.parse_args()
 
     api_key = load_api_key()
+    if args.only_analytics:
+        q_c, c_c, d_c = seed_saved_analytics(args.server, api_key)
+        print(f"Seeded saved analytics into {args.server}: {q_c} queries, {c_c} charts, {d_c} dashboards.")
+        return 0
     now_ns = int(time.time() * 1_000_000_000)
     window_ns = int(args.hours * 3600 * 1_000_000_000)
     step_ns = window_ns // args.buckets
@@ -1109,9 +1514,11 @@ def main() -> int:
         total_metrics += m
 
     total_rum = seed_rum(args.server, api_key, run_salt, sample_trace_ids)
+    q_c, c_c, d_c = seed_saved_analytics(args.server, api_key)
     print(
         f"Seeded {args.buckets} buckets over {args.hours:g}h into {args.server}: "
-        f"{total_spans} spans, {total_logs} logs, {total_metrics} metric points, {total_rum} RUM events."
+        f"{total_spans} spans, {total_logs} logs, {total_metrics} metric points, {total_rum} RUM events, "
+        f"{q_c} saved queries, {c_c} saved charts, {d_c} dashboards."
     )
     return 0
 

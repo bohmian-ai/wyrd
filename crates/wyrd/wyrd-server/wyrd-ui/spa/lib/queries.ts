@@ -39,6 +39,7 @@ import type {
   HomeServicesResponse,
   InvocationPage,
   IssuedCredential,
+  ListAnalyticsAssetsQuery,
   LoginMethodsResponse,
   ObserveAttributeKeysRequest,
   ObserveAttributeKeysResponse,
@@ -320,6 +321,9 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'analytics', 'assets'] as const,
   analyticsAssets: (tenantKey: string, viewerId: string, kind: AnalyticsAssetKind | 'all', cursor: string | null) =>
     ['tenant', tenantKey, viewerId, 'analytics', 'assets', kind, cursor ?? ''] as const,
+  /** Every cached revision of one asset, its latest included. */
+  analyticsAssetPrefix: (tenantKey: string, viewerId: string, id: string) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'asset', id] as const,
   analyticsAsset: (tenantKey: string, viewerId: string, id: string, revision: number | null = null) =>
     ['tenant', tenantKey, viewerId, 'analytics', 'asset', id, revision ?? 'latest'] as const,
   analyticsRun: (tenantKey: string, viewerId: string, runId: number, req: ExecuteAnalyticsRequest) =>
@@ -328,10 +332,13 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'analytics', 'dashboard-exec', canonicalizeRunIdentity(runIdentity)] as const,
   dashboardDefinitionExecution: (tenantKey: string, viewerId: string, req: ExecuteDashboardDefinitionRequest) =>
     ['tenant', tenantKey, viewerId, 'analytics', 'dashboard-def-exec', req] as const,
-  bifrostTables: (tenantKey: string, viewerId: string) =>
-    ['tenant', tenantKey, viewerId, 'bifrost', 'tables'] as const,
-  bifrostTableDescription: (tenantKey: string, viewerId: string, tableName: string) =>
-    ['tenant', tenantKey, viewerId, 'bifrost', 'table', tableName] as const,
+  /** Under the assets prefix, so publishing a saved asset refreshes the library too. */
+  analyticsLibrary: (tenantKey: string, viewerId: string, query: ListAnalyticsAssetsQuery) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'assets', 'library', query] as const,
+  bifrostTables: (tenantKey: string, viewerId: string, prefix: string) =>
+    ['tenant', tenantKey, viewerId, 'bifrost', 'tables', prefix] as const,
+  bifrostTableDescription: (tenantKey: string, viewerId: string, namespace: string, name: string) =>
+    ['tenant', tenantKey, viewerId, 'bifrost', 'table', namespace, name] as const,
   shortLink: (tenantKey: string, viewerId: string, linkId: string) =>
     ['tenant', tenantKey, viewerId, 'short-link', linkId] as const,
 };
@@ -1094,7 +1101,20 @@ export function analyticsAssetsQueryOptions(
 ) {
   return queryOptions({
     queryKey: queryKeys.analyticsAssets(tenantKey, viewerId, kind ?? 'all', cursor ?? null),
-    queryFn: ({ signal }): Promise<AnalyticsAssetList> => listAnalyticsAssets(tenantKey, kind, cursor, signal),
+    queryFn: ({ signal }): Promise<AnalyticsAssetList> =>
+      listAnalyticsAssets(tenantKey, { kind, after: cursor }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** The saved library, most recently saved first, one server page at a time. */
+export function analyticsLibraryQueryOptions(tenantKey: string, viewerId: string, query: ListAnalyticsAssetsQuery) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.analyticsLibrary(tenantKey, viewerId, query),
+    queryFn: ({ pageParam, signal }): Promise<AnalyticsAssetList> =>
+      listAnalyticsAssets(tenantKey, { ...query, after: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
     ...CACHE_TIERS.settings,
   });
 }
@@ -1144,6 +1164,22 @@ export function publishSavedAsset(
   if (!existing || updated.revision >= existing.revision) client.setQueryData(latestKey, updated);
   void client.invalidateQueries({ queryKey: queryKeys.analyticsAssetsPrefix(tenantKey, viewerId) });
   void client.invalidateQueries({ queryKey: queryKeys.homeSelection(tenantKey, viewerId) });
+}
+
+/**
+ * Drop every cached revision of an asset the server withdrew, so showing any of
+ * them again takes a new authorized read.
+ *
+ * An observed entry is reset only while it holds data. One already refused holds
+ * none, and resetting it would repeat the refused read without end.
+ */
+export function evictAnalyticsAsset(client: QueryClient, tenantKey: string, viewerId: string, id: string): void {
+  const cached = client.getQueryCache().findAll({ queryKey: queryKeys.analyticsAssetPrefix(tenantKey, viewerId, id) });
+  for (const query of cached) {
+    const entry = { queryKey: query.queryKey, exact: true };
+    if (query.getObserversCount() === 0) client.removeQueries(entry);
+    else if (query.state.data !== undefined) void client.resetQueries(entry);
+  }
 }
 
 /** One explicit Workbench run. Each run is its own entry, so starting another or leaving aborts it. */
@@ -1206,10 +1242,21 @@ export function dashboardDefinitionExecutionQueryOptions(
   });
 }
 
-export function bifrostTablesQueryOptions(tenantKey: string, viewerId: string) {
-  return queryOptions({
-    queryKey: queryKeys.bifrostTables(tenantKey, viewerId),
-    queryFn: ({ signal }): Promise<BifrostTableEntry[]> => listBifrostTables(tenantKey, signal),
+/** Tables on one page of the listing. */
+const TABLE_PAGE_LIMIT = 100;
+
+/** Authorized tables whose fully-qualified name starts with `prefix`, in name order. */
+export function bifrostTablesQueryOptions(tenantKey: string, viewerId: string, prefix = '') {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.bifrostTables(tenantKey, viewerId, prefix),
+    queryFn: ({ pageParam, signal }): Promise<BifrostTableEntry[]> =>
+      listBifrostTables(tenantKey, prefix, pageParam, TABLE_PAGE_LIMIT, signal),
+    initialPageParam: '',
+    // The listing has no cursor: a full page may have more tables after its last name.
+    getNextPageParam: (page) => {
+      const last = page.at(-1);
+      return last && page.length === TABLE_PAGE_LIMIT ? `${last.namespace}.${last.name}` : undefined;
+    },
     ...CACHE_TIERS.settings,
   });
 }
@@ -1217,12 +1264,13 @@ export function bifrostTablesQueryOptions(tenantKey: string, viewerId: string) {
 export function bifrostTableDescriptionQueryOptions(
   tenantKey: string,
   viewerId: string,
-  tableName: string,
+  namespace: string,
+  name: string,
 ) {
   return queryOptions({
-    queryKey: queryKeys.bifrostTableDescription(tenantKey, viewerId, tableName),
+    queryKey: queryKeys.bifrostTableDescription(tenantKey, viewerId, namespace, name),
     queryFn: ({ signal }): Promise<BifrostTableDescription> =>
-      describeBifrostTable(tenantKey, tableName, signal),
+      describeBifrostTable(tenantKey, namespace, name, signal),
     ...CACHE_TIERS.settings,
   });
 }

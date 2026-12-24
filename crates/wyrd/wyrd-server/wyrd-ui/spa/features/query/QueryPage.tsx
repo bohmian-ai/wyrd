@@ -1,85 +1,77 @@
 /**
- * SQL and saved chart workbench (`/t/$tenantKey/query`).
+ * Bifrost (`/t/$tenantKey/query`): the SQL Workbench, its tables, and what was saved from it.
  *
- * One resolved target decides everything shown: a draft, or one saved query
- * or chart. Nothing runs until the user asks, a refused target shows only its
- * refusal, and a save conflict keeps the edited definition.
+ * In the Workbench one resolved target decides everything shown: a draft, or
+ * one saved query or chart. Nothing runs until the user asks, a refused target
+ * shows only its refusal, and a save conflict keeps the edited definition.
  */
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { BarChart3, CopyPlus, FilePlus2, Play, Save, Undo2 } from 'lucide-react';
-import { OutcomeView, extractPlotTable } from '@spa/components/Charts';
-import { InvestigationBar, VariableControl } from '@spa/components/InvestigationBar';
+import { CopyPlus, FilePlus2, Maximize2, Minimize2, Play, Save, Undo2 } from 'lucide-react';
+import { extractPlotTable } from '@spa/components/Charts';
+import { DockSplitter } from '@spa/components/DockSplitter';
+import { InvestigationBar, InvestigationLinks, VariableControl } from '@spa/components/InvestigationBar';
 import { SqlEditor } from '@spa/components/SqlEditor';
 import {
   Badge,
   Button,
+  CONTROL,
+  CopyButton,
   Input,
   Modal,
-  Notice,
-  PageHeader,
   ProblemNotice,
-  Section,
   SelectMenu,
-  Textarea,
   cn,
 } from '@spa/components/ui/core';
 import type {
   AnalyticsAsset,
-  AnalyticsAssetSummary,
-  AnalyticsDefinition,
-  AssetRevisionRef,
+  ChartDefinition,
   ExecuteAnalyticsRequest,
   ParameterBinding,
   QueryDefinition,
   QueryParam,
   QueryShortLinkState,
-  ScalarType,
   ShortLinkTarget,
-  Visualization,
 } from '@spa/generated/contracts';
+import { IconButton } from '@spa/features/observe/shared';
+import { fmtNumber } from '@spa/lib/format';
 import { postCreateAnalyticsAsset, putUpdateAnalyticsAsset } from '@spa/lib/http';
-import { SpaHttpError, localFailureDisplay, shownProblem, type ShownProblem } from '@spa/lib/problems';
+import { parseQueryParams } from '@spa/lib/investigation';
+import { SpaHttpError, isWithdrawn, localFailureDisplay, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import {
   analyticsAssetQueryOptions,
-  analyticsAssetsQueryOptions,
   analyticsRunQueryOptions,
-  bifrostTableDescriptionQueryOptions,
-  bifrostTablesQueryOptions,
+  evictAnalyticsAsset,
   publishSavedAsset,
   queryKeys,
 } from '@spa/lib/queries';
+import { presetRange, readTimeZoneMode, validateUtcRange, writeTimeZoneMode, type UtcRange } from '@spa/lib/time';
+import { SidebarExtra, TopBarActions, useForgetRecent, useRecordRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
 import {
-  presetRange,
-  readTimeZoneMode,
-  validateUtcRange,
-  writeTimeZoneMode,
-  type UtcRange,
-} from '@spa/lib/time';
-import { useRecordRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+  DEFAULT_SQL,
+  draftDefinition,
+  insertColumn,
+  ownQuery,
+  savedReference,
+  suggestVisualization,
+  tablesIn,
+  targetKey,
+  targetSearch,
+  withQuery,
+  type ChartSketch,
+  type QueryRouteSearch,
+  type WorkbenchDefinition,
+  type WorkbenchTarget,
+} from './definition';
+import { ResultsPane } from './ResultsPane';
+import { SavedLibraryView } from './SavedLibraryView';
+import { useQuerySession, type Draft, type OpenedDefinition, type WorkbenchRun } from './session';
+import { KindIcon, queryLocation } from './shared';
+import { TablesView } from './TablesView';
+import { WorkbenchSidebar } from './WorkbenchSidebar';
 
-export interface QueryRouteSearch {
-  readonly sql?: string;
-  readonly params?: string | readonly unknown[];
-  readonly asset?: string;
-  readonly revision?: string | number;
-  readonly from?: string;
-  readonly to?: string;
-}
-
-const DEFAULT_SQL = 'SELECT 1 AS ok';
 const DEFAULT_RANGE_MS = 60 * 60_000;
-/** Refusals that withdraw an asset already on screen; any other failed refresh keeps it. */
-const WITHDRAWN = [401, 403, 404];
-
-type WorkbenchDefinition = Exclude<AnalyticsDefinition, { kind: 'dashboard' }>;
-type VariableValues = Readonly<Record<string, QueryParam>>;
-
-/** What the page was asked to open. */
-type WorkbenchTarget =
-  | { readonly source: 'draft'; readonly sql: string; readonly params: readonly QueryParam[] }
-  | { readonly source: 'saved'; readonly id: string; readonly revision: number | null };
 
 /** What the page may show. The states are exclusive: only `draft` and `ready` carry a definition. */
 type WorkbenchState =
@@ -94,59 +86,6 @@ type WorkbenchState =
       readonly referenced: QueryDefinition | null;
     };
 
-function isQueryParam(value: unknown): value is QueryParam {
-  return value === null || ['string', 'number', 'boolean'].includes(typeof value);
-}
-
-/** Positional parameters carried by a link, or null when they are not a list of scalars. */
-function parseParams(raw: QueryRouteSearch['params']): readonly QueryParam[] | null {
-  if (raw === undefined || raw === '') return [];
-  let parsed: unknown = raw;
-  if (typeof raw === 'string') {
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return null;
-    }
-  }
-  return Array.isArray(parsed) && parsed.every(isQueryParam) ? parsed : null;
-}
-
-function scalarType(param: QueryParam): ScalarType {
-  if (typeof param === 'boolean') return 'boolean';
-  if (typeof param === 'number') return Number.isInteger(param) ? 'integer' : 'float';
-  return 'string';
-}
-
-/** A new query over `sql`, with one variable per positional value it arrived with. */
-function draftDefinition(sql: string, params: readonly QueryParam[]): WorkbenchDefinition {
-  const parameters = params.map(
-    (param, index): ParameterBinding => ({
-      binding: 'variable',
-      name: `p${index + 1}`,
-      value_type: scalarType(param),
-      default: param,
-    }),
-  );
-  return { kind: 'query', spec: { sql, ...(parameters.length > 0 ? { parameters } : {}) } };
-}
-
-function savedReference(definition: AnalyticsDefinition): AssetRevisionRef | null {
-  return definition.kind === 'chart' && 'saved' in definition.spec.query ? definition.spec.query.saved : null;
-}
-
-/** The SQL and bindings a definition runs, or null when only its reference knows them. */
-function ownQuery(definition: WorkbenchDefinition): QueryDefinition | null {
-  if (definition.kind === 'query') return definition.spec;
-  return 'inline' in definition.spec.query ? definition.spec.query.inline : null;
-}
-
-function withQuery(definition: WorkbenchDefinition, query: QueryDefinition): WorkbenchDefinition {
-  return definition.kind === 'query'
-    ? { kind: 'query', spec: query }
-    : { kind: 'chart', spec: { ...definition.spec, query: { inline: query } } };
-}
-
 export default function QueryPage({
   shortLinkOverride,
 }: {
@@ -155,8 +94,6 @@ export default function QueryPage({
   const session = useTenantSession();
   const navigate = useNavigate();
   const search = useSearch({ strict: false }) as QueryRouteSearch;
-  const base = `/t/${encodeURIComponent(session.tenant)}`;
-  const [selectedTable, setSelectedTable] = useState<string | null>(null);
   const [defaultRange] = useState(() => presetRange(DEFAULT_RANGE_MS));
 
   let target: WorkbenchTarget | null;
@@ -169,7 +106,7 @@ export default function QueryPage({
     const revision = search.revision === undefined ? null : Number(search.revision);
     target = { source: 'saved', id: search.asset, revision };
   } else {
-    const params = parseParams(search.params);
+    const params = parseQueryParams(search.params);
     target = params && { source: 'draft', sql: search.sql ?? DEFAULT_SQL, params };
   }
 
@@ -191,10 +128,9 @@ export default function QueryPage({
 
   async function openAsset(id: string, revision: number | null, notice?: string) {
     const bounds = id === assetId && from !== undefined && to !== undefined ? { from, to } : null;
-    await navigate({
-      to: `${base}/query` as never,
-      search: { asset: id, ...(revision === null ? {} : { revision }), ...bounds } as never,
-    });
+    await navigate(
+      queryLocation(session.tenant, { asset: id, ...(revision === null ? {} : { revision }), ...bounds }),
+    );
     setKept({
       scope: JSON.stringify([id, bounds?.from ?? null, bounds?.to ?? null]),
       ...(id === assetId && current.range ? { range: current.range } : {}),
@@ -202,10 +138,13 @@ export default function QueryPage({
     });
   }
 
+  if (!shortLinkOverride && search.tab === 'tables') return <TablesView />;
+  if (!shortLinkOverride && search.tab === 'saved') return <SavedLibraryView />;
   return (
     <Workbench
       key={JSON.stringify([session.tenant, session.principal_id, target])}
       target={target}
+      bounds={{ ...(from == null ? {} : { from }), ...(to == null ? {} : { to }) }}
       range={range}
       rangeProblem={!range && !linked.ok ? linked.problem : null}
       fallbackRange={defaultRange}
@@ -217,33 +156,22 @@ export default function QueryPage({
         const nextScope = JSON.stringify([assetId, next.from, next.to]);
         setKept({ scope: nextScope, ...(current.notice ? { notice: current.notice } : {}) });
         void navigate({
-          to: `${base}/query` as never,
-          search: {
-            ...search,
-            from: next.from,
-            to: next.to,
-          } as never,
+          ...queryLocation(session.tenant, { ...search, from: next.from, to: next.to }),
           replace: true,
         });
       }}
       notice={current.notice ?? null}
       onNotice={(notice) => setKept({ ...current, notice })}
       onOpen={openAsset}
-      onNewDraft={() => void navigate({ to: `${base}/query` as never })}
-      sidebar={
-        <Sidebar
-          selectedTable={selectedTable}
-          onSelectTable={setSelectedTable}
-          openId={assetId}
-          onOpen={(id) => void openAsset(id, null)}
-        />
-      }
+      onNewDraft={() => void navigate(queryLocation(session.tenant, {}))}
     />
   );
 }
 
 interface WorkbenchProps {
   readonly target: WorkbenchTarget | null;
+  /** The range as the address carries it. */
+  readonly bounds: Pick<QueryRouteSearch, 'from' | 'to'>;
   readonly range: UtcRange | null;
   readonly rangeProblem: ShownProblem | null;
   readonly fallbackRange: UtcRange;
@@ -253,8 +181,9 @@ interface WorkbenchProps {
   /** Open a saved asset at `revision`, or its latest, optionally announcing what was just saved. */
   readonly onOpen: (id: string, revision: number | null, notice?: string) => Promise<void>;
   readonly onNewDraft: () => void;
-  readonly sidebar: ReactNode;
 }
+
+const PAGE = 'flex h-full min-h-[440px] flex-col';
 
 /** Resolve one target to one state. Mounted per target, so no state crosses from one to the next. */
 function Workbench({ target, ...props }: WorkbenchProps) {
@@ -274,14 +203,33 @@ function Workbench({ target, ...props }: WorkbenchProps) {
     retry: false,
   });
 
+  const client = useQueryClient();
+  const [querySession] = useQuerySession();
+  const forgetRecent = useForgetRecent();
+  const assetLost = saved !== null && isWithdrawn(assetQuery.error);
+  const referenceLost = reference !== null && isWithdrawn(referenceQuery.error);
+  const savedId = saved?.id;
+  const referenceId = reference?.id;
+  useEffect(() => {
+    const forget = (id: string) => {
+      querySession.forget(id);
+      forgetRecent(`query:${tenant}:${id}`);
+    };
+    // What is held about a chart includes the SQL and rows of the query it draws.
+    if (savedId !== undefined && (assetLost || referenceLost)) forget(savedId);
+    if (referenceId !== undefined && referenceLost) forget(referenceId);
+    // Only what was refused: evicting a still readable chart would reload it and its refused query without end.
+    if (savedId !== undefined && assetLost) evictAnalyticsAsset(client, tenant, viewer, savedId);
+    if (referenceId !== undefined && referenceLost) evictAnalyticsAsset(client, tenant, viewer, referenceId);
+  }, [assetLost, client, forgetRecent, querySession, referenceId, referenceLost, savedId, tenant, viewer]);
+
   function resolve(): WorkbenchState {
     if (target?.source === 'draft') {
       return { state: 'draft', definition: draftDefinition(target.sql, target.params) };
     }
     if (!saved) return { state: 'refused', problem: localFailureDisplay('malformed') };
     for (const query of reference ? [assetQuery, referenceQuery] : [assetQuery]) {
-      const withdrawn = query.error instanceof SpaHttpError && WITHDRAWN.includes(query.error.status);
-      if (query.isError && (!query.data || withdrawn)) {
+      if (query.isError && (!query.data || isWithdrawn(query.error))) {
         return { state: 'refused', problem: shownProblem(query.error), retry: () => void query.refetch() };
       }
     }
@@ -298,35 +246,30 @@ function Workbench({ target, ...props }: WorkbenchProps) {
   }
 
   const state = resolve();
-  if (state.state === 'draft' || state.state === 'ready') {
-    return <Editor state={state} pinned={saved !== null && saved.revision !== null} {...props} />;
+  if (target && (state.state === 'draft' || state.state === 'ready')) {
+    return <Editor target={target} state={state} pinned={saved !== null && saved.revision !== null} {...props} />;
   }
   return (
-    <Frame
-      title="Bifrost Query"
-      sidebar={props.sidebar}
-      actions={
+    <div className={cn(PAGE, 'items-start gap-3 p-5')}>
+      <h1 className="sr-only">SQL Workbench</h1>
+      <TopBarActions>
+        <Button type="button" size="xs" variant="ghost" disabled>
+          Share
+        </Button>
+        <Button type="button" size="xs" variant="ghost" disabled>
+          Save
+        </Button>
+        <RunButton disabled />
+      </TopBarActions>
+      <SidebarExtra>
+        <WorkbenchSidebar
+          suggested={null}
+          tablesSearch={{ ...(target && targetSearch(target)), ...props.bounds, tab: 'tables' }}
+          onInsert={null}
+        />
+      </SidebarExtra>
+      {state.state === 'refused' ? (
         <>
-          <Button type="button" size="sm" disabled>
-            Share
-          </Button>
-          <Button type="button" size="sm" disabled>
-            <Save size={13} aria-hidden="true" />
-            Save
-          </Button>
-          <Button type="button" variant="primary" size="sm" disabled>
-            <Play size={13} aria-hidden="true" />
-            Run query
-          </Button>
-        </>
-      }
-    >
-      {state.state === 'loading' ? (
-        <p role="status" aria-busy="true" className="m-0 text-[13px] text-[var(--muted)]">
-          Loading saved definition…
-        </p>
-      ) : (
-        <div className="grid justify-items-start gap-3">
           <ProblemNotice problem={state.problem} />
           <div className="flex gap-2">
             {state.retry && (
@@ -338,58 +281,45 @@ function Workbench({ target, ...props }: WorkbenchProps) {
               New draft
             </Button>
           </div>
-        </div>
+        </>
+      ) : (
+        <p role="status" aria-busy="true" className="m-0 text-[13px] text-[var(--muted)]">
+          Loading saved definition…
+        </p>
       )}
-    </Frame>
-  );
-}
-
-function Frame({
-  title,
-  actions,
-  sidebar,
-  children,
-}: {
-  readonly title: ReactNode;
-  readonly actions: ReactNode;
-  readonly sidebar: ReactNode;
-  readonly children: ReactNode;
-}) {
-  const session = useTenantSession();
-  return (
-    <div className="flex min-h-full flex-col">
-      <PageHeader
-        title={title}
-        eyebrow={`sql workbench · ${session.tenant}`}
-        actions={<div className="flex flex-wrap items-center gap-2">{actions}</div>}
-      />
-      <div className="grid min-h-0 flex-1 gap-4 p-6 lg:grid-cols-[260px_minmax(0,1fr)]">
-        {sidebar}
-        <div className="grid min-w-0 content-start gap-4">{children}</div>
-      </div>
     </div>
   );
 }
 
-/** The definition on screen, with the exact revision it was opened from. */
-interface OpenedDefinition {
-  readonly asset: AnalyticsAsset | null;
-  readonly referenced: QueryDefinition | null;
-  readonly definition: WorkbenchDefinition;
+function RunButton({
+  running = false,
+  disabled,
+  onClick,
+}: {
+  readonly running?: boolean;
+  readonly disabled: boolean;
+  readonly onClick?: () => void;
+}) {
+  return (
+    <Button type="button" variant="primary" aria-label="Run query" disabled={disabled} onClick={onClick} className="text-[13px]">
+      <Play size={14} aria-hidden="true" />
+      {running ? 'Running…' : 'Run'}
+      <kbd aria-hidden="true" className="font-sans text-[12px] font-medium opacity-60 max-[740px]:hidden">
+        ⌘↵
+      </kbd>
+    </Button>
+  );
 }
 
-interface WorkbenchRun {
-  readonly id: number;
-  /** The displayed revision when it ran; null for a draft. */
-  readonly revision: number | null;
-  readonly request: ExecuteAnalyticsRequest;
-}
+const ROW_LIMITS = [100, 500, 1000, 5000].map((rows) => ({ value: String(rows), label: `${fmtNumber(rows)} rows` }));
 
 let lastRunId = 0;
 
 function Editor({
+  target,
   state,
   pinned,
+  bounds,
   range,
   rangeProblem,
   fallbackRange,
@@ -398,23 +328,27 @@ function Editor({
   onNotice,
   onOpen,
   onNewDraft,
-  sidebar,
 }: Omit<WorkbenchProps, 'target'> & {
+  readonly target: WorkbenchTarget;
   readonly state: Extract<WorkbenchState, { state: 'draft' | 'ready' }>;
   readonly pinned: boolean;
 }) {
-  const session = useTenantSession();
+  const { tenant, principal_id: viewer } = useTenantSession();
   const recordRecent = useRecordRecent();
   const client = useQueryClient();
-  const [tenant, viewer] = [session.tenant, session.principal_id];
+  const [session, { shownRows, finished }] = useQuerySession();
+  const key = targetKey(target);
+  const draft = session.draft(key);
+  const { edit, variables, service, environment, sketch } = draft;
+  const updateDraft = (patch: Partial<Draft>) => session.updateDraft(key, patch);
 
   const [timeZone, setTimeZone] = useState(() => readTimeZoneMode());
-  const [edit, setEdit] = useState<OpenedDefinition | null>(null);
-  const [variables, setVariables] = useState<VariableValues>({});
-  const [service, setService] = useState('');
-  const [environment, setEnvironment] = useState('');
-  const [run, setRun] = useState<WorkbenchRun | null>(null);
-  const [saving, setSaving] = useState<'update' | 'copy' | null>(null);
+  const [run, setRun] = useState<WorkbenchRun | null>(finished?.key === key ? finished.value.run : null);
+  const [saving, setSaving] = useState<{
+    readonly mode: 'update' | 'copy';
+    readonly definition: WorkbenchDefinition;
+  } | null>(null);
+  const [expanded, setExpanded] = useState<'editor' | 'results' | null>(null);
 
   // An edit keeps the revision it started from, so a newer revision is a save conflict, never a silent merge.
   const opened: OpenedDefinition =
@@ -425,32 +359,63 @@ function Editor({
   const { asset, referenced, definition } = opened;
   const revision = asset?.revision ?? null;
   const query = ownQuery(definition) ?? referenced;
+  const sql = query?.sql ?? '';
   const reference = savedReference(definition);
   const parameters = query?.parameters ?? [];
-  const isChart = definition.kind === 'chart';
+  const { kind } = definition;
+  const title = asset?.title ?? 'Untitled query';
 
   const recentId = asset?.summary.id;
   const recentTitle = asset?.title;
   useEffect(() => {
     if (recentId === undefined || recentTitle === undefined) return;
+    session.open({ id: recentId, title: recentTitle, kind });
     recordRecent({
       key: `query:${tenant}:${recentId}`,
       href: `/t/${encodeURIComponent(tenant)}/query?asset=${encodeURIComponent(recentId)}`,
       label: recentTitle,
     });
-  }, [recentId, recentTitle, recordRecent, tenant]);
+  }, [kind, recentId, recentTitle, recordRecent, session, tenant]);
+
+  const edited = edit !== null;
+  const pinnedReference = reference !== null;
+  const { from, to } = bounds;
+  useEffect(() => {
+    session.show({ target, title, kind, bounds: { ...(from && { from }), ...(to && { to }) }, pinnedReference });
+    // `key` stands for `target`, which is a new object on every render.
+  }, [edited, from, key, kind, pinnedReference, session, title, to]);
 
   function change(next: WorkbenchDefinition) {
-    setEdit({ asset, referenced, definition: next });
+    updateDraft({ edit: { asset, referenced, definition: next } });
   }
 
-  function setVariable(name: string, value: QueryParam | undefined) {
-    setVariables((previous) => {
-      const next: Record<string, QueryParam> = { ...previous };
-      if (value === undefined) delete next[name];
-      else next[name] = value;
-      return next;
+  function insert(columns: readonly string[]) {
+    if (reference || columns.length === 0) return;
+    let next = { sql, cursor: session.cursors.get(key) ?? sql.length };
+    columns.forEach((column, index) => {
+      if (index > 0) {
+        next = { sql: `${next.sql.slice(0, next.cursor)}, ${next.sql.slice(next.cursor)}`, cursor: next.cursor + 2 };
+      }
+      next = insertColumn(next.sql, next.cursor, column);
     });
+    session.cursors.set(key, next.cursor);
+    change(withQuery(definition, { ...query, sql: next.sql }));
+  }
+
+  useEffect(() => {
+    // Read now, not from render: a repeated effect must not insert the same columns twice.
+    const { inserts } = session.draft(key);
+    if (inserts.length === 0) return;
+    updateDraft({ inserts: [] });
+    if (reference) onNotice('This chart draws a pinned query. Detach it to insert columns.');
+    else insert(inserts);
+  }, [draft.inserts]);
+
+  function setVariable(name: string, value: QueryParam | undefined) {
+    const next: Record<string, QueryParam> = { ...variables };
+    if (value === undefined) delete next[name];
+    else next[name] = value;
+    updateDraft({ variables: next });
   }
 
   function requestFor(next: WorkbenchDefinition, over: UtcRange): ExecuteAnalyticsRequest {
@@ -472,24 +437,38 @@ function Editor({
     };
   }
 
+  /** How a chart is drawn does not change its rows, so only the statement and selections count. */
+  const basisOf = (next: WorkbenchDefinition, over: UtcRange) =>
+    JSON.stringify([ownQuery(next) ?? referenced, requestFor(next, over).selections]);
+
   function start(next: WorkbenchDefinition, over: UtcRange | null) {
     if (!over || !(ownQuery(next) ?? referenced)?.sql.trim()) return;
     lastRunId += 1;
-    setRun({ id: lastRunId, revision, request: requestFor(next, over) });
+    setRun({
+      id: lastRunId,
+      revision,
+      request: requestFor(next, over),
+      basis: basisOf(next, over),
+      startedAt: Date.now(),
+    });
   }
 
   const shownRun = run && run.revision === revision ? run : null;
+  // A run that finished before the reader left is shown again, never repeated.
+  const kept = shownRun && finished?.value.run.id === shownRun.id ? finished.value : null;
   const runQuery = useQuery({
     ...analyticsRunQueryOptions(tenant, viewer, shownRun?.id ?? 0, shownRun?.request ?? { target: { definition } }),
-    enabled: shownRun !== null,
+    enabled: shownRun !== null && kept === null,
   });
-  const execution = shownRun ? runQuery.data : undefined;
-  const running = shownRun !== null && runQuery.isFetching;
-  const outdated =
-    shownRun !== null &&
-    range !== null &&
-    JSON.stringify(shownRun.request) !== JSON.stringify(requestFor(definition, range));
-  const resultTable = useMemo(
+  const execution = shownRun ? (kept?.execution ?? runQuery.data) : undefined;
+  const running = shownRun !== null && kept === null && runQuery.isFetching;
+  const { data: answer, dataUpdatedAt } = runQuery;
+  useEffect(() => {
+    if (!shownRun || kept || !answer) return;
+    const value = { run: shownRun, execution: answer, elapsedMs: dataUpdatedAt - shownRun.startedAt };
+    session.update({ finished: { key, value } });
+  }, [answer, dataUpdatedAt, kept, key, session, shownRun]);
+  const table = useMemo(
     () => (execution?.outcome.state === 'populated' ? extractPlotTable(execution.outcome.result) : null),
     [execution],
   );
@@ -497,7 +476,7 @@ function Editor({
   let shareReason: string | null = null;
   if (!range) shareReason = 'Choose a valid range before sharing.';
   else if (asset && edit) shareReason = 'Save your changes before sharing.';
-  else if (!asset && (isChart || parameters.length > 0)) {
+  else if (!asset && parameters.length > 0) {
     shareReason = 'Save this draft before sharing: a link carries only its SQL.';
   }
 
@@ -511,7 +490,6 @@ function Editor({
 
   async function finishSave(saved: AnalyticsAsset, mode: 'update' | 'copy') {
     setSaving(null);
-    setEdit(null);
     if (mode === 'copy') {
       await onOpen(saved.summary.id, null, `Created ${saved.title} (rev ${saved.revision})`);
     } else if (pinned) {
@@ -525,178 +503,316 @@ function Editor({
     if (!asset) return;
     const id = asset.summary.id;
     setSaving(null);
-    setEdit(null);
+    updateDraft({ edit: null });
     void client.resetQueries({ queryKey: queryKeys.analyticsAsset(tenant, viewer, id, null), exact: true });
     if (pinned) void onOpen(id, null);
   }
 
-  return (
-    <Frame
-      sidebar={sidebar}
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2">
-          <span>{asset?.title ?? 'Bifrost Query'}</span>
-          {asset && (
-            <Badge tone="neutral">
-              {definition.kind} · rev {asset.revision}
-            </Badge>
-          )}
-          {asset && edit && <Badge tone="warn">Edited</Badge>}
-        </span>
-      }
-      actions={
-        <>
-          <InvestigationBar
-            tenantKey={tenant}
-            range={range ?? fallbackRange}
-            onRangeChange={onRangeChange}
-            timeZone={timeZone}
-            onTimeZoneChange={(next) => {
-              setTimeZone(next);
-              writeTimeZoneMode(next);
-            }}
-            shareTarget={shareTarget}
-            shareDisabledReason={shareReason}
-          />
-          {asset && (
-            <Button type="button" size="sm" onClick={onNewDraft}>
-              <FilePlus2 size={13} aria-hidden="true" />
-              New draft
-            </Button>
-          )}
-          {asset && edit && (
-            <Button type="button" size="sm" onClick={() => setEdit(null)}>
-              <Undo2 size={13} aria-hidden="true" />
-              Revert
-            </Button>
-          )}
-          {asset && (
-            <Button type="button" size="sm" onClick={() => setSaving('copy')}>
-              <CopyPlus size={13} aria-hidden="true" />
-              Save as copy
-            </Button>
-          )}
-          <Button
-            type="button"
-            size="sm"
-            disabled={asset !== null && !asset.summary.access.edit}
-            title={asset && !asset.summary.access.edit ? 'You cannot edit this asset. Save a copy.' : undefined}
-            onClick={() => setSaving(asset ? 'update' : 'copy')}
-          >
-            <Save size={13} aria-hidden="true" />
-            {asset ? 'Save revision' : 'Save'}
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            disabled={running || !range || !query?.sql.trim()}
-            onClick={() => start(definition, range)}
-          >
-            {isChart ? <BarChart3 size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
-            {running ? 'Running…' : isChart ? 'Preview chart' : 'Run query'}
-          </Button>
-        </>
-      }
-    >
-      {rangeProblem && <ProblemNotice problem={rangeProblem} />}
-      {notice && <Notice tone="ok" title={notice} />}
+  const drawn: ChartSketch =
+    definition.kind === 'chart'
+      ? { visualization: definition.spec.visualization, unit: definition.spec.unit ?? null }
+      : (sketch ?? { visualization: suggestVisualization(table?.columns ?? []), unit: null });
+  /** The open query as the chart it is drawn as: pinned to the saved revision, or carrying its edited SQL. */
+  const chart: ChartDefinition =
+    definition.kind === 'chart'
+      ? definition.spec
+      : {
+          query:
+            asset && !edit
+              ? { saved: { id: asset.summary.id, revision: asset.revision } }
+              : { inline: definition.spec },
+          ...drawn,
+        };
 
-      <Section
-        title="SQL"
-        actions={
-          reference ? (
-            <div className="flex items-center gap-2">
-              <Badge tone="neutral">Pinned query ref · rev {reference.revision}</Badge>
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                onClick={() => {
-                  if (referenced) change(withQuery(definition, referenced));
-                }}
-              >
-                Detach to inline
-              </Button>
-            </div>
-          ) : undefined
-        }
+  const readOnly = asset !== null && !asset.summary.access.edit;
+  const rangeControls = (
+    <>
+      <InvestigationBar
+        variant="toolbar"
+        tenantKey={tenant}
+        range={range ?? fallbackRange}
+        onRangeChange={onRangeChange}
+        timeZone={timeZone}
+        onTimeZoneChange={(next) => {
+          setTimeZone(next);
+          writeTimeZoneMode(next);
+        }}
+      />
+      <SelectMenu
+        ariaLabel="Rows shown"
+        value={String(shownRows)}
+        options={ROW_LIMITS}
+        onChange={(rows) => session.update({ shownRows: Number(rows) })}
+        triggerClassName="px-2.5 text-[13px]"
+      />
+    </>
+  );
+  const tools = (
+    <>
+      {asset && (
+        <IconButton label="New draft" onClick={onNewDraft}>
+          <FilePlus2 size={15} aria-hidden="true" />
+        </IconButton>
+      )}
+      {edit && (
+        <IconButton label="Revert" title="Discard unsaved edits" onClick={() => updateDraft({ edit: null })}>
+          <Undo2 size={15} aria-hidden="true" />
+        </IconButton>
+      )}
+      {asset && (
+        <IconButton label="Save as copy" onClick={() => setSaving({ mode: 'copy', definition })}>
+          <CopyPlus size={15} aria-hidden="true" />
+        </IconButton>
+      )}
+      <IconButton
+        label={asset ? 'Save revision' : 'Save'}
+        title={readOnly ? 'You cannot edit this asset. Save a copy.' : undefined}
+        disabled={readOnly}
+        onClick={() => setSaving({ mode: asset ? 'update' : 'copy', definition })}
       >
-        <SqlEditor
-          mode="sql"
-          ariaLabel="SQL editor"
-          value={query?.sql ?? ''}
-          readOnly={reference !== null}
-          onChange={(sql) => {
-            // The editor also reports values it was given, which are not edits.
-            if (reference || sql === query?.sql) return;
-            change(withQuery(definition, { ...query, sql }));
-          }}
-          onSubmit={(sql) =>
-            start(reference || sql === query?.sql ? definition : withQuery(definition, { ...query, sql }), range)
-          }
-          height={200}
-        />
-        {parameters.length > 0 && (
-          <ParameterList
-            parameters={parameters}
-            variables={variables}
-            onVariable={setVariable}
-            service={service}
-            onService={setService}
-            environment={environment}
-            onEnvironment={setEnvironment}
-          />
-        )}
-      </Section>
+        <Save size={15} aria-hidden="true" />
+      </IconButton>
+      <InvestigationLinks
+        tenantKey={tenant}
+        range={range ?? fallbackRange}
+        timeZone={timeZone}
+        shareTarget={shareTarget}
+        shareDisabledReason={shareReason}
+        placement="topbar"
+      />
+    </>
+  );
 
-      {(isChart || !asset) && (
-        <VisualizationEditor
-          key={revision ?? 'draft'}
-          definition={definition}
-          mayOmit={!asset}
-          onChange={change}
+  return (
+    <div className={PAGE}>
+      <h1 className="sr-only">SQL Workbench</h1>
+      <TopBarActions>
+        <div className="flex items-center gap-2 max-[1100px]:hidden">
+          <div className="flex items-center gap-0.5">{tools}</div>
+          {rangeControls}
+        </div>
+        <RunButton
+          running={running}
+          disabled={running || !range || !sql.trim()}
+          onClick={() => start(definition, range)}
+        />
+      </TopBarActions>
+      <SidebarExtra>
+        <WorkbenchSidebar
+          suggested={tablesIn(sql)[0] ?? null}
+          tablesSearch={{ ...targetSearch(target), ...bounds, tab: 'tables' }}
+          onInsert={reference ? null : (column) => insert([column])}
+        />
+      </SidebarExtra>
+
+      {/* The top bar has no room for these beside the breadcrumb on a narrow window. */}
+      <div className="hidden shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2 max-[1100px]:flex">
+        {rangeControls}
+        <div className="ml-auto flex items-center gap-0.5">{tools}</div>
+      </div>
+
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-[var(--border)] bg-[var(--surface-2)] py-1 pr-3 pl-4 text-[13px] max-[740px]:pr-1.5 max-[740px]:pl-3">
+        <span className="inline-flex text-[var(--muted)]">
+          <KindIcon kind={kind} size={15} />
+        </span>
+        <h2 title={title} className="m-0 min-w-0 truncate text-[13px] font-semibold text-[var(--text)]">
+          {title}
+        </h2>
+        {asset && (
+          <span title={`Revision ${asset.revision}`} className="font-mono text-[12px] text-[var(--muted)]">
+            r{asset.revision}
+          </span>
+        )}
+        {edit && <Badge tone="declare">Edited</Badge>}
+        {reference && (
+          <>
+            <span className="text-[12px] text-[var(--muted)]">Pinned query ref · rev {reference.revision}</span>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                if (referenced) change(withQuery(definition, referenced));
+              }}
+              className="text-[12px] text-[var(--declare)]"
+            >
+              Detach to inline
+            </Button>
+          </>
+        )}
+        {notice && (
+          <span role="status" className="min-w-0 text-[12px] text-[var(--muted)]">
+            {notice}
+          </span>
+        )}
+        <span className="ml-auto flex items-center gap-1">
+          <CopyButton text={sql} label="Copy SQL" className={cn(CONTROL, 'h-7 border-transparent bg-transparent px-2 text-[12px]')} />
+          <IconButton
+            label={expanded === 'editor' ? 'Show the results' : 'Expand editor'}
+            onClick={() => setExpanded(expanded === 'editor' ? null : 'editor')}
+          >
+            {expanded === 'editor' ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
+          </IconButton>
+        </span>
+      </div>
+      {rangeProblem && (
+        <div className="shrink-0 px-4 py-2">
+          <ProblemNotice problem={rangeProblem} />
+        </div>
+      )}
+      {parameters.length > 0 && (
+        <ParameterList
+          parameters={parameters}
+          variables={variables}
+          onVariable={setVariable}
+          service={service}
+          onService={(value) => updateDraft({ service: value })}
+          environment={environment}
+          onEnvironment={(value) => updateDraft({ environment: value })}
         />
       )}
 
-      {shownRun && runQuery.isError && <ProblemNotice problem={shownProblem(runQuery.error)} />}
-      {execution && (
-        <Section
-          title={execution.chart ? 'Chart preview' : 'Results'}
-          padded={Boolean(execution.chart) || execution.outcome.state !== 'populated'}
-          actions={
-            <span className="font-mono text-[11.5px] text-[var(--muted)]">
-              {resultTable && `${resultTable.rows.length} rows`}
-              {outdated && ' · from before your latest changes'}
-            </span>
-          }
-        >
-          <OutcomeView
-            title={asset?.title ?? 'Preview'}
-            outcome={execution.outcome}
-            chart={execution.chart}
-            range={execution.range}
+      <Split
+        expanded={expanded}
+        editor={(onContentHeight) => (
+          <SqlEditor
+            mode="sql"
+            ariaLabel="SQL editor"
+            className="absolute inset-0 rounded-none border-0"
+            value={sql}
+            readOnly={pinnedReference}
+            cursor={session.cursors.get(key)}
+            onCursorChange={(offset) => session.cursors.set(key, offset)}
+            onContentHeight={onContentHeight}
+            onChange={(next) => {
+              // The editor also reports values it was given, which are not edits.
+              if (reference || next === sql) return;
+              change(withQuery(definition, { ...query, sql: next }));
+            }}
+            onSubmit={(next) =>
+              start(reference || next === sql ? definition : withQuery(definition, { ...query, sql: next }), range)
+            }
+          />
+        )}
+        results={
+          <ResultsPane
+            run={
+              shownRun && {
+                id: shownRun.id,
+                running,
+                error: runQuery.error,
+                execution,
+                elapsedMs: kept?.elapsedMs,
+                stale: range !== null && shownRun.basis !== basisOf(definition, range),
+              }
+            }
+            table={table}
+            title={title}
+            source={
+              asset
+                ? `${title} · r${asset.revision}${shownRun && 'definition' in shownRun.request.target ? ' with unsaved edits' : ''}`
+                : 'Unsaved draft'
+            }
+            shownRows={shownRows}
             timeZone={timeZone}
+            chart={chart}
+            isChart={kind === 'chart'}
+            onChart={(next) => {
+              if (definition.kind === 'chart') change({ kind: 'chart', spec: { ...definition.spec, ...next } });
+              else updateDraft({ sketch: next });
+            }}
+            onSaveChart={
+              definition.kind === 'chart'
+                ? undefined
+                : () => setSaving({ mode: 'copy', definition: { kind: 'chart', spec: chart } })
+            }
             onBrush={(brushedFrom, brushedTo) => {
               const brushed = { from: brushedFrom, to: brushedTo };
               onRangeChange(brushed);
               start(definition, brushed);
             }}
+            expanded={expanded === 'results'}
+            onExpand={() => setExpanded(expanded === 'results' ? null : 'results')}
           />
-        </Section>
-      )}
+        }
+      />
 
       {saving && (
         <SaveDialog
-          mode={saving}
+          mode={saving.mode}
           asset={asset}
-          definition={definition}
+          definition={saving.definition}
           onClose={() => setSaving(null)}
-          onSaved={(saved) => void finishSave(saved, saving)}
+          onStored={() => {
+            // Runs even after the reader left, so what was saved is no longer shown as unsaved on return.
+            if (session.draft(key).edit?.definition === saving.definition) updateDraft({ edit: null });
+          }}
+          onSaved={(saved) => void finishSave(saved, saving.mode)}
           onReload={reloadLatest}
         />
       )}
-    </Frame>
+    </div>
+  );
+}
+
+/** The editor over the results. The editor fits its text until the reader moves the divider. */
+function Split({
+  expanded,
+  editor,
+  results,
+}: {
+  readonly expanded: 'editor' | 'results' | null;
+  readonly editor: (onContentHeight: (height: number) => void) => ReactNode;
+  readonly results: ReactNode;
+}) {
+  const work = useRef<HTMLDivElement>(null);
+  const pane = useRef<HTMLDivElement>(null);
+  const [contentHeight, setContentHeight] = useState(0);
+  /** Percent the results take; null while the editor fits its text. */
+  const [share, setShare] = useState<number | null>(null);
+  const [fitted, setFitted] = useState(50);
+
+  return (
+    <div ref={work} className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        ref={pane}
+        style={{ '--editor': share === null ? `${contentHeight}px` : `${100 - share}%` } as CSSProperties}
+        className={cn(
+          'relative min-h-[105px] min-w-0',
+          expanded === 'results' && 'hidden',
+          expanded === 'editor' ? 'flex-1' : 'h-[var(--editor)] shrink-0',
+          expanded === null && share === null && 'max-h-[65%]',
+        )}
+      >
+        {editor(setContentHeight)}
+      </div>
+      <div
+        className={cn('relative shrink-0', expanded !== null && 'hidden')}
+        title="Drag to resize, double-click to fit the query"
+        onDoubleClick={() => setShare(null)}
+        // The arrow keys move the divider from where the fitted editor left it.
+        onFocus={() => {
+          if (pane.current && work.current) {
+            setFitted(100 - (100 * pane.current.offsetHeight) / work.current.offsetHeight);
+          }
+        }}
+      >
+        <DockSplitter
+          dock="bottom"
+          label="Resize the editor and results"
+          work={work}
+          share={share ?? fitted}
+          min={20}
+          max={85}
+          onResize={setShare}
+        />
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 left-1/2 z-[3] h-1 w-10 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--muted)]/40"
+        />
+      </div>
+      <div className={cn('flex min-h-0 min-w-0 flex-1 flex-col', expanded === 'editor' && 'hidden')}>{results}</div>
+    </div>
   );
 }
 
@@ -719,7 +835,7 @@ function ParameterList({
   onEnvironment,
 }: {
   readonly parameters: readonly ParameterBinding[];
-  readonly variables: VariableValues;
+  readonly variables: Draft['variables'];
   readonly onVariable: (name: string, value: QueryParam | undefined) => void;
   readonly service: string;
   readonly onService: (value: string) => void;
@@ -757,7 +873,10 @@ function ParameterList({
     );
   }
   return (
-    <ol aria-label="Query parameters" className="m-0 mt-3 flex list-none flex-wrap gap-x-4 gap-y-2 p-0 text-[12px]">
+    <ol
+      aria-label="Query parameters"
+      className="m-0 flex max-h-[132px] shrink-0 list-none flex-wrap items-center gap-x-4 gap-y-2 overflow-y-auto border-b border-[var(--border)] px-4 py-2 text-[12px] max-[740px]:px-3"
+    >
       {parameters.map((parameter, index) => (
         <li key={index} className="inline-flex items-center gap-1.5 text-[var(--muted)]">
           <span className="font-mono">${index + 1}</span>
@@ -768,158 +887,12 @@ function ParameterList({
   );
 }
 
-const VISUALIZATION_TYPES = [
-  { value: 'timeseries', label: 'Time series' },
-  { value: 'bar', label: 'Bar' },
-  { value: 'stat', label: 'Stat' },
-  { value: 'table', label: 'Table' },
-] as const satisfies readonly { readonly value: Visualization['type']; readonly label: string }[];
-
-/** The same columns drawn as another type. */
-function visualizationOfType(type: Visualization['type'], previous: Visualization | null): Visualization {
-  const plotted = previous?.type === 'timeseries' || previous?.type === 'bar' ? previous : null;
-  const y = plotted?.y ?? (previous?.type === 'stat' && previous.y ? [previous.y] : []);
-  switch (type) {
-    case 'timeseries':
-    case 'bar':
-      return { type, x: plotted?.x ?? '', y };
-    case 'stat':
-      return y.length > 0 ? { type, y: y[0] } : { type };
-    case 'table':
-      return { type };
-    default: {
-      const unhandled: never = type;
-      return unhandled;
-    }
-  }
-}
-
-function VisualizationEditor({
-  definition,
-  mayOmit,
-  onChange,
-}: {
-  readonly definition: WorkbenchDefinition;
-  /** Whether the definition may still be a plain query. */
-  readonly mayOmit: boolean;
-  readonly onChange: (next: WorkbenchDefinition) => void;
-}) {
-  const chart = definition.kind === 'chart' ? definition.spec : null;
-  const visualization = chart?.visualization ?? null;
-  const plotted = visualization?.type === 'timeseries' || visualization?.type === 'bar' ? visualization : null;
-
-  function setType(type: Visualization['type'] | '') {
-    const inline = ownQuery(definition);
-    if (!type) {
-      if (inline) onChange({ kind: 'query', spec: inline });
-      return;
-    }
-    const next = visualizationOfType(type, visualization);
-    if (chart) onChange({ kind: 'chart', spec: { ...chart, visualization: next } });
-    else if (inline) onChange({ kind: 'chart', spec: { query: { inline }, visualization: next } });
-  }
-
-  function draw(next: Visualization) {
-    if (chart) onChange({ kind: 'chart', spec: { ...chart, visualization: next } });
-  }
-
-  return (
-    <Section title="Visualization">
-      <div className="flex flex-wrap items-start gap-3 text-[12px]">
-        <div className="grid gap-1">
-          Type
-          <SelectMenu<Visualization['type'] | ''>
-            ariaLabel="Chart type"
-            value={visualization?.type ?? ''}
-            options={[...(mayOmit ? [{ value: '' as const, label: 'No chart' }] : []), ...VISUALIZATION_TYPES]}
-            onChange={setType}
-            triggerClassName="min-w-[130px] justify-between px-2.5"
-          />
-        </div>
-        {plotted && (
-          <>
-            <label className="grid gap-1">
-              X column
-              <Input
-                value={plotted.x}
-                onChange={(event) => draw({ ...plotted, x: event.currentTarget.value })}
-                className="font-mono text-[12px]"
-              />
-            </label>
-            <label className="grid gap-1">
-              Y columns, one per line
-              <Textarea
-                key={plotted.type}
-                defaultValue={plotted.y.join('\n')}
-                onBlur={(event) => {
-                  const y = event.currentTarget.value.split('\n').filter((column) => column.trim() !== '');
-                  if (y.join('\n') !== plotted.y.join('\n')) draw({ ...plotted, y });
-                }}
-                className="min-h-14 font-mono text-[12px]"
-              />
-            </label>
-          </>
-        )}
-        {visualization?.type === 'timeseries' && (
-          <>
-            <label className="grid gap-1">
-              Series column
-              <Input
-                value={visualization.series ?? ''}
-                placeholder="None"
-                onChange={(event) => draw({ ...visualization, series: event.currentTarget.value || null })}
-                className="font-mono text-[12px]"
-              />
-            </label>
-            <div className="grid gap-1">
-              Mark
-              <SelectMenu
-                ariaLabel="Mark"
-                value={visualization.mark ?? 'line'}
-                options={[
-                  { value: 'line', label: 'Line' },
-                  { value: 'bar', label: 'Stacked bar' },
-                ]}
-                onChange={(mark) => draw({ ...visualization, mark })}
-                triggerClassName="min-w-[130px] justify-between px-2.5"
-              />
-            </div>
-          </>
-        )}
-        {visualization?.type === 'stat' && (
-          <label className="grid gap-1">
-            Value column
-            <Input
-              value={visualization.y ?? ''}
-              placeholder="Only column"
-              onChange={(event) => draw({ type: 'stat', y: event.currentTarget.value || null })}
-              className="font-mono text-[12px]"
-            />
-          </label>
-        )}
-        {chart && chart.visualization.type !== 'table' && (
-          <label className="grid gap-1">
-            Unit
-            <Input
-              value={chart.unit ?? ''}
-              placeholder="None"
-              onChange={(event) =>
-                onChange({ kind: 'chart', spec: { ...chart, unit: event.currentTarget.value || null } })
-              }
-              className="w-[110px] font-mono text-[12px]"
-            />
-          </label>
-        )}
-      </div>
-    </Section>
-  );
-}
-
 function SaveDialog({
   mode,
   asset,
   definition,
   onClose,
+  onStored,
   onSaved,
   onReload,
 }: {
@@ -927,6 +900,8 @@ function SaveDialog({
   readonly asset: AnalyticsAsset | null;
   readonly definition: WorkbenchDefinition;
   readonly onClose: () => void;
+  /** The server has it, whether or not this dialog is still open. */
+  readonly onStored: () => void;
   readonly onSaved: (saved: AnalyticsAsset) => void;
   readonly onReload: () => void;
 }) {
@@ -942,6 +917,7 @@ function SaveDialog({
         ? await putUpdateAnalyticsAsset(session.tenant, base.summary.id, { ...body, base_revision: base.revision })
         : await postCreateAnalyticsAsset(session.tenant, body);
       publishSavedAsset(client, session.tenant, session.principal_id, saved);
+      onStored();
       return saved;
     },
     retry: false,
@@ -985,136 +961,5 @@ function SaveDialog({
         </label>
       </form>
     </Modal>
-  );
-}
-
-const LIST = 'm-0 list-none divide-y divide-[var(--border-soft)] overflow-y-auto p-0';
-
-/** The tables that can be queried and the assets that can be opened. */
-function Sidebar({
-  selectedTable,
-  onSelectTable,
-  openId,
-  onOpen,
-}: {
-  readonly selectedTable: string | null;
-  readonly onSelectTable: (name: string) => void;
-  readonly openId: string | null;
-  readonly onOpen: (id: string) => void;
-}) {
-  const session = useTenantSession();
-  const [tenant, viewer] = [session.tenant, session.principal_id];
-  const tables = useQuery(bifrostTablesQueryOptions(tenant, viewer));
-  const description = useQuery({
-    ...bifrostTableDescriptionQueryOptions(tenant, viewer, selectedTable ?? ''),
-    enabled: selectedTable !== null,
-  });
-  const queries = useQuery(analyticsAssetsQueryOptions(tenant, viewer, 'query'));
-  const charts = useQuery(analyticsAssetsQueryOptions(tenant, viewer, 'chart'));
-  const fields = description.data
-    ? [
-        ...description.data.user_fields,
-        ...description.data.correlation_fields,
-        ...description.data.envelope_fields,
-      ]
-    : [];
-
-  return (
-    <div className="grid content-start gap-4">
-      <Section title="Tables" padded={false}>
-        {tables.isError ? (
-          <div className="p-3">
-            <ProblemNotice problem={shownProblem(tables.error)} />
-          </div>
-        ) : tables.isPending ? (
-          <p className="m-0 p-3 text-[12px] text-[var(--muted)]">Loading tables…</p>
-        ) : (
-          <ul className={cn(LIST, 'max-h-[240px]')}>
-            {tables.data.map((table) => (
-              <li key={table.name}>
-                <button
-                  type="button"
-                  onClick={() => onSelectTable(table.name)}
-                  className={cn(
-                    'block w-full cursor-pointer truncate border-0 bg-transparent px-3 py-1.5 text-left font-mono text-[11.5px] hover:bg-[var(--surface-hover)]',
-                    selectedTable === table.name && 'bg-[var(--selected)] font-semibold',
-                  )}
-                >
-                  {table.name}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Section>
-
-      {selectedTable && (
-        <Section title={selectedTable} padded={false}>
-          {description.isError ? (
-            <div className="p-3">
-              <ProblemNotice problem={shownProblem(description.error)} />
-            </div>
-          ) : description.isPending ? (
-            <p className="m-0 p-3 text-[12px] text-[var(--muted)]">Loading schema…</p>
-          ) : (
-            <ul className={cn(LIST, 'max-h-[200px] text-[11.5px]')}>
-              {fields.map((field) => (
-                <li key={field.name} className="flex items-center justify-between gap-2 px-3 py-1 font-mono">
-                  <span className="truncate">{field.name}</span>
-                  <span className="truncate text-[var(--muted)]">{JSON.stringify(field.data_type)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Section>
-      )}
-
-      <SavedAssets title="Saved queries" assets={queries.data?.assets} error={queries.error} openId={openId} onOpen={onOpen} />
-      <SavedAssets title="Saved charts" assets={charts.data?.assets} error={charts.error} openId={openId} onOpen={onOpen} />
-    </div>
-  );
-}
-
-function SavedAssets({
-  title,
-  assets,
-  error,
-  openId,
-  onOpen,
-}: {
-  readonly title: string;
-  readonly assets: readonly AnalyticsAssetSummary[] | undefined;
-  readonly error: Error | null;
-  readonly openId: string | null;
-  readonly onOpen: (id: string) => void;
-}) {
-  if (!assets) {
-    return error ? (
-      <Section title={title}>
-        <ProblemNotice problem={shownProblem(error)} />
-      </Section>
-    ) : null;
-  }
-  if (assets.length === 0) return null;
-  return (
-    <Section title={title} padded={false}>
-      <ul className={cn(LIST, 'max-h-[180px] text-[12px]')}>
-        {assets.map((item) => (
-          <li key={item.id}>
-            <button
-              type="button"
-              data-saved-asset-id={item.id}
-              onClick={() => onOpen(item.id)}
-              className={cn(
-                'block w-full cursor-pointer truncate border-0 bg-transparent px-3 py-1.5 text-left text-[12px] hover:bg-[var(--surface-hover)]',
-                openId === item.id && 'bg-[var(--selected)] font-semibold',
-              )}
-            >
-              {item.title}
-            </button>
-          </li>
-        ))}
-      </ul>
-    </Section>
   );
 }

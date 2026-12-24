@@ -619,9 +619,9 @@ test(
       expect(saved).toMatchObject({ revision: 2, title: renamed, definition: { spec: { sql: boundSql } } });
       expect((saved.definition as { spec: { parameters: unknown } }).spec.parameters).toEqual(parameters);
       await j.page.reload();
-      await waitVisible(j.page.getByText('query · rev 2'));
+      await waitVisible(j.page.getByText('r2', { exact: true }));
       expect(await inputs.count()).toBe(parameters.length);
-      expect(await j.page.getByRole('heading', { name: 'Results' }).count()).toBe(0);
+      await waitVisible(j.page.getByText('Nothing has run yet'));
 
       // Editing the chart advances the chart and leaves its query pin alone.
       await j.open(consolePath(tenant, '/query', { asset: chart }));
@@ -635,9 +635,9 @@ test(
       });
       expect((await api.ok('GET', `/analytics/assets/${query}`)).revision).toBe(2);
       await j.page.reload();
-      await waitVisible(j.page.getByText('chart · rev 2'));
+      await waitVisible(j.page.getByText('r2', { exact: true }));
       expect(await j.page.getByLabel('Unit').inputValue()).toBe('ms');
-      await button(j, 'Preview chart').click();
+      await button(j, 'Run query').click();
       await expect.poll(() => drawnNumbers(j.page.locator('[role="group"] > [role="img"]'))).toEqual([42, 99]);
 
       // A draft keeps the statement's own row order, and saving it never runs it.

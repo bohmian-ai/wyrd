@@ -1,11 +1,12 @@
 // @vitest-environment node
-import { focusManager, MutationObserver, onlineManager, QueryObserver } from '@tanstack/react-query';
+import { focusManager, InfiniteQueryObserver, MutationObserver, onlineManager, QueryObserver } from '@tanstack/react-query';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { AnalyticsAsset } from './generated/contracts';
 import { classifyHttpError, fallbackProblem, SpaHttpError } from './lib/problems';
 import { CACHE_TIERS, createSessionQueryClient, MAX_TRANSIENT_READ_RETRIES } from './lib/query';
 import {
   analyticsAssetQueryOptions,
+  analyticsLibraryQueryOptions,
   credentialsQueryOptions,
   facetFieldQueryOptions,
   observeMetricSeriesQueryOptions,
@@ -659,6 +660,56 @@ test('a refused resource drops only its own disclosed data and keeps siblings an
   expect(broadcast).not.toHaveBeenCalled();
 
   controller.dispose();
+});
+
+test.each([401, 403, 404])('data withdrawn by a %i stays gone through a failed retry until an authorized read', async (status) => {
+  const client = createSessionQueryClient();
+  const asset = analyticsAssetQueryOptions('acme', 'user-1', 'asset-1');
+  const library = analyticsLibraryQueryOptions('acme', 'user-1', { kind: 'query' });
+  const fetchMock = vi.fn<typeof fetch>();
+  vi.stubGlobal('fetch', fetchMock);
+  const assetObserver = new QueryObserver(client, { ...asset, enabled: false, retry: false });
+  const libraryObserver = new InfiniteQueryObserver(client, { ...library, enabled: false, retry: false });
+  const subscriptions = [assetObserver.subscribe(() => {}), libraryObserver.subscribe(() => {})];
+  const readBoth = async (answer: number, title = '') => {
+    fetchMock.mockImplementation(async (input) => {
+      if (answer !== 200) return jsonResponse(fallbackProblem(answer), answer);
+      const summary = { id: 'asset-1', title };
+      return jsonResponse(String(input).includes('/assets/asset-1') ? { summary, title } : { assets: [summary] });
+    });
+    await Promise.all([assetObserver.refetch(), libraryObserver.refetch()]);
+  };
+  const expectShown = (title: string) => {
+    expect(client.getQueryState(asset.queryKey)).toMatchObject({ status: 'success', data: { title } });
+    expect(client.getQueryState(library.queryKey)).toMatchObject({
+      status: 'success',
+      data: { pages: [{ assets: [{ title }] }] },
+    });
+  };
+  const expectNothingShown = (failure: number) => {
+    for (const { queryKey } of [asset, library]) {
+      const state = client.getQueryCache().find({ queryKey, exact: true })?.state;
+      expect(state).toMatchObject({ status: 'error', error: { status: failure } });
+      expect(state?.data).toBeUndefined();
+    }
+    expect(assetObserver.getCurrentResult().data).toBeUndefined();
+    expect(libraryObserver.getCurrentResult().data).toBeUndefined();
+  };
+
+  try {
+    await readBoth(200, 'Private');
+    expectShown('Private');
+    await readBoth(status);
+    expectNothingShown(status);
+    await readBoth(500);
+    expectNothingShown(500);
+    await readBoth(200, 'Granted again');
+    expectShown('Granted again');
+  } finally {
+    for (const unsubscribe of subscriptions) unsubscribe();
+    client.clear();
+    vi.unstubAllGlobals();
+  }
 });
 
 test('publishing a saved revision fills that revision and the latest without touching older ones', () => {

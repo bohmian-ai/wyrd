@@ -9,7 +9,6 @@
  */
 import type {
   AnalyticsAsset,
-  AnalyticsAssetKind,
   AnalyticsAssetList,
   AnalyticsExecution,
   AnalyticsHome,
@@ -60,6 +59,7 @@ import type {
   InvocationPage,
   IssuedCredential,
   LoginMethodsQuery,
+  ListAnalyticsAssetsQuery,
   LoginMethodsResponse,
   ObserveAttributeKeysRequest,
   ObserveAttributeKeysResponse,
@@ -1256,13 +1256,14 @@ export async function deleteAnalyticsHome(
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */
 export async function listAnalyticsAssets(
   tenantKey: string,
-  kind?: AnalyticsAssetKind,
-  cursor?: string,
+  query: ListAnalyticsAssetsQuery,
   signal?: AbortSignal,
 ): Promise<AnalyticsAssetList> {
   const qs = encodeQuery([
-    ['kind', kind],
-    ['after', cursor],
+    ['kind', query.kind],
+    ['service_family', query.service_family],
+    ['include_archived', query.include_archived],
+    ['after', query.after],
   ]);
   const raw = expectObject(
     await sendSameOrigin('GET', tenantApi(tenantKey, `/analytics/assets${qs}`), 200, { signal }),
@@ -1376,32 +1377,44 @@ export async function postExecuteDashboardDefinition(
   return raw as unknown as DashboardExecution;
 }
 
-/** `GET /v1/tenants/{tenantKey}/bifrost/tables` (200). */
+/**
+ * `GET /v1/tenants/{tenantKey}/bifrost/tables` (200). `prefix` and `after` are
+ * fully-qualified names; the next page starts after this one's last table.
+ */
 export async function listBifrostTables(
   tenantKey: string,
+  prefix: string,
+  after: string,
+  limit: number,
   signal?: AbortSignal,
 ): Promise<BifrostTableEntry[]> {
-  const raw = await sendSameOrigin('GET', tenantApi(tenantKey, '/bifrost/tables'), 200, { signal });
+  const qs = encodeQuery([
+    ['prefix', prefix],
+    ['after', after],
+    ['limit', limit],
+  ]);
+  const raw = await sendSameOrigin('GET', tenantApi(tenantKey, `/bifrost/tables${qs}`), 200, { signal });
   if (!Array.isArray(raw)) malformed(200);
   return raw as unknown as BifrostTableEntry[];
 }
 
-/** `GET /v1/tenants/{tenantKey}/bifrost/tables/{tableName}` (200). */
+/** `GET /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}` (200). */
 export async function describeBifrostTable(
   tenantKey: string,
-  tableName: string,
+  namespace: string,
+  name: string,
   signal?: AbortSignal,
 ): Promise<BifrostTableDescription> {
   const raw = expectObject(
     await sendSameOrigin(
       'GET',
-      tenantApi(tenantKey, `/bifrost/tables/${encodeURIComponent(tableName)}`),
+      tenantApi(tenantKey, `/bifrost/tables/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`),
       200,
       { signal },
     ),
     200,
   );
-  if (typeof raw.name !== 'string') malformed(200);
+  if (!isRecord(raw.entry) || !Array.isArray(raw.user_fields) || !Array.isArray(raw.envelope_fields)) malformed(200);
   return raw as unknown as BifrostTableDescription;
 }
 

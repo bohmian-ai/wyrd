@@ -372,6 +372,14 @@ export class SessionController {
     this.#emit();
   }
 
+  /** Drop the Recent entry of a record the reader can no longer read. */
+  forgetRecent(key: string): void {
+    const next = this.#recent.filter((entry) => entry.key !== key);
+    if (next.length === this.#recent.length) return;
+    this.#recent = next;
+    this.#emit();
+  }
+
   dispose(): void {
     for (const fn of this.#cleanupFns) fn();
     this.#cleanupFns = [];

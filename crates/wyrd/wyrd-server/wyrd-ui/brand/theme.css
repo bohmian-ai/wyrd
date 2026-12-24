@@ -160,7 +160,7 @@
 
   /* native controls */
   color-scheme: light;
-  scrollbar-color: var(--muted) transparent;
+  scrollbar-color: var(--border) transparent;
 }
 .dark,
 [data-mode="dark"] {
@@ -249,5 +249,5 @@
 
   /* native controls */
   color-scheme: dark;
-  scrollbar-color: var(--muted) transparent;
+  scrollbar-color: var(--border) transparent;
 }

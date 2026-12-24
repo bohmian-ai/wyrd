@@ -31,10 +31,11 @@ import type {
 import { putUpdateAnalyticsAsset } from '@spa/lib/http';
 import { COLUMNS, GAP, NARROW, place, readingOrder, rowsHeight, type Layout } from '@spa/lib/layout';
 import { useLayoutEdit } from '@spa/lib/layout-edit';
-import { SpaHttpError, localFailureDisplay, shownProblem } from '@spa/lib/problems';
+import { SpaHttpError, isWithdrawn, localFailureDisplay, shownProblem } from '@spa/lib/problems';
 import {
   analyticsAssetQueryOptions,
   dashboardExecQueryOptions,
+  evictAnalyticsAsset,
   publishSavedAsset,
   queryKeys,
   type DashboardRunIdentity,
@@ -46,12 +47,10 @@ import {
   writeTimeZoneMode,
   type UtcRange,
 } from '@spa/lib/time';
-import { useRecordRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { useForgetRecent, useRecordRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
 
 const FALLBACK_RANGE_MS = 6 * 60 * 60_000;
 const UNIT_MS: Readonly<Record<string, number>> = { m: 60_000, h: 60 * 60_000, d: 24 * 60 * 60_000 };
-/** Refusals that withdraw a dashboard already on screen; any other failed refresh keeps it. */
-const WITHDRAWN = [401, 403, 404];
 
 /** A dashboard's own range as absolute bounds at `nowMs`. */
 function resolveRange(spec: RangeSpec, nowMs: number): UtcRange {
@@ -160,6 +159,7 @@ function DashboardView({
 }) {
   const session = useTenantSession();
   const recordRecent = useRecordRecent();
+  const forgetRecent = useForgetRecent();
   const client = useQueryClient();
   const [tenant, viewer] = [session.tenant, session.principal_id];
 
@@ -211,6 +211,16 @@ function DashboardView({
       label: recentTitle,
     });
   }, [recentId, recentTitle, recordRecent, tenant]);
+
+  const withdrawn = isWithdrawn(assetQuery.error);
+  useEffect(() => {
+    if (!withdrawn) return;
+    forgetRecent(`dashboard:${tenant}:${dashboardId}`);
+    evictAnalyticsAsset(client, tenant, viewer, dashboardId);
+    // Unsaved edits hold the whole dashboard, which a retry would otherwise show again.
+    setEdits(null);
+    setEditing(false);
+  }, [client, dashboardId, forgetRecent, tenant, viewer, withdrawn]);
 
   const linkedRange = validateUtcRange(from, to);
   const ownRange = definition ? resolveRange(definition.default_range, openedAt) : presetRange(FALLBACK_RANGE_MS, openedAt);
@@ -331,7 +341,6 @@ function DashboardView({
     });
   }
 
-  const withdrawn = assetQuery.error instanceof SpaHttpError && WITHDRAWN.includes(assetQuery.error.status);
   if ((assetQuery.isError && (!asset || withdrawn)) || (asset && !definition)) {
     return (
       <>

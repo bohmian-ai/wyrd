@@ -69,7 +69,7 @@ export interface TimePlot {
 
 /** One executed result, positional by column. */
 export interface PlotTable {
-  readonly columns: readonly { readonly name: string }[];
+  readonly columns: readonly { readonly name: string; readonly type?: string }[];
   readonly rows: readonly (readonly unknown[])[];
   readonly truncated: boolean;
 }
@@ -106,11 +106,12 @@ export function extractPlotTable(result: unknown): PlotTable | null {
   if (!('columns' in result) || !('rows' in result)) return null;
   const { columns, rows } = result;
   if (!Array.isArray(columns) || !Array.isArray(rows)) return null;
-  const names: { name: string }[] = [];
+  const names: { name: string; type?: string }[] = [];
   for (const column of columns as readonly unknown[]) {
     if (typeof column !== 'object' || column === null) return null;
     if (!('name' in column) || typeof column.name !== 'string') return null;
-    names.push({ name: column.name });
+    const typed = 'data_type' in column && typeof column.data_type === 'string';
+    names.push({ name: column.name, ...(typed && { type: String(column.data_type) }) });
   }
   const cells: (readonly unknown[])[] = [];
   for (const row of rows as readonly unknown[]) {
@@ -950,7 +951,8 @@ function CategoryBarChart({
   );
 }
 
-function cellText(cell: unknown): string {
+/** One result cell as text; an object or list is its JSON. */
+export function cellText(cell: unknown): string {
   if (cell === null || cell === undefined) return 'null';
   return typeof cell === 'object' ? JSON.stringify(cell) : String(cell);
 }
@@ -1015,10 +1017,12 @@ export interface OutcomeViewProps {
   readonly range: ResolvedRange;
   readonly timeZone: TimeZoneMode;
   readonly onBrush?: BrushHandler;
+  /** Pixels a time plot is tall, without its axis. */
+  readonly height?: number;
 }
 
 /** One executed query or chart, drawn as authored, or the reason it is not. */
-export function OutcomeView({ title, outcome, chart, range, timeZone, onBrush }: OutcomeViewProps) {
+export function OutcomeView({ title, outcome, chart, range, timeZone, onBrush, height = 120 }: OutcomeViewProps) {
   const table = useMemo(
     () => (outcome.state === 'populated' ? extractPlotTable(outcome.result) : null),
     [outcome],
@@ -1085,7 +1089,7 @@ export function OutcomeView({ title, outcome, chart, range, timeZone, onBrush }:
   return (
     <>
       {plot ? (
-        <MultiSeriesChart plot={plot} ariaLabel={title} timeZone={timeZone} onBrush={onBrush} height={120} />
+        <MultiSeriesChart plot={plot} ariaLabel={title} timeZone={timeZone} onBrush={onBrush} height={height} />
       ) : (
         visualization.type === 'bar' && (
           <CategoryBarChart table={table} visualization={visualization} quantity={quantity} ariaLabel={title} />
@@ -1144,7 +1148,7 @@ export function OutcomeCard({
   intervalMs = null,
   labels = {},
   action,
-}: Omit<OutcomeViewProps, 'onBrush'> & {
+}: Omit<OutcomeViewProps, 'onBrush' | 'height'> & {
   /** The server's bucket width, when the chart is known to use it. */
   readonly intervalMs?: number | null;
   /** Display names for series, by the name the query returned. */

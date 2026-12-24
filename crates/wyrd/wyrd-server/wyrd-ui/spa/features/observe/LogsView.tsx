@@ -53,6 +53,7 @@ import type {
   ObserveLogRow,
   ObserveLogTimelineBucket,
 } from '@spa/generated/contracts';
+import { downloadCsv } from '@spa/lib/csv';
 import { fmtNumber, fmtShortId } from '@spa/lib/format';
 import { LOG_COLUMNS, observeFilters, pageRange, type LogColumn } from '@spa/lib/investigation';
 import { observeLogDetailQueryOptions, observeLogsTimelineQueryOptions } from '@spa/lib/queries';
@@ -228,19 +229,6 @@ function logCell(log: ObserveLogRow, column: LogColumn): string {
   }
 }
 
-function downloadCsv(columns: readonly LogColumn[], rows: readonly ObserveLogRow[]) {
-  const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
-  const lines = [columns, ...rows.map((log) => columns.map((column) => logCell(log, column)))].map((row) =>
-    row.map(quote).join(','),
-  );
-  const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' }));
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = 'logs.csv';
-  anchor.click();
-  URL.revokeObjectURL(url);
-}
-
 /** One record's instant in full → "17 Dec 2026 · 14:59:46.328 UTC". */
 function fullTime(iso: string, timeZone: TimeZoneMode): string {
   const zone = timeZone === 'utc' ? 'UTC' : undefined;
@@ -353,7 +341,10 @@ export function LogsView(props: LogsPanelProps) {
             </>
           )}
         </Dropdown>
-        <IconButton label="Download CSV" onClick={() => downloadCsv(columns, rows)}>
+        <IconButton
+          label="Download CSV"
+          onClick={() => downloadCsv('logs.csv', [columns, ...rows.map((row) => columns.map((column) => logCell(row, column)))])}
+        >
           <Download size={15} aria-hidden="true" />
         </IconButton>
         {page && (

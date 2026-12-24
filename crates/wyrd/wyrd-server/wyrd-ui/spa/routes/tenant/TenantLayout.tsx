@@ -22,10 +22,12 @@ import { isValidTenantKey } from '@spa/lib/tenant';
 
 type LogoutHandler = () => Promise<{ ok: true } | { ok: false; problem: ShownProblem }>;
 type RecordRecentHandler = (entry: RecentEntry) => void;
+type ForgetRecentHandler = (key: string) => void;
 
 const TenantSessionContext = createContext<BrowserSessionView | null>(null);
 const TenantLogoutContext = createContext<LogoutHandler | null>(null);
 const TenantRecordRecentContext = createContext<RecordRecentHandler>(() => {});
+const TenantForgetRecentContext = createContext<ForgetRecentHandler>(() => {});
 const ShellSlotsContext = createContext<{ topBar: HTMLElement | null; sidebar: HTMLElement | null }>({ topBar: null, sidebar: null });
 
 /** Render a page's actions in the shell's top bar, before the account menu. */
@@ -75,6 +77,11 @@ export function useTenantLogout(): LogoutHandler {
 /** Record one loaded record in the tab-local Recent list (max 5 distinct entries, zero reads, cleared on identity change). */
 export function useRecordRecent(): RecordRecentHandler {
   return use(TenantRecordRecentContext);
+}
+
+/** Drop one record from Recent by its key once the reader can no longer read it. */
+export function useForgetRecent(): ForgetRecentHandler {
+  return use(TenantForgetRecentContext);
 }
 
 export default function TenantLayout({ controller }: { controller: SessionController }) {
@@ -286,6 +293,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     },
     [controller],
   );
+  const forgetRecent = useCallback((key: string) => controller.forgetRecent(key), [controller]);
 
   if (!validTenant) {
     return (
@@ -359,25 +367,27 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     <TenantSessionContext value={session}>
       <TenantLogoutContext value={handleLogout}>
         <TenantRecordRecentContext value={recordRecent}>
-          <ShellSlotsContext value={slots}>
-            <WorkspaceShell
-              tenantKey={session.tenant}
-              tenantName={session.tenant_name}
-              viewerName={viewerName}
-              viewerDetail={viewerDetail}
-              recent={recent}
-              onSignOut={handleShellSignOut}
-              topBarActionsRef={topBarRef}
-              sidebarExtraRef={sidebarRef}
-            >
-              {logoutProblem && (
-                <div className="px-6 pt-4">
-                  <ProblemNotice problem={logoutProblem} />
-                </div>
-              )}
-              <Outlet />
-            </WorkspaceShell>
-          </ShellSlotsContext>
+          <TenantForgetRecentContext value={forgetRecent}>
+            <ShellSlotsContext value={slots}>
+              <WorkspaceShell
+                tenantKey={session.tenant}
+                tenantName={session.tenant_name}
+                viewerName={viewerName}
+                viewerDetail={viewerDetail}
+                recent={recent}
+                onSignOut={handleShellSignOut}
+                topBarActionsRef={topBarRef}
+                sidebarExtraRef={sidebarRef}
+              >
+                {logoutProblem && (
+                  <div className="px-6 pt-4">
+                    <ProblemNotice problem={logoutProblem} />
+                  </div>
+                )}
+                <Outlet />
+              </WorkspaceShell>
+            </ShellSlotsContext>
+          </TenantForgetRecentContext>
         </TenantRecordRecentContext>
       </TenantLogoutContext>
     </TenantSessionContext>

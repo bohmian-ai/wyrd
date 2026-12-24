@@ -26,6 +26,7 @@ import type {
   ObserveShortLinkState,
   ObserveSortDirection,
   ObserveTraceSortField,
+  QueryParam,
   RumExplorerTab,
   TraceLogScope,
   TraceOriginState,
@@ -822,25 +823,37 @@ export function parseExecutionSearch(params: RawSearch, raw: RawSearch): SearchR
   });
 }
 
+/** The Bifrost sections that share `/query`. */
+const QUERY_TABS = ['workbench', 'tables', 'saved'] as const;
+export type QueryTab = (typeof QUERY_TABS)[number];
+
+function isQueryParam(value: unknown): value is QueryParam {
+  return value === null || ['string', 'number', 'boolean'].includes(typeof value);
+}
+
+/** Positional parameters carried by a link, none when absent, or null when they are not a JSON array of scalars. */
+export function parseQueryParams(raw: unknown): readonly QueryParam[] | null {
+  if (raw === undefined) return [];
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return Array.isArray(parsed) && parsed.every(isQueryParam) ? parsed : null;
+}
+
 export function parseQuerySearch(raw: RawSearch): SearchResult<RawSearch> {
   return checked(raw, () => {
     range(raw);
+    oneOf(raw, 'tab', QUERY_TABS);
     const sql = rawText(raw, 'sql');
     const asset = uuid(raw, 'asset');
     if (sql !== undefined && asset !== undefined) refuse('sql', 'and `asset` cannot both be given.');
     if (integer(raw, 'revision', 1) !== undefined && asset === undefined) refuse('revision', 'needs `asset`.');
-    if (raw.params === undefined) return;
-    let values: unknown = raw.params;
-    if (typeof values === 'string') {
-      try {
-        values = JSON.parse(values);
-      } catch {
-        refuse('params', 'must be a JSON array.');
-      }
-    }
-    if (!Array.isArray(values) || values.some((value) => typeof value === 'object' && value !== null)) {
-      refuse('params', 'must be a JSON array of scalar values.');
-    }
+    if (parseQueryParams(raw.params) === null) refuse('params', 'must be a JSON array of scalar values.');
   });
 }
 

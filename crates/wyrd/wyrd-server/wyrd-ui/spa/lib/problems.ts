@@ -116,6 +116,11 @@ export function shownProblem(cause: unknown): ShownProblem {
   return cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network');
 }
 
+/** Whether a failed refresh withdraws what is already on screen; any other failure keeps it. */
+export function isWithdrawn(cause: unknown): boolean {
+  return cause instanceof SpaHttpError && [401, 403, 404].includes(cause.status);
+}
+
 /** Return whether `cause` represents a cancelled fetch or aborted `SpaHttpError`. */
 export function isAbortError(cause: unknown): boolean {
   if (cause instanceof SpaHttpError) return cause.kind === 'aborted';

@@ -87,7 +87,7 @@ test('each mode block draws native scrollbars and controls in its own scheme', (
     const start = css.indexOf(`[data-mode="${mode}"] {`);
     const body = css.slice(start, css.indexOf('}', start));
     assert.match(body, new RegExp(`color-scheme: ${mode};`), `brand/theme.css ${mode}`);
-    assert.match(body, /scrollbar-color: var\(--muted\) transparent;/, `brand/theme.css ${mode}`);
+    assert.match(body, /scrollbar-color: var\(--border\) transparent;/, `brand/theme.css ${mode}`);
   }
 });
 

@@ -23,6 +23,7 @@ import { Link, useLocation, useNavigate, useRouterState } from '@tanstack/react-
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   Activity,
+  Bookmark,
   Boxes,
   ChartLine,
   ChevronRight,
@@ -43,12 +44,13 @@ import {
   ShieldCheck,
   SquareTerminal,
   Sun,
+  Table2,
   User,
   Waypoints,
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
-import type { ObserveTab } from '../lib/investigation';
+import type { ObserveTab, QueryTab } from '../lib/investigation';
 import type { RecentEntry } from '../lib/session';
 import {
   MAX_SIDEBAR_WIDTH,
@@ -66,8 +68,8 @@ type ShellSection = {
   readonly label: string;
   readonly suffix: string;
   readonly icon: LucideIcon;
-  /** Observe keeps its sections in one route's `tab` search value. */
-  readonly tab?: ObserveTab;
+  /** Observe and Bifrost each keep their sections in one route's `tab` search value. */
+  readonly tab?: ObserveTab | QueryTab;
   /** Fixed search for a section that is a filtered view of another product's route. */
   readonly search?: Readonly<Record<string, string>>;
   /** Breadcrumb text, when it differs from `label`. */
@@ -129,7 +131,17 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     icon: Waypoints,
     sections: [{ label: 'Gateway', suffix: '/settings/gateway', icon: Waypoints, crumb: 'Overview' }],
   },
-  { id: 'bifrost', label: 'Bifrost', suffix: '/query', icon: Database, sections: [{ label: 'SQL Workbench', suffix: '/query', icon: SquareTerminal }] },
+  {
+    id: 'bifrost',
+    label: 'Bifrost',
+    suffix: '/query',
+    icon: Database,
+    sections: [
+      { label: 'SQL Workbench', suffix: '/query', icon: SquareTerminal, tab: 'workbench' },
+      { label: 'Tables', suffix: '/query', icon: Table2, tab: 'tables' },
+      { label: 'Saved', suffix: '/query', icon: Bookmark, tab: 'saved' },
+    ],
+  },
   {
     id: 'settings',
     label: 'Settings',
@@ -149,13 +161,14 @@ function productAt(path: string): RailProduct | undefined {
 }
 
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
+  if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
   if (product?.id !== 'observe') return product?.sections[0];
   if (under(path, '/dashboards')) return undefined;
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');
   return product.sections.find((section) => section.tab === shown);
 }
 
-/** Breadcrumb text for the page inside its product; undefined when an Observe link names no known tab. */
+/** Breadcrumb text for the page inside its product; undefined when a link names no known tab. */
 function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
   if (!product) return 'Shared link';
   if (under(path, '/verify/executions')) return 'Execution';
@@ -240,6 +253,15 @@ export function WorkspaceShell({
   // An open drawer must not survive the desktop breakpoint, where it would trap focus unseen.
   if (desktop && drawerOpen) setDrawerOpen(false);
 
+  // Links a Bifrost page puts in the drawer cannot close it themselves, so arriving at another view does.
+  const { tab: shownTab, asset: shownAsset } = search as { tab?: unknown; asset?: unknown };
+  const place = under(path, '/query') ? JSON.stringify([shownTab, shownAsset]) : '';
+  const [drawerPlace, setDrawerPlace] = useState(place);
+  if (place !== drawerPlace) {
+    setDrawerPlace(place);
+    setDrawerOpen(false);
+  }
+
   // Clear the jump text once a navigation resolves; a cancelled one (failed route chunk) keeps it.
   const resolvedHref = useRouterState({ select: (state) => state.resolvedLocation?.href });
   const [jumpHref, setJumpHref] = useState(resolvedHref);
@@ -319,9 +341,10 @@ export function WorkspaceShell({
       : [];
   const shownRecent = recent.filter((entry) => matches(entry.label));
 
-  /** Switching Observe sections keeps the time range being investigated. */
+  /** Switching Observe sections keeps the time range being investigated; switching Bifrost sections keeps the open definition. */
   function sectionSearch(item: ShellSection): Record<string, unknown> {
     if (!item.tab) return { ...item.search };
+    if (item.suffix === '/query') return { ...(under(path, '/query') ? search : {}), tab: item.tab };
     const { from, to } = under(path, '/observe') ? (search as { from?: unknown; to?: unknown }) : {};
     return { tab: item.tab, ...(from !== undefined && to !== undefined && { from, to }) };
   }
@@ -329,7 +352,7 @@ export function WorkspaceShell({
   function handleJumpKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
     if (event.key !== 'Enter' || !needle) return;
     const first = groups[0]?.sections[0];
-    if (first) void navigate({ to: `${base}${first.suffix}`, search: sectionSearch(first) as never });
+    if (first) void navigate({ to: `${base}${first.suffix}`, search: sectionSearch(first) as never, resetScroll: false });
     else if (shownRecent[0]) void navigate({ href: shownRecent[0].href });
     else return;
     closeDrawer();
@@ -440,6 +463,7 @@ export function WorkspaceShell({
                     <Link
                       to={`${base}${item.suffix}`}
                       search={sectionSearch(item) as never}
+                      resetScroll={false}
                       activeOptions={{ exact: true }}
                       onClick={closeDrawer}
                       aria-current={active ? 'page' : undefined}
@@ -457,33 +481,36 @@ export function WorkspaceShell({
         {needle && groups.length === 0 && <p className="m-0 mt-5 px-[9px] text-[13px] text-[var(--muted)]">No matching pages</p>}
       </nav>
 
-      <div data-testid="sidebar-recent" className="shrink-0">
-        <h2 className={SIDEBAR_HEADING}>Recent</h2>
-        {shownRecent.length === 0 ? (
-          <p className="m-0 px-[9px] py-1 text-[13px] text-[var(--muted)]">{recent.length === 0 ? 'No recent items' : 'No matching items'}</p>
-        ) : (
-          <ul className="m-0 list-none p-0">
-            {shownRecent.map((entry) => {
-              const Icon = productAt(entry.href.split(/[?#]/)[0]?.slice(base.length) ?? '')?.icon ?? History;
-              return (
-                <li key={entry.key}>
-                  <Link to={entry.href} activeOptions={{ exact: true }} onClick={closeDrawer} title={entry.label} className={SIDEBAR_LINK}>
-                    <Icon size={16} aria-hidden="true" className="shrink-0" />
-                    <span className="truncate">{entry.label}</span>
-                  </Link>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+      {/* Bifrost lists its own recently opened definitions; a jump still searches every recent item. */}
+      {(product?.id !== 'bifrost' || needle) && (
+        <div data-testid="sidebar-recent" className="shrink-0">
+          <h2 className={SIDEBAR_HEADING}>Recent</h2>
+          {shownRecent.length === 0 ? (
+            <p className="m-0 px-[9px] py-1 text-[13px] text-[var(--muted)]">{recent.length === 0 ? 'No recent items' : 'No matching items'}</p>
+          ) : (
+            <ul className="m-0 list-none p-0">
+              {shownRecent.map((entry) => {
+                const Icon = productAt(entry.href.split(/[?#]/)[0]?.slice(base.length) ?? '')?.icon ?? History;
+                return (
+                  <li key={entry.key}>
+                    <Link to={entry.href} activeOptions={{ exact: true }} onClick={closeDrawer} title={entry.label} className={SIDEBAR_LINK}>
+                      <Icon size={16} aria-hidden="true" className="shrink-0" />
+                      <span className="truncate">{entry.label}</span>
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
 
-      <div ref={sidebarExtraRef} className="mt-4 shrink-0 border-t border-[var(--border)] pt-2 empty:hidden" />
+      <div ref={sidebarExtraRef} className="mt-4 min-w-0 shrink-0 border-t border-[var(--border)] pt-2 empty:hidden" />
     </>
   );
 
   const sidebar = (
-    <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-[var(--nav-surface)] px-2.5 pb-2.5">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-x-hidden overflow-y-auto bg-[var(--nav-surface)] px-2.5 pb-2.5">
       <div className="flex h-12 shrink-0 items-center gap-1.5 px-1 text-[14px] font-medium" title={tenantKey}>
         <span className="font-[family-name:var(--font-wordmark)] text-[21px] leading-none tracking-[-0.04em] text-[var(--declare)]">Wyrd</span>
         <span aria-hidden="true" className="text-[var(--muted)]">

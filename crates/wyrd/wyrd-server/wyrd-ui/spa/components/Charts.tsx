@@ -667,26 +667,31 @@ export function TimelineChart({
   syncKey,
   colors = TIMELINE_COLORS,
   timeAxis = true,
+  legend = true,
 }: TimePlotProps & {
   /** Series colors as `var(--token)` references. */
   readonly colors?: readonly string[];
   /** Whether the time axis is labelled. */
   readonly timeAxis?: boolean;
+  /** Off when the caller names the series beside its own heading. */
+  readonly legend?: boolean;
 }) {
   if (!hasSamples(plot)) return <PlotEmpty height={height} />;
   return (
     <div className="select-none">
-      <div
-        className="mb-1 flex min-h-4 flex-wrap items-center gap-3 text-[11px] text-[var(--muted)]"
-        style={syncKey ? { paddingLeft: SYNCED_LEFT } : undefined}
-      >
-        {plot.series.map((series, index) => (
-          <span key={series.id} data-legend-series={series.id} className="inline-flex items-center gap-1">
-            <Swatch color={colors[index % colors.length]} />
-            {series.label}
-          </span>
-        ))}
-      </div>
+      {legend && (
+        <div
+          className="mb-1 flex min-h-4 flex-wrap items-center gap-3 text-[11px] text-[var(--muted)]"
+          style={syncKey ? { paddingLeft: SYNCED_LEFT } : undefined}
+        >
+          {plot.series.map((series, index) => (
+            <span key={series.id} data-legend-series={series.id} className="inline-flex items-center gap-1">
+              <Swatch color={colors[index % colors.length]} />
+              {series.label}
+            </span>
+          ))}
+        </div>
+      )}
       <TimeCanvas
         plot={plot}
         colors={colors}

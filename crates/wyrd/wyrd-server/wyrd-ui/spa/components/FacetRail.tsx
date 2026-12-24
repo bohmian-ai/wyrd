@@ -23,6 +23,8 @@ export interface FacetRailField<TField extends string> {
   readonly selected: readonly string[];
   /** A value as readers know it; without one the server's label or the value itself is shown. */
   readonly valueLabel?: (value: string) => string | undefined;
+  /** Draws a value with more than text, such as a symbol; its label stays the tooltip. */
+  readonly renderValue?: (value: string) => ReactNode;
 }
 
 export interface FacetRailProps<TField extends string> {
@@ -39,9 +41,10 @@ export interface FacetRailProps<TField extends string> {
   /**
    * `rail` is a boxed column beside the results. `sidebar` is flat rows under a
    * Filters heading for the shell's sidebar, and `drawer` is the same rows for a
-   * container that already has a title.
+   * container that already has a title. `menu` drops the field headings too, for
+   * a dropdown that names its one field.
    */
-  readonly variant?: 'rail' | 'sidebar' | 'drawer';
+  readonly variant?: 'rail' | 'sidebar' | 'drawer' | 'menu';
 }
 
 /** Continuation pages of one field, valid only for the population they were read from. */
@@ -146,34 +149,37 @@ export function FacetRail<TField extends string>({
                   data-facet-field={field.id}
                   className={cn(read && 'mb-1 border-b border-[var(--border)] pb-1.5 last:border-b-0')}
                 >
-                  <button
-                    type="button"
-                    aria-expanded={read !== undefined}
-                    onClick={() => onToggleField(field.id)}
-                    className={cn(
-                      'flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-1.5 text-left text-[13px] text-[var(--muted)] hover:text-[var(--declare)]',
-                      read && 'font-semibold text-[var(--text)]',
-                      FOCUS,
-                      'focus-visible:-outline-offset-2',
-                    )}
-                  >
-                    {read ? (
-                      <ChevronDown size={14} aria-hidden="true" className="shrink-0" />
-                    ) : (
-                      <ChevronRight size={14} aria-hidden="true" className="shrink-0" />
-                    )}
-                    <span className="truncate">{field.title}</span>
-                    {field.selected.length > 0 && (
-                      <span className="ml-auto rounded-sm bg-[var(--declare-soft)] px-1.5 text-[12px] font-semibold text-[var(--declare)]">
-                        {field.selected.length}
-                      </span>
-                    )}
-                  </button>
+                  {variant !== 'menu' && (
+                    <button
+                      type="button"
+                      aria-expanded={read !== undefined}
+                      onClick={() => onToggleField(field.id)}
+                      className={cn(
+                        'flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-1.5 text-left text-[13px] text-[var(--muted)] hover:text-[var(--declare)]',
+                        read && 'font-semibold text-[var(--text)]',
+                        FOCUS,
+                        'focus-visible:-outline-offset-2',
+                      )}
+                    >
+                      {read ? (
+                        <ChevronDown size={14} aria-hidden="true" className="shrink-0" />
+                      ) : (
+                        <ChevronRight size={14} aria-hidden="true" className="shrink-0" />
+                      )}
+                      <span className="truncate">{field.title}</span>
+                      {field.selected.length > 0 && (
+                        <span className="ml-auto rounded-sm bg-[var(--declare-soft)] px-1.5 text-[12px] font-semibold text-[var(--declare)]">
+                          {field.selected.length}
+                        </span>
+                      )}
+                    </button>
+                  )}
                   {read && (
                     <FacetValues
                       flat
                       selected={field.selected}
                       valueLabel={field.valueLabel}
+                      renderValue={field.renderValue}
                       results={read.results}
                       onToggle={(value) => onToggleValue(field.id, value)}
                       onMore={(cursor) => showMore(field.id, cursor)}
@@ -254,6 +260,7 @@ export function FacetRail<TField extends string>({
                 <FacetValues
                   selected={field.selected}
                   valueLabel={field.valueLabel}
+                  renderValue={field.renderValue}
                   results={read.results}
                   onToggle={(value) => onToggleValue(field.id, value)}
                   onMore={(cursor) => showMore(field.id, cursor)}
@@ -276,6 +283,7 @@ function FacetValues({
   flat = false,
   selected,
   valueLabel,
+  renderValue,
   results,
   onToggle,
   onMore,
@@ -284,6 +292,7 @@ function FacetValues({
   readonly flat?: boolean;
   readonly selected: readonly string[];
   readonly valueLabel?: (value: string) => string | undefined;
+  readonly renderValue?: (value: string) => ReactNode;
   readonly results: readonly FacetPageResult[];
   readonly onToggle: (value: string) => void;
   readonly onMore: (cursor: string) => void;
@@ -317,7 +326,7 @@ function FacetValues({
               onChange={() => onToggle(value)}
               label={
                 <span className={cn('truncate', !flat && 'max-w-[140px]')} title={labelText}>
-                  {labelText}
+                  {renderValue?.(value) ?? labelText}
                 </span>
               }
               className={cn(

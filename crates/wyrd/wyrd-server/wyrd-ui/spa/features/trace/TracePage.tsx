@@ -13,6 +13,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { Activity, Bot, Database, Globe } from 'lucide-react';
 import { ReadState, readProblem } from '@spa/components/FacetRail';
 import { ShareDialog } from '@spa/components/ShareDialog';
+import { useDock } from '@spa/components/dock';
 import {
   Badge,
   Button,
@@ -195,7 +196,7 @@ function TraceInspector({
   const selectedSpanId = selection.span ?? null;
 
   const [timeZone] = useState(readTimeZoneMode);
-  const [dockMode, setDockMode] = useState<'right' | 'bottom'>('right');
+  const [dockMode, flipDock] = useDock();
   const [dockSize, setDockSize] = useState(380);
   const scrollParentRef = useRef<HTMLDivElement>(null);
 
@@ -329,7 +330,7 @@ function TraceInspector({
             <Button
               type="button"
               size="xs"
-              onClick={() => setDockMode((m) => (m === 'right' ? 'bottom' : 'right'))}
+              onClick={flipDock}
             >
               Dock: {dockMode}
             </Button>

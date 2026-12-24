@@ -36,6 +36,7 @@
   --color-ok-text: var(--ok-text);
   --color-warn-text: var(--warn-text);
   --color-danger-text: var(--danger-text);
+  --color-info-text: var(--info-text);
   --color-failure: var(--failure);
   --color-code-bg: var(--code-bg);
   --color-code-text: var(--code-text);
@@ -54,6 +55,10 @@
   --color-series-3: var(--series-3);
   --color-series-4: var(--series-4);
   --color-series-5: var(--series-5);
+  --color-service-0: var(--service-0);
+  --color-service-1: var(--service-1);
+  --color-service-2: var(--service-2);
+  --color-service-3: var(--service-3);
   --color-rail: var(--rail);
   --color-rail-active: var(--rail-active);
   --color-rail-text: var(--rail-text);
@@ -109,6 +114,7 @@
   --ok-text: #14603c;
   --warn-text: #94500d;
   --danger-text: #a32630;
+  --info-text: #4074ae;
   --failure: #cd5154;
 
   /* code */
@@ -133,6 +139,10 @@
   --series-3: #926596;
   --series-4: #642d66;
   --series-5: #61751c;
+  --service-0: #86518a;
+  --service-1: #4074ae;
+  --service-2: #267b75;
+  --service-3: #ac641a;
 
   /* rail */
   --rail: #311832;
@@ -193,6 +203,7 @@
   --ok-text: #a9dfb6;
   --warn-text: #ffc07d;
   --danger-text: #ff968d;
+  --info-text: #8bbafe;
   --failure: #ff8985;
 
   /* code */
@@ -217,6 +228,10 @@
   --series-3: #b98cca;
   --series-4: #e1affb;
   --series-5: #c5e557;
+  --service-0: #c799d8;
+  --service-1: #8bbafe;
+  --service-2: #6bc7b6;
+  --service-3: #eab26c;
 
   /* rail */
   --rail: #241329;

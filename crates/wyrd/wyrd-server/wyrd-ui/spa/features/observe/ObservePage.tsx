@@ -8,26 +8,27 @@
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useQueries, useQuery, type UseQueryResult } from '@tanstack/react-query';
-import { Download, Filter, WrapText, X } from 'lucide-react';
+import { useQueries, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
+import { ChevronDown, Filter, Layers, RefreshCw, Server, X } from 'lucide-react';
 import { MultiSeriesChart, TimelineChart, formatQuantity, type PlotSeries, type Quantity } from '@spa/components/Charts';
 import {
   FacetRail,
-  HoldRegion,
   PageControls,
   PhaseNotice,
   PredicateBar,
   ReadState,
+  type FacetRailProps,
 } from '@spa/components/FacetRail';
-import { InvestigationBar } from '@spa/components/InvestigationBar';
+import { InvestigationBar, InvestigationLinks } from '@spa/components/InvestigationBar';
 import {
   Badge,
   Button,
   Checkbox,
+  Chip,
   Drawer,
+  Dropdown,
   EmptyState,
   Input,
-  KeyValueList,
   MetricCard,
   Notice,
   PageHeader,
@@ -62,7 +63,6 @@ import type {
 } from '@spa/generated/contracts';
 import { fmtCount, fmtDuration, fmtNumber, fmtShortId } from '@spa/lib/format';
 import {
-  LOG_COLUMNS,
   LOG_FACETS,
   METRIC_AGGREGATIONS,
   OBSERVE_DEFAULT_RANGE_MS,
@@ -78,7 +78,6 @@ import {
   withDefaultRange,
   type InvestigationLifecycle,
   type InvestigationReads,
-  type LogColumn,
   type ObserveFacet,
   type ObserveSearch,
   type ObserveSelectionKey,
@@ -87,7 +86,6 @@ import {
 import {
   facetFieldQueryOptions,
   observeAttributeKeysQueryOptions,
-  observeLogDetailQueryOptions,
   observeLogsSearchQueryOptions,
   observeLogsTimelineQueryOptions,
   observeMetricGroupKeysQueryOptions,
@@ -109,7 +107,8 @@ import {
   type TimeZoneMode,
   type UtcRange,
 } from '@spa/lib/time';
-import { useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { SidebarExtra, TopBarActions, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { LogsView, SeverityMark } from './LogsView';
 
 type AppliedObserveSearch = ObserveSearch & UtcRange;
 type ObserveInvestigation = InvestigationLifecycle<AppliedObserveSearch, ObserveLogRow>;
@@ -124,6 +123,8 @@ interface PanelProps {
 }
 
 type PageRead<T> = Pick<UseQueryResult<T, Error>, 'data' | 'error' | 'isFetching' | 'refetch'>;
+
+export type LogsPanelProps = PanelProps & { readonly query: PageRead<ObserveLogsSearchResponse> };
 
 const OVERVIEW_SECTIONS: readonly { readonly id: ObserveOverviewSectionKind; readonly title: string }[] = [
   { id: 'trace_totals', title: 'Traces' },
@@ -154,6 +155,8 @@ const FACETS: Readonly<Record<ObserveFacet, { readonly title: string; readonly k
   gen_ai_request_model: { title: 'GenAI Model', key: 'model' },
   http_request_method: { title: 'HTTP Method', key: 'method' },
 };
+
+const LOG_FACET_ORDER: readonly (typeof LOG_FACETS)[number][] = ['severity_text', 'service_name', 'deployment_environment'];
 
 const COUNT: Quantity = { kind: 'count' };
 const TABLE_HEAD = 'border-b border-[var(--border-soft)] text-[11px] uppercase text-[var(--muted)]';
@@ -389,17 +392,6 @@ function TraceLink({
   );
 }
 
-function downloadCsv(filename: string, headers: readonly string[], rows: readonly (readonly string[])[]) {
-  const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
-  const lines = [headers, ...rows].map((row) => row.map(quote).join(','));
-  const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' }));
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  URL.revokeObjectURL(url);
-}
-
 /* ── Page ──────────────────────────────────────────────────────────────── */
 
 export default function ObservePage({
@@ -455,7 +447,7 @@ function ObserveWorkbench({
     reads: (search) => pageReads(tenant, viewer, search),
     rowIdentity: (row) => row.row_id,
   });
-  const { view, live, hold } = investigation;
+  const { view, hold } = investigation;
   const tab = view.tab ?? 'overview';
 
   const logsQuery = useQuery({
@@ -474,14 +466,6 @@ function ObserveWorkbench({
     ...observeMetricPointsQueryOptions(tenant, viewer, pointsRequest(view)),
     enabled: tab === 'metrics',
   });
-  const executed = {
-    overview: undefined,
-    logs: logsQuery.data,
-    traces: tracesQuery.data,
-    spans: spansQuery.data,
-    metrics: pointsQuery.data,
-    rum: undefined,
-  }[tab];
 
   // An open record is being read, so live rows behind it stay where they are.
   const detailOpen = tab === 'logs' && view.log !== undefined;
@@ -491,16 +475,20 @@ function ObserveWorkbench({
   }, [detailOpen]);
 
   const panel: PanelProps = { tenant, viewer, base, timeZone, investigation };
-  const liveControls =
-    tab === 'logs'
-      ? {
-          live: live.status !== 'paused',
-          onLiveToggle: investigation.setLive,
-          liveHeld: live.status === 'held',
-          liveArrivals: live.status === 'held' ? live.arrivals.size : 0,
-          onLiveResume: investigation.resume,
-        }
-      : {};
+  function changeTimeZone(next: TimeZoneMode) {
+    setTimeZone(next);
+    writeTimeZoneMode(next);
+  }
+
+  if (tab === 'logs') return <LogsPanel {...panel} query={logsQuery} onTimeZoneChange={changeTimeZone} />;
+
+  const executed = {
+    overview: undefined,
+    traces: tracesQuery.data,
+    spans: spansQuery.data,
+    metrics: pointsQuery.data,
+    rum: undefined,
+  }[tab];
 
   return (
     <div className="flex min-h-full flex-col">
@@ -515,11 +503,7 @@ function ObserveWorkbench({
             canResetRange={investigation.canResetZoom}
             onResetRange={investigation.resetZoom}
             timeZone={timeZone}
-            onTimeZoneChange={(next) => {
-              setTimeZone(next);
-              writeTimeZoneMode(next);
-            }}
-            {...liveControls}
+            onTimeZoneChange={changeTimeZone}
             shareTarget={() => shareTarget(view)}
             openInQuery={
               executed?.executed_sql
@@ -559,16 +543,12 @@ function ObserveWorkbench({
           onDraft={investigation.setDraft}
           onApply={investigation.applyDraft}
         >
-          <AttributePicker key={tab} {...panel} signal={tab} />
+          {tab !== 'metrics' && <ScopeMenus {...panel} tab={tab} />}
+          <AttributePicker {...panel} signal={tab} />
         </PredicateBar>
       )}
 
       {tab === 'overview' && <OverviewPanel {...panel} />}
-      {tab === 'logs' && (
-        <FacetedPanel {...panel} tab={tab}>
-          <LogsPanel {...panel} query={logsQuery} />
-        </FacetedPanel>
-      )}
       {(tab === 'traces' || tab === 'spans') && (
         <FacetedPanel {...panel} tab={tab}>
           <TraceActivity {...panel} tab={tab} />
@@ -587,96 +567,279 @@ function ObserveWorkbench({
 
 /** Attribute discovery. It reads only while open, and a predicate can always be typed without it. */
 function AttributePicker({
+  toolbar = false,
+  ...props
+}: PanelProps & { readonly signal: ObserveSignalKind; readonly toolbar?: boolean }) {
+  return (
+    <Dropdown
+      panelLabel="Attributes"
+      trigger="Attributes…"
+      triggerVariant={toolbar ? 'ghost' : 'default'}
+      triggerClassName={cn(toolbar && 'px-2 text-[13px]')}
+      align={toolbar ? 'end' : 'start'}
+      className={cn('w-[320px] p-2', toolbar && 'max-[900px]:right-auto max-[900px]:left-0')}
+    >
+      {(close) => <AttributeKeys {...props} onPicked={close} />}
+    </Dropdown>
+  );
+}
+
+function AttributeKeys({
   tenant,
   viewer,
   investigation,
   signal,
-}: PanelProps & { readonly signal: ObserveSignalKind }) {
-  const [open, setOpen] = useState(false);
+  onPicked,
+}: PanelProps & { readonly signal: ObserveSignalKind; readonly onPicked: () => void }) {
   const [text, setText] = useState('');
   const search = useSettled(text.trim());
   const { view, draft, setDraft } = investigation;
-  const query = useQuery({
-    ...observeAttributeKeysQueryOptions(tenant, viewer, {
+  const query = useQuery(
+    observeAttributeKeysQueryOptions(tenant, viewer, {
       signal,
       from: view.from,
       to: view.to,
       limit: 50,
       ...(search ? { search } : {}),
     }),
-    enabled: open,
-  });
+  );
   return (
-    <div className="relative">
-      <Button type="button" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
-        Attributes…
-      </Button>
-      {open && (
-        <div className="absolute left-0 top-full z-20 mt-1 grid w-[320px] gap-2 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] p-2">
-          <Input
-            type="search"
-            aria-label="Search attributes"
-            placeholder="Search attributes…"
-            value={text}
-            onChange={(event) => setText(event.currentTarget.value)}
-            className="h-7 text-[12px]"
-          />
-          <ReadState query={query} loading="Loading attributes…">
-            {(data) =>
-              data.keys.length === 0 ? (
-                <p className="m-0 text-[12px] text-[var(--muted)]">No attributes in this window.</p>
-              ) : (
-                <ul className="m-0 max-h-[240px] list-none overflow-auto p-0">
-                  {data.keys.map(({ column, key }) => (
-                    <li key={`${column}:${key}`}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const term = `${column} ->> '${key.replaceAll("'", "''")}' = ''`;
-                          setDraft(draft.trim() ? `${draft} AND ${term}` : term);
-                          setOpen(false);
-                        }}
-                        className="w-full cursor-pointer truncate border-0 bg-transparent px-1.5 py-1 text-left font-mono text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)]"
-                      >
-                        {column}.{key}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )
-            }
-          </ReadState>
-        </div>
-      )}
+    <div className="grid gap-2">
+      <Input
+        type="search"
+        aria-label="Search attributes"
+        placeholder="Search attributes…"
+        value={text}
+        onChange={(event) => setText(event.currentTarget.value)}
+        className="h-7 text-[12px]"
+      />
+      <ReadState query={query} loading="Loading attributes…">
+        {(data) =>
+          data.keys.length === 0 ? (
+            <p className="m-0 text-[12px] text-[var(--muted)]">No attributes in this window.</p>
+          ) : (
+            <ul className="m-0 max-h-[240px] list-none overflow-auto p-0">
+              {data.keys.map(({ column, key }) => (
+                <li key={`${column}:${key}`}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const term = `${column} ->> '${key.replaceAll("'", "''")}' = ''`;
+                      setDraft(draft.trim() ? `${draft} AND ${term}` : term);
+                      onPicked();
+                    }}
+                    className="w-full cursor-pointer truncate border-0 bg-transparent px-1.5 py-1 text-left font-mono text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)]"
+                  >
+                    {column}.{key}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )
+        }
+      </ReadState>
     </div>
   );
 }
 
-function FacetedPanel({
-  tenant,
-  viewer,
-  investigation,
-  tab,
-  children,
-}: PanelProps & { readonly tab: FacetTab; readonly children: ReactNode }) {
+/** One signal's facets: what is selected, what is open, and the first page each field reads. */
+function facetRailProps({ tenant, viewer, investigation }: PanelProps, tab: FacetTab): FacetRailProps<ObserveFacet> {
   const { view, apply, show } = investigation;
   const expanded = expandedFacets(view, tab);
-  const fields: readonly ObserveFacet[] = tab === 'logs' ? LOG_FACETS : TRACE_FACETS;
+  const fields: readonly ObserveFacet[] = tab === 'logs' ? LOG_FACET_ORDER : TRACE_FACETS;
+  return {
+    tenantKey: tenant,
+    viewerId: viewer,
+    open: view.facetOpen !== 0,
+    onToggleOpen: () => show({ facetOpen: view.facetOpen === 0 ? undefined : 0 }),
+    fields: fields.map((id) => ({
+      id,
+      title: FACETS[id].title,
+      selected: view[FACETS[id].key] ?? [],
+      renderValue: id === 'severity_text' ? (value) => <SeverityMark severity={value} /> : undefined,
+    })),
+    expandedFields: expanded,
+    onToggleField: (id) => show({ facets: toggled(expanded, id) }),
+    onToggleValue: (id, value) => apply(selectionPatch(view, FACETS[id].key, value)),
+    facetInput: (id) => facetInput(view, tab, id),
+  };
+}
+
+const SCOPES = [
+  { field: 'service_name', Icon: Server, plural: 'services' },
+  { field: 'deployment_environment', Icon: Layers, plural: 'environments' },
+] as const;
+
+/**
+ * Service and Environment as toolbar menus over the same facet selections as the
+ * rail. A menu reads its values only while open, from the cache the rail fills.
+ */
+function ScopeMenus({ tab, ...panel }: PanelProps & { readonly tab: FacetTab }) {
+  const rail = facetRailProps(panel, tab);
+  return SCOPES.map(({ field, Icon, plural }) => {
+    const { title, key } = FACETS[field];
+    const selected = panel.investigation.view[key] ?? [];
+    const only = selected.length === 1 ? selected[0] || '(empty)' : undefined;
+    const label = only ?? `${selected.length === 0 ? 'All' : selected.length} ${plural}`;
+    return (
+      <Dropdown
+        key={field}
+        panelLabel={title}
+        triggerLabel={`${title} ${label}`}
+        triggerClassName="px-2.5 text-[13px]"
+        className="max-h-[360px] w-[240px] overflow-y-auto"
+        trigger={
+          <>
+            <Icon size={15} aria-hidden="true" />
+            <span title={selected.join(', ') || undefined} className="max-w-[160px] truncate">
+              {label}
+            </span>
+            <ChevronDown size={13} aria-hidden="true" className="text-[var(--muted)]" />
+          </>
+        }
+      >
+        {() => (
+          <FacetRail
+            {...rail}
+            variant="menu"
+            open
+            fields={rail.fields.filter(({ id }) => id === field)}
+            expandedFields={[field]}
+          />
+        )}
+      </Dropdown>
+    );
+  });
+}
+
+function FacetedPanel({
+  tab,
+  children,
+  ...panel
+}: PanelProps & { readonly tab: 'traces' | 'spans'; readonly children: ReactNode }) {
   return (
     <div className="flex min-h-0 flex-1">
-      <FacetRail
-        key={tab}
-        tenantKey={tenant}
-        viewerId={viewer}
-        open={view.facetOpen !== 0}
-        onToggleOpen={() => show({ facetOpen: view.facetOpen === 0 ? undefined : 0 })}
-        fields={fields.map((id) => ({ id, title: FACETS[id].title, selected: view[FACETS[id].key] ?? [] }))}
-        expandedFields={expanded}
-        onToggleField={(id) => show({ facets: toggled(expanded, id) })}
-        onToggleValue={(id, value) => apply(selectionPatch(view, FACETS[id].key, value))}
-        facetInput={(id) => facetInput(view, tab, id)}
-      />
+      <FacetRail key={tab} {...facetRailProps(panel, tab)} />
       <div className="min-w-0 flex-1 space-y-4 p-4">{children}</div>
+    </div>
+  );
+}
+
+/* ── Logs ──────────────────────────────────────────────────────────────── */
+
+/** Logs in the shell's own chrome: links in the top bar, facets in the sidebar, and one toolbar over the results. */
+function LogsPanel({
+  onTimeZoneChange,
+  ...props
+}: LogsPanelProps & { readonly onTimeZoneChange: (next: TimeZoneMode) => void }) {
+  const { tenant, viewer, timeZone, investigation, query } = props;
+  const { view, live, apply } = investigation;
+  const queryClient = useQueryClient();
+  /** Mounted only while the shell shows its sidebar; otherwise filters open in a drawer. */
+  const [sidebar, setSidebar] = useState<HTMLDivElement | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const facetRail = facetRailProps(props, 'logs');
+
+  /** Read the window on screen again: its page, its timeline, and every open facet. */
+  function refresh() {
+    const { population, support } = pageReads(tenant, viewer, view);
+    for (const read of population ? [population, ...support] : support) {
+      void queryClient.invalidateQueries({ queryKey: read.queryKey, exact: true });
+    }
+  }
+
+  // Service and Environment already show their selection on their own menus.
+  const chips = (view.severity ?? []).map((value) => (
+    <Chip
+      key={value}
+      onRemove={() => apply(selectionPatch(view, 'severity', value))}
+      removeLabel={`Remove severity filter ${value}`}
+      className="h-7 max-w-[280px]"
+    >
+      Severity <b className="font-semibold">{value}</b>
+    </Chip>
+  ));
+
+  return (
+    <div className="flex h-full flex-col">
+      <TopBarActions>
+        <InvestigationLinks
+          placement="topbar"
+          tenantKey={tenant}
+          range={view}
+          timeZone={timeZone}
+          shareTarget={() => shareTarget(view)}
+          openInQuery={
+            query.data?.executed_sql ? { sql: query.data.executed_sql, params: query.data.executed_params } : undefined
+          }
+        />
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          title="Refresh"
+          disabled={query.isFetching}
+          onClick={refresh}
+          className="text-[var(--text)]"
+        >
+          <RefreshCw size={14} aria-hidden="true" />
+          <span className="max-[900px]:sr-only">Refresh</span>
+        </Button>
+      </TopBarActions>
+      <SidebarExtra>
+        <div ref={setSidebar}>
+          <FacetRail {...facetRail} variant="sidebar" />
+        </div>
+      </SidebarExtra>
+      <Drawer open={drawerOpen && !sidebar} onOpenChange={setDrawerOpen} title="Filters" className="w-[320px]">
+        <FacetRail {...facetRail} open variant="drawer" />
+      </Drawer>
+
+      <PredicateBar
+        variant="toolbar"
+        ariaLabel="Observe WHERE filter"
+        placeholder="service_name = 'api' AND attributes ->> 'http.method' = 'POST'"
+        phase={investigation.phase}
+        committed={view.where}
+        draft={investigation.draft}
+        onDraft={investigation.setDraft}
+        onApply={investigation.applyDraft}
+      >
+        <ScopeMenus {...props} tab="logs" />
+        <InvestigationBar
+          variant="toolbar"
+          tenantKey={tenant}
+          range={view}
+          onRangeChange={({ from, to }) => apply({ from, to })}
+          timeZone={timeZone}
+          onTimeZoneChange={onTimeZoneChange}
+          live={live.status !== 'paused'}
+          onLiveToggle={investigation.setLive}
+          liveHeld={live.status === 'held'}
+          liveArrivals={live.status === 'held' ? live.arrivals.size : 0}
+          onLiveResume={investigation.resume}
+        >
+          <div className="flex min-w-0 flex-1 flex-wrap justify-end gap-1.5 max-[900px]:order-last max-[900px]:basis-full max-[900px]:justify-start max-[900px]:empty:hidden">
+            {chips}
+          </div>
+          {/* First on a narrow screen, where its left-aligned panel fits. */}
+          <div className="max-[900px]:order-first">
+            <AttributePicker {...props} signal="logs" toolbar />
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            aria-expanded={sidebar ? view.facetOpen !== 0 : drawerOpen}
+            onClick={sidebar ? facetRail.onToggleOpen : () => setDrawerOpen(true)}
+            className="px-2 text-[13px]"
+          >
+            <Filter size={14} aria-hidden="true" />
+            Filters
+          </Button>
+        </InvestigationBar>
+      </PredicateBar>
+
+      <LogsView {...props} />
     </div>
   );
 }
@@ -881,241 +1044,6 @@ function OverviewSection({
     default:
       return data satisfies never;
   }
-}
-
-/* ── Logs ──────────────────────────────────────────────────────────────── */
-
-function logCell(log: ObserveLogRow, column: LogColumn): string {
-  switch (column) {
-    case 'time':
-      return log.timestamp;
-    case 'severity':
-      return log.severity_text ?? '';
-    case 'service':
-      return log.service_name ?? '';
-    case 'body':
-      return log.body ?? '';
-    case 'trace':
-      return log.trace_id ?? '';
-  }
-}
-
-function LogsPanel(props: PanelProps & { readonly query: PageRead<ObserveLogsSearchResponse> }) {
-  const { tenant, viewer, base, timeZone, investigation, query } = props;
-  const { view, live, apply, show, brush } = investigation;
-  const [colWidths, setColWidths] = useState<Readonly<Record<string, number>>>({});
-  const timeline = useQuery(observeLogsTimelineQueryOptions(tenant, viewer, windowRequest(view, 'logs')));
-  const columns = view.cols ?? LOG_COLUMNS;
-  const wrap = view.wrap === 1;
-  const dir = view.dir ?? 'desc';
-  const rows = live.status === 'held' ? live.rows : (query.data?.items ?? []);
-  const resize = (column: string, by: number) =>
-    setColWidths((widths) => ({ ...widths, [column]: Math.max(80, (widths[column] ?? 160) + by) }));
-  const open = (log: ObserveLogRow) => show({ log: { row_id: log.row_id, timestamp: log.timestamp } });
-
-  return (
-    <>
-      <Section title="Logs timeline">
-        <ReadState query={timeline} loading="Loading timeline…">
-          {(data) => {
-            const errors = (bucket: (typeof data.buckets)[number]) =>
-              (bucket.by_severity.ERROR ?? 0) + (bucket.by_severity.FATAL ?? 0);
-            return (
-              <TimelineChart
-                ariaLabel="Logs severity timeline"
-                timeZone={timeZone}
-                onBrush={brush}
-                plot={{
-                  from: view.from,
-                  to: view.to,
-                  intervalMs: data.interval_ms,
-                  mark: 'bar',
-                  stacked: true,
-                  series: [
-                    countSeries('other', 'Below error', data.buckets, (bucket) => bucket.total - errors(bucket)),
-                    countSeries('errors', 'Error / Fatal', data.buckets, errors),
-                  ],
-                }}
-              />
-            );
-          }}
-        </ReadState>
-      </Section>
-
-      <Section
-        title="Logs"
-        padded={false}
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" size="xs" onClick={() => show({ wrap: wrap ? undefined : 1 })}>
-              <WrapText size={12} aria-hidden="true" />
-              {wrap ? 'No wrap' : 'Wrap'}
-            </Button>
-            <Button type="button" size="xs" onClick={() => show({ cols: [...columns].reverse() })}>
-              Flip columns
-            </Button>
-            <Button
-              type="button"
-              size="xs"
-              onClick={() =>
-                downloadCsv('logs.csv', columns, rows.map((log) => columns.map((column) => logCell(log, column))))
-              }
-            >
-              <Download size={12} aria-hidden="true" />
-              CSV
-            </Button>
-            <Button type="button" size="xs" onClick={() => apply({ dir: dir === 'desc' ? 'asc' : 'desc' })}>
-              Order: {dir.toUpperCase()}
-            </Button>
-          </div>
-        }
-      >
-        <ReadState query={query} loading="Loading logs…">
-          {(page) => (
-            <>
-              {rows.length === 0 ? (
-                <EmptyState title="No logs in window" />
-              ) : (
-                <HoldRegion live={live.status} onHold={investigation.hold}>
-                  <table className="w-full border-collapse text-left text-[12.5px]">
-                    <thead>
-                      <tr className={TABLE_HEAD}>
-                        {columns.map((column) => (
-                          <th
-                            key={column}
-                            style={colWidths[column] ? { width: `${colWidths[column]}px` } : undefined}
-                            tabIndex={0}
-                            onKeyDown={(event) => {
-                              if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
-                              event.preventDefault();
-                              resize(column, event.key === 'ArrowRight' ? 20 : -20);
-                            }}
-                            className="px-3 py-2 font-medium"
-                          >
-                            {column}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border-soft)]">
-                      {rows.map((log) => (
-                        <tr
-                          key={log.row_id}
-                          data-log-id={`${log.time_unix_nano}:${log.row_id}`}
-                          tabIndex={0}
-                          onClick={() => open(log)}
-                          onKeyDown={(event) => {
-                            if (event.key === 'Enter' && event.target === event.currentTarget) open(log);
-                          }}
-                          className="cursor-pointer hover:bg-[var(--surface-hover)]"
-                        >
-                          {columns.map((column) => (
-                            <td
-                              key={column}
-                              className={cn(
-                                'px-3 py-1.5 font-mono text-[12px]',
-                                wrap ? 'whitespace-pre-wrap break-all' : 'max-w-[360px] truncate',
-                              )}
-                            >
-                              {column === 'time' ? (
-                                fmtTimestamp(log.timestamp, timeZone)
-                              ) : column === 'severity' ? (
-                                <SeverityBadge severity={log.severity_text} />
-                              ) : column === 'trace' && log.trace_id ? (
-                                <TraceLink base={base} traceId={log.trace_id} spanId={log.span_id}>
-                                  {fmtShortId(log.trace_id)}
-                                </TraceLink>
-                              ) : (
-                                logCell(log, column) || '—'
-                              )}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </HoldRegion>
-              )}
-              <PageControls
-                summary={`${rows.length} rows`}
-                canGoNewer={investigation.canGoNewer}
-                onNewer={investigation.newer}
-                nextCursor={page.next_cursor}
-                onOlder={investigation.older}
-              />
-            </>
-          )}
-        </ReadState>
-      </Section>
-
-      <LogDrawer {...props} />
-    </>
-  );
-}
-
-function SeverityBadge({ severity }: { readonly severity: string | null | undefined }) {
-  const tone =
-    severity === 'ERROR' || severity === 'FATAL' ? 'danger' : severity === 'WARN' ? 'warn' : 'neutral';
-  return <Badge tone={tone}>{severity ?? 'UNSET'}</Badge>;
-}
-
-function LogDrawer({ tenant, viewer, base, timeZone, investigation }: PanelProps) {
-  const { log } = investigation.view;
-  const query = useQuery({
-    ...observeLogDetailQueryOptions(tenant, viewer, log ?? { row_id: '', timestamp: '' }),
-    enabled: log !== undefined,
-  });
-  return (
-    <Drawer
-      open={log !== undefined}
-      onOpenChange={(open) => {
-        if (!open) investigation.show({ log: undefined });
-      }}
-      title="Log record"
-      subtitle={log ? fmtTimestamp(log.timestamp, timeZone) : undefined}
-      className="w-[520px]"
-    >
-      <ReadState query={query} loading="Loading full record…">
-        {({ row, attributes, resource_attributes }) => (
-          <div className="grid gap-4">
-            <KeyValueList
-              items={[
-                { label: 'Severity', value: row.severity_text ?? 'UNSET' },
-                { label: 'Service', value: row.service_name ?? '—' },
-                {
-                  label: 'Trace ID',
-                  value: row.trace_id ? (
-                    <TraceLink base={base} traceId={row.trace_id} spanId={row.span_id}>
-                      {row.trace_id}
-                    </TraceLink>
-                  ) : (
-                    '—'
-                  ),
-                },
-                { label: 'Span ID', value: row.span_id ?? '—', mono: true },
-              ]}
-            />
-            <RecordBlock title="Body">{row.body ?? '—'}</RecordBlock>
-            <RecordBlock title="Attributes">{JSON.stringify(attributes ?? {}, null, 2)}</RecordBlock>
-            <RecordBlock title="Resource attributes">
-              {JSON.stringify(resource_attributes ?? {}, null, 2)}
-            </RecordBlock>
-          </div>
-        )}
-      </ReadState>
-    </Drawer>
-  );
-}
-
-function RecordBlock({ title, children }: { readonly title: string; readonly children: string }) {
-  return (
-    <div>
-      <h3 className="m-0 mb-1 text-[12px] font-semibold uppercase text-[var(--muted)]">{title}</h3>
-      <pre className="m-0 max-h-[240px] overflow-auto rounded-[2px] border border-[var(--border-soft)] bg-[var(--bg)] p-2.5 font-mono text-[12px]">
-        {children}
-      </pre>
-    </div>
-  );
 }
 
 /* ── Traces and spans ──────────────────────────────────────────────────── */

@@ -234,33 +234,85 @@ def build_bucket(
             )
             span_count += 3
 
-            if failed or op % 3 == 0:
-                sev_num = 17 if failed else (13 if dur_ms > svc["base_ms"] * 1.4 else 9)
-                sev_text = "ERROR" if failed else ("WARN" if sev_num == 13 else "INFO")
-                msg = (
-                    f"{svc['route']} failed after {dur_ms:.0f}ms: upstream provider timeout"
-                    if failed
-                    else (
-                        f"{svc['route']} slow response ({dur_ms:.0f}ms, tokens={in_tok + out_tok})"
-                        if sev_num == 13
-                        else f"{svc['route']} completed in {dur_ms:.0f}ms"
+            if failed or op % 2 == 0:
+                order_id = str(88000 + ((bucket_idx * 97 + s_idx * 31 + op * 7) % 900))
+                route_path = svc["route"].split(" ", 1)[1]
+                method = svc["route"].split(" ", 1)[0]
+                if failed:
+                    sev_num = 17
+                    sev_text = "ERROR"
+                    msg = f"{svc['route']} failed after {dur_ms:.0f}ms: upstream provider timeout"
+                    log_attrs = [
+                        str_attr("error.type", "TimeoutError" if op % 2 == 0 else "UpstreamGatewayError"),
+                        str_attr("http.request.method", method),
+                        str_attr("http.route", route_path),
+                        int_attr("http.response.status_code", 504 if op % 2 == 0 else 502),
+                        str_attr("server.address", f"{svc['name']}.internal"),
+                        int_attr("http.request.resend_count", op % 3),
+                        str_attr("gen_ai.request.model", svc["model"]),
+                        str_attr("order.id", order_id),
+                    ]
+                    link_trace, link_span = trace_id, llm_span
+                elif dur_ms > svc["base_ms"] * 1.4:
+                    sev_num = 13
+                    sev_text = "WARN"
+                    msg = f"{svc['route']} slow response ({dur_ms:.0f}ms, tokens={in_tok + out_tok})"
+                    log_attrs = [
+                        str_attr("http.request.method", method),
+                        str_attr("http.route", route_path),
+                        int_attr("http.response.status_code", 200),
+                        int_attr("retry.attempt", 1 + (op % 2)),
+                        int_attr("gen_ai.usage.input_tokens", in_tok),
+                        int_attr("gen_ai.usage.output_tokens", out_tok),
+                        str_attr("gen_ai.request.model", svc["model"]),
+                    ]
+                    link_trace, link_span = trace_id, root_span
+                elif op % 6 == 0:
+                    sev_num = 5
+                    sev_text = "DEBUG"
+                    cache_hit = op % 12 == 0
+                    msg = (
+                        f"Cache hit for {svc['name']} vector lookup ({4 + (op % 6)} matches)"
+                        if cache_hit
+                        else f"Loaded context payload for request #{order_id}"
                     )
-                )
-                logs.append(
-                    {
-                        "timeUnixNano": str(start_ns + dur_ns),
-                        "observedTimeUnixNano": str(start_ns + dur_ns),
-                        "severityNumber": sev_num,
-                        "severityText": sev_text,
-                        "body": {"stringValue": msg},
-                        "attributes": [
-                            str_attr("http.route", svc["route"].split(" ", 1)[1]),
-                            str_attr("gen_ai.request.model", svc["model"]),
-                        ],
-                        "traceId": trace_id,
-                        "spanId": llm_span if failed else root_span,
-                    }
-                )
+                    log_attrs = [
+                        str_attr("log.logger", f"{svc['name']}.worker"),
+                        str_attr("cache.hit", "true" if cache_hit else "false"),
+                        int_attr("retrieval.matches", 4 + (op % 6)),
+                        str_attr("request.id", f"req_{order_id}"),
+                    ]
+                    # Keep some debug worker logs unlinked from traces to exercise both linked & unlinked rows.
+                    link_trace = None if cache_hit else trace_id
+                    link_span = None if cache_hit else db_span
+                else:
+                    sev_num = 9
+                    sev_text = "INFO"
+                    msg = f"{svc['route']} completed in {dur_ms:.0f}ms"
+                    log_attrs = [
+                        str_attr("http.request.method", method),
+                        str_attr("http.route", route_path),
+                        int_attr("http.response.status_code", 200),
+                        str_attr("gen_ai.request.model", svc["model"]),
+                        int_attr("gen_ai.usage.input_tokens", in_tok),
+                        int_attr("gen_ai.usage.output_tokens", out_tok),
+                        str_attr("order.id", order_id),
+                    ]
+                    link_trace, link_span = trace_id, root_span
+
+                record: dict[str, Any] = {
+                    "timeUnixNano": str(start_ns + dur_ns),
+                    "observedTimeUnixNano": str(start_ns + dur_ns),
+                    "severityNumber": sev_num,
+                    "severityText": sev_text,
+                    "body": {"stringValue": msg},
+                    "attributes": log_attrs,
+                }
+                if link_trace is not None:
+                    record["traceId"] = link_trace
+                if link_span is not None:
+                    record["spanId"] = link_span
+                logs.append(record)
                 log_count += 1
 
         resource = {

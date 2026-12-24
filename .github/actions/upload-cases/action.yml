@@ -1,0 +1,19 @@
+name: Upload case evidence
+description: Retain the per-lane case records that ci_report.py wrote in this job attempt
+
+inputs:
+  job-id:
+    description: The job's check run id, which keeps artifact names unique across jobs
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Absent when the job failed before its first lane.
+    - if: hashFiles('.dev/ci-cases/*.jsonl') != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: cases-${{ inputs.job-id }}-${{ github.run_attempt }}
+        path: .dev/ci-cases/
+        include-hidden-files: true
+        retention-days: 90

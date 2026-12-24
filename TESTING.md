@@ -223,6 +223,20 @@ the run, attempt, job, and tested SHA; a lane after a failure reads `unreached`.
 For final elapsed time, runner minutes, and phases of any run, including
 nightly, run `python3 .github/scripts/ci_report.py run <run-id>` after it ends.
 
+Every job that runs tests also keeps a `cases-<job-id>-<attempt>` artifact for 90
+days, with one file per lane naming each case by surface, package, target, and
+environment. The lane summary lists the cases that failed, were skipped, or were
+collected but `unreached`. Equal totals can hide a swapped, skipped, or missing
+case, so compare identities instead of counts:
+
+```bash
+gh run download <run-id> -p 'cases-*' -D <dir>
+python3 .github/scripts/ci_cases.py compare <expected.json> <dir> [<environment>...]
+```
+
+It exits 1 unless every required lane exited 0 and every expected case passed. No
+workflow runs the comparison.
+
 The selected `gate:typescript` and `gate:rust:journeys` lanes run in that
 order in one job on a RunsOn 8 CPU / 16 GiB x86_64 runner; every other job,
 including the image and SDK platform jobs, runs on GitHub-hosted runners. A

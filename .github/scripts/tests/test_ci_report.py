@@ -26,6 +26,7 @@ FAKE_MISE = """#!/bin/sh
 echo "$2" >> "$RAN"
 case "$2" in
   fails) exit 3 ;;
+  fails-tests) exit 100 ;;
   kills-worker) kill -9 $PPID ;;
   writes-summary) echo "lane's own note" >> "$GITHUB_STEP_SUMMARY" ;;
 esac
@@ -38,6 +39,7 @@ class LaneRun(NamedTuple):
     code: int
     summary: str
     ran: list[str]
+    errors: str
 
 
 def run_lanes(*lanes: str, **extra: str) -> LaneRun:
@@ -63,11 +65,15 @@ def run_lanes(*lanes: str, **extra: str) -> LaneRun:
         }
         done = subprocess.run(
             [sys.executable, str(SCRIPTS / "ci_report.py"), "lanes", *lanes],
+            cwd=root,
             env=settings,
             stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
             check=False,
         )
-        return LaneRun(done.returncode, (root / "summary").read_text(), (root / "ran").read_text().split())
+        summary = (root / "summary").read_text() if (root / "summary").exists() else ""
+        return LaneRun(done.returncode, summary, (root / "ran").read_text().split(), done.stderr)
 
 
 def job(
@@ -138,8 +144,16 @@ def field(text: str, label: str) -> str:
     return next(line.split(": ", 1)[1] for line in text.splitlines() if line.startswith(f"- {label}"))
 
 
+def test_unwritable_summary_never_changes_the_lane_result() -> None:
+    # A directory cannot be read or written as the summary, even by root.
+    with tempfile.TemporaryDirectory() as directory:
+        done = run_lanes("passes", "fails-tests", "never", GITHUB_STEP_SUMMARY=directory)
+    assert done.code == 100 and done.ran == ["passes", "fails-tests"], done
+    assert "lane summary not written" in done.errors, done.errors
+
+
 def test_every_lane_is_recorded_with_its_job_identity() -> None:
-    code, summary, ran = run_lanes(
+    code, summary, ran, _ = run_lanes(
         "writes-summary", "second", CI_JOB_ID="55", CI_RUST_CACHE_HIT="true", CI_HEAD_SHA="pr-head"
     )
     assert code == 0 and ran == ["writes-summary", "second"]
@@ -158,7 +172,7 @@ def test_every_lane_is_recorded_with_its_job_identity() -> None:
 
 
 def test_first_lane_failure_keeps_its_time_and_names_the_unreached_lane() -> None:
-    code, summary, ran = run_lanes("fails", "later")
+    code, summary, ran, _ = run_lanes("fails", "later")
     assert code == 3 and ran == ["fails"]
     status, spent = cells(summary, "`fails`")
     assert status == "failed (exit 3)" and re.fullmatch(r"\d+m\d\ds", spent), summary
@@ -168,7 +182,7 @@ def test_first_lane_failure_keeps_its_time_and_names_the_unreached_lane() -> Non
 
 
 def test_killed_worker_leaves_the_running_lane_visible() -> None:
-    code, summary, _ = run_lanes("kills-worker", "later")
+    code, summary, _, _ = run_lanes("kills-worker", "later")
     assert code != 0
     assert cells(summary, "`kills-worker`") == ["started, no result recorded", "unknown"], summary
     assert cells(summary, "`later`") == ["unreached", "-"], summary

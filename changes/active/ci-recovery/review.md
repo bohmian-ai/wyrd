@@ -38,3 +38,18 @@ This review covered planning only. No CI execution or implementation was assesse
   - **F3 (closed):** Required explicit successful `detect changes` for `scoped PR`, preserved `PR (scope unknown)` and partial subtotals on early runs, and narrowed the local wrapper-kill claim.
   - **F4 (closed):** Rejected malformed/falsy non-list `steps` and boolean IDs/attempts with `ValueError`.
   - **F5 (closed):** Kept omitted/null job names empty internally so distinct unnamed jobs with identical timestamps are never collapsed while named rerun deduplication stays intact.
+
+## TASK-010 — Make collected cases and outcomes visible before recovery sign-off
+
+- **Candidate:** Working tree on `task/ci-recovery/TASK-010-case-evidence` (base `origin/main` `fdeb11ce41`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (Round 3: F1–F6 closed; no open local findings)
+- **CI / human approval:** Pending PR publication, hosted artifact observation, and merge approval (separate from local PASS)
+- **Verified scope:** `.github/scripts/ci_cases.py`, `.github/scripts/case_reporters/{ci_pytest_cases.py,ci-vitest-cases.mjs,ci-vitest-cases.d.mts}`, `.github/actions/upload-cases/action.yml`, wired into `ci_report.py`, `lints-test.yml`, `nightly.yml`, `mise.toml`, UI/SDK/docs Vitest configs, `TESTING.md`, `changes/active/ci-recovery/results/expected-cases.json` (991,596 bytes <= 1 MiB), and 15 case tests + 15 report tests passing under `mise run check:ci-selection` (92 + 7 + 15 + 15), `ty`, UI/docs typechecks, and docs production build.
+- **Closed findings:**
+  - **F1 (closed):** All 38 omitted cases added to `expected-cases.json` (991,596 bytes <= 1 MiB) with unresolved evidence retained in `unverified`.
+  - **F2 (closed):** `latest()` validates single run, single SHA, and numeric `job_id` (rejecting `""`, `"unknown"`, and non-numeric IDs) before deduplicating attempts.
+  - **F3 (closed):** Failed, interrupted, and missing required lanes invalidate `complete`.
+  - **F4 (closed):** Native collection wired across all three Vitest configs (`ciCases()`) and nextest (including redirected journeys) with interruption regressions for both.
+  - **F5 (closed):** Strict record ordering, single exit, required fields, and raw-byte trailing truncation validated.
+  - **F6 (closed):** `ci_report.py:publish()` guards summary I/O and preserves lane exit status.

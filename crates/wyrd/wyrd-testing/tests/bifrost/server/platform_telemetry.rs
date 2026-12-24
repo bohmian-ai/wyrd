@@ -7,6 +7,7 @@
 //! replaying the acknowledged Scribe WAL, the durable record of what the
 //! server wrote under the system owner.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use arrow::array::AsArray as _;
@@ -397,19 +398,48 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             ..window.clone()
         })
         .await?;
-    let mut by_duration = recent.traces.clone();
-    by_duration.sort_by_key(|trace| std::cmp::Reverse(trace.duration_ns));
+    // Newest first lists a trace by its newest entry, slowest first by its
+    // longest, so each trace's longest entry is read from its own spans. A
+    // span is an entry when it has no parent or its retained OTLP flags mark
+    // the parent remote; a `request` span under a local parent is not one.
+    let flags: HashMap<String, i64> = server
+        .retained_span_records(
+            DataTenantId::SYSTEM_OWNER,
+            "encode(span_id, 'hex'), CAST(flags AS VARCHAR)",
+            "flags IS NOT NULL",
+        )
+        .await?
+        .into_iter()
+        .map(|row| match &row[..] {
+            [Some(span), Some(flags)] => Ok((span.clone(), flags.parse::<i64>()?)),
+            other => Err(ServerJourneyError::from(format!(
+                "a malformed span row: {other:?}"
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    let remote = |span: &str| flags.get(span).is_some_and(|flags| flags & 0x300 == 0x300);
+    let mut longest = Vec::with_capacity(recent.traces.len());
+    for trace in &recent.traces {
+        let detail = platform.server_trace(&trace.trace_id, None).await?;
+        longest.push(
+            detail
+                .spans
+                .iter()
+                .filter(|span| span.parent_span_id.is_none() || remote(&span.span_id.to_hex()))
+                .map(|span| span.duration_ns)
+                .max()
+                .ok_or("a listed trace has an entry span")?,
+        );
+    }
+    longest.sort_unstable_by_key(|duration| std::cmp::Reverse(*duration));
+    longest.truncate(3);
     assert_eq!(
         slowest
             .traces
             .iter()
             .map(|trace| trace.duration_ns)
             .collect::<Vec<_>>(),
-        by_duration
-            .iter()
-            .take(3)
-            .map(|trace| trace.duration_ns)
-            .collect::<Vec<_>>(),
+        longest,
         "slowest first is the longest entry spans of the window"
     );
     assert!(slowest.next_cursor.is_none(), "slowest first is one page");

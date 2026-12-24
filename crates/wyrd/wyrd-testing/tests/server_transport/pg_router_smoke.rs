@@ -2968,12 +2968,12 @@ async fn console_public_origin() {
     server.shutdown().await.expect("shutdown");
 }
 
-/// A configured origin controls issuer metadata and browser admission independently
-/// of the private listener host. Run once per deployment origin in isolated processes.
+/// The configured origin, not the listener host, sets issuer links and browser admission.
 ///
 /// # Panics
 /// Panics when forwarding changes a link or bypasses exact Origin verification.
 #[tokio::test]
+#[ignore = "requires WYRD_PUBLIC_URL; run via test:bifrost:integration:server"]
 async fn console_configured_origin() {
     let public = std::env::var("WYRD_PUBLIC_URL").expect("set the test deployment origin");
     assert_ne!(public, "http://localhost:8080");

@@ -29,7 +29,8 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::storage::ObjectOrigin;
 use wyrd_sql::OperatorPool;
 use wyrd_sql::queries::tenant_policies::{
-    TenantStorageSummaryRow, list_reconcilable_tenants, upsert_tenant_storage_summary,
+    TenantStorageSummaryRow, budget_measurement_page, insert_tenant_storage_summary,
+    list_reconcilable_tenants, upsert_tenant_storage_summary,
 };
 
 use crate::state::RegistryState;
@@ -71,10 +72,15 @@ impl StorageReconciler {
         Self { state, operator }
     }
 
-    /// Runs [`Self::tick`] every [`INTERVAL`] until `shutdown`.
+    /// Runs [`Self::measure_unmeasured_budgets`] once, then [`Self::tick`]
+    /// every [`INTERVAL`], until `shutdown`.
     pub async fn run(self, shutdown: CancellationToken) {
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = self.measure_unmeasured_budgets() => {}
+        }
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -85,6 +91,55 @@ impl StorageReconciler {
                 _ = self.tick() => {}
             }
         }
+    }
+
+    /// Records current capacity for each budgeted tenant that has no storage
+    /// summary, so its `object_storage` budget is enforced from startup rather
+    /// than from the first hourly tick.
+    ///
+    /// Emits no `storage_hourly` history and never replaces a summary. A
+    /// tenant that fails is logged and left to the hourly tick.
+    async fn measure_unmeasured_budgets(&self) {
+        let mut after = None;
+        loop {
+            let page = match budget_measurement_page(&self.operator, after).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "storage reconciler could not list unmeasured budgets");
+                    return;
+                }
+            };
+            for tenant in page.unmeasured {
+                if let Err(error) = self.measure_capacity(tenant).await {
+                    tracing::warn!(%tenant, %error, "startup capacity measurement failed for tenant");
+                }
+            }
+            if page.next.is_none() {
+                return;
+            }
+            after = page.next;
+        }
+    }
+
+    /// Measures `tenant`'s stored bytes now and inserts its first summary, with
+    /// no reconciled hour because no history was reconciled.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when storage listing or SQL fails.
+    async fn measure_capacity(&self, tenant: DataTenantId) -> Result<(), String> {
+        let now = Utc::now();
+        let by_origin = self
+            .state
+            .storage
+            .list_tenant_standalone_usage(tenant)
+            .await
+            .map_err(|error| error.to_string())?;
+        let standalone_bytes = by_origin.values().map(|(bytes, _)| *bytes).sum();
+        let (bifrost_bytes, _) = self.bifrost_file_bytes(tenant).await?;
+        let summary = summary_row(tenant, standalone_bytes, bifrost_bytes, now, None);
+        insert_tenant_storage_summary(&self.operator, &summary)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Reconciles every active non-system tenant for the most recently
@@ -142,7 +197,6 @@ impl StorageReconciler {
             by_origin.insert(ObjectOrigin::BifrostData, (bifrost_bytes, bifrost_count));
         }
 
-        let stored_bytes = standalone_bytes.saturating_add(bifrost_bytes);
         let hour_end = hour_start + TimeDelta::hours(1);
         let completed = hour_end <= now;
         let reconciled_through = if completed { hour_end } else { hour_start };
@@ -159,14 +213,13 @@ impl StorageReconciler {
         let delivery_id = Uuid::now_v7();
         self.emit_storage_hourly(tenant, delivery_id, rows).await?;
 
-        let summary = TenantStorageSummaryRow {
-            data_tenant_id: tenant.as_uuid(),
-            standalone_bytes: i64::try_from(standalone_bytes).unwrap_or(i64::MAX),
-            bifrost_bytes: i64::try_from(bifrost_bytes).unwrap_or(i64::MAX),
-            stored_bytes: i64::try_from(stored_bytes).unwrap_or(i64::MAX),
-            measured_at: now,
-            reconciled_through,
-        };
+        let summary = summary_row(
+            tenant,
+            standalone_bytes,
+            bifrost_bytes,
+            now,
+            Some(reconciled_through),
+        );
         upsert_tenant_storage_summary(&self.operator, &summary)
             .await
             .map_err(|error| error.to_string())?;
@@ -227,6 +280,26 @@ impl StorageReconciler {
             Ok(Err(_)) => Err("storage_hourly acknowledgement channel dropped".to_owned()),
             Err(_) => Err("storage_hourly timed out awaiting Scribe acknowledgement".to_owned()),
         }
+    }
+}
+
+/// `tenant`'s summary of bytes measured at `measured_at`, saturating at the
+/// column's range.
+fn summary_row(
+    tenant: DataTenantId,
+    standalone_bytes: u64,
+    bifrost_bytes: u64,
+    measured_at: DateTime<Utc>,
+    reconciled_through: Option<DateTime<Utc>>,
+) -> TenantStorageSummaryRow {
+    let column = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+    TenantStorageSummaryRow {
+        data_tenant_id: tenant.as_uuid(),
+        standalone_bytes: column(standalone_bytes),
+        bifrost_bytes: column(bifrost_bytes),
+        stored_bytes: column(standalone_bytes.saturating_add(bifrost_bytes)),
+        measured_at,
+        reconciled_through,
     }
 }
 

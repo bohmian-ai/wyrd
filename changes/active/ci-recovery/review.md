@@ -13,3 +13,13 @@ maintainer authorization. The independent reviewer verified both revisions.
 The reviewed task digest was `9cfae1a2ac74afc8a2c7552f96953ec2a1f94098b5057bc1815c6c6068abd517`
 using `sha256sum changes/active/ci-recovery/tasks/* | sha256sum` from the repository root.
 This review covered planning only. No CI execution or implementation was assessed.
+
+## TASK-001 — Restore locked startup from a clean checkout
+
+- **Candidate:** Working tree on `change/test-gate-runtime` (`HEAD` `b31ba8827b8a166e724b34a914cde5ee7b3023c0`, base `origin/main` `2ac4f085e099f3456d08d1164362aa9f3c0034ae`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, high)
+- **Local verdict:** **PASS** (F1 closed on Round 2 re-review; no open local findings)
+- **CI / human approval:** Pending PR publication, full PR GitHub Actions run, and maintainer merge approval (separate from local PASS)
+- **Verified scope:** Single pinned mise setup (`.github/actions/setup-mise/action.yml`, `jdx/mise-action@v5.6.2`, mise `2026.12.15`) across all eight workflows, offline `mise lock --check` before selection in `lints-test.yml`, regenerated CMake checksums in `mise.lock`, checked-in `.mise/locks/npm-pnpm/11.4.0/*` matching the lock digest, and clean locked startup proof including `mise run gate:checks` (reaching base Clippy errors in `pg_verify_search.rs:820,1963`), UI (`mise run ui:check`, reaching base `boundaries.test.ts:441`), Rocky 9 bundle build, and release/docs callers (including `protoc` alone).
+- **Closed findings:**
+  - **F1 (closed):** Added clean locked `2026.12.15` `mise run gate:checks` startup proof and base reproduction of the two `pg_verify_search.rs` Clippy errors in [TASK-001](tasks/TASK-001-locked-startup.md); lockfile hashes remained unchanged.

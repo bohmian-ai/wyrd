@@ -51,7 +51,7 @@ jobs:
 
       # Toolchain (node, pnpm) comes from mise.toml — do not pin here.
       - name: Set up mise
-        uses: jdx/mise-action@v5
+        uses: ./.github/actions/setup-mise
         with:
           install: true
           cache: true

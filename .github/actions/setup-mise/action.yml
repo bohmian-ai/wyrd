@@ -1,0 +1,27 @@
+name: Setup mise
+description: >-
+  The one place CI installs mise. Lockfile detection and every tool install use
+  this release, so regenerate mise.lock and .mise/locks with the same one:
+  another release can write or accept a lock this one rejects. Assumes the repo
+  is already checked out.
+
+inputs:
+  install:
+    description: Install project tools. Set false to provide only the mise binary.
+    default: "true"
+  install_args:
+    description: Space-separated tools to install. Empty installs every configured tool.
+    default: ""
+  cache:
+    description: Restore and save the mise directory, including installed tools.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@v5.6.2
+      with:
+        version: "2026.12.15"
+        install: ${{ inputs.install }}
+        install_args: ${{ inputs.install_args }}
+        cache: ${{ inputs.cache }}

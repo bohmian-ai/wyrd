@@ -106,7 +106,7 @@ jobs:
       - run: pip install "twine>=6.1.0" "packaging>=24.2"
 
       # protoc at the version mise.toml pins.
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: protoc
           cache: true
@@ -222,7 +222,7 @@ jobs:
       - run: pip install "twine>=6.1.0" "packaging>=24.2"
 
       # protoc at the version mise.toml pins.
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: protoc
           cache: true
@@ -387,7 +387,7 @@ jobs:
           cache-dependency-path: sdks/wyrd-sdk-ts/pnpm-lock.yaml
 
       # protoc at the version mise.toml pins.
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: protoc
           cache: true
@@ -551,7 +551,7 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install_args: rust protoc cmake node npm:pnpm
           cache: true
@@ -796,7 +796,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install: true
           cache: true
@@ -857,7 +857,7 @@ jobs:
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev pkg-config
 
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup-mise
         with:
           install: true
           cache: true

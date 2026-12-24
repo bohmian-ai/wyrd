@@ -56,10 +56,12 @@ import {
   clockTime,
   fmtSpanTime,
   isError,
+  serviceColors,
   serviceLabel,
   spanKind,
   spanStatus,
   spanSymbol,
+  type ColorOf,
 } from './SpanInspector';
 
 const ROW_HEIGHT = 26;
@@ -192,17 +194,6 @@ function expandedRows(rows: readonly SpanRow[], collapsed: ReadonlySet<string>):
   });
 }
 
-const SERVICE_COLORS = [
-  'var(--service-0)',
-  'var(--service-1)',
-  'var(--service-2)',
-  'var(--service-3)',
-  'var(--series-4)',
-  'var(--series-5)',
-] as const;
-
-type ColorOf = (service: string | null | undefined) => string;
-
 const NARROW = '(max-width: 850px)';
 
 function subscribeNarrow(listener: () => void): () => void {
@@ -294,10 +285,7 @@ function TraceInspector({
   }, [allSpans]);
   // Spans arrive in start order, so a later page never recolors a service.
   const services = useMemo(() => [...new Set(allSpans.map((span) => span.service_name ?? ''))], [allSpans]);
-  const colorOf = useMemo<ColorOf>(() => {
-    const colors = new Map(services.map((name, index) => [name, SERVICE_COLORS[index % SERVICE_COLORS.length]]));
-    return (service) => colors.get(service ?? '') ?? 'var(--muted)';
-  }, [services]);
+  const colorOf = useMemo(() => serviceColors(services), [services]);
   const errors = useMemo(() => allSpans.filter(isError).length, [allSpans]);
 
   const hasSpans = allSpans.length > 0;

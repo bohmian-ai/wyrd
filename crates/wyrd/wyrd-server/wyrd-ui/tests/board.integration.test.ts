@@ -1730,6 +1730,16 @@ test(
       await j.signIn(admin.username, origin);
       const rootLink = j.page.locator('tbody a', { hasText: 'root-op' });
       await waitVisible(rootLink);
+      // Traces and Spans share one summary and one set of facets, so switching reads only the other list.
+      await j.recorder.waitForSettled();
+      j.recorder.reset();
+      await j.page.getByRole('button', { name: /^Traces \d/ }).click();
+      await waitVisible(j.page.locator(`tr[data-trace-id="${traceId}"]`));
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/observe/traces/search')).toHaveLength(1);
+      expect(j.analytical()).toHaveLength(1);
+      await j.page.getByRole('button', { name: /^Spans \d/ }).click();
+      await waitVisible(rootLink);
       const originUrl = j.location();
       await rootLink.first().click();
       await expect.poll(() => j.location().pathname).toBe(`/t/${tenant}/observe/traces/${traceId}`);
@@ -2013,18 +2023,15 @@ test(
       const volume = plot(j, 'Request volume');
       await waitVisible(volume);
       await j.recorder.waitForSettled();
-      expect(new Set(bodies.map((each) => each.section)).size).toBe(8);
-      expect(bodies).toHaveLength(8);
+      expect(new Set(bodies.map((each) => each.section)).size).toBe(7);
+      expect(bodies).toHaveLength(7);
       for (const body of bodies) expect(body, body.section).toMatchObject({ ...bounds, filters });
       expect(j.requests('POST', '/observe/overview/selectors')).toEqual([]);
 
-      const requests = await readSamples(volume);
-      const succeeded = seriesValues(requests, 'succeeded');
-      const errors = seriesValues(requests, 'errors');
-      expect(succeeded.filter((value) => value !== 0)).toEqual([45, 45]);
-      expect(errors.filter((value) => value !== 0)).toEqual([5, 5]);
+      const requests = seriesValues(await readSamples(volume), 'requests');
+      expect(requests.filter((value) => value !== 0)).toEqual([50, 50]);
       // Empty buckets count zero requests but have no rate and no latency.
-      expect(succeeded.filter((value) => value === 0).length).toBeGreaterThan(0);
+      expect(requests.filter((value) => value === 0).length).toBeGreaterThan(0);
       for (const [title, key, value] of [
         ['Error rate', 'error_rate', 10],
         ['Latency', 'p95', 250],
@@ -2036,13 +2043,12 @@ test(
         const [first, last] = [series.indexOf(values[0]), series.lastIndexOf(values[1])];
         expect(series.slice(first + 1, last), title).toContain(null);
       }
-      for (const text of ['100 spans · 10 errors', '3 errors']) await waitVisible(j.page.getByText(text, { exact: true }));
-      for (const [label, value] of [['Traces', '12'], ['Logs', '37'], ['Services', '1']] as const) {
-        const card = j.page.locator('section').filter({ has: j.page.getByText(label, { exact: true }) });
-        await waitVisible(card.getByText(value, { exact: true }));
-      }
+      const trends = j.page.locator('section[aria-label="Trends"]');
+      for (const text of ['100', '10.00%']) await waitVisible(trends.getByText(text, { exact: true }));
+      const totals = j.page.locator('section[aria-label="Totals"]');
+      for (const text of ['10 failed requests', '1 service', '37 logs', '3 error logs']) await waitVisible(totals.getByText(text));
       const row = j.page.locator('tr', { has: j.page.locator(`td[title="${service}"]`) });
-      expect(await row.locator('td').allTextContents()).toEqual([service, '100', '10', '10%', '250ms']);
+      expect(await row.locator('td').allTextContents()).toEqual([service, '100', '10', '10.00%', '250 ms']);
     });
   },
   CASE_TIMEOUT,
@@ -2080,7 +2086,7 @@ test(
       await waitVisible(failurePanel.getByRole('alert'));
       expect(failures.hits()).toBe(3);
       await waitVisible(plot(j, 'Request volume'));
-      await waitVisible(j.page.getByText('2 spans · 1 errors', { exact: true }));
+      await waitVisible(j.page.locator('section[aria-label="Totals"]').getByText('1 service', { exact: true }));
       const row = j.page.locator(`td[title="${service}"]`);
       expect(await row.count()).toBe(0);
 
@@ -2101,7 +2107,8 @@ test(
 
       // The selectors are read only once someone opens them.
       expect(j.requests('POST', '/observe/overview/selectors')).toEqual([]);
-      await button(j, `Filter service / environment (${service})`).click();
+      await waitVisible(button(j, `Service ${service}`));
+      await button(j, 'Environment All environments').click();
       await waitVisible(j.page.getByRole('checkbox', { name: 'prod' }));
       expect(j.requests('POST', '/observe/overview/selectors')).toHaveLength(1);
     });

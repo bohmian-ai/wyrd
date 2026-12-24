@@ -407,6 +407,10 @@ const OBSERVE_FACETS: readonly ObserveFacet[] = ['severity_text', ...TRACE_FACET
 
 export const LOG_COLUMNS = ['time', 'severity', 'service', 'body', 'trace'] as const;
 export type LogColumn = (typeof LOG_COLUMNS)[number];
+export const TRACE_COLUMNS = ['start', 'service', 'operation', 'duration', 'spans', 'matched', 'errors', 'trace'] as const;
+export type TraceColumn = (typeof TRACE_COLUMNS)[number];
+export const SPAN_COLUMNS = ['start', 'service', 'operation', 'duration', 'kind', 'status', 'trace'] as const;
+export type SpanColumn = (typeof SPAN_COLUMNS)[number];
 
 export const TRACE_SORTS = ['start_time', 'duration'] as const satisfies readonly ObserveTraceSortField[];
 
@@ -457,7 +461,8 @@ export interface ObserveSearch
   cursor?: string;
   facets?: ObserveFacet[];
   facetOpen?: 0;
-  cols?: LogColumn[];
+  /** The columns shown by `tab`; the parser refuses another tab's. */
+  cols?: (LogColumn | TraceColumn | SpanColumn)[];
   wrap?: 1;
   log?: ObserveLogDetailRequest;
   rumApp?: string;
@@ -556,7 +561,9 @@ export function parseObserveSearch(raw: RawSearch): SearchResult<ObserveSearch> 
     const identity = metricIdentity(raw);
     const metric = text(raw, 'metric') ?? identity?.metric_name;
     if (identity && identity.metric_name !== metric) refuse('identity', 'must name the same metric as `metric`.');
-    const cols = orderedList(raw, 'cols')?.map((column) => choice('cols', column, LOG_COLUMNS));
+    const columns: readonly (LogColumn | TraceColumn | SpanColumn)[] =
+      tab === 'traces' ? TRACE_COLUMNS : tab === 'spans' ? SPAN_COLUMNS : LOG_COLUMNS;
+    const cols = orderedList(raw, 'cols')?.map((column) => choice('cols', column, columns));
     const groupBy = orderedList(raw, 'groupBy');
     const facets: readonly ObserveFacet[] =
       tab === 'logs' ? LOG_FACETS : tab === 'traces' || tab === 'spans' ? TRACE_FACETS : OBSERVE_FACETS;
@@ -1040,6 +1047,7 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
       to: latest.current.options.path as never,
       search: search as never,
       replace,
+      resetScroll: false,
       state: { cursorTrail: nextTrail ?? trail } as never,
     });
   }

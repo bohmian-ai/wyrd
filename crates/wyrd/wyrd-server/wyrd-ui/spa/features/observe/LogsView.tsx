@@ -6,7 +6,7 @@
  * a record is one read; wrapping, docking, column choices and inspector tabs
  * read nothing.
  */
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -57,6 +57,7 @@ import { LOG_COLUMNS, observeFilters, type LogColumn } from '@spa/lib/investigat
 import { observeLogDetailQueryOptions, observeLogsTimelineQueryOptions } from '@spa/lib/queries';
 import type { TimeZoneMode, UtcRange } from '@spa/lib/time';
 import type { LogsPanelProps } from './ObservePage';
+import { IconButton, ResetZoom, pageRange, spansDays, traceTarget } from './shared';
 
 /* ── Severity ──────────────────────────────────────────────────────────── */
 
@@ -141,18 +142,7 @@ function Volume({ tenant, viewer, timeZone, investigation }: LogsPanelProps) {
         <h1 className="m-0 text-[20px] font-bold tracking-[-0.035em] text-[var(--text)] max-[740px]:text-[17px]">
           {data ? `${fmtNumber(data.total)} ${data.total === 1 ? 'log' : 'logs'}` : 'Logs'}
         </h1>
-        {investigation.canResetZoom && (
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            onClick={investigation.resetZoom}
-            className="h-6 bg-[var(--declare-soft)] text-[12px] text-[var(--declare)]"
-          >
-            <ArrowLeft size={13} aria-hidden="true" />
-            Reset zoom
-          </Button>
-        )}
+        <ResetZoom investigation={investigation} />
         <ul
           aria-label="Severity"
           className="m-0 ml-auto flex list-none flex-wrap items-center gap-x-[18px] gap-y-1 p-0 text-[12px] text-[var(--muted)] max-[740px]:gap-x-2"
@@ -198,7 +188,6 @@ function Volume({ tenant, viewer, timeZone, investigation }: LogsPanelProps) {
 
 /* ── Records ───────────────────────────────────────────────────────────── */
 
-const PAGE_SIZE = 50;
 const MIN_WIDTH = 80;
 const MAX_WIDTH = 480;
 
@@ -259,12 +248,6 @@ const CLOCK = {
   hourCycle: 'h23',
 } as const;
 
-/** Whether row times need a date: the window touches more than one day in the viewer's zone. */
-function spansDays(range: UtcRange, timeZone: TimeZoneMode): boolean {
-  const day = new Intl.DateTimeFormat('en-US', { dateStyle: 'short', timeZone: timeZone === 'utc' ? 'UTC' : undefined });
-  return day.format(new Date(range.from)) !== day.format(new Date(range.to));
-}
-
 /** One record's instant in full → "17 Dec 2026 · 14:59:46.328 UTC". */
 function fullTime(iso: string, timeZone: TimeZoneMode): string {
   const zone = timeZone === 'utc' ? 'UTC' : undefined;
@@ -272,21 +255,6 @@ function fullTime(iso: string, timeZone: TimeZoneMode): string {
   const day = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: zone });
   const clock = new Intl.DateTimeFormat('en-US', { ...CLOCK, timeZone: zone });
   return `${day.format(at)} · ${clock.format(at)} ${timeZone === 'utc' ? 'UTC' : 'Local'}`;
-}
-
-/** Where the page sits in the results → "51–100"; a page linked partway through has no known position. */
-function pageRange(shown: number, pagesBefore: number | undefined): string {
-  if (shown === 0) return '0';
-  if (pagesBefore === undefined) return `${shown} rows`;
-  const before = pagesBefore * PAGE_SIZE;
-  return `${fmtNumber(before + 1)}–${fmtNumber(before + shown)}`;
-}
-
-function traceTarget(base: string, traceId: string, spanId: string | null | undefined) {
-  return {
-    to: `${base}/observe/traces/${encodeURIComponent(traceId)}` as never,
-    search: (spanId ? { span: spanId } : {}) as never,
-  };
 }
 
 export function LogsView(props: LogsPanelProps) {
@@ -297,11 +265,12 @@ export function LogsView(props: LogsPanelProps) {
   const [shares, setShares] = useState<Readonly<Record<Dock, number>>>({ right: 36, bottom: 48 });
   const work = useRef<HTMLDivElement>(null);
 
-  const columns = view.cols ?? LOG_COLUMNS;
+  // The parser admits only this tab's columns, and live holds only the rows of the list on screen.
+  const columns = (view.cols as readonly LogColumn[] | undefined) ?? LOG_COLUMNS;
   const wrap = view.wrap === 1;
   const dir = view.dir ?? 'desc';
   const page = query.data;
-  const rows = live.status === 'held' ? live.rows : (page?.items ?? []);
+  const rows = live.status === 'held' ? (live.rows as readonly ObserveLogRow[]) : (page?.items ?? []);
   const { log } = view;
   const open = log !== undefined;
 
@@ -481,35 +450,6 @@ export function LogsView(props: LogsPanelProps) {
         )}
       </div>
     </>
-  );
-}
-
-function IconButton({
-  label,
-  title = label,
-  disabled,
-  onClick,
-  children,
-}: {
-  readonly label: string;
-  readonly title?: string;
-  readonly disabled?: boolean;
-  readonly onClick: (event: { readonly detail: number }) => void;
-  readonly children: ReactNode;
-}) {
-  return (
-    <Button
-      type="button"
-      size="xs"
-      variant="ghost"
-      aria-label={label}
-      title={title}
-      disabled={disabled}
-      onClick={onClick}
-      className="w-7 shrink-0 px-0"
-    >
-      {children}
-    </Button>
   );
 }
 

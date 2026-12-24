@@ -12,7 +12,7 @@ import { hashKey, useQueries, type UseQueryResult } from '@tanstack/react-query'
 import { ChevronDown, ChevronRight, Maximize2, Minimize2, Play, Search, X } from 'lucide-react';
 import { Button, Checkbox, FOCUS, Input, ProblemNotice, cn } from '@spa/components/ui/core';
 import { SqlEditor } from '@spa/components/SqlEditor';
-import { fmtCount, fmtNumber } from '@spa/lib/format';
+import { fmtNumber } from '@spa/lib/format';
 import { useSettled, type HoldSource, type InvestigationPhase, type LiveState } from '@spa/lib/investigation';
 import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
 import { facetFieldQueryOptions, type FacetKeyInput, type FacetSection } from '@spa/lib/queries';
@@ -38,13 +38,6 @@ export interface FacetRailProps<TField extends string> {
   readonly onToggleValue: (fieldId: TField, value: string) => void;
   /** The first unsearched page of one field, exactly as the page itself reads it. */
   readonly facetInput: (fieldId: TField) => FacetKeyInput;
-  /**
-   * `rail` is a boxed column beside the results. `sidebar` is flat rows under a
-   * Filters heading for the shell's sidebar, and `drawer` is the same rows for a
-   * container that already has a title. `menu` drops the field headings too, for
-   * a dropdown that names its one field.
-   */
-  readonly variant?: 'rail' | 'sidebar' | 'drawer' | 'menu';
 }
 
 /** Continuation pages of one field, valid only for the population they were read from. */
@@ -63,8 +56,15 @@ export function FacetRail<TField extends string>({
   onToggleField,
   onToggleValue,
   facetInput,
-  variant = 'rail',
-}: FacetRailProps<TField>) {
+  variant,
+}: FacetRailProps<TField> & {
+  /**
+   * `sidebar` is flat rows under a Filters heading for the shell's sidebar, and
+   * `drawer` is the same rows for a container that already has a title. `menu`
+   * drops the field headings too, for a dropdown that names its one field.
+   */
+  readonly variant: 'sidebar' | 'drawer' | 'menu';
+}) {
   const [draftSearch, setDraftSearch] = useState('');
   const search = useSettled(draftSearch.trim());
   const [continuations, setContinuations] = useState<Readonly<Record<string, Continuation>>>({});
@@ -102,175 +102,93 @@ export function FacetRail<TField extends string>({
     }));
   }
 
-  if (variant !== 'rail') {
-    // Searching only helps once a field holds more values than it lists.
-    const searchable = draftSearch !== '' || search !== '' || results.some((page) => page.data?.next_cursor);
-    return (
-      <section aria-label="Filters" className="text-[13px]">
-        {variant === 'sidebar' && (
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={onToggleOpen}
-            className={cn(
-              'flex h-8 w-full cursor-pointer items-center justify-between rounded-md border-0 bg-transparent px-[9px] text-[13px] font-semibold text-[var(--muted)] hover:text-[var(--declare)]',
-              FOCUS,
-              'focus-visible:-outline-offset-2',
-            )}
-          >
-            Filters
-            {!open && <ChevronRight size={14} aria-hidden="true" />}
-          </button>
-        )}
-        {open && (
-          <>
-            {searchable && (
-              <div className="relative my-1 px-1.5">
-                <Search
-                  size={13}
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[var(--muted)]"
-                />
-                <Input
-                  type="search"
-                  aria-label="Filter facet values"
-                  placeholder="Search values…"
-                  value={draftSearch}
-                  onChange={(event) => setDraftSearch(event.currentTarget.value)}
-                  className="h-7 bg-transparent pl-7 text-[13px]"
-                />
-              </div>
-            )}
-            {fields.map((field) => {
-              const read = loaded.get(field.id);
-              return (
-                <div
-                  key={field.id}
-                  data-facet-field={field.id}
-                  className={cn(read && 'mb-1 border-b border-[var(--border)] pb-1.5 last:border-b-0')}
-                >
-                  {variant !== 'menu' && (
-                    <button
-                      type="button"
-                      aria-expanded={read !== undefined}
-                      onClick={() => onToggleField(field.id)}
-                      className={cn(
-                        'flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-1.5 text-left text-[13px] text-[var(--muted)] hover:text-[var(--declare)]',
-                        read && 'font-semibold text-[var(--text)]',
-                        FOCUS,
-                        'focus-visible:-outline-offset-2',
-                      )}
-                    >
-                      {read ? (
-                        <ChevronDown size={14} aria-hidden="true" className="shrink-0" />
-                      ) : (
-                        <ChevronRight size={14} aria-hidden="true" className="shrink-0" />
-                      )}
-                      <span className="truncate">{field.title}</span>
-                      {field.selected.length > 0 && (
-                        <span className="ml-auto rounded-sm bg-[var(--declare-soft)] px-1.5 text-[12px] font-semibold text-[var(--declare)]">
-                          {field.selected.length}
-                        </span>
-                      )}
-                    </button>
-                  )}
-                  {read && (
-                    <FacetValues
-                      flat
-                      selected={field.selected}
-                      valueLabel={field.valueLabel}
-                      renderValue={field.renderValue}
-                      results={read.results}
-                      onToggle={(value) => onToggleValue(field.id, value)}
-                      onMore={(cursor) => showMore(field.id, cursor)}
-                    />
-                  )}
-                </div>
-              );
-            })}
-          </>
-        )}
-      </section>
-    );
-  }
-
-  if (!open) {
-    return (
-      <div className="shrink-0 border-r border-[var(--border-soft)] bg-[var(--surface)] p-2">
-        <Button type="button" size="xs" onClick={onToggleOpen} aria-expanded={false}>
-          Facets
-        </Button>
-      </div>
-    );
-  }
-
+  // Searching only helps once a field holds more values than it lists.
+  const searchable = draftSearch !== '' || search !== '' || results.some((page) => page.data?.next_cursor);
   return (
-    <aside
-      aria-label="Facets"
-      className="flex w-[240px] shrink-0 flex-col border-r border-[var(--border-soft)] bg-[var(--surface)]"
-    >
-      <div className="flex items-center justify-between border-b border-[var(--border-soft)] px-3 py-2">
-        <span className="text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--muted)]">
-          Facets
-        </span>
-        <Button type="button" size="xs" variant="ghost" onClick={onToggleOpen} aria-expanded={true}>
-          Hide
-        </Button>
-      </div>
-
-      <div className="relative border-b border-[var(--border-soft)] p-2">
-        <Search
-          size={12}
-          aria-hidden="true"
-          className="pointer-events-none absolute left-4 top-4.5 text-[var(--muted)]"
-        />
-        <Input
-          type="search"
-          aria-label="Filter facet values"
-          placeholder="Search values…"
-          value={draftSearch}
-          onChange={(event) => setDraftSearch(event.currentTarget.value)}
-          className="h-7 pl-7 text-[12px]"
-        />
-      </div>
-
-      <div className="flex-1 divide-y divide-[var(--border-soft)] overflow-y-auto">
-        {fields.map((field) => {
-          const read = loaded.get(field.id);
-          return (
-            <div key={field.id} data-facet-field={field.id} className="px-2.5 py-2">
-              <button
-                type="button"
-                aria-expanded={read !== undefined}
-                onClick={() => onToggleField(field.id)}
-                className="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent p-0 text-left text-[12.5px] font-medium text-[var(--text)]"
-              >
-                <span className="inline-flex items-center gap-1">
-                  {read ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  {field.title}
-                </span>
-                {field.selected.length > 0 && (
-                  <span className="rounded-[2px] bg-[var(--declare-soft)] px-1.5 text-[11px] font-semibold text-[var(--declare)]">
-                    {field.selected.length}
-                  </span>
-                )}
-              </button>
-
-              {read && (
-                <FacetValues
-                  selected={field.selected}
-                  valueLabel={field.valueLabel}
-                  renderValue={field.renderValue}
-                  results={read.results}
-                  onToggle={(value) => onToggleValue(field.id, value)}
-                  onMore={(cursor) => showMore(field.id, cursor)}
-                />
-              )}
+    <section aria-label="Filters" className="text-[13px]">
+      {variant === 'sidebar' && (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={onToggleOpen}
+          className={cn(
+            'flex h-8 w-full cursor-pointer items-center justify-between rounded-md border-0 bg-transparent px-[9px] text-[13px] font-semibold text-[var(--muted)] hover:text-[var(--declare)]',
+            FOCUS,
+            'focus-visible:-outline-offset-2',
+          )}
+        >
+          Filters
+          {!open && <ChevronRight size={14} aria-hidden="true" />}
+        </button>
+      )}
+      {open && (
+        <>
+          {searchable && (
+            <div className="relative my-1 px-1.5">
+              <Search
+                size={13}
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[var(--muted)]"
+              />
+              <Input
+                type="search"
+                aria-label="Filter facet values"
+                placeholder="Search values…"
+                value={draftSearch}
+                onChange={(event) => setDraftSearch(event.currentTarget.value)}
+                className="h-7 bg-transparent pl-7 text-[13px]"
+              />
             </div>
-          );
-        })}
-      </div>
-    </aside>
+          )}
+          {fields.map((field) => {
+            const read = loaded.get(field.id);
+            return (
+              <div
+                key={field.id}
+                data-facet-field={field.id}
+                className={cn(read && 'mb-1 border-b border-[var(--border)] pb-1.5 last:border-b-0')}
+              >
+                {variant !== 'menu' && (
+                  <button
+                    type="button"
+                    aria-expanded={read !== undefined}
+                    onClick={() => onToggleField(field.id)}
+                    className={cn(
+                      'flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-1.5 text-left text-[13px] text-[var(--muted)] hover:text-[var(--declare)]',
+                      read && 'font-semibold text-[var(--text)]',
+                      FOCUS,
+                      'focus-visible:-outline-offset-2',
+                    )}
+                  >
+                    {read ? (
+                      <ChevronDown size={14} aria-hidden="true" className="shrink-0" />
+                    ) : (
+                      <ChevronRight size={14} aria-hidden="true" className="shrink-0" />
+                    )}
+                    <span className="truncate">{field.title}</span>
+                    {field.selected.length > 0 && (
+                      <span className="ml-auto rounded-sm bg-[var(--declare-soft)] px-1.5 text-[12px] font-semibold text-[var(--declare)]">
+                        {field.selected.length}
+                      </span>
+                    )}
+                  </button>
+                )}
+                {read && (
+                  <FacetValues
+                    selected={field.selected}
+                    valueLabel={field.valueLabel}
+                    renderValue={field.renderValue}
+                    results={read.results}
+                    onToggle={(value) => onToggleValue(field.id, value)}
+                    onMore={(cursor) => showMore(field.id, cursor)}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -280,7 +198,6 @@ type FacetPageResult = Pick<
 >;
 
 function FacetValues({
-  flat = false,
   selected,
   valueLabel,
   renderValue,
@@ -288,8 +205,6 @@ function FacetValues({
   onToggle,
   onMore,
 }: {
-  /** Full-width 30px rows with exact counts, for the sidebar. */
-  readonly flat?: boolean;
   readonly selected: readonly string[];
   readonly valueLabel?: (value: string) => string | undefined;
   readonly renderValue?: (value: string) => ReactNode;
@@ -307,7 +222,7 @@ function FacetValues({
   const nextCursor = last?.data?.next_cursor;
 
   return (
-    <div className={flat ? 'grid min-w-0' : 'mt-2 grid gap-1.5'}>
+    <div className="grid min-w-0">
       {values.map(({ value, label, count }) => {
         const checked = selected.includes(value);
         const labelText =
@@ -316,8 +231,7 @@ function FacetValues({
           <div
             key={value}
             className={cn(
-              'flex items-center justify-between gap-2 rounded-[2px] px-1 py-0.5 text-[12px]',
-              flat && 'h-[30px] min-w-0 rounded-md px-1.5 py-0 text-[13px] hover:bg-[var(--declare-soft)]',
+              'flex h-[30px] min-w-0 items-center justify-between gap-2 rounded-md px-1.5 text-[13px] hover:bg-[var(--declare-soft)]',
               checked && 'bg-[var(--selected)]',
             )}
           >
@@ -325,25 +239,17 @@ function FacetValues({
               checked={checked}
               onChange={() => onToggle(value)}
               label={
-                <span className={cn('truncate', !flat && 'max-w-[140px]')} title={labelText}>
+                <span className="truncate" title={labelText}>
                   {renderValue?.(value) ?? labelText}
                 </span>
               }
               className={cn(
-                'min-w-0 flex-1 text-[12px]',
-                flat && 'h-full cursor-pointer text-[13px] text-[var(--muted)] [&>input]:shrink-0',
-                flat && checked && 'text-[var(--declare)]',
+                'h-full min-w-0 flex-1 cursor-pointer text-[13px] text-[var(--muted)] [&>input]:shrink-0',
+                checked && 'text-[var(--declare)]',
               )}
             />
             {count !== undefined && (
-              <span
-                className={cn(
-                  'shrink-0 tabular-nums text-[var(--muted)]',
-                  flat ? 'text-[13px]' : 'font-mono text-[11px]',
-                )}
-              >
-                {flat ? fmtNumber(count) : fmtCount(count)}
-              </span>
+              <span className="shrink-0 text-[13px] text-[var(--muted)] tabular-nums">{fmtNumber(count)}</span>
             )}
           </div>
         );

@@ -8,15 +8,16 @@
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useQueries, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
+import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, Filter, Layers, RefreshCw, Server, X } from 'lucide-react';
-import { MultiSeriesChart, TimelineChart, formatQuantity, type PlotSeries, type Quantity } from '@spa/components/Charts';
+import { MultiSeriesChart, formatQuantity } from '@spa/components/Charts';
 import {
   FacetRail,
   PageControls,
   PhaseNotice,
   PredicateBar,
   ReadState,
+  type FacetRailField,
   type FacetRailProps,
 } from '@spa/components/FacetRail';
 import { InvestigationBar, InvestigationLinks } from '@spa/components/InvestigationBar';
@@ -49,17 +50,14 @@ import type {
   ObserveMetricPointsResponse,
   ObserveMetricSeries,
   ObserveMetricSeriesRequest,
-  ObserveOverviewSectionKind,
-  ObserveOverviewSectionResponse,
   ObserveShortLinkState,
   ObserveSignalKind,
-  ObserveSpansSearchResponse,
+  ObserveSpanRow,
+  ObserveTraceRow,
   ObserveTracesSearchRequest,
-  ObserveTracesSearchResponse,
   RumEvent,
   RumExplorerQuery,
   ShortLinkTargetObserve,
-  TraceOriginState,
 } from '@spa/generated/contracts';
 import { fmtCount, fmtDuration, fmtNumber, fmtShortId } from '@spa/lib/format';
 import {
@@ -68,11 +66,9 @@ import {
   OBSERVE_DEFAULT_RANGE_MS,
   RUM_TABS,
   TRACE_FACETS,
-  TRACE_SORTS,
   observeFilters,
   observeSearchFromLink,
   parseObserveSearch,
-  traceOrigin,
   useInvestigationLifecycle,
   useSettled,
   withDefaultRange,
@@ -92,7 +88,6 @@ import {
   observeMetricNamesQueryOptions,
   observeMetricPointsQueryOptions,
   observeMetricSeriesQueryOptions,
-  observeOverviewSectionQueryOptions,
   observeOverviewSelectorsQueryOptions,
   observeSpansSearchQueryOptions,
   observeTracesSearchQueryOptions,
@@ -108,13 +103,24 @@ import {
   type UtcRange,
 } from '@spa/lib/time';
 import { SidebarExtra, TopBarActions, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { SpanStatusMark, spanKind, spanStatus } from '@spa/features/trace/SpanInspector';
 import { LogsView, SeverityMark } from './LogsView';
+import { OVERVIEW_SECTIONS, OverviewView, overviewSectionOptions } from './OverviewView';
+import { TracesExplorerView } from './TracesExplorerView';
+import { ResetZoom, traceTarget, type PageRead } from './shared';
 
 type AppliedObserveSearch = ObserveSearch & UtcRange;
-type ObserveInvestigation = InvestigationLifecycle<AppliedObserveSearch, ObserveLogRow>;
+/** One row of whichever live list is on screen; each view knows its own. */
+type ObserveRow = ObserveLogRow | ObserveTraceRow | ObserveSpanRow;
+type ObserveInvestigation = InvestigationLifecycle<AppliedObserveSearch, ObserveRow>;
+
+function rowIdentity(row: ObserveRow): string {
+  if ('row_id' in row) return row.row_id;
+  return 'span_id' in row ? `${row.trace_id}:${row.span_id}` : row.trace_id;
+}
 
 /** What every panel needs to read its own data and change the investigation. */
-interface PanelProps {
+export interface PanelProps {
   readonly tenant: string;
   readonly viewer: string;
   readonly base: string;
@@ -122,20 +128,7 @@ interface PanelProps {
   readonly investigation: ObserveInvestigation;
 }
 
-type PageRead<T> = Pick<UseQueryResult<T, Error>, 'data' | 'error' | 'isFetching' | 'refetch'>;
-
 export type LogsPanelProps = PanelProps & { readonly query: PageRead<ObserveLogsSearchResponse> };
-
-const OVERVIEW_SECTIONS: readonly { readonly id: ObserveOverviewSectionKind; readonly title: string }[] = [
-  { id: 'trace_totals', title: 'Traces' },
-  { id: 'log_totals', title: 'Logs' },
-  { id: 'service_count', title: 'Active services' },
-  { id: 'requests', title: 'Request volume' },
-  { id: 'error_rate', title: 'Error rate' },
-  { id: 'latency', title: 'Latency' },
-  { id: 'services', title: 'Top services' },
-  { id: 'failures', title: 'Recent failures' },
-];
 
 const TAB_LABELS: readonly { readonly id: ObserveTab; readonly label: string }[] = [
   { id: 'overview', label: 'Overview' },
@@ -146,19 +139,36 @@ const TAB_LABELS: readonly { readonly id: ObserveTab; readonly label: string }[]
   { id: 'rum', label: 'Browser RUM' },
 ];
 
-const FACETS: Readonly<Record<ObserveFacet, { readonly title: string; readonly key: ObserveSelectionKey }>> = {
+interface Facet extends Pick<FacetRailField<ObserveFacet>, 'valueLabel' | 'renderValue'> {
+  readonly title: string;
+  readonly key: ObserveSelectionKey;
+}
+
+const FACETS: Readonly<Record<ObserveFacet, Facet>> = {
   service_name: { title: 'Service', key: 'service' },
-  severity_text: { title: 'Severity', key: 'severity' },
+  severity_text: { title: 'Severity', key: 'severity', renderValue: (value) => <SeverityMark severity={value} /> },
   deployment_environment: { title: 'Environment', key: 'env' },
-  status_code: { title: 'Status', key: 'status' },
-  kind: { title: 'Kind', key: 'kind' },
+  status_code: {
+    title: 'Span status',
+    key: 'status',
+    valueLabel: (value) => spanStatus({ status_code: Number(value) }),
+    renderValue: (value) => <SpanStatusMark span={{ status_code: Number(value) }} />,
+  },
+  kind: { title: 'Kind', key: 'kind', valueLabel: (value) => spanKind({ kind: Number(value) }) },
   gen_ai_request_model: { title: 'GenAI Model', key: 'model' },
   http_request_method: { title: 'HTTP Method', key: 'method' },
 };
 
 const LOG_FACET_ORDER: readonly (typeof LOG_FACETS)[number][] = ['severity_text', 'service_name', 'deployment_environment'];
+const TRACE_FACET_ORDER: readonly (typeof TRACE_FACETS)[number][] = [
+  'status_code',
+  'service_name',
+  'kind',
+  'gen_ai_request_model',
+  'http_request_method',
+  'deployment_environment',
+];
 
-const COUNT: Quantity = { kind: 'count' };
 const TABLE_HEAD = 'border-b border-[var(--border-soft)] text-[11px] uppercase text-[var(--muted)]';
 const TRACE_LINK = 'font-mono text-[12px] text-[var(--declare)] no-underline hover:underline';
 
@@ -245,7 +255,8 @@ function expandedFacets(search: AppliedObserveSearch, tab: FacetTab): readonly O
 function facetInput(search: AppliedObserveSearch, tab: FacetTab, field: ObserveFacet): FacetKeyInput {
   return {
     domain: 'observe',
-    signal: tab,
+    // Traces are counted by their spans, so both tabs share one read.
+    signal: tab === 'traces' ? 'spans' : tab,
     field,
     ...windowRequest(search, tab),
     search: '',
@@ -264,7 +275,10 @@ function pageReads(tenant: string, viewer: string, search: AppliedObserveSearch)
         );
   switch (tab) {
     case 'overview':
-      return { population: null, support: [] };
+      return {
+        population: null,
+        support: OVERVIEW_SECTIONS.map((section) => overviewSectionOptions(tenant, viewer, search, section)),
+      };
     case 'logs':
       return {
         population: observeLogsSearchQueryOptions(tenant, viewer, logsRequest(search)),
@@ -352,44 +366,32 @@ function selectionPatch(
   return patch;
 }
 
-function countSeries<T extends { readonly bucket_start: string }>(
-  id: string,
-  label: string,
-  buckets: readonly T[],
-  value: (bucket: T) => number | null | undefined,
-  quantity: Quantity = COUNT,
-): PlotSeries {
-  return {
-    id,
-    label,
-    quantity,
-    points: buckets.map((bucket) => ({ at: bucket.bucket_start, value: value(bucket) ?? null })),
-  };
-}
-
 function TraceLink({
   base,
   traceId,
   spanId,
-  origin,
   children,
 }: {
   readonly base: string;
   readonly traceId: string;
   readonly spanId?: string | null;
-  readonly origin?: TraceOriginState;
   readonly children: ReactNode;
 }) {
   return (
-    <Link
-      to={`${base}/observe/traces/${encodeURIComponent(traceId)}` as never}
-      search={{ ...(spanId ? { span: spanId } : {}), ...(origin ? { origin } : {}) } as never}
-      onClick={(event) => event.stopPropagation()}
-      className={TRACE_LINK}
-    >
+    <Link {...traceTarget(base, traceId, spanId)} className={TRACE_LINK}>
       {children}
     </Link>
   );
+}
+
+/** The SQL a list ran, for the Query page. */
+interface ExecutedSql {
+  readonly executed_sql?: string | null;
+  readonly executed_params?: ObserveLogsSearchResponse['executed_params'];
+}
+
+function openInQuery(executed: ExecutedSql | undefined) {
+  return executed?.executed_sql ? { sql: executed.executed_sql, params: executed.executed_params } : undefined;
 }
 
 /* ── Page ──────────────────────────────────────────────────────────────── */
@@ -440,12 +442,12 @@ function ObserveWorkbench({
 }) {
   const base = `/t/${encodeURIComponent(tenant)}`;
   const [timeZone, setTimeZone] = useState<TimeZoneMode>(readTimeZoneMode);
-  const investigation = useInvestigationLifecycle<AppliedObserveSearch, ObserveLogRow>({
+  const investigation = useInvestigationLifecycle<AppliedObserveSearch, ObserveRow>({
     applied,
     path: `${base}/observe`,
     parse: parseSearch,
     reads: (search) => pageReads(tenant, viewer, search),
-    rowIdentity: (row) => row.row_id,
+    rowIdentity,
   });
   const { view, hold } = investigation;
   const tab = view.tab ?? 'overview';
@@ -480,15 +482,26 @@ function ObserveWorkbench({
     writeTimeZoneMode(next);
   }
 
-  if (tab === 'logs') return <LogsPanel {...panel} query={logsQuery} onTimeZoneChange={changeTimeZone} />;
-
-  const executed = {
-    overview: undefined,
-    traces: tracesQuery.data,
-    spans: spansQuery.data,
-    metrics: pointsQuery.data,
-    rum: undefined,
-  }[tab];
+  if (tab === 'overview') return <OverviewPanel {...panel} onTimeZoneChange={changeTimeZone} />;
+  if (tab === 'logs') {
+    return (
+      <ExplorerPanel {...panel} tab={tab} query={logsQuery} onTimeZoneChange={changeTimeZone}>
+        <LogsView {...panel} query={logsQuery} />
+      </ExplorerPanel>
+    );
+  }
+  if (tab === 'traces' || tab === 'spans') {
+    return (
+      <ExplorerPanel
+        {...panel}
+        tab={tab}
+        query={tab === 'traces' ? tracesQuery : spansQuery}
+        onTimeZoneChange={changeTimeZone}
+      >
+        <TracesExplorerView {...panel} tab={tab} traces={tracesQuery} spans={spansQuery} />
+      </ExplorerPanel>
+    );
+  }
 
   return (
     <div className="flex min-h-full flex-col">
@@ -505,11 +518,7 @@ function ObserveWorkbench({
             timeZone={timeZone}
             onTimeZoneChange={changeTimeZone}
             shareTarget={() => shareTarget(view)}
-            openInQuery={
-              executed?.executed_sql
-                ? { sql: executed.executed_sql, params: executed.executed_params }
-                : undefined
-            }
+            openInQuery={openInQuery(tab === 'metrics' ? pointsQuery.data : undefined)}
           />
         }
       />
@@ -522,6 +531,7 @@ function ObserveWorkbench({
             tab: next,
             sort: undefined,
             facets: undefined,
+            cols: undefined,
             log: undefined,
           })
         }
@@ -529,7 +539,7 @@ function ObserveWorkbench({
         tabs={TAB_LABELS}
       />
 
-      {tab === 'overview' || tab === 'rum' ? (
+      {tab === 'rum' ? (
         <div className="px-6 pt-3 empty:hidden">
           <PhaseNotice phase={investigation.phase} />
         </div>
@@ -543,22 +553,10 @@ function ObserveWorkbench({
           onDraft={investigation.setDraft}
           onApply={investigation.applyDraft}
         >
-          {tab !== 'metrics' && <ScopeMenus {...panel} tab={tab} />}
           <AttributePicker {...panel} signal={tab} />
         </PredicateBar>
       )}
 
-      {tab === 'overview' && <OverviewPanel {...panel} />}
-      {(tab === 'traces' || tab === 'spans') && (
-        <FacetedPanel {...panel} tab={tab}>
-          <TraceActivity {...panel} tab={tab} />
-          {tab === 'traces' ? (
-            <TracesTable {...panel} query={tracesQuery} />
-          ) : (
-            <SpansTable {...panel} query={spansQuery} />
-          )}
-        </FacetedPanel>
-      )}
       {tab === 'metrics' && <MetricsPanel {...panel} query={pointsQuery} />}
       {tab === 'rum' && <RumPanel {...panel} />}
     </div>
@@ -646,17 +644,17 @@ function AttributeKeys({
 function facetRailProps({ tenant, viewer, investigation }: PanelProps, tab: FacetTab): FacetRailProps<ObserveFacet> {
   const { view, apply, show } = investigation;
   const expanded = expandedFacets(view, tab);
-  const fields: readonly ObserveFacet[] = tab === 'logs' ? LOG_FACET_ORDER : TRACE_FACETS;
   return {
     tenantKey: tenant,
     viewerId: viewer,
     open: view.facetOpen !== 0,
     onToggleOpen: () => show({ facetOpen: view.facetOpen === 0 ? undefined : 0 }),
-    fields: fields.map((id) => ({
+    fields: (tab === 'logs' ? LOG_FACET_ORDER : TRACE_FACET_ORDER).map((id) => ({
       id,
       title: FACETS[id].title,
       selected: view[FACETS[id].key] ?? [],
-      renderValue: id === 'severity_text' ? (value) => <SeverityMark severity={value} /> : undefined,
+      valueLabel: FACETS[id].valueLabel,
+      renderValue: FACETS[id].renderValue,
     })),
     expandedFields: expanded,
     onToggleField: (id) => show({ facets: toggled(expanded, id) }),
@@ -670,15 +668,16 @@ const SCOPES = [
   { field: 'deployment_environment', Icon: Layers, plural: 'environments' },
 ] as const;
 
-/**
- * Service and Environment as toolbar menus over the same facet selections as the
- * rail. A menu reads its values only while open, from the cache the rail fills.
- */
-function ScopeMenus({ tab, ...panel }: PanelProps & { readonly tab: FacetTab }) {
-  const rail = facetRailProps(panel, tab);
+type ScopeField = (typeof SCOPES)[number]['field'];
+
+/** Service and Environment as toolbar menus. A menu's `values` mount, and so read, only while it is open. */
+function ScopeMenus({
+  investigation,
+  values,
+}: Pick<PanelProps, 'investigation'> & { readonly values: (field: ScopeField) => ReactNode }) {
   return SCOPES.map(({ field, Icon, plural }) => {
     const { title, key } = FACETS[field];
-    const selected = panel.investigation.view[key] ?? [];
+    const selected = investigation.view[key] ?? [];
     const only = selected.length === 1 ? selected[0] || '(empty)' : undefined;
     const label = only ?? `${selected.length === 0 ? 'All' : selected.length} ${plural}`;
     return (
@@ -698,94 +697,180 @@ function ScopeMenus({ tab, ...panel }: PanelProps & { readonly tab: FacetTab }) 
           </>
         }
       >
-        {() => (
-          <FacetRail
-            {...rail}
-            variant="menu"
-            open
-            fields={rail.fields.filter(({ id }) => id === field)}
-            expandedFields={[field]}
-          />
-        )}
+        {() => values(field)}
       </Dropdown>
     );
   });
 }
 
-function FacetedPanel({
-  tab,
-  children,
-  ...panel
-}: PanelProps & { readonly tab: 'traces' | 'spans'; readonly children: ReactNode }) {
-  return (
-    <div className="flex min-h-0 flex-1">
-      <FacetRail key={tab} {...facetRailProps(panel, tab)} />
-      <div className="min-w-0 flex-1 space-y-4 p-4">{children}</div>
-    </div>
-  );
-}
-
-/* ── Logs ──────────────────────────────────────────────────────────────── */
-
-/** Logs in the shell's own chrome: links in the top bar, facets in the sidebar, and one toolbar over the results. */
-function LogsPanel({
-  onTimeZoneChange,
-  ...props
-}: LogsPanelProps & { readonly onTimeZoneChange: (next: TimeZoneMode) => void }) {
-  const { tenant, viewer, timeZone, investigation, query } = props;
-  const { view, live, apply } = investigation;
+/** Read the window on screen again: its results, its charts, and every open facet. */
+function RefreshButton({
+  tenant,
+  viewer,
+  investigation: { view },
+  refreshing,
+  className,
+}: PanelProps & { readonly refreshing: boolean; readonly className?: string }) {
   const queryClient = useQueryClient();
-  /** Mounted only while the shell shows its sidebar; otherwise filters open in a drawer. */
-  const [sidebar, setSidebar] = useState<HTMLDivElement | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const facetRail = facetRailProps(props, 'logs');
-
-  /** Read the window on screen again: its page, its timeline, and every open facet. */
   function refresh() {
     const { population, support } = pageReads(tenant, viewer, view);
     for (const read of population ? [population, ...support] : support) {
       void queryClient.invalidateQueries({ queryKey: read.queryKey, exact: true });
     }
   }
+  return (
+    <Button
+      type="button"
+      size="xs"
+      variant="ghost"
+      title="Refresh"
+      disabled={refreshing}
+      onClick={refresh}
+      className={cn('text-[var(--text)]', className)}
+    >
+      <RefreshCw size={14} aria-hidden="true" />
+      <span className="max-[900px]:sr-only">Refresh</span>
+    </Button>
+  );
+}
+
+/** The page's own actions in the shell's top bar. */
+function PageLinks({
+  tenant,
+  timeZone,
+  investigation: { view },
+  executed,
+  children,
+}: PanelProps & { readonly executed?: ExecutedSql; readonly children?: ReactNode }) {
+  return (
+    <TopBarActions>
+      <InvestigationLinks
+        placement="topbar"
+        tenantKey={tenant}
+        range={view}
+        timeZone={timeZone}
+        shareTarget={() => shareTarget(view)}
+        openInQuery={openInQuery(executed)}
+      />
+      {children}
+    </TopBarActions>
+  );
+}
+
+/* ── Overview ──────────────────────────────────────────────────────────── */
+
+function OverviewPanel(props: PanelProps & { readonly onTimeZoneChange: (next: TimeZoneMode) => void }) {
+  const { tenant, viewer, timeZone, investigation, onTimeZoneChange } = props;
+  const { view, apply } = investigation;
+  const refreshing = useIsFetching({ queryKey: ['tenant', tenant, viewer, 'observe', 'overview'] }) > 0;
+  return (
+    <div className="flex min-h-full flex-col">
+      <h1 className="sr-only">Observe overview</h1>
+      <PageLinks {...props} />
+      {/* Raised so its menus open over the results below. */}
+      <div className="relative z-10 shrink-0 border-b border-[var(--border)] bg-[var(--bg)] px-5 py-2.5 max-[900px]:px-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <ScopeMenus investigation={investigation} values={(field) => <OverviewScope {...props} field={field} />} />
+          <InvestigationBar
+            variant="toolbar"
+            tenantKey={tenant}
+            range={view}
+            onRangeChange={({ from, to }) => apply({ from, to })}
+            timeZone={timeZone}
+            onTimeZoneChange={onTimeZoneChange}
+          />
+          <ResetZoom investigation={investigation} />
+          <RefreshButton {...props} refreshing={refreshing} className="ml-auto" />
+        </div>
+        <div className="mt-2 empty:hidden">
+          <PhaseNotice phase={investigation.phase} />
+        </div>
+      </div>
+      <OverviewView {...props} />
+    </div>
+  );
+}
+
+/** Every service or environment the window reported. Both menus share one read. */
+function OverviewScope({ tenant, viewer, investigation, field }: PanelProps & { readonly field: ScopeField }) {
+  const { view, apply } = investigation;
+  const { key } = FACETS[field];
+  const query = useQuery(observeOverviewSelectorsQueryOptions(tenant, viewer, { from: view.from, to: view.to }));
+  return (
+    <ReadState query={query} loading="Loading…">
+      {(data) => {
+        // A selection stays removable even when this window no longer reports it.
+        const values = [
+          ...new Set([...(view[key] ?? []), ...(field === 'service_name' ? data.services : data.environments)]),
+        ];
+        return values.length === 0 ? (
+          <p className="m-0 p-2 text-[12px] text-[var(--muted)]">None in this window.</p>
+        ) : (
+          values.map((value) => (
+            <Checkbox
+              key={value}
+              checked={view[key]?.includes(value) ?? false}
+              onChange={() => apply(selectionPatch(view, key, value))}
+              label={
+                <span title={value} className="truncate">
+                  {value || '(empty)'}
+                </span>
+              }
+              className="flex h-[30px] w-full min-w-0 cursor-pointer rounded-md px-2 text-[13px] hover:bg-[var(--declare-soft)] [&>input]:shrink-0"
+            />
+          ))
+        );
+      }}
+    </ReadState>
+  );
+}
+
+/* ── Logs, traces and spans ────────────────────────────────────────────── */
+
+/** An explorer in the shell's own chrome: links in the top bar, facets in the sidebar, and one toolbar over the results. */
+function ExplorerPanel({
+  tab,
+  query,
+  onTimeZoneChange,
+  children,
+  ...panel
+}: PanelProps & {
+  readonly tab: FacetTab;
+  readonly query: PageRead<ExecutedSql>;
+  readonly onTimeZoneChange: (next: TimeZoneMode) => void;
+  readonly children: ReactNode;
+}) {
+  const { tenant, timeZone, investigation } = panel;
+  const { view, live, apply } = investigation;
+  /** Mounted only while the shell shows its sidebar; otherwise filters open in a drawer. */
+  const [sidebar, setSidebar] = useState<HTMLDivElement | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const facetRail = facetRailProps(panel, tab);
 
   // Service and Environment already show their selection on their own menus.
-  const chips = (view.severity ?? []).map((value) => (
-    <Chip
-      key={value}
-      onRemove={() => apply(selectionPatch(view, 'severity', value))}
-      removeLabel={`Remove severity filter ${value}`}
-      className="h-7 max-w-[280px]"
-    >
-      Severity <b className="font-semibold">{value}</b>
-    </Chip>
-  ));
+  const chips = facetRail.fields
+    .filter(({ id }) => id !== 'service_name' && id !== 'deployment_environment')
+    .flatMap(({ id, title, selected, valueLabel }) =>
+      selected.map((value) => {
+        const label = valueLabel?.(value) ?? value;
+        return (
+          <Chip
+            key={`${id}:${value}`}
+            onRemove={() => apply(selectionPatch(view, FACETS[id].key, value))}
+            removeLabel={`Remove ${title.toLowerCase()} filter ${label}`}
+            className="h-7 max-w-[280px]"
+          >
+            {title} <b className="font-semibold">{label}</b>
+          </Chip>
+        );
+      }),
+    );
 
   return (
     <div className="flex h-full flex-col">
-      <TopBarActions>
-        <InvestigationLinks
-          placement="topbar"
-          tenantKey={tenant}
-          range={view}
-          timeZone={timeZone}
-          shareTarget={() => shareTarget(view)}
-          openInQuery={
-            query.data?.executed_sql ? { sql: query.data.executed_sql, params: query.data.executed_params } : undefined
-          }
-        />
-        <Button
-          type="button"
-          size="xs"
-          variant="ghost"
-          title="Refresh"
-          disabled={query.isFetching}
-          onClick={refresh}
-          className="text-[var(--text)]"
-        >
-          <RefreshCw size={14} aria-hidden="true" />
-          <span className="max-[900px]:sr-only">Refresh</span>
-        </Button>
-      </TopBarActions>
+      <PageLinks {...panel} executed={query.data}>
+        <RefreshButton {...panel} refreshing={query.isFetching} />
+      </PageLinks>
       <SidebarExtra>
         <div ref={setSidebar}>
           <FacetRail {...facetRail} variant="sidebar" />
@@ -805,7 +890,19 @@ function LogsPanel({
         onDraft={investigation.setDraft}
         onApply={investigation.applyDraft}
       >
-        <ScopeMenus {...props} tab="logs" />
+        <ScopeMenus
+          investigation={investigation}
+          values={(field) => (
+            // The rail's own field, so a menu opens from the cache the rail filled.
+            <FacetRail
+              {...facetRail}
+              variant="menu"
+              open
+              fields={facetRail.fields.filter(({ id }) => id === field)}
+              expandedFields={[field]}
+            />
+          )}
+        />
         <InvestigationBar
           variant="toolbar"
           tenantKey={tenant}
@@ -824,7 +921,7 @@ function LogsPanel({
           </div>
           {/* First on a narrow screen, where its left-aligned panel fits. */}
           <div className="max-[900px]:order-first">
-            <AttributePicker {...props} signal="logs" toolbar />
+            <AttributePicker {...panel} signal={tab} toolbar />
           </div>
           <Button
             type="button"
@@ -839,278 +936,12 @@ function LogsPanel({
         </InvestigationBar>
       </PredicateBar>
 
-      <LogsView {...props} />
+      {children}
     </div>
   );
 }
 
-/* ── Overview ──────────────────────────────────────────────────────────── */
-
-function OverviewPanel(props: PanelProps) {
-  const { tenant, viewer, investigation } = props;
-  const { view } = investigation;
-  const sections = useQueries({
-    queries: OVERVIEW_SECTIONS.map(({ id }) =>
-      observeOverviewSectionQueryOptions(tenant, viewer, { ...windowRequest(view, 'overview'), section: id }),
-    ),
-  });
-  return (
-    <div className="grid gap-4 p-6">
-      <OverviewSelectors {...props} />
-      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-        {OVERVIEW_SECTIONS.map(({ id, title }, index) => (
-          <Section key={id} title={title}>
-            <ReadState query={sections[index]} loading="Loading…">
-              {(data) => <OverviewSection {...props} title={title} data={data} />}
-            </ReadState>
-          </Section>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function OverviewSelectors({ tenant, viewer, investigation }: PanelProps) {
-  const [open, setOpen] = useState(false);
-  const { view, apply } = investigation;
-  const query = useQuery({
-    ...observeOverviewSelectorsQueryOptions(tenant, viewer, { from: view.from, to: view.to }),
-    enabled: open,
-  });
-  const active = [...(view.service ?? []), ...(view.env ?? [])];
-  const choices = (key: 'service' | 'env', legend: string, options: readonly string[]) => (
-    <fieldset className="m-0 min-w-0 border-0 p-0">
-      <legend className="mb-1 text-[11.5px] font-semibold text-[var(--muted)]">{legend}</legend>
-      <div className="flex max-h-[160px] flex-wrap gap-x-4 gap-y-1 overflow-auto">
-        {/* A selection stays removable even when this window no longer reports it. */}
-        {[...new Set([...(view[key] ?? []), ...options])].map((value) => (
-          <Checkbox
-            key={value}
-            checked={view[key]?.includes(value) ?? false}
-            onChange={() => apply(selectionPatch(view, key, value))}
-            label={value}
-            className="text-[12px]"
-          />
-        ))}
-      </div>
-    </fieldset>
-  );
-  return (
-    <div className="grid gap-3">
-      <div>
-        <Button type="button" size="xs" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <Filter size={12} aria-hidden="true" />
-          {open ? 'Hide filters' : 'Filter service / environment'}
-          {!open && active.length > 0 && ` (${active.join(' · ')})`}
-        </Button>
-      </div>
-      {open && (
-        <ReadState query={query} loading="Loading filters…">
-          {(data) => (
-            <div className="grid gap-3">
-              {choices('service', 'Services', data.services)}
-              {choices('env', 'Environments', data.environments)}
-            </div>
-          )}
-        </ReadState>
-      )}
-    </div>
-  );
-}
-
-function OverviewSection({
-  base,
-  timeZone,
-  investigation,
-  title,
-  data,
-}: PanelProps & { readonly title: string; readonly data: ObserveOverviewSectionResponse }) {
-  const { view, brush } = investigation;
-  const chart = (
-    intervalMs: number,
-    mark: 'line' | 'bar',
-    series: readonly PlotSeries[],
-  ) => (
-    <TimelineChart
-      ariaLabel={title}
-      timeZone={timeZone}
-      onBrush={brush}
-      height={104}
-      plot={{ from: view.from, to: view.to, intervalMs, mark, stacked: mark === 'bar', series }}
-    />
-  );
-  switch (data.section) {
-    case 'requests':
-      return chart(data.interval_ms, 'bar', [
-        countSeries('succeeded', 'Without errors', data.buckets, (bucket) => bucket.count - bucket.errors),
-        countSeries('errors', 'Errors', data.buckets, (bucket) => bucket.errors),
-      ]);
-    case 'error_rate':
-      return chart(data.interval_ms, 'line', [
-        countSeries('error_rate', 'Error rate', data.buckets, (bucket) => bucket.error_rate, {
-          kind: 'percentage_points',
-        }),
-      ]);
-    case 'latency':
-      return chart(data.interval_ms, 'line', [
-        countSeries('p50', 'P50', data.buckets, (bucket) => bucket.p50_ms, { kind: 'milliseconds' }),
-        countSeries('p95', 'P95', data.buckets, (bucket) => bucket.p95_ms, { kind: 'milliseconds' }),
-        countSeries('p99', 'P99', data.buckets, (bucket) => bucket.p99_ms, { kind: 'milliseconds' }),
-      ]);
-    case 'trace_totals':
-      return (
-        <MetricCard
-          label="Traces"
-          value={fmtCount(data.traces)}
-          detail={`${fmtCount(data.spans)} spans · ${fmtCount(data.errors)} errors`}
-          className="border-0 p-0"
-        />
-      );
-    case 'log_totals':
-      return (
-        <MetricCard
-          label="Logs"
-          value={fmtCount(data.logs)}
-          detail={`${fmtCount(data.errors)} errors`}
-          className="border-0 p-0"
-        />
-      );
-    case 'service_count':
-      return <MetricCard label="Services" value={fmtCount(data.services)} className="border-0 p-0" />;
-    case 'services':
-      return data.services.length === 0 ? (
-        <p className="m-0 text-[12px] text-[var(--muted)]">No services in window</p>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-[12px]">
-            <thead>
-              <tr className={TABLE_HEAD}>
-                <th className="py-1 pr-2 font-medium">Service</th>
-                <th className="py-1 pr-2 text-right font-medium">Operations</th>
-                <th className="py-1 pr-2 text-right font-medium">Errors</th>
-                <th className="py-1 pr-2 text-right font-medium">Error %</th>
-                <th className="py-1 text-right font-medium">P95</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-soft)] tabular-nums">
-              {data.services.map((service) => (
-                <tr key={service.service_name}>
-                  <td className="max-w-[140px] truncate py-1 pr-2" title={service.service_name}>
-                    {service.service_name}
-                  </td>
-                  <td className="py-1 pr-2 text-right">{fmtCount(service.operations)}</td>
-                  <td className="py-1 pr-2 text-right">{fmtCount(service.errors)}</td>
-                  <td className="py-1 pr-2 text-right">
-                    {formatQuantity(service.error_percent, { kind: 'percentage_points' })}
-                  </td>
-                  <td className="py-1 text-right">
-                    {typeof service.p95_ms === 'number'
-                      ? formatQuantity(service.p95_ms, { kind: 'milliseconds' })
-                      : '—'}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      );
-    case 'failures':
-      return data.failures.length === 0 ? (
-        <p className="m-0 text-[12px] text-[var(--muted)]">No failures in window</p>
-      ) : (
-        <ul className="m-0 grid list-none gap-2 p-0">
-          {data.failures.map((span) => (
-            <li key={`${span.trace_id}:${span.span_id}`} className="min-w-0 text-[12px]">
-              <TraceLink
-                base={base}
-                traceId={span.trace_id}
-                spanId={span.span_id}
-                origin={traceOrigin({ from: view.from, to: view.to, service: view.service, env: view.env }, 'spans')}
-              >
-                {span.name}
-              </TraceLink>
-              <span className="ml-2 text-[var(--muted)]">
-                {span.service_name ?? '—'} · {fmtTimestamp(span.start_time, timeZone)}
-              </span>
-              {span.status_message && (
-                <p className="m-0 truncate text-[var(--danger-text)]" title={span.status_message}>
-                  {span.status_message}
-                </p>
-              )}
-            </li>
-          ))}
-        </ul>
-      );
-    default:
-      return data satisfies never;
-  }
-}
-
-/* ── Traces and spans ──────────────────────────────────────────────────── */
-
-function TraceActivity({ tenant, viewer, timeZone, investigation, tab }: PanelProps & { readonly tab: 'traces' | 'spans' }) {
-  const { view, brush } = investigation;
-  const query = useQuery(observeTracesSummaryQueryOptions(tenant, viewer, windowRequest(view, tab)));
-  const { data } = query;
-  return (
-    <>
-      <div className="grid gap-3 sm:grid-cols-4">
-        <MetricCard label="Spans / min" value={data ? fmtNumber(data.spans_per_minute) : '—'} />
-        <MetricCard label="Distinct traces" value={data ? fmtCount(data.matching_traces) : '—'} />
-        <MetricCard label="Matching spans" value={data ? fmtCount(data.matching_spans) : '—'} />
-        <MetricCard label="Error spans" tone="danger" value={data ? fmtCount(data.error_spans) : '—'} />
-      </div>
-      <Section title="Trace activity">
-        <ReadState query={query} loading="Loading summary…">
-          {(summary) => (
-            <TimelineChart
-              ariaLabel="Traces summary timeline"
-              timeZone={timeZone}
-              onBrush={brush}
-              plot={{
-                from: view.from,
-                to: view.to,
-                intervalMs: summary.interval_ms,
-                mark: 'bar',
-                stacked: true,
-                series: [
-                  countSeries(
-                    'other',
-                    'Without errors',
-                    summary.buckets,
-                    (bucket) => bucket.span_count - bucket.error_count,
-                  ),
-                  countSeries('errors', 'Errors', summary.buckets, (bucket) => bucket.error_count),
-                ],
-              }}
-            />
-          )}
-        </ReadState>
-      </Section>
-    </>
-  );
-}
-
-function TraceOrder({ investigation, label }: { readonly investigation: ObserveInvestigation; readonly label: string }) {
-  const { view, apply } = investigation;
-  const dir = view.dir ?? 'desc';
-  return (
-    <div className="flex gap-2">
-      <Select
-        aria-label={label}
-        value={view.sort ?? 'start_time'}
-        onChange={(event) => apply({ sort: TRACE_SORTS.find((each) => each === event.currentTarget.value) })}
-        className="h-7 w-auto text-[12px]"
-      >
-        <option value="start_time">Start time</option>
-        <option value="duration">Duration</option>
-      </Select>
-      <Button type="button" size="xs" onClick={() => apply({ dir: dir === 'desc' ? 'asc' : 'desc' })}>
-        {dir.toUpperCase()}
-      </Button>
-    </div>
-  );
-}
+/* ── Panel tables ──────────────────────────────────────────────────────── */
 
 function HeadRow({ titles }: { readonly titles: readonly string[] }) {
   return (
@@ -1123,129 +954,6 @@ function HeadRow({ titles }: { readonly titles: readonly string[] }) {
         ))}
       </tr>
     </thead>
-  );
-}
-
-function TracesTable({
-  base,
-  timeZone,
-  investigation,
-  query,
-}: PanelProps & { readonly query: PageRead<ObserveTracesSearchResponse> }) {
-  const origin = traceOrigin(investigation.view, 'traces');
-  return (
-    <Section title="Traces" padded={false} actions={<TraceOrder investigation={investigation} label="Sort traces" />}>
-      <ReadState query={query} loading="Loading traces…">
-        {(page) => (
-          <>
-            {page.items.length === 0 ? (
-              <EmptyState title="No traces in window" />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-[12.5px]">
-                  <HeadRow titles={['Trace', 'Root / Operation', 'Service', 'Spans', 'Duration', 'Start']} />
-                  <tbody className="divide-y divide-[var(--border-soft)]">
-                    {page.items.map((trace) => (
-                      <tr key={trace.trace_id} data-trace-id={trace.trace_id} className="hover:bg-[var(--surface-hover)]">
-                        <td className="px-3 py-1.5">
-                          <TraceLink base={base} traceId={trace.trace_id} origin={origin}>
-                            {fmtShortId(trace.trace_id)}
-                          </TraceLink>
-                        </td>
-                        <td className="px-3 py-1.5">{trace.root_name || '—'}</td>
-                        <td className="px-3 py-1.5">{trace.root_service ?? trace.services[0] ?? '—'}</td>
-                        <td className="px-3 py-1.5 font-mono tabular-nums">
-                          {trace.span_count}
-                          {trace.error_count > 0 && (
-                            <Badge tone="danger" className="ml-1.5">
-                              {trace.error_count} err
-                            </Badge>
-                          )}
-                        </td>
-                        <td className="px-3 py-1.5 font-mono tabular-nums">
-                          {fmtDuration(Math.round(trace.duration_ms))}
-                        </td>
-                        <td className="px-3 py-1.5 font-mono text-[11.5px] text-[var(--muted)]">
-                          {fmtTimestamp(trace.start_time, timeZone)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            <PageControls
-              summary={`${page.items.length} traces`}
-              canGoNewer={investigation.canGoNewer}
-              onNewer={investigation.newer}
-              nextCursor={page.next_cursor}
-              onOlder={investigation.older}
-            />
-          </>
-        )}
-      </ReadState>
-    </Section>
-  );
-}
-
-function SpansTable({
-  base,
-  timeZone,
-  investigation,
-  query,
-}: PanelProps & { readonly query: PageRead<ObserveSpansSearchResponse> }) {
-  const origin = traceOrigin(investigation.view, 'spans');
-  return (
-    <Section title="Spans" padded={false} actions={<TraceOrder investigation={investigation} label="Sort spans" />}>
-      <ReadState query={query} loading="Loading spans…">
-        {(page) => (
-          <>
-            {page.items.length === 0 ? (
-              <EmptyState title="No spans in window" />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-[12.5px]">
-                  <HeadRow titles={['Span', 'Service', 'Status', 'Duration', 'Start']} />
-                  <tbody className="divide-y divide-[var(--border-soft)]">
-                    {page.items.map((span) => {
-                      const key = `${span.trace_id}:${span.span_id}`;
-                      return (
-                        <tr key={key} data-span-key={key} className="hover:bg-[var(--surface-hover)]">
-                          <td className="px-3 py-1.5">
-                            <TraceLink base={base} traceId={span.trace_id} spanId={span.span_id} origin={origin}>
-                              {span.name}
-                            </TraceLink>
-                          </td>
-                          <td className="px-3 py-1.5">{span.service_name ?? '—'}</td>
-                          <td className="px-3 py-1.5">
-                            <Badge tone={span.status_code === 2 ? 'danger' : 'neutral'}>
-                              {span.status_code === 2 ? 'ERROR' : span.status_code === 1 ? 'OK' : 'UNSET'}
-                            </Badge>
-                          </td>
-                          <td className="px-3 py-1.5 font-mono tabular-nums">
-                            {fmtDuration(Math.round(span.duration_ms))}
-                          </td>
-                          <td className="px-3 py-1.5 font-mono text-[11.5px] text-[var(--muted)]">
-                            {fmtTimestamp(span.start_time, timeZone)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            <PageControls
-              summary={`${page.items.length} spans`}
-              canGoNewer={investigation.canGoNewer}
-              onNewer={investigation.newer}
-              nextCursor={page.next_cursor}
-              onOlder={investigation.older}
-            />
-          </>
-        )}
-      </ReadState>
-    </Section>
   );
 }
 

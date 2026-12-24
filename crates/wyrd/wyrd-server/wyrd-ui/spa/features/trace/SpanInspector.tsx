@@ -41,12 +41,15 @@ import { fmtTimestamp, unixNanoRange, type TimeZoneMode, type UtcRange } from '@
 
 /* ── One span ──────────────────────────────────────────────────────────── */
 
-export const spanKind = (span: TraceSpanSummary) =>
+/** The recorded fields that decide how a span reads, whether it comes from a trace or a list of spans. */
+type SpanLook = Pick<TraceSpanSummary, 'kind' | 'status_code' | 'gen_ai_operation_name' | 'db_system'>;
+
+export const spanKind = (span: Pick<SpanLook, 'kind'>) =>
   ['Unspecified', 'Internal', 'Server', 'Client', 'Producer', 'Consumer'][span.kind] ?? 'Unspecified';
 
-export const isError = (span: TraceSpanSummary) => span.status_code === 2;
+export const isError = (span: Pick<SpanLook, 'status_code'>) => span.status_code === 2;
 
-export const spanStatus = (span: TraceSpanSummary) => (isError(span) ? 'Error' : span.status_code === 1 ? 'OK' : 'Unset');
+export const spanStatus = (span: Pick<SpanLook, 'status_code'>) => (isError(span) ? 'Error' : span.status_code === 1 ? 'OK' : 'Unset');
 
 export const serviceLabel = (name: string | null | undefined) => name || 'Unknown service';
 
@@ -57,7 +60,7 @@ const GEN_AI: Readonly<Record<string, readonly [LucideIcon, string] | undefined>
 };
 
 /** What a span does, from its recorded status, operation and kind only; its name proves nothing. */
-export function spanSymbol(span: TraceSpanSummary): readonly [LucideIcon, string] {
+export function spanSymbol(span: SpanLook): readonly [LucideIcon, string] {
   if (isError(span)) return [CircleX, 'Error'];
   const operation = GEN_AI[span.gen_ai_operation_name ?? ''];
   if (operation) return operation;
@@ -99,6 +102,35 @@ const STATUS = {
   Unset: { Icon: CircleDashed, ink: 'text-[var(--muted)]' },
 } as const;
 
+/** A span's status as its symbol and word. */
+export function SpanStatusMark({ span }: { readonly span: Pick<SpanLook, 'status_code'> }) {
+  const status = spanStatus(span);
+  const { Icon, ink } = STATUS[status];
+  return (
+    <span className={cn('inline-flex items-center gap-1.5 align-middle', ink)}>
+      <Icon size={14} aria-hidden="true" className="shrink-0" />
+      {status}
+    </span>
+  );
+}
+
+const SERVICE_COLORS = [
+  'var(--service-0)',
+  'var(--service-1)',
+  'var(--service-2)',
+  'var(--service-3)',
+  'var(--series-4)',
+  'var(--series-5)',
+] as const;
+
+export type ColorOf = (service: string | null | undefined) => string;
+
+/** Colors by position, so services added to the end never recolor the ones before them. */
+export function serviceColors(services: readonly string[]): ColorOf {
+  const colors = new Map(services.map((name, index) => [name, SERVICE_COLORS[index % SERVICE_COLORS.length]]));
+  return (service) => colors.get(service ?? '') ?? 'var(--muted)';
+}
+
 /* ── Recorded payloads ─────────────────────────────────────────────────── */
 
 type JsonRecord = { readonly [key: string]: JsonValue };
@@ -117,7 +149,7 @@ const asText = (value: JsonValue | undefined) => (typeof value === 'string' && v
 function decoded(value: JsonValue): JsonValue {
   if (typeof value !== 'string' || !/^\s*[[{]/.test(value)) return value;
   try {
-    return JSON.parse(value) as JsonValue;
+    return JSON.parse(value);
   } catch {
     return value;
   }
@@ -410,7 +442,7 @@ export function SpanInspector({
   /** The selected span among those loaded; a linked one may be on a later page. */
   readonly listed: TraceSpanSummary | undefined;
   readonly traceRange: UtcRange | null;
-  readonly colorOf: (service: string | null | undefined) => string;
+  readonly colorOf: ColorOf;
   readonly layout: Dock | 'stacked';
   readonly share: number;
   readonly onFlipDock: () => void;
@@ -554,8 +586,6 @@ function SpanHeader({
   readonly actions: ReactNode;
 }) {
   const [Icon] = spanSymbol(summary);
-  const status = spanStatus(summary);
-  const { Icon: StatusIcon, ink } = STATUS[status];
   const service = (
     <span className="inline-flex min-w-0 items-center gap-[7px]">
       <Swatch color={color} />
@@ -577,10 +607,7 @@ function SpanHeader({
     <span className="inline-flex flex-wrap items-center gap-x-[13px] gap-y-1">
       <span>{spanKind(summary)}</span>
       <b className="font-semibold tabular-nums">{fmtSpanTime(summary.duration_ms)}</b>
-      <span className={cn('inline-flex items-center gap-1.5', ink)}>
-        <StatusIcon size={14} aria-hidden="true" />
-        {status}
-      </span>
+      <SpanStatusMark span={summary} />
     </span>
   );
   const id = <code className="text-[12px]">{summary.span_id}</code>;

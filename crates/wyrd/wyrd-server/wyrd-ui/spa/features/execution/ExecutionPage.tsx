@@ -498,7 +498,7 @@ function resolveSelectedReport(
   if (review.source.item !== null && review.source.item !== undefined && Array.isArray(output)) {
     output = output[review.source.item];
   }
-  const report = parseCodeReviewReport(output);
+  const report = isCodeReviewReport(output) ? output : undefined;
   return {
     state: 'selected',
     source: review.source,
@@ -507,18 +507,19 @@ function resolveSelectedReport(
   };
 }
 
-function parseCodeReviewReport(value: JsonValue | undefined): CodeReviewReport | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const obj = value as Record<string, unknown>;
-  if (
-    obj.format === 'code_review' &&
-    obj.version === 1 &&
-    typeof obj.summary === 'string' &&
-    Array.isArray(obj.findings)
-  ) {
-    return value as unknown as CodeReviewReport;
-  }
-  return undefined;
+function isCodeReviewReport(value: unknown): value is CodeReviewReport {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'format' in value &&
+    value.format === 'code_review' &&
+    'version' in value &&
+    value.version === 1 &&
+    'summary' in value &&
+    typeof value.summary === 'string' &&
+    'findings' in value &&
+    Array.isArray(value.findings)
+  );
 }
 
 function lifecycleStatusDisplay(exec: VerificationExecutionState): string {

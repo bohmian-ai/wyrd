@@ -89,9 +89,13 @@ row's verified pair or the invocation caller in audit. Gate refuses every
 public write to `bifrost.gateway.calls` and `bifrost.storage.objects`. A pod without Scribe sends its outbox
 writes over the peer plane's capture RPC, admitted by `wyrd-peer` mTLS alone.
 Each request's rows carry the subject/actor pairs the local writer would
-stamp, and the RPC accepts only the six server-internal destinations: retained audit history, the two capture tables,
-verification history and discovery, and the storage object inventory. Only audit history may name the reserved
-system tenant; an audit row keeps its decision pair as content. Card file
+stamp, and the RPC accepts only the server-internal `ScribeTable`
+destinations (retained audit history, query profiles, the capture tables,
+verification history and discovery, experiment/RUM/usage/review tables, the
+storage object inventory, and destination test records in
+`bifrost.system.destination_tests`). Only audit history and projected server
+diagnostics may name the reserved system tenant; an audit row keeps its
+decision pair as content. Card file
 reads consult that inventory only after the caller's Card decision, as the
 tenant's `System` principal granted that one table, so they neither need nor
 widen a caller's Bifrost query permission and never cross tenants. A compromised cluster

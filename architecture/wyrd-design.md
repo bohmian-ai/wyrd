@@ -603,8 +603,10 @@ limitations. Simplified stored samples use Run/name/value/observed_at plus
 sequence/ordinal ties. get_run supplies enabled state/limitations; charts use
 existing authenticated Bifrost queries with optional name/observation bounds,
 bounded pages and deterministic observed_at/sequence/ordinal ordering. Native
-outputs use that same query machinery; no hardware-only endpoint or UI-owned
-tracking stream is added. The console uses paged typed reads, loaded-data
+outputs use that same query machinery; the console's typed
+`runs/{runId}/hardware` endpoint reads through Bifrost so built-in SQL stays
+out of TypeScript, and no separate tracking stream or UI-owned store is added.
+The console uses paged typed reads, loaded-data
 reuse, lazy previews, cancellation and targeted refresh.
 
 ### Console reads
@@ -1426,7 +1428,7 @@ second currency); `POST /admin/gateway/model-prices/retire` deactivates one
 model's versions, which are retained. A full governance `PUT` writes pricing in
 one set-based statement, so its cost does not grow with retained history.
 `GET /principals/choices` (`service_accounts:write`) pages assignable principals
-as id and label only, or resolves up to 200 `ids` in one batch, for subject
+as id, kind and label only, or resolves up to 200 `ids` in one batch, for subject
 pickers. `bifrost.gateway.calls` carries `requested_deployment`, the requested
 model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
 other deployments' files; a warehouse holding the older built-in schema is

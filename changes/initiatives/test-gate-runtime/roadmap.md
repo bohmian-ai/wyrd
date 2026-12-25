@@ -8,7 +8,7 @@ Status: finalized
 
 ## How to use this roadmap
 
-Start here to select work. The [shared design](design.md) explains the five stages. [SPEC-test-gate-runtime revision 2](requirements.md) remains the single source of approved runtime and coverage requirements. The [original research](research/notes.md) includes the inventory, audits and supporting evidence. The [20 proposed tasks](../../inactive/test-gate-runtime/README.md) are superseded.
+Start here to select work. The [shared design](design.md) explains the five stages. [SPEC-test-gate-runtime revision 3](requirements.md) remains the single source of approved runtime and coverage requirements. The [original research](research/notes.md) includes the inventory, audits and supporting evidence. The [20 proposed tasks](../../inactive/test-gate-runtime/README.md) are superseded.
 
 Each stage groups outcomes for one change. The rows describe scope and dependencies. Plan the PRs together when the stage’s spec is approved. Record landed evidence here. Finalizing this roadmap grants no implementation authority.
 
@@ -54,7 +54,7 @@ Close recovery with links to green normal PR and complete nightly runs showing r
 | Rust SDK isolation | Pilot [four client-only cases](research/harness.md#first-rust-group). Preserve fresh tenants, retry isolation, cancellation and cleanup. | REQ-07, REQ-08, REQ-09 |
 | Python and TypeScript SDK reuse | Prove one compatible fixture group at a time with framework-owned state and independent outcomes. | REQ-10 |
 | Installed CLI journeys | Reuse Postgres across compatible Python invocations, then address TypeScript installation and shared recording windows. Preserve empty databases, migration and restart. | REQ-11 |
-| Shorter full runs | Remove repeated SDK and MCP executions. Balance Rust families across compatible workers after establishing coverage. Preserve the runner budget and conditional CLI exception. | REQ-12, REQ-14, REQ-18 |
+| Shorter full runs | Remove repeated SDK and MCP executions. Balance Rust families and split the combined TypeScript/Rust journey job off AWS RunsOn onto standard GitHub-hosted runners after establishing coverage, reserving RunsOn strictly for `--profile dist` LTO builds. | REQ-12, REQ-14, REQ-18 |
 | Coverage and cost reporting | Compare changes with recovered coverage and phase times. Report case changes, server starts, peak connections and slow lanes. Review the distinct failure protected by each expensive addition. | REQ-03, REQ-13, REQ-15 |
 | Demonstrated results | [Qualify warm local and full CI separately](design.md#release-and-verification) with complete coverage and three consecutive runs each. Report net reductions against the original inventory and any shortfall. | REQ-01, REQ-02, REQ-03, REQ-04 |
 

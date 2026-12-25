@@ -31,3 +31,43 @@ handoff after day 90 without a second recovery window.
 
 Independent 004 PASS and integration through 004 remain separate start
 conditions. This verdict grants no delivery authority.
+
+## TASK-020 · Security
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `2e9ce0f869ebda29aaea752a0e2819bd31ef96be` (code
+`da71a6255a33dc3a65ca2c96ad23445a2586e633`, base `576cc7bd400311849399010beb42a27482bddd1a`)
+after closing all five Round-1 findings (`F-01`–`F-05`). Verified with
+`fmt:check`, `ui:check`, `codegen:check`, `check:deps`, `check:tenant-isolation`,
+`docs:check`, clippy, `test:board:ui` (47 cases), `test:identity:ui` (22 cases +
+usage), `test:identity:journey`, `platform_admin_e2e` (37 cases), and
+`pg_openapi_contract` (30 cases). Evidence is recorded in
+[TASK-020-security.md](tasks/TASK-020-security.md).
+
+## TASK-021 · Platform
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `5fd5e6060dc6d73b63e6c5854838381b10e3ae2a` (code
+`f412fa7e6a12c7cb82e4d2783a1baf479c09f6da`, base `576cc7bd400311849399010beb42a27482bddd1a`)
+after closing all six Round-1 findings (`F-01`–`F-06`). Verified with
+`fmt:check`, `codegen:check`, `ui:check` (105 tests), `check:deps`,
+`check:tenant-isolation`, `docs:check`, clippy `-D warnings`, 2,006 SQL/unit
+tests (including `StatementCapture` and 20k-row `EXPLAIN`), `platform_admin_e2e`
+(122 cases), `server_transport` (74 cases), and `test:identity:ui` (5 journeys,
+10/10 platform cases). Merged cleanly with `017a22a37a` (`TASK-020`) and
+reverified `codegen:check`, `ui:check`, `docs:check`, and `fmt:check`. Evidence
+is recorded in [TASK-021-platform.md](tasks/TASK-021-platform.md).
+
+## TASK-012 · Bindings
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `ebb5c749b7dedff36d672730347f6a9dd110f30d` (code `eb1e1f5ca8`,
+base `576cc7bd400311849399010beb42a27482bddd1a`) after closing all seven Round-1
+findings (`F-01`–`F-07`) and landing PR `#265` (`16ecbca42d`) authorizing the
+`verifier_executions_by_binding` index replacement under `STORE-1`. Verified
+with all 11 static checks, 274 server journeys (including shipped-binary
+promotion), 295 `wyrd-sql` tests, 1,663 unit tests, Rust/Python/TS/CLI SDK
+suites, and Round-3 bounded-read & batch-lookup `EXPLAIN` tests. Merged cleanly
+with `16ecbca42d` and reverified `codegen:check`, `ui:check`, `docs:check`,
+`fmt:check`, `wyrd-sql` migration/plan tests, and clippy. Evidence is recorded
+in [TASK-012-bindings.md](tasks/TASK-012-bindings.md).

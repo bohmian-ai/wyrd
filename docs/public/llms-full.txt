@@ -6227,6 +6227,20 @@ Store both credentials in your secret manager. The platform credential creates a
 
 `setup` is safe to rerun. For an active tenant it prints `is already set up; nothing to do.` and discloses nothing. If a run was interrupted, rerun the same command: it finishes the tenant and keeps the administrator the first run created. To add another tenant later, set `WYRD_PLATFORM_CREDENTIAL` and rerun `setup` with the new slug.
 
+### Provision from the browser
+
+People who run the deployment can also work in the platform console at `https://wyrd.example.com/platform`. Only registered platform administrators can sign in there. Register the first one with the platform credential, which stays out of the browser. The administrator and their password are saved together or not at all:
+
+```bash
+curl -X POST https://wyrd.example.com/platform/admins \
+  -H "X-Wyrd-Access-Token: Bearer $PLATFORM_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"jordan","password":"a passphrase of 15 to 128 characters"}'
+```
+
+In the console, open **Workspaces**, then **Create workspace**, and enter the first administrator's email. Wyrd reserves the workspace key and mails the invitation, or shows a setup link to hand over when [no mail relay](/wyrd/operate/add-people/#email-invitations) is configured or the relay refuses. The link works once, for 24 hours. The workspace activates when that person finishes setup, and until then the operator can issue a new link or revoke the invitation. Creating a workspace does not make the operator a member of it.
+
+The console asks for a fresh sign-in before a sensitive change. Recovering a tenant's administrator and rotating stored secrets need the platform credential and are not available in the browser.
+
 ## 5. Decide who can create a workspace
 
 A new deployment is private. Nobody can create a workspace from the sign-in page, and the root page offers only sign-in to a workspace someone already knows. People join a workspace with an invitation from its administrator, which is a different step from creating one: [Add people](/wyrd/operate/add-people/) covers joining.
@@ -6494,6 +6508,8 @@ People sign in to Wyrd with a local username and password, or through your organ
 
 You connect the provider once per tenant. Wyrd only trusts a connection after a real test sign-in succeeds, so a typo in the issuer or client ID cannot lock your team out.
 
+This guide uses the API. An administrator can also stage, test and activate the connection in the UI under **Settings**, then **Sign-in**.
+
 ## Before you start
 
 - A tenant and its `admin_credential`, from [Deploy for a team](/wyrd/operate/deploy-wyrd-for-a-team/#4-create-the-first-tenant).
@@ -6654,15 +6670,15 @@ Wyrd recomputes a person's group roles at every sign-in. Remove someone from `wy
 Once the connection is active, you can make it the only way people sign in to the tenant. Password and Google or GitHub sign-in then stop, and so do the sessions and CLI sign-ins they started. API keys keep working.
 
 1. Sign in to the UI through your company provider, as an account that holds `admin`.
-2. Open **Settings**. **Require company SSO** shows how many active accounts cannot sign in through your company.
-3. Check **Require company SSO for every person** and select **Enable**.
+2. Open **Settings**, then **Sign-in**. **Workspace policy** shows how many active accounts cannot sign in through your company.
+3. Select **Require SSO**, confirm that you understand who loses access, and select **Require company SSO**.
 
-The page then reads `✓ Required`, and the sign-in page offers only your company provider. **Disable** works the same way. Disabling lets password and social sign-in start again, but every session and CLI sign-in that enabling ended stays ended.
+The page then says the workspace requires company SSO, and the sign-in page offers only your company provider. **Allow other methods** turns the requirement off in the same way. Turning it off lets password and social sign-in start again, but every session and CLI sign-in that the requirement ended stays ended.
 
 **Wyrd never links accounts:**
-A password, Google or GitHub account and a company account are separate accounts, even with the same email. Requiring company sign-in moves no roles, keys or history to the company account. Grant the company accounts their roles before you enable it. The warning count tells you how many accounts this leaves out.
+A password, Google or GitHub account and a company account are separate accounts, even with the same email. Requiring company sign-in moves no roles, keys or history to the company account. Grant the company accounts their roles before you require it. The warning count tells you how many accounts this leaves out.
 
-Enabling and disabling need a company sign-in from the last five minutes. An API key or a recovery session cannot change the policy. If your provider is down while company sign-in is required, people cannot sign in until it returns or you activate a replacement connection with the recovery key, as in step 5.
+Either change needs a company sign-in from the last five minutes. An API key or a recovery session cannot change the policy. If your provider is down while company sign-in is required, people cannot sign in until it returns or you activate a replacement connection with the recovery key, as in step 5.
 
 ## Without an identity provider
 
@@ -6714,7 +6730,7 @@ From then on, Wyrd emails each new or resent link separately to its recipient an
 | The provider says the redirect URI is invalid | Register the exact `callback_url` from step 1. If it names an internal address, set the server's `WYRD_PUBLIC_URL` to the public one and restart Wyrd |
 | `WYRD_AUTH_409_CONNECTION_NOT_TESTED` from activate | The test expired after 15 minutes, or you staged a new revision since. Rerun step 4 |
 | `WYRD_AUTH_409_CONNECTION_CONFLICT` | `expected_revision` is stale, or the recovery key is not an admin key of this tenant. Read the current revision with the step 1 call |
-| `WYRD_AUTH_403_RECENT_LOGIN_REQUIRED` when you enable or disable company sign-in | Sign in through your company again, return to **Settings**, and confirm again |
+| `WYRD_AUTH_403_RECENT_LOGIN_REQUIRED` when you change the company sign-in requirement | Sign in through your company again, return to **Settings**, then **Sign-in**, and confirm again |
 | A person signs in but every call returns `WYRD_PERMISSION_403_DENIED_RBAC` | They hold no grant yet. Bind one as in step 6, or check the `groups` claim and `group_role_map` if you map groups |
 
 ## Next

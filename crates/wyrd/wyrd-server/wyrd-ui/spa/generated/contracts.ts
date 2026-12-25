@@ -1821,6 +1821,25 @@ export interface Citation {
 }
 
 /**
+ * Serde mirror of the domain claim mapping, whose claim paths are not directly
+ * (de)serializable.
+ */
+export interface ClaimMappingPayload {
+  /**
+   * Optional claim path that yields the principal email.
+   */
+  readonly email?: string | null;
+  /**
+   * Optional claim path that yields the principal groups.
+   */
+  readonly groups?: string | null;
+  /**
+   * Claim path that yields the principal subject.
+   */
+  readonly subject: string;
+}
+
+/**
  * The report envelope discriminator.
  */
 export type CodeReviewFormat = "code_review";
@@ -1995,9 +2014,148 @@ export interface Condition {
 export type Confidence = "high" | "medium" | "low";
 
 /**
+ * Body of `PUT /platform/mail`: the deployment's one SMTP relay, replacing
+ * any earlier one. Provider accounts and sending domains are set up outside
+ * Wyrd; any standard SMTP relay works.
+ */
+export interface ConfigureMailRelayRequest {
+  /**
+   * Relay host name or address.
+   */
+  readonly host: string;
+  /**
+   * Password for `username`; sealed before storage and never returned.
+   * Omit it to keep the stored password while `username` is unchanged;
+   * a changed `username` needs its password. Omitting `username`
+   * removes the stored password.
+   */
+  readonly password?: string | null;
+  /**
+   * Relay TCP port.
+   */
+  readonly port: number;
+  /**
+   * Sender address invitations are sent from, such as `invites@example.com`.
+   */
+  readonly sender: string;
+  /**
+   * How the connection is secured.
+   */
+  readonly tls: SmtpTls;
+  /**
+   * Username, when the relay requires authentication.
+   */
+  readonly username?: string | null;
+}
+
+/**
+ * Body of `PUT /platform/social/providers/{provider}`: register or replace a
+ * shared provider's OAuth client.
+ *
+ * Storing a client always starts a new, untested, disabled revision, so a
+ * replaced secret or client id is never used for sign-in before it passes a
+ * real provider test.
+ */
+export interface ConfigureSocialProviderRequest {
+  /**
+   * The OAuth client id the provider console issued.
+   */
+  readonly client_id: string;
+  /**
+   * The OAuth client secret; sealed before storage and never returned.
+   */
+  readonly client_secret: string;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/activate` body.
+ */
+export interface ConnectionActivate {
+  /**
+   * Candidate revision to activate; must match the tested revision.
+   */
+  readonly expected_revision: number;
+  /**
+   * API key of an existing headless principal of this tenant holding
+   * `identity_connections:write`, proving a non-SSO way back in exists
+   * before the old provider is retired. Verified, never stored or echoed.
+   */
+  readonly recovery_api_key: SecretBearer;
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/identity/oidc/candidate` body: stage or rotate the candidate.
+ *
+ * Also the rotation path for a secret or group-role map on an unchanged
+ * issuer: stage the same issuer with the new values, test, and activate.
+ */
+export interface ConnectionInput {
+  /**
+   * Claim mapping. `subject` must be exactly `sub`: a human is identified
+   * by the provider's immutable OIDC subject, never a mutable claim such as
+   * email. `email` and `groups` stay configurable.
+   */
+  readonly claim_mapping: ClaimMappingPayload;
+  /**
+   * Client-authentication method.
+   */
+  readonly client_auth: HumanClientAuth;
+  /**
+   * Wyrd's client id at the provider; the ID-token audience is derived
+   * from it.
+   */
+  readonly client_id: string;
+  /**
+   * Client secret for `SecretBasic`/`SecretPost`; must be absent for
+   * `Public`. Sealed before storage and never returned.
+   */
+  readonly client_secret?: SecretBearer | null;
+  /**
+   * Revision of the candidate being replaced. Required when a candidate
+   * exists; must be omitted when none does.
+   */
+  readonly expected_revision?: number | null;
+  /**
+   * Provider group to tenant role names.
+   */
+  readonly group_role_map?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Provider issuer URL; endpoints and JWKS come from its discovery document.
+   */
+  readonly issuer: IssuerUrl;
+}
+
+/**
  * Immutable tenant-scoped Operator connection name, unique per provider.
  */
 export type ConnectionName = string;
+
+/**
+ * `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test` body.
+ */
+export interface ConnectionTestRequest {
+  /**
+   * Candidate revision to test; a newer revision is a conflict.
+   */
+  readonly expected_revision: number;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test` response: the test sign-in to
+ * complete.
+ *
+ * The candidate is marked tested only when a person completes this real
+ * authorization-code sign-in and the common callback verifies its ID token
+ * exactly as a login; the test issues no session, credential, or user.
+ */
+export interface ConnectionTestResponse {
+  /**
+   * Provider authorization URL that starts the test sign-in. It carries
+   * one-use state bound to the candidate revision and the caller, and
+   * expires with that state.
+   */
+  readonly authorization_url: AbsoluteUrl;
+}
 
 /**
  * Body of `POST /auth/browser/email/request`: send a proof to the
@@ -2201,6 +2359,11 @@ export interface CreateUserCredentialRequest {
    */
   readonly permission_ceiling: readonly string[];
 }
+
+/**
+ * Operator-configured gateway credential binding name.
+ */
+export type CredentialBindingName = string;
 
 /**
  * Query of `GET /v1/tenants/{tenantKey}/principals/{principal_id}/credentials`.
@@ -3251,6 +3414,20 @@ export interface DriftWindow {
 }
 
 /**
+ * Body of `PUT /platform/social/providers/{provider}/enabled`.
+ */
+export interface EnableSocialProviderRequest {
+  /**
+   * Whether the provider is offered for sign-in.
+   */
+  readonly enabled: boolean;
+  /**
+   * The revision being enabled; it must be the tested current revision.
+   */
+  readonly expected_revision: number;
+}
+
+/**
  * Execute one query or chart.
  */
 export interface ExecuteAnalyticsRequest {
@@ -3943,6 +4120,44 @@ export interface ExperimentSpec {
 }
 
 /**
+ * How long one table keeps its data before whole partitions may expire.
+ *
+ * A horizon names a duration, not a cutoff: Forge evaluates it against its
+ * own clock on every pass, so the cutoff moves forward with time. Removal is
+ * partition-granular, so rows may be retained longer than the horizon.
+ */
+export interface ExpirationHorizon {
+  /**
+   * Number of `unit`s, at least one; at most 36500 days or 1200 months.
+   */
+  readonly amount: number;
+  /**
+   * Unit `amount` counts.
+   */
+  readonly unit: ExpirationUnit;
+}
+
+/**
+ * Who owns one expirable table's horizon.
+ */
+export type ExpirationOwner = "tenant" | "deployment";
+
+/**
+ * Calendar unit of one expiration horizon.
+ */
+export type ExpirationUnit = "days" | "months";
+
+/**
+ * Vault KV v2 reference of the form `<path>#<key>`.
+ *
+ * `<path>` is one or more `/`-separated segments inside the operator's KV v2
+ * mount; `<key>` names a member of the secret's `data` object. Segments are
+ * non-empty, never `.` or `..`, and contain no `?`, `#`, `%`, or `\`. The
+ * whole reference is at most 1024 bytes without control characters.
+ */
+export type ExternalSecretReference = string;
+
+/**
  * One tool of a registered external MCP server.
  *
  * The exact `Mcp` Card version, by its tenant-local UID, and the upstream
@@ -4308,6 +4523,36 @@ export interface FrozenTargetUid {
 }
 
 /**
+ * Paging of an administration view.
+ */
+export interface GatewayViewQuery {
+  /**
+   * Cursor of the previous page: a deployment or credential name, or a
+   * `<deployment>/<model>` address on the Pricing view.
+   */
+  readonly after?: string | null;
+  /**
+   * Pricing view only: return history versions effective before this
+   * instant, the previous history page's `next_before`.
+   */
+  readonly before?: string | null;
+  /**
+   * Page size between 1 and 200; default 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Pricing view only: `<deployment>/<model>` whose retained versions to
+   * include.
+   */
+  readonly model?: string | null;
+  /**
+   * Credentials view only: list just the credential of this name, so a
+   * selected credential beyond the first page is still shown.
+   */
+  readonly name?: ProviderCredentialName | null;
+}
+
+/**
  * Full card response.
  */
 export interface GetCardResponse {
@@ -4639,9 +4884,94 @@ export interface HttpAuthHeader {
 }
 
 /**
+ * Redacted HTTP authority: the scheme and custom header name only.
+ */
+export type HttpAuthScheme = HttpAuthSchemeBearer | HttpAuthSchemeBasic | HttpAuthSchemeHeader;
+
+/**
+ * Username and password.
+ */
+export interface HttpAuthSchemeBasic {
+  readonly scheme: "basic";
+}
+
+/**
+ * Bearer token.
+ */
+export interface HttpAuthSchemeBearer {
+  readonly scheme: "bearer";
+}
+
+/**
+ * Custom header.
+ */
+export interface HttpAuthSchemeHeader {
+  /**
+   * Header name as created.
+   */
+  readonly name: string;
+  readonly scheme: "header";
+}
+
+/**
+ * Write-only HTTP credential of a create or update.
+ */
+export type HttpConnectionAuth = HttpConnectionAuthBearer | HttpConnectionAuthBasic | HttpConnectionAuthHeader;
+
+/**
+ * `Authorization: Basic` from a username and password.
+ */
+export interface HttpConnectionAuthBasic {
+  /**
+   * The password.
+   */
+  readonly password: SecretBearer;
+  readonly scheme: "basic";
+  /**
+   * The username; treated as secret.
+   */
+  readonly username: SecretBearer;
+}
+
+/**
+ * `Authorization: Bearer <token>`.
+ */
+export interface HttpConnectionAuthBearer {
+  readonly scheme: "bearer";
+  /**
+   * The bearer token.
+   */
+  readonly token: SecretBearer;
+}
+
+/**
+ * A custom header carrying `value`.
+ */
+export interface HttpConnectionAuthHeader {
+  /**
+   * Header name; case-insensitive, never a server-owned header.
+   */
+  readonly name: string;
+  readonly scheme: "header";
+  /**
+   * The header value.
+   */
+  readonly value: SecretBearer;
+}
+
+/**
  * HTTP methods supported by an HTTP reaction.
  */
 export type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
+
+/**
+ * A normalized HTTPS origin: `https://host[:port]`, default port elided.
+ *
+ * No path, query, fragment, or userinfo. Plain `http` is accepted only for a
+ * loopback host, matching the repository's local-fixture issuer rule; the
+ * SSRF screen still decides reachability per deployment.
+ */
+export type HttpsOrigin = string;
 
 /**
  * Hugging Face task identifier.
@@ -4694,6 +5024,106 @@ export interface HuggingfaceMeta2 {
    * Optional pinned revision.
    */
   readonly revision?: string | null;
+}
+
+/**
+ * How Wyrd authenticates to the provider token endpoint for human login.
+ */
+export type HumanClientAuth = "SecretBasic" | "SecretPost" | "Public";
+
+/**
+ * Lifecycle state of one tenant human connection.
+ */
+export type HumanConnectionState = "Candidate" | "Active" | "Inactive";
+
+/**
+ * Redacted projection of one tenant human connection.
+ *
+ * Never carries a client secret, its ciphertext, or sealing-key identifiers.
+ */
+export interface HumanConnectionView {
+  /**
+   * Exact redirect URI to register at the provider, derived from the
+   * deployment's configured public origin. `None` only when the deployment
+   * has no public origin configured, in which case staging and testing are
+   * refused.
+   */
+  readonly callback_url?: string | null;
+  /**
+   * Verified claim mapping (`subject`, optional `email` and `groups`).
+   */
+  readonly claim_mapping: ClaimMappingPayload;
+  /**
+   * Client-authentication method; the secret itself is never returned.
+   */
+  readonly client_auth: HumanClientAuth;
+  /**
+   * Wyrd's client id at the provider, also the ID-token audience.
+   */
+  readonly client_id: string;
+  /**
+   * Creation instant.
+   */
+  readonly created_at: string;
+  /**
+   * Provider group to tenant role names.
+   */
+  readonly group_role_map: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Stable connection id; kept as a tombstone after removal.
+   */
+  readonly id: string;
+  /**
+   * Provider issuer URL, pinned as the ID-token `iss`.
+   */
+  readonly issuer: string;
+  /**
+   * JWKS key-cache lifetime in seconds.
+   */
+  readonly jwks_ttl_secs: number;
+  /**
+   * Tenant-monotonic configuration revision.
+   */
+  readonly revision: number;
+  /**
+   * Lifecycle state.
+   */
+  readonly state: HumanConnectionState;
+  /**
+   * Owning tenant.
+   */
+  readonly tenant_id: DataTenantId;
+  /**
+   * Revision the last successful test proved, when one is current.
+   */
+  readonly tested_revision?: number | null;
+  /**
+   * Instant after which activation requires a fresh test.
+   */
+  readonly tested_until?: string | null;
+  /**
+   * Last mutation instant.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * `GET /v1/tenants/{tenantKey}/identity/oidc/connections` response.
+ */
+export interface HumanConnectionsResponse {
+  /**
+   * The connection human login trusts, if any.
+   */
+  readonly active?: HumanConnectionView | null;
+  /**
+   * Redirect URI to register at the provider, available before any
+   * connection exists. `None` when no public origin is configured.
+   */
+  readonly callback_url?: string | null;
+  /**
+   * The staged replacement, if any.
+   */
+  readonly candidate?: HumanConnectionView | null;
 }
 
 /**
@@ -4856,6 +5286,14 @@ export interface InputWait {
 export type InspectionUnavailableReason = "definition_unavailable";
 
 /**
+ * What became of an invitation's most recent link when Wyrd tried to email it.
+ *
+ * `accepted` means the SMTP relay accepted the message, not that it reached
+ * an inbox.
+ */
+export type InvitationDelivery = "not_emailed" | "accepted" | "failed";
+
+/**
  * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` response.
  */
 export interface InvocationPage {
@@ -4894,6 +5332,11 @@ export interface IssuedCredential {
    */
   readonly id: string;
 }
+
+/**
+ * Absolute OIDC issuer URL. Trailing slashes are normalized away.
+ */
+export type IssuerUrl = string;
 
 export type JsonPath = string;
 
@@ -5147,6 +5590,24 @@ export interface LocatorSlide {
 }
 
 /**
+ * Platform-administrator login initiation response.
+ *
+ * The platform plane posts the provider's `code` and `state` back itself, so
+ * it receives the state here. Tenant human login never does: the browser
+ * carries it to the provider inside the authorization redirect.
+ */
+export interface LoginInitResponse {
+  /**
+   * Authorization URL used as the redirect target.
+   */
+  readonly authorization_url: AbsoluteUrl;
+  /**
+   * Opaque login state echoed for SDK correlation.
+   */
+  readonly state: string;
+}
+
+/**
  * Query of `GET /auth/browser/methods`.
  */
 export interface LoginMethodsQuery {
@@ -5211,6 +5672,197 @@ export interface LoginMethodsResponse {
    * Shared providers usable to create a workspace, in display order.
    */
   readonly signup_providers: readonly SocialProvider[];
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/identity/login-policy` body: the desired policy and the
+ * revisions the administrator confirmed it against.
+ *
+ * Only a browser session created by a company sign-in through the current
+ * Active connection within the last five minutes may submit it.
+ */
+export interface LoginPolicyChange {
+  /**
+   * The Active connection the administrator read, `None` when the read
+   * showed none; a change without a current Active connection is always
+   * a conflict.
+   */
+  readonly expected_connection?: LoginPolicyConnection | null;
+  /**
+   * The policy revision the administrator read.
+   */
+  readonly expected_revision: number;
+  /**
+   * Require company SSO (`true`) or allow the other enabled methods again
+   * (`false`).
+   */
+  readonly require_company_sso: boolean;
+}
+
+/**
+ * A tenant connection revision a login-policy read observed or a change
+ * expects.
+ */
+export interface LoginPolicyConnection {
+  /**
+   * The Active company connection's id.
+   */
+  readonly id: string;
+  /**
+   * That connection's revision.
+   */
+  readonly revision: number;
+}
+
+/**
+ * `GET /v1/tenants/{tenantKey}/identity/login-policy` response: whether the tenant requires
+ * company SSO, and what enabling it would affect.
+ *
+ * Read by tenant administrators before they confirm a change. The warning
+ * is a count only; it names no User.
+ */
+export interface LoginPolicyView {
+  /**
+   * The current Active company connection, or `None` without one.
+   */
+  readonly connection?: LoginPolicyConnection | null;
+  /**
+   * The Active connection can sign people in now; enabling requires it.
+   */
+  readonly ready: boolean;
+  /**
+   * Company SSO is the tenant's only human sign-in method.
+   */
+  readonly require_company_sso: boolean;
+  /**
+   * The policy revision; `0` before the policy was ever changed. A change
+   * submits the revision it read.
+   */
+  readonly revision: number;
+  /**
+   * Active Users with no identity at the Active connection, who cannot
+   * sign in while company SSO is required. Disabled Users and Services
+   * are not counted.
+   */
+  readonly users_without_company_identity: number;
+}
+
+/**
+ * Deployment-wide login settings.
+ *
+ * Password starts enabled and public signup starts disabled.
+ */
+export interface LoginSettings {
+  /**
+   * Whether tenant-local username/password sign-in is available.
+   */
+  readonly password_enabled: boolean;
+  /**
+   * The optional human challenge browser workspace creation must pass;
+   * `null` requires none. Writing `null` or omitting it removes it.
+   */
+  readonly signup_challenge: SignupChallenge | null;
+  /**
+   * Whether a visitor may create a new workspace with an enabled provider.
+   */
+  readonly signup_enabled: boolean;
+  /**
+   * The most unretired signup-created workspaces one proven identity may
+   * own; failed and provisioning claims count until retired.
+   */
+  readonly signup_workspace_cap: number;
+}
+
+/**
+ * Deployment-wide login settings.
+ *
+ * Password starts enabled and public signup starts disabled.
+ */
+export interface LoginSettingsInput {
+  /**
+   * Whether tenant-local username/password sign-in is available.
+   */
+  readonly password_enabled: boolean;
+  /**
+   * The optional human challenge browser workspace creation must pass;
+   * `null` requires none. Writing `null` or omitting it removes it.
+   */
+  readonly signup_challenge?: SignupChallenge | null;
+  /**
+   * Whether a visitor may create a new workspace with an enabled provider.
+   */
+  readonly signup_enabled: boolean;
+  /**
+   * The most unretired signup-created workspaces one proven identity may
+   * own; failed and provisioning claims count until retired.
+   */
+  readonly signup_workspace_cap?: number;
+}
+
+/**
+ * The configured SMTP relay as management reads it, never its password.
+ */
+export interface MailRelayView {
+  /**
+   * Relay host name or address.
+   */
+  readonly host: string;
+  /**
+   * Whether a password is stored.
+   */
+  readonly password_set: boolean;
+  /**
+   * Relay TCP port.
+   */
+  readonly port: number;
+  /**
+   * Sender address.
+   */
+  readonly sender: string;
+  /**
+   * How the connection is secured.
+   */
+  readonly tls: SmtpTls;
+  /**
+   * Username, when the relay authenticates.
+   */
+  readonly username?: string | null;
+}
+
+/**
+ * Response of `GET`/`PUT /platform/mail`.
+ */
+export interface MailSettings {
+  /**
+   * The relay; `null` when Wyrd emails nothing and invitations are only
+   * copied.
+   */
+  readonly relay?: MailRelayView | null;
+}
+
+/**
+ * Body of `POST /platform/mail/test`.
+ */
+export interface MailTestRequest {
+  /**
+   * Address to send the test message to.
+   */
+  readonly recipient: string;
+}
+
+/**
+ * Response of `POST /platform/mail/test`. Acceptance means the relay took
+ * the message, not that it reached an inbox.
+ */
+export interface MailTestResponse {
+  /**
+   * Whether the relay accepted the message.
+   */
+  readonly accepted: boolean;
+  /**
+   * The relay or connection error when it did not.
+   */
+  readonly error?: string | null;
 }
 
 /**
@@ -7144,6 +7796,148 @@ export interface OperatorBudget {
 }
 
 /**
+ * Durable identity of one tenant Operator connection.
+ *
+ * The server mints it on create; secret rotation, metadata updates,
+ * disable, and re-enable keep it, so destinations and HTTP reactions name the connection by its
+ * immutable name while management surfaces address it by this ID.
+ */
+export type OperatorConnectionId = string;
+
+/**
+ * The tenant's connections, or one page of them, redacted, ordered by
+ * provider then name.
+ */
+export interface OperatorConnectionPage {
+  /**
+   * Redacted connections.
+   */
+  readonly connections: readonly OperatorConnectionView[];
+  /**
+   * `after` for the next page; `null` when no further connection exists.
+   */
+  readonly next: OperatorConnectionId | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/operator-connections`: keyset paging in provider and
+ * name order. Without `limit` every connection is listed.
+ */
+export interface OperatorConnectionQuery {
+  /**
+   * Last `connection_id` of the previous page.
+   */
+  readonly after?: OperatorConnectionId | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * Whether a connection may be used by Operators.
+ */
+export type OperatorConnectionStatus = "active" | "disabled";
+
+/**
+ * Redacted connection read returned by every management surface.
+ */
+export type OperatorConnectionView = OperatorConnectionViewSlack | OperatorConnectionViewPagerDuty | OperatorConnectionViewHttp;
+
+/**
+ * HTTP authority.
+ */
+export interface OperatorConnectionViewHttp {
+  /**
+   * Scheme and custom header name.
+   */
+  readonly auth: HttpAuthScheme;
+  /**
+   * Connection identity.
+   */
+  readonly connection_id: OperatorConnectionId;
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Immutable name.
+   */
+  readonly name: ConnectionName;
+  /**
+   * The only origin the credential may be sent to.
+   */
+  readonly origin: HttpsOrigin;
+  readonly provider: "http";
+  /**
+   * Whether Operators may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+  /**
+   * Last update time.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * PagerDuty has no nonsecret configuration.
+ */
+export interface OperatorConnectionViewPagerDuty {
+  /**
+   * Connection identity.
+   */
+  readonly connection_id: OperatorConnectionId;
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Immutable name.
+   */
+  readonly name: ConnectionName;
+  readonly provider: "pager_duty";
+  /**
+   * Whether Operators may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+  /**
+   * Last update time.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * Slack authority.
+ */
+export interface OperatorConnectionViewSlack {
+  /**
+   * Connection identity.
+   */
+  readonly connection_id: OperatorConnectionId;
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Immutable name.
+   */
+  readonly name: ConnectionName;
+  readonly provider: "slack";
+  /**
+   * Whether Operators may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+  /**
+   * Last update time.
+   */
+  readonly updated_at: string;
+  /**
+   * Slack workspace ID.
+   */
+  readonly workspace_id: string;
+}
+
+/**
  * Durable identity of one Operator dispatch in `wyrd.operator_dispatches`.
  *
  * Settlement of a failed binding-created run mints one per distinct
@@ -7229,6 +8023,31 @@ export interface OutcomeDetails {
    * The `decide` rule applied to every applicable requirement.
    */
   readonly verdict: VerificationVerdict;
+}
+
+/**
+ * The pending first-administrator invitation of a reserved tenant, without
+ * its link.
+ */
+export interface OwnerInvitationView {
+  /**
+   * When its current link was issued.
+   */
+  readonly created_at: string;
+  /**
+   * What became of emailing its current link.
+   */
+  readonly delivery: InvitationDelivery;
+  /**
+   * When its current link stops working. An expired invitation can still be
+   * replaced.
+   */
+  readonly expires_at: string;
+  /**
+   * The email address it is for. It names whom the operator invited and
+   * proves nothing about who accepts.
+   */
+  readonly recipient: string;
 }
 
 /**
@@ -7772,6 +8591,216 @@ export interface PhysicalLayoutWire {
 }
 
 /**
+ * How a platform browser session was created.
+ */
+export type PlatformBrowserMethod = "password" | "oidc";
+
+/**
+ * Safe metadata of the platform browser session a request presents. It
+ * carries no session identifier, API token, bootstrap key or provider token.
+ */
+export interface PlatformBrowserSessionView {
+  /**
+   * The absolute deadline; activity never extends it.
+   */
+  readonly expires_at: string;
+  /**
+   * The idle deadline after this request's activity.
+   */
+  readonly idle_expires_at: string;
+  /**
+   * How the session was created.
+   */
+  readonly method: PlatformBrowserMethod;
+  /**
+   * Its operator-facing name.
+   */
+  readonly name: string;
+  /**
+   * The signed-in platform principal.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Whether the session holds fresh human proof, which destructive
+   * platform operations require.
+   */
+  readonly recent: boolean;
+}
+
+/**
+ * Complete a platform federated login.
+ */
+export interface PlatformCallbackRequest {
+  /**
+   * Authorization code returned by the provider.
+   */
+  readonly code: string;
+  /**
+   * RFC 9207 authorization-response issuer identifier, when the provider
+   * sends one. It must equal the login's recorded issuer exactly, and is
+   * required when the provider's discovery advertises
+   * `authorization_response_iss_parameter_supported`.
+   */
+  readonly iss?: string | null;
+  /**
+   * Opaque state key issued when the login began.
+   */
+  readonly state: string;
+}
+
+/**
+ * Response of `GET /platform/overview`: the deployment at a glance, without
+ * any directory rows.
+ */
+export interface PlatformOverview {
+  /**
+   * Live tenants whose status is `active`.
+   */
+  readonly active_workspaces: number;
+  /**
+   * The deployment login settings.
+   */
+  readonly login_settings: LoginSettings;
+  /**
+   * Whether an application-mail relay is configured.
+   */
+  readonly mail_relay_configured: boolean;
+  /**
+   * Shared sign-in providers currently enabled.
+   */
+  readonly providers_enabled: number;
+  /**
+   * Shared sign-in providers the deployment offers.
+   */
+  readonly providers_total: number;
+}
+
+/**
+ * Body of `POST /platform/browser/password/login`: sign a platform `user` in
+ * to the platform console with its platform-user password.
+ */
+export interface PlatformPasswordLoginRequest {
+  /**
+   * The platform-user password.
+   */
+  readonly password: string;
+  /**
+   * The platform principal's operator-facing name.
+   */
+  readonly username: string;
+}
+
+/**
+ * Body of `POST /platform/browser/password/reauth`: prove the signed-in
+ * platform `user`'s password again before a destructive operation.
+ */
+export interface PlatformPasswordReauthRequest {
+  /**
+   * The signed-in platform user's password.
+   */
+  readonly password: string;
+}
+
+/**
+ * Every platform principal, including the ones no longer permitted to act.
+ */
+export interface PlatformPrincipalListResponse {
+  /**
+   * `after` for the next page; `null` when no further principal exists.
+   */
+  readonly next: PrincipalId | null;
+  /**
+   * Principals, newest first.
+   */
+  readonly principals: readonly PlatformPrincipalSummary[];
+}
+
+/**
+ * Query of `GET /platform/admins`: keyset paging, newest first. Without
+ * `limit` every principal is listed.
+ */
+export interface PlatformPrincipalQuery {
+  /**
+   * Last `principal_id` of the previous page.
+   */
+  readonly after?: PrincipalId | null;
+  /**
+   * `false` leaves deleted principals out; omitted or `true` lists them.
+   */
+  readonly include_deleted?: boolean | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep principals whose name or matching claim contains this text,
+   * ignoring case. At most 128 characters.
+   */
+  readonly q?: string | null;
+  /**
+   * Keep principals in this lifecycle state.
+   */
+  readonly status?: PlatformPrincipalStatusFilter | null;
+}
+
+/**
+ * The lifecycle states the administrator directory can be filtered by.
+ */
+export type PlatformPrincipalStatusFilter = "active" | "suspended";
+
+/**
+ * One platform principal as an operator sees it.
+ */
+export interface PlatformPrincipalSummary {
+  /**
+   * Whether this administrator can sign in with a platform-user password.
+   */
+  readonly has_password: boolean;
+  /**
+   * Claim a human administrator was registered against.
+   */
+  readonly match_claim?: string | null;
+  /**
+   * Operator-facing name.
+   */
+  readonly name: string;
+  /**
+   * Durable principal id.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Principal kind: `global_admin` for the deployment root, `user` for a
+   * human administrator.
+   */
+  readonly principal_kind: string;
+  /**
+   * Lifecycle status: `active`, `suspended`, or `deleted`.
+   */
+  readonly status: string;
+  /**
+   * Subject pinned at first login, once one has happened. `None` means this
+   * administrator has never signed in.
+   */
+  readonly subject?: string | null;
+}
+
+/**
+ * Response of `GET /platform/browser/methods`: the sign-in methods the
+ * signed-out platform entry may offer. Hiding a method enforces nothing;
+ * each sign-in path still decides.
+ */
+export interface PlatformSignInMethods {
+  /**
+   * Whether a platform OIDC connection exists, so OIDC sign-in can begin.
+   */
+  readonly oidc: boolean;
+  /**
+   * Whether platform-user password sign-in is available.
+   */
+  readonly password: boolean;
+}
+
+/**
  * Polars interface metadata.
  */
 export interface PolarsMeta {
@@ -8024,11 +9053,243 @@ export interface ProofStatusResponse {
 }
 
 /**
+ * `GET /admin/gateway/views/credentials`.
+ */
+export interface ProviderCredentialInventory {
+  /**
+   * One page of credentials, ordered by name.
+   */
+  readonly credentials: readonly ProviderCredentialUse[];
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
+ * Tenant-unique gateway provider credential name.
+ */
+export type ProviderCredentialName = string;
+
+/**
+ * Redacted credential source.
+ *
+ * Discloses no plaintext, ciphertext, digest, fingerprint, prefix, or suffix.
+ */
+export type ProviderCredentialSourceView = ProviderCredentialSourceViewEnvironment | ProviderCredentialSourceViewExternalSecret | "managed_secret";
+
+/**
+ * Operator-configured binding.
+ */
+export interface ProviderCredentialSourceViewEnvironment {
+  readonly environment: ProviderCredentialSourceViewEnvironmentEnvironment;
+}
+
+export interface ProviderCredentialSourceViewEnvironmentEnvironment {
+  /**
+   * Binding name.
+   */
+  readonly binding: CredentialBindingName;
+}
+
+/**
+ * External secret backend reference.
+ */
+export interface ProviderCredentialSourceViewExternalSecret {
+  readonly external_secret: ProviderCredentialSourceViewExternalSecretExternalSecret;
+}
+
+export interface ProviderCredentialSourceViewExternalSecretExternalSecret {
+  /**
+   * Configured backend identity.
+   */
+  readonly backend: SecretBackendName;
+  /**
+   * Opaque backend reference.
+   */
+  readonly reference: ExternalSecretReference;
+}
+
+/**
+ * Lifecycle state of a provider credential.
+ */
+export type ProviderCredentialState = "active" | "revoked";
+
+/**
+ * A credential with the deployments that name it.
+ */
+export interface ProviderCredentialUse {
+  /**
+   * The redacted credential.
+   */
+  readonly credential: ProviderCredentialView;
+  /**
+   * Deployments naming it, ordered by name.
+   */
+  readonly deployments: readonly ProviderDeploymentName[];
+}
+
+/**
+ * Redacted read view of one provider credential.
+ */
+export interface ProviderCredentialView {
+  /**
+   * First creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Tenant-unique credential name.
+   */
+  readonly name: ProviderCredentialName;
+  /**
+   * Provider the credential authenticates to.
+   */
+  readonly provider: ProviderId;
+  /**
+   * Revocation time, if revoked.
+   */
+  readonly revoked_at: string | null;
+  /**
+   * Last active replacement time, if ever rotated.
+   */
+  readonly rotated_at: string | null;
+  /**
+   * Redacted source.
+   */
+  readonly source: ProviderCredentialSourceView;
+  /**
+   * Lifecycle state.
+   */
+  readonly state: ProviderCredentialState;
+  /**
+   * Last mutation time.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}` body.
+ */
+export interface ProviderCredentialWrite {
+  /**
+   * Tenant-unique credential name; must match the path name.
+   */
+  readonly name: ProviderCredentialName;
+  /**
+   * Provider the credential authenticates to.
+   */
+  readonly provider: ProviderId;
+  /**
+   * Credential source.
+   */
+  readonly source: ProviderCredentialWriteSource;
+}
+
+/**
+ * Where a provider credential's value comes from, as written by an admin.
+ *
+ * `Environment` and `ExternalSecret` name operator-owned authority the server
+ * resolves at runtime. `ManagedSecret` is the one source carrying a value:
+ * it is write-only, crosses the bounded administration ingress once, and is
+ * encrypted through the deployment's `[kms]` stored-secret owner, bound to
+ * its tenant, name, and provider, before persistence.
+ */
+export type ProviderCredentialWriteSource = ProviderCredentialWriteSourceEnvironment | ProviderCredentialWriteSourceExternalSecret | ProviderCredentialWriteSourceManagedSecret;
+
+/**
+ * Operator-configured environment variable or mounted-file binding.
+ */
+export interface ProviderCredentialWriteSourceEnvironment {
+  readonly environment: ProviderCredentialWriteSourceEnvironmentEnvironment;
+}
+
+export interface ProviderCredentialWriteSourceEnvironmentEnvironment {
+  /**
+   * Binding name the operator configured on the server.
+   */
+  readonly binding: CredentialBindingName;
+}
+
+/**
+ * Reference resolved from an operator-configured secret backend.
+ */
+export interface ProviderCredentialWriteSourceExternalSecret {
+  readonly external_secret: ProviderCredentialWriteSourceExternalSecretExternalSecret;
+}
+
+export interface ProviderCredentialWriteSourceExternalSecretExternalSecret {
+  /**
+   * Configured backend identity.
+   */
+  readonly backend: SecretBackendName;
+  /**
+   * Opaque backend reference.
+   */
+  readonly reference: ExternalSecretReference;
+}
+
+/**
+ * Provider key the tenant administrator submits for Wyrd to protect.
+ *
+ * Write-only: the redacted view is the unit
+ * [`ProviderCredentialSourceView::ManagedSecret`], so no read, listing,
+ * error, log, or audit record can disclose the value.
+ */
+export interface ProviderCredentialWriteSourceManagedSecret {
+  readonly managed_secret: ProviderCredentialWriteSourceManagedSecretManagedSecret;
+}
+
+export interface ProviderCredentialWriteSourceManagedSecretManagedSecret {
+  /**
+   * Submitted provider key, redacted in `Debug` and write-only in every
+   * generated schema.
+   */
+  readonly secret: SecretBearer;
+}
+
+/**
  * Tenant-unique gateway provider deployment name.
  */
 export type ProviderDeploymentName = string;
 
+/**
+ * Tenant-visible gateway provider identifier using the canonical Wyrd name grammar.
+ */
+export type ProviderId = string;
+
 export type ProviderName = string;
+
+/**
+ * The tenant that was provisioned.
+ */
+export interface ProvisionedTenant {
+  /**
+   * Human-readable tenant name.
+   */
+  readonly display_name: string;
+  /**
+   * Server-assigned tenant isolation key.
+   */
+  readonly id: DataTenantId;
+  /**
+   * The invitation a reserved tenant is waiting on: its first administrator
+   * activates it by accepting. Absent for every other tenant.
+   */
+  readonly owner_invitation?: OwnerInvitationView | null;
+  /**
+   * Whether this is the deployment's own system tenant, which can never be
+   * suspended.
+   */
+  readonly protected: boolean;
+  /**
+   * URL-safe tenant identifier.
+   */
+  readonly slug: TenantSlug;
+  /**
+   * Lifecycle state. `active` once the tenant is usable.
+   */
+  readonly status: string;
+}
 
 /**
  * PSI numeric binning strategy.
@@ -8325,6 +9586,19 @@ export interface PullRequestRef {
 }
 
 /**
+ * `PUT /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration` body: the
+ * tenant's exact rule for one table.
+ */
+export interface PutTableExpirationRequest {
+  /**
+   * Horizon the tenant's table keeps; older complete partitions expire.
+   * `null` explicitly retains every partition, overriding the tenant
+   * default; delete the rule to inherit that default instead.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+}
+
+/**
  * A reusable query: one read-only statement and its positional bindings.
  *
  * `parameters[i]` binds placeholder `$(i + 1)`. The statement's highest
@@ -8532,6 +9806,42 @@ export interface RefSibling {
  * Scope reference: inputs.<slot>, steps.<id>.output, steps.<id>.status, steps.<id>.requirements.<id>.outcome|reason, requirement.id, requirement.statement, item, item_index, iteration.output, iteration.previous, or iteration.index, with .field, [n], and (in assert each) [*] selectors below inputs, step outputs, item, and iteration outputs; an Agent workspace source may also mount steps.<id>.publications or steps.<id>.publications.<name>.
  */
 export type Reference = string;
+
+/**
+ * Pre-register a human platform administrator.
+ */
+export interface RegisterPlatformAdminRequest {
+  /**
+   * Claim value matched on this administrator's first login through the
+   * platform OIDC connection only. After that the pinned subject resolves
+   * them and this is no longer consulted. Omit it to register a platform
+   * `user` that signs in with a platform-user password instead; no
+   * connection is then required.
+   */
+  readonly match_claim?: string | null;
+  /**
+   * Operator-facing name, unique across the deployment.
+   */
+  readonly name: string;
+  /**
+   * The platform-user password, held to the same policy as
+   * `PUT /platform/admins/{principal_id}/password`. The identity, password
+   * and grant are created together or not at all. When it and
+   * `match_claim` are both absent the user cannot sign in until a password
+   * is set.
+   */
+  readonly password?: string | null;
+}
+
+/**
+ * A registered human platform administrator, awaiting first login.
+ */
+export interface RegisterPlatformAdminResponse {
+  /**
+   * Durable principal id, stable across every later login.
+   */
+  readonly principal_id: PrincipalId;
+}
 
 /**
  * Registered `Agent` Card envelope.
@@ -8919,6 +10229,30 @@ export interface Repeat {
 }
 
 /**
+ * Body of `POST /platform/tenants/{tenant_id}/owner-invitation`: replace the
+ * pending first-administrator invitation's link.
+ */
+export interface ReplaceOwnerInvitationRequest {
+  /**
+   * Invite this address instead; the current one is kept when absent.
+   */
+  readonly owner_email?: string | null;
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret` body: the replacement client
+ * secret for a `SecretBasic` or `SecretPost` issuer.
+ *
+ * A [`SecretBearer`]: redacted in `Debug` and write-only in the schema.
+ */
+export interface ReplaceTrustedIssuerSecretRequest {
+  /**
+   * The new client secret the issuer accepts.
+   */
+  readonly client_secret: SecretBearer;
+}
+
+/**
  * The step output, or fanout item of one, that held a report envelope.
  */
 export interface ReportSource {
@@ -9177,6 +10511,52 @@ export interface RequirementResult {
    * Owning step of a step requirement.
    */
   readonly step?: TaskId | null;
+}
+
+/**
+ * Body of `POST /platform/tenants/reservations`: reserve a workspace key and
+ * invite its first administrator.
+ */
+export interface ReserveTenantRequest {
+  /**
+   * Human-readable tenant name.
+   */
+  readonly display_name: string;
+  /**
+   * Email address of the first administrator.
+   */
+  readonly owner_email: string;
+  /**
+   * URL-safe tenant identifier, unique across the deployment.
+   */
+  readonly slug: TenantSlug;
+}
+
+/**
+ * A reserved tenant and the one disclosure of its first administrator's
+ * link.
+ *
+ * The reservation confers no credential and no membership on the operator:
+ * the tenant becomes active only when the invited person enrolls.
+ */
+export interface ReservedTenant {
+  /**
+   * The reserved tenant.
+   */
+  readonly id: DataTenantId;
+  /**
+   * Its pending invitation, with the outcome of emailing it.
+   */
+  readonly invitation: OwnerInvitationView;
+  /**
+   * The single-use enrollment link, shown once so it can be handed over
+   * when no relay emailed it.
+   */
+  readonly invitation_link: string;
+  /**
+   * Its URL-safe identifier.
+   */
+  readonly slug: TenantSlug;
 }
 
 /**
@@ -10701,6 +12081,11 @@ export interface SaveFindingFeedbackRequest {
 export type ScalarType = "string" | "integer" | "float" | "boolean";
 
 /**
+ * Operator-configured external secret backend identity.
+ */
+export type SecretBackendName = string;
+
+/**
  * Opaque secret. Redacted in logs and audit payloads.
  */
 export type SecretBearer = string;
@@ -10903,6 +12288,47 @@ export interface SetMaintainerRequest {
    * New maintainer: a User or Service account of the tenant.
    */
   readonly maintainer: PrincipalId;
+}
+
+/**
+ * Body of `PUT /platform/admins/{principal_id}/password`: set or replace a
+ * platform `user`'s platform-user password.
+ *
+ * The password follows the tenant local-password policy: 15–128 characters
+ * after NFC normalization, no control characters and not blocklisted.
+ * Replacing it ends every platform browser session it created.
+ */
+export interface SetPlatformPasswordRequest {
+  /**
+   * The new password; never stored or returned.
+   */
+  readonly password: string;
+}
+
+/**
+ * Change whether a platform principal may act.
+ */
+export interface SetPlatformPrincipalStatusRequest {
+  /**
+   * `active` to restore, `suspended` to stop this principal acting.
+   */
+  readonly status: string;
+}
+
+/**
+ * Request to move a tenant between `active` and `suspended`.
+ *
+ * Suspension is reversible and destroys nothing: the tenant's rows, grants,
+ * and credentials survive, so resuming restores exactly what was there. The
+ * states a tenant reaches on its own — `provisioning`, `failed` — are not
+ * settable here, because an operator declaring them would contradict what
+ * provisioning observed.
+ */
+export interface SetTenantStatusRequest {
+  /**
+   * Either `active` or `suspended`.
+   */
+  readonly status: string;
 }
 
 /**
@@ -11382,6 +12808,21 @@ export interface SignupBeginRequestSocial {
 }
 
 /**
+ * A Cloudflare Turnstile challenge for browser workspace creation.
+ */
+export interface SignupChallenge {
+  /**
+   * The Siteverify secret; write-only, sealed before storage and never
+   * returned. Omit it to keep the stored secret.
+   */
+  readonly secret?: string | null;
+  /**
+   * The widget's public site key.
+   */
+  readonly site_key: string;
+}
+
+/**
  * Body of `POST /auth/signup/complete`: create the workspace the proven
  * identity will administer.
  */
@@ -11466,12 +12907,83 @@ export interface SklearnMeta {
 export type SlotName = string;
 
 /**
+ * How Wyrd secures its connection to the SMTP relay.
+ */
+export type SmtpTls = "none" | "starttls" | "tls";
+
+/**
  * A shared social sign-in provider an operator can enable.
  *
  * Deliberately closed: Google and GitHub.com are the only shared providers,
  * not instances of a generic provider framework.
  */
 export type SocialProvider = "google" | "github";
+
+/**
+ * Lifecycle state of a shared provider's current revision.
+ */
+export type SocialProviderState = "untested" | "tested" | "enabled";
+
+/**
+ * Body of `POST /platform/social/providers/{provider}/test`.
+ */
+export interface SocialProviderTestRequest {
+  /**
+   * The revision the operator is testing; a newer revision refuses.
+   */
+  readonly expected_revision: number;
+}
+
+/**
+ * Response of a begun provider test: where the operator's browser signs in.
+ */
+export interface SocialProviderTestResponse {
+  /**
+   * The provider authorization URL for this one test sign-in.
+   */
+  readonly authorization_url: AbsoluteUrl;
+}
+
+/**
+ * A shared provider as operator management reads it, never with its secret.
+ */
+export interface SocialProviderView {
+  /**
+   * The exact callback URL to register in the provider console.
+   */
+  readonly callback_url: AbsoluteUrl;
+  /**
+   * The configured OAuth client id, or `None` when unconfigured.
+   */
+  readonly client_id?: string | null;
+  /**
+   * Which provider.
+   */
+  readonly provider: SocialProvider;
+  /**
+   * What to do in the provider console before configuring Wyrd.
+   */
+  readonly registration_instructions: string;
+  /**
+   * The current configuration revision, or `None` when unconfigured.
+   */
+  readonly revision?: number | null;
+  /**
+   * Lifecycle of the current revision, or `None` when unconfigured.
+   */
+  readonly state?: SocialProviderState | null;
+}
+
+/**
+ * Response of `GET /platform/social/providers`: every shared provider, in
+ * display order, configured or not.
+ */
+export interface SocialProvidersResponse {
+  /**
+   * Google, then GitHub.com.
+   */
+  readonly providers: readonly SocialProviderView[];
+}
 
 /**
  * Sort direction of one declared physical sort key.
@@ -11802,6 +13314,98 @@ export interface SuggestedEdit {
 }
 
 /**
+ * `GET /v1/tenants/{tenantKey}/bifrost/expiration` response: one page of the expirable tables
+ * the calling tenant has registered, ordered by namespace and name.
+ */
+export interface TableExpirationList {
+  /**
+   * Present when more tables may follow; pass it as `cursor`.
+   */
+  readonly next_cursor?: string;
+  /**
+   * Expirable tables on this page; retained tables are omitted.
+   */
+  readonly tables: readonly TableExpirationView[];
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/bifrost/expiration`: one bounded page of the calling
+ * tenant's expirable tables, ordered by fully-qualified name.
+ *
+ * A cursor resumes strictly after the last table of the page that issued
+ * it. It confers no authority: every page is tenant-scoped and re-checked.
+ */
+export interface TableExpirationListQuery {
+  /**
+   * Opaque continuation from the previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, 1–200; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * One tenant's stored expiration rule for one table.
+ */
+export interface TableExpirationPolicy {
+  /**
+   * Stored horizon; `null` explicitly retains every partition.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+  /**
+   * When the rule was last written.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * One expirable table's declaration, stored tenant policy, and the horizon
+ * Forge currently enforces for the calling tenant.
+ */
+export interface TableExpirationView {
+  /**
+   * The operator's retention ceiling for this table, which the tenant's
+   * choices cannot lift; always `null` for a deployment table.
+   */
+  readonly ceiling?: ExpirationHorizon | null;
+  /**
+   * Horizon the table declares for a tenant without a rule or default.
+   */
+  readonly default?: ExpirationHorizon | null;
+  /**
+   * Horizon Forge enforces now; `null` retains every partition.
+   */
+  readonly effective?: ExpirationHorizon | null;
+  /**
+   * Shortest horizon a tenant may store, when declared.
+   */
+  readonly minimum?: ExpirationHorizon | null;
+  /**
+   * Table name.
+   */
+  readonly name: string;
+  /**
+   * Logical namespace, such as `bifrost.datasets`.
+   */
+  readonly namespace: string;
+  /**
+   * Who owns the horizon; only `tenant` tables accept a policy.
+   */
+  readonly owner: ExpirationOwner;
+  /**
+   * The tenant's exact rule; always `null` for a deployment table.
+   */
+  readonly policy?: TableExpirationPolicy | null;
+  /**
+   * The tenant default retention, which applies without a rule ahead of
+   * `default`; always `null` for a deployment table.
+   */
+  readonly tenant_default?: ExpirationHorizon | null;
+}
+
+/**
  * Lifecycle status of a registered Bifrost table.
  */
 export type TableStatus = "Active" | "Deprecated" | "Quarantined";
@@ -11816,9 +13420,72 @@ export type TaskId = string;
 export type TaskType = "BinaryClassification" | "MultiClassClassification" | "Regression" | "Clustering" | "AnomalyDetection" | "Forecasting" | "Generation" | "Other";
 
 /**
+ * The tenant default retention: the body of
+ * `PUT /v1/tenants/{tenantKey}/bifrost/expiration/default` and the reply of both its routes.
+ *
+ * It applies to every tenant-owned table without an exact rule, ahead of the
+ * table's declared default, and never below the table's minimum. It never
+ * expires Cards or standalone Files.
+ */
+export interface TenantDefaultRetention {
+  /**
+   * Default horizon; `null` stores no default, so tables keep their
+   * declared default or are retained.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+}
+
+/**
+ * Query of `GET /platform/tenants`: keyset paging, newest first. Without
+ * `limit` every live tenant is listed.
+ */
+export interface TenantListQuery {
+  /**
+   * Last tenant `id` of the previous page.
+   */
+  readonly after?: DataTenantId | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep tenants whose slug or display name contains this text, ignoring
+   * case. At most 128 characters.
+   */
+  readonly q?: string | null;
+  /**
+   * Keep tenants in this lifecycle state.
+   */
+  readonly status?: TenantStatusFilter | null;
+}
+
+/**
+ * The live tenant directory.
+ *
+ * Every lifecycle state is listed, soft-deleted rows excluded: an operator's
+ * first question about a tenant is usually why it is not active, so filtering
+ * to `active` would hide exactly the rows worth looking at.
+ */
+export interface TenantListResponse {
+  /**
+   * `after` for the next page; `null` when no further tenant exists.
+   */
+  readonly next: DataTenantId | null;
+  /**
+   * Tenants newest first.
+   */
+  readonly tenants: readonly ProvisionedTenant[];
+}
+
+/**
  * Human-visible tenant slug resolved to a DataTenantId at the auth boundary.
  */
 export type TenantSlug = string;
+
+/**
+ * The lifecycle states a tenant directory page can be filtered by.
+ */
+export type TenantStatusFilter = "active" | "suspended" | "provisioning" | "failed";
 
 /**
  * Config for the Tensorflow model interface.
@@ -12339,6 +14006,87 @@ export interface TriggerSpecSchedule {
 }
 
 /**
+ * The tenant's trusted issuers, or one page of them, ordered by issuer.
+ */
+export interface TrustedIssuerPage {
+  /**
+   * Redacted issuers.
+   */
+  readonly issuers: readonly TrustedIssuerView[];
+  /**
+   * `after` for the next page; `null` when no further issuer exists.
+   */
+  readonly next: string | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/admin/trusted-issuers`: issuer-keyed paging and an
+ * optional filter to issuers that hold a client secret. Without `limit`
+ * every matching issuer is listed.
+ */
+export interface TrustedIssuerQuery {
+  /**
+   * Last `issuer` of the previous page.
+   */
+  readonly after?: string | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * `true` lists only issuers authenticating with a client secret
+   * (`SecretBasic` or `SecretPost`).
+   */
+  readonly secret_only?: boolean | null;
+}
+
+/**
+ * Redacted issuer projection. Never carries the client secret.
+ */
+export interface TrustedIssuerView {
+  /**
+   * Claim-to-principal mapping.
+   */
+  readonly claim_mapping: ClaimMappingPayload;
+  /**
+   * Client-auth method, rendered as a string.
+   */
+  readonly client_auth: string;
+  /**
+   * Client id Wyrd presents to the issuer.
+   */
+  readonly client_id: string;
+  /**
+   * Roles granted to every principal from this issuer.
+   */
+  readonly default_roles: readonly string[];
+  /**
+   * Expected audience for tokens from this issuer.
+   */
+  readonly expected_audience: string;
+  /**
+   * Mapping from issuer group to Wyrd roles.
+   */
+  readonly group_role_map: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Normalized issuer URL.
+   */
+  readonly issuer: string;
+  /**
+   * JWKS key-cache TTL in seconds.
+   */
+  readonly jwks_ttl_secs: number;
+  /**
+   * Resolved JWKS URI.
+   */
+  readonly jwks_uri: string;
+  /**
+   * Principal kind, rendered as a string.
+   */
+  readonly principal_kind: string;
+}
+
+/**
  * Card kinds whose `spec` and `status` `cards.get` types.
  */
 export type TypedCardKind = "Data" | "Model" | "Artifact" | "Experiment" | "Prompt" | "Agent" | "Mcp" | "Service" | "Verifier" | "Repository";
@@ -12430,6 +14178,68 @@ export interface UpdateAnalyticsAssetRequest {
    * Title, 1–200 characters.
    */
   readonly title: string;
+}
+
+/**
+ * `PATCH /v1/tenants/{tenantKey}/operator-connections/{connection_id}` body.
+ *
+ * Omitted fields are preserved; a supplied secret replaces the encrypted
+ * secret atomically. The provider tag must equal the stored provider, and the
+ * name is not patchable.
+ */
+export type UpdateOperatorConnectionRequest = UpdateOperatorConnectionRequestSlack | UpdateOperatorConnectionRequestPagerDuty | UpdateOperatorConnectionRequestHttp;
+
+/**
+ * Update an HTTP connection.
+ */
+export interface UpdateOperatorConnectionRequestHttp {
+  /**
+   * Replacement credential; may change its scheme and header name.
+   */
+  readonly auth?: HttpConnectionAuth | null;
+  /**
+   * Replacement origin.
+   */
+  readonly origin?: HttpsOrigin | null;
+  readonly provider: "http";
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+}
+
+/**
+ * Update a PagerDuty connection.
+ */
+export interface UpdateOperatorConnectionRequestPagerDuty {
+  /**
+   * Replacement Global Integration key.
+   */
+  readonly integration_key?: SecretBearer | null;
+  readonly provider: "pager_duty";
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+}
+
+/**
+ * Update a Slack connection.
+ */
+export interface UpdateOperatorConnectionRequestSlack {
+  /**
+   * Replacement bot token.
+   */
+  readonly bot_token?: SecretBearer | null;
+  readonly provider: "slack";
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+  /**
+   * Replacement workspace ID.
+   */
+  readonly workspace_id?: string | null;
 }
 
 /**

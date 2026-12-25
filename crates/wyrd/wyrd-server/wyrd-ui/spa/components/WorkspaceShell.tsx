@@ -27,11 +27,14 @@ import {
   Boxes,
   ChartLine,
   ChevronRight,
+  Clock,
   Database,
+  Fingerprint,
   GitBranch,
   GitPullRequest,
   History,
   House,
+  KeyRound,
   LayoutDashboard,
   LayoutGrid,
   ListChecks,
@@ -52,6 +55,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { ObserveTab, QueryTab } from '../lib/investigation';
+import { initials } from '../lib/format';
 import type { RecentEntry } from '../lib/session';
 import {
   MAX_SIDEBAR_WIDTH,
@@ -75,6 +79,10 @@ type ShellSection = {
   readonly search?: Readonly<Record<string, string>>;
   /** Breadcrumb text, when it differs from `label`. */
   readonly crumb?: string;
+  /** Sidebar heading, when a product's sections fall under more than one. */
+  readonly scope?: 'Account' | 'Workspace';
+  /** Draws a divider above this section to open a new group of related pages. */
+  readonly divided?: boolean;
 };
 
 export type RailProduct = {
@@ -150,7 +158,12 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     suffix: '/settings/account',
     owns: ['/settings'],
     icon: Settings,
-    sections: [{ label: 'Account', suffix: '/settings/account', icon: User }],
+    sections: [
+      { label: 'Account', suffix: '/settings/account', icon: User, scope: 'Account' },
+      { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace' },
+      { label: 'Secrets', suffix: '/settings/secrets', icon: KeyRound, scope: 'Workspace' },
+      { label: 'Data expiration', suffix: '/settings/expiration', icon: Clock, scope: 'Workspace', divided: true },
+    ],
   },
 ];
 
@@ -164,10 +177,21 @@ function productAt(path: string): RailProduct | undefined {
 
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
+  if (product?.id === 'settings') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
   if (product?.id !== 'observe') return product?.sections[0];
   if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');
   return product.sections.find((section) => section.tab === shown);
+}
+
+/** A product's sidebar groups: one per scope heading, or one named for the product. */
+function sidebarGroups(product: RailProduct): { product: RailProduct; heading: string; sections: readonly ShellSection[] }[] {
+  const headings = [...new Set(product.sections.map((section) => section.scope ?? product.label))];
+  return headings.map((heading) => ({
+    product,
+    heading,
+    sections: product.sections.filter((section) => (section.scope ?? product.label) === heading),
+  }));
 }
 
 /** Breadcrumb text for the page inside its product; undefined when a link names no known tab. */
@@ -179,19 +203,14 @@ function pageCrumb(product: RailProduct | undefined, section: ShellSection | und
 
 const DESKTOP = '(min-width: 1280px)';
 
-function subscribeDesktop(listener: () => void): () => void {
+export function subscribeDesktop(listener: () => void): () => void {
   if (typeof window.matchMedia !== 'function') return () => {};
   const query = window.matchMedia(DESKTOP);
   query.addEventListener('change', listener);
   return () => query.removeEventListener('change', listener);
 }
 
-const readDesktop = () => typeof window.matchMedia !== 'function' || window.matchMedia(DESKTOP).matches;
-
-function initials(name: string): string {
-  const words = (name.split('@')[0] ?? '').split(/[\s._-]+/).filter(Boolean);
-  return words.slice(0, 2).map((word) => [...word][0]).join('').toUpperCase();
-}
+export const readDesktop = () => typeof window.matchMedia !== 'function' || window.matchMedia(DESKTOP).matches;
 
 const SIDEBAR_HEADING = 'm-0 mx-[9px] mt-5 mb-1.5 text-[13px] font-semibold text-[var(--muted)]';
 const SIDEBAR_LINK = cn(
@@ -337,13 +356,14 @@ export function WorkspaceShell({
   // Jump text searches every product's sections; without it the sidebar shows only the current product.
   const needle = jump.trim().toLowerCase();
   const matches = (label: string) => label.toLowerCase().includes(needle);
-  const groups = needle
+  const groups = (needle
     ? RAIL_PRODUCTS.map((each) => ({ ...each, sections: matches(each.label) ? each.sections : each.sections.filter((item) => matches(item.label)) })).filter(
         (each) => each.sections.length > 0,
       )
     : product
       ? [product]
-      : [];
+      : []
+  ).flatMap(sidebarGroups);
   const shownRecent = recent.filter((entry) => matches(entry.label));
 
   /** Switching Observe sections keeps the time range being investigated; switching Bifrost sections keeps the open definition. */
@@ -457,14 +477,14 @@ export function WorkspaceShell({
 
       <nav aria-label="Sections" className="shrink-0">
         {groups.map((group) => (
-          <div key={group.id}>
-            <h2 className={SIDEBAR_HEADING}>{group.label}</h2>
+          <div key={`${group.product.id}:${group.heading}`}>
+            <h2 className={SIDEBAR_HEADING}>{group.heading}</h2>
             <ul className="m-0 list-none p-0">
-              {group.sections.map((item) => {
+              {group.sections.map((item, index) => {
                 const Icon = item.icon;
-                const active = group.id === product?.id && item.label === section?.label;
+                const active = group.product.id === product?.id && item.label === section?.label;
                 return (
-                  <li key={item.label}>
+                  <li key={item.label} className={cn(item.divided && index > 0 && 'mt-2 border-t border-[var(--border)] pt-2')}>
                     <Link
                       to={`${base}${item.suffix}`}
                       search={sectionSearch(item) as never}
@@ -615,6 +635,12 @@ export function WorkspaceShell({
                     </li>
                   ) : (
                     <li className={cn('min-w-0 truncate', !traceId && 'text-[var(--muted)]')}>{product && !onHome ? product.label : tenantName}</li>
+                  )}
+                  {section?.scope === 'Workspace' && (
+                    <li className="hidden shrink-0 items-center gap-[7px] text-[var(--muted)] sm:flex">
+                      <ChevronRight size={16} aria-hidden="true" />
+                      Workspace
+                    </li>
                   )}
                   {traceId ? (
                     <>

@@ -93,7 +93,7 @@ export default function LoginPage({ controller }: { controller: SessionControlle
     setActionProblem(null);
     try {
       const begun = await postBrowserLogin(provider ? { tenant: tenantKey, provider } : { tenant: tenantKey });
-      markPendingProviderLogin(tenantKey);
+      markPendingProviderLogin(tenantKey, next);
       window.location.assign(begun.authorization_url);
     } catch (cause) {
       setBusy(false);

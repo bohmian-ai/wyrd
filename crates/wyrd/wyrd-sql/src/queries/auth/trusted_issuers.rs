@@ -364,23 +364,9 @@ mod pg_tests {
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use sqlx::types::Json;
-    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes};
 
     use super::TRUSTED_ISSUER_PAGE_SQL;
-
-    /// The node types of `plan` and every relation it scans sequentially.
-    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
-        let (mut types, mut scans) = (Vec::new(), Vec::new());
-        let mut nodes = vec![&plan[0]["Plan"]];
-        while let Some(node) = nodes.pop() {
-            types.push(node["Node Type"].clone());
-            if node["Node Type"] == "Seq Scan" {
-                scans.push(node["Relation Name"].clone());
-            }
-            nodes.extend(node["Plans"].as_array().into_iter().flatten());
-        }
-        (types, scans)
-    }
 
     /// Under the tenant policy, with 20,000 analyzed issuers of another
     /// tenant and 300 of this one, every issuer read (first, continued,
@@ -441,11 +427,11 @@ mod pg_tests {
             .fetch_one(&mut **conn.transaction())
             .await
             .expect("issuer page explains");
-            let (types, scans) = shape(&plan);
-            assert!(scans.is_empty(), "{plan}");
-            if limit.is_some() {
-                assert!(!types.contains(&Value::from("Sort")), "{plan}");
-            }
+            assert_eq!(
+                plan_indexes(&plan, limit.is_some()),
+                ["auth_trusted_issuers_pkey"],
+                "{plan}"
+            );
         }
     }
 }

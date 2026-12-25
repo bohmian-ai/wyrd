@@ -384,23 +384,9 @@ pub(in crate::queries) mod pg_tests {
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use sqlx::types::{Json, Uuid};
-    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes, plan_nodes};
 
     use super::{FIND_VIEWS_SQL, LIST_SQL};
-
-    /// The node types of `plan` and every relation it scans sequentially.
-    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
-        let (mut types, mut scans) = (Vec::new(), Vec::new());
-        let mut nodes = vec![&plan[0]["Plan"]];
-        while let Some(node) = nodes.pop() {
-            types.push(node["Node Type"].clone());
-            if node["Node Type"] == "Seq Scan" {
-                scans.push(node["Relation Name"].clone());
-            }
-            nodes.extend(node["Plans"].as_array().into_iter().flatten());
-        }
-        (types, scans)
-    }
 
     /// Assert `plan` reads its table only by seeking `index` on `name`, with
     /// no sequential scan and no sort anywhere.
@@ -409,29 +395,23 @@ pub(in crate::queries) mod pg_tests {
     /// Panics when the plan scans, sorts, reads another index, or uses the
     /// index without the name.
     pub(in crate::queries) fn assert_seeks_names(plan: &Value, index: &str) {
-        let (types, scans) = shape(plan);
-        assert!(scans.is_empty(), "{plan}");
-        assert!(
-            !types
-                .iter()
-                .any(|kind| kind == "Sort" || kind == "Incremental Sort"),
-            "{plan}"
-        );
         let mut seeks = Vec::new();
-        let mut nodes = vec![&plan[0]["Plan"]];
-        while let Some(node) = nodes.pop() {
+        for node in plan_nodes(plan) {
+            let kind = node["Node Type"].as_str().unwrap_or_default();
+            assert!(
+                kind != "Seq Scan" && kind != "Sort" && kind != "Incremental Sort",
+                "{plan}"
+            );
             if let Some(used) = node["Index Name"].as_str() {
                 let on = node["Index Cond"].as_str().unwrap_or_default();
                 seeks.push((used, on.contains("(name = ")));
             }
-            nodes.extend(node["Plans"].as_array().into_iter().flatten());
         }
         assert!(
             !seeks.is_empty() && seeks.iter().all(|seek| *seek == (index, true)),
             "{plan}"
         );
     }
-
     /// Under the tenant policy, with 20,000 analyzed connections of another
     /// tenant and 300 of this one, a connection page, first or continued,
     /// reads connections on the tenant (provider, name) key in order, and the
@@ -487,9 +467,9 @@ pub(in crate::queries) mod pg_tests {
                     .fetch_one(&mut **conn.transaction())
                     .await
                     .expect("connection page explains");
-            let (types, scans) = shape(&plan);
-            assert!(scans.is_empty(), "{plan}");
-            assert!(!types.contains(&Value::from("Sort")), "{plan}");
+            let mut expected = vec!["operator_connections_data_tenant_id_provider_name_key"];
+            expected.extend(after.map(|_| "operator_connections_pkey"));
+            assert_eq!(plan_indexes(&plan, true), expected, "{plan}");
         }
         for count in [1, 50] {
             let names: Vec<String> = (1..=count).map(|n| format!("ops-{n}")).collect();

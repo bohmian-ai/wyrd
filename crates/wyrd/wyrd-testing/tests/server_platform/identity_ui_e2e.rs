@@ -2553,6 +2553,8 @@ fn fleet_answer(form: &BTreeMap<String, String>) -> Value {
         .iter()
         .zip([1.0, 0.6])
         .filter(|(replica, _)| selected.is_none_or(|selected| selected == **replica));
+    // A sum without a replica label covers the selected replicas alone.
+    let whole: f64 = replicas.clone().map(|(_, share)| share).sum();
     // Series that keep one more label than the replica, by what they count.
     let dimension: Option<(&str, &[(&str, f64)])> = if query.contains("bifrost_gate_requests_total")
     {
@@ -2578,15 +2580,15 @@ fn fleet_answer(form: &BTreeMap<String, String>) -> Value {
             ("staging", 0.3),
             ("resources", 2.1),
         ] {
-            add(json!({ "pool": pool }), held * peak * GIB, 0.1);
+            add(json!({ "pool": pool }), held * peak * whole * GIB, 0.1);
         }
     } else if query.contains("bifrost_gate_rejections_total") {
         for (reason, count) in [("role_unavailable", 18.0), ("maintenance_failure", 4.0)] {
-            add(json!({ "reason": reason }), count, 0.0);
+            add(json!({ "reason": reason }), count * whole, 0.0);
         }
     } else if query.contains("wyrd_gateway_provider_failures_total") {
         for (class, count) in [("upstream", 28.0), ("rejected", 11.0), ("credential", 3.0)] {
-            add(json!({ "class": class }), count, 0.0);
+            add(json!({ "class": class }), count * whole, 0.0);
         }
     } else if query.contains("wyrd_verification_run_failures_total") {
         for (replica, share) in replicas {
@@ -2597,14 +2599,14 @@ fn fleet_answer(form: &BTreeMap<String, String>) -> Value {
             );
         }
     } else if query.contains("result=\"refused\"") {
-        add(json!({ "result": "refused" }), 0.4, 0.9);
+        add(json!({ "result": "refused" }), 0.4 * whole, 0.9);
     } else if query.contains("wyrd_verification_run_attempts_total") {
-        add(json!({}), 3.0, 0.4);
+        add(json!({}), 3.0 * whole, 0.4);
     } else if query.contains("bifrost_forge_active_tasks") {
-        add(json!({}), 2.0, 0.5);
+        add(json!({}), 2.0 * whole, 0.5);
     } else if let (Some((key, parts)), false) = (dimension, by_replica) {
         for (part, size) in parts {
-            add(json!({ key: part }), *size, 0.3);
+            add(json!({ key: part }), size * whole, 0.3);
         }
     } else {
         for (replica, share) in replicas {

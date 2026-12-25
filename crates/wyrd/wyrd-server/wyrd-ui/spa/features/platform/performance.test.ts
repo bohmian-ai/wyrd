@@ -14,6 +14,17 @@ test('every view fits one batch: at most 16 panel reads and none repeated', () =
   }
 });
 
+test('a selected replica scopes the charts and leaves every table fleet-wide', () => {
+  const scoped = (section: (typeof SECTIONS)[number]['id']) =>
+    panelReads(section, 'replica-b').flatMap(({ panel, replica }) => (replica ? [panel] : []));
+  const tables = ['fleet_replicas', 'memory_pools', 'memory_pool_peaks', 'verification_failures', 'bifrost_refusals', 'gateway_failures'];
+  for (const { id } of SECTIONS) {
+    expect(scoped(id).length, id).toBeGreaterThan(0);
+    expect(scoped(id).filter((panel) => tables.includes(panel)), id).toEqual([]);
+    expect(panelReads(id, 'replica-b').map(({ panel }) => panel)).toEqual(expect.arrayContaining(panelReads(id, undefined).map(({ panel }) => panel)));
+  }
+});
+
 test('a step without a sample is a gap, and the newest sample is inside the plot', () => {
   const series = { labels: { replica: 'replica-a' }, points: [{ t: 0, v: 4 }, { t: 120, v: 8 }] };
   const answer = { from: '1970-01-01T00:00:00Z', to: '1970-01-01T00:02:00Z', step_seconds: 60, panels: [] } as unknown as MetricsQueryResponse;

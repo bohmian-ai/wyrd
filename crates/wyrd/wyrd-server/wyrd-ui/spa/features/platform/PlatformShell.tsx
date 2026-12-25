@@ -258,7 +258,7 @@ export function PlatformPage({
 }
 
 /** What a read needs to say that it failed and to be tried again. */
-export type Read = Pick<UseQueryResult, 'error' | 'isFetching' | 'refetch'>;
+export type Read = Pick<UseQueryResult, 'error' | 'isFetching'> & { readonly refetch: () => unknown };
 
 /** Why a read failed once its automatic retries ran out, with the administrator's own retry. */
 export function ReadProblem({ read }: { read: Read }) {

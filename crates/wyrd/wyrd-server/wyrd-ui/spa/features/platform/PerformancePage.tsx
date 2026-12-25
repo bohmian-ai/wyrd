@@ -9,7 +9,7 @@
  */
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { TimelineChart, fmtClock } from '@spa/components/Charts';
 import {
   EmptyState,
@@ -36,7 +36,7 @@ import type {
   TraceSearchResponse,
 } from '@spa/generated/contracts';
 import { fmtBytes, fmtCode, fmtNumber } from '@spa/lib/format';
-import { PLATFORM_PERFORMANCE } from '@spa/lib/platform';
+import { PLATFORM_PERFORMANCE, platformKeys } from '@spa/lib/platform';
 import { SERIES_COLORS } from '@spa/lib/plot';
 import { isWithdrawn } from '@spa/lib/problems';
 import { rowClock } from '@spa/lib/time';
@@ -66,6 +66,7 @@ let leftAt: { readonly view: string; readonly top: number } | undefined;
 export default function PerformancePage() {
   const search = parsePerformanceSearch(useSearch({ strict: false }));
   const navigate = useNavigate();
+  const client = useQueryClient();
   const { section = 'overview', range = '6h', replica } = search;
   const view = `${section} ${range}`;
   const root = useRef<HTMLDivElement>(null);
@@ -83,7 +84,7 @@ export default function PerformancePage() {
 
   // Another replica's answer still holds the fleet, so its rows stay while this replica's lines are read.
   const [kept, setKept] = useState<{ readonly view: string; readonly answer: MetricsQueryResponse }>();
-  // One permission covers every telemetry read, so a refusal of any withdraws what all of them showed.
+  // One permission covers every telemetry read: the client has dropped the others' answers, and this page its own copy.
   const refused = [status, metrics, traces].find(({ error }) => isWithdrawn(error));
   if (refused ? kept : metrics.data && metrics.data !== kept?.answer) {
     setKept(refused || !metrics.data ? undefined : { view, answer: metrics.data });
@@ -102,7 +103,14 @@ export default function PerformancePage() {
     return (
       <div className="mx-auto w-full max-w-[1500px] px-4 pt-[22px] pb-6 sm:px-[30px]">
         <h1 className="m-0 mb-4 text-[24px] font-semibold tracking-[-0.035em]">Performance</h1>
-        <ReadProblem read={refused} />
+        <ReadProblem
+          read={{
+            error: refused.error,
+            isFetching: refused.isFetching,
+            // Everything starts over from the status, which again decides what follows.
+            refetch: () => client.resetQueries({ queryKey: platformKeys.telemetry }),
+          }}
+        />
       </div>
     );
   }
@@ -395,7 +403,7 @@ function Bar({ share, className }: { share: number; className?: string }) {
   );
 }
 
-/** A panel's in-range totals or pools, one row each, under its charts. */
+/** A panel's in-range totals or pools over every replica, one row each, under the charts. */
 function Breakdown({
   board,
   title,
@@ -413,8 +421,8 @@ function Breakdown({
   row: (series: MetricSeries, most: number) => readonly ReactNode[];
 }) {
   return (
-    <Panel title={title} aside={board.rangeLabel}>
-      <Served board={board} panel={panel} height={76}>
+    <Panel title={title} aside={board.replica === undefined ? board.rangeLabel : `${ALL} · ${board.rangeLabel}`}>
+      <Served board={board} panel={panel} scoped={false} height={76}>
         {({ series }) => {
           const most = Math.max(1, ...series.map((each) => latestValue(each) ?? 0));
           return series.length === 0 ? (
@@ -502,7 +510,7 @@ function SectionBoard({ section, board }: { section: Section; board: Board }) {
         </>
       );
     case 'memory': {
-      const peaks = panelSeries(panelOutcome(board.answer, 'memory_pool_peaks', board.replica));
+      const peaks = panelSeries(panelOutcome(board.answer, 'memory_pool_peaks', undefined));
       return (
         <>
           <div className={GRID}>

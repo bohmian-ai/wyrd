@@ -123,9 +123,9 @@ impl Cursor {
 
 impl TraceReads {
     /// Search retained server traces, newest first by default or slowest
-    /// first in one page. Each trace answers once, summarized by its newest
-    /// (or slowest) matching entry span; a subsystem matches any span of the
-    /// trace in the window.
+    /// first in one page. Each trace answers once: newest first by its newest
+    /// matching entry span, slowest first by its first entry span, when that
+    /// span matches. A subsystem matches any span of the trace in the window.
     ///
     /// # Errors
     /// Returns a validation error for a bad window, cursor, limit or replica,
@@ -504,7 +504,7 @@ impl SearchQuery {
         } else {
             "start_time_unix_nano DESC, trace_id DESC"
         };
-        let (mut sql, mut params) = search_statement(request, from, to, order)?;
+        let (mut sql, mut params) = search_statement(request, from, to, slowest)?;
         if let Some(cursor) = &request.cursor {
             let cursor = Cursor::parse(cursor, 32)?;
             let start = cursor.start_param();
@@ -537,14 +537,16 @@ impl SearchQuery {
 }
 
 /// The representative-selection statement of a trace search over
-/// `[from, to)` in `order`, ending at its `WHERE position = 1`, and its binds.
+/// `[from, to)`, ending in its `WHERE` clause, and its binds.
 ///
-/// Each trace has one position, its first qualifying entry span in `order`,
-/// chosen before any cursor and limit so no page repeats a trace. A
-/// subsystem search reads the window's spans once: every span of a trace
-/// counts toward its subsystem membership, while only qualifying entries
-/// (the entry test plus the request's operation, replica, outcome and
-/// duration filters) compete for its position.
+/// Each trace has one representative entry span, chosen before any order,
+/// cursor and limit so no page repeats a trace. Newest first takes the newest
+/// entry that passes the request's operation, replica, outcome and duration
+/// filters. Slowest first takes the first entry retained in the window,
+/// whatever its duration, and then filters it, so a trace is never ranked by
+/// a later entry. A subsystem search reads the window's spans once: every
+/// span of a trace counts toward its subsystem membership, while only
+/// entries compete to represent it.
 ///
 /// # Errors
 /// Returns a validation error for an unregistered operation or a replica
@@ -553,7 +555,7 @@ fn search_statement(
     request: &TraceSearchRequest,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-    order: &str,
+    slowest: bool,
 ) -> Result<(String, Vec<QueryParam>), WyrdError> {
     let invalid = |message: &str, field: &str| WyrdError::Validation {
         message: message.to_owned(),
@@ -563,9 +565,7 @@ fn search_statement(
         QueryParam::String(from.to_rfc3339()),
         QueryParam::String(to.to_rfc3339()),
     ];
-    let mut qualifies = format!(
-        "(parent_span_id IS NULL OR (flags & {REMOTE_PARENT_FLAGS}) = {REMOTE_PARENT_FLAGS})"
-    );
+    let mut filters = String::new();
     let mut bind = |sql: &mut String, clause: &str, param: QueryParam| {
         params.push(param);
         sql.push_str(&clause.replace('?', &format!("${}", params.len())));
@@ -578,7 +578,7 @@ fn search_statement(
             )
         })?;
         bind(
-            &mut qualifies,
+            &mut filters,
             " AND name = ?",
             QueryParam::String(operation.name.to_owned()),
         );
@@ -588,18 +588,18 @@ fn search_statement(
             return Err(invalid("replica is not a server replica id", "replica"));
         }
         bind(
-            &mut qualifies,
+            &mut filters,
             " AND service_instance_id = ?",
             QueryParam::String(replica.clone()),
         );
     }
     match request.outcome {
         Some(SpanOutcome::Error) => {
-            let _ = write!(qualifies, " AND status_code = {STATUS_ERROR}");
+            let _ = write!(filters, " AND status_code = {STATUS_ERROR}");
         }
         Some(SpanOutcome::Ok) => {
             let _ = write!(
-                qualifies,
+                filters,
                 " AND (status_code IS NULL OR status_code <> {STATUS_ERROR})"
             );
         }
@@ -608,19 +608,31 @@ fn search_statement(
     if let Some(min) = request.min_duration_ms {
         let nanos = i64::try_from(min).unwrap_or(i64::MAX / 1_000_000) * 1_000_000;
         bind(
-            &mut qualifies,
+            &mut filters,
             " AND duration_nano >= ?",
             QueryParam::Int(nanos),
         );
     }
+    let entry = format!(
+        "(parent_span_id IS NULL OR (flags & {REMOTE_PARENT_FLAGS}) = {REMOTE_PARENT_FLAGS})"
+    );
+    let (qualifies, rank, filters) = if slowest {
+        (entry, "start_time_unix_nano, span_id", filters)
+    } else {
+        (
+            entry + &filters,
+            "start_time_unix_nano DESC, span_id DESC",
+            String::new(),
+        )
+    };
     let window = "FROM bifrost.traces.spans \
          WHERE start_time_unix_nano >= $1::timestamptz \
          AND start_time_unix_nano < $2::timestamptz";
     let sql = match request.subsystem {
         None => format!(
             "SELECT {COLUMNS} FROM (SELECT {COLUMNS}, duration_nano, \
-             row_number() OVER (PARTITION BY trace_id ORDER BY {order}, span_id DESC) AS position \
-             {window} AND {qualifies}) WHERE position = 1"
+             row_number() OVER (PARTITION BY trace_id ORDER BY {rank}) AS position \
+             {window} AND {qualifies}) WHERE position = 1{filters}"
         ),
         Some(subsystem) => {
             // Catalog names are static server constants, never caller text.
@@ -634,10 +646,10 @@ fn search_statement(
             format!(
                 "SELECT {COLUMNS} FROM (SELECT {COLUMNS}, duration_nano, qualifies, \
                  bool_or(name IN ({names})) OVER (PARTITION BY trace_id) AS touches, \
-                 row_number() OVER (PARTITION BY trace_id, qualifies ORDER BY {order}, span_id DESC) \
+                 row_number() OVER (PARTITION BY trace_id, qualifies ORDER BY {rank}) \
                  AS position \
                  FROM (SELECT {COLUMNS}, duration_nano, {qualifies} AS qualifies {window})) \
-                 WHERE qualifies AND touches AND position = 1",
+                 WHERE qualifies AND touches AND position = 1{filters}",
                 names = names.join(", ")
             )
         }
@@ -747,11 +759,12 @@ mod tests {
     fn a_search_reads_the_span_window_once() {
         let to = Utc::now();
         let from = to - TimeDelta::days(7);
-        for subsystem in [
-            None,
-            Some(Subsystem::Bifrost),
-            Some(Subsystem::Gateway),
-            Some(Subsystem::Verification),
+        for (subsystem, slowest) in [
+            (None, false),
+            (None, true),
+            (Some(Subsystem::Bifrost), false),
+            (Some(Subsystem::Gateway), true),
+            (Some(Subsystem::Verification), true),
         ] {
             let request = TraceSearchRequest {
                 subsystem,
@@ -760,13 +773,8 @@ mod tests {
                 min_duration_ms: Some(5),
                 ..TraceSearchRequest::default()
             };
-            let (sql, params) = search_statement(
-                &request,
-                from,
-                to,
-                "start_time_unix_nano DESC, trace_id DESC",
-            )
-            .expect("a valid search");
+            let (sql, params) =
+                search_statement(&request, from, to, slowest).expect("a valid search");
             assert_eq!(
                 sql.matches("bifrost.traces.spans").count(),
                 1,
@@ -782,7 +790,6 @@ mod tests {
                 5,
                 "window, operation, replica and duration binds"
             );
-            assert!(sql.ends_with("position = 1"), "{sql}");
         }
     }
 }

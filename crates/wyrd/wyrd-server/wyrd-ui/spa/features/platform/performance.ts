@@ -17,7 +17,6 @@ import type {
 import { getServerTrace, getTelemetryStatus, postMetricsQuery, postServerTraceSearch } from '@spa/lib/http';
 import { platformKeys } from '@spa/lib/platform';
 import { SERIES_COLORS } from '@spa/lib/plot';
-import { isWithdrawn } from '@spa/lib/problems';
 import { CACHE_TIERS } from '@spa/lib/query';
 import { RANGES, type Range, type Section } from './performance-search';
 
@@ -26,7 +25,7 @@ export const REFRESH_MS = 15_000;
 /** Slowest traces listed under a subsystem. */
 const SLOWEST = 5;
 
-/** Panels read over every replica, whatever the selection: they name the fleet. */
+/** Panels read over every replica, whatever the selection: they name the fleet or fill a breakdown table. */
 const FLEET: Readonly<Record<Section, readonly MetricPanel[]>> = {
   overview: [
     'fleet_replicas',
@@ -36,19 +35,19 @@ const FLEET: Readonly<Record<Section, readonly MetricPanel[]>> = {
     'bifrost_requests_by_replica',
     'gateway_requests_by_replica',
   ],
-  memory: ['fleet_replicas'],
-  verification: ['fleet_replicas'],
-  bifrost: ['fleet_replicas'],
-  gateway: ['fleet_replicas'],
+  memory: ['fleet_replicas', 'memory_pools', 'memory_pool_peaks'],
+  verification: ['fleet_replicas', 'verification_failures'],
+  bifrost: ['fleet_replicas', 'bifrost_refusals'],
+  gateway: ['fleet_replicas', 'gateway_failures'],
 };
 
-/** Panels that follow the selected replica. */
+/** Charts, which alone follow the selected replica. */
 const SCOPED: Readonly<Record<Section, readonly MetricPanel[]>> = {
   overview: ['managed_memory', 'verification_work', 'bifrost_requests', 'gateway_requests'],
-  memory: ['managed_memory', 'memory_pressure', 'process_memory', 'process_cpu', 'memory_pools', 'memory_pool_peaks'],
-  verification: ['verification_work', 'verification_duration', 'verification_attempts', 'verification_failures'],
-  bifrost: ['bifrost_requests', 'bifrost_duration', 'bifrost_publication', 'bifrost_maintenance', 'bifrost_refusals'],
-  gateway: ['gateway_requests', 'gateway_duration', 'gateway_failures'],
+  memory: ['managed_memory', 'memory_pressure', 'process_memory', 'process_cpu'],
+  verification: ['verification_work', 'verification_duration', 'verification_attempts'],
+  bifrost: ['bifrost_requests', 'bifrost_duration', 'bifrost_publication', 'bifrost_maintenance'],
+  gateway: ['gateway_requests', 'gateway_duration'],
 };
 
 /** The one batch a section shows, each panel and replica at most once. */
@@ -86,8 +85,9 @@ export const telemetryStatusOptions = (section: Section, range: Range) =>
 
 /**
  * Every panel of one section, range and replica in one request. Opening or
- * returning to a view reads it again; a visible page then repeats it, never
- * two at once, and a refusal ends the repeats.
+ * returning to a view reads it again; a visible page then repeats it on its
+ * schedule alone, never two at once. A refusal withdraws the status with it,
+ * which ends the repeats.
  */
 export const metricsOptions = (section: Section, range: Range, replica: string | undefined) =>
   queryOptions({
@@ -96,8 +96,7 @@ export const metricsOptions = (section: Section, range: Range, replica: string |
       postMetricsQuery({ panels: panelReads(section, replica), ...windowOf(range), step_seconds: rangeOf(range).step }, signal),
     staleTime: 0,
     gcTime: CACHE_TIERS.analytical.gcTime,
-    refetchInterval: ({ state }) => (isWithdrawn(state.error) ? false : REFRESH_MS),
-    refetchOnWindowFocus: ({ state }) => !isWithdrawn(state.error),
+    refetchInterval: REFRESH_MS,
   });
 
 /** The slowest traces of one section and range, over every replica. */

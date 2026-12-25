@@ -256,6 +256,31 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             .await?;
     }
 
+    // A trace whose first entry is quick and whose later one is the slowest of
+    // all, and a trace whose only entry is in between. Each request lasts at
+    // least as long as its body takes to arrive.
+    let lasting = |trace: TraceId, wait: Duration| {
+        http.post(format!("{base}/v1/tenants/test-tenant-1/cards"))
+            .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
+            .header("content-type", "application/json")
+            .header(
+                "traceparent",
+                format!("00-{}-3333333333333333-01", trace.to_hex()),
+            )
+            .body(reqwest::Body::wrap_stream(futures_util::stream::once(
+                async move {
+                    tokio::time::sleep(wait).await;
+                    Ok::<_, std::io::Error>("{}")
+                },
+            )))
+            .send()
+    };
+    let quick_first = TraceId::from_hex("6d1b4a7f9e325c8d0f2a3b4c5d6e7f80")?;
+    let steady = TraceId::from_hex("7e2c5b8a0f436d9e1a3b4c5d6e7f8091")?;
+    lasting(quick_first, Duration::ZERO).await?;
+    lasting(quick_first, Duration::from_millis(2_500)).await?;
+    lasting(steady, Duration::from_millis(1_200)).await?;
+
     // The tenant's own application exports a span, which stays the tenant's.
     let started = Utc::now().timestamp_nanos_opt().ok_or("a current time")?;
     http.post(format!("{base}/v1/traces"))
@@ -449,7 +474,7 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         })
         .await?;
     // Newest first lists a trace by its newest entry, slowest first by its
-    // longest, so each trace's longest entry is read from its own spans. A
+    // first, so each trace's first entry is read from its own spans. A
     // span is an entry when it has no parent or its retained OTLP flags mark
     // the parent remote; a `request` span under a local parent is not one.
     let flags: HashMap<String, i64> = server
@@ -468,29 +493,29 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         })
         .collect::<Result<_, _>>()?;
     let remote = |span: &str| flags.get(span).is_some_and(|flags| flags & 0x300 == 0x300);
-    let mut longest = Vec::with_capacity(recent.traces.len());
+    let mut first_entries = Vec::with_capacity(recent.traces.len());
     for trace in &recent.traces {
         let detail = platform.server_trace(&trace.trace_id, None).await?;
-        longest.push(
+        first_entries.push(
             detail
                 .spans
                 .iter()
                 .filter(|span| span.parent_span_id.is_none() || remote(&span.span_id.to_hex()))
+                .min_by_key(|span| (span.start_time, span.span_id.to_hex()))
                 .map(|span| span.duration_ns)
-                .max()
                 .ok_or("a listed trace has an entry span")?,
         );
     }
-    longest.sort_unstable_by_key(|duration| std::cmp::Reverse(*duration));
-    longest.truncate(3);
+    first_entries.sort_unstable_by_key(|duration| std::cmp::Reverse(*duration));
+    first_entries.truncate(3);
     assert_eq!(
         slowest
             .traces
             .iter()
             .map(|trace| trace.duration_ns)
             .collect::<Vec<_>>(),
-        longest,
-        "slowest first is the longest entry spans of the window"
+        first_entries,
+        "slowest first is the longest first entry spans of the window"
     );
     assert!(slowest.next_cursor.is_none(), "slowest first is one page");
     let refused = platform
@@ -694,7 +719,7 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
     );
     // One search is one Bifrost statement whatever it returns. Over a fixed
     // window, slowest first finds the same Http traces as newest first, each
-    // once and represented by its longest entry, so the distributed trace's
+    // once and represented by its first entry, so the distributed trace's
     // two remote entries answer once; a limit keeps the leading five.
     server.settle_bifrost_outbox().await?;
     let http_window = TraceSearchRequest {
@@ -765,10 +790,49 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             .find(|listed| listed.trace_id == trace.trace_id)
             .ok_or("the trace is listed newest first")?;
         assert!(
-            trace.duration_ns >= listed.duration_ns,
-            "a trace is represented by its longest entry"
+            trace.start_time <= listed.start_time,
+            "a trace is represented by its first entry"
         );
     }
+    // Ranked by its longest entry the quick-first trace would lead the steady
+    // one; ranked by its first it follows, and a duration filter that only
+    // its later entry passes leaves it out.
+    let rank = |id: TraceId| all.iter().position(|trace| trace.trace_id == id);
+    let (quick_rank, steady_rank) = (
+        rank(quick_first).ok_or("the quick-first trace is found")?,
+        rank(steady).ok_or("the steady trace is found")?,
+    );
+    let mut entries: Vec<_> = platform
+        .server_trace(&quick_first, None)
+        .await?
+        .spans
+        .into_iter()
+        .filter(|span| span.operation == "request")
+        .collect();
+    entries.sort_unstable_by_key(|span| span.start_time);
+    assert_eq!(entries.len(), 2, "both requests are retained: {entries:?}");
+    assert!(
+        entries[1].duration_ns > all[steady_rank].duration_ns
+            && all[steady_rank].duration_ns > entries[0].duration_ns,
+        "the two rankings disagree: {entries:?}"
+    );
+    assert!(
+        steady_rank < quick_rank,
+        "the first entry ranks a trace, not its longest"
+    );
+    assert_eq!(all[quick_rank].duration_ns, entries[0].duration_ns);
+    let lasting_second = platform
+        .search_traces(&TraceSearchRequest {
+            order: Some(TraceOrder::Slowest),
+            min_duration_ms: Some(1_000),
+            ..http_window.clone()
+        })
+        .await?;
+    let found = ids(&lasting_second.traces);
+    assert!(
+        found.contains(&steady.to_hex()) && !found.contains(&quick_first.to_hex()),
+        "a filter tests the first entry: {found:?}"
+    );
     assert!(
         all.iter().any(|trace| trace.trace_id == distributed),
         "the distributed trace is an Http trace"

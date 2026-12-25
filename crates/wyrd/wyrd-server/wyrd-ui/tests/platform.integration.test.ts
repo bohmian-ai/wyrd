@@ -13,7 +13,8 @@ import { chromium, type Browser, type BrowserContext, type Page, type Request, t
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { browserContext, mailCount, newestMail } from './support/browser';
 import { startFakeGoogle, type GoogleAccount } from './support/fake-google';
-import { holdResponse, requestTo } from './support/holds';
+import { readSamples } from './support/charts';
+import { holdRequest, holdResponse, requestTo } from './support/holds';
 
 type Fixture = {
   origin: string;
@@ -781,11 +782,15 @@ const freePort = () =>
     });
   });
 
-/** Wait until every request so far is answered and none has followed for a moment. */
+/**
+ * Wait until every request of the page now open is answered and none has followed for a moment.
+ * One a replaced page left behind, such as a font, may never be answered.
+ */
 async function settled(requests: readonly Request[]): Promise<void> {
   for (let seen = -1; seen !== requests.length; ) {
     seen = requests.length;
-    await Promise.all(requests.map((request) => request.response()));
+    const opened = requests.findLastIndex((request) => request.isNavigationRequest());
+    await Promise.all(requests.slice(Math.max(opened, 0)).map((request) => request.response()));
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
 }
@@ -808,6 +813,8 @@ test('configured telemetry: a replica change and Back reload metrics alone; a ra
   const { context, page, requests } = await visitor();
   try {
     await signIn(page, JORDAN, fixture.observed.origin);
+    // Every read asks for the same window, so a chart differs only by whose values it holds.
+    await page.clock.setFixedTime(Date.now());
 
     // Overview lists the fleet and reads no trace.
     requests.length = 0;
@@ -851,6 +858,33 @@ test('configured telemetry: a replica change and Back reload metrics alone; a ra
     const ranked = (JSON.parse((await traces.fetched).body) as { traces: { duration_ns: number }[] }).traces.map((trace) => trace.duration_ns);
     expect(ranked).toEqual([...ranked].sort((a, b) => b - a));
 
+    // A replica changes what every chart draws and nothing a table lists; Back restores the fleet's charts.
+    for (const [name, chart, table] of [
+      ['Memory', 'Process memory', 'Where memory is held'],
+      ['Verification', 'Run attempts', 'Unsuccessful runs'],
+      ['Gateway', 'Calls by outcome', 'Failures by adapter'],
+      ['Bifrost', 'Gate requests', 'Refusals and failures'],
+    ] as const) {
+      await section(page, name).click();
+      const drawn = async () => readSamples(page.getByRole('img', { name: chart, exact: true }));
+      const listed = () => page.getByRole('table', { name: table }).locator('tbody').innerText();
+      await page.getByRole('table', { name: table }).waitFor();
+      await settled(requests);
+      const [chartBefore, tableBefore] = [await drawn(), await listed()];
+      expect(chartBefore.length, chart).toBeGreaterThan(30);
+      await choose(page, 'Replica', 'replica-b');
+      await page.waitForURL((url) => url.searchParams.get('replica') === 'replica-b');
+      await settled(requests);
+      const scoped = await drawn();
+      expect(scoped.length, chart).toBe(chartBefore.length);
+      expect(scoped, `${chart} follows the replica`).not.toEqual(chartBefore);
+      expect(await listed(), `${table} stays fleet-wide`).toBe(tableBefore);
+      await page.goBack();
+      await page.waitForURL((url) => !url.searchParams.has('replica'));
+      await settled(requests);
+      expect(await drawn(), `${chart} after Back`).toEqual(chartBefore);
+      expect(await listed()).toBe(tableBefore);
+    }
     // The unsuccessful runs name their replica, so the table shows whose series it holds.
     await section(page, 'Verification').click();
     for (const name of ['replica-a', 'replica-b']) await failures(page).getByText(new RegExp(`${name}.errored`, 'i')).waitFor();
@@ -864,7 +898,8 @@ test('configured telemetry: a replica change and Back reload metrics alone; a ra
     await settled(requests);
     expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
     const body = requests.find((request) => request.url().endsWith('/metrics/query'))?.postDataJSON() as { panels: { panel: string; replica?: string }[] };
-    expect(body.panels.filter(({ panel }) => panel !== 'fleet_replicas').every(({ replica }) => replica === 'replica-b')).toBe(true);
+    expect(body.panels.filter(({ replica }) => replica === undefined).map(({ panel }) => panel)).toEqual(['fleet_replicas', 'bifrost_refusals']);
+    expect(body.panels.filter(({ replica }) => replica === 'replica-b').length).toBe(4);
     expect(body.panels.length).toBeLessThanOrEqual(16);
     expect(await samples(page).locator('tbody').innerText(), 'the slowest traces stay fleet-wide').toBe(before);
 
@@ -875,10 +910,9 @@ test('configured telemetry: a replica change and Back reload metrics alone; a ra
     expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
     expect(await samples(page).locator('tbody').innerText()).toBe(before);
 
-    // A replica's own failures replace the fleet's.
+    // Opened directly on one replica, the failures still name every one.
     await page.goto(`${PERFORMANCE}?section=verification&replica=replica-b`);
-    await failures(page).getByText(/replica-b.errored/i).waitFor();
-    expect(await failures(page).getByText(/replica-a.errored/i).count()).toBe(0);
+    for (const name of ['replica-a', 'replica-b']) await failures(page).getByText(new RegExp(`${name}.errored`, 'i')).waitFor();
     await settled(requests);
 
     requests.length = 0;
@@ -931,6 +965,12 @@ test('a refused telemetry status reads nothing further until access returns', as
     await signIn(page, JORDAN, fixture.observed.origin);
     await page.clock.install();
     await page.goto(`${PERFORMANCE}?section=bifrost`);
+    const retry = page.getByRole('button', { name: 'Retry' });
+    const span = page.getByText('bifrost.gate.query', { exact: true });
+    await samples(page).getByRole('link').first().click();
+    await span.first().waitFor();
+    const traceUrl = page.url();
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Bifrost' }).click();
     await samples(page).waitFor();
     await settled(requests);
 
@@ -938,21 +978,60 @@ test('a refused telemetry status reads nothing further until access returns', as
     await telemetryAccess('off');
     requests.length = 0;
     await page.clock.runFor(REFRESH_MS);
-    await page.getByRole('button', { name: 'Retry' }).waitFor();
+    await retry.waitFor();
     expect(await page.getByRole('table').count(), 'metrics and traces leave together').toBe(0);
     await page.clock.runFor(3 * REFRESH_MS);
     await settled(requests);
-    expect(telemetryCalls(requests)).toMatchObject({ status: 0, metrics: 1, traces: 0 });
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+
+    // The trace read before the withdrawal is not kept for Back: the server is asked, and refuses.
+    const detail = await holdResponse(page, (request) => request.url().includes('/platform/telemetry/traces/'));
+    await page.goBack();
+    await page.waitForURL(traceUrl);
+    await page.getByText('Loading trace spans…').waitFor();
+    expect((await detail.fetched).status).toBe(403);
+    expect(await span.count(), 'nothing of the trace is shown while the server decides').toBe(0);
+    detail.release();
+    await retry.waitFor();
+    expect(await span.count()).toBe(0);
+    await page.goForward();
+    await page.waitForURL((url) => url.pathname.endsWith('/performance'));
+    await retry.waitFor();
+    expect(await page.getByRole('table').count()).toBe(0);
+    await settled(requests);
     await telemetryAccess('on');
-    await page.getByRole('button', { name: 'Retry' }).click();
+    requests.length = 0;
+    await retry.click();
     await samples(page).waitFor();
+    await settled(requests);
+    expect(telemetryCalls(requests), 'recovery starts from the status').toEqual({ status: 1, metrics: 1, traces: 1, others: 0 });
+
+    // Refused by the trace search alone: the metrics still on their way are cancelled and never polled again.
+    const metrics = await holdResponse(page, requestTo('POST', '/platform/telemetry/metrics/query'));
+    const search = await holdRequest(page, requestTo('POST', '/platform/telemetry/traces/search'));
+    requests.length = 0;
+    await section(page, 'Gateway').click();
+    expect((await metrics.fetched).status).toBe(200);
+    await search.arrived;
+    await telemetryAccess('off');
+    search.release();
+    await retry.waitFor();
+    expect(await metrics.outcome).toBe('aborted');
+    metrics.release();
+    await page.clock.runFor(3 * REFRESH_MS);
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 1, metrics: 1, traces: 1, others: 0 });
+    expect(await page.getByRole('table').count()).toBe(0);
+    await telemetryAccess('on');
+    await retry.click();
+    await page.getByRole('table', { name: 'Failures by adapter' }).waitFor();
     await settled(requests);
 
     // Withdrawn before a view is entered: its status is refused and nothing follows.
     await telemetryAccess('off');
     requests.length = 0;
     const refused = page.waitForResponse((response) => response.url().endsWith('/platform/telemetry/status'));
-    await section(page, 'Gateway').click();
+    await section(page, 'Memory').click();
     expect((await refused).status()).toBe(403);
     await expect.poll(() => samples(page).count(), { message: 'withdrawn data leaves the page' }).toBe(0);
     await settled(requests);
@@ -961,7 +1040,7 @@ test('a refused telemetry status reads nothing further until access returns', as
     await telemetryAccess('on');
     await page.reload();
     await page.getByRole('heading', { level: 2, name: 'Slowest sampled traces' }).waitFor();
-    await page.getByRole('table', { name: 'Failures by adapter' }).waitFor();
+    await page.getByRole('table', { name: 'Where memory is held' }).waitFor();
   } finally {
     await telemetryAccess('off').then(() => telemetryAccess('on'));
     await context.close();
@@ -1013,11 +1092,24 @@ test('a visible page refreshes metrics alone, never twice at once and never whil
     await page.clock.runFor(4 * REFRESH_MS);
     await settled(requests);
     expect(telemetryCalls(requests), 'a hidden page reads nothing').toEqual({ status: 0, metrics: 0, traces: 0, others: 0 });
+    // Coming back reads nothing by itself, after a long absence or a short one; the schedule does.
     await page.bringToFront();
     await expect.poll(visibility).toBe('visible');
-    await expect.poll(() => telemetryCalls(requests).metrics).toBe(1);
+    for (const absence of ['long', 'short']) {
+      await settled(requests);
+      expect(telemetryCalls(requests), `returning after a ${absence} absence`).toEqual({ status: 0, metrics: 0, traces: 0, others: 0 });
+      await page.clock.runFor(REFRESH_MS);
+      await expect.poll(() => telemetryCalls(requests).metrics).toBe(1);
+      await settled(requests);
+      expect(telemetryCalls(requests), 'the next scheduled refresh').toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+      await other.bringToFront();
+      await expect.poll(visibility).toBe('hidden');
+      requests.length = 0;
+      await page.bringToFront();
+      await expect.poll(visibility).toBe('visible');
+    }
     await settled(requests);
-    expect(telemetryCalls(requests)).toMatchObject({ status: 0, metrics: 1, traces: 0 });
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 0, traces: 0, others: 0 });
   } finally {
     await attached.close();
     await full.close();

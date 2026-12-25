@@ -2402,6 +2402,189 @@ test('Secrets adds, replaces, renews and revokes a provider key without ever sho
   }
 }, 90_000);
 
+test('Notifications manages destinations and tests exactly the target it names', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[0];
+  const path = `/t/${tenant.key}/settings/integrations/notifications`;
+  const api = `/v1/tenants/${tenant.key}`;
+  const tokens = [`xoxb-${crypto.randomUUID()}`, `pd-${crypto.randomUUID()}`];
+  const authorization = { 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(fixture.server, tenant.adminKey)}`, 'content-type': 'application/json' };
+  const send = async (method: string, route: string, body: unknown) => {
+    const response = await fetch(`${fixture.server}${api}${route}`, { method, headers: authorization, body: JSON.stringify(body) });
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+  };
+  await send('POST', '/operator-connections', { provider: 'slack', name: 'ops-slack', workspace_id: 'T0001', bot_token: tokens[0] });
+  await send('POST', '/operator-connections', { provider: 'pager_duty', name: 'ops-pager', integration_key: tokens[1] });
+  await send('PUT', '/access/roles/notification_tester', {
+    operations: ['read', 'invoke'].map((action) => ({ resource: 'destinations', action })),
+  });
+  await send('PUT', '/access/roles/connection_reader', { operations: [{ resource: 'connections', action: 'read' }] });
+
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const sent = apiRequests(page);
+    const tests: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/destination-tests')) tests.push(request.postDataJSON());
+    });
+    const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+    if (out) mkdirSync(out, { recursive: true });
+    const capture = async (state: string) => {
+      for (const theme of ['dark', 'light'] as const) {
+        await page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+        for (const [width, height] of [
+          [1440, 900],
+          [1280, 800],
+          [390, 844],
+        ] as const) {
+          await page.setViewportSize({ width, height });
+          expect(await page.evaluate(() => document.documentElement.scrollWidth), `${state} ${theme} ${width}`).toBeLessThanOrEqual(width);
+          if (out) await page.screenshot({ path: join(out, `notifications-${state}-${theme}-${width}.png`), animations: 'disabled' });
+        }
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+    };
+    await signInAsAdmin(page, fixture, tenant, path);
+    const list = page.getByRole('table', { name: 'Destinations' });
+    const editor = page.getByRole('complementary', { name: 'Destination editor' });
+    const detail = page.getByRole('complementary', { name: 'Destination details' });
+    const dialog = page.getByRole('dialog');
+    const choose = async (menu: string, option: string) => {
+      await editor.getByRole('button', { name: new RegExp(`^${menu} `) }).click();
+      await page.getByText(option, { exact: true }).last().click();
+    };
+    const sendTest = async (outcome: string) => {
+      await dialog.getByRole('button', { name: 'Send test notification' }).click();
+      await dialog.getByText(outcome).waitFor({ timeout: 20_000 });
+      expect(await dialog.getByRole('button', { name: 'Send test notification' }).count()).toBe(0);
+    };
+    const closeDialog = async () => {
+      await dialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+      await dialog.waitFor({ state: 'detached' });
+    };
+
+    // Opening the page is one read of one bounded page; connections wait for an editor.
+    await page.getByText('No destinations').waitFor();
+    await page.waitForLoadState('networkidle');
+    expect(sent.filter((request) => /destination|connection/.test(request))).toEqual([`GET ${api}/destinations?limit=50`]);
+
+    const repliesHoldNoSecret = await inspectReplies(page, tokens);
+
+    // A new draft is tested without being saved, and stays in the editor.
+    await page.getByRole('button', { name: 'New destination' }).click();
+    await editor.getByLabel('Name').fill('release-alerts');
+    await choose('Connection', 'ops-slack');
+    await editor.getByLabel('Channel ID').fill('C-DRAFT');
+    await capture('create');
+    await editor.getByRole('button', { name: 'Test', exact: true }).click();
+    expect(await dialog.innerText()).toContain('Channel ID · C-DRAFT · ops-slack');
+    expect(await dialog.innerText()).toContain('This posts a real message marked [Wyrd test] to the selected Slack channel.');
+    await sendTest('Slack confirmed that the test message was posted.');
+    await closeDialog();
+    expect(await editor.getByLabel('Channel ID').inputValue()).toBe('C-DRAFT');
+    expect(sent.filter((request) => request === `POST ${api}/destinations`)).toEqual([]);
+
+    // Saving creates it; the unchanged saved target is then tested by name alone.
+    await editor.getByLabel('Channel ID').fill('C-SAVED');
+    await editor.getByRole('button', { name: 'Create destination' }).click();
+    await page.getByText('release-alerts saved.').waitFor();
+    await expect.poll(() => list.locator('tbody tr').count()).toBe(1);
+    expect(await detail.innerText()).toContain('C-SAVED');
+    const id = new URL(page.url()).searchParams.get('destination')!;
+    await detail.getByRole('button', { name: 'Test', exact: true }).click();
+    await sendTest('Slack confirmed that the test message was posted.');
+    await closeDialog();
+    await detail.getByRole('button', { name: 'Edit' }).click();
+    await editor.getByRole('button', { name: 'Test', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+
+    // An edited target is a draft of the saved one. Its unanswered test stays unknown and is not resent.
+    await editor.getByLabel('Channel ID').fill('C-REFUSED');
+    await editor.getByRole('button', { name: 'Test', exact: true }).click();
+    await sendTest('Delivery failed.');
+    await closeDialog();
+    await editor.getByLabel('Channel ID').fill('C-SLOW');
+    await editor.getByRole('button', { name: 'Test', exact: true }).click();
+    await sendTest('Delivery is unknown.');
+    await capture('unknown');
+    await closeDialog();
+    expect(await editor.getByLabel('Channel ID').inputValue()).toBe('C-SLOW');
+    await editor.getByRole('button', { name: 'Cancel' }).click();
+    expect(await detail.innerText()).toContain('C-SAVED');
+    const draft = (channel_id: string, destination_id?: string) => ({
+      target: 'draft',
+      ...(destination_id && { destination_id }),
+      channel: { kind: 'slack', connection: 'ops-slack', channel_id, text: '{{verifier_ref}} failed on {{subject_ref}}.' },
+    });
+    expect(tests).toEqual([draft('C-DRAFT'), { target: 'saved', destination_id: id, revision: 1 }, draft('C-REFUSED', id), draft('C-SLOW', id)]);
+
+    // PagerDuty warns that a person may be paged, and cancelling sends nothing.
+    await page.getByRole('button', { name: 'New destination' }).click();
+    await choose('Provider', 'PagerDuty');
+    await editor.getByLabel('Name').fill('payments-on-call');
+    await choose('Connection', 'ops-pager');
+    await editor.getByLabel('Route').fill('payments-primary');
+    await choose('Severity', 'Critical');
+    await editor.getByRole('button', { name: 'Create destination' }).click();
+    await page.getByText('payments-on-call saved.').waitFor();
+    await expect.poll(() => list.locator('tbody tr').count()).toBe(2);
+    await capture('detail');
+    await detail.getByRole('button', { name: 'Test', exact: true }).click();
+    expect(await dialog.innerText()).toContain('PagerDuty may create an incident and page the on-call team.');
+    await capture('test');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await dialog.waitFor({ state: 'detached' });
+    expect(tests).toHaveLength(4);
+    await detail.getByRole('button', { name: 'Test', exact: true }).click();
+    await sendTest('PagerDuty accepted the test event. Paging is managed in PagerDuty.');
+    await closeDialog();
+
+    // A disabled destination cannot be tested, and an unreferenced one can be removed.
+    await detail.getByRole('button', { name: 'Disable' }).click();
+    const row = list.getByRole('row').filter({ hasText: 'payments-on-call' });
+    await expect.poll(() => row.innerText()).toContain('Disabled');
+    expect(await detail.getByRole('button', { name: 'Test', exact: true }).isDisabled()).toBe(true);
+    await detail.getByRole('button', { name: 'Delete' }).click();
+    await dialog.getByRole('button', { name: 'Delete destination' }).click();
+    await page.getByText('payments-on-call deleted.').waitFor();
+    await expect.poll(() => list.locator('tbody tr').count()).toBe(1);
+    await expectNotKept(page, tokens);
+    await repliesHoldNoSecret();
+    expect(errors).toEqual([]);
+
+    // Read and invoke test the saved target, and nothing the holder typed themselves.
+    const username = `notification-tester-${crypto.randomUUID().slice(0, 8)}`;
+    await createHumanUser(fixture.server, tenant.key, tenant.adminKey, username, fixture.humanPassword, [{ role: 'notification_tester', scope: 'all' }]);
+    const tester = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(tester, fixture.server, username, fixture.humanPassword, path);
+    await tester.getByRole('button', { name: /release-alerts/ }).click();
+    const confirm = async (outcome: string) => {
+      await tester.getByRole('complementary').getByRole('button', { name: 'Test', exact: true }).click();
+      await tester.getByRole('button', { name: 'Send test notification' }).click();
+      await tester.getByRole('dialog').getByText(outcome).waitFor();
+      await tester.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).last().click();
+    };
+    await confirm('Slack confirmed that the test message was posted.');
+    await tester.getByRole('button', { name: 'Edit', exact: true }).click();
+    await tester.getByText('Connections could not be listed.').waitFor();
+    await tester.getByLabel('Channel ID').fill('C-FORBIDDEN');
+    await confirm('Nothing was sent.');
+
+    // Reading connections alone shows no destination, and never an empty list in its place.
+    const outsider = `connection-reader-${crypto.randomUUID().slice(0, 8)}`;
+    await createHumanUser(fixture.server, tenant.key, tenant.adminKey, outsider, fixture.humanPassword, [{ role: 'connection_reader', scope: 'all' }]);
+    const refused = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(refused, fixture.server, outsider, fixture.humanPassword, path);
+    await refused.getByText('Destinations unavailable').waitFor();
+    expect(await refused.getByText('No destinations').count()).toBe(0);
+    expect(await refused.getByRole('button', { name: 'New destination' }).count()).toBe(0);
+  } finally {
+    await chrome.close();
+  }
+}, 120_000);
+
 test('Settings security reads fail, retry and recover one at a time', async () => {
   const fixture = loadFixture();
   const tenant = secretsTenant(fixture);

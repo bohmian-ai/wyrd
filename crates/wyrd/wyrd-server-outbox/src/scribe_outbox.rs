@@ -88,9 +88,10 @@ use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use bifrost_oracle::tables::storage::{INTAKE_ID, ObjectsTable};
 use bifrost_oracle::tables::traces::project_resource_spans;
 use bifrost_oracle::tables::{
-    ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable,
-    ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
+    ApprovalsTable, AuditLogTable, DestinationTestsTable, DomainTable, EvidenceTable,
+    ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable,
+    QueryProfilesTable, ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable,
+    UsageHourlyTable,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -366,8 +367,9 @@ pub enum ScribeWrite {
     /// subscriber's acceptance of published deferred evidence
     /// ([`ScribeTable::Evidence`]), a decision of an approval occurrence
     /// ([`ScribeTable::Approvals`]), a GitHub delivery outcome
-    /// ([`ScribeTable::ExecutionEvents`]), or one execution admitted for a
-    /// pull request review generation ([`ScribeTable::PullRequestReviews`]).
+    /// ([`ScribeTable::ExecutionEvents`]), one execution admitted for a pull
+    /// request review generation ([`ScribeTable::PullRequestReviews`]), or one
+    /// notification test send ([`ScribeTable::DestinationTests`]).
     ///
     /// The acceptance is its own frame and its own Scribe batch, identified
     /// by `batch`, which the accepted identity derives, so a resubmission
@@ -921,11 +923,13 @@ pub enum ScribeTable {
     /// `bifrost.github.pull_request_reviews`, one row per execution admitted
     /// for a pull request review generation.
     PullRequestReviews,
+    /// `bifrost.system.destination_tests`, one row per notification test send.
+    DestinationTests,
 }
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -947,6 +951,7 @@ impl ScribeTable {
         Self::UsageHourly,
         Self::StorageHourly,
         Self::PullRequestReviews,
+        Self::DestinationTests,
     ];
 
     /// Fully qualified table name, which the peer RPC carries.
@@ -974,6 +979,7 @@ impl ScribeTable {
             Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
             Self::StorageHourly => wyrd_spec::usage::STORAGE_HOURLY_TABLE,
             Self::PullRequestReviews => "bifrost.github.pull_request_reviews",
+            Self::DestinationTests => "bifrost.system.destination_tests",
         }
     }
 
@@ -1031,6 +1037,9 @@ impl ScribeTable {
             Self::StorageHourly => TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
             Self::PullRequestReviews => {
                 TableRef::new(BifrostNamespace::Github, PullRequestReviewsTable::NAME)
+            }
+            Self::DestinationTests => {
+                TableRef::new(BifrostNamespace::Audit, DestinationTestsTable::NAME)
             }
         }
     }

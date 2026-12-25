@@ -170,6 +170,13 @@ const BUILTIN_LAYOUT_LEDGER: &[(&str, &str, &str, PartitionTransformWire, &[&str
     ),
     (
         "system",
+        "destination_tests",
+        "tested_at",
+        PartitionTransformWire::Day,
+        &["test_id", "destination_id"],
+    ),
+    (
+        "system",
         "usage_hourly",
         "hour_start",
         PartitionTransformWire::Day,

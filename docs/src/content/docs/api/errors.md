@@ -168,6 +168,15 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_DATA_400_UNKNOWN_DATA_TYPE` | 400 | Unknown DataCard data type | Pass a supported data object, path, or explicit DataInterface. |
 | `WYRD_DATA_400_VALIDATION` | 400 | DataCard validation failed | Fix the DataCard schema, artifact, stats, or interface metadata. |
 
+## WYRD_DESTINATION
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_DESTINATION_404_NOT_FOUND` | 404 | Notification destination not found | List GET /v1/tenants/`{tenantKey}`/destinations in the same workspace and retry with one of those destination IDs. |
+| `WYRD_DESTINATION_409_CONFLICT` | 409 | Notification destination conflict | For a create, choose another name or PATCH the existing destination; for an edit or a test, read the destination again and retry with its current revision. |
+| `WYRD_DESTINATION_409_IN_USE` | 409 | Notification destination in use | Remove the binding reference before deleting, or PATCH the destination to `disabled` to stop its deliveries. |
+| `WYRD_DESTINATION_429_TEST_ATTEMPTS` | 429 | Too many notification tests | Wait `details.retry_after_seconds`, then send the test again. |
+
 ## WYRD_DRIFT
 
 | Code | Status | Title | Fix |

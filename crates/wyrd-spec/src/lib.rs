@@ -14,6 +14,7 @@ pub mod analytics;
 pub mod api_version;
 pub mod auth;
 pub mod card;
+pub mod destination;
 pub mod discovery;
 pub mod envelope;
 pub mod error;

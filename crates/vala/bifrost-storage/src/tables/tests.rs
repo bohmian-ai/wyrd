@@ -140,7 +140,10 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
             builtin_layout_ledger(definition.namespace, definition.name, &fqn);
         let usage = definition.name == "usage_hourly";
         let storage_hourly = definition.name == "storage_hourly";
-        let audit = matches!(definition.name, "audit_log" | "query_profiles");
+        let audit = matches!(
+            definition.name,
+            "audit_log" | "query_profiles" | "destination_tests"
+        );
         // Tracking sorts and Blooms are their own approved layouts, pinned
         // by `tables::experiments`' layout test.
         let tracking = definition.namespace == "experiments";
@@ -176,7 +179,10 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
         if !tracking {
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
         }
-        let blooms: Vec<&str> = if usage || storage_hourly || definition.name == "query_profiles" {
+        let blooms: Vec<&str> = if usage
+            || storage_hourly
+            || matches!(definition.name, "query_profiles" | "destination_tests")
+        {
             lookup.to_vec()
         } else if audit {
             vec![

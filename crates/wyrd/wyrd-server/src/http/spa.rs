@@ -84,6 +84,10 @@ impl SpaAssets {
                 get(serve_tenant_document),
             )
             .route(
+                "/t/{tenantKey}/settings/integrations/notifications",
+                get(serve_tenant_document),
+            )
+            .route(
                 "/t/{tenantKey}/settings/expiration",
                 get(serve_tenant_document),
             )
@@ -703,6 +707,7 @@ mod tests {
             "/t/acme/pulls",
             "/t/acme/settings/sign-in",
             "/t/acme/settings/secrets",
+            "/t/acme/settings/integrations/notifications",
             "/t/acme/settings/expiration",
             "/t/acme/settings/gateway",
             "/platform",

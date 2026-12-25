@@ -71,6 +71,8 @@ pub struct TestHooks {
     /// Leave the queued verification runtime unstarted while direct
     /// verification still runs, so a journey can observe queued state.
     pub hold_verification_runner: bool,
+    /// Send Slack and PagerDuty notifications to these mock providers.
+    pub provider_endpoints: Option<wyrd_server_verification::operators::ProviderEndpoints>,
 }
 
 /// Process-wide handle registry. One instance is shared by all HTTP handlers.

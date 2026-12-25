@@ -464,6 +464,14 @@ uuid7_id_type!(
 );
 
 uuid7_id_type!(
+    /// Durable identity of one notification destination test send.
+    ///
+    /// The server mints it before sending; it is the PagerDuty dedup key of
+    /// the test event and the batch identity of the retained test record.
+    DestinationTestId
+);
+
+uuid7_id_type!(
     /// Stable identity of a tenant's GitHub connection slot.
     ///
     /// Minted when the tenant first associates an installation and kept

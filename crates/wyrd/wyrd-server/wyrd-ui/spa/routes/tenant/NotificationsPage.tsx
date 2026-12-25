@@ -1,0 +1,591 @@
+/**
+ * Settings › Integrations › Notifications (`/t/$tenantKey/settings/integrations/notifications`),
+ * matching `design/new_style/notifications`. The workspace destinations that
+ * bindings notify, with the selected one's settings or its editor beside the
+ * list. Opening the page reads one page of destinations; connections are read
+ * only when an editor needs them. A test names the exact target it sends to,
+ * saves nothing, and is sent only when its confirmation is pressed.
+ */
+import { useState, type FormEvent, type ReactNode } from 'react';
+import { Link, useNavigate, useSearch } from '@tanstack/react-router';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Bell, ChevronRight, Hash, Play, Plus } from 'lucide-react';
+import { ReadFailed, Refused } from '@spa/components/settings/controls';
+import { Button, EmptyState, Field, Input, LINK, Modal, Notice, SelectMenu, StatusBadge, Textarea, cn } from '@spa/components/ui/core';
+import type { DestinationTestRequest, DestinationTestResult, DestinationView, NotifyChannel, PagerDutySeverity } from '@spa/generated/contracts';
+import { deleteDestination, patchDestination, postDestination, postDestinationTest } from '@spa/lib/http';
+import { problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
+import { currentData } from '@spa/lib/query';
+import { destinationQueryOptions, destinationsQueryOptions, operatorConnectionsQueryOptions, queryKeys } from '@spa/lib/queries';
+import { useTenantSession } from './TenantLayout';
+
+type Search = { after?: string; destination?: string };
+/** The channel being edited, with both providers' routing under one name. */
+type Draft = {
+  readonly kind: NotifyChannel['kind'];
+  readonly connection: string;
+  readonly routing: string;
+  readonly severity: PagerDutySeverity;
+  readonly dedup: string;
+  readonly message: string;
+};
+/** The exact target a test confirmation names, and how the server is told of it. */
+type Target = { readonly channel: NotifyChannel; readonly request: DestinationTestRequest };
+
+const PROVIDERS = {
+  slack: { label: 'Slack', routing: 'Channel ID', message: 'Default message', icon: Hash },
+  pager_duty: { label: 'PagerDuty', routing: 'Route', message: 'Default summary', icon: Bell },
+} as const;
+const PROVIDER_OPTIONS = [
+  { value: 'slack', label: 'Slack' },
+  { value: 'pager_duty', label: 'PagerDuty' },
+] as const;
+const SEVERITIES = [
+  { value: 'critical', label: 'Critical' },
+  { value: 'error', label: 'Error' },
+  { value: 'warning', label: 'Warning' },
+  { value: 'info', label: 'Info' },
+] as const;
+const DEFAULT_MESSAGE = '{{verifier_ref}} failed on {{subject_ref}}.';
+const CARD = 'rounded-lg border border-[var(--border)]';
+
+const routingOf = (channel: NotifyChannel) => (channel.kind === 'slack' ? channel.channel_id : channel.route);
+const messageOf = (channel: NotifyChannel) => (channel.kind === 'slack' ? channel.text : channel.summary);
+
+function draftOf(channel?: NotifyChannel): Draft {
+  if (!channel) return { kind: 'slack', connection: '', routing: '', severity: 'error', dedup: '', message: DEFAULT_MESSAGE };
+  return {
+    kind: channel.kind,
+    connection: channel.connection,
+    routing: routingOf(channel),
+    severity: channel.kind === 'pager_duty' ? channel.severity : 'error',
+    dedup: (channel.kind === 'pager_duty' && channel.dedup_key) || '',
+    message: messageOf(channel),
+  };
+}
+
+function channelOf({ kind, connection, routing, severity, dedup, message }: Draft): NotifyChannel {
+  if (kind === 'slack') return { kind, connection, channel_id: routing.trim(), text: message };
+  return { kind, connection, route: routing.trim(), severity, summary: message, ...(dedup.trim() && { dedup_key: dedup.trim() }) };
+}
+
+/** Whether an editor still holds exactly what is stored. */
+function isUnchanged(stored: NotifyChannel, edited: NotifyChannel): boolean {
+  const [left, right] = [draftOf(stored), draftOf(edited)];
+  return (Object.keys(left) as (keyof Draft)[]).every((key) => left[key] === right[key]);
+}
+
+const savedTarget = ({ destination_id, revision, channel }: DestinationView): Target => ({
+  channel,
+  request: { target: 'saved', destination_id, revision },
+});
+
+/** Reread every cached destination page and detail. */
+function useDestinationsChanged(): () => void {
+  const { tenant, principal_id: viewer } = useTenantSession();
+  const queryClient = useQueryClient();
+  return () => void queryClient.invalidateQueries({ queryKey: queryKeys.destinationsPrefix(tenant, viewer) });
+}
+
+function ProviderIcon({ kind }: { kind: NotifyChannel['kind'] }) {
+  const Icon = PROVIDERS[kind].icon;
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        'inline-flex h-[31px] w-[31px] shrink-0 items-center justify-center rounded-lg',
+        kind === 'slack' ? 'bg-[var(--declare-soft)] text-[var(--declare)]' : 'bg-[var(--ok-soft)] text-[var(--ok-text)]',
+      )}
+    >
+      <Icon size={16} />
+    </span>
+  );
+}
+
+/** Whether the request may have reached the provider although no result came back. */
+const isUnanswered = ({ status = 0 }: ShownProblem) => status < 400 || (status >= 500 && status !== 503);
+
+function TestOutcome({ kind, result }: { kind: NotifyChannel['kind']; result?: DestinationTestResult }) {
+  if (result?.outcome === 'accepted') {
+    return (
+      <Notice
+        tone="ok"
+        title={
+          kind === 'slack' ? 'Slack confirmed that the test message was posted.' : 'PagerDuty accepted the test event. Paging is managed in PagerDuty.'
+        }
+      />
+    );
+  }
+  if (result?.outcome === 'failed') {
+    return <Notice tone="danger" title="Delivery failed." detail="Check the connection and channel access before testing again." code={result.reason ?? undefined} />;
+  }
+  return (
+    <Notice
+      tone="warn"
+      title="Delivery is unknown."
+      detail={`No answer arrived, so the test may have been delivered. Wyrd will not send it again. Check ${PROVIDERS[kind].label} before testing again.`}
+      code={result?.reason ?? undefined}
+    />
+  );
+}
+
+function TestDialog({ target: { channel, request }, onClose }: { target: Target; onClose: () => void }) {
+  const { tenant } = useTenantSession();
+  const { label, routing } = PROVIDERS[channel.kind];
+  const test = useMutation({ mutationFn: () => postDestinationTest(tenant, request) });
+  const problem = test.error && shownProblem(test.error);
+  const isSettled = test.isSuccess || test.isError;
+  return (
+    <Modal open onOpenChange={(open) => !open && !test.isPending && onClose()} title={`Test ${label} delivery`} className="w-[420px]">
+      <div className="grid gap-4 text-[13px]">
+        <p className="m-0 text-[var(--muted)] [overflow-wrap:anywhere]">
+          {routing} · {routingOf(channel)} · {channel.connection}
+        </p>
+        {!isSettled && (
+          <>
+            <p className="m-0">
+              {channel.kind === 'slack'
+                ? 'This posts a real message marked [Wyrd test] to the selected Slack channel.'
+                : 'This sends a real test event. PagerDuty may create an incident and page the on-call team.'}
+            </p>
+            <p className="m-0">No verification runs or settings changes.</p>
+          </>
+        )}
+        {problem && !isUnanswered(problem) && <Refused problem={problem}>{`${problemGuidance(problem)} Nothing was sent.`}</Refused>}
+        {(test.data || (problem && isUnanswered(problem))) && <TestOutcome kind={channel.kind} result={test.data} />}
+        <div className="flex justify-between gap-2">
+          <Button type="button" disabled={test.isPending} onClick={onClose}>
+            {isSettled ? 'Close' : 'Cancel'}
+          </Button>
+          {!isSettled && (
+            <Button type="button" variant="primary" disabled={test.isPending} onClick={() => test.mutate()}>
+              {test.isPending ? 'Sending…' : 'Send test notification'}
+            </Button>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** Names a menu that has no native input for a `Field` label to point at. */
+function Choice({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="grid justify-items-start gap-1.5">
+      <span className="text-[13px] font-medium text-[var(--text)]">{label}</span>
+      {children}
+    </div>
+  );
+}
+
+/** The active connections of one provider; typed by name where they cannot all be listed. */
+function ConnectionField({ kind, value, onChange }: { kind: NotifyChannel['kind']; value: string; onChange: (name: string) => void }) {
+  const { tenant, principal_id: viewer } = useTenantSession();
+  const read = useQuery(operatorConnectionsQueryOptions(tenant, viewer, null));
+  if (read.isPending) {
+    return (
+      <Choice label="Connection">
+        <span className="text-[13px] text-[var(--muted)]">Reading…</span>
+      </Choice>
+    );
+  }
+  const page = currentData(read);
+  if (!page || page.next) {
+    return (
+      <Field label="Connection" hint={page ? 'Enter the exact name of the connection.' : 'Connections could not be listed. Enter the exact name of one you may use.'}>
+        <Input required autoComplete="off" value={value} onChange={(event) => onChange(event.target.value)} />
+      </Field>
+    );
+  }
+  const options = page.connections
+    .filter((each) => each.provider === kind && (each.status === 'active' || each.name === value))
+    .map(({ name, status }) => ({ value: name, label: status === 'active' ? name : `${name} (disabled)` }));
+  if (!options.length) {
+    return <Notice tone="warn" title={`No active ${PROVIDERS[kind].label} connection`} detail="A workspace administrator must connect one first." />;
+  }
+  return (
+    <Choice label="Connection">
+      <SelectMenu ariaLabel="Connection" options={options} value={value} placeholder="Choose a connection" onChange={onChange} />
+    </Choice>
+  );
+}
+
+function DestinationEditor({
+  stored,
+  onTest,
+  onSaved,
+  onClose,
+}: {
+  /** The destination as it was when editing began; absent for a new one. */
+  stored?: DestinationView;
+  onTest: (target: Target) => void;
+  onSaved: (view: DestinationView) => void;
+  onClose: () => void;
+}) {
+  const { tenant } = useTenantSession();
+  const changed = useDestinationsChanged();
+  const [name, setName] = useState('');
+  const [draft, setDraft] = useState(() => draftOf(stored?.channel));
+  const set = (change: Partial<Draft>) => setDraft((held) => ({ ...held, ...change }));
+  const channel = channelOf(draft);
+  const { routing, message } = PROVIDERS[draft.kind];
+  const save = useMutation({
+    mutationFn: () =>
+      stored ? patchDestination(tenant, stored.destination_id, { revision: stored.revision, channel }) : postDestination(tenant, { name, channel }),
+    onSuccess: (view) => {
+      changed();
+      onSaved(view);
+    },
+  });
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!save.isPending) save.mutate();
+  }
+  function test() {
+    if (stored && isUnchanged(stored.channel, channel)) return onTest(savedTarget(stored));
+    onTest({ channel, request: { target: 'draft', channel, ...(stored && { destination_id: stored.destination_id }) } });
+  }
+
+  return (
+    <form onSubmit={submit} className="grid gap-3.5 p-[18px]">
+      <div>
+        <h2 className="m-0 text-[15px] font-semibold tracking-[-0.025em] [overflow-wrap:anywhere]">{stored ? `Edit ${stored.name}` : 'New destination'}</h2>
+        <p className="m-0 mt-2 text-[13px] text-[var(--muted)]">Use an existing workspace connection.</p>
+      </div>
+      {save.error && <Refused problem={shownProblem(save.error)} />}
+      <Choice label="Provider">
+        <SelectMenu ariaLabel="Provider" options={PROVIDER_OPTIONS} value={draft.kind} onChange={(kind) => kind !== draft.kind && set({ kind, connection: '', routing: '' })} />
+      </Choice>
+      {!stored && (
+        <Field label="Name" hint="Bindings use this name. It cannot be changed later.">
+          <Input
+            required
+            autoComplete="off"
+            pattern="[a-z][a-z0-9_\-]{2,63}"
+            title="3 to 64 lowercase letters, digits, hyphens or underscores, starting with a letter"
+            placeholder="release-alerts"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </Field>
+      )}
+      <ConnectionField kind={draft.kind} value={draft.connection} onChange={(connection) => set({ connection })} />
+      <Field label={routing}>
+        <Input
+          required
+          autoComplete="off"
+          placeholder={draft.kind === 'slack' ? 'C0123456789' : 'payments-primary'}
+          value={draft.routing}
+          onChange={(event) => set({ routing: event.target.value })}
+        />
+      </Field>
+      {draft.kind === 'pager_duty' && (
+        <>
+          <Choice label="Severity">
+            <SelectMenu ariaLabel="Severity" options={SEVERITIES} value={draft.severity} onChange={(severity) => set({ severity })} />
+          </Choice>
+          <Field label="Deduplication key">
+            <Input autoComplete="off" placeholder="Dispatch ID by default" value={draft.dedup} onChange={(event) => set({ dedup: event.target.value })} />
+          </Field>
+        </>
+      )}
+      <Field label={message}>
+        <Textarea required className="font-mono text-[12px]" value={draft.message} onChange={(event) => set({ message: event.target.value })} />
+      </Field>
+      <p className="m-0 text-[13px] text-[var(--muted)]">
+        Bindings can override this text. Changes apply to new dispatches. Pending retries keep their original target and message.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" disabled={!draft.connection || !draft.routing.trim() || stored?.status === 'disabled'} onClick={test}>
+          <Play size={14} aria-hidden="true" />
+          Test
+        </Button>
+        <Button type="button" disabled={save.isPending} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" variant="primary" className="ml-auto" disabled={save.isPending || !draft.connection}>
+          {save.isPending ? 'Saving…' : stored ? 'Save changes' : 'Create destination'}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+/** A default message with its template fields set apart from its words. */
+function Template({ text }: { text: string }) {
+  return (
+    <p className="m-0 rounded-md bg-[var(--surface-2)] p-3 font-mono text-[12px] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere]">
+      {text.split(/(\{\{[^{}]*\}\})/).map((part, index) => (index % 2 ? <span key={index} className="text-[var(--declare)]">{part}</span> : part))}
+    </p>
+  );
+}
+
+function DestinationDetail({
+  view,
+  onTest,
+  onEdit,
+  onSaid,
+  onRemoved,
+}: {
+  view: DestinationView;
+  onTest: (target: Target) => void;
+  onEdit: () => void;
+  onSaid: (said: string) => void;
+  onRemoved: () => void;
+}) {
+  const { tenant } = useTenantSession();
+  const changed = useDestinationsChanged();
+  const [isRemoving, setIsRemoving] = useState(false);
+  const { channel, destination_id: id, name, revision } = view;
+  const { label, routing, message } = PROVIDERS[channel.kind];
+  const isActive = view.status === 'active';
+  const toggle = useMutation({
+    mutationFn: () => patchDestination(tenant, id, { revision, status: isActive ? 'disabled' : 'active' }),
+    onSuccess: ({ status }) => {
+      changed();
+      onSaid(status === 'active' ? `${name} enabled.` : `${name} disabled. Bindings that use it send nothing.`);
+    },
+  });
+  const remove = useMutation({
+    mutationFn: () => deleteDestination(tenant, id),
+    onSuccess: () => {
+      onRemoved();
+      changed();
+    },
+  });
+  const facts: readonly (readonly [string, string, boolean?])[] = [
+    ['Connection', channel.connection],
+    [routing, routingOf(channel), true],
+    ...(channel.kind === 'pager_duty'
+      ? ([
+          ['Severity', SEVERITIES.find((each) => each.value === channel.severity)?.label ?? channel.severity],
+          ['Deduplication key', channel.dedup_key || 'Dispatch ID', Boolean(channel.dedup_key)],
+        ] as const)
+      : []),
+  ];
+  return (
+    <div className="p-[18px] text-[13px]">
+      <div className="flex flex-wrap items-center gap-2.5">
+        <ProviderIcon kind={channel.kind} />
+        <div className="min-w-[110px] flex-1">
+          <h2 className="m-0 text-[15px] font-semibold tracking-[-0.025em] [overflow-wrap:anywhere]">{name}</h2>
+          <p className="m-0 text-[12px] text-[var(--muted)]">{label}</p>
+        </div>
+        <Button type="button" disabled={!isActive} onClick={() => onTest(savedTarget(view))}>
+          <Play size={14} aria-hidden="true" />
+          Test
+        </Button>
+        <Button type="button" onClick={onEdit}>
+          Edit
+        </Button>
+      </div>
+      {!isActive && <Notice className="mt-4" title="Disabled" detail="Bindings that use this destination send nothing, and it cannot be tested." />}
+      <h3 className="m-0 mt-[19px] mb-2 text-[13px] font-semibold">Delivery settings</h3>
+      <dl className="m-0">
+        {facts.map(([term, value, isCode]) => (
+          <div key={term} className="flex items-baseline justify-between gap-4 border-b border-[var(--border)] py-1.5 text-[12px]">
+            <dt className="shrink-0 text-[var(--muted)]">{term}</dt>
+            <dd className={cn('m-0 min-w-0 text-right [overflow-wrap:anywhere]', isCode && 'font-mono')}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <h3 className="m-0 mt-[19px] mb-2 text-[13px] font-semibold">{message}</h3>
+      <Template text={messageOf(channel)} />
+      <div className="mt-[19px] grid gap-3 border-t border-[var(--border)] pt-[15px]">
+        {toggle.error && <Refused problem={shownProblem(toggle.error)} />}
+        <div className="flex items-center justify-between gap-2">
+          <Button type="button" disabled={toggle.isPending} onClick={() => toggle.mutate()}>
+            {isActive ? 'Disable' : 'Enable'}
+          </Button>
+          <Button type="button" variant="ghost" className="text-[var(--danger-text)]" onClick={() => setIsRemoving(true)}>
+            Delete
+          </Button>
+        </div>
+        <p className="m-0 text-[12px] text-[var(--muted)]">Remove the binding reference before deleting.</p>
+      </div>
+      <Modal
+        open={isRemoving}
+        onOpenChange={(open) => {
+          if (open || remove.isPending) return;
+          setIsRemoving(false);
+          remove.reset();
+        }}
+        title={`Delete ${name}?`}
+      >
+        <div className="grid gap-4 text-[14px]">
+          {remove.error && <Refused problem={shownProblem(remove.error)} />}
+          <p className="m-0">Its settings are removed. The connection and its credential stay.</p>
+          <div className="flex justify-end">
+            <Button type="button" variant="danger" disabled={remove.isPending} onClick={() => remove.mutate()}>
+              {remove.isPending ? 'Deleting…' : 'Delete destination'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+export default function NotificationsPage() {
+  const { tenant, principal_id: viewer } = useTenantSession();
+  const navigate = useNavigate();
+  const search = useSearch({ strict: false }) as Search;
+  const [editor, setEditor] = useState<{ readonly stored?: DestinationView } | null>(null);
+  const [target, setTarget] = useState<Target | null>(null);
+  const [said, setSaid] = useState<string | null>(null);
+  const base = `/t/${encodeURIComponent(tenant)}/settings/integrations/notifications`;
+
+  const list = useQuery(destinationsQueryOptions(tenant, viewer, search.after ?? null));
+  const page = currentData(list);
+  const listed = page?.destinations.find((view) => view.destination_id === search.destination);
+  // A link may name a destination beyond the listed page; only then is that one read.
+  const isBeyond = Boolean(search.destination) && list.isSuccess && !listed;
+  const lookup = useQuery({ ...destinationQueryOptions(tenant, viewer, search.destination ?? ''), enabled: isBeyond });
+  const selected = listed ?? (isBeyond ? currentData(lookup) : undefined);
+
+  const select = (destination?: string) => {
+    setEditor(null);
+    setSaid(null);
+    void navigate({ to: base, search: { ...search, destination } as never, replace: true, resetScroll: false });
+  };
+
+  const detail = editor ? (
+    <DestinationEditor
+      key={editor.stored?.destination_id ?? ''}
+      stored={editor.stored}
+      onTest={setTarget}
+      onClose={() => setEditor(null)}
+      onSaved={(view) => {
+        select(view.destination_id);
+        setSaid(`${view.name} saved.`);
+      }}
+    />
+  ) : selected ? (
+    <DestinationDetail
+      key={selected.destination_id}
+      view={selected}
+      onTest={setTarget}
+      onEdit={() => {
+        setSaid(null);
+        setEditor({ stored: selected });
+      }}
+      onSaid={setSaid}
+      onRemoved={() => {
+        select();
+        setSaid(`${selected.name} deleted.`);
+      }}
+    />
+  ) : (
+    isBeyond &&
+    lookup.error && (
+      <div className="p-[18px]">
+        <ReadFailed read={lookup} title="This destination could not be read" />
+      </div>
+    )
+  );
+
+  return (
+    <div className="@container px-[22px] py-5">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="m-0 text-[18px] font-semibold tracking-[-0.025em]">Notifications</h1>
+        {page && (
+          <Button
+            type="button"
+            variant="primary"
+            onClick={() => {
+              select();
+              setEditor({});
+            }}
+          >
+            <Plus size={14} aria-hidden="true" />
+            New destination
+          </Button>
+        )}
+      </header>
+      <p className="m-0 mt-3 mb-4 text-[13px] text-[var(--muted)]">
+        Bindings send notifications to these workspace destinations. Select a destination to review its settings.
+      </p>
+      {said && <Notice tone="ok" title={said} className="mb-4" />}
+      {list.error ? (
+        <ReadFailed read={list} title="Destinations unavailable" />
+      ) : (
+        <div className={cn('grid items-start gap-[18px]', detail && '@min-[831px]:grid-cols-[minmax(0,1fr)_345px]')}>
+          <div className={cn(CARD, 'min-w-0 overflow-hidden')}>
+            <table aria-label="Destinations" className="w-full table-fixed border-collapse text-[13px]">
+              <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-left text-[12px] text-[var(--muted)]">
+                <tr className="h-9">
+                  <th scope="col" className="px-3.5 font-normal">
+                    Destination
+                  </th>
+                  <th scope="col" className={cn('px-3.5 font-normal @max-[600px]:hidden', detail && '@max-[1000px]:hidden')}>
+                    Connection
+                  </th>
+                  <th scope="col" className="w-[120px] px-3.5 font-normal">
+                    Status
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {page?.destinations.map((view) => (
+                  <tr
+                    key={view.destination_id}
+                    aria-selected={view === selected}
+                    onClick={() => select(view.destination_id)}
+                    className={cn(
+                      'h-[63px] cursor-pointer border-b border-[var(--border)] last:border-0 hover:bg-[var(--surface-hover)]',
+                      view === selected && 'bg-[var(--selected)] shadow-[inset_3px_0_0_var(--declare)]',
+                    )}
+                  >
+                    <td className="px-3.5">
+                      <button type="button" className={cn(LINK, 'flex w-full items-center gap-2.5 text-left text-[var(--text)]')}>
+                        <ProviderIcon kind={view.channel.kind} />
+                        <span className="min-w-0">
+                          <span className="block font-semibold [overflow-wrap:anywhere]">{view.name}</span>
+                          <span className="block text-[12px] font-normal text-[var(--muted)]">{PROVIDERS[view.channel.kind].label}</span>
+                        </span>
+                      </button>
+                    </td>
+                    <td className={cn('px-3.5 text-[var(--muted)] [overflow-wrap:anywhere] @max-[600px]:hidden', detail && '@max-[1000px]:hidden')}>
+                      {view.channel.connection}
+                    </td>
+                    <td className="px-3.5">
+                      <span className="flex items-center justify-between gap-2">
+                        <StatusBadge tone={view.status === 'active' ? 'ok' : 'neutral'}>{view.status === 'active' ? 'Active' : 'Disabled'}</StatusBadge>
+                        <ChevronRight size={14} aria-hidden="true" className="shrink-0" />
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!page && <p className="m-0 p-4 text-[13px] text-[var(--muted)]">Reading…</p>}
+            {page?.destinations.length === 0 && (
+              <EmptyState icon={<Bell size={18} />} title="No destinations" description="Create one so that bindings can notify Slack or PagerDuty." />
+            )}
+            {(search.after || page?.next) && (
+              <div className="flex gap-4 border-t border-[var(--border)] px-3.5 py-3 text-[13px]">
+                {search.after && (
+                  <Link to={base} search={{ destination: search.destination } as never} resetScroll={false} className={LINK}>
+                    First page
+                  </Link>
+                )}
+                {page?.next && (
+                  <Link to={base} search={{ ...search, after: page.next } as never} resetScroll={false} className={LINK}>
+                    More destinations
+                  </Link>
+                )}
+              </div>
+            )}
+          </div>
+          {detail && (
+            <aside aria-label={editor ? 'Destination editor' : 'Destination details'} className={cn(CARD, 'min-w-0 @max-[830px]:row-start-1')}>
+              {detail}
+            </aside>
+          )}
+        </div>
+      )}
+      {target && <TestDialog target={target} onClose={() => setTarget(null)} />}
+    </div>
+  );
+}

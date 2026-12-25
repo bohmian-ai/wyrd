@@ -45,6 +45,8 @@ The ten-minute objective guides optimization, consistent with [DORA's guidance o
 
 ## Temporary CI recovery policy
 
+**Closed on December 25, 2026.** The [recovery evidence](roadmap.md#landed-evidence) records the runs and the maintainer waiver for one nightly job. The [green CI merge rule](../../spec-driven-development.md#delivery-sequence) now applies without this exception. The rules below are kept as the record of what applied.
+
 During Stage 1, any PR, including workflow and completion PRs, may proceed to review and merge with red CI only when the change meets its acceptance criteria and every remaining failure is demonstrably present on the base and outside the change’s scope. This temporary exception to the [green CI merge rule](../../spec-driven-development.md#delivery-sequence) needs no per-PR waiver.
 
 For [CI recovery tasks](../../active/ci-recovery/design/notes.md), cite this policy in the recovery spec and identify each task’s required proof before implementation. A failure the task is meant to fix always blocks that task. For example, locked installation failures can be unrelated to a completion PR but block the startup repair.
@@ -118,7 +120,7 @@ After all slices land, [verify the integrated change](../../spec-driven-developm
 | Weekly and manual dispatch | [Performance qualification](../../../.github/workflows/performance.yml) retains its separate schedule and scope. Report failures independently of ordinary PR latency. |
 | Push to `main` and published release | [Release](../../../.github/workflows/release.yml) builds all deliverables on push and can supersede older push builds. Publish only on the release event with matching [artifact evidence](../../../architecture/operations/deployment-and-release.md#release-evidence). Correct the conflicting [affected-only description](../../../TESTING.md#L216) during recovery. |
 | Matching pushes to `main` and manual dispatch | [Docs deployment](../../../.github/workflows/publish-docs.yml) retains its path filters and publication permissions. Check the inputs against the selector's docs ownership. |
-| Temporary diagnosis | Retire [`ci-debug`](../../../.github/workflows/ci-debug.yml) and [`ci:diagnose-build`](../../../mise.toml#L1570) together once normal CI verifies the affected builds and no other caller needs the recorder. |
+| Temporary diagnosis | Retired. [PR #276](https://github.com/bohmian-ai/wyrd/pull/276) removed `ci-debug.yml`, `ci:diagnose-build` and the recorder after normal CI verified the same builds. Seven workflows remain. |
 
 Count post-merge runner demand when diagnosing PR queue time. The affected image selection in PR CI does not narrow the separate all-deliverables release build. Changing that policy would need its own release decision. If a landed check fails, pause work that depends on the failed behavior and route the failure to its owner. A documented downstream failure during recovery leaves independently verified repairs usable. The maintainer decides whether to revert or repair. A later green unrelated run cannot close that failure.
 

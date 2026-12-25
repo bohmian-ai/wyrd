@@ -114,3 +114,14 @@ This review covered planning only. No CI execution or implementation was assesse
 - **CI / human approval:** Pending PR publication, selected PR CI verification, and merge (separate from local PASS)
 - **Verified scope:** Removed `.github/workflows/ci-debug.yml`, `scripts/ci/diagnose-build.sh`, and `[tasks."ci:diagnose-build"]` in `mise.toml` together; recorded replacement proof in `changes/active/ci-recovery/tasks/TASK-008-retire-build-diagnostics.md` matching all 68 workspace packages and 106 non-`bench` test binaries to green PR #260 run `51716181998` (19/19 passed; tree `d07d3f16b` identical to `main` `f671ec7e72`). Confirmed zero remaining live callers, intact historical records, `mise run check:ci-selection`, `mise run lint:workspace:governance`, and unchanged seven-job full-gate selection.
 - **Residual note:** Remote branch `origin/ci-debug` still holds its historical copy of the workflow; deleting it requires separate maintainer approval.
+
+## TASK-009 — Recommission nightly and demonstrate recovery on main
+
+- **Candidate:** Working tree on `feat/ci-recovery-task-009` (base `origin/main` `420ed78068`)
+- **Reviewer:** Independent read-only review (`gpt-6.3-astra`, medium)
+- **Local verdict:** **PASS** (Round 2: F1–F2 closed; no open findings)
+- **CI / human approval:** Maintainer authorized re-enabling `.github/workflows/nightly.yml` (verified `active`), authorized triggering `workflow_dispatch` run `51793275345` on `main` (`b78fdb0316`), and explicitly waived waiting for `nightly gate:rust:families` (accepting PR #276's identical passing `ci (gate:rust:families)` job `160079595317` on the identical tree alongside nightly's 8/9 passing shards including `isolated Postgres checks`, with the 6 single-occurrence `main` family flakes recorded openly for owner follow-up and Stage 4 `REQ-18`).
+- **Verified scope:** `changes/active/ci-recovery/tasks/TASK-009-nightly-and-recovery-exit.md`, `changes/initiatives/test-gate-runtime/roadmap.md#1-recovery`, and `changes/initiatives/test-gate-runtime/design.md` (closing the temporary CI recovery exception while keeping `changes/active/ci-recovery/results/expected-cases.json` untouched as the immutable `2ac4f085e` baseline). Reconciled all 12,731 expected + 27 additional = 12,758 PR cases (`51780746690`, 19/19 passed, 102m03s, 720.9 runner-minutes), all 45 uncollected baseline deltas, all 57 ordinary + 31 ignored Oracle cases, all 7 formerly unverified entries, 1 external-examples skip, and nightly run `51793275345` (8/9 passed + explicit waiver).
+- **Closed findings:**
+  - **F1 (closed):** Qualified `TASK-009:215` to distinguish 2,741 shared non-family Linux gate cases from 1,999 PR-only macOS/py3.14/UI/image cases.
+  - **F2 (closed):** Recorded both `ci complete` aggregator failures (`160123642348` and `160167467321`) as direct consequences of the family failures on `main` push runs `51779539471` and `51793213857`.

@@ -38,7 +38,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 - Removal starts only from `pending`, after the deadline. Under the row's lock it checks again for a hold, a paid period still running, and an unsettled checkout or cycle, and stores which of them stopped it.
 - Removal runs in passes: Bifrost catalog, Postgres rows, objects. A pass can be repeated after a crash. The first pass that removes nothing marks the workspace `removed`. The date its last backup copy expires is a separate field, absent while the operator has not said how long backups are kept.
 - Every decision is also written as a new object outside the database, with every hold and its release. A request, an undo and a hold change are confirmed only once that write succeeded, and irreversible work starts only then.
-- If the write fails the change has still taken effect, but the caller gets a 503 with reason `not_recorded`, and so does every read of the deletion until the background pass has written it, about 15 seconds after the journal is back. An entry that already exists for the same revision must hold the same decision.
+- If the write fails the change has still taken effect, but the caller gets a 503 with reason `not_recorded`, and so does every read of the deletion until the background pass has written it, about 15 seconds after the journal is back. An entry that already exists for the same revision must hold the same decision, holds and deadline included; only who was told may differ.
 - At start the server puts back any decision its database lacks, before any role runs. If it cannot read them it does not start.
 - That place is `WYRD_DELETION_JOURNAL_URL` and has no default. Without it the server refuses to schedule a deletion with a 409 naming the setting. If it names the deployment's own bucket or directory, also through a link or a parent directory, or a path that cannot be resolved, the server does not start.
 - Workspace administrators with a contact address are emailed. A deployment without a mail relay says so before the request and on the recovery page, and sends the email if a relay is configured while the deletion is pending.
@@ -71,14 +71,13 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 ### Budgets
 
 - A workspace's own read is at most three statements (the third asks whether there is a mail relay) and the operator's five, the same at 1 and 50 holds. The test also fails if it captures none (`deletion_reads_cost_fixed_statements`).
-- Among 5,050 deletions and 20,200 holds, the deletion read, the active-holds read and the background claim each use their index, with no sequential scan or sort (`deletion_reads_and_the_claim_seek_their_indexes`). The holds index `workspace_holds_active` was added to this change's own migration.
+- Among 5,050 deletions and 20,200 holds, the deletion read and the active-holds read use their primary keys and the background claim its partial index, with no sequential scan or sort (`deletion_reads_and_the_claim_seek_their_indexes`).
 - No hot-path wait is added. Whether a workspace is being deleted travels in the policy cache that is already read there. That column first made the cache refresh scan every tenant; `cache_and_policy_reads_use_their_indexes` caught it, and it is now a lookup by key.
 
 ### Limits of this proof
 
 - The journeys end the 30 days and make passes due with SQL. The rest runs through the real server.
 - The journeys' billed workspace is the pending one. The unaffected workspace has metering but no paid plan.
-- The recovery page says other administrators were not emailed whenever there is no relay now, even if an email went out before the relay was removed.
 - The server can tell that the journal is a separate store, not that the operator never rolls it back. The deployment guide says so.
 - Usage, storage and audit tables, and the billing records, stay until their own retention.
 - A hold on a workspace with no pending deletion is kept outside the database only once a deletion is requested.
@@ -135,3 +134,5 @@ After the review fixes:
 | `wyrd-testing` journeys `platform_admin_e2e::tenant_policy`, run alone | pass, 29 of 29 |
 | `flock /tmp/wyrd-identity-providers.lock` with `WYRD_UI_FILTER='^(deleting\|ended):' mise run test:identity:ui` | pass, 2 cases, 64 captures refreshed |
 | `mise run codegen:check`, `check:deps`, `docs:check`, `fmt:check`, `scripts/check_tenant_isolation.py` | pass |
+| After comparing whole journal entries, rewording the recovery page and dropping an unneeded holds index: `wyrd-sql` deletion tests, `tenant_policy::deletion` journeys, `ui:check` | pass, 6 of 6, 7 of 7 and 181 of 181 |
+| On that same final tree: the clippy, browser and contract commands above | pass |

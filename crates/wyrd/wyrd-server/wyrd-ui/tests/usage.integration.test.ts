@@ -609,7 +609,7 @@ test("deleting: an administrator verifies, schedules and undoes a workspace's de
   await pressWithKeyboard(page, schedule, 'Enter');
   await page.getByRole('heading', { name: `${workspace} is scheduled for deletion` }).waitFor();
   await page.getByText('30 days remaining').waitFor();
-  await page.getByText('Other admins were not emailed').waitFor();
+  await page.getByText('This deployment can’t send email').waitFor();
   expect(await page.getByRole('navigation').count(), 'no page of the workspace is offered').toBe(0);
   await nothingIsClipped(page);
   await capture(page, 'deletion-pending');

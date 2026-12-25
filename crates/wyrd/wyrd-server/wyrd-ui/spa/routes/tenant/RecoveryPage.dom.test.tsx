@@ -71,10 +71,10 @@ test('the last hour is still one day, and billing is named only where plans are 
   expect(host.textContent).not.toContain('Subscription');
 });
 
-test('admins are said to be unreached only where nothing can email them', async () => {
-  expect((await shown(PENDING)).textContent).not.toContain('emailed');
+test('the admin is asked to tell the others only where nothing can email them', async () => {
+  expect((await shown(PENDING)).textContent).not.toContain('can’t send email');
   await unmount();
-  expect((await shown(PENDING, false, false)).textContent).toContain('Other admins were not emailed');
+  expect((await shown(PENDING, false, false)).textContent).toContain('This deployment can’t send email');
 });
 
 test.each<[string, Partial<WorkspaceDeletion>, string]>([

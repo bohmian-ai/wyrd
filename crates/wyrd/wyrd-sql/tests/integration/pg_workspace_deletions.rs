@@ -446,6 +446,18 @@ mod pg_tests {
         )));
         let released = kept().await;
         assert!(released.holds[0].released_by.is_some());
+        let mut told = pending.clone();
+        told.deletion.notified_at = Some(told.deletion.requested_at);
+        assert!(told.same_as(&pending), "telling somebody decides nothing");
+        let mut unheld = pending.clone();
+        unheld.holds.clear();
+        assert!(
+            !unheld.same_as(&pending),
+            "a missing hold is another decision"
+        );
+        let mut later = pending.clone();
+        later.deletion.recover_until = Some(later.deletion.requested_at);
+        assert!(!later.same_as(&pending), "so is another deadline");
         assert!(decide!(older, |c| deletions::reapply(&mut c, &released)));
         let known = decide!(older, |c| deletions::decision(&mut c, tenant));
         assert_eq!(known.expect("a decision").holds, released.holds);

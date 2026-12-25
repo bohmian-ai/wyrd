@@ -292,16 +292,7 @@ impl WorkspaceDeletions {
                 .map_err(|error| failed(&error))?;
             let kept: DeletionDecision =
                 serde_json::from_slice(&bytes).map_err(|error| failed(&error))?;
-            let same = |row: &WorkspaceDeletionRow| {
-                (
-                    row.state,
-                    row.requested_at,
-                    row.restored_at,
-                    row.removing_at,
-                    row.removed_at,
-                )
-            };
-            if same(&kept.deletion) != same(&decision.deletion) {
+            if !kept.same_as(&decision) {
                 return Err(failed(&"it holds another decision at this revision"));
             }
         }

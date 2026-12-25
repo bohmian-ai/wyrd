@@ -119,6 +119,22 @@ pub struct DeletionDecision {
     pub holds: Vec<WorkspaceHoldRow>,
 }
 
+impl DeletionDecision {
+    /// Whether `other` records the same decision. Only what the background
+    /// pass changes without a new revision may differ: who was told, what
+    /// blocks removal, and what is known to be in the journal.
+    pub fn same_as(&self, other: &Self) -> bool {
+        let deletion = WorkspaceDeletionRow {
+            journaled_revision: self.deletion.journaled_revision,
+            notified: self.deletion.notified.clone(),
+            notified_at: self.deletion.notified_at,
+            blocked_by: self.deletion.blocked_by.clone(),
+            ..other.deletion.clone()
+        };
+        self.deletion == deletion && self.holds == other.holds
+    }
+}
+
 /// What became of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestOutcome {
@@ -441,17 +457,19 @@ pub async fn holds(
     operator: &OperatorPool,
     tenant: DataTenantId,
 ) -> Result<Vec<WorkspaceHoldRow>, Error> {
-    sqlx::query_as(HOLDS_SQL)
+    let mut holds: Vec<WorkspaceHoldRow> = sqlx::query_as(HOLDS_SQL)
         .bind(tenant.as_uuid())
         .fetch_all(operator.pool())
-        .await
+        .await?;
+    holds.sort_by_key(|hold| (hold.placed_at, hold.hold_id));
+    Ok(holds)
 }
 
-/// A workspace's holds in force, oldest first.
+/// A workspace's holds in force, in no order.
 const HOLDS_SQL: &str = "
 SELECT hold_id, reason, placed_by, placed_at, released_by, released_at
   FROM platform.workspace_holds
- WHERE data_tenant_id = $1 AND released_at IS NULL ORDER BY placed_at, hold_id";
+ WHERE data_tenant_id = $1 AND released_at IS NULL";
 
 /// Reads `tenant`'s latest decision as it is kept outside the database, with
 /// every hold it ever had, in the caller's operator transaction. The row's
@@ -944,7 +962,7 @@ mod pg_tests {
 
     /// The claim every replica repeats walks the open deletions in due order,
     /// with 5,000 finished ones beside 50 open. A workspace's deletion and its
-    /// holds in force come off their indexes, holds already in order.
+    /// holds in force come off their primary keys.
     ///
     /// # Panics
     /// Panics when the fixture, seeding or `EXPLAIN` fails, or the plan scans
@@ -986,7 +1004,7 @@ mod pg_tests {
         for (sql, index) in [
             (DUE_SQL.to_owned(), "workspace_deletions_open"),
             (deletion_sql(), "workspace_deletions_pkey"),
-            (HOLDS_SQL.to_owned(), "workspace_holds_active"),
+            (HOLDS_SQL.to_owned(), "workspace_holds_pkey"),
         ] {
             let explain = sqlx::query_scalar::<_, Value>(AssertSqlSafe(format!(
                 "EXPLAIN (FORMAT JSON) {sql}"

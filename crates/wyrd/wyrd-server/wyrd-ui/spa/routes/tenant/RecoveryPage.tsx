@@ -123,8 +123,8 @@ export function RecoveryPage({ session, controller }: { readonly session: Browse
           </Point>
         )}
         {!query.data.emails_administrators && (
-          <Point icon={Mail} title="Other admins were not emailed">
-            This deployment can’t send email. Admins see this page when they open {name}.
+          <Point icon={Mail} title="This deployment can’t send email">
+            Tell the other workspace admins yourself. They see this page when they open {name}.
           </Point>
         )}
       </ul>

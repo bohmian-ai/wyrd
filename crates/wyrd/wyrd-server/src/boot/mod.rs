@@ -50,7 +50,9 @@ use wyrd_server_foundation::{EngineWorker, ProductionValidationError, ServerSett
 use wyrd_server_gateway::Gateway;
 use wyrd_server_github::review_cache::{CodeReviewMetadata, CodeReviewObjects};
 use wyrd_server_mcp::Mcp;
+use wyrd_server_registry::storage::coverage::StorageProducer;
 use wyrd_server_verification::hosted::blocks::HostedBlocks;
+use wyrd_server_verification::operators::{OperatorDelivery, ProviderEndpoints};
 use wyrd_server_verification::{Verification, VerificationRuntime};
 /// External process dependencies prepared before the one Bifrost composition
 /// call: production builds them from the environment, and the test harness
@@ -706,11 +708,15 @@ impl AppState {
             } else {
                 None
             };
+            let endpoints = ProviderEndpoints::default();
+            #[cfg(any(test, feature = "test-support"))]
+            let endpoints = test_hooks.provider_endpoints.clone().unwrap_or(endpoints);
             let verification = Arc::new(Verification::new(
                 dependencies.postgres.wyrd().clone(),
                 Arc::clone(bifrost.scribe_outbox()),
                 blocks,
                 config.verification.runtime.execution_timeout,
+                OperatorDelivery::new(config.deployment_profile.screened_http(), endpoints),
             ));
             let github = config
                 .github
@@ -723,9 +729,18 @@ impl AppState {
                         CodeReviewMetadata::new(Arc::clone(&dependencies.postgres)),
                     ))
                 });
-            Ok::<_, ServerBootError>((gateway, verification, github))
+            let subscriptions = config
+                .billing
+                .resolve(config.deployment_profile.is_production())?
+                .map(|settings| {
+                    Arc::new(wyrd_server_platform::Subscriptions::new(
+                        settings,
+                        config.deployment_profile.screened_http(),
+                    ))
+                });
+            Ok::<_, ServerBootError>((gateway, verification, github, subscriptions))
         };
-        let (gateway, verification, github) = match owners.await {
+        let (gateway, verification, github, subscriptions) = match owners.await {
             Ok(owners) => owners,
             Err(error) => {
                 rollback_roles(&bifrost).await;
@@ -767,6 +782,10 @@ impl AppState {
                 config.deployment_profile.screened_http(),
                 config.mcp.network.private_origins.clone(),
             )),
+            storage_producer: Arc::new(StorageProducer::new(
+                Arc::clone(&dependencies.storage),
+                Arc::clone(&dependencies.postgres),
+            )),
             postgres: dependencies.postgres,
             storage: dependencies.storage,
             bifrost,
@@ -778,17 +797,32 @@ impl AppState {
             verification,
             mcp: Arc::new(Mcp::default()),
             platform_telemetry: Arc::new(platform_telemetry),
+            subscriptions,
             github,
             health: Health::default(),
             shutdown_token: shutdown,
             #[cfg(any(test, feature = "test-support"))]
             test_hooks,
         });
+        // Registered before the first startup step that can write an object.
+        if let Err(error) = state.storage_producer.register().await {
+            rollback_roles(&state.bifrost).await;
+            return Err(error.into());
+        }
         if let Err(error) = state.validate_startup(config, kms).await {
+            // A startup that wrote an object whose fact is not yet durable
+            // keeps the registration, which then expires as a gap.
+            if let Err(error) = state.storage_producer.close().await {
+                tracing::warn!(%error, "storage producer could not be closed");
+            }
             rollback_roles(&state.bifrost).await;
             return Err(error);
         }
         let mut workers = state.engine_workers(config);
+        workers.push((
+            "storage_coverage",
+            Box::pin(Arc::clone(&state.storage_producer).run(state.shutdown_token.clone())),
+        ));
         let workloads = state.resources.workloads().clone();
         let stop = state.shutdown_token.clone();
         workers.push((
@@ -855,6 +889,15 @@ impl AppState {
                 shutdown.clone(),
             )),
         ));
+        if self.subscriptions.is_some() {
+            workers.push((
+                "subscription_reconcile",
+                Box::pin(wyrd_server_platform::subscription_reconcile_worker(
+                    self.platform_state().clone(),
+                    shutdown.clone(),
+                )),
+            ));
+        }
         workers.extend(self.auth.directory_worker(postgres, shutdown.clone()));
         workers.push(self.gateway.refresh_worker(postgres, shutdown.clone()));
         workers.extend(

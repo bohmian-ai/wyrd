@@ -233,7 +233,9 @@ test("ready spc baseline charts a scheduled window", async ({ server, hooks, car
 
 test("path only reaction without connection is refused", async ({ server: _ }) => {
   const cards = await Cards.connect();
-  await expect(cards.declareFromPath(fixture("invalid/reaction-path-without-connection/service.yaml"))).rejects.toMatchObject({
+  await expect(
+    cards.declareFromPath(fixture("invalid/reaction-path-without-connection/service.yaml")),
+  ).rejects.toMatchObject({
     code: "WYRD_SPEC_400_INVALID_OPERATOR",
   });
 });

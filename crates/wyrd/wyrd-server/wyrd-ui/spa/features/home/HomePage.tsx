@@ -23,6 +23,7 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react';
+import { CardLink } from '@spa/components/CardLink';
 import { OutcomeCard, Sparkline, fmtClock, type TimePlot } from '@spa/components/Charts';
 import { ShareDialog } from '@spa/components/ShareDialog';
 import {
@@ -1087,7 +1088,7 @@ function RegisteredCards({ timeZone }: { readonly timeZone: TimeZoneMode }) {
             <li key={entry.kind} className="min-w-0">
               <Link
                 to={registry as never}
-                search={{ kind: entry.kind.toLowerCase() } as never}
+                search={{ kind: entry.kind, prerelease: 1 } as never}
                 className={cn(
                   'flex h-[27px] items-center justify-between gap-2 rounded px-2 text-[12.5px] text-[var(--text)] no-underline hover:bg-[var(--surface-hover)] hover:text-[var(--declare)]',
                   FOCUS,
@@ -1110,7 +1111,12 @@ function RegisteredCards({ timeZone }: { readonly timeZone: TimeZoneMode }) {
                   title={`${card.kind}/${card.name}@${card.version} · ${fmtTimestamp(card.created_at, timeZone)}`}
                   className="flex h-[27px] items-center justify-between gap-3 text-[12.5px]"
                 >
-                  <span className="min-w-0 truncate">{card.name}</span>
+                  <CardLink
+                    card={{ ...card, uid: card.card_uid }}
+                    className="font-normal text-[var(--text)] hover:text-[var(--declare)]"
+                  >
+                    {card.name}
+                  </CardLink>
                   <span className="shrink-0 text-[12px] text-[var(--muted)]">
                     {card.kind} · {card.version}
                   </span>

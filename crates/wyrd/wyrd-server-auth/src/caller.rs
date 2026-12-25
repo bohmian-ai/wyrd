@@ -1,11 +1,15 @@
 //! Transport-independent authenticated tenant caller context.
 
+use bifrost_oracle::oracle::AuthorizedQueryContext;
 use wyrd_runtime::{
-    AcceptedAuthority, DelegationStep, Principal, PrincipalId, delegated_attribution,
+    AcceptedAuthority, DelegationStep, Permission, Principal, PrincipalId, delegated_attribution,
 };
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
+use wyrd_spec::vala::api::AuthMethod;
+use wyrd_spec::vala::error::BifrostError;
 
 use crate::principal::AuthenticatedPrincipal;
 
@@ -84,6 +88,47 @@ impl Caller {
     pub fn executed_by_system(mut self, system: PrincipalId) -> Self {
         self.executed_by = Some(system);
         self
+    }
+
+    /// This caller as Oracle's exact query context.
+    ///
+    /// The verified delegation chain and any SYSTEM executor travel with the
+    /// effective principal so both local and forwarded execution build the
+    /// same attributed read decision. The active continued span's `trace_id`
+    /// travels too, or `fallback_trace_id` from an explicit inbound
+    /// `traceparent` when no span continued one.
+    ///
+    /// The system owner is never a token caller's tenant: its diagnostic
+    /// spans are read only through the platform telemetry routes, so a caller
+    /// naming it is refused here.
+    ///
+    /// # Errors
+    /// Returns the tenant invariant error if the principal and caller tenant
+    /// disagree or name the system owner.
+    pub fn query_context(
+        &self,
+        fallback_trace_id: Option<String>,
+    ) -> Result<AuthorizedQueryContext, WyrdError> {
+        if self.data_tenant_id == DataTenantId::SYSTEM_OWNER {
+            return Err(BifrostError::QueryTenantInvariant.into());
+        }
+        let trace_id = wyrd_telemetry::continued_context()
+            .map(|context| context.trace_id)
+            .or(fallback_trace_id);
+        AuthorizedQueryContext::try_new(
+            self.principal.clone(),
+            self.data_tenant_id,
+            self.request_id.clone(),
+            trace_id,
+            AuthMethod::Jwt,
+            Permission::bifrost_query_read(),
+        )
+        .map(|context| {
+            context
+                .with_delegation_chain(self.delegation_chain.clone())
+                .executed_by(self.executed_by)
+        })
+        .map_err(Into::into)
     }
 
     /// Who this caller's work is for and who performs it.

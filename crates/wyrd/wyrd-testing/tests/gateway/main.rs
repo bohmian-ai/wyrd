@@ -4,4 +4,5 @@ mod native;
 mod operations;
 mod peer;
 mod resilience;
+mod usage;
 mod vault;

@@ -34,6 +34,11 @@ pub(super) fn message(
     Ok(serde_json::json!({ "channel": channel_id, "text": text }))
 }
 
+/// The `chat.postMessage` body posting the fixed test message to `channel_id`.
+pub(super) fn test_message(channel_id: &str) -> Value {
+    serde_json::json!({ "channel": channel_id, "text": super::test_send::TEST_MESSAGE })
+}
+
 /// Classify a 2xx Slack reply body: delivered when its JSON `ok` is true,
 /// otherwise a retry for a Slack-declared transient error and a terminal
 /// rejection for any other (or missing) error code.

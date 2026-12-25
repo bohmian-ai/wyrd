@@ -256,6 +256,110 @@ mod pg_tests {
         assert_eq!(policy(&fixture, other).await, other_row);
     }
 
+    /// A plan change replaces only the plan defaults: the operator override,
+    /// the tenant rules and the measured counters stay. A plan budget alone
+    /// makes the tenant budgeted, an operator member limit replaces the
+    /// plan's in either direction, and a tenant session cannot change the
+    /// plan source.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, a write or read fails, a plan
+    /// write drops another source, the wrong member limit is effective, or a
+    /// tenant session changes the plan source.
+    #[tokio::test]
+    async fn a_plan_change_preserves_overrides_and_tenant_rules() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = seed(&fixture, "policy-plan").await;
+        let created = policy(&fixture, tenant).await;
+        let plan = async |expected: Uuid, rules: &TenantResourcePolicyV1| {
+            let mut conn = fixture
+                .operator_pool()
+                .begin_platform_audited()
+                .await
+                .expect("operator conn");
+            let row = tenant_policies::write_resources(
+                &mut conn,
+                tenant,
+                expected,
+                ResourceWrite::Plan(rules),
+            )
+            .await
+            .expect("plan write runs")
+            .expect("current revision writes");
+            conn.commit().await.expect("commit");
+            row
+        };
+        let limit = async || {
+            let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT member_limit::bigint FROM wyrd.tenant_policies",
+            )
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("limit reads")
+        };
+
+        let free = TenantResourcePolicyV1 {
+            member_limit: NonZeroU32::new(3),
+            ..rejecting_storage()
+        };
+        let planned = plan(created.revision, &free).await;
+        assert!(
+            entry(&fixture, tenant).await.expect("row").has_budget,
+            "a plan budget alone counts"
+        );
+        assert_eq!(limit().await, Some(3));
+
+        let raised = write_operator(&fixture, tenant, planned.revision, &members(8))
+            .await
+            .expect("operator override");
+        assert_eq!(raised.plan_resources.0, free, "plan defaults kept");
+        assert_eq!(limit().await, Some(8), "the override replaces the default");
+
+        let tightened = write(&fixture, tenant, raised.revision, &members(2))
+            .await
+            .expect("tenant limit");
+        assert_eq!(limit().await, Some(2), "a tighter tenant limit applies");
+
+        let changed = plan(tightened.revision, &members(20)).await;
+        assert_eq!(changed.operator_resources.0, members(8), "override kept");
+        assert_eq!(changed.resources.0, members(2), "tenant rules kept");
+
+        let untightened = write(
+            &fixture,
+            tenant,
+            changed.revision,
+            &TenantResourcePolicyV1::default(),
+        )
+        .await
+        .expect("tenant clears");
+        assert_eq!(limit().await, Some(8), "the override outlives the plan");
+        write_operator(
+            &fixture,
+            tenant,
+            untightened.revision,
+            &TenantResourcePolicyV1::default(),
+        )
+        .await
+        .expect("override removed");
+        assert_eq!(limit().await, Some(20), "removal restores the plan default");
+
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+        let refused = sqlx::query(
+            "UPDATE wyrd.tenant_policies SET plan_resources = '{\"member_limit\": 1000}'",
+        )
+        .execute(&mut **conn.transaction())
+        .await
+        .expect_err("a tenant session cannot change plan defaults");
+        assert_eq!(
+            refused
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref(),
+            Some("42501")
+        );
+    }
+
     /// Two writers holding the same expected revision: exactly one wins.
     ///
     /// # Panics
@@ -530,7 +634,6 @@ mod pg_tests {
                 bifrost_bytes: 0,
                 stored_bytes: bytes,
                 measured_at: now,
-                reconciled_through: None,
             };
             tenant_policies::insert_tenant_storage_summary(operator, &summary)
                 .await
@@ -574,7 +677,6 @@ mod pg_tests {
         insert(1).await;
         let kept = stored().await.expect("the budget is measured");
         assert_eq!(kept.standalone_bytes, 900, "an existing summary is kept");
-        assert_eq!(kept.reconciled_through, None, "no history was reconciled");
         let listed = list().await;
         assert!(!listed.contains(&budgeted), "{listed:?}");
     }
@@ -755,7 +857,6 @@ mod pg_tests {
                 bifrost_bytes: 300,
                 stored_bytes: 1_200,
                 measured_at: now,
-                reconciled_through: Some(now),
             },
         )
         .await

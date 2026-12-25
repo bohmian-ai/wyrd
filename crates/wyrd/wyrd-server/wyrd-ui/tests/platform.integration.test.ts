@@ -7,11 +7,15 @@
  * own proof and expiry rules decide, never a mocked reply.
  */
 import { mkdirSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { chromium, type Browser, type BrowserContext, type Page, type Request } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Page, type Request, type Response } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { browserContext, mailCount, newestMail } from './support/browser';
 import { startFakeGoogle, type GoogleAccount } from './support/fake-google';
+import { readSamples } from './support/charts';
+import { holdRequest, holdResponse, requestTo } from './support/holds';
+import { SpaRequestRecorder, computeWaves } from './support/recorder';
 
 type Fixture = {
   origin: string;
@@ -19,11 +23,13 @@ type Fixture = {
   google: string;
   clock: string;
   tenant: string;
+  /** A replica that reads fleet metrics and keeps its own traces, and every value of its customer's work. */
+  observed: { origin: string; customer: string[] };
   mail: { host: string; port: number; api: string };
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_PLATFORM ?? 'null') as Fixture;
-if (!fixture?.origin || !fixture.operator || !fixture.clock || !fixture.google || !fixture.mail?.api) {
+if (!fixture?.origin || !fixture.operator || !fixture.clock || !fixture.google || !fixture.mail?.api || !fixture.observed?.customer.length) {
   throw new Error('WYRD_UI_PLATFORM fixture is missing required fields');
 }
 
@@ -55,6 +61,11 @@ async function age(what: 'proof' | 'session'): Promise<void> {
   expect((await fetch(`${fixture.clock}/age/${what}`, { method: 'POST' })).status).toBe(204);
 }
 
+/** Withdraw or give back every platform administrator's telemetry read. */
+async function telemetryAccess(to: 'on' | 'off'): Promise<void> {
+  expect((await fetch(`${fixture.clock}/telemetry/${to}`, { method: 'POST' })).status).toBe(204);
+}
+
 beforeAll(async () => {
   chrome = await chromium.launch();
   provider = await startFakeGoogle(Number(new URL(fixture.google).port));
@@ -83,15 +94,16 @@ async function visitor(): Promise<{ context: BrowserContext; page: Page; request
 const platformCalls = (requests: readonly Request[]) =>
   requests
     .filter((request) => ['fetch', 'xhr'].includes(request.resourceType()))
-    .map((request) => `${request.method()} ${request.url().slice(fixture.origin.length)}`)
+    .map((request) => `${request.method()} ${request.url().slice(new URL(request.url()).origin.length)}`)
     .filter((call) => call.includes(' /platform/'));
 
-async function signIn(page: Page, admin = JORDAN): Promise<void> {
-  await page.goto(`${CONSOLE}/login`);
+async function signIn(page: Page, admin = JORDAN, origin = fixture.origin): Promise<void> {
+  const home = `${origin}/platform/ui`;
+  await page.goto(`${home}/login`);
   await page.getByLabel('Username').fill(admin.name);
   await page.getByLabel('Password', { exact: true }).fill(admin.password);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-  await page.waitForURL(CONSOLE);
+  await page.waitForURL(home);
   await heading(page, 'Overview');
 }
 
@@ -136,7 +148,7 @@ test('a platform operator signs in to the console and navigates it by route data
     await heading(page, 'Overview');
 
     const sidebar = page.getByRole('navigation', { name: 'Platform' });
-    expect(await sidebar.getByRole('link').allInnerTexts()).toEqual(['Overview', 'Workspaces', 'Admins', 'Sign-in providers', 'Mail']);
+    expect(await sidebar.getByRole('link').allInnerTexts()).toEqual(['Overview', 'Workspaces', 'Admins', 'Sign-in providers', 'Mail', 'Performance']);
     for (const [label, path, read] of [
       ['Workspaces', '/tenants', ['GET /platform/tenants?limit=50']],
       ['Admins', '/admins', ['GET /platform/admins?limit=50&include_deleted=false']],
@@ -688,6 +700,189 @@ test('platform directories page, filter and administer from one bounded read', a
   }
 }, journeyTimeout);
 
+const GIB = 1024 ** 3;
+
+test("a platform operator raises a workspace's limit without resetting its use", async () => {
+  const slug = `quota-${run}`;
+  const name = `Northstar ${run}`;
+  const made = (await headless('POST', '/platform/tenants', { slug, display_name: name })) as {
+    tenant: { id: string };
+    admin: { credential: string };
+  };
+  const policy = `/platform/tenants/${made.tenant.id}/policy`;
+  type Policy = {
+    revision: string;
+    resources: Record<string, unknown>;
+    budgets: { origin: string; resource: string; limiting: boolean; limit_bytes: number }[];
+    usage: { ingress_month: { bytes: number } };
+  };
+  const stored = async () => (await headless('GET', policy)) as Policy;
+  const storedText = async () =>
+    (await fetch(fixture.origin + policy, { headers: { 'x-wyrd-access-token': `Bearer ${fixture.operator}` } })).text();
+  // A limit this page never edits, past what a double holds exactly, so another operator restates it.
+  const EXACT = '9007199254740993';
+  const { rawJSON } = JSON as unknown as { rawJSON: (text: string) => unknown };
+  const exactStorage = { bytes: rawJSON(EXACT), on_exhaustion: 'reject' };
+  const operatorPut = async (change: Record<string, unknown>) => {
+    const { revision, resources } = await stored();
+    await headless('PUT', policy, { expected_revision: revision, resources: { ...resources, object_storage: exactStorage, ...change } });
+  };
+  /** Replace the workspace's own rules, as its administrator. */
+  const workspacePut = async (resources: Record<string, unknown>) => {
+    const exchanged = await fetch(`${fixture.origin}/auth/token`, {
+      method: 'POST',
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        subject_token: made.admin.credential,
+        subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
+      }),
+    });
+    expect(exchanged.status, await exchanged.clone().text()).toBe(200);
+    const { access_token } = (await exchanged.json()) as { access_token: string };
+    const written = await fetch(`${fixture.origin}/v1/tenants/${slug}/tenant/policy/resources`, {
+      method: 'PUT',
+      headers: { 'x-wyrd-access-token': `Bearer ${access_token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ expected_revision: (await stored()).revision, resources }),
+    });
+    expect(written.status, await written.text()).toBe(200);
+  };
+  const monthly = (gib: number) => ({ period: 'calendar_month_utc', bytes: gib * GIB, on_exhaustion: 'reject' });
+  expect((await fetch(`${fixture.clock}/quota/${made.tenant.id}`, { method: 'POST' })).status).toBe(204);
+  await operatorPut({ member_limit: 50, default_retention: { amount: 30, unit: 'days' } });
+
+  const { context, page } = await visitor();
+  const recorder = new SpaRequestRecorder(page, fixture.origin);
+  const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
+  if (shots) mkdirSync(shots, { recursive: true });
+  const ingress = page.getByRole('button', { name: 'Edit monthly ingress limit' });
+  const editor = page.getByRole('region', { name: 'Monthly ingress limit' });
+  const limit = editor.getByLabel('New platform limit (GiB)');
+  const applyButton = editor.getByRole('button', { name: 'Apply override' });
+  /**
+   * Once the page has settled, everything it sent since the last call, whatever
+   * its path or outcome, was `expected`, one after another in `waves`, beside
+   * modules and assets, and nothing left this origin.
+   */
+  const sentOnly = async (step: string, expected: readonly string[], waves = expected.length) => {
+    await recorder.waitForSettled();
+    const sent = recorder.all().filter(({ category }) => category !== 'module' && category !== 'asset');
+    expect(sent.map(({ method, path, status }) => `${method} ${path} ${status}`), step).toEqual(expected);
+    expect(computeWaves(sent).length, `${step}: waves`).toBe(waves);
+    const { firstUsefulRenderMs, settledMs } = recorder.summary();
+    console.info(`resources ${step}: ${sent.length} requests, first render ${firstUsefulRenderMs ?? '-'} ms, settled ${settledMs} ms`);
+    recorder.reset();
+  };
+  const read = `GET ${policy} 200`;
+  /** The view fits every width in both themes with its editor reachable. */
+  const capture = async (study: string) => {
+    for (const theme of ['dark', 'light'] as const) {
+      await page.evaluate((dark) => document.documentElement.classList.toggle('dark', dark), theme === 'dark');
+      for (const [width, height] of [
+        [1440, 900],
+        [1280, 800],
+        [390, 844],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth), `${study} ${theme} ${width}`).toBeLessThanOrEqual(width);
+        if (shots) await page.screenshot({ path: join(shots, `${study}-${theme}-${width}.png`), animations: 'disabled' });
+        await ingress.scrollIntoViewIfNeeded();
+        expect(await ingress.isVisible()).toBe(true);
+      }
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  };
+  try {
+    await signIn(page);
+    await workspacesPage(page);
+    await page.getByLabel('Search workspaces').fill(slug);
+    // The narrowed directory replaces the rows, and with them an open inspector.
+    await page.getByText('1 shown').waitFor();
+    await openRow(page, name);
+    await recorder.waitForSettled();
+    recorder.reset();
+    await page.getByRole('link', { name: 'Resource limits' }).click();
+    await heading(page, name);
+    await ingress.getByText('5 GiB of 5 GiB').waitFor();
+    recorder.markFirstUsefulRender();
+    await ingress.getByText('At limit').waitFor();
+    await ingress.getByText('Plan allowance').waitFor();
+    await ingress.getByText(/^Measured .* UTC$/).waitFor();
+    // Storage nobody measured is unknown, never an unused allowance.
+    const storage = page.getByRole('button', { name: 'Edit standalone storage limit' });
+    await storage.getByText('Unknown').waitFor();
+    await sentOnly('warm entry', [read]);
+    await page.reload();
+    await ingress.getByText('5 GiB of 5 GiB').waitFor();
+    recorder.markFirstUsefulRender();
+    await sentOnly('cold entry', [`GET ${new URL(page.url()).pathname} 200`, 'GET /platform/browser/session 200', read]);
+
+    // The preview is worked out without asking the server, and a limit under the plan cannot be sent.
+    await ingress.click();
+    expect(await limit.inputValue(), 'the editor starts from the current value').toBe('5');
+    expect(await applyButton.isDisabled()).toBe(true);
+    await limit.fill('8');
+    await editor.getByText('3 GiB available after refresh at current usage.').waitFor();
+    await sentOnly('editing', []);
+    await capture('quota-edit');
+
+    // Another operator saves first: nothing is saved here, and the entry needs a second look.
+    await operatorPut({ bifrost_ingress: monthly(6) });
+    await applyButton.click();
+    await editor.getByText('Policy changed · Nothing saved').waitFor();
+    await sentOnly('conflict', [`PUT ${policy} 409`]);
+    expect((await stored()).resources.bifrost_ingress).toEqual(monthly(6));
+    await capture('quota-conflict');
+    await editor.getByRole('button', { name: 'Reload policy' }).click();
+    await editor.getByText('Platform override').locator('..').getByText('6 GiB').waitFor();
+    expect(await limit.inputValue(), 'the entry is kept').toBe('8');
+    await sentOnly('reload after conflict', [read]);
+
+    // Applying again asks for fresh proof when the server wants it, then changes only this limit.
+    const before = await stored();
+    await age('proof');
+    await applyButton.click();
+    const confirm = dialog(page, 'Confirm and apply override');
+    await confirm.getByText('8 GiB total').waitFor();
+    await confirm.getByLabel('Platform password').fill(JORDAN.password);
+    await confirm.getByRole('button', { name: 'Confirm and save' }).click();
+    await page.getByText('Policy saved. Enforcement updates as replicas refresh.').waitFor();
+    await ingress.getByText('5 GiB of 8 GiB').waitFor();
+    await ingress.getByText('Within limit').waitFor();
+    await ingress.getByText('Platform override').waitFor();
+    await sentOnly('confirmed change', [`PUT ${policy} 403`, 'POST /platform/browser/password/reauth 200', `PUT ${policy} 200`, read]);
+    const after = await stored();
+    expect(after.resources).toEqual({ ...before.resources, bifrost_ingress: monthly(8) });
+    expect(await storedText(), 'an unrelated limit keeps every digit').toContain(`"bytes":${EXACT}`);
+    expect(after.usage.ingress_month.bytes, 'use is not reset').toBe(before.usage.ingress_month.bytes);
+    await capture('quota-saved');
+
+    // A tighter workspace budget keeps blocking, and the preview says so before anything is sent.
+    await workspacePut({ bifrost_ingress: monthly(5) });
+    await page.reload();
+    await ingress.getByText('Workspace budget').waitFor();
+    await ingress.getByText('At limit').waitFor();
+    await ingress.click();
+    await limit.fill('10');
+    await editor.getByText('5 GiB · Reject').waitFor();
+    await editor.getByText('The workspace budget still blocks ingress.').waitFor();
+    await capture('quota-blocked');
+    await workspacePut({});
+
+    // Removing the override previews and restores the plan's allowance.
+    await page.reload();
+    await ingress.click();
+    await editor.getByRole('button', { name: 'Remove override' }).click();
+    await editor.getByText('New writes will be blocked after policy refresh. Existing data stays intact.').waitFor();
+    await capture('quota-remove');
+    await editor.getByRole('button', { name: 'Remove override' }).click();
+    await ingress.getByText('5 GiB of 5 GiB').waitFor();
+    await ingress.getByText('Plan allowance').waitFor();
+    expect((await stored()).resources).toEqual({ ...before.resources, bifrost_ingress: null });
+  } finally {
+    await context.close();
+  }
+}, journeyTimeout);
+
 test('a shared provider is offered only after its exact revision is tested and turned on', async () => {
   const { context, page } = await visitor();
   const save = async (id: string) => {
@@ -750,6 +945,423 @@ test('a shared provider is offered only after its exact revision is tested and t
   }
 }, journeyTimeout);
 
+/** The telemetry reads among `requests`. */
+const telemetryCalls = (requests: readonly Request[]) => {
+  const calls = platformCalls(requests);
+  const count = (call: string) => calls.filter((each) => each === call).length;
+  return {
+    status: count('GET /platform/telemetry/status'),
+    metrics: count('POST /platform/telemetry/metrics/query'),
+    traces: count('POST /platform/telemetry/traces/search'),
+    others: calls.length - count('GET /platform/telemetry/status') - count('POST /platform/telemetry/metrics/query') - count('POST /platform/telemetry/traces/search'),
+  };
+};
+
+/** A free loopback port. */
+const freePort = () =>
+  new Promise<number>((resolve) => {
+    const probe = createServer().listen(0, '127.0.0.1', () => {
+      const { port } = probe.address() as AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
+
+/**
+ * Wait until every request of the page now open is answered and none has followed for a moment.
+ * One a replaced page left behind, such as a font, may never be answered.
+ */
+async function settled(requests: readonly Request[]): Promise<void> {
+  for (let seen = -1; seen !== requests.length; ) {
+    seen = requests.length;
+    const opened = requests.findLastIndex((request) => request.isNavigationRequest());
+    await Promise.all(requests.slice(Math.max(opened, 0)).map((request) => request.response()));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+const PERFORMANCE = `${fixture.observed.origin}/platform/ui/performance`;
+/** A visible Performance page rereads its metrics this often. */
+const REFRESH_MS = 15_000;
+
+/** Choose one option of a labelled menu. */
+async function choose(page: Page, menu: string, option: string): Promise<void> {
+  await page.getByRole('button', { name: menu }).click();
+  await page.getByRole('option', { name: option }).click();
+}
+
+const section = (page: Page, name: string) => page.getByRole('navigation', { name: 'Performance sections' }).getByRole('button', { name });
+const samples = (page: Page) => page.getByRole('table', { name: 'Slowest sampled traces' });
+const failures = (page: Page) => page.getByRole('table', { name: 'Unsuccessful runs' });
+
+test('configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view', async () => {
+  const { context, page, requests } = await visitor();
+  try {
+    await signIn(page, JORDAN, fixture.observed.origin);
+    // Every read asks for the same window, so a chart differs only by whose values it holds.
+    await page.clock.setFixedTime(Date.now());
+
+    // Overview lists the fleet and reads no trace.
+    requests.length = 0;
+    await page.getByRole('navigation', { name: 'Platform' }).getByRole('link', { name: 'Performance' }).click();
+    const fleet = page.getByRole('table', { name: 'Replicas' });
+    await fleet.waitFor();
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 1, metrics: 1, traces: 0, others: 0 });
+    expect(await fleet.getByRole('button').allInnerTexts()).toEqual(['replica-a', 'replica-b']);
+    const fleetRows = await fleet.locator('tbody').innerText();
+    requests.length = 0;
+    await fleet.getByRole('button', { name: 'replica-b' }).click();
+    await page.waitForURL((url) => url.searchParams.get('replica') === 'replica-b');
+    expect(await fleet.locator('tbody').innerText(), 'the fleet stays while the replica is read').toBe(fleetRows);
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+    expect(await fleet.getByRole('button').allInnerTexts()).toEqual(['replica-a', 'replica-b']);
+    await page.goBack();
+    await page.waitForURL((url) => !url.searchParams.has('replica'));
+
+    // A subsystem reads its status alone, then metrics and slowest traces side by side.
+    await settled(requests);
+    const status = await holdResponse(page, requestTo('GET', '/platform/telemetry/status'));
+    requests.length = 0;
+    await section(page, 'Bifrost').click();
+    expect((await status.fetched).status).toBe(200);
+    await page.waitForTimeout(300);
+    expect(telemetryCalls(requests), 'nothing is read before the status answers').toEqual({ status: 1, metrics: 0, traces: 0, others: 0 });
+    const metrics = await holdResponse(page, requestTo('POST', '/platform/telemetry/metrics/query'));
+    const traces = await holdResponse(page, requestTo('POST', '/platform/telemetry/traces/search'));
+    status.release();
+    // Both are in flight at once: neither answer has reached the page yet.
+    await Promise.all([metrics.fetched, traces.fetched]);
+    metrics.release();
+    traces.release();
+    await samples(page).waitFor();
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 1, metrics: 1, traces: 1, others: 0 });
+    const rows = samples(page).locator('tbody tr');
+    expect(await rows.count(), 'the five slowest').toBe(5);
+    const ranked = (JSON.parse((await traces.fetched).body) as { traces: { duration_ns: number }[] }).traces.map((trace) => trace.duration_ns);
+    expect(ranked).toEqual([...ranked].sort((a, b) => b - a));
+
+    // A replica changes what every chart draws and nothing a table lists; Back restores the fleet's charts.
+    for (const [name, chart, table] of [
+      ['Memory', 'Process memory', 'Where memory is held'],
+      ['Verification', 'Run attempts', 'Unsuccessful runs'],
+      ['Gateway', 'Calls by outcome', 'Failures by adapter'],
+      ['Bifrost', 'Gate requests', 'Refusals and failures'],
+    ] as const) {
+      await section(page, name).click();
+      const drawn = async () => readSamples(page.getByRole('img', { name: chart, exact: true }));
+      const listed = () => page.getByRole('table', { name: table }).locator('tbody').innerText();
+      await page.getByRole('table', { name: table }).waitFor();
+      await settled(requests);
+      const [chartBefore, tableBefore] = [await drawn(), await listed()];
+      expect(chartBefore.length, chart).toBeGreaterThan(30);
+      await choose(page, 'Replica', 'replica-b');
+      await page.waitForURL((url) => url.searchParams.get('replica') === 'replica-b');
+      await settled(requests);
+      const scoped = await drawn();
+      expect(scoped.length, chart).toBe(chartBefore.length);
+      expect(scoped, `${chart} follows the replica`).not.toEqual(chartBefore);
+      expect(await listed(), `${table} stays fleet-wide`).toBe(tableBefore);
+      await page.goBack();
+      await page.waitForURL((url) => !url.searchParams.has('replica'));
+      await settled(requests);
+      expect(await drawn(), `${chart} after Back`).toEqual(chartBefore);
+      expect(await listed()).toBe(tableBefore);
+    }
+    // The unsuccessful runs name their replica, so the table shows whose series it holds.
+    await section(page, 'Verification').click();
+    for (const name of ['replica-a', 'replica-b']) await failures(page).getByText(new RegExp(`${name}.errored`, 'i')).waitFor();
+    await section(page, 'Bifrost').click();
+    await samples(page).waitFor();
+    await settled(requests);
+    const before = await samples(page).locator('tbody').innerText();
+    requests.length = 0;
+    await choose(page, 'Replica', 'replica-b');
+    await page.waitForURL((url) => url.searchParams.get('replica') === 'replica-b');
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+    const body = requests.find((request) => request.url().endsWith('/metrics/query'))?.postDataJSON() as { panels: { panel: string; replica?: string }[] };
+    expect(body.panels.filter(({ replica }) => replica === undefined).map(({ panel }) => panel)).toEqual(['fleet_replicas', 'bifrost_refusals']);
+    expect(body.panels.filter(({ replica }) => replica === 'replica-b').length).toBe(4);
+    expect(body.panels.length).toBeLessThanOrEqual(16);
+    expect(await samples(page).locator('tbody').innerText(), 'the slowest traces stay fleet-wide').toBe(before);
+
+    requests.length = 0;
+    await page.goBack();
+    await page.waitForURL((url) => !url.searchParams.has('replica'));
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+    expect(await samples(page).locator('tbody').innerText()).toBe(before);
+
+    // Opened directly on one replica, the failures still name every one.
+    await page.goto(`${PERFORMANCE}?section=verification&replica=replica-b`);
+    for (const name of ['replica-a', 'replica-b']) await failures(page).getByText(new RegExp(`${name}.errored`, 'i')).waitFor();
+    await settled(requests);
+
+    requests.length = 0;
+    await choose(page, 'Range', 'Last 1 hour');
+    await page.waitForURL((url) => url.searchParams.get('range') === '1h' && url.searchParams.get('replica') === 'replica-b');
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 1, metrics: 1, traces: 1, others: 0 });
+  } finally {
+    await context.close();
+  }
+}, journeyTimeout);
+
+test('unconfigured telemetry: the page says so and reads nothing more', async () => {
+  const { context, page, requests } = await visitor();
+  try {
+    await signIn(page);
+    await page.clock.install();
+    requests.length = 0;
+    await page.goto(`${CONSOLE}/performance?section=verification`);
+    await page.getByText('No telemetry history is configured').waitFor();
+    await settled(requests);
+    expect(telemetryCalls(requests)).toMatchObject({ status: 1, metrics: 0, traces: 0 });
+    for (const control of [page.getByRole('button', { name: 'Replica' }), page.getByRole('button', { name: 'Range' }), page.getByRole('navigation', { name: 'Performance sections' })]) {
+      expect(await control.count()).toBe(0);
+    }
+
+    // Two refresh intervals pass, a replica is named in the address, and Back returns: nothing is read.
+    requests.length = 0;
+    await page.clock.runFor(2 * REFRESH_MS + 1_000);
+    await page.evaluate(() => {
+      history.pushState(history.state, '', `${location.href}&replica=replica-b`);
+      dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+    });
+    await page.waitForURL((url) => url.searchParams.get('replica') === 'replica-b');
+    await page.getByText('No telemetry history is configured').waitFor();
+    await page.goBack();
+    await page.waitForURL((url) => !url.searchParams.has('replica'));
+    await page.getByText('No telemetry history is configured').waitFor();
+    await page.clock.runFor(REFRESH_MS + 1_000);
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 0, traces: 0, others: 0 });
+  } finally {
+    await context.close();
+  }
+}, journeyTimeout);
+
+test('a refused telemetry status reads nothing further until access returns', async () => {
+  const { context, page, requests } = await visitor();
+  try {
+    await signIn(page, JORDAN, fixture.observed.origin);
+    await page.clock.install();
+    await page.goto(`${PERFORMANCE}?section=bifrost`);
+    const retry = page.getByRole('button', { name: 'Retry' });
+    const span = page.getByText('bifrost.gate.query', { exact: true });
+    await samples(page).getByRole('link').first().click();
+    await span.first().waitFor();
+    const traceUrl = page.url();
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Bifrost' }).click();
+    await samples(page).waitFor();
+    await settled(requests);
+
+    // Withdrawn while the page is open: the next refresh is refused, everything it showed goes, and it stops asking.
+    await telemetryAccess('off');
+    requests.length = 0;
+    await page.clock.runFor(REFRESH_MS);
+    await retry.waitFor();
+    expect(await page.getByRole('table').count(), 'metrics and traces leave together').toBe(0);
+    await page.clock.runFor(3 * REFRESH_MS);
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+
+    // The trace read before the withdrawal is not kept for Back: the server is asked, and refuses.
+    const detail = await holdResponse(page, (request) => request.url().includes('/platform/telemetry/traces/'));
+    await page.goBack();
+    await page.waitForURL(traceUrl);
+    await page.getByText('Loading trace spans…').waitFor();
+    expect((await detail.fetched).status).toBe(403);
+    expect(await span.count(), 'nothing of the trace is shown while the server decides').toBe(0);
+    detail.release();
+    await retry.waitFor();
+    expect(await span.count()).toBe(0);
+    await page.goForward();
+    await page.waitForURL((url) => url.pathname.endsWith('/performance'));
+    await retry.waitFor();
+    expect(await page.getByRole('table').count()).toBe(0);
+    await settled(requests);
+    await telemetryAccess('on');
+    requests.length = 0;
+    await retry.click();
+    await samples(page).waitFor();
+    await settled(requests);
+    expect(telemetryCalls(requests), 'recovery starts from the status').toEqual({ status: 1, metrics: 1, traces: 1, others: 0 });
+
+    // Refused by the trace search alone: the metrics still on their way are cancelled and never polled again.
+    const metrics = await holdResponse(page, requestTo('POST', '/platform/telemetry/metrics/query'));
+    const search = await holdRequest(page, requestTo('POST', '/platform/telemetry/traces/search'));
+    requests.length = 0;
+    await section(page, 'Gateway').click();
+    expect((await metrics.fetched).status).toBe(200);
+    await search.arrived;
+    await telemetryAccess('off');
+    search.release();
+    await retry.waitFor();
+    expect(await metrics.outcome).toBe('aborted');
+    metrics.release();
+    await page.clock.runFor(3 * REFRESH_MS);
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 1, metrics: 1, traces: 1, others: 0 });
+    expect(await page.getByRole('table').count()).toBe(0);
+    await telemetryAccess('on');
+    await retry.click();
+    await page.getByRole('table', { name: 'Failures by adapter' }).waitFor();
+    await settled(requests);
+
+    // Withdrawn before a view is entered: its status is refused and nothing follows.
+    await telemetryAccess('off');
+    requests.length = 0;
+    const refused = page.waitForResponse((response) => response.url().endsWith('/platform/telemetry/status'));
+    await section(page, 'Memory').click();
+    expect((await refused).status()).toBe(403);
+    await expect.poll(() => samples(page).count(), { message: 'withdrawn data leaves the page' }).toBe(0);
+    await settled(requests);
+    expect(telemetryCalls(requests)).toMatchObject({ status: 1, metrics: 0, traces: 0 });
+    expect(await page.getByRole('table').count()).toBe(0);
+    await telemetryAccess('on');
+    await page.reload();
+    await page.getByRole('heading', { level: 2, name: 'Slowest sampled traces' }).waitFor();
+    await page.getByRole('table', { name: 'Where memory is held' }).waitFor();
+  } finally {
+    await telemetryAccess('off').then(() => telemetryAccess('on'));
+    await context.close();
+  }
+}, journeyTimeout);
+
+test('a visible page refreshes metrics alone, never twice at once and never while hidden', async () => {
+  // Playwright keeps every page it manages visible. Attached without its defaults, Chromium hides a tab
+  // that goes behind another, as it does for a person.
+  const port = await freePort();
+  const full = await chromium.launch({ channel: 'chromium', args: [`--remote-debugging-port=${port}`, '--window-size=1440,900'] });
+  const attached = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
+  const context = attached.contexts()[0];
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const requests: Request[] = [];
+  page.on('request', (request) => requests.push(request));
+  const visibility = () => page.evaluate(() => document.visibilityState);
+  try {
+    await signIn(page, JORDAN, fixture.observed.origin);
+    await page.clock.install();
+    await page.goto(`${PERFORMANCE}?section=bifrost`);
+    await samples(page).waitFor();
+    await settled(requests);
+    const before = await samples(page).locator('tbody').innerText();
+
+    requests.length = 0;
+    const slow = await holdResponse(page, requestTo('POST', '/platform/telemetry/metrics/query'));
+    await page.clock.runFor(REFRESH_MS);
+    await slow.fetched;
+    await page.clock.runFor(3 * REFRESH_MS);
+    expect(telemetryCalls(requests), 'a slow refresh is never overtaken').toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+    slow.release();
+    expect(await slow.outcome).toBe('received');
+    await settled(requests);
+
+    requests.length = 0;
+    await page.clock.runFor(REFRESH_MS);
+    await expect.poll(() => telemetryCalls(requests).metrics).toBe(1);
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+    expect(await samples(page).locator('tbody').innerText()).toBe(before);
+
+    const other = await context.newPage();
+    await other.bringToFront();
+    await expect.poll(visibility).toBe('hidden');
+    await settled(requests);
+    requests.length = 0;
+    await page.clock.runFor(4 * REFRESH_MS);
+    await settled(requests);
+    expect(telemetryCalls(requests), 'a hidden page reads nothing').toEqual({ status: 0, metrics: 0, traces: 0, others: 0 });
+    // Coming back reads nothing by itself, after a long absence or a short one; the schedule does.
+    await page.bringToFront();
+    await expect.poll(visibility).toBe('visible');
+    for (const absence of ['long', 'short']) {
+      await settled(requests);
+      expect(telemetryCalls(requests), `returning after a ${absence} absence`).toEqual({ status: 0, metrics: 0, traces: 0, others: 0 });
+      await page.clock.runFor(REFRESH_MS);
+      await expect.poll(() => telemetryCalls(requests).metrics).toBe(1);
+      await settled(requests);
+      expect(telemetryCalls(requests), 'the next scheduled refresh').toEqual({ status: 0, metrics: 1, traces: 0, others: 0 });
+      await other.bringToFront();
+      await expect.poll(visibility).toBe('hidden');
+      requests.length = 0;
+      await page.bringToFront();
+      await expect.poll(visibility).toBe('visible');
+    }
+    await settled(requests);
+    expect(telemetryCalls(requests)).toEqual({ status: 0, metrics: 0, traces: 0, others: 0 });
+  } finally {
+    await attached.close();
+    await full.close();
+  }
+}, journeyTimeout);
+
+test('an operational trace opens and returns with no customer data in any answer or view', async () => {
+  const { context, page, requests } = await visitor();
+  const bodies: Promise<string>[] = [];
+  const collect = (response: Response) => {
+    if (new URL(response.url()).pathname.startsWith('/platform/telemetry/')) bodies.push(response.text());
+  };
+  page.on('response', collect);
+  const workspaceReads: string[] = [];
+  page.on('request', (request) => {
+    if (/^\/(v1|auth|t)\//.test(new URL(request.url()).pathname)) workspaceReads.push(request.url());
+  });
+  /** Every value the customer's work carried, in what the server sent or what the page holds. */
+  const clean = (text: string, where: string) => {
+    for (const [at, value] of fixture.observed.customer.entries()) expect(text.includes(value), `${where} holds customer value ${at}`).toBe(false);
+  };
+  try {
+    await signIn(page, JORDAN, fixture.observed.origin);
+    await page.goto(`${PERFORMANCE}?section=bifrost&range=1h&replica=replica-b`);
+    await samples(page).waitFor();
+    await settled(requests);
+    clean(await page.content(), 'the slowest traces');
+    const opened = samples(page).getByRole('link').last();
+    await opened.scrollIntoViewIfNeeded();
+    const left = await page.locator('main').evaluate((main) => main.scrollTop);
+    const traceId = (await opened.getAttribute('href'))?.match(/traces\/([0-9a-f]{32})/)?.[1];
+    expect(traceId).toBeTruthy();
+
+    requests.length = 0;
+    await opened.click();
+    await page.waitForURL((url) => url.pathname.endsWith(`/performance/traces/${traceId}`));
+    await page.getByText('Platform spans only').waitFor();
+    await page.getByText('bifrost.gate.query', { exact: true }).first().waitFor();
+    await settled(requests);
+    expect(platformCalls(requests)).toEqual([`GET /platform/telemetry/traces/${traceId}`]);
+    for (const view of ['Waterfall', 'Tree', 'Graph']) {
+      await page.getByRole('navigation', { name: 'Trace views' }).getByRole('button', { name: view }).click();
+      clean(await page.content(), `the ${view} view`);
+    }
+
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Bifrost' }).click();
+    await page.waitForURL((url) => url.pathname.endsWith('/performance'));
+    const query = new URL(page.url()).searchParams;
+    expect([query.get('section'), query.get('range'), query.get('replica')]).toEqual(['bifrost', '1h', 'replica-b']);
+    await samples(page).waitFor();
+    await expect.poll(() => page.locator('main').evaluate((main) => main.scrollTop)).toBe(left);
+
+    await settled(requests);
+    page.off('response', collect);
+    expect(bodies.length).toBeGreaterThanOrEqual(5);
+    for (const body of await Promise.all(bodies)) clean(body, 'a server answer');
+    expect(workspaceReads).toEqual([]);
+
+    // The customer's own exported trace does not exist here.
+    const customerTrace = fixture.observed.customer.find((value) => /^[0-9a-f]{32}$/.test(value));
+    const missing = page.waitForResponse((response) => response.url().endsWith(`/platform/telemetry/traces/${customerTrace}`));
+    await page.goto(`${PERFORMANCE}/traces/${customerTrace}`);
+    expect((await missing).status()).toBe(404);
+  } finally {
+    await context.close();
+  }
+}, journeyTimeout);
+
 test('platform pages fit the approved studies in both themes and at every width', async () => {
   const { context, page } = await visitor();
   const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
@@ -765,8 +1377,8 @@ test('platform pages fit the approved studies in both themes and at every width'
       ] as const) {
         await page.setViewportSize({ width, height });
         expect(await page.evaluate(() => document.documentElement.scrollWidth), `${study} ${theme} ${width}`).toBeLessThanOrEqual(width);
-        expect(await visible(), `${study} ${theme} ${width}`).toBe(true);
         if (shots) await page.screenshot({ path: join(shots, `${study}-${theme}-${width}.png`), animations: 'disabled' });
+        await expect.poll(visible, { message: `${study} ${theme} ${width}` }).toBe(true);
       }
     }
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -810,6 +1422,34 @@ test('platform pages fit the approved studies in both themes and at every width'
       await page.getByRole('heading', { level: 2 }).first().waitFor();
       await capture(study, h1);
     }
+
+    await signIn(page, JORDAN, fixture.observed.origin);
+    for (const [search, study] of [
+      ['', 'performance-overview'],
+      ['?replica=replica-b', 'performance-overview-replica'],
+      ['?section=memory', 'performance-memory'],
+      ['?section=verification', 'performance-verification'],
+      ['?section=bifrost', 'performance-bifrost'],
+      ['?section=bifrost&replica=replica-b', 'performance-bifrost-replica'],
+      ['?section=gateway', 'performance-gateway'],
+    ] as const) {
+      await page.goto(PERFORMANCE + search);
+      await page.getByText('Reading…').first().waitFor({ state: 'detached' });
+      await page.getByRole('table').first().waitFor();
+      await capture(study, h1);
+    }
+    await page.goto(`${PERFORMANCE}?section=bifrost`);
+    await samples(page).scrollIntoViewIfNeeded();
+    await capture('performance-samples', () => samples(page).isVisible());
+    await samples(page).getByRole('link').first().click();
+    await page.getByText('Platform spans only').waitFor();
+    const trace = page.url();
+    for (const view of ['waterfall', 'tree', 'graph'] as const) {
+      await page.goto(`${trace}${view === 'waterfall' ? '' : `&view=${view}`}`);
+      await page.getByText('bifrost.gate.query', { exact: true }).first().waitFor();
+      await capture(`performance-trace-${view}`, h1);
+    }
+    await page.goto(CONSOLE);
 
     // Narrow navigation opens as a dialog, closes on Escape and returns focus.
     await page.setViewportSize({ width: 390, height: 844 });

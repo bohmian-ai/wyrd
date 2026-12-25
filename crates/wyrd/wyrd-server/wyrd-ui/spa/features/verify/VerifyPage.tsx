@@ -25,6 +25,7 @@ import {
   Filter,
   type LucideIcon,
 } from 'lucide-react';
+import { CardLink, type NamedCard } from '@spa/components/CardLink';
 import { TimelineChart } from '@spa/components/Charts';
 import {
   FacetRail,
@@ -59,6 +60,7 @@ import type {
   VerifySummaryRequest,
   VerifySummaryResponse,
 } from '@spa/generated/contracts';
+import { PullLink } from '@spa/features/reviews/links';
 import { fmtCode, fmtDuration, fmtNumber, fmtShortId } from '@spa/lib/format';
 import {
   LIST_PAGE_ROWS,
@@ -973,7 +975,7 @@ function ExecutionsTable({
       </TableHead>
       <tbody>
         {[...groupRows(rows, groupBy)].map(([label, members]) => (
-          <GroupBlock key={label ?? ''} groupLabel={label} rows={members} {...context} />
+          <GroupBlock key={label ?? ''} groupLabel={label} rows={members} reviews={groupBy === 'pull_request'} {...context} />
         ))}
       </tbody>
     </table>
@@ -981,24 +983,66 @@ function ExecutionsTable({
 }
 
 /** A name with its exact version, which stays whole while a long name truncates; below it on a phone. */
-function Versioned({ version, children }: { readonly version?: string | null; readonly children: ReactNode }) {
+function Versioned({
+  version,
+  card,
+  children,
+}: {
+  readonly version?: string | null;
+  /** The exact Card the version belongs to, opened from the version. */
+  readonly card?: NamedCard;
+  readonly children: ReactNode;
+}) {
   return (
     <div className="flex items-baseline gap-1.5 max-[1320px]:gap-1 max-[521px]:block max-[521px]:leading-[16px]">
       {children}
       {version && (
         <span className="shrink-0 text-[12px] tracking-[-0.02em] text-[var(--muted)] max-[521px]:block max-[521px]:text-[11px]">
-          v{version}
+          {card ? (
+            <CardLink card={card} className="font-normal text-[var(--muted)] hover:text-[var(--declare)]">
+              v{version}
+            </CardLink>
+          ) : (
+            `v${version}`
+          )}
         </span>
       )}
     </div>
   );
 }
 
+/** Opens each review that admitted a grouped pull request's executions, pinned to it. */
+function ReviewLinks({ rows }: { readonly rows: readonly VerifyExecutionRow[] }) {
+  const reviews = new Map(rows.map((row) => [row.review_set, row]));
+  return [...reviews].map(
+    ([generation, { review_host, review_repository_id, pr_number }]) =>
+      generation &&
+      review_host &&
+      review_repository_id &&
+      pr_number != null && (
+        <PullLink
+          key={generation}
+          pull={{ host: review_host, repository_id: review_repository_id, number: pr_number }}
+          search={{ generation }}
+          className="ml-3 text-[13px]"
+        >
+          Review {fmtShortId(generation)}
+        </PullLink>
+      ),
+  );
+}
+
 function GroupBlock({
   groupLabel,
   rows,
+  reviews,
   ...context
-}: RowContext & { readonly groupLabel?: string; readonly rows: readonly VerifyExecutionRow[] }) {
+}: RowContext & {
+  readonly groupLabel?: string;
+  readonly rows: readonly VerifyExecutionRow[];
+  /** Whether the heading opens the reviews its rows belong to. */
+  readonly reviews: boolean;
+}) {
   const { columns } = context;
   return (
     <>
@@ -1007,6 +1051,7 @@ function GroupBlock({
           {/* Three columns are always there; spanning more on a phone would add empty ones. */}
           <td colSpan={3} className={cn('h-8 truncate text-[13px] font-semibold text-[var(--text)]', FIRST_PAD)}>
             {groupLabel} ({rows.length})
+            {reviews && <ReviewLinks rows={rows} />}
           </td>
           {columns.length > 3 && <td colSpan={columns.length - 3} className={WIDE_ONLY} />}
         </tr>
@@ -1062,7 +1107,19 @@ function ExecutionTableRow({
           row.verifier_name ?? (row.verifier_card_uid ? fmtShortId(row.verifier_card_uid) : 'Unknown Verifier');
         return (
           <td key={id} className={cn(CELL, PAD)}>
-            <Versioned version={row.verifier_version}>
+            <Versioned
+              version={row.verifier_version}
+              card={
+                row.verifier_name && row.verifier_version
+                  ? {
+                      kind: 'Verifier',
+                      name: row.verifier_name,
+                      version: row.verifier_version,
+                      uid: row.verifier_card_uid,
+                    }
+                  : undefined
+              }
+            >
               <Link
                 {...target}
                 onMouseEnter={() => onPrefetch(row)}

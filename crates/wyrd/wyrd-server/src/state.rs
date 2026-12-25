@@ -71,6 +71,8 @@ pub struct TestHooks {
     /// Leave the queued verification runtime unstarted while direct
     /// verification still runs, so a journey can observe queued state.
     pub hold_verification_runner: bool,
+    /// Send Slack and PagerDuty notifications to these mock providers.
+    pub provider_endpoints: Option<wyrd_server_verification::operators::ProviderEndpoints>,
 }
 
 /// Process-wide handle registry. One instance is shared by all HTTP handlers.
@@ -199,6 +201,8 @@ pub struct AppStateInner {
     pub postgres: Arc<ServerPostgres>,
     /// Process-wide artifact storage handle.
     pub storage: Arc<StorageHandle>,
+    /// This server's registration as a writer of managed objects.
+    pub storage_producer: Arc<wyrd_server_registry::storage::coverage::StorageProducer>,
     /// One composite owner for the complete Bifrost runtime graph, including
     /// the process Scribe outbox.
     pub bifrost: Arc<Bifrost>,
@@ -223,6 +227,9 @@ pub struct AppStateInner {
     pub external_mcp: Arc<wyrd_server_verification::ExternalMcp>,
     /// Platform fleet metrics and server diagnostic reads.
     pub platform_telemetry: Arc<wyrd_server_platform::PlatformTelemetry>,
+    /// The deployment's billing authority; `None` when not configured, which
+    /// mounts no subscription route.
+    pub subscriptions: Option<Arc<wyrd_server_platform::Subscriptions>>,
     /// The deployment's GitHub App; `None` when not configured, which makes
     /// only the GitHub integration unavailable.
     pub github: Option<Arc<GithubApp>>,
@@ -342,6 +349,7 @@ impl AppState {
                 tenant_policies: Arc::clone(&inner.tenant_policies),
                 gateway_state: gateway_state.clone(),
                 platform_telemetry: Arc::clone(&inner.platform_telemetry),
+                subscriptions: inner.subscriptions.clone(),
             });
         let mcp_state = wyrd_server_mcp::McpState::new(wyrd_server_mcp::McpStateInner {
             mcp: Arc::clone(&inner.mcp),

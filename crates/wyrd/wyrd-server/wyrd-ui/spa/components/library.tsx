@@ -1,7 +1,7 @@
 /** What every list of saved analytics assets shares: its read, its filters and how a row describes an asset. */
 import type { ReactNode } from 'react';
 import { useInfiniteQuery, type UseQueryResult } from '@tanstack/react-query';
-import { CircleAlert, Eye, FileCode2, KeyRound, Search, Server } from 'lucide-react';
+import { CircleAlert, Eye, FileCode2, KeyRound, Search, Server, type LucideIcon } from 'lucide-react';
 import { ReadState } from '@spa/components/FacetRail';
 import { Button, FOCUS, Input, ProblemNotice, cn } from '@spa/components/ui/core';
 import type { AnalyticsAssetKind, AnalyticsAssetSummary } from '@spa/generated/contracts';
@@ -44,7 +44,7 @@ export function SidebarRow({
 
 /* ── Controls ──────────────────────────────────────────────────────────── */
 
-/** A choice between two or three named views of the same list. */
+/** A choice between a few named values. */
 export function Segmented<T extends string>({
   label,
   options,
@@ -53,7 +53,7 @@ export function Segmented<T extends string>({
   className,
 }: {
   readonly label: string;
-  readonly options: readonly { readonly value: T; readonly label: string }[];
+  readonly options: readonly { readonly value: T; readonly label: string; readonly icon?: LucideIcon }[];
   readonly value: T;
   readonly onChange: (value: T) => void;
   readonly className?: string;
@@ -76,6 +76,7 @@ export function Segmented<T extends string>({
             FOCUS,
           )}
         >
+          {option.icon && <option.icon size={15} aria-hidden="true" className="mr-1.5 inline-block shrink-0 align-[-2px] max-[535px]:hidden" />}
           {option.label}
         </button>
       ))}
@@ -109,6 +110,8 @@ export function SearchInput({
         placeholder={placeholder}
         value={value}
         onChange={(event) => onChange(event.currentTarget.value)}
+        // It filters as it is typed, so Enter must not submit a form around it.
+        onKeyDown={(event) => event.key === 'Enter' && event.preventDefault()}
         className="w-full min-w-0 pl-8 text-[13px]"
       />
     </div>

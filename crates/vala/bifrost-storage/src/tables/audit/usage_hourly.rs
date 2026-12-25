@@ -1,4 +1,4 @@
-//! `bifrost.system.usage_hourly` — append-only hourly ingress deltas.
+//! `bifrost.system.usage_hourly` — append-only accepted ingress deltas.
 
 use arrow::datatypes::Field;
 
@@ -15,8 +15,8 @@ const RETENTION: ExpirationHorizon = ExpirationHorizon::months(DEFAULT_USAGE_RET
 pub const DELIVERY_ID: &str = "delivery_id";
 /// Meter version the delta was computed under.
 pub const METER_VERSION: &str = "meter_version";
-/// UTC start of the ingestion hour the delta belongs to; the time column.
-pub const HOUR_START: &str = "hour_start";
+/// The instant Scribe accepted the delta's data; the time column.
+pub const ACCEPTED_AT: &str = "accepted_at";
 /// Closed [`wyrd_spec::usage::UsageSource`] spelling.
 pub const SOURCE: &str = "source";
 /// Logical bytes the delta adds.
@@ -26,11 +26,12 @@ pub const ROWS_DELTA: &str = "rows_delta";
 /// Opaque objects the delta adds.
 pub const OBJECT_COUNT_DELTA: &str = "object_count_delta";
 
-/// `bifrost.system.usage_hourly` — one row per delivered tenant, hour,
-/// source, and meter-version key.
+/// `bifrost.system.usage_hourly` — one row per delivered tenant,
+/// acceptance instant, source, and meter-version key.
 ///
-/// Rows are deltas, never cumulative snapshots: an hour's total is the sum of
-/// every row naming it, and a late delivery adds to its original hour. One
+/// Rows are deltas, never cumulative snapshots: an hour or day is the sum of
+/// every row accepted in it, projected when it is read, and a late delivery
+/// adds to its original instant. One
 /// delivery holds at most one row per key, and `delivery_id` is the
 /// delivery's persisted identity, so a retried or taken-over delivery offers
 /// identical rows under its identity and Scribe's batch fence keeps them
@@ -57,7 +58,7 @@ impl DomainTable for UsageHourlyTable {
         vec![
             utf8(DELIVERY_ID, false),
             int32(METER_VERSION, false),
-            ts_us_utc(HOUR_START, false),
+            ts_us_utc(ACCEPTED_AT, false),
             utf8(SOURCE, false),
             int64(BYTES_DELTA, false),
             int64(ROWS_DELTA, false),
@@ -65,11 +66,11 @@ impl DomainTable for UsageHourlyTable {
         ]
     }
 
-    /// Daily partitions on `hour_start`, hour-then-source sorted.
+    /// Daily partitions on `accepted_at`, instant-then-source sorted.
     fn physical_layout() -> PhysicalLayoutWire {
         daily_layout(
-            HOUR_START,
-            vec![sort_asc(HOUR_START), sort_asc(SOURCE)],
+            ACCEPTED_AT,
+            vec![sort_asc(ACCEPTED_AT), sort_asc(SOURCE)],
             &[DELIVERY_ID],
         )
     }

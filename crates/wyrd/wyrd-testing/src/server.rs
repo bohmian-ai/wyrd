@@ -75,6 +75,7 @@ use wyrd_server_platform::platform::builtins::BuiltinTables;
 pub use wyrd_server_verification::RuntimeLimits;
 /// The hosted Verifier limits [`WyrdTestServerBuilder::with_verification_limits_for_test`] takes.
 pub use wyrd_server_verification::hosted::HostedLimits;
+use wyrd_server_verification::operators::ProviderEndpoints;
 /// The execution lane a journey selects hosted capacity by.
 pub use wyrd_server_verification::telemetry::ExecutionMode;
 /// Reserved Scribe outbox slots a journey holds to fill the server's
@@ -545,6 +546,8 @@ pub struct WyrdTestServerBuilder {
     bind_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     /// The loopback GitHub this server's App is configured against.
     github: Option<crate::github::GithubAppMock>,
+    /// The loopback billing authority; `None` configures none.
+    billing: Option<crate::billing::BillingSimulator>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
     /// Optional test-only request delay and cancellation observer.
@@ -583,6 +586,8 @@ pub struct WyrdTestServerBuilder {
     /// Built-in provider base URLs of an attached HTTP gateway engine; `None`
     /// keeps the default engine that dispatches nothing.
     gateway_endpoints: Option<BuiltinEndpoints>,
+    /// Mock Slack and PagerDuty endpoints; `None` keeps the public ones.
+    provider_endpoints: Option<ProviderEndpoints>,
     /// Address and token variable the declared test Vault backend uses.
     ///
     /// `None` keeps the unreachable default address and the default token
@@ -731,6 +736,7 @@ impl Default for WyrdTestServerBuilder {
             telemetry: None,
             bind_addrs: None,
             github: None,
+            billing: None,
             social: None,
             trusted_ingress: None,
             request_gate: None,
@@ -749,6 +755,7 @@ impl Default for WyrdTestServerBuilder {
             omit_token_verifier: false,
             limits: None,
             gateway_endpoints: None,
+            provider_endpoints: None,
             gateway_vault_backend: None,
             gateway_price_catalog: None,
             stalled_drain_for_test: None,
@@ -1031,6 +1038,10 @@ impl WyrdTestServer {
                     .scribe_outbox()
                     .shutdown(deadline.into_std())
                     .await;
+                let closed = self.inner.state.storage_producer.close();
+                if !matches!(tokio::time::timeout_at(deadline, closed).await, Ok(Ok(()))) {
+                    tracing::warn!("storage producer did not close");
+                }
                 bifrost.mark_unsupervised_for_test();
             }
             let drained = !budget.is_zero()
@@ -1094,10 +1105,9 @@ impl WyrdTestServer {
             builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
         }
         on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-                .await?
-                .bind()
-                .await
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }
@@ -1177,10 +1187,9 @@ impl WyrdTestServer {
         let storage = Arc::clone(&self.inner.state.storage);
         let storage_root = self.inner.storage_root.clone();
         on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-                .await?
-                .bind()
-                .await
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }
@@ -1476,25 +1485,16 @@ impl WyrdTestServer {
     /// following usage read reports it.
     ///
     /// Flushes accepted rows (which directly emits `usage_hourly` on
-    /// publication), runs one [`StorageReconciler`] pass into
-    /// `bifrost.system.storage_hourly` and `wyrd.tenant_storage_summary`,
-    /// flushes the emitted usage/storage rows to published visibility, and then
+    /// publication), runs [`Self::meter_storage`], flushes the emitted usage/storage rows to published visibility, and then
     /// syncs ingress budget totals and the Scribe watermark past those rows.
     ///
     /// # Errors
     /// Returns flush or sync errors when the pod has no operator pool or
     /// publication fails.
-    ///
-    /// [`StorageReconciler`]: wyrd_server_registry::storage::reconciler::StorageReconciler
     pub async fn project_usage(&self) -> Result<(), WyrdTestServerError> {
-        use wyrd_server_registry::storage::reconciler::StorageReconciler;
         self.flush_bifrost().await?;
-        let operator = self.inner.state.postgres.operator_pool().ok_or_else(|| {
-            WyrdTestServerError::Flush("the pod owns no operator pool".to_owned())
-        })?;
-        StorageReconciler::new(self.inner.state.registry().clone(), operator.clone())
-            .tick()
-            .await;
+        self.meter_storage().await?;
+        let operator = self.operator_pool();
         self.flush_bifrost().await?;
         let local_scribe = self
             .inner
@@ -1510,6 +1510,32 @@ impl WyrdTestServer {
             .sync_once(&operator, Some(&operator), scribe_ref)
             .await
             .map_err(WyrdTestServerError::Flush)
+    }
+
+    /// Report this pod's storage coverage, then run one [`StorageReconciler`]
+    /// pass over every tenant into `bifrost.system.storage_hourly` and
+    /// `wyrd.tenant_storage_summary`, as the pod's hourly worker does.
+    /// Returns how many tenants the pass reconciled.
+    ///
+    /// # Errors
+    /// Returns the coverage report's SQL error.
+    ///
+    /// [`StorageReconciler`]: wyrd_server_registry::storage::reconciler::StorageReconciler
+    pub async fn meter_storage(&self) -> Result<usize, WyrdTestServerError> {
+        self.inner
+            .state
+            .storage_producer
+            .report()
+            .await
+            .map_err(|error| WyrdTestServerError::Flush(error.to_string()))?;
+        Ok(
+            wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+                self.inner.state.registry().clone(),
+                self.operator_pool(),
+            )
+            .tick()
+            .await,
+        )
     }
 
     /// Freeze every writable generation into an immutable staged member.
@@ -2257,18 +2283,20 @@ impl WyrdTestServer {
     /// principal is the fixed [`AUDIT_INSPECTION_PRINCIPAL`], which is what lets
     /// a retained read exclude the decisions inspection itself commits. It
     /// reads every parent's managed verification rows, so inspection sees the
-    /// whole tenant's retained evidence.
+    /// whole tenant's retained evidence. `kind` is `User` for tables a caller
+    /// may query and `System` for the ones only Wyrd reads.
     ///
     /// # Errors
     /// Returns the tenant invariant error when the principal and tenant disagree.
     fn audit_inspection_context(
         &self,
         tenant: DataTenantId,
+        kind: wyrd_runtime::PrincipalKind,
     ) -> Result<bifrost_oracle::oracle::AuthorizedQueryContext, WyrdTestServerError> {
         let permission = Permission::bifrost_query_read();
         let principal = wyrd_runtime::Principal::new(
             PrincipalId::new(AUDIT_INSPECTION_PRINCIPAL),
-            wyrd_runtime::PrincipalKind::User,
+            kind,
             tenant,
             wyrd_runtime::permission::PermissionSet::from_iter([
                 permission.clone(),
@@ -2402,13 +2430,41 @@ impl WyrdTestServer {
         tenant: DataTenantId,
         sql: String,
     ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
+        self.retained_records_as(tenant, wyrd_runtime::PrincipalKind::User, sql)
+            .await
+    }
+
+    /// [`Self::retained_records`] for a table only Wyrd itself reads, such as
+    /// `bifrost.system.destination_tests`.
+    ///
+    /// # Errors
+    /// Same as [`Self::retained_records`].
+    pub async fn retained_system_records(
+        &self,
+        tenant: DataTenantId,
+        sql: String,
+    ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
+        self.retained_records_as(tenant, wyrd_runtime::PrincipalKind::System, sql)
+            .await
+    }
+
+    /// Runs `sql` as an inspection principal of `kind`.
+    ///
+    /// # Errors
+    /// Same as [`Self::retained_records`].
+    async fn retained_records_as(
+        &self,
+        tenant: DataTenantId,
+        kind: wyrd_runtime::PrincipalKind,
+        sql: String,
+    ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
         use bifrost_oracle::oracle::QueryIpcDecoder;
         use futures_util::StreamExt as _;
         use wyrd_spec::vala::api::QueryStreamFrame;
         use wyrd_spec::vala::error::BifrostError;
 
         let audit = |error: &dyn std::fmt::Display| WyrdTestServerError::Audit(error.to_string());
-        let context = self.audit_inspection_context(tenant)?;
+        let context = self.audit_inspection_context(tenant, kind)?;
         let stream = self
             .inner
             .state
@@ -2485,7 +2541,7 @@ impl WyrdTestServer {
         use wyrd_spec::error::WyrdError;
         use wyrd_spec::vala::error::BifrostError;
 
-        let context = self.audit_inspection_context(tenant)?;
+        let context = self.audit_inspection_context(tenant, wyrd_runtime::PrincipalKind::User)?;
         let outcome = AuthorizedQueryRunner::new(
             Arc::clone(&self.inner.state.bifrost),
             context,
@@ -2895,7 +2951,7 @@ impl WyrdTestServer {
             .inner
             .state
             .storage
-            .reserve_fact(path)
+            .reserve_fact(path, state)
             .map_err(|error| io(&error))?
             .ok_or_else(|| io(&format!("{} is never recorded", path.full)))?;
         let mut acks = wyrd_storage::recorded::ObjectAcks::default();
@@ -4685,25 +4741,121 @@ impl WyrdTestServer {
         tenant: DataTenantId,
         months: u32,
     ) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(
+            sqlx::query(
+                "UPDATE wyrd.usage_pricing_revisions \
+                    SET effective_from = ((effective_from AT TIME ZONE 'UTC') \
+                        - make_interval(months => $2)) AT TIME ZONE 'UTC' \
+                  WHERE data_tenant_id = $1",
+            )
+            .bind(tenant.as_uuid())
+            .bind(i32::try_from(months).unwrap_or(i32::MAX)),
+        )
+        .await
+    }
+
+    /// Moves `tenant`'s proven storage history back to start at `from`, a UTC
+    /// hour, as if a baseline had been set then and nothing published since.
+    ///
+    /// Storage time accrues only for closed hours after a baseline, which a
+    /// journey cannot wait for. The hours themselves are still reduced and
+    /// published by the production worker from the recorded effects.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn backdate_storage_coverage_for_test(
+        &self,
+        tenant: DataTenantId,
+        from: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(
+            sqlx::query(
+                "INSERT INTO wyrd.storage_coverage \
+                        (data_tenant_id, covered_from, verified_through, facts_seen_through, \
+                         uncertain_from, uncertain_at) \
+                 VALUES ($1, $2, $2, statement_timestamp(), NULL, NULL) \
+                 ON CONFLICT (data_tenant_id) DO UPDATE SET \
+                     covered_from = EXCLUDED.covered_from, \
+                     verified_through = EXCLUDED.verified_through, \
+                     facts_seen_through = EXCLUDED.facts_seen_through, \
+                     uncertain_from = NULL, uncertain_at = NULL",
+            )
+            .bind(tenant.as_uuid())
+            .bind(from),
+        )
+        .await
+    }
+
+    /// Registers another server that last proved its storage record at
+    /// `since` and then stopped without closing, as a crashed replica does.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the insert fails.
+    pub async fn lose_storage_producer_for_test(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(
+            sqlx::query(
+                "INSERT INTO wyrd.storage_producers \
+                        (producer_id, registered_at, covered_through, seen_at) \
+                 VALUES ($1, $2, $2, $2)",
+            )
+            .bind(uuid::Uuid::now_v7())
+            .bind(since),
+        )
+        .await
+    }
+
+    /// Ages every tenant's last storage pass past the window in which a pass
+    /// looks again for facts the one before it already saw.
+    ///
+    /// Passes run hourly, so production leaves that window between two of
+    /// them; a journey that runs several at once does not, and each would
+    /// reopen the hours of the same late fact.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn age_storage_pass_for_test(&self) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(sqlx::query(
+            "UPDATE wyrd.storage_coverage \
+                SET facts_seen_through = facts_seen_through + interval '10 minutes'",
+        ))
+        .await
+    }
+
+    /// Moves every registered producer's proven watermark forward to
+    /// `through`, so a journey can meter the current hour without waiting
+    /// for it to close. Coverage reports never move it back.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn close_storage_hour_for_test(
+        &self,
+        through: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), WyrdTestServerError> {
+        self.operator_sql_for_test(
+            sqlx::query("UPDATE wyrd.storage_producers SET covered_through = $1").bind(through),
+        )
+        .await
+    }
+
+    /// Runs one statement on the fixture superuser in an operator session.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the pool or the statement fails.
+    async fn operator_sql_for_test(
+        &self,
+        statement: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<(), WyrdTestServerError> {
         let pool = self.inner.fixture.superuser_pool().map_err(sql)?;
         let mut tx = pool.begin().await.map_err(sql)?;
         sqlx::query("SET LOCAL app.operator = 'on'")
             .execute(&mut *tx)
             .await
             .map_err(sql)?;
-        sqlx::query(
-            "UPDATE wyrd.usage_pricing_revisions \
-                SET effective_from = ((effective_from AT TIME ZONE 'UTC') \
-                    - make_interval(months => $2)) AT TIME ZONE 'UTC' \
-              WHERE data_tenant_id = $1",
-        )
-        .bind(tenant.as_uuid())
-        .bind(i32::try_from(months).unwrap_or(i32::MAX))
-        .execute(&mut *tx)
-        .await
-        .map_err(sql)?;
-        tx.commit().await.map_err(sql)?;
-        Ok(())
+        statement.execute(&mut *tx).await.map_err(sql)?;
+        tx.commit().await.map_err(sql)
     }
 
     /// Return the durable Scribe WAL root this fixture composed the server with.
@@ -5237,6 +5389,16 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Send Slack and PagerDuty notifications to local mock providers.
+    ///
+    /// Notification tests and dispatched reactions share the endpoints, as
+    /// they share the delivery owner in production.
+    #[must_use]
+    pub fn with_provider_endpoints_for_test(mut self, endpoints: ProviderEndpoints) -> Self {
+        self.provider_endpoints = Some(endpoints);
+        self
+    }
+
     /// Dispatch gateway calls over HTTP with every built-in adapter rooted at
     /// one local mock upstream `root`.
     ///
@@ -5323,6 +5485,14 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_github_app_for_test(mut self, mock: &crate::github::GithubAppMock) -> Self {
         self.github = Some(mock.clone());
+        self
+    }
+
+    /// Configure the deployment's billing authority as `simulator`; without it
+    /// the server sells no plans, as an ordinary install.
+    #[must_use]
+    pub fn with_billing_for_test(mut self, simulator: &crate::billing::BillingSimulator) -> Self {
+        self.billing = Some(simulator.clone());
         self
     }
 
@@ -6221,6 +6391,9 @@ impl WyrdTestServerBuilder {
                 ..mock.server_config()
             };
         }
+        if let Some(simulator) = &self.billing {
+            config.billing = simulator.server_config();
+        }
         if let Some(public_url) = self
             .public_url
             .clone()
@@ -6353,6 +6526,7 @@ impl WyrdTestServerBuilder {
                     mcp_context_probe: self.mcp_context_probe,
                     omit_token_verifier: self.omit_token_verifier,
                     hold_verification_runner: !self.verification_runtime,
+                    provider_endpoints: self.provider_endpoints.take(),
                 },
             },
         ))

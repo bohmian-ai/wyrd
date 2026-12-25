@@ -26,7 +26,6 @@ use wyrd_gateway::{
     GatewayTenantSnapshot, IngressDialect, MediaRequest, RequestJson, ResponseBody,
     ResponseCapture, StreamEnd, UnsupportedRequest, outcome_error_code, outcome_name,
 };
-use wyrd_runtime::outbox::Reservation;
 use wyrd_runtime::principal::CardAttribution;
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, Operation, Workload};
 use wyrd_runtime::{Permission, PermissionDenyReason, Principal};
@@ -59,14 +58,10 @@ use wyrd_server_foundation::metrics::{
     GATEWAY_ATTEMPT_DURATION_SECONDS, GATEWAY_QUEUE_DELAY_SECONDS,
     GATEWAY_REQUEST_DURATION_SECONDS, GATEWAY_TIME_TO_FIRST_BYTE_SECONDS,
 };
-use wyrd_server_outbox::ScribeSink;
 use wyrd_server_outbox::capture::{CaptureDrop, PayloadObjects, operation_name};
 
 /// Audited operation name of every invocation decision.
 pub const OPERATION: &str = "gateway.invoke";
-
-/// `retry_after_seconds` of a call refused for want of a capture slot.
-const CAPTURE_RETRY_AFTER_SECONDS: u64 = 1;
 
 /// One governed call as a verified caller submits it.
 #[derive(Debug, Clone)]
@@ -250,11 +245,6 @@ struct AdmittedCall {
     /// Context of the call's `gateway.call` span when the call continues a
     /// caller's trace; its captured attempt spans are children of that span.
     trace: Option<TraceContext>,
-    /// The Scribe outbox slot admission reserved for the call's capture;
-    /// `None` when the admitted policy captures nothing or a bound call found
-    /// no free slot, whose capture is then staged unreserved. Dropping it
-    /// unused returns the slot.
-    capture_slot: Option<Reservation<ScribeSink>>,
     /// The call's admitted process operation, live until the call settles:
     /// its demand under pressure and the owner of the bytes it retains.
     /// Pressure may cancel the call through `cancel` while it runs.
@@ -338,11 +328,10 @@ impl<'a> GatewayInvocation<'a> {
     /// Bounds the call this handle runs by `deadline`, an instant its caller
     /// fixed before waiting for its own admission, such as a verification
     /// lane's model-call permit. Snapshot, authorization, and routing that
-    /// outlive it refuse the call before the ledger is charged, and a bound
-    /// call never waits for a capture slot; an admitted call's provider deadline
-    /// is `deadline` itself. A ledger write already started when it passes
-    /// still hands off to settlement, and the engine then refuses to start an
-    /// attempt.
+    /// outlive it refuse the call before the ledger is charged; an admitted
+    /// call's provider deadline is `deadline` itself. A ledger write already
+    /// started when it passes still hands off to settlement, and the engine
+    /// then refuses to start an attempt.
     #[must_use]
     pub fn bounded(mut self, deadline: Instant) -> Self {
         self.bound = Some(deadline);
@@ -625,16 +614,12 @@ impl<'a> GatewayInvocation<'a> {
     ///
     /// Latency: on the request path, with no Postgres wait. The tenant
     /// snapshot is served from the process cache, and [`Self::admit`]
-    /// charges process memory. A standalone call whose policy captures
-    /// payloads first waits for a Scribe outbox capture slot
-    /// ([`Self::capture_slot`]), which is immediate unless the outbox is full;
-    /// a [bound](Self::bounded) call takes a free slot without waiting, else
-    /// its capture is staged unreserved and may be shed, so capture capacity
-    /// never delays it. A call recording metadata alone reserves no slot and
-    /// never waits: its row is staged unreserved and, under saturation, shed
-    /// and counted as lost. Every invoke-decision audit, here and per fallback
-    /// model in [`Self::route`], is staged on the process audit outbox and is
-    /// not a request-path round trip.
+    /// charges process memory. Admission neither reserves nor waits for capture
+    /// capacity under any policy: the terminal record is staged after the
+    /// answer and, under saturation, shed and counted as lost. Every
+    /// invoke-decision audit, here and per fallback model in [`Self::route`],
+    /// is staged on the process audit outbox and is not a request-path round
+    /// trip.
     ///
     /// Before any reservation the call is admitted as a process operation of
     /// its workload and tenant, waiting while process pressure pauses that
@@ -647,8 +632,8 @@ impl<'a> GatewayInvocation<'a> {
     /// out-of-range timeout, the mapped permission denial of the requested
     /// model, `GatewayDeadlineExceeded` when a [bound](Self::bounded) passes
     /// before [`Self::admit`] starts or process pressure stays paused past
-    /// the call's deadline, and every error of [`Self::route`],
-    /// [`Self::capture_slot`], and [`Self::admit`]. Every one is undispatched.
+    /// the call's deadline, and every error of [`Self::route`] and
+    /// [`Self::admit`]. Every one is undispatched.
     ///
     /// The snapshot, authorize, route, and admit phases are recorded on
     /// `telemetry` as each completes.
@@ -727,9 +712,6 @@ impl<'a> GatewayInvocation<'a> {
             .await
             .map_err(|_| expired(call_id))??;
 
-        // Admission is the capture-slot wait and the ledger decision. A
-        // bound call, a verification lane's, never waits for capture
-        // capacity: it takes a free slot or stages its capture unreserved.
         let started = std::time::Instant::now();
         // Process pressure pauses the call before it holds any reservation;
         // it registers as demand of its workload and tenant meanwhile.
@@ -759,16 +741,6 @@ impl<'a> GatewayInvocation<'a> {
                 .charge_infallible(u64::try_from(kept).unwrap_or(u64::MAX))
         });
         body_custody.attribute(&operation);
-        let capture_slot = if snapshot.capture.mode != GatewayCaptureMode::Payload {
-            None
-        } else if self.bound.is_some() {
-            self.state.bifrost.scribe_outbox().reserve(1).ok()
-        } else {
-            let waiting = std::time::Instant::now();
-            let slot = self.capture_slot(deadline).await?;
-            telemetry.wait(Wait::CaptureSlot, waiting.elapsed());
-            Some(slot)
-        };
 
         let admitted_at = Utc::now();
         let mut call = AdmittedCall {
@@ -788,7 +760,6 @@ impl<'a> GatewayInvocation<'a> {
             requested: request.model,
             subject,
             trace,
-            capture_slot,
             operation,
             _body_custody: body_custody,
         };
@@ -838,37 +809,6 @@ impl<'a> GatewayInvocation<'a> {
             &[BudgetedResource::BifrostIngress]
         };
         self.state.admit(tenant, resources).await
-    }
-
-    /// Reserves one Scribe outbox slot for a capturing call's capture,
-    /// waiting while the outbox is full.
-    ///
-    /// This is the call's capture backpressure: a reserved capture is never
-    /// shed, so a full outbox slows admission instead. Waiting calls are
-    /// admitted in arrival order as Scribe writes free capacity, until
-    /// `deadline`.
-    ///
-    /// # Errors
-    /// Returns `GatewayCaptureStagingFull` with `retry_after_seconds` when no
-    /// slot is admitted before `deadline`; nothing was charged or dispatched.
-    async fn capture_slot(&self, deadline: Instant) -> Result<Reservation<ScribeSink>, WyrdError> {
-        let outbox = self.state.bifrost.scribe_outbox();
-        outbox
-            .reserve_until(1, deadline.into_std())
-            .await
-            .map_err(|full| {
-                tracing::warn!(
-                    outbox = full.outbox,
-                    admitted = full.admitted,
-                    limit = full.limit,
-                    unit = full.unit,
-                    "gateway call refused: no capture slot before its deadline"
-                );
-                WyrdError::GatewayCaptureStagingFull {
-                    message: "this server had no gateway capture staging capacity before the call's deadline".to_owned(),
-                    details: json!({ "retry_after_seconds": CAPTURE_RETRY_AFTER_SECONDS }),
-                }
-            })
     }
 
     /// Plans the candidate routes of one call inside a `gateway.route` span.
@@ -1312,12 +1252,12 @@ impl<'a> GatewayInvocation<'a> {
     /// resolution and object get, put, and read-back are bounded by the
     /// admitted call's absolute deadline, so a hung dependency cannot hold
     /// facts, object bytes, or this task past the call; payload work that
-    /// fails or is still running when it passes drops only the payload,
-    /// releasing what it held, and the row is still staged with both payload
-    /// columns null. Staging never waits: it spends the slot admission
-    /// reserved for a payload-capturing call, which is never shed, or stages
-    /// unreserved, and the outbox owns encoding and delivery. `body` is the
-    /// call's request body, moved in so capture redacts and encodes it
+    /// fails or is still running when it passes drops only the payload, and
+    /// the row is still recorded with both payload columns null. Staging
+    /// never waits or reserves under any policy: a full outbox sheds the
+    /// record and nothing is stored, and otherwise the record is admitted
+    /// before its objects are stored and delivered once they settle. `body`
+    /// is the call's request body, moved in so capture redacts and encodes it
     /// without a copy.
     async fn capture(
         state: &GatewayState,
@@ -1326,6 +1266,7 @@ impl<'a> GatewayInvocation<'a> {
         mut facts: CallFacts,
     ) {
         let tenant = call.tenant;
+        let outbox = state.bifrost.scribe_outbox();
         let work = async {
             let mut unavailable = None;
             if selects(&facts.policy, GatewayPayloadField::Request) {
@@ -1341,42 +1282,26 @@ impl<'a> GatewayInvocation<'a> {
             if let Some(drop) = unavailable {
                 capture.drop_payload(drop);
             }
-            match tokio::time::timeout_at(call.deadline, capture.persist(&state.storage)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(drop)) => capture.drop_payload(drop),
-                Err(_) => capture.drop_payload(CaptureDrop::Unavailable),
+            let payload = capture.payload_drop();
+            // Only an admitted record's objects are stored, so a shed one
+            // leaves nothing behind that no row references.
+            let objects = capture.defer_objects();
+            let staged = match capture.take_custody() {
+                Some(custody) => outbox.stage_charged(tenant, capture, custody),
+                None => outbox.stage(tenant, capture),
+            };
+            if !staged {
+                return Err(CaptureDrop::Shed);
             }
-            Ok(capture)
+            if let Some(objects) = objects {
+                tokio::time::timeout_at(call.deadline, objects.persist(&state.storage))
+                    .await
+                    .unwrap_or(Err(CaptureDrop::Unavailable))?;
+            }
+            payload.map_or(Ok(()), Err)
         }
         .instrument(tracing::debug_span!("gateway.capture"));
-        let result = match work.await {
-            Ok(mut capture) => {
-                let payload = capture.payload_drop();
-                let staged = match (&call.capture_slot, capture.take_custody()) {
-                    (Some(slot), Some(custody)) => {
-                        slot.stage_charged(tenant, capture, custody);
-                        true
-                    }
-                    (Some(slot), None) => {
-                        slot.stage(tenant, capture);
-                        true
-                    }
-                    // The unreserved outbox charges the record itself; the
-                    // content's charge returns only once it has.
-                    (None, custody) => {
-                        let staged = state.bifrost.scribe_outbox().stage(tenant, capture);
-                        drop(custody);
-                        staged
-                    }
-                };
-                if staged {
-                    payload.map_or(Ok(()), Err)
-                } else {
-                    Err(CaptureDrop::Shed)
-                }
-            }
-            Err(drop) => Err(drop),
-        };
+        let result = work.await;
         record(state.gateway.recorder(), tenant, call.call_id, result);
     }
 
@@ -1388,8 +1313,8 @@ impl<'a> GatewayInvocation<'a> {
     /// cold snapshot's `ServiceUnavailable` is not, and recording never loads
     /// one. A warm tenant's enforcement refusal is, including the 503 of
     /// unusable shared usage; drain and caller cancellation are not refusals
-    /// and never reach here. The row is staged unreserved without waiting, so
-    /// recording never delays the refusal; a shed row is counted as lost.
+    /// and never reach here. The row is staged without waiting, so recording
+    /// never delays the refusal; a shed row is counted as lost.
     fn record_refusal(&self, refusal: Refusal<'_>) {
         let tenant = refusal.caller.data_tenant_id;
         let Some(snapshot) = self.state.gateway.snapshots().cached(tenant) else {

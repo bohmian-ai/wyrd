@@ -54,6 +54,7 @@ use wyrd_server_auth::Caller;
 use wyrd_server_auth::audit;
 use wyrd_server_foundation::ServerPostgres;
 
+mod usage_views;
 mod views;
 
 /// Dependency-owning handle for every tenant gateway administration operation.

@@ -7,6 +7,7 @@
 //! only and never grant anything.
 
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 use crate::auth::Attribution;
 use crate::ids::CardUid;
@@ -105,11 +106,31 @@ impl ObjectState {
     }
 }
 
+/// When one object mutation happened, by the clock that stamped it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EffectTime {
+    /// The recording server stamps the effect when it confirms it.
+    #[default]
+    Confirmed,
+    /// The recording server's clock stamped the effect at this instant, which
+    /// its owner already holds.
+    At(DateTime<Utc>),
+    /// The database stamped both ends of the mutation, such as an upload
+    /// session's creation and completion, so every replay of the fact is
+    /// identical whichever server records it.
+    Database {
+        /// The instant before which the mutation cannot have happened.
+        began_at: DateTime<Utc>,
+        /// The effect's durable commit instant.
+        recorded_at: DateTime<Utc>,
+    },
+}
+
 /// Descriptive metadata a trusted server writer attaches to one object
 /// mutation, beyond what the path and backend already say.
 ///
-/// Every field is optional: an absent value is recorded as null, and an
-/// absent `recorded_at` is the instant the effect was confirmed.
+/// Every field is optional: an absent value is recorded as null, and the
+/// default `time` is the instant the effect was confirmed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObjectDetail {
     /// The subject and actor the row is stamped with; `None` is unresolved.
@@ -125,9 +146,8 @@ pub struct ObjectDetail {
     /// The stable identity of the one logical intake that accepted the
     /// object; every retry of that intake carries the same identity.
     pub intake_id: Option<String>,
-    /// The durable confirmed-effect instant an owner already holds, such as
-    /// a completed upload's commit time, so a replayed fact is identical.
-    pub recorded_at: Option<DateTime<Utc>>,
+    /// When the effect happened, and whose clock says so.
+    pub time: EffectTime,
 }
 
 /// One confirmed physical lifecycle effect on one managed object.
@@ -150,6 +170,12 @@ pub struct ObjectFact {
     /// The confirmed-effect instant, preserved when the same effect is
     /// recorded again.
     pub recorded_at: DateTime<Utc>,
+    /// The recorder whose clock stamped the effect, nil for the database's:
+    /// only effects on one clock are ordered by their instants alone.
+    pub recorder_id: Uuid,
+    /// When the mutation was issued, never after `recorded_at`: the backend
+    /// applied it somewhere between the two.
+    pub began_at: DateTime<Utc>,
     /// The owning Card, for a Card file or envelope.
     pub card_uid: Option<CardUid>,
     /// The Card-relative path of a Card file.

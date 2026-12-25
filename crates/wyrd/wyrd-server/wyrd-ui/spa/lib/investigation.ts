@@ -19,6 +19,8 @@ import {
   type QueryKey,
 } from '@tanstack/react-query';
 import type {
+  CardKind,
+  CardLifecycleStatus,
   ExecutionDetailTab,
   ObserveFilter,
   ObserveLogDetailRequest,
@@ -868,11 +870,164 @@ export function parseQuerySearch(raw: RawSearch): SearchResult<RawSearch> {
   });
 }
 
+/* ── Gateway ───────────────────────────────────────────────────────────── */
+
+export const GATEWAY_TABS = ['overview', 'deployments', 'controls', 'pricing'] as const;
+export type GatewayTab = (typeof GATEWAY_TABS)[number];
+export const GATEWAY_SECTIONS = ['limits', 'budgets', 'fallback', 'capture'] as const;
+export type GatewaySection = (typeof GATEWAY_SECTIONS)[number];
+
+const HOUR_MS = 3_600_000;
+/** The windows Gateway usage is read over, and the bucket each is drawn in. */
+export const GATEWAY_WINDOWS = [
+  { value: '24h', label: '24h', spanMs: 24 * HOUR_MS, bucketMs: HOUR_MS },
+  { value: '7d', label: '7d', spanMs: 7 * 24 * HOUR_MS, bucketMs: 6 * HOUR_MS },
+  { value: '30d', label: '30d', spanMs: 30 * 24 * HOUR_MS, bucketMs: 24 * HOUR_MS },
+] as const;
+export type GatewayWindow = (typeof GATEWAY_WINDOWS)[number];
+
+export interface GatewaySearch extends Partial<UtcRange> {
+  tab?: GatewayTab;
+  /** Overview: the usage shown. Deployments: the deployment open beside the list. */
+  deployment?: string;
+  /** Overview: a page of deployment models. */
+  cursor?: string;
+  /** Controls: the open section. */
+  section?: GatewaySection;
+  /** Pricing: the model whose price history is open. */
+  model?: string;
+  /** Pricing: a page of models, after this one. */
+  after?: string;
+  /** Pricing: a page of price history, before this instant. */
+  before?: string;
+}
+
+/** The usage window ending at the close of the bucket `nowMs` falls in. */
+export function gatewayWindowRange({ spanMs, bucketMs }: GatewayWindow, nowMs = Date.now()): UtcRange {
+  const to = Math.ceil(nowMs / bucketMs) * bucketMs;
+  return { from: new Date(to - spanMs).toISOString(), to: new Date(to).toISOString() };
+}
+
+export function gatewayWindowOf({ from, to }: UtcRange): GatewayWindow | undefined {
+  const span = Date.parse(to) - Date.parse(from);
+  return GATEWAY_WINDOWS.find(({ spanMs }) => spanMs === span);
+}
+
+export function parseGatewaySearch(raw: RawSearch): SearchResult<GatewaySearch> {
+  return attempt(() => {
+    const tab = oneOf(raw, 'tab', GATEWAY_TABS);
+    if (tab === 'deployments') return closed<GatewaySearch>(raw, { tab, deployment: text(raw, 'deployment') });
+    if (tab === 'controls') return closed<GatewaySearch>(raw, { tab, section: oneOf(raw, 'section', GATEWAY_SECTIONS) });
+    if (tab === 'pricing') {
+      const model = text(raw, 'model');
+      const before = text(raw, 'before');
+      if (before !== undefined && model === undefined) refuse('before', 'needs `model`.');
+      if (before !== undefined && parseInstantNanos(before) === null) refuse('before', 'must be an RFC 3339 timestamp.');
+      return closed<GatewaySearch>(raw, { tab, model, before, after: text(raw, 'after') });
+    }
+    const window = range(raw);
+    if (window.from !== undefined && !gatewayWindowOf(window as UtcRange)) {
+      refuse('to', 'must be exactly 24 hours, 7 days or 30 days after `from`.');
+    }
+    return closed<GatewaySearch>(raw, { tab, ...window, deployment: text(raw, 'deployment'), cursor: cursor(raw, 'cursor') });
+  });
+}
+
 export function parseDashboardSearch(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {
   return checked(raw, () => {
     uuid(params, 'dashboardId');
     range(raw);
     integer(raw, 'revision', 1);
+  });
+}
+
+export const CARD_KINDS = [
+  'Data',
+  'Model',
+  'Artifact',
+  'Experiment',
+  'Prompt',
+  'Agent',
+  'Mcp',
+  'Service',
+  'Verifier',
+  'Repository',
+] as const satisfies readonly CardKind[];
+export const CARD_STATUSES = [
+  'active',
+  'pending',
+  'deprecated',
+  'failed',
+  'expired',
+] as const satisfies readonly CardLifecycleStatus[];
+
+export interface CardsSearch {
+  readonly q?: string;
+  readonly kind?: CardKind;
+  readonly status?: (typeof CARD_STATUSES)[number];
+  readonly prerelease?: 1;
+}
+
+export function parseCardsSearch(raw: RawSearch): SearchResult<CardsSearch> {
+  return attempt(() =>
+    closed<CardsSearch>(raw, {
+      q: rawText(raw, 'q')?.trim() || undefined,
+      kind: oneOf(raw, 'kind', CARD_KINDS),
+      status: oneOf(raw, 'status', CARD_STATUSES),
+      prerelease: setFlag(raw, 'prerelease'),
+    }),
+  );
+}
+
+/** The metadata query for search text: one plain word finds names containing it, anything else is a query as written. */
+export function cardFilter(q: string | undefined): string | undefined {
+  if (!q || !/^[\w.-]+$/.test(q)) return q;
+  return `name =~ "(?i)${q.replaceAll('.', '[.]')}"`;
+}
+
+export const CARD_TABS = ['overview', 'charts', 'versions', 'files', 'yaml'] as const;
+export type CardTab = (typeof CARD_TABS)[number];
+
+/** One Card version as a link names it: by UID, or by name and version. */
+export interface ExactCard {
+  readonly kind: CardKind;
+  readonly name?: string;
+  readonly version?: string;
+  readonly uid?: string;
+}
+
+export interface CardSearch extends ExactCard, Partial<UtcRange> {
+  readonly tab?: CardTab;
+  /** What a Service's Overview lists; its components when absent. An open binding implies `verification`. */
+  readonly list?: 'verification';
+  /** The binding opened in the version's declaration, by its place there. */
+  readonly binding?: string;
+  readonly file?: string;
+  /** The version compared with this one. */
+  readonly compare?: string;
+}
+
+export function parseCardSearch(raw: RawSearch): SearchResult<CardSearch> {
+  return attempt(() => {
+    const search = closed<CardSearch>(raw, {
+      kind: required('kind', oneOf(raw, 'kind', CARD_KINDS)),
+      name: text(raw, 'name'),
+      version: text(raw, 'version'),
+      uid: uuid(raw, 'uid'),
+      tab: oneOf(raw, 'tab', CARD_TABS),
+      list: oneOf(raw, 'list', ['verification'] as const),
+      binding: text(raw, 'binding'),
+      file: text(raw, 'file'),
+      compare: text(raw, 'compare'),
+      from: undefined,
+      to: undefined,
+      ...range(raw),
+    });
+    if (!search.uid) {
+      required('name', search.name);
+      required('version', search.version);
+    }
+    return search;
   });
 }
 
@@ -884,10 +1039,118 @@ export function parseHomeSearch(raw: RawSearch): SearchResult<RawSearch> {
   });
 }
 
+/** The month a Usage page shows, the current one when absent, and how it shows its days. */
+export interface UsageSearch {
+  readonly month?: string;
+  readonly view?: 'chart' | 'table';
+}
+
+export function parseUsageSearch(raw: RawSearch): SearchResult<UsageSearch> {
+  return attempt(() =>
+    closed(raw, {
+      month: matching(raw, 'month', /^20\d\d-(?:0[1-9]|1[0-2])$/, 'a month such as 2026-11'),
+      view: oneOf(raw, 'view', ['chart', 'table']),
+    }),
+  );
+}
+
 export function parseShortLinkRoute(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {
   return checked(raw, () => {
     matching(params, 'linkId', LINK_ID, 'a link identifier created by Wyrd');
   });
+}
+
+/* ── Reviews ───────────────────────────────────────────────────────────── */
+
+export const PULLS_DEFAULT_RANGE_MS = 30 * 24 * 60 * 60_000;
+
+/** The Review list: one window of pull request reviews. */
+export interface PullsSearch extends Partial<UtcRange> {
+  cursor?: string;
+}
+
+export function parsePullsSearch(raw: RawSearch): SearchResult<PullsSearch> {
+  return attempt(() => closed<PullsSearch>(raw, { from: undefined, to: undefined, ...range(raw), cursor: cursor(raw, 'cursor') }));
+}
+
+/** The pull request a review page's path names. */
+export interface PullRoute {
+  readonly host: string;
+  readonly repositoryId: string;
+  readonly number: number;
+}
+
+/**
+ * What one pull request's page shows; without `generation` it follows the
+ * latest review. A choice made inside a review names that review, as
+ * `generation` or, while following, as `latest`: it means nothing in another.
+ */
+export interface PullSearch {
+  generation?: string;
+  latest?: string;
+  history?: string;
+  /** The page of Verifiers after this cursor. */
+  members?: string;
+  /** The page of Verifiers holding this execution. */
+  around?: string;
+  execution?: string;
+  report?: 1;
+  finding?: string;
+  feedbackCursor?: string;
+}
+
+export function parsePullRoute(params: RawSearch): SearchResult<PullRoute> {
+  return attempt(() => ({
+    host: required('host', matching(params, 'host', /^[a-z0-9.:-]{1,253}$/i, 'a provider host')),
+    repositoryId: required('repositoryId', matching(params, 'repositoryId', /^[1-9]\d{0,19}$/, 'a repository ID')),
+    number: required('number', integer(params, 'number', 1)),
+  }));
+}
+
+export function parsePullSearch(raw: RawSearch): SearchResult<PullSearch> {
+  return attempt(() => {
+    const search = closed<PullSearch>(raw, {
+      generation: text(raw, 'generation'),
+      latest: text(raw, 'latest'),
+      history: cursor(raw, 'history'),
+      members: cursor(raw, 'members'),
+      around: uuid(raw, 'around'),
+      execution: uuid(raw, 'execution'),
+      report: setFlag(raw, 'report'),
+      finding: text(raw, 'finding'),
+      feedbackCursor: cursor(raw, 'feedbackCursor'),
+    });
+    // The latest review is on the first page, so an older page keeps the review it was opened beside.
+    if (search.history !== undefined && search.generation === undefined) refuse('history', 'needs `generation`.');
+    if (search.generation !== undefined && search.latest !== undefined) refuse('latest', 'excludes `generation`.');
+    if (search.members !== undefined && search.around !== undefined) refuse('around', 'excludes `members`.');
+    const reviewed = search.generation ?? search.latest;
+    for (const field of ['members', 'around', 'execution'] as const) {
+      if (search[field] !== undefined && reviewed === undefined) refuse(field, 'needs `generation` or `latest`.');
+    }
+    if (search.report !== undefined && search.execution === undefined) refuse('report', 'needs `execution`.');
+    if (search.finding !== undefined && search.report === undefined) refuse('finding', 'needs `report=1`.');
+    if (search.feedbackCursor !== undefined && search.finding === undefined) refuse('feedbackCursor', 'needs `finding`.');
+    return search;
+  });
+}
+
+/* ── Repositories ──────────────────────────────────────────────────────── */
+
+export const REPOSITORY_SHOWS = ['ready', 'inactive', 'undeclared'] as const;
+
+export interface RepositoriesSearch {
+  q?: string;
+  show?: (typeof REPOSITORY_SHOWS)[number];
+}
+
+export function parseRepositoriesSearch(raw: RawSearch): SearchResult<RepositoriesSearch> {
+  return attempt(() =>
+    closed<RepositoriesSearch>(raw, {
+      q: rawText(raw, 'q')?.trim() || undefined,
+      show: oneOf(raw, 'show', REPOSITORY_SHOWS),
+    }),
+  );
 }
 
 /** Rows on one page of an investigation list. */
@@ -912,6 +1175,24 @@ export function useSettled(value: string): string {
     return () => window.clearTimeout(handle);
   }, [value]);
   return settled;
+}
+
+/**
+ * Text typed into a search box whose applied value lives in the URL: `apply`
+ * runs once typing pauses, and a navigation elsewhere replaces what was typed.
+ */
+export function useSearchText(applied: string | undefined, apply: (q: string | undefined) => void) {
+  const [text, setText] = useState(applied ?? '');
+  const [shown, setShown] = useState(applied);
+  if (applied !== shown) {
+    setShown(applied);
+    if ((applied ?? '') !== text.trim()) setText(applied ?? '');
+  }
+  const settled = useSettled(text);
+  useEffect(() => {
+    if (settled === text && settled.trim() !== (applied ?? '')) apply(settled.trim() || undefined);
+  }, [settled]);
+  return [text, setText] as const;
 }
 
 /* ── Lifecycle ─────────────────────────────────────────────────────────── */

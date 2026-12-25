@@ -1,0 +1,460 @@
+/**
+ * Settings → Usage in a real Chromium against a bound Rust `WyrdTestServer`.
+ *
+ * `identity_ui_e2e.rs` (`usage_ui_journey`) seeds a workspace whose
+ * administrator wrote three labels of 6 logical bytes through the SDK, with
+ * pricing in effect this month and human members holding `usage:read` and
+ * not, then runs this file with the `WYRD_UI_USAGE` fixture: the `available`
+ * cases, the `cleanup` cases over a workspace holding 10 GiB of Files, the
+ * `measured` case once that storage is measured again, the `hosted` case on a
+ * second deployment selling plans through a simulated billing authority, and,
+ * after it makes the deployment's accounting unreadable, the `unavailable`
+ * case. Nothing here replaces a server response; one deletion's reply is
+ * dropped after the server has answered it.
+ */
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { chromium, type Browser, type Locator, type Page } from 'playwright';
+import { afterAll, beforeAll, expect, test } from 'vitest';
+import { browserContext, submitPasswordLogin } from './support/browser';
+import { SpaRequestRecorder } from './support/recorder';
+
+type Member = { username: string; password: string };
+type Fixture = {
+  origin: string;
+  tenant: string;
+  otherTenant: string;
+  reader: Member;
+  viewer: Member;
+  admin: Member;
+  largeTenant: string;
+  largeReader: Member;
+  storageTenant: string;
+  storageAdmin: Member;
+};
+
+const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture | null;
+if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader || !fixture.storageTenant || !fixture.storageAdmin) {
+  throw new Error('WYRD_UI_USAGE fixture is missing required fields');
+}
+const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader, storageTenant, storageAdmin } = fixture;
+const usagePage = (workspace: string) => `${origin}/t/${workspace}/settings/usage`;
+const widths = [1440, 1280, 820, 390];
+const timeout = 90_000;
+let chrome: Browser;
+
+beforeAll(async () => {
+  chrome = await chromium.launch();
+});
+
+afterAll(async () => {
+  await chrome?.close();
+});
+
+/** Sign `member` in to `workspace` on a fresh profile and record every request the page sends from then on. */
+async function signedIn(member: Member, workspace = tenant): Promise<{ page: Page; recorder: SpaRequestRecorder }> {
+  const context = await chrome.newContext(browserContext);
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  await page.goto(`${origin}/t/${workspace}/login`);
+  await submitPasswordLogin(page, member.username, member.password);
+  await page.waitForURL((url) => !url.pathname.endsWith('/login'));
+  await page.waitForLoadState('networkidle');
+  return { page, recorder: new SpaRequestRecorder(page, origin) };
+}
+
+/**
+ * Once the page has settled, everything it sent since the last call was
+ * `reports` usage reports of `workspace`, plus the shell's session and profile
+ * reads and the one page load when it was a `cold` entry, beside modules and
+ * assets: no other product read, and nothing to another origin. A cold entry
+ * by an administrator where plans are `sold` also reads the subscription, in
+ * the same wave. Returns the reports.
+ */
+async function settledReads(recorder: SpaRequestRecorder, reports: number, { cold = false, sold = false, workspace = tenant } = {}): Promise<URL[]> {
+  await recorder.waitForSettled();
+  const sent = recorder.all().map(({ method, path, category }) => ({ method, path, category }));
+  const product = sent.filter(({ category }) => category === 'product');
+  const profile = cold ? [`GET /v1/tenants/${workspace}/principals/me`] : [];
+  expect(product.map(({ method, path }) => `${method} ${path.split('?')[0]}`).sort()).toEqual([
+    ...profile,
+    ...(sold ? [`GET /v1/tenants/${workspace}/tenant/subscription`] : []),
+    ...Array(reports).fill(`GET /v1/tenants/${workspace}/usage`),
+  ]);
+  recorder.assertProductBudget({ maxWaves: Math.max(reports, cold ? 1 : 0) });
+  expect(recorder.byCategory('session').length, 'session reads').toBe(cold ? 1 : 0);
+  expect(recorder.byCategory('external'), 'nothing leaves this origin').toEqual([]);
+  const document = cold ? [`GET /t/${workspace}/settings/usage`] : [];
+  expect(sent.filter(({ category }) => category === 'other').map(({ method, path }) => `${method} ${path}`), 'page loads').toEqual(document);
+  recorder.reset();
+  return product.filter(({ path }) => path.includes('/usage')).map(({ path }) => new URL(path, origin));
+}
+
+/** Reach `target` with Tab alone, see its focus, and press `key` on it. */
+async function pressWithKeyboard(page: Page, target: Locator, key: 'Enter' | 'Space') {
+  const focused = () => target.evaluate((element) => element === document.activeElement);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  for (let presses = 0; presses < 120 && !(await focused()); presses += 1) await page.keyboard.press('Tab');
+  expect(await focused(), 'Tab reaches the control').toBe(true);
+  const outlined = await target.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return element.matches(':focus-visible') && style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0;
+  });
+  expect(outlined, 'the focused control is outlined').toBe(true);
+  await page.keyboard.press(key);
+}
+
+/** At every checked width the page fits its viewport and no section cuts off its own content; a wide table scrolls inside its own box. */
+async function nothingIsClipped(page: Page) {
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 940 });
+    const clipped = () =>
+      page.evaluate(() => {
+        const cut: string[] = [];
+        if (document.documentElement.scrollWidth > window.innerWidth) cut.push('page');
+        for (const section of document.querySelectorAll('main section[aria-label]')) {
+          const edge = section.getBoundingClientRect().right;
+          for (const part of section.querySelectorAll('canvas, button, p, dt, dd, th, td')) {
+            const scrolls = [...section.querySelectorAll('*')].some(
+              (box) => box.contains(part) && box !== part && /auto|scroll/.test(getComputedStyle(box).overflowX) && box.scrollWidth > box.clientWidth,
+            );
+            if (!scrolls && part.getBoundingClientRect().right > edge + 0.5) cut.push(`${section.getAttribute('aria-label')}: ${part.textContent}`);
+          }
+        }
+        return cut;
+      });
+    await expect.poll(clipped, { message: `${width}px` }).toEqual([]);
+  }
+  await page.setViewportSize(browserContext.viewport);
+}
+
+/** Screenshots tall enough for the whole page, at every checked width in both themes, when `WYRD_UI_CAPTURE_DIR` is set. */
+async function capture(page: Page, name: string) {
+  const directory = process.env.WYRD_UI_CAPTURE_DIR;
+  if (!directory) return;
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 1800 });
+    for (const mode of ['light', 'dark']) {
+      await page.evaluate((dark) => document.documentElement.classList.toggle('dark', dark), mode === 'dark');
+      // The theme transition and the chart's resize have settled.
+      await page.waitForTimeout(400);
+      await page.screenshot({ path: join(directory, `usage-${name}-${mode}-${width}.png`) });
+    }
+  }
+  await page.evaluate(() => document.documentElement.classList.remove('dark'));
+  await page.setViewportSize(browserContext.viewport);
+}
+
+const region = (page: Page, name: string) => page.getByRole('region', { name, exact: true });
+
+/** Export the shown month with `trigger` and return the file's name and lines. */
+async function exported(page: Page, trigger: () => Promise<void>): Promise<{ name: string; lines: string[] }> {
+  const downloading = page.waitForEvent('download');
+  await trigger();
+  const download = await downloading;
+  return { name: download.suggestedFilename(), lines: (await readFile(await download.path(), 'utf8')).split('\n') };
+}
+
+test('available: a usage-only member reads, switches and exports exact usage for each month', async () => {
+  const { page, recorder } = await signedIn(reader);
+  await page.goto(usagePage(tenant));
+  const custom = region(page, 'Accepted by source').getByRole('row', { name: /^Custom data/ });
+  await custom.getByText('6 B', { exact: true }).waitFor();
+  await settledReads(recorder, 1, { cold: true });
+  expect(await page.getByRole('link', { name: 'Usage', exact: true }).getAttribute('aria-current')).toBe('page');
+
+  // What is stored now is measured; this month's storage time is not proven, so its charge is unknown rather than zero.
+  await region(page, 'Storage now').getByText(/including 0 B of standalone objects/).waitFor();
+  await region(page, 'Standalone storage time').getByText('Unknown', { exact: true }).waitFor();
+  const charges = region(page, 'Estimated charges');
+  expect(await charges.getByRole('definition').allTextContents()).toEqual(['$12.50', 'Unknown', 'Unknown', 'Unknown']);
+  await capture(page, 'chart');
+
+  await nothingIsClipped(page);
+
+  // Hiding a source survives Table then Chart; neither these nor the export reads anything. Each works from the keyboard.
+  const legend = page.getByRole('group', { name: 'Sources shown' });
+  const source = (name: string) => legend.getByRole('button', { name, exact: true });
+  await pressWithKeyboard(page, source('Traces'), 'Space');
+  expect(await source('Traces').getAttribute('aria-pressed')).toBe('false');
+  const views = page.getByRole('group', { name: 'Show as' });
+  await pressWithKeyboard(page, views.getByRole('button', { name: 'Table' }), 'Enter');
+  const daily = page.getByRole('table', { name: 'Accepted ingress per day' });
+  await daily.waitFor();
+  const headings = await daily.getByRole('columnheader').allTextContents();
+  expect(headings).toEqual([
+    'Day (UTC)',
+    'Traces',
+    'Logs',
+    'Metrics',
+    'Verification evidence',
+    'Gateway',
+    'Custom data',
+    'Other managed data',
+    'Total',
+  ]);
+  expect(await daily.getByRole('row', { name: /\*/ }).getByRole('cell').nth(headings.indexOf('Custom data')).textContent()).toBe('6 B');
+  await capture(page, 'table');
+  await nothingIsClipped(page);
+  await views.getByRole('button', { name: 'Chart' }).click();
+  await source('Traces').waitFor();
+  expect(await source('Traces').getAttribute('aria-pressed')).toBe('false');
+  expect(await source('Custom data').getAttribute('aria-pressed')).toBe('true');
+
+  const file = await exported(page, () => pressWithKeyboard(page, page.getByRole('button', { name: 'Export CSV' }), 'Enter'));
+  const today = new Date().toISOString().slice(0, 10);
+  expect(file.name).toBe(`${tenant}-usage-${today.slice(0, 7)}.csv`);
+  const [heading, ...rows] = file.lines;
+  expect(heading).toBe('"date_utc","source","accepted_bytes"');
+  expect(rows.filter((row) => row.includes('custom_data'))).toEqual([`"${today}","custom_data","6"`]);
+  // Resizing, the view, the legend and the export read nothing.
+  await settledReads(recorder, 0);
+
+  // Each earlier month is one read of that month alone, and says its usage was never recorded.
+  const months = page.getByRole('group', { name: 'Month' }).getByRole('button');
+  expect(await months.count()).toBe(3);
+  const now = new Date();
+  for (const back of [1, 2]) {
+    await pressWithKeyboard(page, months.nth(back), 'Space');
+    await page.getByRole('alert').getByText(/was not recorded/).waitFor();
+    await expect.poll(() => months.nth(back).getAttribute('aria-pressed')).toBe('true');
+    const [read] = await settledReads(recorder, 1);
+    expect(Object.fromEntries(read.searchParams)).toEqual({
+      from: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1)).toISOString(),
+      to: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back + 1, 1)).toISOString(),
+      granularity: 'day',
+    });
+    await region(page, 'Accepted ingress').getByText('Unknown', { exact: true }).waitFor();
+    expect(await custom.getByRole('cell').nth(2).textContent()).toBe('—');
+    await charges.getByText('No pricing configured').waitFor();
+  }
+  await months.nth(0).click();
+  await custom.getByText('6 B', { exact: true }).waitFor();
+  // A month already read is still fresh.
+  await settledReads(recorder, 0);
+  expect(await source('Traces').getAttribute('aria-pressed'), 'the hidden source stays hidden').toBe('false');
+
+  // The session is this workspace's alone: another's page asks who is signed in there, loads its sign-in page and asks how to sign in, and nothing else.
+  await page.goto(usagePage(otherTenant));
+  await page.waitForURL((url) => url.pathname === `/t/${otherTenant}/login`);
+  await recorder.waitForSettled();
+  expect(await region(page, 'Accepted ingress').count()).toBe(0);
+  expect(recorder.byCategory('external'), 'nothing leaves this origin').toEqual([]);
+  const asked = recorder.all().filter(({ category }) => !['module', 'asset'].includes(category));
+  expect(asked.map(({ method, path }) => `${method} ${path}`)).toEqual([
+    `GET /t/${otherTenant}/settings/usage`,
+    `GET /auth/browser/session?tenant=${otherTenant}`,
+    `GET /t/${otherTenant}/login?next=${encodeURIComponent(`/t/${otherTenant}/settings/usage`)}`,
+    `GET /auth/browser/methods?tenant=${otherTenant}`,
+  ]);
+  await page.context().close();
+}, timeout);
+
+/** The page shows `title` and nothing that could read as usage. */
+async function showsOnly(page: Page, title: string, other: string) {
+  const problem = page.getByRole('alert').filter({ hasText: title });
+  await problem.waitFor();
+  expect(await problem.textContent()).not.toContain(other);
+  for (const name of ['Accepted ingress', 'Daily ingress', 'Accepted by source', 'Storage now', 'Estimated charges']) {
+    expect(await region(page, name).count(), name).toBe(0);
+  }
+  expect(await page.getByRole('button', { name: 'Export CSV' }).count()).toBe(0);
+}
+
+test('available: a viewer without usage:read sees a refusal, never zero', async () => {
+  const { page, recorder } = await signedIn(viewer);
+  await page.goto(usagePage(tenant));
+  await showsOnly(page, 'You can’t read usage in this workspace', 'Usage is unavailable');
+  // A refusal is not retried.
+  await settledReads(recorder, 1, { cold: true });
+  await capture(page, 'denied');
+  await page.context().close();
+}, timeout);
+
+test('available: bytes past 2^53 stay exact in the totals, the table and the export', async () => {
+  const { page, recorder } = await signedIn(largeReader, largeTenant);
+  await page.goto(usagePage(largeTenant));
+  // 2^53 + 1 custom bytes, which a double reads as 2^53. The month adds the workspace's own audit bytes, so its total is the exact sum of the rows.
+  const accepted = region(page, 'Accepted by source');
+  await accepted.getByRole('row', { name: /^Custom data/ }).getByText('9,007,199,254,740,993', { exact: true }).waitFor();
+  await settledReads(recorder, 1, { cold: true, workspace: largeTenant });
+  const bytes = await accepted.locator('tbody tr').evaluateAll((rows) => rows.map((row) => row.children[3].textContent ?? ''));
+  const total = `${bytes.reduce((sum, text) => sum + BigInt(text.replaceAll(',', '')), 0n).toLocaleString('en-US')} bytes`;
+  await region(page, 'Accepted ingress').getByTitle(total, { exact: true }).waitFor();
+
+  await page.getByRole('group', { name: 'Show as' }).getByRole('button', { name: 'Table' }).click();
+  const today = page.getByRole('table', { name: 'Accepted ingress per day' }).getByRole('row', { name: /\*/ });
+  await today.getByTitle('9,007,199,254,740,993 bytes', { exact: true }).waitFor();
+  await today.getByTitle(total, { exact: true }).waitFor();
+
+  const { lines } = await exported(page, () => page.getByRole('button', { name: 'Export CSV' }).click());
+  const date = new Date().toISOString().slice(0, 10);
+  expect(lines).toContain(`"${date}","custom_data","9007199254740993"`);
+  expect(lines).toContain(`"${date}","traces","2"`);
+  await settledReads(recorder, 0);
+  await page.context().close();
+}, timeout);
+
+/** Open Manage storage and wait for its first page. */
+async function manageStorage(page: Page): Promise<Locator> {
+  await pressWithKeyboard(page, region(page, 'Storage now').getByRole('button', { name: 'Manage storage' }), 'Enter');
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('table', { name: 'Stored objects' }).waitFor();
+  return dialog;
+}
+
+/** The product requests sent since the last reset, as `METHOD path`. */
+async function productReads(recorder: SpaRequestRecorder): Promise<string[]> {
+  await recorder.waitForSettled();
+  const sent = recorder.all().filter(({ category }) => category === 'product');
+  recorder.reset();
+  return sent.map(({ method, path }) => `${method} ${path.split('?')[0]}`);
+}
+
+const PENDING = 'Deleted · capacity refresh pending';
+const storageApi = `/v1/tenants/${storageTenant}/storage`;
+
+test('cleanup: a confirmed and an interrupted deletion free Files while capacity waits to be measured', async () => {
+  const { page, recorder } = await signedIn(storageAdmin, storageTenant);
+  await page.goto(usagePage(storageTenant));
+  const now = region(page, 'Storage now');
+  await now.getByText(/including 10\.0 GiB of standalone objects/).waitFor();
+  // Opening the page lists nothing.
+  await settledReads(recorder, 1, { cold: true, workspace: storageTenant });
+  const dialog = await manageStorage(page);
+  expect(await productReads(recorder)).toEqual([`GET ${storageApi}/objects`]);
+  const files = dialog.getByRole('button', { name: /^Delete sha256:/ });
+  expect(await files.count()).toBe(3);
+  const card = dialog.getByRole('row', { name: /Prompt\/storage-prompt@1\.0\.0/ });
+  await card.getByText('Deleted with its Card').waitFor();
+  expect(await card.getByRole('button').count()).toBe(0);
+  await capture(page, 'storage');
+
+  // Cancelling sends nothing. The confirmation names the exact File.
+  const small = dialog.getByRole('button', { name: /^Delete sha256:.*, 1\.0 GiB$/ });
+  await small.first().click();
+  await dialog.getByRole('heading', { name: 'Delete this File?' }).waitFor();
+  await dialog.getByText(/^Upload wyu_[0-9a-f-]{36}$/).waitFor();
+  await capture(page, 'storage-confirm');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(await productReads(recorder)).toEqual([]);
+
+  await small.first().click();
+  await dialog.getByRole('button', { name: 'Delete File' }).click();
+  await dialog.getByText('Deleted', { exact: true }).waitFor();
+  await dialog.getByText(PENDING).waitFor();
+  const [confirmed, ...others] = await productReads(recorder);
+  expect(others).toEqual([]);
+  expect(confirmed).toMatch(new RegExp(`^DELETE ${storageApi}/files/wyu_[0-9a-f-]{36}$`));
+
+  // The server deletes the File, but its answer never arrives.
+  expect(await small.count()).toBe(1);
+  await page.route(`**${storageApi}/files/*`, async (route) => {
+    expect((await route.fetch()).status()).toBe(204);
+    await route.abort('connectionreset');
+  }, { times: 1 });
+  await small.click();
+  await dialog.getByRole('button', { name: 'Delete File' }).click();
+  await dialog.getByText('Outcome unknown. Deleting again is safe.').waitFor();
+  expect(await dialog.getByText('Deleted', { exact: true }).count(), 'only the confirmed deletion reads as deleted').toBe(1);
+  await capture(page, 'storage-unknown');
+  await small.click();
+  await dialog.getByRole('button', { name: 'Delete File' }).click();
+  await expect.poll(() => dialog.getByText('Deleted', { exact: true }).count()).toBe(2);
+  expect(await dialog.getByText('Outcome unknown').count()).toBe(0);
+
+  // Reading again never lowers capacity before it is measured.
+  await dialog.getByRole('button', { name: 'Check again' }).click();
+  await recorder.waitForSettled();
+  await dialog.getByText(PENDING).waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'detached' });
+  await now.getByText(PENDING).waitFor();
+  await now.getByText(/including 10\.0 GiB of standalone objects/).waitFor();
+  await nothingIsClipped(page);
+  await page.context().close();
+}, timeout);
+
+test('cleanup: a usage-only member is refused the listing', async () => {
+  const { page } = await signedIn(reader);
+  await page.goto(usagePage(tenant));
+  await region(page, 'Storage now').getByRole('button', { name: 'Manage storage' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('alert').waitFor();
+  expect(await dialog.getByRole('table').count()).toBe(0);
+  expect(await dialog.getByText(/No stored objects/).count(), 'a refusal is not an empty list').toBe(0);
+  await page.context().close();
+}, timeout);
+
+test('measured: capacity falls by the deleted Files once measured, and nothing is pending', async () => {
+  const { page } = await signedIn(storageAdmin, storageTenant);
+  await page.goto(usagePage(storageTenant));
+  const now = region(page, 'Storage now');
+  await now.getByText(/including 8\.0 GiB of standalone objects/).waitFor();
+  const dialog = await manageStorage(page);
+  expect(await dialog.getByRole('button', { name: /^Delete sha256:/ }).count()).toBe(1);
+  expect(await page.getByText(PENDING).count()).toBe(0);
+
+  // A Card's object is freed at its Card, so its row opens that exact Card.
+  await dialog.getByRole('row', { name: /Prompt\/storage-prompt@1\.0\.0/ }).getByRole('link', { name: 'Open Card' }).click();
+  await page.waitForURL((url) => url.pathname === `/t/${storageTenant}/cards/detail` && url.searchParams.get('name') === 'storage-prompt');
+  await page.getByRole('heading', { name: 'storage-prompt' }).first().waitFor();
+  await page.context().close();
+}, timeout);
+
+test('available: an administrator of a deployment that sells nothing is offered nothing', async () => {
+  const { page, recorder } = await signedIn(admin);
+  await page.goto(usagePage(tenant));
+  await region(page, 'Accepted ingress').waitFor();
+  await settledReads(recorder, 1, { cold: true });
+  expect(await region(page, 'Subscription').count()).toBe(0);
+  await page.context().close();
+}, timeout);
+
+test('hosted: an administrator buys a plan through the simulated checkout', async () => {
+  const { page, recorder } = await signedIn(admin);
+  await page.goto(usagePage(tenant));
+  const subscription = region(page, 'Subscription');
+  await subscription.getByText('No paid plan.').waitFor();
+  await settledReads(recorder, 1, { cold: true, sold: true });
+  await nothingIsClipped(page);
+  await capture(page, 'plans');
+  const checkout = page.getByRole('heading', { name: 'Simulated checkout' });
+  const choose = subscription.getByRole('button', { name: 'Choose Individual' });
+
+  // A refused payment comes back to the same offer.
+  await pressWithKeyboard(page, choose, 'Enter');
+  await checkout.waitFor();
+  await page.getByRole('button', { name: 'Refuse payment' }).click();
+  await subscription.getByText('No paid plan.').waitFor();
+
+  // Leaving the payment page neither pays nor loses the change, which is the only one there can be.
+  await choose.click();
+  await checkout.waitFor();
+  await page.goBack();
+  await subscription.getByText('Waiting for payment of Individual · $15.00 per month').waitFor();
+  expect(await subscription.getByRole('button', { name: /^Choose/ }).count()).toBe(0);
+  await capture(page, 'waiting');
+  await subscription.getByRole('button', { name: 'Continue to payment' }).click();
+  await page.getByRole('button', { name: 'Confirm and notify twice' }).click();
+
+  // The confirmed term is the quoted one, for a whole month.
+  await subscription.getByText('Individual · $15.00 per month', { exact: true }).waitFor();
+  await subscription.getByText('25 GiB ingress, then $1.00 per 1 GiB · 10 GiB standalone storage · 1 member', { exact: true }).waitFor();
+  const [starts, ends] = await subscription.locator('time').evaluateAll((times) => times.map((time) => new Date(time.getAttribute('datetime') ?? '')));
+  expect(ends.getTime() - starts.getTime()).toBeGreaterThanOrEqual(28 * 24 * 60 * 60_000);
+  expect(await subscription.getByRole('button').count()).toBe(0);
+  await nothingIsClipped(page);
+  await capture(page, 'subscribed');
+  await page.context().close();
+}, timeout);
+
+test('unavailable: unreadable accounting is a problem, never zero', async () => {
+  const { page, recorder } = await signedIn(reader);
+  await page.goto(usagePage(tenant));
+  await showsOnly(page, 'Usage is unavailable', 'You can’t read usage');
+  // The first attempt and its two retries, then nothing more.
+  await settledReads(recorder, 3, { cold: true });
+  await capture(page, 'unavailable');
+  await page.context().close();
+}, timeout);

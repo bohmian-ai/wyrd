@@ -30,6 +30,8 @@ pub mod rum;
 /// Tenant-scoped investigation short links in `wyrd.short_links`.
 pub mod short_links;
 pub mod storage;
+/// Subscription changes reserved for and settled from a billing authority.
+pub mod subscriptions;
 /// Tenant resource policy revisions, refresh scheduling and pricing revisions.
 pub mod tenant_policies;
 pub mod verification;

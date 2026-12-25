@@ -198,6 +198,16 @@ check_selection "brand token change selects codegen drift, UI checks, Chromium s
 check_selection "generated SPA contracts change selects codegen drift, UI checks, Chromium suites, and server packaging" \
   "full_gate=false ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
   "crates/wyrd/wyrd-server/wyrd-ui/spa/generated/contracts.ts"
+for billing in crates/wyrd/wyrd-testing/src/billing.rs \
+  crates/wyrd/wyrd-server/src/config/billing.rs \
+  crates/wyrd/wyrd-server-platform/src/tenant_policy/routes.rs \
+  crates/wyrd/wyrd-sql/src/queries/tenant_policies.rs; do
+  check_selection "$billing alone selects the browser-free and Chromium billing journeys" \
+    "full_gate=false identity=true ci_lanes~test:wyrd ci_lanes~test:identity:ui" "$billing"
+done
+check_selection "the console's usage page alone selects the Chromium billing journey" \
+  "full_gate=false ui=true ci_lanes~test:identity:ui" \
+  "crates/wyrd/wyrd-server/wyrd-ui/spa/routes/tenant/UsagePage.tsx"
 check_selection "installer or init change selects CLI suite, local-dev journey, and bundle packaging" \
   "full_gate=false package_server=true package_server_debian=true package_server_rocky=true ci_lanes~test:wyrd ci_lanes~test:local-dev:journey" \
   "crates/wyrd/wyrd-cli/src/init.rs"

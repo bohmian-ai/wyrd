@@ -476,6 +476,7 @@ export function SelectMenu<T extends string>({
   ariaLabel,
   id,
   disabled,
+  more,
 }: {
   options: readonly MenuOption<T>[];
   value: string;
@@ -489,6 +490,8 @@ export function SelectMenu<T extends string>({
   ariaLabel?: string;
   id?: string;
   disabled?: boolean;
+  /** The button that reads further options, last in the open list. */
+  more?: ReactNode;
 }) {
   const label = options.find((option) => option.value === value)?.label ?? placeholder;
   const name = ariaLabel ?? prefix ?? 'Options';
@@ -515,6 +518,7 @@ export function SelectMenu<T extends string>({
           label={name}
           options={options}
           value={value}
+          more={more}
           onClose={close}
           onPick={(next) => {
             close();
@@ -526,17 +530,19 @@ export function SelectMenu<T extends string>({
   );
 }
 
-/** The open list. Focus starts on the chosen option, and the arrow keys, Home and End move it. */
+/** The open list. Focus starts on the chosen option and moves to the first of any added later; the arrow keys, Home and End move it. */
 function MenuOptions<T extends string>({
   label,
   options,
   value,
+  more,
   onPick,
   onClose,
 }: {
   label: string;
   options: readonly MenuOption<T>[];
   value: string;
+  more?: ReactNode;
   onPick: (value: T) => void;
   onClose: () => void;
 }) {
@@ -546,6 +552,11 @@ function MenuOptions<T extends string>({
     const items = enabled();
     (items.find((item) => item.getAttribute('aria-selected') === 'true') ?? items[0])?.focus();
   }, []);
+  const shown = useRef(options.length);
+  useEffect(() => {
+    if (options.length > shown.current) list.current?.querySelectorAll<HTMLElement>('[role=option]')[shown.current]?.focus();
+    shown.current = options.length;
+  }, [options.length]);
 
   function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
     // Focus returns to the button first, so Tab continues from there.
@@ -559,25 +570,28 @@ function MenuOptions<T extends string>({
   }
 
   return (
-    <div ref={list} role="listbox" aria-label={label} onKeyDown={onKeyDown}>
-      {options.map((option) => {
-        const active = option.value === value;
-        return (
-          <button
-            key={option.value}
-            type="button"
-            role="option"
-            tabIndex={-1}
-            aria-selected={active}
-            disabled={option.disabled}
-            onClick={() => onPick(option.value)}
-            className={cn(MENU_ROW, active && MENU_ROW_ACTIVE)}
-          >
-            <span className="min-w-0 flex-1 truncate">{option.label}</span>
-            {active && <Check size={14} aria-hidden="true" className="shrink-0" />}
-          </button>
-        );
-      })}
+    <div ref={list} onKeyDown={onKeyDown}>
+      <div role="listbox" aria-label={label}>
+        {options.map((option) => {
+          const active = option.value === value;
+          return (
+            <button
+              key={option.value}
+              type="button"
+              role="option"
+              tabIndex={-1}
+              aria-selected={active}
+              disabled={option.disabled}
+              onClick={() => onPick(option.value)}
+              className={cn(MENU_ROW, active && MENU_ROW_ACTIVE)}
+            >
+              <span className="min-w-0 flex-1 truncate">{option.label}</span>
+              {active && <Check size={14} aria-hidden="true" className="shrink-0" />}
+            </button>
+          );
+        })}
+      </div>
+      {more}
     </div>
   );
 }

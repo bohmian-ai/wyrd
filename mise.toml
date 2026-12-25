@@ -1992,9 +1992,14 @@ if [[ ${usage_real_github:-false} != true ]]; then
     WYRD_GITHUB_OAUTH_CLIENT_ID WYRD_GITHUB_OAUTH_CLIENT_SECRET \
     WYRD_GITHUB_WEBHOOK_SECRET WYRD_GITHUB_APP_PRIVATE_KEY_FILE \
     WYRD_GITHUB_APP_PRIVATE_KEY WYRD_GITHUB_API_BASE_URL WYRD_GITHUB_WEB_BASE_URL
-  cargo build -p wyrd-testing --bin dev-github
   github=1
 fi
+# Billing is always the local simulator: inherited live settings are dropped, and a simulator
+# that cannot start stops the stack.
+unset WYRD_BILLING_AUTHORITY_ORIGIN WYRD_BILLING_CHECKOUT_ORIGIN WYRD_BILLING_CATALOG_FILE \
+  WYRD_BILLING_TOKEN WYRD_BILLING_TOKEN_FILE WYRD_BILLING_NOTICE_SECRET WYRD_BILLING_NOTICE_SECRET_FILE
+cargo build -p wyrd-testing --bin dev-github --bin dev-billing --bin dev-seed
+billing_settings=target/dev/billing.env
 # Each service runs in its own process group, so stopping one stops all of its children.
 # The app stops first so its telemetry drains into a still-running server.
 set -m
@@ -2007,6 +2012,7 @@ stop() {
   if [[ -n $review ]]; then kill -TERM -- "-$review" 2>/dev/null || true; fi
   if [[ -n $app ]]; then kill -TERM -- "-$app" 2>/dev/null && wait "$app" || true; fi
   for pid in "${pids[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+  rm -f "$billing_settings"
   wait
 }
 trap stop EXIT INT TERM
@@ -2030,6 +2036,17 @@ if [[ -n $github ]]; then
   done
   source "$settings"
 fi
+mkdir -p target/dev
+rm -f "$billing_settings"
+"${CARGO_TARGET_DIR:-target}/debug/dev-billing" serve "$billing_settings" &
+billing=$!
+pids+=($billing)
+until [[ -f $billing_settings ]]; do
+  kill -0 "$billing" 2>/dev/null || { echo "the local billing simulator exited before it was ready" >&2; exit 1; }
+  sleep 1
+done
+source "$billing_settings"
+WYRD_DEV_BILLING="${CARGO_TARGET_DIR:-target}/debug/dev-billing" \
 WYRD_CONFIG_PATH="$PWD/tests/fixtures/mockserver/server.toml" WYRD_KMS_BACKEND=memory WYRD_KMS_ACTIVE_KEY=dev scripts/postgres/dev-server.sh &
 server=$!
 pids+=($server)
@@ -2082,6 +2099,7 @@ printf 'Console      %s/t/dev/login (sign in as development / development-local)
 printf 'Platform UI  %s/platform (sign in as development / development-local)\n' "$public_url"
 printf 'example app  %s\n' "$example"
 printf 'MockServer   http://127.0.0.1:1080/mockserver/dashboard\n'
+printf 'billing      http://127.0.0.1:8091 (simulated; workspaces free, individual and team under /t/<name>/settings/usage)\n'
 printf 'batch        %s\n' "$batch"
 printf 'review       %s\n\n' "$reviews"
 # Run until any service exits. Polled, not `wait -n`: macOS ships bash 3.2, which lacks it.

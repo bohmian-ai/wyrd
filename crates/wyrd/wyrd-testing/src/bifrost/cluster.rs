@@ -1939,10 +1939,8 @@ impl WyrdTestCluster {
         }
         let (fixture, storage) = (Arc::clone(&self.fixture), Arc::clone(&self.storage));
         Ok(crate::server::on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, None))
-                .await?
-                .bind()
-                .await
+            let server = Box::pin(builder.start_with_resources(fixture, storage, None)).await?;
+            Box::pin(server.bind()).await
         })
         .await?)
     }

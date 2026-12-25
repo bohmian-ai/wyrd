@@ -494,10 +494,7 @@ fn diagnostic_metrics() -> Vec<Metric> {
             "route",
             "candidate planning, fallback authorization, and representability",
         ),
-        (
-            "admit",
-            "the admission transaction, including the capture-slot reservation",
-        ),
+        ("admit", "the admission transaction"),
         (
             "credential",
             "provider credential resolution, summed across attempts",
@@ -570,10 +567,6 @@ fn diagnostic_metrics() -> Vec<Metric> {
         (
             "pressure",
             "inside admission: the pause for process memory pressure before any reservation",
-        ),
-        (
-            "capture_slot",
-            "inside admission: a capturing call's wait for a Scribe outbox slot under its item and reserved-byte limits",
         ),
         (
             "execute",

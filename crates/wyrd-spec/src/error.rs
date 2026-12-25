@@ -1023,6 +1023,21 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// The workspace's hosted subscription is unpaid past its grace period;
+    /// `details.stage` is the [`crate::subscription::DelinquencyStage`].
+    #[error("[WYRD_AUTH_402_SUBSCRIPTION_UNPAID] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_402_SUBSCRIPTION_UNPAID",
+        status = 402,
+        title = "Workspace subscription unpaid",
+        remediation = "Do not retry. Ask a workspace administrator to read tenant/subscription and resolve the payment: at stage restricted, pay the outstanding invoice; at stage closed, an administrator can still export data and must start a new subscription; at stage review, contact the deployment's operator."
+    )]
+    SubscriptionUnpaid {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload naming the stage.
+        details: serde_json::Value,
+    },
     /// Tenant-admin get/delete targeted a row absent from the tenant.
     #[error("[WYRD_AUTH_404_ADMIN_NOT_FOUND] {message}")]
     #[wyrd_error(
@@ -4581,6 +4596,7 @@ impl WyrdError {
             | Self::PrincipalNotFound { message, details }
             | Self::AdminConflict { message, details }
             | Self::MemberLimitReached { message, details }
+            | Self::SubscriptionUnpaid { message, details }
             | Self::AdminNotFound { message, details }
             | Self::HumanConnectionRequired { message, details }
             | Self::ConnectionConflict { message, details }

@@ -4,9 +4,12 @@ mod pg_tests {
     //! begun against, including two first contacts racing with no row to
     //! lock.
 
+    use tracing::Instrument as _;
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::statements::StatementCapture;
     use wyrd_spec::auth::Sha256Hex;
+    use wyrd_sql::queries::auth::contacts::billing_contacts;
     use wyrd_sql::queries::auth::{
         consume_password_reset, insert_local_user, insert_password_reset, replace_verified_contact,
         verified_contact_for_update,
@@ -269,5 +272,122 @@ mod pg_tests {
                 "{table} refuses a tenant login with permission denied: {refused}"
             );
         }
+    }
+
+    /// Seeds Users `$2` to `$3` of workspace `$1`, each `active` with a contact
+    /// and a viewer's Role for the whole workspace.
+    const MEMBERS_SQL: &str = "
+        WITH viewer AS (
+            INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions)
+            VALUES (wyrd.uuid_v7(), $1, 'reader-' || $2,
+                    '[{\"resource\": \"card\", \"action\": \"read\"}]')
+            RETURNING id),
+        member AS (
+            INSERT INTO wyrd.auth_users (id, data_tenant_id, email, auth_type, status)
+            SELECT wyrd.uuid_v7(), $1, 'member-' || g, 'password', 'active'
+              FROM generate_series($2::int, $3::int) g
+            RETURNING id, email),
+        contact AS (
+            INSERT INTO wyrd.auth_user_contacts (data_tenant_id, user_id, address)
+            SELECT $1, id, email || '@example.test' FROM member)
+        INSERT INTO wyrd.auth_role_bindings
+               (data_tenant_id, id, role_id, user_id, scope, source)
+        SELECT $1, wyrd.uuid_v7(), viewer.id, member.id, '\"all\"', 'direct'
+          FROM viewer, member";
+
+    /// Makes the member called `$2` of workspace `$1` a `billing-$2` holding
+    /// `policy:write` over scope `$3`, through a Group of its own when `$4`.
+    const GRANT_SQL: &str = "
+        WITH member AS (
+            SELECT id FROM wyrd.auth_users WHERE data_tenant_id = $1 AND email = $2),
+        role AS (
+            INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions)
+            VALUES (wyrd.uuid_v7(), $1, 'billing-' || $2,
+                    '[{\"resource\": \"policy\", \"action\": \"write\"}]')
+            RETURNING id),
+        team AS (
+            INSERT INTO wyrd.auth_groups (data_tenant_id, id, name)
+            SELECT $1, wyrd.uuid_v7(), 'billing-' || $2 WHERE $4
+            RETURNING id),
+        joined AS (
+            INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+            SELECT $1, team.id, member.id FROM team, member)
+        INSERT INTO wyrd.auth_role_bindings
+               (data_tenant_id, id, role_id, user_id, group_id, scope, source)
+        SELECT $1, wyrd.uuid_v7(), role.id, CASE WHEN NOT $4 THEN member.id END,
+               (SELECT id FROM team), $3::jsonb, 'direct'
+          FROM role, member";
+
+    /// Only active Users who hold `policy:write` for the whole workspace are
+    /// billing contacts, directly or through a Group, each once. Finding them is
+    /// one statement at 1 and 50 members.
+    ///
+    /// # Panics
+    /// Panics when seeding fails, a contact is missing, repeated or not an
+    /// administrator, or the read grows.
+    #[tokio::test]
+    async fn billing_contacts_are_administrators_found_in_one_statement() {
+        let capture = StatementCapture::installed(&["billing_contacts"]);
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let members = async |first: i32, last: i32| {
+            sqlx::query(MEMBERS_SQL)
+                .bind(tenant.as_uuid())
+                .bind(first)
+                .bind(last)
+                .execute(&superuser)
+                .await
+                .expect("members seed");
+        };
+        let grant = async |member: &str, scope: &str, grouped: bool| {
+            sqlx::query(GRANT_SQL)
+                .bind(tenant.as_uuid())
+                .bind(member)
+                .bind(scope)
+                .bind(grouped)
+                .execute(&superuser)
+                .await
+                .expect("a grant seeds");
+        };
+        let found = async || {
+            let mut conn = fixture.tenant_conn().await.expect("connects");
+            capture.take();
+            let contacts = billing_contacts(&mut conn)
+                .instrument(tracing::info_span!("billing_contacts"))
+                .await
+                .expect("contacts read");
+            let ran = capture.take();
+            assert_eq!(ran.len(), 1, "{ran:?}");
+            let mut found: Vec<_> = contacts.into_iter().map(|(_, address)| address).collect();
+            found.sort();
+            found
+        };
+
+        members(1, 1).await;
+        assert_eq!(found().await, [""; 0], "a viewer is no contact");
+        grant("member-1", "\"all\"", false).await;
+        assert_eq!(found().await, ["member-1@example.test"]);
+
+        members(2, 50).await;
+        grant("member-2", "\"all\"", true).await;
+        grant("member-3", r#"{"space": "one"}"#, false).await;
+        grant("member-4", "\"all\"", false).await;
+        sqlx::query("UPDATE wyrd.auth_users SET status = 'suspended' WHERE email = 'member-4'")
+            .execute(&superuser)
+            .await
+            .expect("a member is suspended");
+        // Holding it twice is one message.
+        sqlx::query(
+            "INSERT INTO wyrd.auth_group_memberships (data_tenant_id, group_id, user_id)
+             SELECT $1, g.id, u.id FROM wyrd.auth_groups g, wyrd.auth_users u
+              WHERE g.data_tenant_id = $1 AND u.data_tenant_id = $1 AND u.email = 'member-1'",
+        )
+        .bind(tenant.as_uuid())
+        .execute(&superuser)
+        .await
+        .expect("a member joins");
+        let administrators = ["member-1@example.test", "member-2@example.test"];
+        assert_eq!(found().await, administrators);
     }
 }

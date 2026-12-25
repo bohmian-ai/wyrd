@@ -12,7 +12,7 @@ import { useState, type FormEvent } from 'react';
 import { Link, useParams } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Activity, ArrowRight, ChevronRight, CircleAlert, CircleCheck, Database, X } from 'lucide-react';
-import type { BudgetedResource, OperatorResourcesView, ResourceBudgetStatus, SubscriptionTerm } from '@spa/generated/contracts';
+import type { BudgetedResource, DelinquencyStage, OperatorResourcesView, ResourceBudgetStatus, SubscriptionDelinquency, SubscriptionTerm } from '@spa/generated/contracts';
 import { Button, FOCUS, Field, Input, KeyValueList, LINK, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
 import { fmtExact, fmtInstant, fmtMoney } from '@spa/lib/format';
 import { putTenantResources } from '@spa/lib/http';
@@ -131,6 +131,7 @@ function Resources({ tenantId }: { tenantId: string }) {
               Monthly ingress resets {DAY.format(nextMonth())} at 00:00 UTC{view.subscription && ', a plan allowance when its billing period ends'}. Storage
               reflects the latest measurement.
             </p>
+            {view.delinquency && <Unpaid unpaid={view.delinquency} />}
             {view.subscription && <Subscription term={view.subscription} />}
           </section>
           {editing && (
@@ -155,6 +156,33 @@ function Resources({ tenantId }: { tenantId: string }) {
         </div>
       )}
     </PlatformPage>
+  );
+}
+
+const UNPAID: Readonly<Record<DelinquencyStage, string>> = {
+  grace: 'Payment failed',
+  restricted: 'Restricted for nonpayment',
+  closed: 'Closed for nonpayment',
+  review: 'Awaiting your review',
+};
+
+/** How far the workspace's unpaid renewal has gone, and its dates from the original due time; nothing here acts on it. */
+export function Unpaid({ unpaid }: { unpaid: SubscriptionDelinquency }) {
+  const at = (instant: string) => fmtInstant(Date.parse(instant));
+  if (unpaid.settled_at) return null;
+  return (
+    <section aria-label="Unpaid renewal" className="grid gap-2 rounded-lg border border-[var(--border)] p-3 sm:p-[18px]">
+      <h2 className="m-0 text-[14px] font-semibold">Unpaid renewal · {UNPAID[unpaid.stage]}</h2>
+      <KeyValueList
+        items={[
+          { label: 'Due', value: at(unpaid.due_at) },
+          { label: 'Restricted', value: at(unpaid.restricts_at) },
+          { label: 'Closed', value: at(unpaid.closes_at) },
+          { label: 'Operator review', value: at(unpaid.review_at) },
+        ]}
+      />
+      {unpaid.stage === 'review' && <p className="m-0 text-[13px] text-[var(--muted)]">Self-service recovery ended. Nothing was erased.</p>}
+    </section>
   );
 }
 

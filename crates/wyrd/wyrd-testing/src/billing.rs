@@ -3,7 +3,8 @@
 //! [`BillingSimulator`] speaks the generic adapter contract of
 //! [`wyrd_spec::subscription`], not any vendor's: it accepts an operation once,
 //! serves its canonical record, shows a checkout page a browser can confirm or
-//! refuse, and sends signed notices. Each simulator owns its accounts, charges,
+//! refuse and a portal page it can pay an unpaid invoice on, and sends signed
+//! notices. Each simulator owns its accounts, charges,
 //! clock and request log, so tests never share billing state. Tests script the
 //! provider's side: what a checkout does, when it happened, outages, held
 //! answers, records that disagree with what Wyrd reserved, and which notices
@@ -34,8 +35,9 @@ use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::CurrencyCode;
 use wyrd_spec::ids::SubscriptionOperationId;
 use wyrd_spec::subscription::{
-    AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityReceipt,
-    AuthorityRequest, NOTICE_SIGNATURE_HEADER, SubscriptionCatalog, SubscriptionNotice,
+    AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityPortal,
+    AuthorityPortalRequest, AuthorityReceipt, AuthorityRequest, InvoiceNotice,
+    NOTICE_SIGNATURE_HEADER, OperationNotice, SubscriptionCatalog, SubscriptionNotice,
 };
 
 use crate::github::HeldAnswer;
@@ -181,6 +183,10 @@ struct SimulatorState {
     /// Whether invoices wait for [`BillingSimulator::collect`] instead of being
     /// paid when accepted.
     collects_later: bool,
+    /// Whether collecting an invoice fails instead of only waiting.
+    fails: bool,
+    /// Open portal pages, by session: the workspace and where each returns.
+    portals: BTreeMap<Uuid, AuthorityPortalRequest>,
     /// Every server-to-server request, in order.
     requests: Vec<BillingRequest>,
     /// The provider's clock; the host's when unset.
@@ -435,15 +441,74 @@ impl BillingSimulator {
         self.state().collects_later = true;
     }
 
-    /// Collect every unpaid invoice now, less its credits.
+    /// Refuse the payment of every unpaid invoice now and of later ones when
+    /// they arrive, until [`Self::collect`]. A retry that fails again changes
+    /// nothing.
+    pub fn fail_collection(&self) {
+        let mut state = self.state();
+        (state.collects_later, state.fails) = (true, true);
+        let now = state.clock();
+        for accepted in &mut state.documents {
+            if matches!(accepted.document, BillingDocument::Invoice(_))
+                && accepted.receipt.paid_at.is_none()
+            {
+                accepted.receipt.failed_at.get_or_insert(now);
+            }
+        }
+    }
+
+    /// Collect every unpaid invoice now, less its credits, and later ones when
+    /// they arrive if collecting them failed until now.
     pub fn collect(&self) {
         let mut state = self.state();
+        if std::mem::take(&mut state.fails) {
+            state.collects_later = false;
+        }
         let now = state.clock();
         for accepted in &mut state.documents {
             if matches!(accepted.document, BillingDocument::Invoice(_)) {
                 accepted.receipt.paid_at.get_or_insert(now);
+                accepted.receipt.failed_at = None;
             }
         }
+    }
+
+    /// The invoices of `tenant` in the order they arrived, with whether each is
+    /// paid.
+    fn invoices(&self, tenant: DataTenantId) -> Vec<(Uuid, bool)> {
+        let state = self.state();
+        let own = state.documents.iter().filter(|accepted| {
+            matches!(accepted.document, BillingDocument::Invoice(_))
+                && accepted.receipt.tenant_id == tenant
+        });
+        own.map(|accepted| {
+            (
+                accepted.receipt.document_id,
+                accepted.receipt.paid_at.is_some(),
+            )
+        })
+        .collect()
+    }
+
+    /// Send the signed notices of `tenant`'s invoices to the Wyrd server at
+    /// `base`, and return its answers.
+    ///
+    /// # Errors
+    /// Returns the transport failure when the server cannot be reached.
+    pub async fn notify_invoices(
+        &self,
+        base: &str,
+        tenant: DataTenantId,
+    ) -> Result<Vec<StatusCode>, reqwest::Error> {
+        let mut answers = Vec::new();
+        for (invoice_id, _) in self.invoices(tenant) {
+            let (body, signature) = self.sign(&SubscriptionNotice::Invoice(InvoiceNotice {
+                tenant_id: tenant,
+                invoice_id,
+            }));
+            answers.push(send_notice(base, body, &signature).await?);
+        }
+        Ok(answers)
     }
 
     /// Where the money of every accepted invoice and credit is.
@@ -575,11 +640,18 @@ impl BillingSimulator {
         tenant: DataTenantId,
         operation: SubscriptionOperationId,
     ) -> (String, String) {
-        let body = serde_json::to_string(&SubscriptionNotice {
+        self.sign(&SubscriptionNotice::Operation(OperationNotice {
             tenant_id: tenant,
             operation_id: operation,
-        })
-        .expect("a notice encodes");
+        }))
+    }
+
+    /// `notice`'s raw body and the signature header's value.
+    ///
+    /// # Panics
+    /// Panics when the notice cannot be encoded.
+    fn sign(&self, notice: &SubscriptionNotice) -> (String, String) {
+        let body = serde_json::to_string(notice).expect("a notice encodes");
         let tag = wyrd_crypt::hmac_sha256(self.inner.notice_secret.as_bytes(), body.as_bytes());
         (body, hex::encode(tag))
     }
@@ -649,6 +721,9 @@ fn router(inner: std::sync::Weak<Inner>) -> Router {
         .route("/v1/credits/{document}", put(credit))
         .route("/checkout/{operation}/{checkout}", get(checkout))
         .route("/checkout/{operation}/{checkout}/settle", post(settle))
+        .route("/v1/portal-sessions/{session}", put(open_portal))
+        .route("/portal/{session}", get(portal))
+        .route("/portal/{session}/pay", post(pay_portal))
         .route("/outage", post(outage))
         .with_state(inner)
 }
@@ -803,6 +878,8 @@ impl BillingSimulator {
             }
         };
         let (tax, total) = state.taxed(amount, currency);
+        let failed_at =
+            (state.fails && matches!(document, BillingDocument::Invoice(_))).then_some(now);
         let receipt = AuthorityReceipt {
             document_id: id,
             tenant_id,
@@ -811,6 +888,7 @@ impl BillingSimulator {
             tax,
             total,
             paid_at,
+            failed_at,
         };
         state.documents.push(Accepted {
             document,
@@ -968,6 +1046,80 @@ async fn settle(
         }
     }
     Ok(Redirect::to(&return_url))
+}
+
+/// Open a portal page for one workspace.
+///
+/// # Errors
+/// Returns the status [`BillingSimulator::admit`] refuses with, and `503` once
+/// every handle dropped.
+async fn open_portal(
+    State(inner): Shared,
+    Path(session): Path<Uuid>,
+    headers: HeaderMap,
+    Json(request): Json<AuthorityPortalRequest>,
+) -> Result<Json<AuthorityPortal>, StatusCode> {
+    let simulator = alive(&inner)?;
+    simulator.admit(&headers)?;
+    let url = simulator
+        .inner
+        .origin
+        .join(&format!("/portal/{session}"))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let tenant_id = request.tenant_id;
+    simulator.state().portals.insert(session, request);
+    Ok(Json(AuthorityPortal {
+        tenant_id,
+        url: url.into(),
+    }))
+}
+
+/// The portal page: how many invoices are unpaid, and the ways to pay or leave.
+///
+/// # Errors
+/// Returns `404` for an unknown session and `503` once every handle dropped.
+async fn portal(
+    State(inner): Shared,
+    Path(session): Path<Uuid>,
+) -> Result<Html<String>, StatusCode> {
+    let simulator = alive(&inner)?;
+    let opened = simulator.state().portals.get(&session).cloned();
+    let opened = opened.ok_or(StatusCode::NOT_FOUND)?;
+    let unpaid = simulator.invoices(opened.tenant_id);
+    let unpaid = unpaid.iter().filter(|(_, paid)| !paid).count();
+    Ok(Html(format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+         <title>Simulated billing portal</title><h1>Simulated billing portal</h1>\
+         <p>Local billing simulation. No payment is taken.</p>\
+         <p>Unpaid invoices: {unpaid}</p>\
+         <form method=\"post\" action=\"/portal/{session}/pay\">\
+         <button>Pay outstanding invoices</button></form>\
+         <p><a href=\"{}\">Return to Wyrd</a></p></html>",
+        opened.return_url
+    )))
+}
+
+/// Pay what the session's workspace owes, send the notices and return the
+/// browser to Wyrd.
+///
+/// # Errors
+/// Returns `404` for an unknown session and `503` once every handle dropped.
+async fn pay_portal(
+    State(inner): Shared,
+    Path(session): Path<Uuid>,
+) -> Result<Redirect, StatusCode> {
+    let simulator = alive(&inner)?;
+    let opened = simulator.state().portals.get(&session).cloned();
+    let opened = opened.ok_or(StatusCode::NOT_FOUND)?;
+    simulator.collect();
+    let server = simulator.state().server.clone();
+    if let Some(server) = server
+        && let Err(error) = simulator.notify_invoices(&server, opened.tenant_id).await
+    {
+        // A lost notice is the provider's ordinary failure; Wyrd asks later.
+        tracing::warn!(%error, "a simulated notice was not delivered");
+    }
+    Ok(Redirect::to(&opened.return_url))
 }
 
 /// The outage form.

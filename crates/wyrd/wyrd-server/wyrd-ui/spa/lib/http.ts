@@ -27,6 +27,7 @@ import type {
   BrowserSessionsResponse,
   BrowserSessionView,
   CancelExecutionResponse,
+  BillingPortalResponse,
   ChangeSubscriptionRequest,
   ChangeSubscriptionResponse,
   CardFilePreview,
@@ -1592,6 +1593,13 @@ export async function postSubscription(tenantKey: string, body: ChangeSubscripti
   const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/tenant/subscription'), 201, { body }), 201);
   if (raw.checkout === undefined) malformed(201);
   return raw as unknown as ChangeSubscriptionResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/tenant/subscription/portal` (201): a short-lived page to pay an outstanding invoice on. */
+export async function postBillingPortal(tenantKey: string): Promise<BillingPortalResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/tenant/subscription/portal'), 201), 201);
+  if (typeof raw.url !== 'string') malformed(201);
+  return raw as unknown as BillingPortalResponse;
 }
 
 /** `DELETE /v1/tenants/{tenantKey}/tenant/subscription/scheduled/{schedule_id}` (204): keeps the current plan past the end of its cycle, unless the scheduled change is no longer that one. */

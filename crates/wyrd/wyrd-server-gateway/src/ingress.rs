@@ -151,7 +151,7 @@ impl GatewayIngress {
             .unwrap_or_else(RequestId::now_v7);
         let root = workload_uid_header(request.headers());
         let verifying = async {
-            match (credential, root) {
+            let verified = match (credential, root) {
                 (Err(error), _) | (_, Err(error)) => Err(error),
                 (Ok(GatewayCredential::AccessToken(token)), Ok(root)) => {
                     match verify_access_token(
@@ -191,7 +191,10 @@ impl GatewayIngress {
                         )
                         .await
                 }
-            }
+            }?;
+            // A closed subscription refuses its members even model and batch reads.
+            state.admit_caller(verified.principal()).await?;
+            Ok(verified)
         };
         let verified = tokio::time::timeout_at(deadline, verifying)
             .await

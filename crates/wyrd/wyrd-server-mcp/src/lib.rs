@@ -283,16 +283,22 @@ impl WyrdMcpHandler {
     }
 
     /// Run catalogued operation `name` with `arguments` through its existing
-    /// typed adapter. A normal write of a workspace over its plan's seats is
-    /// refused first.
+    /// typed adapter. A normal write of a workspace over its plan's seats or
+    /// unpaid, and any operation a closed subscription no longer allows its
+    /// caller, is refused first.
     async fn invoke_operation(
         &self,
         name: &str,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+        self.state
+            .registry
+            .admit_caller(&caller.principal)
+            .await
+            .map_err(wyrd_error_to_mcp)?;
         if discovery::needs_seats(name) {
-            let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
             self.state
                 .registry
                 .admit(caller.data_tenant_id, &[])

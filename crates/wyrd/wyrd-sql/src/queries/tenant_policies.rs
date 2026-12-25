@@ -20,7 +20,7 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Error};
 use uuid::Uuid;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::subscription::CycleUsage;
+use wyrd_spec::subscription::{CycleUsage, DelinquencyStage};
 use wyrd_spec::tenant_policy::{TenantResourcePolicyV1, UsagePricingDocument};
 
 use crate::{OperatorPool, TenantConn};
@@ -85,6 +85,8 @@ pub struct TenantPolicyEntryRow {
     pub cycle_ends_at: Option<DateTime<Utc>>,
     /// Ingress measured in that cycle, once measured.
     pub cycle_usage: Option<Json<CycleUsage>>,
+    /// How far the subscription's unpaid renewal has gone; absent without one.
+    pub delinquency: Option<Json<DelinquencyStage>>,
 }
 
 /// One tenant's cache entry with what the operator's view adds to it.
@@ -162,7 +164,10 @@ SELECT p.data_tenant_id, p.revision, p.has_budget,
            OFFSET COALESCE((p.operator_resources->>'member_limit')::integer,
                            (p.plan_resources->>'member_limit')::integer) LIMIT 1
        ) AS over_seat_limit,
-       c.starts_at AS cycle_starts_at, c.ends_at AS cycle_ends_at, c.usage AS cycle_usage
+       c.starts_at AS cycle_starts_at, c.ends_at AS cycle_ends_at, c.usage AS cycle_usage,
+       (SELECT d.delinquency->'stage' FROM wyrd.subscription_cycles d
+         WHERE d.data_tenant_id = p.data_tenant_id
+           AND d.delinquency IS NOT NULL AND d.delinquency->>'ended' IS NULL) AS delinquency
   FROM wyrd.tenant_policies p
   CROSS JOIN (
       SELECT date_trunc('day', statement_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS day_start,

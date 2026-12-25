@@ -713,7 +713,8 @@ impl<'a> GithubPullRequests<'a> {
             Ok(()) => Ok(()),
             Err(
                 error @ (WyrdError::ResourceBudgetExceeded { .. }
-                | WyrdError::MemberLimitReached { .. }),
+                | WyrdError::MemberLimitReached { .. }
+                | WyrdError::SubscriptionUnpaid { .. }),
             ) => Err(error),
             Err(error) => return Err(error),
         };

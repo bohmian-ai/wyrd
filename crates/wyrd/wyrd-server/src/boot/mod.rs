@@ -633,7 +633,9 @@ impl AppState {
             .reconcile(&operator_pool)
             .await
             .map_err(Box::new)?;
-        let tenant_policies = Arc::<wyrd_server_auth::TenantPolicies>::default();
+        let tenant_policies = Arc::new(wyrd_server_auth::TenantPolicies::new(
+            config.billing.authority_origin.is_some(),
+        ));
         let ingress_admission = tenant_policies.ingress_admission(operator_pool.clone());
         let ingress_budget_observer: Arc<dyn bifrost_oracle::usage::IngressBudgetObserver> =
             Arc::clone(tenant_policies.ingress_budget()) as _;

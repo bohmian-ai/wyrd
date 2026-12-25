@@ -1108,6 +1108,8 @@ export function parseHomeSearch(raw: RawSearch): SearchResult<RawSearch> {
 export interface UsageSearch {
   readonly month?: string;
   readonly view?: 'chart' | 'table';
+  /** The billing portal sent the browser here; it says nothing about payment. */
+  readonly billing?: 'returned';
 }
 
 export function parseUsageSearch(raw: RawSearch): SearchResult<UsageSearch> {
@@ -1115,6 +1117,7 @@ export function parseUsageSearch(raw: RawSearch): SearchResult<UsageSearch> {
     closed(raw, {
       month: matching(raw, 'month', /^20\d\d-(?:0[1-9]|1[0-2])$/, 'a month such as 2026-11'),
       view: oneOf(raw, 'view', ['chart', 'table']),
+      billing: oneOf(raw, 'billing', ['returned']),
     }),
   );
 }

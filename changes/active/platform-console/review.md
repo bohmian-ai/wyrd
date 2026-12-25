@@ -309,3 +309,20 @@ equal-rate aggregated excess lines, pinning hosted 1-statement status and
 waits, and verifying `VIS-1` / `AC-1` against the approved Usage, Billing,
 Lifecycle, and Quota studies across 108 Playwright captures. Evidence is
 recorded in [TASK-030-plans.md](tasks/TASK-030-plans.md).
+
+## TASK-031 · Recovery
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `22f7e039aa` (base `3f556ee083`, Round-1 `47847050d8`,
+Round-2 `c822ca92f8`) after closing `STORE-1` via maintainer-approved PR `#293`
+(`3f556ee083`, migration `20261211100000_subscription_delinquency.sql`),
+enforcing day-90 operator review against late checkouts while preserving
+pre-deadline late-delivered settlement, triggering immediate administrator
+notices directly on first confirmed failure (plus reminders through outages on
+days 7, 13, 14, 30, and 83 against exact deadlines from original due time),
+surfacing the oldest unpaid final excess invoice on closed subscriptions with
+polling termination once settled, proving indexed SQL plans for invoice and
+role-binding contact lookups and `PERF-2` warm-cache zero-SQL budgets across
+HTTP, gRPC, direct execution, Gateway, ingest, and MCP, and verifying `VIS-1` /
+`AC-1` across all 112 recovery and 8 operator referral Playwright captures.
+Evidence is recorded in [TASK-031-recovery.md](tasks/TASK-031-recovery.md).

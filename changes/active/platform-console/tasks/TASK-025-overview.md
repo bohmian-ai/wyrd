@@ -28,7 +28,7 @@ Base `1a87910fa`. No migration, API route or contract was added or changed, so `
 | --- | --- |
 | 1 | `Settings Overview matches the pages that own its figures` (Board): real Gateway calls, two nonzero ingress sources, stored standalone objects and an invitation the server recorded as undelivered because its mail relay refused the connection. It compares the displayed figures with the page's own answers, those answers with the full Usage report and the Gateway counts and costs sections, and checks both time windows, every link, the four kinds of attention item and the Account page. |
 | 1, refusals | `Settings Overview reads once and refuses each section alone` (Board) refuses each of the ten reads in turn and expects only that answer to disappear. A role without the permissions for five of them gets the server's own refusals beside the sections it may read. With invitations, budgets and deployments all refused, the page says they could not be checked. |
-| 2, browser | The same case: one session read, then ten reads that overlap in one wave. A fresh return reads nothing. A failing read sends two automatic retries, then one on Retry, and no sibling is read again. |
+| 2, browser | The same case: one session read, then ten reads that overlap in one wave, and no other request. Every request the page sends is counted, the shell's included, so an added read fails the case. A fresh return reads nothing. A failing read sends two automatic retries, then one on Retry, and no sibling is read again. |
 | 2, server | `pg_principal_roles::console_overview_owner_costs` pins the reads below at 1 and 50 rows, then issues all ten together. |
 | VIS-1 | Both cases capture the page at 1440, 1280 and 390 in both themes, compared with `design/new_style/workspace-overview`. |
 
@@ -54,7 +54,7 @@ Base `1a87910fa`. No migration, API route or contract was added or changed, so `
 
 ### For review
 
-- **Shell profile read.** A cold Overview sends the session read, the ten Overview reads and the shell's shared `GET /principals/me`: twelve requests in two waves, against the stated eleven. Every workspace page sends that profile read, and earlier tasks counted it separately. It is counted separately here too, and the case pins the product total at eleven.
+- **Header name.** The shell does not send its `GET /principals/me` on Overview, so a cold load costs the stated eleven requests: the session read and ten Overview reads. The header shows a profile already read in this session. On a cold load it shows the username, or the workspace name for an SSO-only user, until another page reads the profile.
 - **Password sign-in** reads "Allowed by policy" or "Not allowed", where the study shows "Enabled". The deployment can also turn passwords off, and none of the ten reads reports that.
 - **Exhausted budgets** of one person or Service account read "Account … budget", because the name needs a principal lookup. Controls shows it.
 

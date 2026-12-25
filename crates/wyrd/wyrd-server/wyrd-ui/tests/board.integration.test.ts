@@ -4820,12 +4820,10 @@ const OVERVIEW_READS = [
   ['GET', '/usage/summary', 'Usage'],
 ] as const;
 
-/** Overview's own product requests so far; the shell reads the viewer's profile beside them. */
-const overviewRequests = (j: Journey) =>
-  j.recorder.byCategory('product').filter(({ path }) => !path.endsWith('/principals/me'));
-/** Those requests as `METHOD path`, without tenant or query, in a stable order. */
+/** Every product request so far, the shell's included, as `METHOD path`, without tenant or query, in a stable order. */
 const overviewRoutes = (j: Journey, tenant: string) =>
-  overviewRequests(j)
+  j.recorder
+    .byCategory('product')
     .map(({ method, path }) => `${method} ${path.split('?')[0].replace(`/v1/tenants/${tenant}`, '')}`)
     .toSorted();
 const EXPECTED_ROUTES = OVERVIEW_READS.map(([method, path]) => `${method} ${path}`).toSorted();
@@ -5052,15 +5050,19 @@ test(
       await j.signIn(admin.username, settings);
       await settle(j);
 
-      // Cold entry: the session, then ten reads at once beside the shell's profile.
+      // Cold entry: the session, then ten reads at once and nothing else, the shell included.
       await cold(j);
       expect(overviewRoutes(j, tenant)).toEqual(EXPECTED_ROUTES);
       const session = j.recorder.byCategory('session');
       expect(session).toHaveLength(1);
-      expect(j.recorder.byCategory('product')).toHaveLength(11);
-      j.recorder.assertProductBudget({ maxWaves: 1, parallelPaths: overviewRequests(j).map(({ path }) => path) });
-      for (const { startMs } of overviewRequests(j)) expect(startMs).toBeGreaterThanOrEqual(session[0].endMs!);
-      console.info(`OVERVIEW_COLD=${JSON.stringify(j.recorder.byCategory('product').map(({ method, path, startMs, endMs }) => [method, path, startMs, endMs]))}`);
+      const reads = j.recorder.byCategory('product');
+      expect(j.recorder.all().filter(({ category }) => category !== 'module' && category !== 'asset').map(({ path }) => path.split('?')[0]).toSorted()).toEqual(
+        [settings, ...[...session, ...reads].map(({ path }) => path.split('?')[0])].toSorted(),
+      );
+      expect(session.length + reads.length).toBe(11);
+      j.recorder.assertProductBudget({ maxRequests: 10, maxWaves: 1, parallelPaths: reads.map(({ path }) => path) });
+      for (const { startMs } of reads) expect(startMs).toBeGreaterThanOrEqual(session[0].endMs!);
+      console.info(`OVERVIEW_COLD=${JSON.stringify(reads.map(({ method, path, startMs, endMs }) => [method, path, startMs, endMs]))}`);
 
       // A fresh return reads nothing.
       await j.page.getByRole('link', { name: 'Registry', exact: true }).first().click();
@@ -5087,10 +5089,10 @@ test(
       const down = await intercept(j.page, requestTo('GET', '/integrations/github'), answerProblem(503, 'WYRD_STORE_503_UNAVAILABLE'), 3);
       await cold(j);
       await waitVisible(j.page.getByText('GitHub status unavailable'));
-      expect([down.hits(), overviewRequests(j).length]).toEqual([3, 12]);
+      expect([down.hits(), j.recorder.byCategory('product').length]).toEqual([3, 12]);
       await j.page.getByRole('button', { name: 'Retry: GitHub status' }).click();
       expect((await figure(j, 'Integrations', 'GitHub')).value).toBe('Connected');
-      expect(overviewRequests(j)).toHaveLength(13);
+      expect(j.recorder.byCategory('product')).toHaveLength(13);
       await down.stop();
 
       // Nothing that could need attention was read, so nothing is called healthy.

@@ -294,9 +294,12 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   }, [controller, reconcileSession, validTenant]);
 
   // Shared profile query: identical queryOptions key as AccountPage so cold Account makes exactly 1 request.
+  // Settings Overview spends its whole request budget on its sections, so there the shell shows a
+  // profile already read, or the name the session carries.
+  const onOverview = /^\/t\/[^/]+\/settings\/?$/.test(pathname);
   const profileQuery = useQuery({
     ...profileQueryOptions(tenantKey, session?.principal_id ?? ''),
-    enabled: Boolean(session) && !hidden,
+    enabled: Boolean(session) && !hidden && !onOverview,
   });
 
   // Profile expiry ends the session; a refused profile is suppressed by the session's QueryClient.

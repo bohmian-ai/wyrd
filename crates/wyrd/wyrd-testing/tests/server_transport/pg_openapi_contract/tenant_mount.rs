@@ -8,16 +8,18 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 
 /// Every operation added since the tenant mount, as it is served: tenant
 /// discovery and permissions, cancelling a platform re-authentication,
-/// workspace reservation, the Home, Observe and
+/// workspace reservation, the Home, Gateway usage, Observe, usage summary and
 /// Verify reads, short links, Bifrost bulk load, and notification
 /// destinations with their test send.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 40] = [
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 45] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
     "POST /platform/tenants/{tenant_id}/owner-invitation",
     "DELETE /platform/tenants/{tenant_id}/owner-invitation",
     "GET /v1/access/permissions",
+    "POST /v1/tenants/{tenantKey}/admin/gateway/usage/models",
+    "POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary",
     "POST /v1/tenants/{tenantKey}/analytics/home/services",
     "POST /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/bulk-load",
     "POST /v1/tenants/{tenantKey}/destination-tests",
@@ -44,11 +46,14 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 40] = [
     "POST /v1/tenants/{tenantKey}/observe/values",
     "POST /v1/tenants/{tenantKey}/short-links",
     "GET /v1/tenants/{tenantKey}/short-links/{link_id}",
+    "GET /v1/tenants/{tenantKey}/usage/summary",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/group-members",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/inputs/{slot}",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}/text",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/review",
+    "POST /v1/tenants/{tenantKey}/verification/reviews/members",
+    "POST /v1/tenants/{tenantKey}/verification/reviews/search",
     "POST /v1/tenants/{tenantKey}/verification/search",
     "POST /v1/tenants/{tenantKey}/verification/summary",
     "POST /v1/tenants/{tenantKey}/verification/values",

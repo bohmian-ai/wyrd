@@ -75,6 +75,12 @@ impl SpaAssets {
                 "/t/{tenantKey}/settings/account",
                 get(serve_tenant_document),
             )
+            .route("/t/{tenantKey}/settings/people", get(serve_tenant_document))
+            .route("/t/{tenantKey}/settings/roles", get(serve_tenant_document))
+            .route(
+                "/t/{tenantKey}/settings/service-accounts",
+                get(serve_tenant_document),
+            )
             .route(
                 "/t/{tenantKey}/settings/sign-in",
                 get(serve_tenant_document),
@@ -95,18 +101,33 @@ impl SpaAssets {
                 "/t/{tenantKey}/settings/gateway",
                 get(serve_tenant_document),
             )
+            .route("/t/{tenantKey}/settings/usage", get(serve_tenant_document))
             .route("/t/{tenantKey}/verify", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/verify/executions/{executionId}",
                 get(serve_tenant_resource_document),
             )
             .route("/t/{tenantKey}/pulls", get(serve_tenant_document))
+            .route(
+                "/t/{tenantKey}/pulls/{host}/{repositoryId}/{number}",
+                get(serve_pull_request_document),
+            )
+            .route("/t/{tenantKey}/repositories", get(serve_tenant_document))
+            .route(
+                "/t/{tenantKey}/repositories/declare/{repositoryId}",
+                get(serve_tenant_resource_document),
+            )
+            .route(
+                "/t/{tenantKey}/settings/integrations",
+                get(serve_tenant_document),
+            )
             .route("/t/{tenantKey}/observe", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/observe/traces/{traceId}",
                 get(serve_tenant_resource_document),
             )
             .route("/t/{tenantKey}/cards", get(serve_tenant_document))
+            .route("/t/{tenantKey}/cards/detail", get(serve_tenant_document))
             .route("/t/{tenantKey}/query", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/dashboards/{dashboardId}",
@@ -357,6 +378,22 @@ async fn serve_tenant_resource_document(
     headers: HeaderMap,
 ) -> Response {
     if TenantSlug::new(tenant_key).is_err() || !is_safe_asset_path(&resource_id) {
+        return plain_text(StatusCode::NOT_FOUND, "page not found");
+    }
+    assets.document_response(&headers)
+}
+
+/// Serve the anonymous SPA HTML shell for a pull request's review page, named by
+/// provider host, stable repository id and pull request number.
+async fn serve_pull_request_document(
+    State(assets): State<SpaAssets>,
+    Path((tenant_key, host, repository_id, number)): Path<(String, String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let safe = [&host, &repository_id, &number]
+        .into_iter()
+        .all(|segment| is_safe_asset_path(segment));
+    if TenantSlug::new(tenant_key).is_err() || !safe {
         return plain_text(StatusCode::NOT_FOUND, "page not found");
     }
     assets.document_response(&headers)
@@ -703,8 +740,16 @@ mod tests {
         // and /platform, /platform/ui, and registered /platform/ui/* sub-pages serve HTML.
         for path in [
             "/t/assets/settings/account",
+            "/t/acme/settings/usage",
             "/t/v1/login",
             "/t/acme/pulls",
+            "/t/acme/pulls/github.com/4242/7",
+            "/t/acme/repositories",
+            "/t/acme/repositories/declare/4242",
+            "/t/acme/settings/integrations",
+            "/t/acme/settings/people",
+            "/t/acme/settings/roles",
+            "/t/acme/settings/service-accounts",
             "/t/acme/settings/sign-in",
             "/t/acme/settings/secrets",
             "/t/acme/settings/integrations/notifications",
@@ -739,6 +784,7 @@ mod tests {
             "/t/Acme/settings/account",
             "/t/acme.corp/login",
             "/t/-bad/login",
+            "/t/acme/pulls/..%2Fsecret/4242/7",
             "/platform/tenants",
             "/platform/admins",
             "/platform/browser/session",

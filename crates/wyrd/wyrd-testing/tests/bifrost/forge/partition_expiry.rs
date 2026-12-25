@@ -785,7 +785,7 @@ async fn record_usage(
     let summary = UsageSummary {
         meter_version: USAGE_METER_VERSION,
         entries: vec![UsageEntry {
-            hour_start_micros: at.timestamp_micros(),
+            accepted_at_micros: at.timestamp_micros(),
             source: UsageSource::CustomData,
             bytes,
             rows: 1,

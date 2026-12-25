@@ -1183,6 +1183,7 @@ impl HistoryReader {
                                     ORDER BY recorded_at DESC) AS pick \
                                FROM objects \
                               WHERE origin = '{file}' AND state = '{completed}' \
+                                AND {SUBJECT_CARD_UID} IS NOT NULL \
                                 AND storage_path NOT IN (\
                                     SELECT storage_path FROM objects \
                                      WHERE state = '{deleted}') \

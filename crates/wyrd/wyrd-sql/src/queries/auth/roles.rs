@@ -153,6 +153,12 @@ ON CONFLICT (data_tenant_id, name) DO UPDATE
   SET permissions = EXCLUDED.permissions
 ";
 
+const CREATE_ROLE_SQL: &str = r"
+INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions, builtin)
+VALUES ($1, $2, $3, $4, false)
+ON CONFLICT (data_tenant_id, name) DO NOTHING
+";
+
 const DELETE_ROLE_SQL: &str = r"
 DELETE FROM wyrd.auth_roles
  WHERE data_tenant_id = wyrd.current_tenant()
@@ -187,6 +193,30 @@ pub async fn insert_role(
         .execute(&mut **conn.transaction())
         .await?;
     Ok(())
+}
+
+/// Create a custom role, leaving any role that already has `name` untouched.
+///
+/// Returns whether this call created it. A competing uncommitted insert of
+/// the same name is waited for, so of any concurrent creates exactly one
+/// returns `true`.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn create_role(
+    conn: &mut TenantConn<'_>,
+    id: Uuid,
+    name: &RoleRef,
+    permissions: &serde_json::Value,
+) -> Result<bool, sqlx::Error> {
+    let created = sqlx::query(CREATE_ROLE_SQL)
+        .bind(id)
+        .bind(conn.data_tenant_id().as_uuid())
+        .bind(name.as_str())
+        .bind(permissions)
+        .execute(&mut **conn.transaction())
+        .await?;
+    Ok(created.rows_affected() == 1)
 }
 
 /// Look up a role by id.

@@ -75,11 +75,14 @@ export function InspectorNote({ icon: Icon, children }: { icon: LucideIcon; chil
   );
 }
 
-/** A titled part of the inspector. */
-export function InspectorSection({ title, children }: { title: string; children: ReactNode }) {
+/** A titled part of the inspector, with its own action on the right. */
+export function InspectorSection({ title, action, children }: { title: string; action?: ReactNode; children?: ReactNode }) {
   return (
     <section aria-label={title}>
-      <h3 className="m-0 border-b border-[var(--border)] bg-[var(--surface-2)] px-4 py-2.5 text-[14px] font-semibold text-[var(--text)]">{title}</h3>
+      <div className="flex min-h-[42px] items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-2)] px-4 py-1">
+        <h3 className="m-0 text-[14px] font-semibold text-[var(--text)]">{title}</h3>
+        {action}
+      </div>
       {children}
     </section>
   );

@@ -24,6 +24,7 @@ use wyrd_server_foundation::{LimitsConfig, ServerSettings};
 use wyrd_server_gateway::Gateway;
 use wyrd_server_gateway::GatewayConfig;
 use wyrd_server_mcp::Mcp;
+use wyrd_server_registry::storage::coverage::StorageProducer;
 use wyrd_server_verification::Verification;
 use wyrd_sql::WyrdPostgres;
 use wyrd_storage::StorageHandle;
@@ -187,6 +188,10 @@ pub fn shell_owners(
             operator_secrets.clone(),
             wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
             Vec::new(),
+        )),
+        storage_producer: Arc::new(StorageProducer::new(
+            Arc::clone(&storage),
+            Arc::clone(&postgres),
         )),
         postgres,
         storage,

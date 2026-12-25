@@ -29,9 +29,10 @@ use wyrd_spec::analytics::{
     AssetReferenceList, AssetRevisionList, AssetRevisionRef, AssetRevisionSummary, BindingContext,
     COLLECTION_PAGE_SIZE, ChartDefinition, ChartQuery, CopyAnalyticsAssetRequest,
     CreateAnalyticsAssetRequest, DashboardDefinition, DashboardExecution, DashboardPanel,
-    DashboardPreset, DefinitionError, ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest,
-    ExecuteDashboardRequest, ExecutedQuery, ExecutionOutcome, ExecutionSelections, ExecutionTarget,
-    GrantAssetAccessRequest, LIST_PAGE_SIZE, ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS,
+    DashboardPreset, DeclaredChart, DefinitionError, ExecuteAnalyticsRequest,
+    ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest, ExecutedQuery, ExecutionOutcome,
+    ExecutionSelections, ExecutionTarget, GrantAssetAccessRequest, LIST_PAGE_SIZE,
+    ListAnalyticsAssetsQuery, MAX_CONCURRENT_PANEL_READS, MAX_DASHBOARD_PANELS,
     MAX_EXECUTION_DEFINITIONS, MAX_RESULT_ROWS, PanelChart, PanelExecution, PanelLayout,
     ParameterBinding, QueryDefinition, RangeSpec, ResolvedPopulation, ResolvedRange,
     SelectAnalyticsHomeRequest, SetMaintainerRequest, TimeseriesMark, UpdateAnalyticsAssetRequest,
@@ -2648,11 +2649,17 @@ impl<'a> Analytics<'a> {
     /// refused, never omitted, when the caller cannot read it. Every read of
     /// the request shares one deduplication and concurrency bound.
     ///
+    /// A Service preset reads that exact version once for its declared
+    /// charts, then runs them as a family run of its name, with
+    /// [`service_starters_definition`] when the family has no dashboard.
+    ///
     /// # Errors
     /// `WYRD_ANALYTICS_400_INVALID_DEFINITION` for an invalid definition,
     /// `WYRD_SPEC_400_VALIDATION` for too many definitions, a panel id used
-    /// twice, a preset with `batches`, `family` or a scope, or `family`
-    /// without a scope or Service name, the Service read
+    /// twice, a preset with `batches`, `family` or a scope, a Service preset
+    /// with another Service selected or more declared charts than one
+    /// execution runs, or `family` without a scope or Service name, the
+    /// Service read
     /// refusal of a scoped or family run, `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`
     /// for an unreadable family dashboard, an undeclared or mistyped
     /// variable, and an internal error.
@@ -2666,9 +2673,14 @@ impl<'a> Analytics<'a> {
                 details: json!({ "field": field }),
             })
         };
-        let primary = match (request.definition, request.preset) {
-            (Some(def), None) => def,
-            (None, Some(DashboardPreset::HomeStarters)) => home_starters_definition(),
+        let mut service = None;
+        let primary = match (request.definition, &request.preset) {
+            (Some(def), None) => Some(def),
+            (None, Some(DashboardPreset::HomeStarters)) => Some(home_starters_definition()),
+            (None, Some(DashboardPreset::Service(scope))) => {
+                service = Some(&scope.service_uid);
+                None
+            }
             (Some(_), Some(_)) => {
                 return Err(refused(
                     "specify either `definition` or `preset`, not both",
@@ -2687,17 +2699,22 @@ impl<'a> Analytics<'a> {
                 (!request.batches.is_empty(), "batches"),
                 (request.family, "family"),
                 (request.selections.scope.is_some(), "selections.scope"),
+                (
+                    service.is_some() && request.selections.service.is_some(),
+                    "selections.service",
+                ),
             ]
             .into_iter()
             .find_map(|(given, field)| given.then_some(field))
         {
             return Err(refused(
-                "a preset runs alone, over everything the caller can read",
+                "a preset runs alone and chooses its own Service population",
                 field,
             ));
         }
-        let definitions = std::iter::once(&primary)
-            .chain(&request.batches)
+        let mut definitions = primary
+            .into_iter()
+            .chain(request.batches)
             .collect::<Vec<_>>();
         if definitions.len() > MAX_EXECUTION_DEFINITIONS {
             return Err(refused(
@@ -2721,11 +2738,29 @@ impl<'a> Analytics<'a> {
         }
         let now = chrono::Utc::now();
         let mut conn = tenant_conn(&self.state.postgres, self.caller).await?;
-        let population = self
-            .population(&mut conn, &request.selections, request.family)
-            .await?;
+        let mut selections = request.selections;
+        let mut starters = None;
+        if let Some(uid) = service {
+            let (spec, reference) = self
+                .service(&mut conn, uid, "analytics.dashboard.execute")
+                .await?;
+            definitions = declared_definitions(spec.charts);
+            if definitions.len() > MAX_EXECUTION_DEFINITIONS {
+                return Err(refused(
+                    "a Service execution runs at most 192 declared charts",
+                    "preset",
+                ));
+            }
+            selections.service = Some(reference.name.as_str().to_owned());
+            selections.range.get_or_insert_with(|| RangeSpec::Relative {
+                last: FAMILY_DASHBOARD_RANGE.to_owned(),
+            });
+            starters = Some(service_starters_definition());
+        }
+        let in_family = request.family || service.is_some();
+        let population = self.population(&mut conn, &selections, in_family).await?;
         let version = population.as_ref().map(|(_, version)| version);
-        let family = match population.as_ref().filter(|_| request.family) {
+        let family = match population.as_ref().filter(|_| in_family) {
             Some((population, version)) => {
                 let name = match population {
                     ResolvedPopulation::Exact { service, .. } => service.name.as_str(),
@@ -2754,14 +2789,14 @@ impl<'a> Analytics<'a> {
             }
             None => None,
         };
-        let range = Self::range(&request.selections, &definitions[0].default_range, now)?;
+        let range = Self::range(&selections, &definitions[0].default_range, now)?;
         let mut groups = definitions
             .iter()
             .map(|dashboard| {
                 Ok(Group {
                     dashboard,
                     visible: None,
-                    variables: Self::variables(dashboard, &request.selections, &BTreeMap::new())?,
+                    variables: Self::variables(dashboard, &selections, &BTreeMap::new())?,
                     range,
                 })
             })
@@ -2769,16 +2804,16 @@ impl<'a> Analytics<'a> {
         let family_dashboard = match family.as_ref().map(|asset| &asset.definition) {
             Some(AnalyticsDefinition::Dashboard(dashboard)) => Some(dashboard),
             Some(_) => return Err(internal("a dashboard row holds another definition")),
-            None => None,
+            None => starters.as_ref(),
         };
         let family_range = family_dashboard
-            .map(|dashboard| Self::range(&request.selections, &dashboard.default_range, now))
+            .map(|dashboard| Self::range(&selections, &dashboard.default_range, now))
             .transpose()?;
         if let (Some(dashboard), Some(range)) = (family_dashboard, family_range) {
             groups.push(Group {
                 dashboard,
                 visible: None,
-                variables: Self::variables(dashboard, &request.selections, &BTreeMap::new())?,
+                variables: Self::variables(dashboard, &selections, &BTreeMap::new())?,
                 range,
             });
         }
@@ -2786,25 +2821,24 @@ impl<'a> Analytics<'a> {
             .run_groups(
                 conn,
                 &groups,
-                &request.selections,
+                &selections,
                 population.as_ref().map(|(population, _)| population),
                 version,
             )
             .await?;
-        let family = match (family, family_range) {
-            (Some(asset), Some(range)) => Some(Box::new(DashboardExecution {
-                dashboard: Some(AssetRevisionRef {
+        let family = family_range.map(|range| {
+            Box::new(DashboardExecution {
+                dashboard: family.as_ref().map(|asset| AssetRevisionRef {
                     id: asset.summary.id,
                     revision: asset.revision,
                 }),
-                asset: Some(Box::new(asset)),
+                asset: family.map(Box::new),
                 family: None,
                 range,
                 bucket: range.bucket().to_owned(),
                 panels: runs.pop().unwrap_or_default(),
-            })),
-            _ => None,
-        };
+            })
+        });
         Ok(DashboardExecution {
             dashboard: None,
             asset: None,
@@ -3056,6 +3090,143 @@ fn home_starters_definition() -> DashboardDefinition {
     }
 }
 
+/// Panel `index` of a two-column grid of half-width charts.
+fn half_width(index: usize) -> PanelLayout {
+    // A definition holds at most 24 panels, so the row always fits.
+    let row = u32::try_from(index / 2).unwrap_or(u32::MAX / 6);
+    PanelLayout {
+        x: if index.is_multiple_of(2) { 0 } else { 6 },
+        y: row * 6,
+        w: 6,
+        h: 6,
+    }
+}
+
+/// The definitions that run every chart a Service version declares, in order,
+/// at most [`MAX_DASHBOARD_PANELS`] panels each; one empty definition when it
+/// declares none.
+fn declared_definitions(charts: Vec<DeclaredChart>) -> Vec<DashboardDefinition> {
+    let mut definitions = vec![Vec::new()];
+    for (index, declared) in charts.into_iter().enumerate() {
+        let place = index % MAX_DASHBOARD_PANELS;
+        if index > 0 && place == 0 {
+            definitions.push(Vec::new());
+        }
+        if let Some(panels) = definitions.last_mut() {
+            panels.push(DashboardPanel {
+                id: declared.name,
+                title: Some(declared.title),
+                layout: half_width(place),
+                chart: PanelChart::Inline(declared.chart),
+            });
+        }
+    }
+    definitions.into_iter().map(service_dashboard).collect()
+}
+
+/// `panels` as one unsaved dashboard on the Service charts' default range.
+fn service_dashboard(panels: Vec<DashboardPanel>) -> DashboardDefinition {
+    DashboardDefinition {
+        default_range: RangeSpec::Relative {
+            last: FAMILY_DASHBOARD_RANGE.to_owned(),
+        },
+        variables: Vec::new(),
+        panels,
+    }
+}
+
+/// The four charts a Service family starts with until it saves its own
+/// dashboard: operation rate, ERROR share and duration over one operation
+/// population (server and consumer spans, and roots), and selected
+/// verification results by verdict and completion time. The execution's
+/// family population restricts every scan to the Service name, and an empty
+/// bucket has no row, so a missing percentile is never zero.
+fn service_starters_definition() -> DashboardDefinition {
+    let operations = |columns: &str| {
+        format!(
+            "SELECT date_bin($3::interval, start_time_unix_nano, $1::timestamptz) AS at, \
+                    {columns} \
+             FROM bifrost.traces.spans \
+             WHERE start_time_unix_nano >= $1::timestamptz \
+               AND start_time_unix_nano < $2::timestamptz \
+               AND (kind IN (2, 5) OR parent_span_id IS NULL) \
+             GROUP BY 1 ORDER BY at"
+        )
+    };
+    let outcomes = format!(
+        "{} SELECT date_bin($3::interval, ended_at, $1::timestamptz) AS at, \
+                verdict, count(*) AS executions \
+         FROM selected_results GROUP BY 1, 2 ORDER BY at, verdict",
+        ExecutionSelection::completed_range("$1", "$2").cte_sql()
+    );
+    let panel = |index: usize, id: &str, title: &str, sql: String, y: &[&str], unit: &str| {
+        let by_verdict = unit.is_empty();
+        DashboardPanel {
+            id: id.to_owned(),
+            title: Some(title.to_owned()),
+            layout: half_width(index),
+            chart: PanelChart::Inline(ChartDefinition {
+                visualization: Visualization::Timeseries {
+                    x: "at".to_owned(),
+                    y: y.iter().map(|&column| column.to_owned()).collect(),
+                    series: by_verdict.then(|| "verdict".to_owned()),
+                    mark: by_verdict.then_some(TimeseriesMark::Bar),
+                },
+                unit: (!unit.is_empty()).then(|| unit.to_owned()),
+                query: ChartQuery::Inline(QueryDefinition {
+                    sql,
+                    parameters: vec![
+                        ParameterBinding::RangeStart,
+                        ParameterBinding::RangeEnd,
+                        ParameterBinding::Bucket,
+                    ],
+                }),
+            }),
+        }
+    };
+    service_dashboard(vec![
+        panel(
+            0,
+            "operations",
+            "Operations · per second",
+            operations("count(*) / EXTRACT(EPOCH FROM $3::interval) AS operations_per_second"),
+            &["operations_per_second"],
+            "ops/s",
+        ),
+        panel(
+            1,
+            "errors",
+            "Errors · % of operations",
+            operations(
+                "100.0 * count(*) FILTER (WHERE status_code = 2) / count(*) AS error_rate_percent",
+            ),
+            &["error_rate_percent"],
+            "%",
+        ),
+        panel(
+            2,
+            "duration",
+            "Duration · p50, p95, p99",
+            operations(
+                "approx_percentile_cont(duration_nano, 0.50) / 1e6 AS p50_ms, \
+                 approx_percentile_cont(duration_nano, 0.95) / 1e6 AS p95_ms, \
+                 approx_percentile_cont(duration_nano, 0.99) / 1e6 AS p99_ms",
+            ),
+            &["p50_ms", "p95_ms", "p99_ms"],
+            "ms",
+        ),
+        // The one panel drawn as bars by verdict; a count has no unit.
+        panel(
+            3,
+            "verification",
+            "Verification outcomes · by completion",
+            outcomes,
+            &["executions"],
+            "",
+        ),
+    ])
+}
+
 /// Run every read with at most [`MAX_CONCURRENT_PANEL_READS`] in flight,
 /// returning each outcome in its read's slot.
 async fn run_bounded<R, F, Fut>(reads: Vec<R>, run: F) -> Vec<Option<ExecutionOutcome>>
@@ -3191,16 +3362,18 @@ fn conform(chart: Option<&ChartDefinition>, outcome: ExecutionOutcome) -> Execut
 mod tests {
     use super::*;
 
-    /// Proves both built-in starter statements pass the checks every saved
+    /// Proves every built-in starter statement passes the checks every saved
     /// query passes.
     ///
     /// # Panics
     /// Panics when a starter definition or its SQL is refused.
     #[test]
-    fn home_starters_are_a_valid_dashboard() {
-        let starters = home_starters_definition();
-        starters.validate().expect("valid definition");
-        for panel in &starters.panels {
+    fn built_in_starters_are_valid_dashboards() {
+        let built_in = [home_starters_definition(), service_starters_definition()];
+        for starters in &built_in {
+            starters.validate().expect("valid definition");
+        }
+        for panel in built_in.iter().flat_map(|starters| &starters.panels) {
             let PanelChart::Inline(chart) = &panel.chart else {
                 panic!("a starter panel is inline");
             };

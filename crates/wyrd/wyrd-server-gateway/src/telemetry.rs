@@ -109,9 +109,6 @@ pub enum Wait {
     /// Inside admission, the pause for process memory pressure before the
     /// call holds any reservation.
     Pressure,
-    /// Inside admission, a capturing unbound call's wait for a Scribe outbox
-    /// slot, item and reserved-byte limits alike.
-    CaptureSlot,
     /// The execution task's provider attempts, from their start until the
     /// engine returns: the provider waits, credential and translation, and
     /// the engine's own work around them.
@@ -132,7 +129,6 @@ impl Wait {
             Self::ProviderBody => "provider_body",
             Self::Admission => "admission",
             Self::Pressure => "pressure",
-            Self::CaptureSlot => "capture_slot",
             Self::Execute => "execute",
             Self::Settle => "settle",
         }
@@ -437,7 +433,6 @@ mod tests {
             (Wait::Resume, 2),
             (Wait::Admission, 3),
             (Wait::Pressure, 5),
-            (Wait::CaptureSlot, 6),
             (Wait::Execute, 101),
             (Wait::Settle, 4),
         ] {
@@ -452,7 +447,6 @@ mod tests {
             ("resume", 2),
             ("admission", 3),
             ("pressure", 5),
-            ("capture_slot", 6),
             ("execute", 101),
             ("settle", 4),
         ] {

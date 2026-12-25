@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/react-query';
 import { expect, test } from 'vitest';
 import type { HomeServiceSummary, ObserveMetricSeriesRequest, ObserveMetricSeriesResponse } from '@spa/generated/contracts';
-import { pageRange, parseObserveSearch } from '@spa/lib/investigation';
+import { pageRange, parseObserveSearch, parseUsageSearch } from '@spa/lib/investigation';
 import { observeMetricSeriesQueryOptions } from '@spa/lib/queries';
 import { pagesBefore, rumTabOf, trendIntervalMs, trendPoints } from './BrowserRumView';
 import { aggregationsFor, plotQueries, plotRequests, seriesRequest, seriesSummary } from './MetricsView';
@@ -138,4 +138,11 @@ test('each list accepts only its own columns', () => {
   expect(parseObserveSearch({ tab: 'traces', cols: ['start', 'errors'] })).toMatchObject({ ok: true });
   expect(parseObserveSearch({ tab: 'spans', cols: ['start', 'errors'] })).toMatchObject({ ok: false });
   expect(parseObserveSearch({ tab: 'logs', cols: ['body', 'time'] })).toMatchObject({ ok: true, value: { cols: ['body', 'time'] } });
+});
+
+test('a usage link names a real month and a known view, and nothing else', () => {
+  expect(parseUsageSearch({ month: '2026-11', view: 'table' })).toMatchObject({ ok: true, value: { month: '2026-11', view: 'table' } });
+  for (const refused of [{ month: '2026-13' }, { month: 'november' }, { view: 'csv' }, { source: 'logs' }]) {
+    expect(parseUsageSearch(refused)).toMatchObject({ ok: false });
+  }
 });

@@ -191,6 +191,7 @@ pub struct IngressBudget {
     /// Calendar period the bytes accrue over.
     pub period: AccountingPeriod,
     /// Accepted bytes allowed per period.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     #[cfg_attr(feature = "server", schema(value_type = u64, minimum = 1))]
     pub bytes: NonZeroU64,
     /// What admission does once the budget is exhausted.
@@ -207,6 +208,7 @@ pub struct IngressBudget {
 #[serde(deny_unknown_fields)]
 pub struct StorageCapacityBudget {
     /// Retained standalone-object bytes allowed.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     #[cfg_attr(feature = "server", schema(value_type = u64, minimum = 1))]
     pub bytes: NonZeroU64,
     /// What admission does once the budget is exhausted.
@@ -228,8 +230,8 @@ pub enum BudgetedResource {
     ObjectStorage,
 }
 
-/// Which rule source a budget comes from: the tenant's own rules or the
-/// operator's protected rules.
+/// Which rule source a budget comes from: the tenant's own rules, the
+/// operator's protected rules, or the plan's default allowance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -238,6 +240,51 @@ pub enum BudgetOrigin {
     Tenant,
     /// The platform operator's protected rules.
     Operator,
+    /// The default allowance of the tenant's plan. An operator budget on the
+    /// same resource and period replaces it until that budget is removed.
+    Plan,
+}
+
+/// How one budget stands against the latest measured use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetState {
+    /// Measured use is below the limit.
+    Within,
+    /// No current measurement, so remaining capacity is unknown, never zero.
+    NotMeasured,
+    /// Use reached the limit of a budget that reports and still admits work.
+    ExhaustedReported,
+    /// Use reached the limit of a rejecting budget: new work is refused.
+    Rejected,
+}
+
+/// One source's budget on one resource, as the policy owner evaluates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ResourceBudgetStatus {
+    /// Resource the budget covers.
+    pub resource: BudgetedResource,
+    /// Rule source of the budget.
+    pub origin: BudgetOrigin,
+    /// The ingress budget's period; `null` for object capacity.
+    pub period: Option<AccountingPeriod>,
+    /// The budget's limit, in bytes.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
+    pub limit_bytes: u64,
+    /// What admission does once the budget is exhausted.
+    pub on_exhaustion: BudgetExhaustionAction,
+    /// Whether admission applies this budget. `false` only for a plan
+    /// default an operator budget replaces.
+    pub in_effect: bool,
+    /// Whether this is the budget that limits the resource: of those in
+    /// effect, the rejecting one with the least remaining capacity, or the
+    /// reporting one when none rejects. At most one per resource.
+    pub limiting: bool,
+    /// How the budget stands now.
+    pub state: BudgetState,
 }
 
 /// One exhausted explicit `reject` budget that refused new work.
@@ -447,8 +494,8 @@ impl PutTenantResourcesRequest {
 
 /// One source of a tenant's resource rules at the effective revision.
 ///
-/// The platform operator reads and writes its own protected rules through
-/// this shape; the tenant's view is [`TenantPolicyRevision`].
+/// Answers a write of either source. The operator reads its rules as
+/// [`OperatorResourcesView`]; the tenant's view is [`TenantPolicyRevision`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -461,6 +508,50 @@ pub struct TenantResourcesRevision {
     pub effective_from: DateTime<Utc>,
     /// This source's rules.
     pub resources: TenantResourcePolicyV1,
+}
+
+/// What a platform operator needs to change one tenant's limits: the
+/// operator's own rules at the effective revision, and every source's
+/// budgets beside the use they are measured against.
+///
+/// Carries limits and byte totals only, never the tenant's files or evidence.
+/// `resources` is the exact body to edit and send back, so rules the operator
+/// does not touch are preserved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OperatorResourcesView {
+    /// Tenant the rules apply to.
+    pub tenant_id: DataTenantId,
+    /// The tenant's display name.
+    pub display_name: String,
+    /// Effective revision of the whole tenant policy; the expected revision
+    /// of the next write.
+    pub revision: TenantPolicyRevisionId,
+    /// Instant the revision became effective.
+    pub effective_from: DateTime<Utc>,
+    /// The operator's rules, retention ceilings included.
+    pub resources: TenantResourcePolicyV1,
+    /// Every source's budgets, those not in effect included.
+    pub budgets: Vec<ResourceBudgetStatus>,
+    /// Latest measured use, whether or not a budget covers it.
+    pub usage: ResourceUsage,
+}
+
+/// The latest measured use of each budgeted resource.
+///
+/// An absent slot is unknown, never zero. Each carries its real measurement
+/// time; a change of policy never resets one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ResourceUsage {
+    /// Accepted ingress in the current UTC day.
+    pub ingress_day: Option<IngressUsage>,
+    /// Accepted ingress in the current UTC month.
+    pub ingress_month: Option<IngressUsage>,
+    /// Current retained storage.
+    pub storage: Option<UsageStorage>,
 }
 
 /// A tenant's pricing in effect now and the revision scheduled after it.
@@ -520,6 +611,7 @@ pub struct IngressUsage {
     /// Exclusive period end.
     pub to: DateTime<Utc>,
     /// Accepted logical bytes measured in the period.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub bytes: u64,
     /// When the measurement was taken.
     pub measured_at: DateTime<Utc>,

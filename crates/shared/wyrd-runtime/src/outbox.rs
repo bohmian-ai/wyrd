@@ -386,7 +386,7 @@ impl<S: OutboxSink> Outbox<S> {
     /// The process memory ledger admitted items are charged to, when the
     /// outbox was started by [`Self::charging`], so a producer can charge
     /// an item before building it and hand the charge to
-    /// [`Reservation::stage_charged`].
+    /// [`Self::stage_charged`].
     #[must_use]
     pub fn memory(&self) -> Option<crate::resources::ByteLedger> {
         self.admission.memory.as_ref().map(|memory| {
@@ -411,7 +411,35 @@ impl<S: OutboxSink> Outbox<S> {
     /// Returns whether the item was queued, so a producer that reports its
     /// own recording health can count the loss under its own owner.
     pub fn stage(&self, tenant: DataTenantId, item: impl Into<S::Item>) -> bool {
-        let item = item.into();
+        self.stage_held(tenant, item.into(), None)
+    }
+
+    /// Queues one item as [`Self::stage`] does, handing the outbox `held`,
+    /// memory the producer charged for the item before building it. A queued
+    /// item's bytes stay charged once, without a gap or a second promise;
+    /// `held` is returned to its ledger when the item is lost.
+    ///
+    /// Returns whether the item was queued.
+    ///
+    /// # Panics
+    /// Panics when `held` was charged to another ledger than this charging
+    /// outbox's, as [`ByteCharge::merge`] refuses to combine them.
+    pub fn stage_charged(
+        &self,
+        tenant: DataTenantId,
+        item: impl Into<S::Item>,
+        held: ByteCharge,
+    ) -> bool {
+        self.stage_held(tenant, item.into(), Some(held))
+    }
+
+    /// Admits `item` to the unreserved share, taking over its `held` charge,
+    /// or counts it lost and returns `held`.
+    ///
+    /// # Panics
+    /// Panics when `held` was charged to another ledger than this charging
+    /// outbox's.
+    fn stage_held(&self, tenant: DataTenantId, item: S::Item, held: Option<ByteCharge>) -> bool {
         let bytes = S::weight(&item);
         let queue = self.queue.read().unwrap_or_else(PoisonError::into_inner);
         let Some(sender) = queue.as_ref() else {
@@ -438,7 +466,7 @@ impl<S: OutboxSink> Outbox<S> {
             self.shed(tenant);
             return false;
         }
-        admission.charge(bytes, None);
+        admission.charge(bytes, held);
         self.enqueue(sender, tenant, item, Load::one(false, bytes))
     }
 
@@ -598,15 +626,7 @@ impl<S: OutboxSink> Outbox<S> {
     /// refuses new reservations once that share's bytes reach their limit.
     /// Once shutdown has begun the item is released from its slot, counted
     /// lost with [`LossReason::Shutdown`], and logged.
-    ///
-    /// `held` is memory the producer already charged for the item; the
-    /// outbox takes it over as part of the item's charge rather than
-    /// charging those bytes again.
-    ///
-    /// # Panics
-    /// Panics when `held` was charged to another ledger than this charging
-    /// outbox's, as [`ByteCharge::merge`] refuses to combine them.
-    fn send_reserved(&self, tenant: DataTenantId, item: S::Item, held: Option<ByteCharge>) {
+    fn send_reserved(&self, tenant: DataTenantId, item: S::Item) {
         let bytes = S::weight(&item);
         let queue = self.queue.read().unwrap_or_else(PoisonError::into_inner);
         let Some(sender) = queue.as_ref() else {
@@ -618,7 +638,7 @@ impl<S: OutboxSink> Outbox<S> {
         self.admission
             .reserved_bytes
             .fetch_add(bytes, Ordering::AcqRel);
-        self.admission.charge(bytes, held);
+        self.admission.charge(bytes, None);
         self.enqueue(sender, tenant, item, Load::one(true, bytes));
     }
 
@@ -730,8 +750,8 @@ impl<S: OutboxSink> Outbox<S> {
         }
         let admission = &self.admission;
         let reserved = admission.staged_reserved.swap(0, Ordering::AcqRel);
-        let reserved_bytes = admission.reserved_bytes.swap(0, Ordering::AcqRel);
-        let bytes = admission.unreserved_bytes.swap(0, Ordering::AcqRel) + reserved_bytes;
+        let reserved_bytes = admission.reserved_bytes.load(Ordering::Acquire);
+        let bytes = admission.unreserved_bytes.load(Ordering::Acquire) + reserved_bytes;
         admission.release(Load {
             items: lost,
             reserved,
@@ -769,36 +789,13 @@ impl<S: OutboxSink> Reservation<S> {
     /// With no slot left, the item is staged like [`Outbox::stage`]. Once
     /// shutdown has begun the item is counted lost, as any late stage is.
     pub fn stage(&self, tenant: DataTenantId, item: impl Into<S::Item>) {
-        self.stage_held(tenant, item.into(), None);
-    }
-
-    /// Stages one item as [`Self::stage`] does, handing the outbox `held`,
-    /// memory the producer charged for the item before building it. On a
-    /// reserved slot the outbox takes `held` over as part of the item's
-    /// charge, so the item's bytes stay charged once, without a gap or a
-    /// second promise; `held` is returned to the ledger otherwise.
-    ///
-    /// # Panics
-    /// Panics when `held` was charged to another ledger than the outbox's
-    /// and the outbox charges process memory, as [`ByteCharge::merge`]
-    /// refuses to combine them.
-    pub fn stage_charged(&self, tenant: DataTenantId, item: impl Into<S::Item>, held: ByteCharge) {
-        self.stage_held(tenant, item.into(), Some(held));
-    }
-
-    /// Spends a slot on `item` and its `held` charge, or stages it unreserved.
-    ///
-    /// # Panics
-    /// Panics when a reserved slot is spent on a `held` charge from another
-    /// ledger than the charging outbox's, as [`Outbox::send_reserved`] does.
-    fn stage_held(&self, tenant: DataTenantId, item: S::Item, held: Option<ByteCharge>) {
         let spent = self
             .slots
             .try_update(Ordering::AcqRel, Ordering::Acquire, |slots| {
                 slots.checked_sub(1)
             });
         if spent.is_ok() {
-            self.outbox.send_reserved(tenant, item, held);
+            self.outbox.send_reserved(tenant, item.into());
         } else {
             self.outbox.stage(tenant, item);
         }
@@ -2444,6 +2441,8 @@ mod tests {
         assert_eq!(outbox.pending(), 0, "abandoned items are not pending");
         assert_eq!(outbox.admission.staged_reserved.load(Ordering::Acquire), 0);
         assert_eq!(outbox.admission.unreserved.load(Ordering::Acquire), 0);
+        assert_eq!(outbox.admission.unreserved_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(outbox.admission.reserved_bytes.load(Ordering::Acquire), 0);
         assert_eq!(
             outbox.admission.reserved.load(Ordering::Acquire),
             1,
@@ -2588,12 +2587,14 @@ mod tests {
         assert_eq!(memory.used(), 0, "written items return their bytes");
     }
 
-    /// A reserved item staged with memory its producer charged before
-    /// building it is charged once: the outbox takes that charge over as
-    /// part of the item's weight, and the write returns all of it.
+    /// An item staged with memory its producer charged before building it is
+    /// charged once: the outbox takes that charge over as part of the item's
+    /// weight, and the write returns all of it. A shed item returns its
+    /// producer's charge.
     ///
     /// # Panics
-    /// Panics when the item is charged twice or keeps bytes once written.
+    /// Panics when the item is charged twice, a shed item stays charged, or
+    /// a written one keeps bytes.
     #[tokio::test(flavor = "current_thread")]
     async fn charged_items_are_taken_over_without_a_second_charge() {
         let memory = crate::resources::ByteLedger::new(1_000);
@@ -2611,11 +2612,12 @@ mod tests {
         let tenant = DataTenantId::new_v7();
         state.lock().expect("unpoisoned").hanging.insert(tenant);
 
-        let slots = outbox.reserve(2).expect("reserved");
-        slots.stage_charged(tenant, 50_u32, memory.charge_infallible(30));
+        assert!(outbox.stage_charged(tenant, 50_u32, memory.charge_infallible(30)));
         assert_eq!(memory.used(), 50, "a smaller charge is topped up once");
-        slots.stage_charged(tenant, 20_u32, memory.charge_infallible(35));
+        assert!(outbox.stage_charged(tenant, 20_u32, memory.charge_infallible(35)));
         assert_eq!(memory.used(), 70, "a larger charge is trimmed to weight");
+        assert!(!outbox.stage_charged(tenant, 60_u32, memory.charge_infallible(60)));
+        assert_eq!(memory.used(), 70, "a shed item returns its charge");
 
         state.lock().expect("unpoisoned").hanging.clear();
         hang.notify_one();

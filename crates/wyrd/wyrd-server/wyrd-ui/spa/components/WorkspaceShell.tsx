@@ -43,19 +43,24 @@ import {
   Moon,
   PanelLeft,
   PanelTop,
+  Plug,
   ScrollText,
   Search,
+  Server,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   SquareTerminal,
   Sun,
   Table2,
   User,
+  Users,
+  Wallet,
   Waypoints,
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
-import type { ObserveTab, QueryTab } from '../lib/investigation';
+import type { GatewayTab, ObserveTab, QueryTab } from '../lib/investigation';
 import { initials } from '../lib/format';
 import type { RecentEntry } from '../lib/session';
 import {
@@ -74,8 +79,8 @@ type ShellSection = {
   readonly label: string;
   readonly suffix: string;
   readonly icon: LucideIcon;
-  /** Observe and Bifrost each keep their sections in one route's `tab` search value. */
-  readonly tab?: ObserveTab | QueryTab;
+  /** Observe, Gateway and Bifrost each keep their sections in one route's `tab` search value. */
+  readonly tab?: ObserveTab | GatewayTab | QueryTab;
   /** Fixed search for a section that is a filtered view of another product's route. */
   readonly search?: Readonly<Record<string, string>>;
   /** Breadcrumb text, when it differs from `label`. */
@@ -106,17 +111,18 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     icon: ShieldCheck,
     sections: [
       { label: 'Executions', suffix: '/verify', icon: ListChecks },
-      { label: 'Verifiers', suffix: '/cards', icon: ShieldCheck, search: { kind: 'verifier' } },
+      { label: 'Verifiers', suffix: '/cards', icon: ShieldCheck, search: { kind: 'Verifier' } },
     ],
   },
   {
     id: 'review',
     label: 'Review',
     suffix: '/pulls',
+    owns: ['/pulls', '/repositories'],
     icon: GitPullRequest,
     sections: [
       { label: 'Pull requests', suffix: '/pulls', icon: GitPullRequest },
-      { label: 'Repositories', suffix: '/cards', icon: GitBranch, search: { kind: 'repository' } },
+      { label: 'Repositories', suffix: '/repositories', icon: GitBranch },
     ],
   },
   {
@@ -140,7 +146,12 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     label: 'Gateway',
     suffix: '/settings/gateway',
     icon: Waypoints,
-    sections: [{ label: 'Gateway', suffix: '/settings/gateway', icon: Waypoints, crumb: 'Overview' }],
+    sections: [
+      { label: 'Overview', suffix: '/settings/gateway', icon: LayoutGrid, tab: 'overview' },
+      { label: 'Deployments', suffix: '/settings/gateway', icon: Server, tab: 'deployments' },
+      { label: 'Controls', suffix: '/settings/gateway', icon: SlidersHorizontal, tab: 'controls' },
+      { label: 'Pricing', suffix: '/settings/gateway', icon: Wallet, tab: 'pricing' },
+    ],
   },
   {
     id: 'bifrost',
@@ -161,10 +172,15 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     icon: Settings,
     sections: [
       { label: 'Account', suffix: '/settings/account', icon: User, scope: 'Account' },
-      { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace' },
+      { label: 'People', suffix: '/settings/people', icon: Users, scope: 'Workspace' },
+      { label: 'Roles', suffix: '/settings/roles', icon: ShieldCheck, scope: 'Workspace' },
+      { label: 'Service accounts', suffix: '/settings/service-accounts', icon: Server, scope: 'Workspace' },
+      { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace', divided: true },
       { label: 'Secrets', suffix: '/settings/secrets', icon: KeyRound, scope: 'Workspace' },
       { label: 'Integrations', suffix: '/settings/integrations/notifications', icon: Link2, scope: 'Workspace', divided: true },
       { label: 'Data expiration', suffix: '/settings/expiration', icon: Clock, scope: 'Workspace', divided: true },
+      { label: 'Integrations', suffix: '/settings/integrations', icon: Plug, scope: 'Workspace' },
+      { label: 'Usage', suffix: '/settings/usage', icon: Activity, scope: 'Workspace' },
     ],
   },
 ];
@@ -179,7 +195,8 @@ function productAt(path: string): RailProduct | undefined {
 
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
-  if (product?.id === 'settings') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
+  if (product?.id === 'gateway') return product.sections.find((section) => section.tab === (tab ?? 'overview'));
+  if (product?.id === 'settings' || product?.id === 'review') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
   if (product?.id !== 'observe') return product?.sections[0];
   if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');
@@ -200,7 +217,7 @@ function sidebarGroups(product: RailProduct): { product: RailProduct; heading: s
 function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
   if (!product) return 'Shared link';
   if (under(path, '/verify/executions')) return 'Execution';
-  return section?.crumb ?? section?.label;
+  return section?.label;
 }
 
 const DESKTOP = '(min-width: 1280px)';
@@ -262,7 +279,16 @@ export function WorkspaceShell({
   const onHome = product?.id === 'home';
   const section = sectionAt(product, path, (search as { tab?: unknown }).tab);
   const crumb = pageCrumb(product, section, path);
-  const onDashboard = path.startsWith('/dashboards/');
+  /** The list a page showing one of its records goes back to. */
+  const parent = path.startsWith('/dashboards/')
+    ? { label: 'Dashboards', suffix: '/dashboards' }
+    : path.startsWith('/pulls/')
+      ? { label: 'Pull requests', suffix: '/pulls' }
+      : path.startsWith('/repositories/')
+        ? { label: 'Repositories', suffix: '/repositories' }
+        : path === '/cards/detail'
+          ? { label: 'Cards', suffix: '/cards' }
+          : null;
   const traceId = under(path, '/observe/traces') ? path.split('/')[3] : undefined;
 
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, () => true);
@@ -626,13 +652,13 @@ export function WorkspaceShell({
               </Button>
               <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
                 <ol className="m-0 flex list-none items-center gap-[7px] p-0 text-[14px]">
-                  {onDashboard ? (
+                  {parent ? (
                     <li className="shrink-0">
                       <Link
-                        to={`${base}/dashboards`}
+                        to={`${base}${parent.suffix}`}
                         className={cn('rounded-sm text-[var(--muted)] no-underline hover:text-[var(--declare)]', FOCUS)}
                       >
-                        Dashboards
+                        {parent.label}
                       </Link>
                     </li>
                   ) : (
@@ -665,7 +691,7 @@ export function WorkspaceShell({
                     </>
                   ) : (
                     crumb &&
-                    !onDashboard && (
+                    !parent && (
                       <li className="flex shrink-0 items-center gap-[7px] font-semibold" aria-current="page">
                         <ChevronRight size={16} aria-hidden="true" className="text-[var(--muted)]" />
                         {crumb}

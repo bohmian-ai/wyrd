@@ -4,6 +4,7 @@
  * run alone or in any order. Faults and holds sit on the browser's side of the
  * wire; every successful answer comes from the server.
  */
+import { readFile } from 'node:fs/promises';
 import type { Locator } from 'playwright';
 import { expect, test } from 'vitest';
 import {
@@ -15,6 +16,7 @@ import {
   loadFixture,
   newTraceId,
   recentBounds,
+  reviewsFixture,
   runnerEvidence,
   serverGate,
   TenantApi,
@@ -22,6 +24,7 @@ import {
   waitVisible,
   type Bounds,
   type LogSeed,
+  type ReviewsFixture,
   type SpanSeed,
 } from './support/board';
 import {
@@ -33,7 +36,10 @@ import {
   loseReply,
   requestTo,
 } from './support/holds';
+import { exchangeApiKey } from './support/browser';
+import { callModel, callsRecorded, each, startProvider } from './support/gateway';
 import { assertIntervalsOverlap } from './support/recorder';
+import { readSamples, type Sample } from './support/charts';
 
 const CASE_TIMEOUT = 150_000;
 
@@ -59,45 +65,6 @@ const editor = (j: Journey, label: string) => j.page.locator(`textarea[aria-labe
 const plot = (j: Journey, label: string) => j.page.locator(`[role="img"][aria-label="${label}"]`);
 const readouts = (j: Journey) => j.page.locator('[data-plot-readout]:visible');
 
-interface Sample {
-  readonly atMs: number;
-  readonly values: Readonly<Record<string, number | null>>;
-}
-
-/** Every sample a chart draws, read as a keyboard user reads it: one tooltip per arrow press, until it stops moving. */
-async function readSamples(chart: Locator): Promise<Sample[]> {
-  if ((await chart.count()) === 0) return [];
-  const page = chart.page();
-  const plotLabel = await chart.getAttribute('aria-label');
-  await chart.locator('xpath=..').focus();
-  const samples: Sample[] = [];
-  let previous = '';
-  for (;;) {
-    await page.keyboard.press('ArrowRight');
-    const [sample] = await page.locator('[data-plot-readout]:visible').evaluateAll((all, expectedLabel) => {
-      const matched = expectedLabel
-        ? all.filter((each) => each.getAttribute('data-plot-label') === expectedLabel)
-        : all;
-      return matched.map((each) => ({
-        html: each.outerHTML,
-        atMs: Number(each.getAttribute('data-at')),
-        values: [...each.querySelectorAll('[data-series-key]')].map((row) => [
-          row.getAttribute('data-series-key') ?? '',
-          row.getAttribute('data-value') ?? '',
-        ]),
-      }));
-    }, plotLabel);
-    if (!sample || sample.html === previous) break;
-    previous = sample.html;
-    samples.push({
-      atMs: sample.atMs,
-      values: Object.fromEntries(sample.values.map(([key, value]) => [key, value === '' ? null : Number(value)])),
-    });
-  }
-  await page.keyboard.press('Escape');
-  return samples;
-}
-
 /** Every value a chart draws, sample by sample; gaps are left out. */
 const drawnNumbers = async (chart: Locator) =>
   (await readSamples(chart)).flatMap(({ values }) => Object.values(values)).filter((value) => value !== null);
@@ -105,6 +72,37 @@ const drawnNumbers = async (chart: Locator) =>
 const seriesValues = (samples: readonly Sample[], key: string) => samples.map(({ values }) => values[key] ?? null);
 /** The keys of the series a chart names in its legend. */
 const legendKeys = (chart: Locator) => attributes(chart.locator('xpath=../..').locator('[data-legend-series]'), 'data-legend-series');
+
+/** Require `shown` to fit at every supported width in both themes, leaving a screenshot of each when asked to. */
+async function captureEverywhere(j: Journey, name: string, shown: Locator, scrolls = false): Promise<void> {
+  const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
+  for (const theme of ['light', 'dark'] as const) {
+    await j.page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+    for (const [width, height] of [
+      [1440, 900],
+      [1280, 800],
+      [390, 844],
+    ] as const) {
+      await j.page.setViewportSize({ width, height });
+      const at = `${name} ${theme} ${width}`;
+      await waitVisible(shown);
+      // The shell swaps its layout just after the resize, so wait for the settled one.
+      await expect
+        .poll(
+          async () => {
+            const page = await j.page.evaluate(() => document.documentElement.scrollWidth);
+            const box = (await shown.first().boundingBox())!;
+            return [page <= width, box.x >= 0, scrolls || box.x + box.width <= width];
+          },
+          { message: at },
+        )
+        .toEqual([true, true, true]);
+      await shown.first().scrollIntoViewIfNeeded();
+      if (shots) await j.page.screenshot({ path: `${shots}/${name}-${theme}-${width}.png`, animations: 'disabled' });
+    }
+  }
+  await j.page.setViewportSize({ width: 1440, height: 900 });
+}
 
 async function expectVerifyIds(j: Journey, expected: readonly string[]): Promise<void> {
   await expect.poll(() => verifyIds(j), { timeout: 15_000 }).toEqual(expected);
@@ -2988,6 +2986,1818 @@ test(
       await expectVerifyIds(j, visibleIds);
       await waitVisible(j.page.getByText('3 executions', { exact: true }));
       await waitVisible(facet(j, 'verdict').getByText('3', { exact: true }));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Registry ──────────────────────────────────────────────────────────── */
+
+const cardPath = (tenant: string, card: Readonly<Record<string, string>>) => consolePath(tenant, '/cards/detail', card);
+const openedCard = (j: Journey) => j.page.locator('article[data-card-uid]');
+const bindingRows = (j: Journey) => j.page.locator('tr[data-binding]');
+
+/** Wait for the page of exactly this version. */
+async function expectCard(j: Journey, uid: string, version: string): Promise<void> {
+  await expect.poll(() => attributes(openedCard(j), 'data-card-uid'), { timeout: 15_000 }).toEqual([uid]);
+  await waitVisible(j.page.getByRole('button', { name: `Version ${version}`, exact: true }));
+}
+
+/** One Drift Verifier spec a schedule can start: it judges recorded samples. */
+const LATENCY_DRIFT = {
+  inputs: { samples: { type: 'samples', features: ['latency_ms'] } },
+  requirements: [
+    {
+      id: 'latency-stable',
+      statement: 'Latency keeps its baseline',
+      check: {
+        kind: 'drift',
+        on: 'inputs.samples',
+        method: 'Custom',
+        signal: { kind: 'Metric', name: 'latency_ms' },
+        condition: { kind: 'Statistical' },
+        profile: { kind: 'Custom', metric_name: 'latency_ms', baseline_value: 100, alert_threshold: 10 },
+      },
+    },
+  ],
+};
+
+test(
+  'Registry exact Card links and version bindings',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const names = {
+      prompt: unique('reg-prompt'),
+      verifier: unique('reg-check'),
+      drift: unique('reg-drift'),
+      agent: unique('reg-agent'),
+      repository: unique('reg-repository'),
+      data: unique('reg-data'),
+      mcp: unique('reg-mcp'),
+    };
+    const answer = { inputs: { answer: { type: 'json' } }, requirements: [ANSWER_CHECK] };
+    const ref = (kind: string, name: string, version = '1.0.0') => ({ kind, name, version });
+
+    await api.prompt(names.prompt);
+    const verifier = await api.card('Verifier', names.verifier, answer);
+    await api.card('Verifier', names.verifier, answer, '2.0.0');
+    await api.card('Verifier', names.verifier, answer, '3.0.0-rc.1');
+    await api.card('Verifier', names.drift, LATENCY_DRIFT);
+    await api.card('Data', names.data, {
+      interface: { kind: 'Sql', meta: { dialect: 'postgres' } },
+      schema: { columns: [{ name: 'order_total', dtype: 'float64' }] },
+      stats: { row_count: 7, col_count: 1, byte_count: 56, sha256: 'ab'.repeat(32) },
+      sql: { queries: { orders: 'SELECT order_total FROM orders' }, default_query: 'orders' },
+    });
+    await api.card('Mcp', names.mcp, { transport: 'http', url: 'https://example.com/mcp', scopes: ['issues:read', 'issues:write'] });
+    await api.card('Repository', names.repository, { provider: 'github', repository_id: '836214729', verified_by: [] });
+    const agent = (verified_by: unknown) => ({
+      prompt: ref('Prompt', names.prompt),
+      execution_route: { kind: 'wyrd_gateway', deployment: 'openai' },
+      run_config: { max_iterations: 6 },
+      verified_by,
+    });
+    const override = 'Check {{subject_ref}} before release.';
+    const first = await api.card(
+      'Agent',
+      names.agent,
+      agent([
+        {
+          verifier: ref('Verifier', names.verifier),
+          on_failure: [{ kind: 'destination', destination: 'board-alerts', message: override }],
+        },
+        { verifier: ref('Verifier', names.drift), runs_on: { kind: 'schedule', cron: '0 2 * * *', tz: 'Europe/Berlin' } },
+      ]),
+    );
+    const second = await api.card(
+      'Agent',
+      names.agent,
+      agent([
+        { verifier: ref('Verifier', names.verifier, '2.0.0'), on_failure: [{ kind: 'destination', destination: 'board-alerts' }] },
+      ]),
+      '2.0.0',
+    );
+    const execution = await api.execute(verifier, first, true);
+    await expect.poll(async () => (await api.newestExecutions(first)).length, { timeout: 30_000, interval: 250 }).toBe(1);
+    const admin = await api.user('registry-admin');
+
+    await journey(fixture, async (j) => {
+      // Home names exact versions: the kind link lists prereleases, and a recent registration opens itself.
+      await j.signIn(admin.username, consolePath(tenant, ''));
+      const cards = j.page.locator('[aria-label="Cards by kind"]');
+      await cards.getByRole('link', { name: names.agent, exact: true }).first().click();
+      await expectCard(j, second, '2.0.0');
+      await waitVisible(j.page.getByRole('heading', { level: 1, name: names.agent }));
+      await j.page.goBack();
+      await cards.getByRole('link', { name: /^Verifier/ }).click();
+      await j.page.getByLabel('Filter Cards').fill(names.verifier);
+      const listed = j.page.locator('table[aria-label="Cards"] tbody tr');
+      await expect.poll(() => listed.allInnerTexts().then((rows) => rows.map((row) => /\d+\.\d+\.\d+\S*/.exec(row)?.[0]))).toEqual([
+        '1.0.0',
+        '2.0.0',
+        '3.0.0-rc.1',
+      ]);
+      expect([j.param('kind'), j.param('prerelease')]).toEqual(['Verifier', '1']);
+
+      // Verify and the execution both open the version that ran, though two newer ones exist.
+      await j.open(consolePath(tenant, '/verify', { ...bounds, subject: [names.agent] }));
+      await expectVerifyIds(j, [execution]);
+      const ran = () => j.page.getByRole('link', { name: 'v1.0.0', exact: true }).first();
+      await ran().click();
+      await expectCard(j, verifier, '1.0.0');
+      await waitVisible(j.page.getByText('Answer equals 1'));
+      await waitVisible(j.page.getByRole('region', { name: 'Metadata' }).getByText(verifier));
+      await j.page.goBack();
+      await expectVerifyIds(j, [execution]);
+      await j.open(consolePath(tenant, `/verify/executions/${execution}`));
+      await ran().click();
+      await expectCard(j, verifier, '1.0.0');
+
+      // Its relationships lead to the Agent version that binds it, and only that one.
+      const usedBy = j.page.getByRole('region', { name: 'Used by' });
+      await waitVisible(usedBy.getByRole('link'));
+      expect(await usedBy.getByRole('link').allInnerTexts()).toEqual([`${names.agent} v1.0.0`]);
+      await usedBy.getByRole('link').click();
+      await expectCard(j, first, '1.0.0');
+      const uses = j.page.getByRole('region', { name: 'Uses' });
+      expect((await uses.getByRole('link').allInnerTexts()).toSorted()).toEqual(
+        [`${names.prompt} v1.0.0`, `${names.verifier} v1.0.0`, `${names.drift} v1.0.0`].toSorted(),
+      );
+      await waitVisible(j.page.getByRole('region', { name: 'Prompt', exact: true }).getByText('{{name}}'));
+
+      // Each binding shows what this version declared, and the open one survives a reload.
+      const checkKey = `${names.verifier}@1.0.0`;
+      const driftKey = `${names.drift}@1.0.0`;
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([checkKey, driftKey]);
+      const binding = (key: string) => j.page.getByRole('region', { name: `Binding ${key}` });
+      await button(j, names.drift).click();
+      await waitVisible(binding(driftKey).getByText('0 2 * * * · Europe/Berlin'));
+      await button(j, names.verifier).click();
+      await waitVisible(binding(checkKey).getByText('Override'));
+      expect(await binding(checkKey).innerText()).toContain(override);
+      expect(await binding(checkKey).innerText()).toContain('board-alerts');
+      await j.page.reload();
+      await waitVisible(binding(checkKey).getByText('Override'));
+
+      // Another version drops the selection and shows its own binding; Back returns to the first.
+      await button(j, 'Version 1.0.0').click();
+      await button(j, 'v2.0.0').click();
+      await expectCard(j, second, '2.0.0');
+      expect(j.param('binding')).toBeNull();
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([`${names.verifier}@2.0.0`]);
+      expect(await j.page.getByText(override).count()).toBe(0);
+      await button(j, names.verifier).click();
+      await waitVisible(binding(`${names.verifier}@2.0.0`).getByText('Default', { exact: true }));
+      await j.page.goBack();
+      await j.page.goBack();
+      await expectCard(j, first, '1.0.0');
+      await waitVisible(binding(checkKey).getByText('Override'));
+
+      // A stale selection and a UID of another version are named, never silently repaired.
+      const agentLink = { kind: 'Agent', name: names.agent };
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', binding: checkKey }));
+      await waitVisible(j.page.getByText(`This version declares no binding ${checkKey}.`));
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', uid: first }));
+      await waitVisible(alertWith(j, 'This link contradicts itself'));
+      expect(await openedCard(j).count()).toBe(0);
+
+      // Versions compares two declarations.
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', tab: 'versions', compare: '1.0.0' }));
+      await waitVisible(j.page.locator('pre[aria-label="Spec changes"]').getByText(override));
+
+      // Each kind shows its own declaration: source, variables, scopes and Repository identity.
+      const shows = async (kind: string, name: string, ...texts: string[]) => {
+        await j.open(cardPath(tenant, { kind, name, version: '1.0.0' }));
+        for (const text of texts) await expect.poll(() => openedCard(j).innerText().catch(() => ''), { timeout: 15_000 }).toContain(text);
+      };
+      await shows('Data', names.data, 'SELECT order_total FROM orders', 'float64');
+      await shows('Mcp', names.mcp, 'https://example.com/mcp', 'issues:read', 'issues:write');
+      await shows('Prompt', names.prompt, 'gpt-4o', 'hello {{name}}');
+      await shows('Repository', names.repository, '836214729', 'acme/board');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Registry file previews and downloads',
+  async () => {
+    const fixture = loadFixture();
+    const [api, foreign] = await Promise.all([TenantApi.open(fixture), TenantApi.open(fixture, 1)]);
+    const tenant = api.tenant.key;
+    const spec = {
+      interface: { kind: 'Custom', meta: { framework_version: '0.1.0', loader_module: 'risk', loader_class: 'Risk' } },
+      task_type: 'BinaryClassification',
+      signature: {
+        inputs: [{ name: 'order_total', dtype: 'float32' }],
+        outputs: [{ name: 'will_return', dtype: 'bool' }],
+      },
+    };
+    const files = {
+      'notes.txt': new TextEncoder().encode('threshold 0.5\n<script>document.title = "ran"</script>\n'),
+      'weights.bin': Uint8Array.from({ length: 512 }, (_, index) => (index * 37) % 256),
+    };
+    const [model, agentName, promptName] = [unique('reg-model'), unique('reg-reader'), unique('reg-hidden')];
+    const uid = await api.card('Model', model, spec, '1.0.0', files);
+    await api.card('Model', model, spec, '2.0.0');
+    const foreignUid = await foreign.card('Model', model, spec, '1.0.0', files);
+    await api.prompt(promptName);
+    const agent = await api.card('Agent', agentName, {
+      prompt: { kind: 'Prompt', name: promptName, version: '1.0.0' },
+      execution_route: { kind: 'native' },
+    });
+    const [admin, ungranted, reader] = await Promise.all([
+      api.user('files-admin'),
+      api.user('files-ungranted', []),
+      api.user('files-reader', [{ role: 'viewer', scope: { card: { family: { kind: 'Agent', name: agentName } } } }]),
+    ]);
+    const link = { kind: 'Model', name: model, version: '1.0.0' };
+
+    await journey(fixture, async (j) => {
+      /** Press Download and return the bytes Chromium saved, after checking the headers it was served. */
+      const download = async () => {
+        const served = j.context.waitForEvent('response', (response) => /\/cards\/.*(notes\.txt|weights\.bin)/.test(decodeURIComponent(response.url())));
+        const saved = j.page.waitForEvent('download');
+        await button(j, 'Download').click();
+        const [response, file] = await Promise.all([served, saved]);
+        expect(response.status()).toBe(200);
+        expect(await response.headerValue('x-content-type-options')).toBe('nosniff');
+        expect(await response.headerValue('content-disposition')).toMatch(/^attachment/);
+        expect(file.url()).toBe(response.url());
+        return new Uint8Array(await readFile(await file.path()));
+      };
+
+      await j.signIn(admin.username, cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      expect(await attributes(j.page.locator('tr[data-field]'), 'data-field')).toEqual(['order_total', 'will_return']);
+      await button(j, 'Files').click();
+      await j.page.getByRole('button', { name: /^notes\.txt/ }).click();
+      const text = j.page.getByRole('region', { name: 'File notes.txt' });
+      await waitVisible(text.locator('pre'));
+      const shown = (await text.locator('pre').innerText()).trimEnd();
+      expect(shown).toBe(new TextDecoder().decode(files['notes.txt']).trimEnd());
+      expect(await j.page.title()).not.toBe('ran');
+      expect(await download()).toEqual(files['notes.txt']);
+
+      // A binary file is refused as a preview and still downloads whole.
+      const previewed = j.page.waitForResponse((response) => response.url().endsWith('/cards/preview'));
+      await j.open(cardPath(tenant, { ...link, tab: 'files', file: 'weights.bin' }));
+      const binary = j.page.getByRole('region', { name: 'File weights.bin' });
+      await waitVisible(binary.getByText('No preview'));
+      const preview = await previewed;
+      expect(preview.status()).toBe(200);
+      const { content, limitations } = (await preview.json()) as { content: unknown; limitations: string[] };
+      expect(content).toBeNull();
+      expect(limitations).toEqual([expect.stringContaining('unknown format')]);
+      await waitVisible(binary.getByText(limitations.join(' ')));
+      expect(await binary.locator('pre, table, img').count()).toBe(0);
+      expect(await download()).toEqual(files['weights.bin']);
+
+      // The version without files offers none of the other's.
+      await j.open(cardPath(tenant, { ...link, version: '2.0.0', tab: 'files', file: 'notes.txt' }));
+      await waitVisible(j.page.getByText('This version stores no files.'));
+
+      // Another workspace's UID is unknown here, and this session cannot ask there.
+      await j.open(cardPath(tenant, { kind: 'Model', uid: foreignUid }));
+      await waitVisible(j.page.getByText('Model unavailable'));
+      const ask = async (workspace: string, action: 'preview' | 'download/init', card_uid: string) => {
+        const response = await j.context.request.post(`${fixture.server}/v1/tenants/${workspace}/cards/${action}`, {
+          headers: { origin: fixture.server },
+          data: { card_uid, relative_path: 'notes.txt', ...(action === 'preview' && { selection: 'auto' }) },
+        });
+        expect(await response.text()).not.toContain('threshold');
+        return response.status();
+      };
+      expect([await ask(tenant, 'preview', foreignUid), await ask(tenant, 'download/init', foreignUid)]).toEqual([404, 404]);
+      expect(await ask(foreign.tenant.key, 'preview', foreignUid)).toBe(401);
+
+      // A reader of the Agent alone sees it, but not the Prompt it links or the Model's files.
+      await j.signOut(tenant);
+      await j.signIn(reader.username, cardPath(tenant, { kind: 'Agent', name: agentName, version: '1.0.0' }));
+      await expectCard(j, agent, '1.0.0');
+      await waitVisible(alertWith(j, 'Prompt unavailable'));
+      expect(await openedCard(j).innerText()).not.toContain('hello');
+      expect([await ask(tenant, 'preview', uid), await ask(tenant, 'download/init', uid)]).toEqual([404, 404]);
+      await j.open(cardPath(tenant, { ...link, tab: 'files' }));
+      await waitVisible(j.page.getByText('Model unavailable'));
+
+      // A person without any Card permission is refused outright.
+      await j.signOut(tenant);
+      await j.signIn(ungranted.username, cardPath(tenant, { ...link, tab: 'files' }));
+      await waitVisible(j.page.getByRole('alert'));
+      expect(await j.page.getByText('notes.txt').count()).toBe(0);
+      expect([await ask(tenant, 'preview', uid), await ask(tenant, 'download/init', uid)]).toEqual([403, 403]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Registry Service charts and scoped Verify',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [service, other] = [unique('reg-service'), unique('reg-other')];
+    const count = (name: string, sql: string) => ({
+      name,
+      title: name,
+      chart: { visualization: { type: 'stat', y: 'n' }, query: { inline: { sql, parameters: [] } } },
+    });
+    const spans = 'SELECT count(*) AS n FROM bifrost.traces.spans';
+    const verifierName = unique('reg-service-check');
+    const verifier = await api.verifier(verifierName);
+    const uid = await api.card('Service', service, {
+      service_type: 'agent',
+      charts: [count('all-spans', spans), count('broken', 'SELECT missing AS n FROM bifrost.traces.spans'), count('same-spans', spans)],
+      verified_by: [{ verifier: { kind: 'Verifier', name: verifierName, version: '1.0.0' } }],
+    });
+    const otherUid = await api.card('Service', other, { service_type: 'agent' });
+    const at = Date.now() - 10 * 60_000;
+    const seed = (index: number) => ({
+      traceId: newTraceId(),
+      spanId: newTraceId().slice(0, 16),
+      name: 'answer',
+      startMs: at + index * 1_000,
+      durationMs: 40,
+    });
+    await api.spans(service, [seed(0), seed(1), seed(2)]);
+    await api.spans(other, [seed(3)]);
+    const ran = await (await api.asService(service, uid)).execute(verifier, uid, false);
+    await (await api.asService(other, otherUid)).execute(verifier, otherUid, true);
+    for (const subject of [uid, otherUid]) {
+      await expect.poll(async () => (await api.newestExecutions(subject)).length, { timeout: 30_000, interval: 250 }).toBe(1);
+    }
+    await expect
+      .poll(async () => Number((await api.rows(`${spans} WHERE service_name = '${service}'`))[0]?.[0]), { timeout: 30_000, interval: 250 })
+      .toBe(3);
+    const admin = await api.user('charts-admin');
+    const link = { kind: 'Service', name: service, version: '1.0.0' };
+
+    await journey(fixture, async (j) => {
+      const panel = (id: string) => j.page.locator(`[data-panel="${id}"]`);
+      const runs = () => j.requests('POST', '/analytics/dashboards/execute').length;
+      const cardReads = () => j.requests('GET', '/cards/by-ref').length + j.requests('GET', `/cards/by-uid/Service/${uid}`).length;
+
+      await j.signIn(admin.username, cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      expect(runs()).toBe(0);
+      await j.page.getByRole('region', { name: 'Uses' }).getByRole('link', { name: verifierName }).click();
+      await expectCard(j, verifier, '1.0.0');
+      await j.page.goBack();
+      await expectCard(j, uid, '1.0.0');
+
+      // Back restores the list a binding was opened in, and then the list without it.
+      const bindingKey = `${verifierName}@1.0.0`;
+      const opened = openedCard(j).getByRole('region', { name: `Binding ${bindingKey}` });
+      const noComponents = openedCard(j).getByText('This version declares no components.');
+      await openedCard(j).getByRole('button', { name: /^Verification/ }).click();
+      await button(j, verifierName).click();
+      await waitVisible(opened);
+      await openedCard(j).getByRole('button', { name: /^Components/ }).click();
+      await waitVisible(noComponents);
+      expect(j.param('binding')).toBeNull();
+      await j.page.goBack();
+      await waitVisible(opened);
+      expect(j.param('binding')).toBe(bindingKey);
+      await j.page.goBack();
+      await expect.poll(() => opened.count()).toBe(0);
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([bindingKey]);
+      await j.page.goBack();
+      await waitVisible(noComponents);
+      const before = cardReads();
+      const answered = j.page.waitForResponse((response) => response.url().endsWith('/analytics/dashboards/execute'));
+      await button(j, 'Charts').click();
+      await waitVisible(panel('verification'));
+      expect(await attributes(j.page.locator('[data-panel]'), 'data-panel')).toEqual([
+        'all-spans',
+        'broken',
+        'same-spans',
+        'operations',
+        'errors',
+        'duration',
+        'verification',
+      ]);
+      // One chart fails alone; every other chart holds this Service's rows and no other's.
+      for (const id of ['all-spans', 'same-spans']) await waitVisible(panel(id).getByText('3', { exact: true }));
+      expect(await panel('broken').getByRole('alert').count()).toBe(1);
+      for (const id of ['operations', 'errors', 'duration', 'verification']) {
+        expect(await panel(id).getByRole('alert').count(), id).toBe(0);
+        await waitVisible(panel(id).locator('[role="img"], canvas, svg'));
+      }
+      expect([runs(), cardReads()]).toEqual([1, before]);
+
+      // A chart hands Query the SQL and binds that ran; nothing runs until asked, and then it runs as is.
+      const { family } = (await (await answered).json()) as {
+        family: { panels: Array<{ id: string; executed: { sql: string; params: unknown[] } }> };
+      };
+      const ranChart = family.panels.find(({ id }) => id === 'operations')?.executed;
+      expect(ranChart?.params).toHaveLength(3);
+      await panel('operations').getByRole('link', { name: /^Open in Query/ }).click();
+      await waitVisible(button(j, 'Run query'));
+      expect(j.param('sql')).toBe(ranChart?.sql);
+      // The router writes this JSON text as a JSON string.
+      expect(JSON.parse(JSON.parse(j.param('params') ?? 'null') as string)).toEqual(ranChart?.params);
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/analytics/execute')).toEqual([]);
+      const rerun = j.page.waitForResponse((response) => response.url().endsWith('/analytics/execute'));
+      await button(j, 'Run query').click();
+      expect(await (await rerun).json()).toMatchObject({ outcome: { state: 'populated' } });
+      await j.page.goBack();
+      await waitVisible(panel('operations'));
+
+      // The Service's own results, over the range on screen.
+      await j.page.getByRole('link', { name: 'View verification' }).click();
+      await expectVerifyIds(j, [ran]);
+      expect(j.param('service')).toBe(JSON.stringify([service]));
+      await j.page.goBack();
+      await waitVisible(panel('operations'));
+
+      // Once the family saves a dashboard, it replaces the starters.
+      await api.asset(`${service} board`, {
+        kind: 'dashboard',
+        spec: {
+          default_range: { last: '1h' },
+          panels: [
+            {
+              id: 'saved-spans',
+              title: 'Saved spans',
+              layout: { x: 0, y: 0, w: 12, h: 4 },
+              chart: { inline: count('saved', spans).chart },
+            },
+          ],
+        },
+      }, { service_family: { name: service } });
+      await j.page.reload();
+      await waitVisible(panel('saved-spans').getByText('3', { exact: true }));
+      expect(await panel('operations').count()).toBe(0);
+      await waitVisible(j.page.getByRole('link', { name: 'Open revision 1' }));
+
+      // Overview reaches the same results without a chart read.
+      await j.open(cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      await j.page.getByRole('link', { name: 'View verification' }).click();
+      await expectVerifyIds(j, [ran]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Gateway ───────────────────────────────────────────────────────────── */
+
+const gatewayPath = (tenant: string, search: Readonly<Record<string, unknown>>) => consolePath(tenant, '/settings/gateway', search);
+const usageSummary = '/admin/gateway/usage/summary';
+const usageModels = '/admin/gateway/usage/models';
+/** Every request from now on whose URL contains `part`, in order. */
+function urlsWith(j: Journey, part: string): string[] {
+  const urls: string[] = [];
+  j.page.on('request', (request) => {
+    if (request.url().includes(part)) urls.push(request.url());
+  });
+  return urls;
+}
+
+/** The JSON of every answer from now on to a request whose URL contains `part`, in order. */
+function answersTo<T>(j: Journey, part: string): T[] {
+  const answers: T[] = [];
+  j.page.on('response', async (response) => {
+    if (response.url().includes(part) && response.ok()) answers.push((await response.json()) as T);
+  });
+  return answers;
+}
+
+type ChoicePage = { readonly choices: ReadonlyArray<{ principal_id: string; kind: string; label: string }>; readonly next: string | null };
+
+/** A new Service account holding `roles`, with its first API key. */
+async function serviceAccount(api: TenantApi, name: string, roles: readonly string[] = []) {
+  const created = await api.ok('POST', '/principals', { name, assignments: roles.map((role) => ({ role, scope: 'all' })) });
+  return { id: String(created.principal_id), key: String(created.credential) };
+}
+
+test(
+  'Gateway overview frozen window and independent sections',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const deployment = unique('usage');
+      await provider.deploy(api, deployment);
+      const models = Array.from({ length: 50 }, (_, index) => `m${String(index).padStart(2, '0')}`);
+      await api.ok('POST', '/admin/gateway/model-prices', {
+        model: { deployment, model: 'm00' },
+        currency: 'USD',
+        effective_at: '2020-01-01T00:00:00Z',
+        rates: [
+          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+          { dimension: 'output_tokens', unit: '1m_tokens', price: '2000000' },
+        ],
+      });
+      // 50 answered models, one of them priced, and a failed one that sorts after the first page of 50.
+      await each(models, 10, async (model) => expect((await callModel(api, `${deployment}/${model}`)).status).toBe(200));
+      expect((await callModel(api, `${deployment}/z-down`)).status).toBeGreaterThanOrEqual(500);
+      await callsRecorded(api, deployment, 51);
+      const admin = await api.user('gateway-overview');
+
+      await journey(fixture, async (j) => {
+        type Read = { from: string; to: string; section?: string; deployment?: string; cursor?: string };
+        const summaries = j.bodies<Read>(usageSummary);
+        const pages = j.bodies<Read>(usageModels);
+        const pageAnswers = answersTo<{ next: string | null }>(j, usageModels);
+        const views = urlsWith(j, '/admin/gateway/views/');
+        const model = (name: string) => j.page.locator(`tr[data-model="${deployment}/${name}"]`);
+        const total = (label: string) => j.page.getByRole('region', { name: 'Totals' }).locator('div', { has: j.page.getByText(label, { exact: true }) }).locator('dd');
+
+        const costs = await holdRequest(j.page, requestTo('POST', usageSummary, '"costs"'));
+        const table = await holdRequest(j.page, requestTo('POST', usageModels));
+        const latency = await intercept(j.page, requestTo('POST', usageSummary, '"latency"'), answerProblem(403, 'WYRD_VALA_403_QUERY_FORBIDDEN'), 1);
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'overview', deployment }));
+        await Promise.all([costs.arrived, table.arrived]);
+
+        // Two reads are still held and one is refused; everything else is already drawn.
+        await expect.poll(() => total('Requests').textContent()).toBe('51');
+        expect(await total('Unpriced calls').textContent()).toBe('49');
+        expect(await total('Failed').textContent()).toBe('1.96%1 call');
+        await waitVisible(plot(j, 'Successful calls'));
+        await waitVisible(plot(j, 'Failures and refusals'));
+        await waitVisible(alertWith(j, 'Latency unavailable for this window'));
+        expect(latency.hits()).toBe(1);
+        await waitVisible(j.page.getByLabel('Loading Known cost'));
+        await waitVisible(j.page.getByText('Loading deployment models…'));
+
+        // The model table settles while the cost total is still held.
+        table.release();
+        await waitVisible(model('m00'));
+        expect(await model('m49').count()).toBe(1);
+        expect(await model('z-down').count()).toBe(0);
+        expect(await model('m00').innerText()).toContain('$19.00');
+        expect(await model('m01').innerText()).toContain('Unknown');
+        expect(await j.page.getByLabel('Loading Known cost').count()).toBe(1);
+        costs.release();
+        await expect.poll(() => total('Known cost · USD').textContent()).toBe('$19.00');
+
+        // The refused section recovers alone, over the same bounds.
+        await alertWith(j, 'Latency unavailable').getByRole('button', { name: 'Retry' }).click();
+        await waitVisible(plot(j, 'Latency'));
+        expect(summaries.map(({ section }) => section).toSorted()).toEqual(['costs', 'counts', 'latency', 'latency', 'outcomes']);
+        const [{ from, to }] = pages;
+        for (const read of [...summaries, ...pages]) expect(read).toMatchObject({ from, to, deployment });
+        expect([j.param('from'), j.param('to')]).toEqual([from, to]);
+        expect(views).toHaveLength(1);
+
+        // The next page of models reads that page alone; Back reads nothing.
+        const next = button(j, 'Next models');
+        await next.click();
+        await waitVisible(model('z-down'));
+        expect(await model('m00').count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect([summaries.length, pages.length, views.length]).toEqual([5, 2, 1]);
+        expect(pages[1]).toMatchObject({ from, to, deployment, cursor: pageAnswers[0].next });
+        expect(pages[1].cursor).toBeTruthy();
+        await j.page.goBack();
+        await waitVisible(model('m00'));
+        expect(await model('z-down').count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect([summaries.length, pages.length, views.length]).toEqual([5, 2, 1]);
+
+        // A page that answers after the window changed belongs to the window left behind.
+        await j.open(gatewayPath(tenant, { tab: 'overview', deployment, from, to }));
+        await waitVisible(model('m00'));
+        const late = await holdResponse(j.page, requestTo('POST', usageModels, '"cursor"'));
+        await next.click();
+        expect((await late.fetched).status).toBe(200);
+        await button(j, '24h').click();
+        await expect.poll(() => j.param('cursor')).toBeNull();
+        await waitVisible(model('m00'));
+        late.release();
+        await late.outcome;
+        await j.recorder.waitForSettled();
+        expect(await model('m00').count()).toBe(1);
+        expect(await model('z-down').count()).toBe(0);
+        expect(Date.parse(j.param('to') ?? '') - Date.parse(j.param('from') ?? '')).toBe(24 * 3_600_000);
+      });
+    } finally {
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway controls independent drafts and principal budgets',
+  async () => {
+    const fixture = loadFixture();
+    // The other workspace, whose policies no other case reads.
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const deployment = unique('budget');
+      const target = `${deployment}/m`;
+      await provider.deploy(api, deployment, ['m', 'spare']);
+      await api.ok('POST', '/admin/gateway/model-prices', {
+        model: { deployment, model: 'm' },
+        currency: 'USD',
+        effective_at: '2020-01-01T00:00:00Z',
+        rates: [
+          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+          { dimension: 'output_tokens', unit: '1m_tokens', price: '0' },
+        ],
+      });
+      const all = (amount: string, on_exhaustion?: string) => ({
+        subject: 'tenant',
+        target: 'all',
+        period: 'calendar_month_utc',
+        amount,
+        currency: 'USD',
+        ...(on_exhaustion && { on_exhaustion }),
+      });
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [all('10')], unknown_cost: 'allow_unpriced' });
+      await api.ok('PUT', '/admin/gateway/fallback-policy', { rules: [] });
+      // The first call spends $11 of $10: a budget that only reports never refuses the second.
+      for (let call = 0; call < 2; call += 1) expect((await callModel(api, target)).status).toBe(200);
+      const controls = () => api.ok('GET', '/admin/gateway/views/controls');
+      await expect.poll(async () => ((await controls()).quotas as Array<{ consumed: string }>)[0]?.consumed, { timeout: 15_000 }).toBe('22');
+      await each(Array.from({ length: 101 }, (_, index) => index), 8, () => api.user('gateway-viewer', [{ role: 'viewer', scope: 'all' }]));
+      const admin = await api.user('gateway-controls');
+      const caller = `${tenant}-admin`;
+      // Budgeted below, and holding no Role that may call a model.
+      const outsiderName = unique('gateway-outsider');
+      const outsider = await serviceAccount(api, outsiderName);
+      // A server shows no refresh time before it has loaded what others spent.
+      const quotas = async () => (await controls()).quotas as Array<{ scope: { budget?: { subject: unknown } }; consumed: string; refreshed_at: string | null }>;
+      await expect.poll(async () => (await quotas()).every(({ refreshed_at }) => refreshed_at), { timeout: 20_000 }).toBe(true);
+
+      await journey(fixture, async (j) => {
+        const patches = j.bodies('/admin/gateway/governance-policy');
+        const fallbacks = j.bodies('/admin/gateway/fallback-policy');
+        const reads = urlsWith(j, '/v1/tenants/');
+        const people = answersTo<ChoicePage>(j, '/principals/choices');
+        const views = answersTo<{ quotas: Array<{ refreshed_at: string }> }>(j, '/admin/gateway/views/controls');
+        const section = (name: string) => j.page.getByRole('region', { name, exact: true });
+        const openSection = (name: string) => section(name).getByRole('button', { name: new RegExp(`^${name}`) }).click();
+        const dialog = j.page.getByRole('dialog', { name: /budget$/ });
+        const within = (name: string) => dialog.getByRole('button', { name, exact: true });
+
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'controls' }));
+        const workspace = j.page.getByRole('row', { name: /Whole workspace/ });
+        await waitVisible(workspace);
+        expect(await workspace.innerText()).toMatch(/\$10\.00[\s\S]*\$22\.00[\s\S]*220%[\s\S]*Report only[\s\S]*Exhausted · still allowing calls/);
+        await j.recorder.waitForSettled();
+        const oldest = views[0].quotas.map(({ refreshed_at }) => refreshed_at).toSorted()[0];
+        expect(await section('Budgets').innerText()).toContain(`Refreshed at ${new Date(oldest).toISOString().slice(11, 16)} UTC`);
+
+        // Another page of people reads that page alone and offers exactly its Users with those before.
+        reads.length = 0;
+        await button(j, 'Add budget').click();
+        expect(await dialog.getByRole('radio', { name: /Report only/ }).isChecked()).toBe(true);
+        await within('User').click();
+        await within('More people and service accounts').click();
+        await expect.poll(() => people.length).toBe(2);
+        await j.recorder.waitForSettled();
+        expect(reads).toHaveLength(1);
+        expect(new URL(reads[0]).searchParams.get('after')).toBe(people[0].next);
+        expect(people[0].next).toBeTruthy();
+        const users = people.flatMap(({ choices }) => choices).filter(({ kind }) => kind === 'user');
+        const appended = people[1].choices.findLast(({ kind }) => kind === 'user')!;
+        await dialog.getByRole('button', { name: /^User / }).click();
+        expect((await j.page.getByRole('option').allInnerTexts()).toSorted()).toEqual(users.map(({ label }) => label).toSorted());
+        await j.page.getByRole('option', { name: appended.label, exact: true }).click();
+        await dialog.getByLabel('Amount · USD').fill('0');
+        await within('Apply to draft').click();
+        await waitVisible(dialog.getByText('Enter an amount above zero, such as 500 or 0.25.'));
+        await dialog.getByLabel('Amount · USD').fill('3');
+        await within('Apply to draft').click();
+        await expect.poll(() => dialog.count()).toBe(0);
+
+        await button(j, 'Add budget').click();
+        await within('Role').click();
+        await dialog.getByRole('button', { name: /^Role / }).click();
+        await j.page.getByRole('option', { name: 'viewer', exact: true }).click();
+        await dialog.getByLabel('Amount · USD').fill('4');
+        await dialog.getByRole('radio', { name: /Reject/ }).check();
+        await waitVisible(dialog.getByText('Other eligible fallbacks can still run.'));
+        await within('Apply to draft').click();
+        await expect.poll(() => dialog.count()).toBe(0);
+
+        const addServiceBudget = async (name: string, amount: string) => {
+          await button(j, 'Add budget').click();
+          await within('Service account').click();
+          await dialog.getByRole('button', { name: /^Service account / }).click();
+          // Users are never offered as service accounts.
+          expect(await j.page.getByRole('option', { name: appended.label }).count()).toBe(0);
+          await j.page.getByRole('option', { name, exact: true }).click();
+          await within('Deployment').click();
+          await dialog.getByRole('button', { name: /^Deployment / }).click();
+          await j.page.getByRole('option', { name: deployment, exact: true }).click();
+          await dialog.getByLabel('Amount · USD').fill(amount);
+          await within('Apply to draft').click();
+          await expect.poll(() => dialog.count()).toBe(0);
+        };
+        await addServiceBudget(caller, '5');
+        await addServiceBudget(outsiderName, '6');
+        const budget = j.page.getByRole('row', { name: new RegExp(caller) });
+        expect(await budget.innerText()).toContain('Shown after saving');
+
+        // The same identity, target and period cannot be budgeted twice.
+        await button(j, 'Add budget').click();
+        await dialog.getByLabel('Amount · USD').fill('7');
+        await within('Apply to draft').click();
+        await waitVisible(alertWith(j, 'A budget already covers this identity, target and period.'));
+        await within('Cancel').click();
+
+        // A fallback draft is checked where it is wrong, and survives the budget save beside it.
+        await openSection('Fallback');
+        await button(j, 'Add rule').click();
+        await j.page.getByLabel('Requested model').fill(target);
+        await j.page.getByLabel('Candidate 1', { exact: true }).fill(target);
+        await button(j, 'Save fallback').click();
+        await waitVisible(alertWith(j, 'A model cannot fall back to itself.'));
+        await j.page.getByLabel('Candidate 1', { exact: true }).fill(`${deployment}/spare`);
+        await button(j, 'Add candidate').click();
+        await j.page.getByLabel('Candidate 2', { exact: true }).fill('elsewhere/m');
+        await button(j, 'Move candidate 2 up').click();
+        await j.page.getByRole('link', { name: 'Pricing', exact: true }).click();
+        await waitVisible(j.page.getByRole('heading', { name: 'Model prices' }));
+        await j.page.getByRole('link', { name: 'Controls', exact: true }).click();
+        await waitVisible(section('Fallback').getByText('Unsaved', { exact: true }));
+
+        // A refused save keeps its draft; the retry sends budgets alone.
+        await intercept(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'), answerProblem(403, 'WYRD_PERMISSION_403_DENIED_RBAC', 'Not permitted'), 1);
+        await button(j, 'Save budgets').click();
+        await waitVisible(alertWith(j, 'Nothing was changed'));
+        expect(await budget.count()).toBe(1);
+        expect(((await controls()).budgets as unknown[]).length).toBe(1);
+        await button(j, 'Save budgets').click();
+        await expect.poll(async () => ((await controls()).budgets as unknown[]).length).toBe(5);
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(patches).toHaveLength(2);
+        const callerId = people.flatMap(({ choices }) => choices).find(({ label }) => label === caller)!.principal_id;
+        const held = (subject: unknown, amount: string, change = {}) => ({ ...all(amount, 'allow_and_report'), subject, ...change });
+        const inDeployment = { target: { deployment: { deployment } } };
+        const saved = [
+          all('10', 'allow_and_report'),
+          held({ principal: { principal_id: appended.principal_id } }, '3'),
+          held({ role: { role_name: 'viewer' } }, '4', { on_exhaustion: 'reject' }),
+          held({ principal: { principal_id: callerId } }, '5', inDeployment),
+          held({ principal: { principal_id: outsider.id } }, '6', inDeployment),
+        ];
+        expect(patches[1]).toEqual({ unknown_cost: 'allow_unpriced', budgets: saved });
+        expect((await controls()).budgets).toEqual(expect.arrayContaining(saved));
+        // A budget never gives anyone access to a model.
+        expect(await callModel(api, target, outsider.key)).toMatchObject({ status: 403 });
+        expect(fallbacks).toEqual([]);
+        await waitVisible(section('Fallback').getByText('Unsaved', { exact: true }));
+        await openSection('Fallback');
+        await button(j, 'Save fallback').click();
+        await expect.poll(async () => (await controls()).fallback).toEqual({
+          rules: [
+            {
+              scope: { model: { model: { deployment, model: 'm' } } },
+              candidates: [
+                { deployment: 'elsewhere', model: 'm' },
+                { deployment, model: 'spare' },
+              ],
+            },
+          ],
+        });
+        await expect.poll(() => section('Fallback').getByText('Unsaved', { exact: true }).count()).toBe(0);
+        expect(patches).toHaveLength(2);
+        await api.ok('PUT', '/admin/gateway/fallback-policy', { rules: [] });
+
+        // Overspending the reporting budget refuses nothing until it is switched to Reject.
+        const spent = async () => (await quotas()).find(({ scope }) => JSON.stringify(scope.budget?.subject).includes(callerId));
+        await expect
+          .poll(async () => (await callModel(api, target)).status === 200 && Number((await spent())?.consumed) > 5, { timeout: 20_000, interval: 500 })
+          .toBe(true);
+        await j.open(gatewayPath(tenant, { tab: 'controls' }));
+        await waitVisible(budget);
+        expect(await budget.innerText()).toContain('Exhausted · still allowing calls');
+        await budget.getByRole('button', { name: /^Edit/ }).click();
+        await dialog.getByRole('radio', { name: /Reject/ }).check();
+        await within('Apply to draft').click();
+        await button(j, 'Save budgets').click();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        const answers: Array<{ status: number; code?: string }> = [];
+        await expect
+          .poll(async () => answers.push(await callModel(api, target)) && answers.at(-1), { timeout: 20_000, interval: 250 })
+          .toMatchObject({ status: 429, code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED' });
+        await j.open(gatewayPath(tenant, { tab: 'controls' }));
+        await waitVisible(budget);
+        expect(await budget.innerText()).toContain('Exhausted · refusing calls');
+        expect(await workspace.innerText()).toContain('Exhausted · still allowing calls');
+        // A phone still reaches every budget's editor without scrolling sideways.
+        await j.page.setViewportSize({ width: 390, height: 844 });
+        const edit = await budget.getByRole('button', { name: /^Edit/ }).boundingBox();
+        expect(edit!.x + edit!.width).toBeLessThanOrEqual(390);
+      });
+    } finally {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [] });
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway controls two waves, exact amounts and newer edits',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const numbers = (count: number) => Array.from({ length: count }, (_, index) => index);
+    const fill = unique('fill');
+    // Choices page by age: these fill the first page, and the stored policies name only later accounts.
+    await each(numbers(100), 8, (index) => serviceAccount(api, `${fill}-first-${index}`));
+    const limited: string[] = [];
+    await each(numbers(101), 8, async (index) => {
+      limited.push((await serviceAccount(api, `${fill}-later-${index}`)).id);
+    });
+    // The newest of all, so a batch cut at 100 names would lose this User.
+    const person = await api.user('gateway-person', [{ role: 'viewer', scope: 'all' }]);
+    const admin = await api.user('gateway-waves');
+    const first = (await api.ok('GET', '/principals/choices?limit=100')) as unknown as ChoicePage;
+    expect(first.choices.filter(({ principal_id }) => [person.principalId, ...limited].includes(principal_id))).toEqual([]);
+    const small = {
+      subject: { principal: { principal_id: person.principalId } },
+      target: 'all',
+      period: 'calendar_month_utc',
+      amount: '0.000001',
+      currency: 'USD',
+      on_exhaustion: 'allow_and_report',
+    };
+    try {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', {
+        limits: limited.map((principal_id) => ({ subject: { principal: { principal_id } }, target: 'all', requests_per_minute: 1000 })),
+        budgets: [small],
+        unknown_cost: 'allow_unpriced',
+      });
+      const stored = () => api.ok('GET', '/admin/gateway/views/controls');
+
+      await journey(fixture, async (j) => {
+        const isNames = (url: string) => new URL(url).searchParams.has('ids');
+        const reads: string[] = [];
+        const answered: string[] = [];
+        const kind = (url: string) =>
+          isNames(url) ? 'names' : /(views\/controls|principals\/choices|usage\/summary)$/.exec(new URL(url).pathname)?.[1];
+        j.page.on('request', (request) => kind(request.url()) && reads.push(kind(request.url())!));
+        j.page.on('requestfinished', (request) => kind(request.url()) && answered.push(kind(request.url())!));
+        const configuration = await holdRequest(j.page, requestTo('GET', '/admin/gateway/views/controls'));
+        const names = await holdRequest(j.page, (request) => isNames(request.url()));
+        const namesUrl = urlsWith(j, 'ids=');
+        const patches = j.bodies('/admin/gateway/governance-policy');
+
+        // The independent reads finish while configuration is still held; only names wait for it.
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'controls' }));
+        await configuration.arrived;
+        await expect.poll(() => answered.toSorted()).toEqual(['principals/choices', 'usage/summary']);
+        expect(reads.toSorted()).toEqual(['principals/choices', 'usage/summary', 'views/controls']);
+        configuration.release();
+        await names.arrived;
+        const params = new URL(namesUrl[0]).searchParams;
+        expect(params.get('limit')).toBe('200');
+        expect(params.get('ids')!.split(',')).toHaveLength(102);
+
+        // Until the principal is known the editor calls it neither a User nor a Service account.
+        const dialog = j.page.getByRole('dialog', { name: 'Edit budget' });
+        const applies = dialog.getByRole('group', { name: 'Budget applies to' });
+        const budget = j.page.locator(`[data-budget="principal:${person.principalId}"]`);
+        await waitVisible(budget);
+        expect(await budget.innerText()).toContain('$0.000001');
+        await budget.getByRole('button', { name: /^Edit/ }).click();
+        await waitVisible(dialog.getByText('Identifying the current principal…'));
+        expect(await applies.getByRole('button', { pressed: true }).count()).toBe(0);
+        names.release();
+        await expect.poll(() => applies.getByRole('button', { pressed: true }).allInnerTexts()).toEqual(['User']);
+        await waitVisible(dialog.getByRole('button', { name: new RegExp(person.username) }));
+        expect(await budget.innerText()).toContain(person.username);
+        await j.recorder.waitForSettled();
+        expect(reads.toSorted()).toEqual(['names', 'principals/choices', 'usage/summary', 'views/controls']);
+
+        // The untouched amount and identity are saved as they were stored.
+        expect(await dialog.getByLabel('Amount · USD').inputValue()).toBe('0.000001');
+        await dialog.getByRole('radio', { name: /Reject/ }).check();
+        await dialog.getByRole('button', { name: 'Apply to draft' }).click();
+        const reply = await holdResponse(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'));
+        await button(j, 'Save budgets').click();
+        expect((await reply.fetched).status).toBeLessThan(300);
+        const rejecting = { ...small, on_exhaustion: 'reject' };
+        expect(patches).toEqual([{ unknown_cost: 'allow_unpriced', budgets: [rejecting] }]);
+
+        // An edit made before that reply arrives is newer than what was stored, so it stays.
+        const refuse = j.page.getByRole('radio', { name: 'Refuse unpriced calls' });
+        await refuse.check();
+        reply.release();
+        expect(await reply.outcome).toBe('received');
+        await waitVisible(j.page.getByText('Unsaved changes'));
+        await j.recorder.waitForSettled();
+        expect(await refuse.isChecked()).toBe(true);
+        expect(await stored()).toMatchObject({ unknown_cost: 'allow_unpriced', budgets: [rejecting] });
+        await button(j, 'Save budgets').click();
+        await waitVisible(j.page.getByRole('region', { name: 'Budgets', exact: true }).getByText('Saved', { exact: true }));
+        expect(await stored()).toMatchObject({ unknown_cost: 'reject', budgets: [rejecting] });
+
+        // A save not yet sent stays under way across sections and pages: nothing else is sent before it.
+        const section = (name: string) => j.page.getByRole('region', { name, exact: true });
+        const save = button(j, 'Save budgets');
+        const link = (name: string) => j.page.getByRole('link', { name, exact: true }).first().click();
+        const allow = j.page.getByRole('radio', { name: /^Allow unless/ });
+        const older = await holdRequest(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'));
+        await allow.check();
+        await save.click();
+        await older.arrived;
+        await section('Limits').getByRole('button', { name: /^Limits/ }).click();
+        await expect.poll(() => save.count()).toBe(0);
+        await link('Deployments');
+        await expect.poll(() => section('Budgets').count()).toBe(0);
+        await link('Controls');
+        await waitVisible(save);
+        await refuse.check();
+        await waitVisible(section('Budgets').getByText('Saving…', { exact: true }));
+        expect(await save.isDisabled()).toBe(true);
+        const sent = patches.length;
+        older.release();
+        await waitVisible(j.page.getByText('Unsaved changes'));
+        expect(await refuse.isChecked()).toBe(true);
+        expect(await stored()).toMatchObject({ unknown_cost: 'allow_unpriced' });
+        await save.click();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(await stored()).toMatchObject({ unknown_cost: 'reject' });
+        expect(patches).toHaveLength(sent + 1);
+
+        // Leaving Gateway drops the drafts, but a save made after returning still waits for the older one.
+        const oldest = await holdRequest(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'));
+        await allow.check();
+        await save.click();
+        await oldest.arrived;
+        await link('Registry');
+        await expect.poll(() => save.count()).toBe(0);
+        await link('Gateway');
+        await link('Controls');
+        await budget.getByRole('button', { name: /^Edit/ }).click();
+        await dialog.getByLabel('Amount · USD').fill('2');
+        await dialog.getByRole('button', { name: 'Apply to draft' }).click();
+        await save.click();
+        await waitVisible(section('Budgets').getByText('Saving…', { exact: true }));
+        await j.page.waitForTimeout(500);
+        expect(patches).toHaveLength(sent + 2);
+        oldest.release();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(await stored()).toMatchObject({ unknown_cost: 'reject', budgets: [{ ...rejecting, amount: '2' }] });
+        expect(patches).toHaveLength(sent + 3);
+
+        // Every stored limit has its account's name.
+        await j.page.getByRole('button', { name: /^Limits/ }).click();
+        await expect.poll(() => j.page.getByRole('row', { name: new RegExp(`^${fill}-later-`) }).count()).toBe(101);
+      });
+    } finally {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [], unknown_cost: 'allow_unpriced' });
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway capture records exactly the chosen content of later calls',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    const store = (mode: string) => api.ok('PUT', '/admin/gateway/capture-policy', { mode, payload_fields: [] });
+    try {
+      const deployment = unique('capture');
+      const prompt = unique('prompt');
+      const secret = unique('sk');
+      await provider.deploy(api, deployment, ['m']);
+      const call = async () => {
+        const extra = { messages: [{ role: 'user', content: prompt }], metadata: { api_key: secret } };
+        expect((await callModel(api, `${deployment}/m`, undefined, extra)).status).toBe(200);
+      };
+      await store('disabled');
+      const admin = await api.user('gateway-capture');
+
+      await journey(fixture, async (j) => {
+        const writes = j.bodies('/admin/gateway/capture-policy');
+        const section = j.page.getByRole('region', { name: 'Capture', exact: true });
+        const request = section.getByRole('checkbox', { name: 'Include request content' });
+        const response = section.getByRole('checkbox', { name: 'Include response content' });
+        const save = async () => {
+          await button(j, 'Save capture').click();
+          await waitVisible(section.getByText('Saved', { exact: true }));
+        };
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        await waitVisible(request);
+        // Disabled reads as metadata only, and an undone choice is nothing to save.
+        await waitVisible(section.getByRole('button', { name: /^Capture.*Metadata only/ }));
+        await request.check();
+        await waitVisible(section.getByText('Unsaved', { exact: true }));
+        await request.uncheck();
+        expect(await button(j, 'Save capture').isDisabled()).toBe(true);
+
+        // An unsaved choice records nothing.
+        await request.check();
+        await call();
+        await save();
+        await call();
+        await response.check();
+        await button(j, 'Discard').click();
+        expect([await request.isChecked(), await response.isChecked()]).toEqual([true, false]);
+        await request.uncheck();
+        await response.check();
+        await save();
+        await call();
+        await response.uncheck();
+        await save();
+        await call();
+        expect(writes).toEqual([
+          { mode: 'payload', payload_fields: ['request'] },
+          { mode: 'payload', payload_fields: ['response'] },
+          { mode: 'metadata', payload_fields: [] },
+        ]);
+        await j.open(gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        await waitVisible(section.getByRole('button', { name: /^Capture.*Metadata only/ }));
+      });
+
+      await callsRecorded(api, deployment, 4);
+      const calls = `FROM bifrost.gateway.calls WHERE requested_deployment = '${deployment}'`;
+      const content = `SELECT request_payload, response_payload ${calls} ORDER BY started_at`;
+      const rows = await api.rows(content);
+      expect(rows.map((row) => row.map((value) => value !== null))).toEqual([
+        [false, false],
+        [true, false],
+        [false, true],
+        [false, false],
+      ]);
+      const [asked, answered] = [JSON.stringify(rows[1][0]), JSON.stringify(rows[2][1])];
+      expect(asked).toContain(prompt);
+      expect(asked).toContain('[REDACTED]');
+      expect(asked).not.toContain(secret);
+      expect(answered).toContain('chatcmpl-1');
+
+      // Reading calls does not grant their content, and a platform operator reads neither.
+      const viewer = await serviceAccount(api, unique('capture-viewer'), ['viewer']);
+      const reader = api.withToken(await exchangeApiKey(fixture.server, viewer.key));
+      const read = (as: TenantApi, sql: string) =>
+        as.call('POST', '/analytics/execute', { target: { definition: { kind: 'query', spec: { sql } } } });
+      expect(await reader.rows(`SELECT outcome ${calls}`)).toHaveLength(4);
+      const refused = await read(reader, content);
+      expect(JSON.stringify(refused.json)).toContain('WYRD_VALA_403');
+      expect(JSON.stringify(refused.json)).not.toContain(prompt);
+      const operator = api.withToken(fixture.platformToken);
+      for (const sql of [content, `SELECT outcome ${calls}`]) expect([401, 403]).toContain((await read(operator, sql)).status);
+      expect([401, 403]).toContain((await operator.call('GET', '/admin/gateway/capture-policy')).status);
+    } finally {
+      await store('metadata');
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway pages at every width and theme',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const deployment = unique('visual');
+      const address = `${deployment}/m`;
+      // A name with nowhere to break must not widen the narrow list.
+      await provider.deploy(api, unique('visualinternalevaluationprovider'));
+      await provider.deploy(api, deployment, ['m', 'spare', 'z-down']);
+      await api.ok('POST', '/admin/gateway/model-prices', {
+        model: { deployment, model: 'm' },
+        currency: 'USD',
+        effective_at: '2020-01-01T00:00:00Z',
+        rates: [
+          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+          { dimension: 'output_tokens', unit: '1m_tokens', price: '2000000' },
+        ],
+      });
+      await api.ok('PATCH', '/admin/gateway/governance-policy', {
+        limits: [],
+        budgets: [
+          { subject: 'tenant', target: 'all', period: 'calendar_month_utc', amount: '5000', currency: 'USD' },
+          { subject: { role: { role_name: 'viewer' } }, target: { deployment: { deployment } }, period: 'calendar_day_utc', amount: '25', currency: 'USD', on_exhaustion: 'reject' },
+        ],
+      });
+      for (const model of ['m', 'spare', 'z-down']) await callModel(api, `${deployment}/${model}`);
+      await callsRecorded(api, deployment, 3);
+      const admin = await api.user('gateway-visual');
+
+      await journey(fixture, async (j) => {
+        // The model table alone may scroll sideways, inside its own box.
+        const capture = (name: string, shown: Locator, scrolls = false) => captureEverywhere(j, name, shown, scrolls);
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'overview', deployment }));
+        await waitVisible(plot(j, 'Latency'));
+        await capture('gateway-overview', j.page.locator(`tr[data-model="${address}"]`), true);
+        await j.open(gatewayPath(tenant, { tab: 'deployments' }));
+        await capture('gateway-deployments', j.page.getByRole('row').nth(1));
+        await button(j, deployment).click();
+        await capture('gateway-deployment-inspector', j.page.getByRole('complementary', { name: `Deployment ${deployment}` }));
+        await j.open(gatewayPath(tenant, { tab: 'controls' }));
+        const role = j.page.getByRole('row', { name: /Role · viewer/ });
+        await capture('gateway-controls', role);
+        await role.getByRole('button', { name: /^Edit/ }).click();
+        await capture('budget-editor', j.page.getByRole('dialog', { name: 'Edit budget' }));
+        await j.open(gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        const request = j.page.getByRole('checkbox', { name: 'Include request content' });
+        await request.check();
+        await capture('gateway-capture', request);
+        await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
+        await waitVisible(j.page.getByRole('list', { name: 'Price versions' }));
+        await capture('gateway-pricing', j.page.getByRole('button', { name: `Price history of ${address}` }));
+      });
+    } finally {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [] });
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway deployments and negotiated prices',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const prefix = unique('zz-fleet');
+      const names = Array.from({ length: 201 }, (_, index) => `${prefix}-${String(index).padStart(3, '0')}`);
+      const last = names[200];
+      await each(names, 8, (name) => provider.deploy(api, name, name === last ? ['m'] : undefined));
+      const admin = await api.user('gateway-pricing');
+
+      await journey(fixture, async (j) => {
+        const gateway = urlsWith(j, '/admin/gateway/');
+        const fleet = answersTo<{ next: string | null }>(j, '/admin/gateway/views/deployments');
+        const row = (name: string) => j.page.getByRole('row').filter({ has: button(j, name) });
+
+        // Configuration alone fills the page: no recorded usage is read for it.
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'deployments' }));
+        await waitVisible(row(names[0]));
+        expect(await row(last).count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect(gateway).toHaveLength(1);
+        await button(j, 'More deployments').click();
+        await waitVisible(row(last));
+        await j.recorder.waitForSettled();
+        expect(gateway).toHaveLength(2);
+        expect(new URL(gateway[1]).searchParams.get('after')).toBe(fleet[0].next);
+        expect(fleet[0].next).toBeTruthy();
+        await button(j, last).click();
+        const inspector = j.page.getByRole('complementary', { name: `Deployment ${last}` });
+        await waitVisible(inspector.getByText(`${last}/m`, { exact: true }));
+        await waitVisible(inspector.getByText('Admitting calls'));
+        await j.page.keyboard.press('Escape');
+        await expect.poll(() => inspector.count()).toBe(0);
+        expect(await button(j, last).evaluate((element) => element === document.activeElement)).toBe(true);
+        await j.recorder.waitForSettled();
+        expect(gateway).toHaveLength(2);
+
+        // A model without a price says so until a negotiated version is added.
+        const address = `${last}/m`;
+        const writes = j.bodies('/admin/gateway/model-prices');
+        await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
+        const price = j.page.getByRole('row').filter({ has: button(j, `Price history of ${address}`) });
+        await waitVisible(price);
+        expect(await price.innerText()).toMatch(/Unpriced[\s\S]*Unknown/);
+        const dialog = j.page.getByRole('dialog');
+        const addVersion = async (date: string, input: string) => {
+          await button(j, 'Add price version').click();
+          await dialog.getByLabel('Applies from (UTC)').fill(date);
+          await dialog.getByLabel('Input', { exact: true }).fill(input);
+          await dialog.getByRole('button', { name: 'Save version' }).click();
+          await expect.poll(() => dialog.count()).toBe(0);
+        };
+        await addVersion('2020-01-01', '2.4');
+        const versions = j.page.getByRole('list', { name: 'Price versions' }).getByRole('listitem');
+        expect(await price.innerText()).toMatch(/Negotiated[\s\S]*2\.40[\s\S]*Same/);
+        expect(await versions.allInnerTexts()).toEqual([expect.stringMatching(/2020-01-01[\s\S]*Input 2\.40[\s\S]*New calls · Budgets/)]);
+        expect(writes).toEqual([
+          {
+            model: { deployment: last, model: 'm' },
+            currency: 'USD',
+            effective_at: '2020-01-01T00:00:00Z',
+            rates: [{ dimension: 'input_tokens', unit: '1m_tokens', price: '2.4' }],
+          },
+        ]);
+
+        // A later version waits its turn and leaves the current one in force.
+        await addVersion('2099-01-01', '3');
+        expect(await price.innerText()).toContain('2.40');
+        expect(await versions.allInnerTexts()).toEqual([
+          expect.stringMatching(/2099-01-01[\s\S]*Input 3\.00[\s\S]*Scheduled/),
+          expect.stringMatching(/2020-01-01[\s\S]*New calls · Budgets/),
+        ]);
+
+        // A price per token with more digits than a float holds is offered and saved to the last one.
+        await api.ok('POST', '/admin/gateway/model-prices', {
+          model: { deployment: last, model: 'm' },
+          currency: 'USD',
+          effective_at: '2021-01-01T00:00:00Z',
+          rates: [{ dimension: 'input_tokens', unit: 'tokens', price: '0.0000012345678901234567' }],
+        });
+        await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
+        await waitVisible(price);
+        expect(await price.innerText()).toContain('1.2345678901234567');
+        await button(j, 'Add price version').click();
+        expect(await dialog.getByLabel('Input', { exact: true }).inputValue()).toBe('1.2345678901234567');
+        await dialog.getByLabel('Applies from (UTC)').fill('2022-01-01');
+        await dialog.getByRole('button', { name: 'Save version' }).click();
+        await expect.poll(() => dialog.count()).toBe(0);
+        expect(writes.at(-1)).toMatchObject({ rates: [{ dimension: 'input_tokens', unit: '1m_tokens', price: '1.2345678901234567' }] });
+        expect(await price.innerText()).toContain('1.2345678901234567');
+
+        // Removing the override ends every version and keeps the history.
+        await button(j, 'Remove override').click();
+        await dialog.getByRole('button', { name: 'Remove prices' }).click();
+        await expect.poll(() => dialog.count()).toBe(0);
+        expect(await price.innerText()).toMatch(/Unpriced[\s\S]*Unknown/);
+        expect(await versions.allInnerTexts()).toEqual(['2099', '2022', '2021', '2020'].map((year) => expect.stringMatching(new RegExp(`${year}[\\s\\S]*Removed`))));
+      });
+    } finally {
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Repositories and reviews ──────────────────────────────────────────── */
+
+test(
+  'Repositories connect through GitHub to a declared Card',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const [admin, reader] = await Promise.all([
+      api.user('github-admin'),
+      api.user('cards-reader', [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: 'storefront' } } } }]),
+    ]);
+    const row = (j: Journey, repository: string) => j.page.locator(`tr[data-repository="${repository}"]`);
+    /** Follow the console's own links to the directory, so it answers from whatever the console has kept. */
+    const directory = async (j: Journey) => {
+      await j.page.getByRole('link', { name: 'Review', exact: true }).click();
+      await j.page.getByRole('link', { name: 'Repositories', exact: true }).click();
+    };
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, consolePath(tenant, '/repositories'));
+      await waitVisible(j.page.getByText('GitHub is not connected'));
+      await j.page.getByRole('link', { name: 'Open the GitHub connection' }).click();
+      await button(j, 'Connect GitHub').click();
+      const [github] = await Promise.all([
+        j.context.waitForEvent('page'),
+        j.page.getByRole('link', { name: 'Continue on GitHub' }).click(),
+      ]);
+      await github.waitForURL((url) => url.origin === fixture.server, { timeout: 15_000 });
+      await github.close();
+      await button(j, 'Refresh').click();
+      await waitVisible(j.page.getByText('Connected', { exact: true }));
+      const reachable = j.page.locator('table[aria-label="Reachable repositories"] tbody tr');
+      await expect.poll(() => reachable.count(), { timeout: 15_000 }).toBe(2);
+      await captureEverywhere(j, 'github-integration', reachable);
+
+      // Reachable is not verifying: without a Card nothing starts. The directory read before connecting is not reused.
+      await directory(j);
+      await expect.poll(() => row(j, '5252').getAttribute('data-readiness')).toBe('undeclared');
+      await captureEverywhere(j, 'repository-list', row(j, '5252'));
+      await row(j, '5252').getByRole('link', { name: 'Declare beta/storefront' }).click();
+      const declare = j.page.getByRole('heading', { name: '3. Declare the repository' });
+      await waitVisible(declare);
+      await captureEverywhere(j, 'repository-onboarding', declare);
+
+      // A Card that binds no Verifier is selected but not ready; the next version is.
+      const verifier = unique('storefront-review');
+      await api.verifier(verifier);
+      const { host } = (await api.ok('GET', '/integrations/github')) as { host: string };
+      const spec = (verified_by: unknown) => ({ provider: 'github', host, repository_id: '5252', verified_by });
+      await api.card('Repository', 'storefront', spec([]));
+      await button(j, 'Check again').click();
+      await waitVisible(j.page.getByText('This repository has a Card'));
+      await j.page.getByRole('link', { name: 'Back to repositories' }).click();
+      await expect.poll(() => row(j, 'storefront').getAttribute('data-readiness')).toBe('none');
+      await api.card(
+        'Repository',
+        'storefront',
+        spec([{ verifier: { kind: 'Verifier', name: verifier, version: '1.0.0' }, runs_on: { kind: 'pull_request' } }]),
+        '1.1.0',
+      );
+      await j.page.getByRole('link', { name: 'GitHub connection', exact: true }).click();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => reachable.filter({ hasText: 'beta/storefront' }).innerText()).toContain('Ready');
+      await directory(j);
+      await expect.poll(() => row(j, 'storefront').getAttribute('data-readiness')).toBe('ready');
+      await waitVisible(row(j, 'storefront').getByText('v1.1.0'));
+      await waitVisible(row(j, '5353'));
+
+      // The Card's page shows the same readiness beside one repository-filtered page of executions.
+      j.recorder.reset();
+      await row(j, 'storefront').getByRole('link', { name: 'storefront', exact: true }).click();
+      await waitVisible(j.page.locator('[data-readiness="ready"]'));
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/verification/search')).toHaveLength(1);
+    });
+
+    // Reading one Repository Card shows no repository outside it.
+    await journey(fixture, async (j) => {
+      await j.signIn(reader.username, consolePath(tenant, '/repositories'));
+      await waitVisible(row(j, 'storefront'));
+      expect(await row(j, '5353').count()).toBe(0);
+      expect(await j.page.content()).not.toContain('beta/payments');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+const pullPath = (tenant: string, { host, repositoryId, number }: ReviewsFixture, search: Readonly<Record<string, unknown>> = {}) =>
+  consolePath(tenant, `/pulls/${encodeURIComponent(host)}/${repositoryId}/${number}`, search);
+const memberRows = (j: Journey) => j.page.locator('tr[data-member]');
+const memberIds = (j: Journey) => attributes(memberRows(j), 'data-member');
+const shownReview = (j: Journey) => j.page.locator('[data-review-generation]').getAttribute('data-review-generation');
+const reviewReads = (j: Journey) => ({
+  history: j.requests('POST', '/verification/reviews/search').length,
+  members: j.requests('POST', '/verification/reviews/members').length,
+  details: j.requests('GET', '/details').length,
+  feedback: j.requests('GET', '/feedback').length,
+});
+
+type RecordedMember = { readonly execution: string; readonly verifier: string };
+
+/** One review's Verifiers in page order, read from its recorded rows and not from the endpoint under test. */
+async function recordedMembers(api: TenantApi, generation: string): Promise<RecordedMember[]> {
+  const rows = await api.rows(
+    "SELECT execution_id, verifier_ref['name'] AS verifier FROM bifrost.github.pull_request_reviews " +
+      `WHERE generation = '${generation}' ORDER BY verifier, execution_id`,
+  );
+  return rows.map(([execution, verifier]) => ({ execution: String(execution), verifier: String(verifier) }));
+}
+
+/** The execution of `verifier` in one recorded review. */
+function executionOf(members: readonly RecordedMember[], verifier: string): string {
+  const member = members.find((each) => each.verifier === verifier);
+  if (!member) throw new Error(`${verifier} is not in the recorded review`);
+  return member.execution;
+}
+
+test(
+  'Reviews page the latest and a pinned set of Verifiers',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [older, newer] = await Promise.all([recordedMembers(api, reviews.older), recordedMembers(api, reviews.newer)]);
+    expect([older.length, newer.length]).toEqual([51, 51]);
+    expect(new Set([...older, ...newer].map(({ execution }) => execution)).size).toBe(102);
+    const admin = await api.user('member-pages');
+
+    await journey(fixture, async (j) => {
+      // The list keeps both reviews of the commit, newest first, each with its own counts.
+      await j.signIn(admin.username, consolePath(tenant, '/pulls'));
+      const listed = j.page.locator('tr[data-generation]');
+      await expect.poll(() => attributes(listed, 'data-generation'), { timeout: 15_000 }).toEqual([reviews.newer, reviews.older]);
+      for (const index of [0, 1]) {
+        const cells = await listed.nth(index).locator('td').allInnerTexts();
+        expect([cells[1], cells[3], cells[4]].map((cell) => cell?.trim())).toEqual([reviews.headSha.slice(0, 7), '5', '46']);
+      }
+      expect(reviewReads(j)).toEqual({ history: 1, members: 0, details: 0, feedback: 0 });
+      await captureEverywhere(j, 'pull-list', listed);
+
+      for (const { shown, members, pin } of [
+        { shown: reviews.newer, members: newer, pin: undefined },
+        { shown: reviews.older, members: older, pin: reviews.older },
+      ]) {
+        const expected = members.map(({ execution }) => execution);
+        await j.open(pullPath(tenant, reviews, { generation: pin }));
+        await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(expected.slice(0, 50));
+        await j.recorder.waitForSettled();
+        expect(await shownReview(j)).toBe(shown);
+
+        // The next page moves only the Verifiers and leaves the URL's pin as it was.
+        j.recorder.reset();
+        await button(j, 'More Verifiers').click();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(50));
+        await j.recorder.waitForSettled();
+        expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+        expect(j.param('generation')).toBe(pin ?? null);
+        expect(await shownReview(j)).toBe(shown);
+
+        // Both pages are still fresh, so First page and Back read nothing.
+        await button(j, 'First page').click();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(0, 50));
+        await j.page.goBack();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(50));
+        await j.recorder.waitForSettled();
+        expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+      }
+
+      // Refresh rereads the history and the open page once each.
+      j.recorder.reset();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      await j.recorder.waitForSettled();
+
+      // A pull request nobody reviewed has an empty history and asks for no Verifiers.
+      j.recorder.reset();
+      await j.open(pullPath(tenant, { ...reviews, number: 999 }));
+      await waitVisible(j.page.getByText('No reviews you can read'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 0, details: 0, feedback: 0 });
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews open a pinned report and return to the latest',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const admin = await api.user('pinned-reports');
+    const member = (j: Journey, name: string) => memberRows(j).getByRole('button', { name: new RegExp(`^${name} `) });
+    const listedReview = (j: Journey, generation: string) => j.page.locator(`[data-review-set="${generation}"]`);
+    const report = (j: Journey) => j.page.locator('[data-report-source-step="review"]');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, pullPath(tenant, reviews));
+      await waitVisible(memberRows(j));
+      expect(await shownReview(j)).toBe(reviews.newer);
+      expect(await attributes(j.page.locator('[data-review-set]'), 'data-review-set')).toEqual([reviews.newer, reviews.older]);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+
+      // Queued work has no report to preview, and a refused Verifier says why it never ran.
+      await member(j, 'enforced-review').click();
+      await waitVisible(j.page.getByText('so it has no report'));
+      expect(await button(j, 'Preview report').count()).toBe(0);
+      await j.page.getByRole('navigation', { name: 'Verifiers', exact: true }).getByRole('button', { name: /refused-00$/ }).click();
+      await waitVisible(j.page.getByText('WYRD_PERMISSION_403_DENIED_RBAC'));
+      expect(await button(j, 'Preview report').count()).toBe(0);
+
+      // Pinning the older review reads only its Verifiers.
+      j.recorder.reset();
+      await listedReview(j, reviews.older).click();
+      await expect.poll(() => memberIds(j)).toEqual(older.slice(0, 50).map(({ execution }) => execution));
+      await j.recorder.waitForSettled();
+      expect(await shownReview(j)).toBe(reviews.older);
+      expect(j.param('generation')).toBe(reviews.older);
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+
+      // The report is one read, asked for; closing it reads nothing.
+      await member(j, 'advisory-review').click();
+      await waitVisible(button(j, 'Preview report'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j).details).toBe(0);
+      await button(j, 'Preview report').click();
+      await waitVisible(report(j));
+      await button(j, 'Close report').click();
+      await waitVisible(button(j, 'Preview report'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // The latest review and its history are still fresh.
+      await j.page.getByRole('link', { name: 'Follow latest review' }).click();
+      await expect.poll(() => shownReview(j)).toBe(reviews.newer);
+      await waitVisible(memberRows(j));
+      await j.recorder.waitForSettled();
+      expect(j.param('generation')).toBeNull();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // Back restores the pinned Verifier, then its report, without a read.
+      await j.page.goBack();
+      await waitVisible(j.page.locator(`[data-open-member="${executionOf(older, 'advisory-review')}"]`));
+      expect(await shownReview(j)).toBe(reviews.older);
+      await j.page.goBack();
+      await waitVisible(report(j));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // Without the sidebar the same reviews are a menu.
+      await j.page.setViewportSize({ width: 390, height: 844 });
+      await j.open(pullPath(tenant, reviews, { generation: reviews.older }));
+      await waitVisible(memberRows(j));
+      await j.page.getByRole('button', { name: /^Review / }).click();
+      await j.page.getByRole('option', { name: /Latest/ }).click();
+      await expect.poll(() => shownReview(j)).toBe(reviews.newer);
+      expect(j.param('generation')).toBeNull();
+      await captureEverywhere(j, 'review-navigation', memberRows(j));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews keep completed reports, feedback and Verify in agreement',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const admin = await api.user('report-reader');
+    const reportPath = (name: string) =>
+      pullPath(tenant, reviews, { generation: reviews.older, execution: executionOf(older, name), report: 1 });
+    const lead = (j: Journey) => j.page.locator('[data-report-lead]').innerText();
+    const requirement = (j: Journey, id: string) => j.page.locator(`[data-requirement="${id}"]`).innerText();
+    const finding = (j: Journey, id: string) => j.page.locator(`[data-finding-button="${id}"]`);
+    const listedFindings = (j: Journey) => attributes(j.page.locator('[data-finding-button]'), 'data-finding-button');
+    const reader = (j: Journey, id: string) => j.page.locator(`[data-selected-finding="${id}"]`);
+    const feedbackReady = (j: Journey, id: string) => waitVisible(reader(j, id).locator('[data-feedback-panel="ready"]'));
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, reportPath('enforced-review'));
+      await waitVisible(j.page.locator('[data-report-source-step="review"]'));
+      expect(await lead(j)).toMatch(/Completed · 3 findings/);
+      expect(await j.page.locator('[data-severity-tally]').first().innerText()).toMatch(/1 high\s+◆ 1 medium\s+○ 1 low/);
+      expect(await requirement(j, 'no-findings')).toMatch(/Failed\s+The review leaves no finding open/);
+      expect(await attributes(j.page.locator('[data-step]'), 'data-step')).toEqual(['pr', 'review']);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toMatchObject({ details: 1, feedback: 0 });
+
+      // A finding's source is the retained text of the reviewed commit, with its own line marked.
+      await finding(j, 'F-case').click();
+      await feedbackReady(j, 'F-case');
+      const marked = reader(j, 'F-case').getByRole('region', { name: 'Source', exact: true }).locator('[data-mark="hit"]');
+      expect(await marked.allInnerTexts()).toEqual([
+        expect.stringContaining('export const handle = (id: string) => lookupUser(id.trim());'),
+      ]);
+      expect(await attributes(marked, 'data-line')).toEqual(['3']);
+      const suggestion = reader(j, 'F-case').locator('[data-suggestion]');
+      expect(await suggestion.locator('[data-mark="add"]').innerText()).toContain('id.trim().toLowerCase()');
+      expect(await suggestion.locator('[data-mark="del"]').innerText()).toContain('lookupUser(id.trim());');
+      await captureEverywhere(j, 'findings', reader(j, 'F-case'));
+
+      // Each finding reads only its own feedback.
+      for (const id of ['F-lookup', 'F-tests']) {
+        await finding(j, id).click();
+        await feedbackReady(j, id);
+      }
+      await waitVisible(j.page.getByText('This finding has no source location.'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toMatchObject({ details: 1, feedback: 3 });
+      expect(j.requests('GET', '/feedback').map(({ path }) => new URLSearchParams(path.split('?')[1]).get('finding'))).toEqual([
+        'F-case',
+        'F-lookup',
+        'F-tests',
+      ]);
+
+      // Search and severity narrow the list in place.
+      const search = j.page.getByLabel('Find by file, title or ID');
+      await search.fill('user.ts');
+      await expect.poll(() => listedFindings(j)).toEqual(['F-lookup']);
+      await search.fill('');
+      await button(j, 'High 1').click();
+      await expect.poll(() => listedFindings(j)).toEqual(['F-case']);
+
+      // One save, and the saved assessment is there after a reload.
+      await finding(j, 'F-case').click();
+      await button(j, 'Incorrect').click();
+      await j.page.getByLabel('Feedback note').fill('Ids are case-sensitive here.');
+      await button(j, 'Save feedback').click();
+      const saved = j.page.locator('[data-feedback-saved="incorrect"]');
+      await waitVisible(saved);
+      expect(j.requests('PUT', '/feedback')).toHaveLength(1);
+      await j.page.reload();
+      await waitVisible(saved);
+      expect(await j.page.getByLabel('Feedback note').inputValue()).toBe('Ids are case-sensitive here.');
+      expect(await requirement(j, 'no-findings')).toMatch(/^Failed/);
+
+      // Findings never decide the verdict: one can pass with a critical finding, another fail with none.
+      for (const { name, findings, id, outcome, coverage } of [
+        { name: 'advisory-review', findings: 1, id: 'changes', outcome: 'Passed', coverage: 'complete' },
+        { name: 'partial-review', findings: 0, id: 'covered', outcome: 'Failed', coverage: 'incomplete' },
+        { name: 'clean-review', findings: 0, id: 'covered', outcome: 'Passed', coverage: 'complete' },
+      ]) {
+        await j.open(reportPath(name));
+        await waitVisible(j.page.locator(`[data-coverage="${coverage}"]`));
+        expect(await lead(j), name).toContain(`Completed · ${findings} finding`);
+        expect(await requirement(j, id), name).toMatch(new RegExp(`^${outcome}`));
+        expect(await j.page.locator('[data-no-findings]').count(), name).toBe(findings === 0 ? 1 : 0);
+      }
+
+      // Verify agrees with the recorded review on the pull request, its executions and their verdicts.
+      const verdicts = { 'advisory-review': 'Passed', 'clean-review': 'Passed', 'enforced-review': 'Failed', 'partial-review': 'Failed' };
+      const completed = Object.keys(verdicts).map((name) => executionOf(older, name));
+      const recorded = new Map(
+        (
+          await api.rows(
+            `SELECT execution_id, recorded_at FROM bifrost.verification.execution_inputs WHERE execution_id IN ('${completed.join("', '")}')`,
+          )
+        ).map(([id, at]) => [String(id), new Date(String(at)).toISOString().slice(0, 19).replace('T', ' ')]),
+      );
+      await j.page.evaluate(() => localStorage.setItem('wyrd-time-zone', 'utc'));
+      await j.open(consolePath(tenant, '/verify', { ...recentBounds(), groupBy: 'pull_request', verdict: ['failed', 'passed'] }));
+      await expect.poll(async () => (await verifyIds(j)).toSorted(), { timeout: 15_000 }).toEqual(completed.toSorted());
+      const headings = j.page.getByRole('link', { name: /^Review [0-9a-f]/ });
+      expect(await attributes(headings, 'href')).toEqual([pullPath(tenant, reviews, { generation: reviews.older })]);
+      for (const [name, verdict] of Object.entries(verdicts)) {
+        const row = j.page.locator(`tbody tr[data-execution-id="${executionOf(older, name)}"]`);
+        expect(await row.innerText(), name).toContain(verdict);
+        expect(await row.locator('td[title$=" UTC"]').getAttribute('title'), name).toBe(`${recorded.get(executionOf(older, name))} UTC`);
+      }
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews open from Verify and an execution at the admitting set',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [older, newer] = await Promise.all([recordedMembers(api, reviews.older), recordedMembers(api, reviews.newer)]);
+    const cancelled = executionOf(older, 'gated-review');
+    const queued = executionOf(newer, 'gated-review');
+    const admin = await api.user('review-links');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(
+        admin.username,
+        consolePath(tenant, '/verify', { ...recentBounds(), groupBy: 'pull_request', status: ['cancelled', 'pending'] }),
+      );
+      for (const execution of [cancelled, queued]) await waitVisible(j.page.locator(`tbody tr[data-execution-id="${execution}"]`));
+      const hrefs = await attributes(j.page.getByRole('link', { name: /^Review [0-9a-f]/ }), 'href');
+      expect(hrefs.toSorted()).toEqual(
+        [reviews.older, reviews.newer].map((generation) => pullPath(tenant, reviews, { generation })).toSorted(),
+      );
+
+      for (const [execution, generation] of [
+        [cancelled, reviews.older],
+        [queued, reviews.newer],
+      ] as const) {
+        const executionPath = consolePath(tenant, `/verify/executions/${execution}`);
+        await j.open(`${executionPath}?tab=review`);
+        await j.page.getByRole('link', { name: 'Open this review' }).click();
+        await waitVisible(j.page.locator(`[data-open-member="${execution}"]`));
+        expect(await shownReview(j)).toBe(generation);
+        expect(j.location().pathname).toBe(pullPath(tenant, reviews));
+        expect(j.param('generation')).toBe(generation);
+        await j.page.goBack();
+        await expect.poll(() => j.location().pathname).toBe(executionPath);
+      }
+
+      // A Verifier past the first page opens on the page that holds it, in one read, and leaving it reads nothing.
+      const last = newer[50]!.execution;
+      await j.open(consolePath(tenant, `/verify/executions/${last}`, { tab: 'review' }));
+      const link = j.page.getByRole('link', { name: 'Open this review' });
+      await waitVisible(link);
+      j.recorder.reset();
+      await link.click();
+      await waitVisible(j.page.locator(`[data-open-member="${last}"]`));
+      await button(j, 'All Verifiers').click();
+      await expect.poll(() => memberIds(j)).toEqual([last]);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      await button(j, 'First page').click();
+      await expect.poll(() => memberIds(j)).toEqual(newer.slice(0, 50).map(({ execution }) => execution));
+
+      // The Repository's own page previews executions in one filtered page, each opening its own review.
+      j.recorder.reset();
+      await j.open(cardPath(tenant, { kind: 'Repository', name: 'policy', version: '1.1.0' }));
+      await waitVisible(j.page.locator('[data-readiness="ready"]'));
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/verification/search')).toHaveLength(1);
+      const preview = j.page.locator('table[aria-label="Review executions"]');
+      const previewed = await attributes(preview.locator('tbody a[href*="/pulls/"]'), 'href');
+      expect(previewed).toHaveLength(8);
+      for (const href of previewed) expect(href).toContain(`${pullPath(tenant, reviews)}?generation=`);
+      const named = await preview.locator('tbody a[href*="/verify/executions/"]').allTextContents();
+      expect(named).toHaveLength(8);
+      for (const name of named) expect(name).toMatch(/^(refused-\d\d|[a-z]+-review)$/);
+      await captureEverywhere(j, 'repository-overview', preview, true);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  "Reviews deny a Repository outside the reader's scope",
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const execution = executionOf(older, 'enforced-review');
+    const family = (name: string) => ({ card: { family: { kind: 'Repository', name } } });
+    const [inside, outside] = await Promise.all([
+      api.user('inside-reader', [{ role: 'viewer', scope: family('policy') }]),
+      api.user('outside-reader', [{ role: 'viewer', scope: family('other') }]),
+    ]);
+
+    await journey(fixture, async (j) => {
+      await j.signIn(inside.username, pullPath(tenant, reviews, { generation: reviews.older }));
+      await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(older.slice(0, 50).map((each) => each.execution));
+    });
+
+    await journey(fixture, async (j) => {
+      const answers: Array<Promise<string>> = [];
+      j.page.on('response', (response) => {
+        // A replaced document can drop an unread body; the page content below still covers it.
+        if (response.url().includes('/v1/tenants/')) answers.push(response.text().catch(() => ''));
+      });
+      await j.signIn(outside.username, consolePath(tenant, '/pulls'));
+      await waitVisible(j.page.getByText('No reviews in this window'));
+      await j.open(pullPath(tenant, reviews));
+      await waitVisible(j.page.getByText('No reviews you can read'));
+      for (const path of [
+        pullPath(tenant, reviews, { generation: reviews.older, execution, report: 1, finding: 'F-case' }),
+        consolePath(tenant, `/verify/executions/${execution}`),
+      ]) {
+        await j.open(path);
+        await waitVisible(j.page.getByRole('alert'));
+        await j.recorder.waitForSettled();
+      }
+      const bodies = await Promise.all(answers);
+      expect(bodies.some((body) => body.includes('"items":[]'))).toBe(true);
+      const seen = bodies.join('\n') + (await j.page.content());
+      for (const hidden of ['enforced-review', 'acme/policy', 'Ids keep their case', reviews.headSha, reviews.newer]) {
+        expect(seen, hidden).not.toContain(hidden);
+      }
+      expect(seen).not.toMatch(/"(admitted|refused)":/);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+// Runs last: it reviews the shared pull request again, which the journeys above count twice.
+test(
+  'Reviews follow a newer review under another policy version',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const newer = await recordedMembers(api, reviews.newer);
+    const admin = await api.user('review-advance');
+
+    await journey(fixture, async (j) => {
+      // Two choices inside the latest review: its second page, and a Verifier open on it.
+      await j.signIn(admin.username, pullPath(tenant, reviews));
+      await waitVisible(memberRows(j));
+      await button(j, 'More Verifiers').click();
+      await expect.poll(() => memberIds(j)).toEqual([newer[50]!.execution]);
+      await memberRows(j).getByRole('button').click();
+      await waitVisible(j.page.locator(`[data-open-member="${newer[50]!.execution}"]`));
+      await j.recorder.waitForSettled();
+      const chosen = j.page.url();
+
+      const verified_by = ['advisory-review', 'clean-review', 'partial-review'].map((name) => ({
+        verifier: { kind: 'Verifier', name, version: '1.0.0' },
+        runs_on: { kind: 'pull_request' },
+      }));
+      const repository = { provider: 'github', host: reviews.host, repository_id: reviews.repositoryId };
+      await api.card('Repository', 'policy', { ...repository, verified_by }, '1.2.0');
+      const { generation } = (await api.ok('POST', '/integrations/github/pull-requests/reviews', {
+        host: reviews.host,
+        repository_id: reviews.repositoryId,
+        number: reviews.number,
+      })) as { generation: string };
+      await expect.poll(async () => (await recordedMembers(api, generation)).length, { timeout: 30_000 }).toBe(3);
+      const newest = (await recordedMembers(api, generation)).map(({ execution }) => execution);
+
+      // Refresh finds the newer review first, then reads only its Verifiers, from their first page.
+      j.recorder.reset();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => shownReview(j)).toBe(generation);
+      await expect.poll(() => memberIds(j)).toEqual(newest);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      expect(j.location().search).toBe('');
+
+      // The address of a choice in the earlier review follows the latest instead of failing.
+      await j.open(chosen);
+      await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(newest);
+      expect(await shownReview(j)).toBe(generation);
+
+      // Whichever version is open, its preview is the newest executions of both, each under its own review.
+      const newestEight = () =>
+        api.rows(
+          "SELECT i.execution_id, r.generation, r.repository_policy_ref['version'] AS version " +
+            'FROM bifrost.verification.execution_inputs i JOIN bifrost.github.pull_request_reviews r ON r.execution_id = i.execution_id ' +
+            'ORDER BY i.recorded_at DESC, i.execution_id DESC LIMIT 8',
+        );
+      const versions = async () => (await newestEight()).map(([, , version]) => String(version)).toSorted();
+      await expect.poll(versions, { timeout: 30_000 }).toEqual([...Array(5).fill('1.1.0'), ...Array(3).fill('1.2.0')]);
+      const expected = (await newestEight()).map(([execution, set]) =>
+        pullPath(tenant, reviews, { generation: set, execution, around: execution }),
+      );
+      for (const version of ['1.1.0', '1.2.0']) {
+        await j.open(cardPath(tenant, { kind: 'Repository', name: 'policy', version }));
+        const links = j.page.locator('table[aria-label="Review executions"] tbody a[href*="/pulls/"]');
+        await waitVisible(links);
+        expect(await attributes(links, 'href'), version).toEqual(expected);
+      }
     });
   },
   CASE_TIMEOUT,

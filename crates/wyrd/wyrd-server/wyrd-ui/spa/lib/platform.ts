@@ -13,12 +13,15 @@ import {
   getPlatformSession,
   getPlatformTenants,
   getSocialProviders,
+  getTenantResources,
 } from './http';
 import { SpaHttpError } from './problems';
 import { CACHE_TIERS } from './query';
 
 export const PLATFORM_HOME = '/platform/ui';
 export const PLATFORM_LOGIN = `${PLATFORM_HOME}/login`;
+export const PLATFORM_TENANTS = `${PLATFORM_HOME}/tenants`;
+export const PLATFORM_PERFORMANCE = `${PLATFORM_HOME}/performance`;
 
 /** Rows in one directory page. */
 export const DIRECTORY_PAGE = 50;
@@ -28,9 +31,11 @@ export const platformKeys = {
   session: ['platform', 'session'],
   overview: ['platform', 'overview'],
   tenants: ['platform', 'tenants'],
+  resources: ['platform', 'resources'],
   admins: ['platform', 'admins'],
   providers: ['platform', 'providers'],
   mail: ['platform', 'mail'],
+  telemetry: ['platform', 'telemetry'],
 } as const;
 
 export const platformMethodsOptions = queryOptions({
@@ -55,6 +60,13 @@ export const platformTenantsOptions = (query: TenantListQuery) =>
   queryOptions({
     queryKey: [...platformKeys.tenants, query],
     queryFn: ({ signal }) => getPlatformTenants(query, signal),
+    ...CACHE_TIERS.progress,
+  });
+
+export const tenantResourcesOptions = (tenantId: string) =>
+  queryOptions({
+    queryKey: [...platformKeys.resources, tenantId],
+    queryFn: ({ signal }) => getTenantResources(tenantId, signal),
     ...CACHE_TIERS.progress,
   });
 

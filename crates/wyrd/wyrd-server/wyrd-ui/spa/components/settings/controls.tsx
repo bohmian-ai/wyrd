@@ -1,11 +1,11 @@
 /**
  * Settings and credential controls owned by the SPA.
  */
-import { useState, type ComponentProps, type ReactNode } from 'react';
+import { useState, type ComponentProps, type FormEvent, type ReactNode } from 'react';
 import { Building2, KeyRound } from 'lucide-react';
 import type { AccountAuthentication } from '@spa/generated/contracts';
 import { problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
-import { Badge, Button, CONTROL, CopyButton, Input, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
+import { Badge, Button, CONTROL, CopyButton, Input, Modal, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
 
 /** A link drawn as the primary `Button`. */
 export const PRIMARY = cn(
@@ -160,5 +160,51 @@ export function IssuedKey({ credential, onDismiss }: { credential: string; onDis
         </Button>
       </div>
     </Notice>
+  );
+}
+
+/** One change in a form dialog, which stays open on a refusal. `ready` holds submission until the form is complete. */
+export function ChangeDialog({
+  title,
+  action,
+  ready = true,
+  className,
+  danger,
+  pending,
+  error,
+  onSubmit,
+  onClose,
+  children,
+}: {
+  title: string;
+  action: string;
+  ready?: boolean;
+  className?: string;
+  danger?: boolean;
+  pending: boolean;
+  error: unknown;
+  onSubmit: (form: FormData) => void;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (ready && !pending) onSubmit(new FormData(event.currentTarget));
+  }
+  return (
+    <Modal open onOpenChange={(open) => !open && !pending && onClose()} title={title} className={className}>
+      <form onSubmit={submit} className="grid gap-4 text-[14px]">
+        {error != null && <Refused problem={shownProblem(error)} />}
+        {children}
+        <div className="flex justify-end gap-2">
+          <Button type="button" disabled={pending} onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" variant={danger ? 'danger' : 'primary'} disabled={pending || !ready}>
+            {pending ? 'Saving…' : action}
+          </Button>
+        </div>
+      </form>
+    </Modal>
   );
 }

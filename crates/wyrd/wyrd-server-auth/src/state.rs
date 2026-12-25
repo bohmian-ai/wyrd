@@ -3,7 +3,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use wyrd_auth::authority::AuthorityCache;
+use wyrd_auth::authority::{AuthorityCache, StreamAuthority};
 use wyrd_auth::connections::HumanConnections;
 use wyrd_auth::issuance::{TenantTokenIssuer, TokenExchangeSettings};
 use wyrd_auth::mail::ApplicationMail;
@@ -16,8 +16,10 @@ use wyrd_kms::WyrdKms;
 use wyrd_runtime::{PermissionCheck, RbacCheck};
 use wyrd_server_foundation::{EngineWorker, ServerPostgres};
 use wyrd_server_outbox::ScribeOutbox;
+use wyrd_spec::error::WyrdError;
 
 use crate::api_keys::{CARD_CHANNEL, GatewayApiKeys};
+use crate::caller::Caller;
 use crate::cookies::{DEFAULT_PUBLIC_URL, browser_sessions};
 use crate::grants::TokenGrants;
 use crate::source::TrustedIngress;
@@ -107,6 +109,34 @@ impl AuthHandles {
     #[must_use]
     pub fn token_grants<'a>(&'a self, request_id: &'a str) -> TokenGrants<'a> {
         TokenGrants::new(self.postgres(), self, self.outbox(), request_id)
+    }
+
+    /// Admit `caller`'s live [`StreamAuthority`] before a protected read is
+    /// dispatched, so any subject, delegation-actor, or credential change
+    /// during the read is detected before its output is released.
+    ///
+    /// Work executed by SYSTEM (`caller.executed_by.is_some()`) keeps its
+    /// frozen accepted authority and returns `None`.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::AuthorizationUnavailable`] or
+    /// [`WyrdError::PermissionUnauthenticated`] when the caller's authority is
+    /// unusable or no longer matches current authority.
+    pub async fn admit_stream(
+        &self,
+        caller: &Caller,
+    ) -> Result<Option<StreamAuthority>, WyrdError> {
+        if caller.executed_by.is_some() {
+            return Ok(None);
+        }
+        StreamAuthority::admit(
+            Arc::clone(&self.authority),
+            self.postgres().wyrd().clone(),
+            caller.principal.clone(),
+            caller.delegation_chain.clone(),
+        )
+        .await
+        .map(Some)
     }
 
     /// Build the tenant browser-session owner over these handles.

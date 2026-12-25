@@ -64,6 +64,12 @@ test-group = 'postgres-fixtures'
 filter = 'package(wyrd-testing) and binary(server_platform) and test(/^platform_admin_e2e::/)'
 test-group = 'postgres-fixtures'
 
+# The metering journeys boot one WyrdTestServer or cluster per test, at the same
+# per-fixture connection cost.
+[[profile.default.overrides]]
+filter = 'package(wyrd-testing) and binary(scribe) and test(/^usage::/)'
+test-group = 'postgres-fixtures'
+
 [[profile.default.overrides]]
 filter = 'package(wyrd-sql) and test(/embedded/)'
 test-group = 'embedded-postgres'

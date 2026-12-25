@@ -134,13 +134,20 @@ const PAGE_SPAN: TimeDelta = TimeDelta::days(31);
 /// server's, which stamps its deletion, can differ by.
 const CLOCK_SLACK: TimeDelta = TimeDelta::minutes(1);
 
+/// The Card a Card object's path names, `<tenant>/cards/<card>/...`. A record
+/// the storage reconciler restored binds no Card, so only the path tells.
+const PATH_CARD: &str = "split_part(storage_path, '/', 3)";
+
 /// One listing page: the newest `rows` objects of `scope` completed in
 /// `[$1, $2)`, or at `$2` past the path `after`, that no deletion since `$3`
 /// names by path or by Card, each beside the latest of those deletions. One
 /// row of null objects carries that instant for an empty page.
 ///
 /// A deletion always follows its object's completion, so none older than the
-/// page's span matters and the span's daily partitions bound both sides.
+/// page's span matters.
+// ponytail: an object may be deleted at any later time and only its deletion
+// record says so, so an older page reads every deletion since its span. Bound
+// it once an object's current state is recorded where its completion is.
 fn page_sql(scope: &str, after: Option<&str>, rows: u32) -> String {
     let tied = after.map_or_else(String::new, |path| {
         format!(
@@ -154,8 +161,7 @@ fn page_sql(scope: &str, after: Option<&str>, rows: u32) -> String {
          stored AS (SELECT backend, storage_path, max(recorded_at) AS recorded_at, \
          last_value(origin ORDER BY recorded_at) AS origin, \
          last_value(size_bytes ORDER BY recorded_at) AS size_bytes, \
-         max({SUBJECT_CARD_UID}) AS card_uid, max(relative_path) AS relative_path, \
-         max(content_type) AS content_type \
+         max({PATH_CARD}) AS card_uid, max(content_type) AS content_type \
          FROM {OBJECTS} WHERE state = 'completed' AND recorded_at >= $1 \
          AND recorded_at <= $2 AND (recorded_at < $2{tied}) AND ({scope}) \
          GROUP BY backend, storage_path), \
@@ -448,7 +454,7 @@ impl<'s> ObjectInventory<'s> {
                     .map(|uid| sql_quote_text(uid.as_str()))
                     .collect();
                 scope.push(format!(
-                    "{card_origins} AND {SUBJECT_CARD_UID} IN ({})",
+                    "{card_origins} AND {PATH_CARD} IN ({})",
                     uids.join(", ")
                 ));
             }
@@ -977,7 +983,7 @@ impl ListedRow {
     ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the row is
-    /// malformed, or a File's path is not `tenant`'s.
+    /// malformed, or its path is not `tenant`'s.
     fn decode(
         tenant: DataTenantId,
         batch: &RecordBatch,
@@ -993,31 +999,38 @@ impl ListedRow {
         let Some(storage_path) = text("storage_path")? else {
             return Ok(None);
         };
+        // The path names a File's upload and digest and a Card object's Card
+        // and file, which a record the storage reconciler restored does not
+        // repeat.
+        let bound = || -> Result<(CardUid, String), WyrdError> {
+            let path = tenant_path::validate(&storage_path, tenant)
+                .map_err(|_| malformed("storage_path"))?;
+            let card = CardUid::new(&path.card_uid).map_err(|_| malformed("storage_path"))?;
+            Ok((card, path.relative_path))
+        };
         let origin = text("origin")?.and_then(|origin| ObjectOrigin::parse(&origin));
-        let kind = match origin {
-            // A File's path names its upload and digest, which a record the
-            // storage reconciler restored does not repeat.
+        let (card, kind) = match origin {
             Some(ObjectOrigin::FileUpload) => {
                 let path = tenant_path::validate_evidence(&storage_path, tenant).ok();
-                path.and_then(|path| {
+                let file = path.and_then(|path| {
                     let mut segments = path.full.rsplit('/');
                     Some(StoredObjectKind::File {
                         upload_id: segments.next()?.parse().ok()?,
                         sha256: segments.next()?.to_owned(),
                     })
-                })
-                .ok_or_else(|| malformed("storage_path"))?
+                });
+                (None, file.ok_or_else(|| malformed("storage_path"))?)
             }
-            Some(ObjectOrigin::CardFile) => StoredObjectKind::CardFile {
-                path: text("relative_path")?.ok_or_else(|| malformed("relative_path"))?,
-                owner: None,
-            },
-            Some(ObjectOrigin::CardEnvelope) => StoredObjectKind::CardDefinition { owner: None },
+            Some(ObjectOrigin::CardFile) => {
+                let (card, path) = bound()?;
+                (Some(card), StoredObjectKind::CardFile { path, owner: None })
+            }
+            Some(ObjectOrigin::CardEnvelope) => {
+                let (card, _) = bound()?;
+                (Some(card), StoredObjectKind::CardDefinition { owner: None })
+            }
             _ => return Err(malformed("origin")),
         };
-        let card = text("card_uid")?
-            .map(|uid| CardUid::new(&uid).map_err(|_| malformed("card_uid")))
-            .transpose()?;
         let size = cell::<Int64Type>(batch, "size_bytes", row)?;
         Ok(Some(Self {
             card,

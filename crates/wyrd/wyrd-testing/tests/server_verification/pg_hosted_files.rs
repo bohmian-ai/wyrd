@@ -1035,6 +1035,92 @@ async fn stored_objects_are_scoped_and_eligible_before_they_are_paged() {
         .expect("test server shuts down");
 }
 
+/// A Card file the inventory lacks, which the storage measurement finds and
+/// records without its Card, is listed under that Card like any other: for an
+/// unrestricted reader, for one scoped to the Card, and no longer once the
+/// Card is deleted.
+///
+/// # Panics
+/// Panics when the measurement restores no record, or a listing is refused or
+/// misattributes the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_file_the_measurement_restored_is_listed_with_its_card() {
+    let registered = Registered::start().await;
+    let server = &registered.server;
+    let plot = registered.plot().await;
+    let uid = plot.uid.as_ref().expect("a registered Card has a UID");
+    server
+        .seed_role(
+            "plot_reader",
+            json!([{ "resource": "cards", "action": "read",
+                     "scope": { "card": { "family": {
+                         "kind": "Artifact", "name": "hosted-plot" } } } }])
+            .as_array()
+            .expect("operations"),
+        )
+        .await
+        .expect("role seeds");
+    let admin = user_jwt(server, "restored-admin", &["admin"]).await;
+    let reader = user_jwt(server, "restored-reader", &["plot_reader"]).await;
+    let restored = tenant_path::build(server.data_tenant_id(), uid.as_str(), "lost/restored.txt");
+    let full = server
+        .local_storage_root()
+        .expect("local storage")
+        .join(&restored);
+    std::fs::create_dir_all(full.parent().expect("a parent")).expect("directory creates");
+    std::fs::write(&full, b"restored").expect("the Card file writes");
+    let shown = |objects: &[StoredObject]| {
+        objects
+            .iter()
+            .filter_map(|object| match &object.kind {
+                StoredObjectKind::CardFile { path, owner } if path == "lost/restored.txt" => {
+                    Some((object.size_bytes, owner.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    server
+        .flush_bifrost()
+        .await
+        .expect("the inventory publishes");
+    assert!(shown(&listed(server, &admin, 100).await).is_empty());
+
+    server.project_usage().await.expect("storage is measured");
+    for jwt in [&admin, &reader] {
+        assert_eq!(
+            shown(&listed(server, jwt, 100).await),
+            [(8, Some(plot.clone()))]
+        );
+    }
+
+    let (status, body) = send_uri(
+        server,
+        &admin,
+        Method::DELETE,
+        &format!("/v1/tenants/test-tenant-1/cards/by-uid/Artifact/{uid}"),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    server
+        .flush_bifrost()
+        .await
+        .expect("the inventory publishes");
+    let remaining = listed(server, &admin, 100).await;
+    assert!(shown(&remaining).is_empty(), "its Card is gone");
+    assert_eq!(
+        owners(&remaining).1,
+        BTreeSet::from(["hosted-evidence".to_owned()])
+    );
+
+    registered
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
 /// The fixture tenant's daily usage over `[from, to)`, as `jwt`.
 ///
 /// # Panics

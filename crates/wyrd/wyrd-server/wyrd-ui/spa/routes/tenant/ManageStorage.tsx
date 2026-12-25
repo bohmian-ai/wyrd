@@ -9,6 +9,7 @@
  */
 import { useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { CardLink } from '@spa/components/CardLink';
 import { NextPageButton, PagedRead } from '@spa/components/library';
 import { Refused } from '@spa/components/settings/controls';
 import { Button, Modal, Notice, Table, TableCell, TableHead, TableHeaderCell, TableRow, cn } from '@spa/components/ui/core';
@@ -41,6 +42,12 @@ function nameOf(object: StoredObject): string {
   }
 }
 
+/** The object's identity across refreshes, so focus stays with its own row; one no Card names has no control to keep. */
+function keyOf(object: StoredObject, row: number): string {
+  if (object.kind === 'file') return object.upload_id;
+  return [object.kind, object.owner?.uid ?? row, object.recorded_at, object.kind === 'card_file' ? object.path : ''].join(' ');
+}
+
 /** Whether the server answered `cause` with a refusal; any other failure leaves the deletion's outcome unknown. */
 const isRefusal = (cause: unknown): cause is SpaHttpError => cause instanceof SpaHttpError && cause.status >= 400 && cause.status < 500;
 
@@ -71,7 +78,8 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
   const listed = pages.flatMap(({ items }) => items);
   const pendingUntil = Math.max(0, ...pages.map(({ capacity_pending_until: at }) => (at ? Date.parse(at) : 0)));
   const pending =
-    listed.some((object) => object.kind === 'file' && outcomes.get(object.upload_id) === 'deleted') || (measuredAt !== undefined && pendingUntil >= Date.parse(measuredAt));
+    listed.some((object) => object.kind === 'file' && outcomes.get(object.upload_id) === 'deleted') ||
+    (pendingUntil > 0 && (measuredAt === undefined || pendingUntil >= Date.parse(measuredAt)));
   const refused = isRefusal(remove.error) && remove.error.status !== 404;
 
   function refresh() {
@@ -149,7 +157,7 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
                       </TableHead>
                       <tbody>
                         {listed.map((object, row) => (
-                          <TableRow key={row}>
+                          <TableRow key={keyOf(object, row)}>
                             <TableCell className="text-[13px] [overflow-wrap:anywhere]">
                               {nameOf(object)}
                               <span className="block text-[var(--muted)]">
@@ -169,7 +177,10 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
                               {object.kind === 'file' ? (
                                 <DeleteFile file={object} outcome={outcomes.get(object.upload_id)} onDelete={() => setTarget(object)} />
                               ) : (
-                                <span className="text-[var(--muted)]">Deleted with its Card</span>
+                                <span className="grid justify-items-start gap-1">
+                                  {object.owner && <CardLink card={object.owner}>Open Card</CardLink>}
+                                  <span className="text-[var(--muted)]">Deleted with its Card</span>
+                                </span>
                               )}
                             </TableCell>
                           </TableRow>

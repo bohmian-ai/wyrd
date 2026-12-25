@@ -390,6 +390,11 @@ test('measured: capacity falls by the deleted Files once measured, and nothing i
   const dialog = await manageStorage(page);
   expect(await dialog.getByRole('button', { name: /^Delete sha256:/ }).count()).toBe(1);
   expect(await page.getByText(PENDING).count()).toBe(0);
+
+  // A Card's object is freed at its Card, so its row opens that exact Card.
+  await dialog.getByRole('row', { name: /Prompt\/storage-prompt@1\.0\.0/ }).getByRole('link', { name: 'Open Card' }).click();
+  await page.waitForURL((url) => url.pathname === `/t/${storageTenant}/cards/detail` && url.searchParams.get('name') === 'storage-prompt');
+  await page.getByRole('heading', { name: 'storage-prompt' }).first().waitFor();
   await page.context().close();
 }, timeout);
 

@@ -44,6 +44,24 @@ A member whose role names `storage:delete` opens **Manage storage** from Usage, 
 
 A server-produced File whose inventory record the storage reconciler restored carries no `upload_id`, so its deletion answered 404 while its bytes stayed counted. `ObjectInventory::produced_file` now matches the upload id its path was minted under. The quota journey deletes such a File.
 
+### Round 1 corrections
+
+| Finding | Result |
+|---|---|
+| READ-3 · unbounded deletion history | **Open, needs a specification decision.** See below |
+| BILL-2 · reconciled Card files break the listing | Fixed. The storage reconciler records what it finds without a Card or relative path, on purpose, so the listing now takes both from the object's trusted path, for the owner, the scoped filter and the deleted-Card filter. `pg_hosted_files::a_card_file_the_measurement_restored_is_listed_with_its_card` puts an unrecorded file under a Card, runs the real measurement, and lists it as an unrestricted and as a Card-scoped reader, then not at all once the Card is deleted |
+| BILL-2 · pending clears without a measurement | Fixed. A deletion with no measurement yet stays pending. `ManageStorage.dom.test.tsx` covers no measurement, an earlier one and a later one |
+| BILL-2 · no owning action | Fixed. A Card item has **Open Card**, which opens the exact version's Card page. The page comes from TASK-013, so `spike/platform-console` (013, 019, 023, 027) is merged here. Covered by the DOM test and followed in the Chromium `measured:` case |
+| Focus moves to another File | Fixed. A File's row is keyed by `upload_id`, a Card item's by its Card, path and instant. The DOM test keeps focus on one File while a refresh inserts a row above it |
+
+**Why the deletion read is still open.** An object can be deleted at any time after it is stored, and only its deletion row, in the partition of the day it was deleted, says so. Stopping the deletion read at the page's end would list Files that no longer exist. Every bounded source is ruled out today:
+
+- Upload sessions cannot decide it: `wyrd-design.md` gives server-produced Files none, and says upload state never substitutes for inventory facts.
+- Recording a deletion under the completion's day would falsify `recorded_at`, which billing integrates.
+- A record of current objects needs a table STORE-1 does not name.
+
+The choices are to authorize that record in STORE-1 and the architecture, or to have READ-3 accept a deletion read from the page's span to the present. The completion read stays pruned to its page's partitions, as the plan assertion proves; nothing asserts the same of deletions.
+
 ### Commands
 
 ```sh
@@ -63,10 +81,22 @@ flock /tmp/wyrd-identity-providers.lock env WYRD_UI_FILTER='^(cleanup|measured):
 
 The second browser run repeats the storage cases on the final code. Clippy, codegen, formatting, `ui:check`, the OpenAPI contract and the two new journeys also ran on the final code; the other checks ran before the pending rule gained its clock bound and the listed object became a tagged union. Captures were taken at 1440, 1280, 820 and 390 pixels, light and dark. The finalized design has no picture of this dialog.
 
+For the round 1 corrections, on the merged code:
+
+```sh
+mise run fmt:check
+mise run codegen:check
+mise run ui:check
+mise exec -- cargo clippy --locked -p wyrd-server-registry -p wyrd-testing --all-targets -- -D warnings
+mise run dev:journey -- server_verification 'test(/^pg_hosted_files::(a_card_file|stored_objects|freeing)/)'
+mise run dev:journey -- server_transport 'test(/^pg_openapi_contract::/)'
+flock /tmp/wyrd-identity-providers.lock env WYRD_UI_FILTER='^(cleanup|measured): ' mise run test:identity:ui
+```
+
 ### Limits
 
 - A page reads 31 days of history, so it can be short or empty while older objects remain. The dialog says how far back it has read and offers **Older objects**.
-- Each page also reads deletions from its span's start until now, so a deep page reads more deletion history than the first.
+- Each page also reads deletions from its span's start until now, so a deep page reads more deletion history than the first, and the oldest reads all of it. This is the open READ-3 finding above.
 - A scoped Card reader's Card UIDs are named in the inventory statement. A grant covering thousands of Cards needs the Card family recorded on inventory rows.
 - Gateway captures and RUM source maps count in capacity but are not listed.
 - No product path binds an uploaded File to a Card after completion. The ownership refusal is proven with a real Card-owned upload.

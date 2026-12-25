@@ -19,3 +19,47 @@ Use 023’s controlled calls and the existing `GatewayInvocation`, ledger, captu
 1. **ADM-4** — Switch between metadata and directional payload capture. Verify prospective changes, explicit return to Metadata, redaction and field authorization both in storage and reads. Platform authority sees no customer content.
 
 2. **ADM-4, PERF-2** — Hold reserved slots across normal and bound calls. Separately fill ordinary staging for successful and refused calls. Verify attributable drops, unchanged other tenant, dispatch and settlement, and resumed recording after drain. Capture adds no wait.
+
+## Execution evidence (base `6e290899e`, code commit `31450cd4e`)
+
+A Gateway call no longer reserves or waits for recording space. Every capture mode stages its record after the answer, through the ordinary share of the Scribe outbox. A full share drops only the record and counts it against that workspace.
+
+### What changed
+
+- **Invocation.** Removed the capture reservation, its wait and its refusal. Normal, bound, metadata and payload calls now share one path. Budgets, limits and settlement code are unchanged.
+- **Refusal code.** `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` is gone from the error catalog, generated clients and docs, because nothing can return it.
+- **Outbox.** `stage_charged` moved from `Reservation` to `Outbox`. A streamed answer's memory is still charged once, and a dropped record returns it.
+- **Diagnostics.** Removed the `capture_slot` wait from Gateway telemetry and the capacity benchmark's metric list.
+- **Console.** Controls → Capture is now an editor with its own draft, save and discard. Disabled and Metadata both show as Metadata only. Clearing both fields writes Metadata with no fields.
+
+There is no migration. No hot-path wait was added; one was removed.
+
+### Acceptance
+
+| Criterion | Proof |
+|---|---|
+| 1. Switching, prospective effect, return to Metadata | Board `Gateway capture records exactly the chosen content of later calls` makes four real calls: with an unsaved Request choice, after saving Request, after saving Response, and after clearing both. The stored rows hold no content, request only, response only and no content. The three saves send exactly the expected bodies. Disabled opens as Metadata only, and an undone choice cannot be saved. |
+| 1. A call in flight keeps the policy it was admitted with | `gateway_capture_policy_change_affects_only_later_admissions` |
+| 1. Redaction | The same Board case sends a secret under `api_key`. The stored request holds the prompt and `[REDACTED]`, not the secret. `capture::tests::payload_capture_redacts_secrets_and_references_binary_content` covers both directions. |
+| 1. Field authorization on reads | In the same Board case a viewer reads the outcome of all four calls and is refused their content. |
+| 1. Platform authority | In the same Board case the platform operator's token is refused the content, the call metadata and the capture policy. |
+| 2. Reserved slots held | `console_capture_pressure_preserves_dispatch_and_spend` holds every reservable slot while a normal and a bound payload call and a metadata call run. All three dispatch, settle $0.0018 in total and are recorded, with no loss. |
+| 2. Ordinary staging full | `console_ordinary_capture_saturation` blocks the writer under a payload policy. A normal and a bound call still answer and settle, and an over-budget call still gets its budget refusal. Exactly three losses are counted for that workspace. The other workspace's counts and spend do not change. Recording resumes after the drain. |
+| 2. Memory of a captured stream | `captured_speech_stays_charged_until_its_capture_settles` and `outbox::tests::charged_items_are_taken_over_without_a_second_charge` |
+
+Before this change the reserved-slot case returned `GatewayCaptureStagingFull` and never reached the provider, as recorded in [acceptance](../acceptance.md).
+
+### Results
+
+- `cargo nextest run --locked -p wyrd-runtime -p wyrd-server-gateway --lib --run-ignored=all` under `scripts/postgres/with-test-postgres.sh`, filtered to the outbox, capture and named PostgreSQL cases: 40 passed.
+- `wyrd-server-verification` `pg_gateway_tests`, the bound-call consumer: 3 passed.
+- `wyrd-capacity` Gateway diagnostics: 4 passed. `wyrd-server-gateway` telemetry with `--features bench`: 2 passed.
+- `mise run test:board:ui` filtered to the capture case and `Gateway pages at every width and theme`: 2 passed.
+- Clippy `-D warnings`, all features and targets, on `wyrd-runtime`, `wyrd-spec`, `wyrd-server-gateway`, `wyrd-server-verification`, `wyrd-capacity` and `wyrd-testing`: passed.
+- `fmt:check`, `codegen:check`, `ui:check` (131 tests), `docs:test`, `docs:check:commands` and `docs:linkcheck`: passed.
+
+After the verification, capacity and telemetry runs, only comment wrapping changed in the Rust sources.
+
+Not run: the full Board, SDK and workspace suites, the docs build and accessibility check, and any benchmark.
+
+VIS-1: the Capture section was photographed at 1440, 1280 and 390 pixels in light and dark, and the page was compared with the [approved study](../design/new_style/gateway-capture/review.md). It omits the Roles link, because that page arrives with TASK-019.

@@ -620,7 +620,7 @@ def _load_mise_tasks(root: str) -> dict[str, dict]:
 
 
 def _substitute_shell_positional(body: str, args: list[str]) -> str:
-    """Substitute unescaped `$N` / `${N}` in `body`, respecting single quotes and escapes."""
+    """Substitute unescaped `$N` / `${N}` in `body`, matching POSIX shell quoting and escapes."""
     out: list[str] = []
     in_single = False
     in_double = False
@@ -635,18 +635,13 @@ def _substitute_shell_positional(body: str, args: list[str]) -> str:
             i += 1
             continue
         if ch == "\\":
-            # Preserve escaped characters literally without expanding; in double quotes
-            # POSIX unescapes `\$` to literal `$` while Python shlex leaves `\$` intact.
+            # Preserve escaped characters literally without expanding; `_tokenize_shell_commands`
+            # handles POSIX unescaping (`\$`, `\"`, `\\`, `` \` `` inside double quotes).
+            out.append(ch)
             if i + 1 < length:
-                nxt = body[i + 1]
-                if in_double and nxt == "$":
-                    out.append("$")
-                else:
-                    out.append(ch)
-                    out.append(nxt)
+                out.append(body[i + 1])
                 i += 2
             else:
-                out.append(ch)
                 i += 1
             continue
         if ch == "'" and not in_double:
@@ -660,7 +655,7 @@ def _substitute_shell_positional(body: str, args: list[str]) -> str:
             i += 1
             continue
         if ch == "$":
-            match = re.match(r"\$(?:\{([1-9][0-9]*)\}|([1-9]))(?![0-9A-Za-z_])", body[i:])
+            match = re.match(r"\$(?:\{([1-9][0-9]*)\}|([1-9]))", body[i:])
             if match:
                 idx = int(match.group(1) or match.group(2))
                 val = args[idx - 1] if idx <= len(args) else ""
@@ -673,6 +668,108 @@ def _substitute_shell_positional(body: str, args: list[str]) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _tokenize_shell_commands(script: str) -> list[list[str]]:
+    """Tokenize a shell snippet into commands with quote- and escape-aware operator splitting."""
+    cleaned = script.replace("\\\n", "")
+    commands: list[list[str]] = []
+    cur_cmd: list[str] = []
+    buf: list[str] = []
+    has_tok = False
+    in_single = False
+    in_double = False
+    i = 0
+    length = len(cleaned)
+
+    def flush_tok() -> None:
+        nonlocal has_tok
+        if has_tok:
+            cur_cmd.append("".join(buf))
+            buf.clear()
+            has_tok = False
+
+    def flush_cmd() -> None:
+        flush_tok()
+        if cur_cmd:
+            commands.append(list(cur_cmd))
+            cur_cmd.clear()
+
+    while i < length:
+        ch = cleaned[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < length:
+                nxt = cleaned[i + 1]
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                else:
+                    buf.append(ch)
+                    buf.append(nxt)
+                i += 2
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        # Unquoted context
+        if ch == "\\" and i + 1 < length:
+            buf.append(cleaned[i + 1])
+            has_tok = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            has_tok = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            has_tok = True
+            i += 1
+            continue
+        if ch == "#" and not has_tok:
+            while i < length and cleaned[i] != "\n":
+                i += 1
+            continue
+        if ch in (" ", "\t", "\r"):
+            flush_tok()
+            i += 1
+            continue
+        if ch in ("\n", ";", "(", ")"):
+            flush_cmd()
+            i += 1
+            continue
+        if ch in ("&", "|"):
+            if i + 1 < length and cleaned[i + 1] == ch:
+                flush_cmd()
+                i += 2
+                continue
+            if ch == "|":
+                flush_cmd()
+                i += 1
+                continue
+            # Single `&`: treat `>&` / `2>&1` redirection as part of token, standalone `&` as separator.
+            if not has_tok:
+                flush_cmd()
+                i += 1
+                continue
+        buf.append(ch)
+        has_tok = True
+        i += 1
+
+    flush_cmd()
+    return commands
 
 
 def _split_shell_commands(
@@ -688,94 +785,14 @@ def _split_shell_commands(
 
         def _collect(match: re.Match[str]) -> str:
             name, body = match.group(1), match.group(2)
-            if re.search(r"\$[1-9]\b|\$\{[1-9][0-9]*\}", body):
+            if re.search(r"\$[1-9]|\$\{[1-9][0-9]*\}", body):
                 functions[name] = body
                 return ""
             return match.group(0)
 
         script = func_pattern.sub(_collect, script)
 
-    cleaned = script.replace("\\\n", " ")
-    lines: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    in_comment = False
-    escape = False
-    for ch in cleaned:
-        if in_comment:
-            if ch == "\n":
-                in_comment = False
-                lines.append("".join(buf))
-                buf = []
-            continue
-        if escape:
-            buf.append(ch)
-            escape = False
-            continue
-        if (
-            ch == "#"
-            and not in_single
-            and not in_double
-            and (not buf or buf[-1] in (" ", "\t", ";", "(", "|", "&"))
-        ):
-            in_comment = True
-            continue
-        if ch == "\\" and not in_single:
-            buf.append(ch)
-            escape = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-            continue
-        if ch == "\n" and not in_single and not in_double:
-            lines.append("".join(buf))
-            buf = []
-            continue
-        buf.append(ch)
-    if buf:
-        lines.append("".join(buf))
-
-    commands: list[list[str]] = []
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        lexer = shlex.shlex(line, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = "#"
-        try:
-            tokens = list(lexer)
-        except ValueError:
-            continue
-        cur: list[str] = []
-        for tok in tokens:
-            while tok.startswith("(") and len(tok) > 1:
-                if cur:
-                    commands.append(cur)
-                    cur = []
-                tok = tok[1:]
-            trailing_sep = False
-            while tok.endswith((")", ";")) and len(tok) > 1 and "(" not in tok:
-                tok = tok[:-1]
-                trailing_sep = True
-            if tok in ("&&", "||", ";", "|", "(", ")"):
-                if cur:
-                    commands.append(cur)
-                    cur = []
-            else:
-                cur.append(tok)
-            if trailing_sep:
-                if cur:
-                    commands.append(cur)
-                    cur = []
-        if cur:
-            commands.append(cur)
+    commands = _tokenize_shell_commands(script)
 
     expanded: list[list[str]] = []
     for cmd in commands:

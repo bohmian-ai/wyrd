@@ -1909,12 +1909,12 @@ def test_shell_function_expansion_respects_quoting_escaping_and_chaining() -> No
     selector = runpy.run_path(str(SCRIPTS / "select-ci.py"))
     split = selector["_split_shell_commands"]
 
-    # Double-quoted `$1` expands for chained (`&&` / `;`) invocations.
+    # Double-quoted `$1` expands for spaced AND compact (`&&`, `||`, `;`, `|`) chains.
     chained = (
         "sdk_phase() {\n"
         '  cargo nextest run -p wyrd-testing --test server_transport -E "test(=startup::$1)"\n'
         "}\n"
-        "sdk_phase write && sdk_phase verify; sdk_phase restart\n"
+        "sdk_phase write&&sdk_phase verify;sdk_phase restart||sdk_phase fallback|cat\n"
     )
     cmds = split(chained)
     filters = [cmd[cmd.index("-E") + 1] for cmd in cmds if "-E" in cmd]
@@ -1922,7 +1922,21 @@ def test_shell_function_expansion_respects_quoting_escaping_and_chaining() -> No
         "test(=startup::write)",
         "test(=startup::verify)",
         "test(=startup::restart)",
+        "test(=startup::fallback)",
     ], filters
+
+    # Adjacent suffixes match POSIX Bash (`${1}_suffix`, `$1suffix`, `$10`).
+    adjacent = (
+        "f() {\n"
+        '  echo "${1}_suffix" "$1suffix" "$10"\n'
+        "}\n"
+        "f write\n"
+    )
+    assert split(adjacent) == [["echo", "write_suffix", "writesuffix", "write0"]], split(adjacent)
+
+    # Quoted and escaped semicolons stay part of their arguments and do not split commands.
+    quoted_semi = split('echo "value;" value\\; tail')
+    assert quoted_semi == [["echo", "value;", "value;", "tail"]], quoted_semi
 
     # Single-quoted `'$1'` and escaped `\$1` must NOT expand to the call-site argument.
     single_quoted = (
@@ -1944,6 +1958,46 @@ def test_shell_function_expansion_respects_quoting_escaping_and_chaining() -> No
     esc_cmds = split(escaped)
     esc_filters = [cmd[cmd.index("-E") + 1] for cmd in esc_cmds if "-E" in cmd]
     assert esc_filters == ["test(=startup::$1)"], esc_filters
+
+    # Compact chain digest sensitivity on real build_plan: write&&verify != write&&write.
+    from unittest.mock import patch
+
+    def make_full_plan() -> Any:
+        return selector["build_plan"](
+            selector["Selection"](),
+            {"changed_packages": "", "rust_packages": ""},
+            selector["gate_jobs"](str(REPO_ROOT)),
+            root=str(REPO_ROOT),
+            event="pull_request",
+            full_gate=True,
+            bifrost_only=False,
+            candidate={"base_sha": BASE_SHA, "head_sha": HEAD_SHA, "tested_sha": MERGE_SHA},
+            run_id=99,
+            plan_attempt=1,
+        )[0]
+
+    base_plan = make_full_plan()
+    orig_read = Path.read_text
+
+    def with_compact(second_arg: str):
+        def _read(path: Path, *args: Any, **kwargs: Any) -> str:
+            text = orig_read(path, *args, **kwargs)
+            if path.name == "test-startup-prod.sh":
+                text = text.replace("\nsdk_phase startup_image_verify\n", "\n")
+                text = text.replace(
+                    "sdk_phase startup_image_write\n",
+                    f"sdk_phase startup_image_write&&sdk_phase {second_arg}\n",
+                )
+            return text
+
+        return _read
+
+    with patch.object(Path, "read_text", with_compact("startup_image_verify")):
+        compact_same = make_full_plan()
+    with patch.object(Path, "read_text", with_compact("startup_image_write")):
+        compact_diff = make_full_plan()
+    assert compact_same.plan_digest == base_plan.plan_digest
+    assert compact_diff.plan_digest != base_plan.plan_digest
 
 
 if __name__ == "__main__":

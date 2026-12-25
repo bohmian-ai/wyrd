@@ -15,7 +15,7 @@ use wyrd_testing::{StatementCapture, WyrdTestServerBuilder};
 
 use super::super::contacts::relay_to_mailpit;
 use super::super::mail_to;
-use super::subscription::cycles::{billed_workspace, pay, subscribe};
+use super::subscription::cycles::{billed_workspace, pay, reconciled, subscribe};
 use super::subscription::nonpayment::unpaid_workspace;
 use super::subscription::{quote, start, started, status as subscription};
 use super::*;
@@ -826,7 +826,11 @@ async fn an_operator_erases_an_unpaid_workspace_only_after_review() {
     let resumed = within_propagation(&Ok(42), async || sum(&srv, &gone).await).await;
     assert_eq!(resumed, Ok(42), "the payment reopened it");
 
+    // What the first subscription still owed is its own reason to wait.
+    simulator.collect();
     unpaid_workspace(&srv, &simulator, &bearer, DelinquencyStage::Review).await;
+    // The closed period's invoice, for nothing, is issued and then settled.
+    reconciled(&srv, &bearer, |_| true).await;
     let hold = format!("/platform/tenants/{id}/holds/{}", Uuid::now_v7());
     let dispute = Some(json!({ "reason": "payment dispute" }));
     let request = platform_request(Method::PUT, &hold, &session, dispute);
@@ -873,6 +877,56 @@ async fn an_operator_erases_an_unpaid_workspace_only_after_review() {
         "the other workspace is whole"
     );
     assert!(stored_files(&root, stays.id) > 1);
+    srv.shutdown().await.expect("server stops");
+}
+
+/// A payment the authority took after the approval, whose notice was lost, still
+/// stops the erasure: removal starts only once the authority was asked again.
+/// While it cannot answer nothing starts either.
+///
+/// # Panics
+/// Panics when removal starts, or the operator is not shown what it waits for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_after_approval_stops_the_erasure() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let journal = tempfile::tempdir().expect("journal directory");
+    let srv = journaling(journal.path())
+        .with_billing_for_test(&simulator)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let id = srv.data_tenant_id();
+    populate(&srv, id, FIXTURE).await;
+    let root = srv.local_storage_root().expect("local storage").to_owned();
+    let bearer = user(&srv, "late-payer", &["admin"]).await;
+    subscribe(&srv, &simulator, &bearer, "individual").await;
+    unpaid_workspace(&srv, &simulator, &bearer, DelinquencyStage::Review).await;
+    // The closed period's invoice, for nothing, is issued and then settled.
+    reconciled(&srv, &bearer, |_| true).await;
+    let (status, body) = approve(&srv, &session, id).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    run(
+        &srv,
+        id,
+        "UPDATE platform.workspace_deletions
+            SET requested_at = requested_at - interval '16 minutes' WHERE data_tenant_id = $1",
+    )
+    .await;
+
+    simulator.set_outage(true);
+    let seen = passed(&srv, &session, id, |_| true).await;
+    assert_eq!(seen["deletion"]["state"], "pending", "an outage: {seen}");
+
+    simulator.collect();
+    simulator.set_outage(false);
+    let seen = passed(&srv, &session, id, |seen| {
+        seen["deletion"]["state"] != "pending" || seen["blocked_by"] != json!([])
+    })
+    .await;
+    assert_eq!(seen["deletion"]["state"], "pending", "it was paid: {seen}");
+    assert_eq!(seen["blocked_by"], json!(["payment"]), "{seen}");
+    assert!(stored_files(&root, id) > 1, "the data is kept");
     srv.shutdown().await.expect("server stops");
 }
 

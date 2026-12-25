@@ -191,7 +191,8 @@ UPDATE wyrd.verifier_executions
 /// invoice, correction or payment is outstanding each wait their turn.
 ///
 /// `$2` says an operator approved the erasure. The unpaid renewal they reviewed
-/// is then why it happens, not a reason to wait, until that renewal is paid.
+/// is then why it happens, so that cycle alone is no reason to wait. Once it is
+/// paid or no longer under review, nothing justifies the erasure and it waits.
 const BLOCKED_SQL: &str = "
 SELECT array_remove(ARRAY[
     CASE WHEN EXISTS (SELECT 1 FROM platform.workspace_holds
@@ -203,13 +204,17 @@ SELECT array_remove(ARRAY[
          THEN 'subscription' END,
     CASE WHEN EXISTS (SELECT 1 FROM wyrd.subscription_operations
                        WHERE data_tenant_id = $1 AND state = 'pending')
-           OR COALESCE(
-              (SELECT invoice->'receipt'->>'paid_at' IS NOT NULL FROM wyrd.subscription_cycles
-                WHERE data_tenant_id = $1 AND $2 AND delinquency->>'stage' = 'review'
-                  AND delinquency->>'ended' IS NULL),
-              EXISTS (SELECT 1 FROM wyrd.subscription_cycles
-                       WHERE data_tenant_id = $1 AND due_at IS NOT NULL
-                         AND ends_at <= statement_timestamp()))
+           OR ($2 AND NOT EXISTS (
+              SELECT 1 FROM wyrd.subscription_cycles
+               WHERE data_tenant_id = $1 AND delinquency->>'stage' = 'review'
+                 AND delinquency->>'ended' IS NULL
+                 AND invoice->'receipt'->>'paid_at' IS NULL))
+           OR EXISTS (
+              SELECT 1 FROM wyrd.subscription_cycles
+               WHERE data_tenant_id = $1 AND due_at IS NOT NULL
+                 AND ends_at <= statement_timestamp()
+                 AND NOT ($2 AND (delinquency->>'stage' = 'review'
+                                  AND delinquency->>'ended' IS NULL) IS TRUE))
          THEN 'payment' END], NULL)";
 
 /// What [`BLOCKED_SQL`] finds against `tenant`'s removal, for an erasure an

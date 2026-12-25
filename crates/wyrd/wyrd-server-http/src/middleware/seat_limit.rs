@@ -140,7 +140,7 @@ pub const STILL_AVAILABLE: &[(Method, &str)] = &[
 /// Direct verification bounds every wait from the request's arrival, a cold
 /// policy read included, and answers its own timeout. Asking here first would
 /// wait outside that deadline. Its owner refuses everything this layer would,
-/// for every caller, before any work starts.
+/// for every caller, before it looks up what the request names.
 const ADMITS_ITSELF: (Method, &str) = (Method::POST, "verification/execute");
 
 /// The authenticated tenant routes' authorization handles and policy cache.

@@ -156,7 +156,7 @@ pub(super) async fn accept(srv: &WyrdTestServer, at: DateTime<Utc>, deliveries: 
 ///
 /// # Panics
 /// Panics when it never does.
-pub(super) async fn reconciled(
+pub(crate) async fn reconciled(
     srv: &WyrdTestServer,
     admin: &str,
     done: impl Fn(&SubscriptionStatus) -> bool,

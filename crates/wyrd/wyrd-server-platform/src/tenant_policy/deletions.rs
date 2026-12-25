@@ -44,8 +44,8 @@ use wyrd_spec::workspace_deletion::{
 use wyrd_sql::OperatorPool;
 use wyrd_sql::queries::subscriptions;
 use wyrd_sql::queries::workspace_deletions::{
-    self as deletions, DeletionDecision, DeletionState, Reapplied, RemovalStart, RequestOutcome,
-    WorkspaceDeletionRow,
+    self as deletions, DeletionDecision, DeletionOrigin, DeletionState, Reapplied, RemovalStart,
+    RequestOutcome, WorkspaceDeletionRow,
 };
 use wyrd_storage::{StorageHandle, ValidatedPath};
 
@@ -410,10 +410,13 @@ impl WorkspaceDeletions {
 
     /// Takes one claimed deletion one step further: keeps its decision, tells
     /// administrators, starts removal once permitted, or removes what is left.
+    /// Removal of an approved erasure starts only right after the billing
+    /// authority was asked again whether the workspace paid.
     ///
     /// # Errors
-    /// Returns `ServiceUnavailable` when a store fails; what was done stays
-    /// done and the next pass continues.
+    /// Returns `ServiceUnavailable` when a store fails, or the billing authority
+    /// cannot say whether a workspace approved for erasure paid; what was done
+    /// stays done and the next pass continues.
     async fn advance(
         &self,
         state: &PlatformState,
@@ -434,6 +437,16 @@ impl WorkspaceDeletions {
             DeletionState::Restored | DeletionState::Removed => return Ok(()),
             DeletionState::Pending => {
                 let told = self.notify(state, operator, tenant, claimed).await?;
+                if claimed.origin == DeletionOrigin::OperatorApproval {
+                    let billing = state.subscriptions.as_ref().ok_or_else(|| {
+                        unavailable("no billing authority can say whether the workspace paid")
+                    })?;
+                    match billing.recheck_review(state, tenant).await {
+                        // No longer under review: `start_removal` blocks on it.
+                        Ok(()) | Err(WyrdError::Conflict { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 let mut conn = operator
                     .begin_platform_audited()
                     .await

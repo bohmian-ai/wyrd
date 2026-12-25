@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -252,6 +252,9 @@ pub struct SubscriptionStatus {
     pub credits: Vec<CycleCredit>,
     /// The previous cycle's confirmed shortfall, added to the next invoice.
     pub undercharge: Option<CycleUndercharge>,
+    /// The failed renewal payment the workspace must resolve, or the latest one
+    /// it did; absent without one.
+    pub delinquency: Option<SubscriptionDelinquency>,
     /// The limits in force now, with the operator's overrides and the
     /// workspace's own tighter limits.
     pub limits: SubscriptionLimits,
@@ -514,6 +517,194 @@ pub struct CycleUndercharge {
     pub noticed_at: DateTime<Utc>,
 }
 
+/// How far an unpaid renewal has gone.
+///
+/// Stages only advance, and each starts at a deadline counted from
+/// [`CycleDelinquency::due_at`], never from a retry or a later event. None of
+/// them removes data.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DelinquencyStage {
+    /// The first 14 days: normal service and metered charges continue.
+    Grace,
+    /// From day 14: renewals stop, and new ingest, uploads, executions and
+    /// Gateway calls are refused.
+    Restricted,
+    /// From day 30: the subscription is closed, and only administrators can
+    /// use the workspace, to export, clean up, pay or subscribe again.
+    Closed,
+    /// From day 90: self-service recovery ended and an operator reviews the
+    /// workspace.
+    Review,
+}
+
+impl DelinquencyStage {
+    /// Every stage, in order.
+    pub const ALL: [Self; 4] = [Self::Grace, Self::Restricted, Self::Closed, Self::Review];
+
+    /// How long after the original due time the stage starts.
+    #[must_use]
+    pub const fn after(self) -> TimeDelta {
+        TimeDelta::days(match self {
+            Self::Grace => 0,
+            Self::Restricted => 14,
+            Self::Closed => 30,
+            Self::Review => 90,
+        })
+    }
+}
+
+/// One dated message to the workspace's administrators about an unpaid renewal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelinquencyNotice {
+    /// The payment failed; sent as soon as the authority confirms it.
+    Failed,
+    /// Day 7 reminder.
+    Week,
+    /// Day 13: one day of normal service is left.
+    LastDay,
+    /// Day 14: the workspace is restricted.
+    Restricted,
+    /// Day 30: the subscription is closed.
+    Closed,
+    /// Day 83: administrator access ends in seven days.
+    LastWeek,
+}
+
+impl DelinquencyNotice {
+    /// Every notice, in order.
+    pub const ALL: [Self; 6] = [
+        Self::Failed,
+        Self::Week,
+        Self::LastDay,
+        Self::Restricted,
+        Self::Closed,
+        Self::LastWeek,
+    ];
+
+    /// How long after the original due time the notice is due.
+    #[must_use]
+    pub const fn after(self) -> TimeDelta {
+        TimeDelta::days(match self {
+            Self::Failed => 0,
+            Self::Week => 7,
+            Self::LastDay => 13,
+            Self::Restricted => 14,
+            Self::Closed => 30,
+            Self::LastWeek => 83,
+        })
+    }
+
+    /// The stage the notice speaks of, which must have begun.
+    #[must_use]
+    pub const fn stage(self) -> DelinquencyStage {
+        match self {
+            Self::Failed | Self::Week | Self::LastDay => DelinquencyStage::Grace,
+            Self::Restricted => DelinquencyStage::Restricted,
+            Self::Closed | Self::LastWeek => DelinquencyStage::Closed,
+        }
+    }
+}
+
+/// One notice's delivery, kept so that retries and other replicas never repeat
+/// it to an administrator the mail relay already accepted it for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoticeDelivery {
+    /// Which notice.
+    pub notice: DelinquencyNotice,
+    /// When a pass last took it to send; another may take it over once that
+    /// pass can no longer be running.
+    pub claimed_at: DateTime<Utc>,
+    /// Administrators whose message the relay accepted.
+    pub accepted_by: Vec<Uuid>,
+    /// When every administrator with a verified address had it.
+    pub sent_at: Option<DateTime<Utc>>,
+}
+
+/// Why and when an unpaid renewal stopped holding the workspace back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum DelinquencyEnd {
+    /// The invoice was paid before the subscription closed.
+    Settled {
+        /// When Wyrd learned of it.
+        at: DateTime<Utc>,
+    },
+    /// A new subscription was paid for after it closed.
+    Resubscribed {
+        /// When Wyrd learned of it.
+        at: DateTime<Utc>,
+    },
+}
+
+/// The stored state of one cycle's failed renewal payment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CycleDelinquency {
+    /// When the renewal was originally due; every deadline counts from it.
+    pub due_at: DateTime<Utc>,
+    /// How far it has gone.
+    pub stage: DelinquencyStage,
+    /// Notices taken to send.
+    pub notices: Vec<NoticeDelivery>,
+    /// How it ended; it holds the workspace back until then.
+    pub ended: Option<DelinquencyEnd>,
+}
+
+impl CycleDelinquency {
+    /// When `stage` starts.
+    #[must_use]
+    pub fn starts(&self, stage: DelinquencyStage) -> DateTime<Utc> {
+        self.due_at + stage.after()
+    }
+
+    /// What administrators and operators are shown.
+    #[must_use]
+    pub fn view(&self) -> SubscriptionDelinquency {
+        SubscriptionDelinquency {
+            stage: self.stage,
+            due_at: self.due_at,
+            restricts_at: self.starts(DelinquencyStage::Restricted),
+            closes_at: self.starts(DelinquencyStage::Closed),
+            review_at: self.starts(DelinquencyStage::Review),
+            settled_at: match self.ended {
+                Some(DelinquencyEnd::Settled { at }) => Some(at),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// A failed renewal payment and what happens while it stays unpaid.
+///
+/// Every date counts from the original due time; a payment retry, a repeated
+/// event or a provider outage never moves one. Nothing here erases data, and
+/// the workspace's ordinary retention continues unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionDelinquency {
+    /// How far it has gone, or had when it was paid.
+    pub stage: DelinquencyStage,
+    /// When the renewal was originally due.
+    pub due_at: DateTime<Utc>,
+    /// End of normal service: new ingest, uploads, executions and Gateway calls
+    /// stop, and so do renewals.
+    pub restricts_at: DateTime<Utc>,
+    /// When the subscription closes and access narrows to administrators.
+    pub closes_at: DateTime<Utc>,
+    /// When self-service recovery ends and an operator reviews the workspace.
+    pub review_at: DateTime<Utc>,
+    /// When the payment was confirmed, which restored normal access; absent
+    /// while the workspace must still act.
+    pub settled_at: Option<DateTime<Utc>>,
+}
+
 /// The billing authority's record of a checkout, an invoice or a credit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -531,6 +722,10 @@ pub struct BillingReceipt {
     /// invoice was paid, or the credit was refunded. Absent while an invoice is
     /// unpaid, and on a credit that reduced an unpaid invoice.
     pub paid_at: Option<DateTime<Utc>>,
+    /// When the authority confirmed that collecting an invoice failed; absent
+    /// while it only waits. The authority may still collect it later.
+    #[serde(default)]
+    pub failed_at: Option<DateTime<Utc>>,
 }
 
 /// What a pending change was quoted, pinned when it was reserved.
@@ -704,20 +899,83 @@ pub struct AuthorityReceipt {
     /// invoice is unpaid, and on a credit that reduced an unpaid one.
     #[serde(default)]
     pub paid_at: Option<DateTime<Utc>>,
+    /// When collecting the invoice failed, while it is still unpaid. Only this
+    /// makes a renewal delinquent: an unpaid invoice without it is waiting.
+    #[serde(default)]
+    pub failed_at: Option<DateTime<Utc>>,
 }
 
-/// The authority's signed notice that an operation changed.
+/// What Wyrd asks the billing authority to open its customer portal for.
 ///
-/// It carries no outcome: Wyrd reads the canonical [`AuthorityOperation`]
-/// back, so repeated, late and reordered notices all settle the same way.
+/// Sent as `PUT /v1/portal-sessions/{session_id}` with a fresh id and answered
+/// with an [`AuthorityPortal`]. The portal takes payment of outstanding
+/// invoices and keeps payment methods, billing details and receipts; it offers
+/// no plan change or cancellation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityPortalRequest {
+    /// Workspace whose billing it opens.
+    pub tenant_id: DataTenantId,
+    /// Where the portal sends the browser afterwards.
+    pub return_url: String,
+}
+
+/// The billing authority's customer portal for one workspace.
+///
+/// Unknown fields are ignored, so an authority can add its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityPortal {
+    /// Workspace whose billing it opens.
+    pub tenant_id: DataTenantId,
+    /// The short-lived page.
+    pub url: String,
+}
+
+/// The billing authority's customer portal, opened for one administrator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BillingPortalResponse {
+    /// The page to pay an outstanding invoice on and manage payment methods.
+    /// The link is short-lived; ask again for a new one.
+    pub url: String,
+}
+
+/// The authority's signed notice that an operation or an invoice changed.
+///
+/// It carries no outcome: Wyrd reads the canonical [`AuthorityOperation`] or
+/// [`AuthorityReceipt`] back, so repeated, late and reordered notices all
+/// settle the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum SubscriptionNotice {
+    /// A plan change was paid or refused.
+    Operation(OperationNotice),
+    /// Collecting an invoice succeeded or failed.
+    Invoice(InvoiceNotice),
+}
+
+/// A notice about one subscription operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
-pub struct SubscriptionNotice {
+pub struct OperationNotice {
     /// Workspace the operation bills.
     pub tenant_id: DataTenantId,
     /// The operation that changed.
     pub operation_id: SubscriptionOperationId,
+}
+
+/// A notice about one invoice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceNotice {
+    /// Workspace the invoice bills.
+    pub tenant_id: DataTenantId,
+    /// The invoice that changed.
+    pub invoice_id: Uuid,
 }
 
 /// Header carrying the lowercase hex HMAC-SHA256 of a notice's raw body under

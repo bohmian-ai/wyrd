@@ -27,7 +27,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::gateway::GatewayGovernancePolicy;
 use wyrd_spec::ids::TenantPolicyRevisionId;
-use wyrd_spec::subscription::SubscriptionTerm;
+use wyrd_spec::subscription::{SubscriptionDelinquency, SubscriptionTerm};
 use wyrd_spec::tenant_policy::{
     OperatorResourcesView, PutTenantResourcesRequest, ResourceUsage, TableRetentionRule,
     TenantPolicyDocument, TenantPolicyError, TenantPolicyRevision, TenantPolicyV1,
@@ -225,7 +225,8 @@ async fn read_operator_resources(
         .commit()
         .await
         .map_err(unavailable)?;
-    let (row, (default_retention, rules), subscription) = operator_sections(&state, tenant).await?;
+    let (row, (default_retention, rules), (subscription, delinquency)) =
+        operator_sections(&state, tenant).await?;
     let OperatorPolicyRow {
         entry,
         effective_from,
@@ -256,6 +257,7 @@ async fn read_operator_resources(
         budgets,
         usage,
         subscription,
+        delinquency,
     }))
 }
 
@@ -584,8 +586,8 @@ async fn tenant_sections(
 }
 
 /// The tenant's rules and measurements, the operator's retention ceilings and,
-/// where plans are sold, the subscription's current cycle, as of one committed
-/// revision.
+/// where plans are sold, the subscription's current cycle and unpaid renewal, as
+/// of one committed revision.
 ///
 /// The statements run together, each on its own operator transaction,
 /// and each names the revision its snapshot saw. Every section writer
@@ -603,7 +605,7 @@ async fn operator_sections(
     (
         OperatorPolicyRow,
         table_expiration::OperatorRetention,
-        Option<SubscriptionTerm>,
+        (Option<SubscriptionTerm>, Option<SubscriptionDelinquency>),
     ),
     WyrdError,
 > {
@@ -655,7 +657,8 @@ async fn operator_sections(
                 .map(super::cycles::term)
                 .transpose()?
                 .flatten();
-            return Ok((row, retention, term));
+            let unpaid = subscription.as_ref().and_then(super::cycles::delinquency);
+            return Ok((row, retention, (term, unpaid)));
         }
     }
     Err(unavailable("tenant policy kept changing during the read"))

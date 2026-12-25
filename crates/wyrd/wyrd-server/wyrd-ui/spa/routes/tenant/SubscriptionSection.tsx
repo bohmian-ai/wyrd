@@ -7,11 +7,12 @@
  * that was shown. A dearer plan continues on the payment page and a cheaper one
  * waits for the end of the cycle; nothing here says a plan changed until a
  * later read does. Payment methods, addresses and past invoices stay with the
- * billing provider.
+ * billing provider, whose portal also takes a failed renewal's payment: what is
+ * paused, and until when, leads the section until the server confirms it.
  */
 import { useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { X } from 'lucide-react';
+import { ArrowUpRight, X } from 'lucide-react';
 import { Button, Checkbox, KeyValueList, Notice, ProblemNotice, Section, Table, TableCell, TableHead, TableHeaderCell, TableRow } from '@spa/components/ui/core';
 import { Meter } from '@spa/features/observe/shared';
 import type {
@@ -19,6 +20,7 @@ import type {
   ChangeSubscriptionRequest,
   CycleInvoice,
   InvoiceLineKind,
+  SubscriptionDelinquency,
   SubscriptionLimits,
   SubscriptionOffer,
   SubscriptionPlan,
@@ -27,9 +29,9 @@ import type {
 } from '@spa/generated/contracts';
 import { fmtHorizon } from '@spa/lib/expiration';
 import { fmtExact, fmtInstant, fmtMoney, fmtNumber } from '@spa/lib/format';
-import { deleteScheduledSubscription, postSubscription } from '@spa/lib/http';
+import { deleteScheduledSubscription, postBillingPortal, postSubscription } from '@spa/lib/http';
 import { problemGuidance, shownProblem } from '@spa/lib/problems';
-import { queryKeys, subscriptionQueryOptions } from '@spa/lib/queries';
+import { isUnpaid, queryKeys, subscriptionQueryOptions } from '@spa/lib/queries';
 import { fmtCapacity } from '@spa/lib/quota';
 
 const NOTE = 'm-0 text-[13px] text-[var(--muted)]';
@@ -82,9 +84,9 @@ function overLimits(status: SubscriptionStatus, limits: SubscriptionLimits): str
 /** A tax or total the provider calculated, or that there is none to show; never one nobody calculated. */
 const known = (amount: string | null | undefined, currency: string) => (amount == null ? 'Not available yet' : fmtExact(amount, currency));
 
-export function SubscriptionSection({ session }: { readonly session: BrowserSessionView }) {
+export function SubscriptionSection({ session, returned = false }: { readonly session: BrowserSessionView; readonly returned?: boolean }) {
   const client = useQueryClient();
-  const query = useQuery(subscriptionQueryOptions(session.tenant, session.principal_id));
+  const query = useQuery(subscriptionQueryOptions(session.tenant, session.principal_id, returned));
   /** The plan being previewed. */
   const [chosen, setChosen] = useState<string | null>(null);
   const reread = () => client.invalidateQueries({ queryKey: queryKeys.subscription(session.tenant, session.principal_id) });
@@ -122,7 +124,11 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
     );
   }
 
-  const { term, pending, offers, invoice } = status;
+  const { pending, offers, invoice } = status;
+  const stage = isUnpaid(status) ? status.delinquency?.stage : undefined;
+  /** A subscription closed for nonpayment has no current plan, period or limits to show. */
+  const closed = stage === 'closed' || stage === 'review';
+  const term = closed ? null : status.term;
   const offer = offers.find(({ plan }) => plan.name === chosen);
   const choose = (plan: string | null) => {
     change.reset();
@@ -150,69 +156,170 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
   ) : (
     invoice && <Invoice invoice={invoice} status={status} />
   );
-  const over = overLimits(status, status.limits);
+  const over = closed ? [] : overLimits(status, status.limits);
+  const unpaid = status.delinquency && (
+    <Recovery
+      tenant={session.tenant}
+      status={status}
+      delinquency={status.delinquency}
+      returned={returned}
+      checking={query.isFetching}
+      onCheck={() => void query.refetch()}
+    />
+  );
   return (
     <Section title="Subscription" aria-label="Subscription" className="[&>header]:bg-[var(--surface-2)]">
-      <Summary status={status} />
-      <div className={side ? 'grid items-start gap-5 @min-[760px]:grid-cols-[minmax(0,1fr)_minmax(0,320px)]' : 'grid'}>
-        <div className="grid min-w-0 gap-3">
-          {failed && <ProblemNotice title="The plan was not changed" problem={shownProblem(failed)} />}
-          {query.isError && <p className={NOTE}>The latest subscription could not be read. This is the last one that was.</p>}
-          {term && <Charges term={term} renewed={invoice} />}
-          {over.length > 0 && (
-            <Notice tone="warn" title="Over this plan’s limits">
-              {over.map((text) => (
-                <p key={text} className="m-0">
-                  {text}
-                </p>
-              ))}
-            </Notice>
-          )}
-          {status.undercharge && term && (
-            <Notice
-              title={`${fmtExact(status.undercharge.amount, term.plan.pricing.currency)} will be added to the invoice after ${DATE.format(Date.parse(term.ends_at))}`}
-              detail={`Ingress from the previous billing period was confirmed after its invoice. Noticed ${fmtInstant(Date.parse(status.undercharge.noticed_at))}.`}
-            />
-          )}
-          {term?.scheduled && (
-            <Notice
-              title={`${term.scheduled.plan.label} starts ${DATE.format(Date.parse(term.ends_at))}`}
-              detail={`${term.plan.label} stays until then. ${terms(term.scheduled.plan)}.`}
-            >
-              <Button type="button" size="xs" disabled={busy} onClick={() => undo.mutate(term.scheduled!.schedule_id)}>
-                {undo.isPending ? 'Undoing…' : `Keep ${term.plan.label}`}
-              </Button>
-            </Notice>
-          )}
-          {pending && (
-            <Notice
-              title={`Waiting for payment of ${pending.plan.label} · ${fmtExact(pending.quote.amount_due, pending.plan.pricing.currency)} now, before tax`}
-              detail={`${terms(pending.plan)}. Started ${fmtInstant(Date.parse(pending.created_at))}. The plan changes once the payment is confirmed.`}
-            >
-              <Button
-                type="button"
-                size="xs"
-                disabled={busy}
-                onClick={() =>
-                  change.mutate({
-                    request_id: pending.request_id,
-                    plan: pending.plan.name,
-                    catalog_revision: pending.catalog_revision,
-                    expected_revision: pending.expected_revision,
-                    quoted_at: pending.quote.quoted_at,
-                    acknowledge_shorter_retention: true,
-                  })
-                }
+      {unpaid}
+      {!closed && <Summary status={status} />}
+      {stage !== 'review' && (
+        <div className={side ? 'grid items-start gap-5 @min-[760px]:grid-cols-[minmax(0,1fr)_minmax(0,320px)]' : 'grid'}>
+          <div className="grid min-w-0 gap-3">
+            {failed && <ProblemNotice title="The plan was not changed" problem={shownProblem(failed)} />}
+            {query.isError && <p className={NOTE}>The latest subscription could not be read. This is the last one that was.</p>}
+            {term && <Charges term={term} renewed={invoice} />}
+            {over.length > 0 && (
+              <Notice tone="warn" title="Over this plan’s limits">
+                {over.map((text) => (
+                  <p key={text} className="m-0">
+                    {text}
+                  </p>
+                ))}
+              </Notice>
+            )}
+            {status.undercharge && term && (
+              <Notice
+                title={`${fmtExact(status.undercharge.amount, term.plan.pricing.currency)} will be added to the invoice after ${DATE.format(Date.parse(term.ends_at))}`}
+                detail={`Ingress from the previous billing period was confirmed after its invoice. Noticed ${fmtInstant(Date.parse(status.undercharge.noticed_at))}.`}
+              />
+            )}
+            {term?.scheduled && (
+              <Notice
+                title={`${term.scheduled.plan.label} starts ${DATE.format(Date.parse(term.ends_at))}`}
+                detail={`${term.plan.label} stays until then. ${terms(term.scheduled.plan)}.`}
               >
-                {busy ? 'Opening…' : 'Continue to payment'}
-              </Button>
-            </Notice>
-          )}
-          {offers.length > 0 && <Compare status={status} chosen={offer?.plan.name} busy={busy} onChoose={choose} />}
+                <Button type="button" size="xs" disabled={busy} onClick={() => undo.mutate(term.scheduled!.schedule_id)}>
+                  {undo.isPending ? 'Undoing…' : `Keep ${term.plan.label}`}
+                </Button>
+              </Notice>
+            )}
+            {pending && (
+              <Notice
+                title={`Waiting for payment of ${pending.plan.label} · ${fmtExact(pending.quote.amount_due, pending.plan.pricing.currency)} now, before tax`}
+                detail={`${terms(pending.plan)}. Started ${fmtInstant(Date.parse(pending.created_at))}. The plan changes once the payment is confirmed.`}
+              >
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() =>
+                    change.mutate({
+                      request_id: pending.request_id,
+                      plan: pending.plan.name,
+                      catalog_revision: pending.catalog_revision,
+                      expected_revision: pending.expected_revision,
+                      quoted_at: pending.quote.quoted_at,
+                      acknowledge_shorter_retention: true,
+                    })
+                  }
+                >
+                  {busy ? 'Opening…' : 'Continue to payment'}
+                </Button>
+              </Notice>
+            )}
+            {offers.length > 0 && <Compare status={status} current={term?.plan} chosen={offer?.plan.name} busy={busy} onChoose={choose} />}
+          </div>
+          {side}
         </div>
-        {side}
-      </div>
+      )}
     </Section>
+  );
+}
+
+/**
+ * A failed renewal: what it stops and when, and the way to pay it. Coming back
+ * from the portal proves nothing, so the notice then says the payment is being
+ * verified, and access returns only when the server says it is settled.
+ */
+function Recovery({
+  tenant,
+  status,
+  delinquency,
+  returned,
+  checking,
+  onCheck,
+}: {
+  readonly tenant: string;
+  readonly status: SubscriptionStatus;
+  readonly delinquency: SubscriptionDelinquency;
+  readonly returned: boolean;
+  readonly checking: boolean;
+  readonly onCheck: () => void;
+}) {
+  const portal = useMutation({ mutationFn: () => postBillingPortal(tenant), onSuccess: ({ url }) => window.location.assign(url) });
+  const { term, invoice } = status;
+  const { stage, settled_at: settled } = delinquency;
+  const by = (at: string) => fmtInstant(Date.parse(at));
+  const paid = invoice?.receipt?.paid_at != null;
+  if (settled) {
+    return (
+      <Notice
+        className="mb-4"
+        tone="ok"
+        title={stage === 'grace' ? 'Payment confirmed' : 'Payment confirmed · access restored'}
+        detail={`Confirmed ${by(settled)}. Usage and allowance are unchanged${term ? `, and the plan still renews ${DATE.format(Date.parse(term.ends_at))}` : ''}.`}
+      />
+    );
+  }
+  if (stage === 'review') {
+    return (
+      <Notice
+        tone="warn"
+        title="Recovery period ended"
+        detail={`This workspace is awaiting operator review. Self-service recovery ended ${by(delinquency.review_at)}. It has not been automatically erased.`}
+      />
+    );
+  }
+  const owed = invoice?.receipt?.total == null ? 'The latest invoice' : `The ${fmtExact(invoice.receipt.total, invoice.currency)} invoice`;
+  const [title, detail] = {
+    grace: [`Payment failed · resolve before ${by(delinquency.restricts_at)}`, `${owed} remains unpaid. Normal access and metered billing continue until then.`],
+    restricted: [
+      'Workspace restricted · payment overdue',
+      `Ingestion, uploads, new executions and Gateway calls are paused. Reading, export and cleanup remain available. The subscription closes ${by(delinquency.closes_at)}.`,
+    ],
+    closed: [
+      'Subscription closed',
+      `Normal access ended ${by(delinquency.closes_at)}. Administrators can export remaining data${paid ? '' : ' and resolve payment'} through ${by(delinquency.review_at)}. Existing retention policies continue. Resuming service requires a new subscription.`,
+    ],
+  }[stage];
+  const verifying = returned && !paid;
+  return (
+    <div className="mb-4 grid gap-3">
+      <Notice tone="warn" title={title} detail={detail}>
+        {!paid && (
+          <Button type="button" variant="primary" size="xs" disabled={portal.isPending || portal.isError} onClick={() => portal.mutate()}>
+            {portal.isPending ? 'Opening…' : stage === 'closed' ? 'Review outstanding invoice' : 'Resolve payment'}
+            <ArrowUpRight size={14} aria-hidden="true" />
+          </Button>
+        )}
+      </Notice>
+      {verifying && (
+        <Notice
+          title="Verifying payment"
+          detail={stage === 'restricted' ? 'Restrictions remain until the billing provider confirms payment.' : 'Waiting for the billing provider. The invoice is open until it confirms payment.'}
+        >
+          <Button type="button" size="xs" disabled={checking} onClick={onCheck}>
+            {checking ? 'Checking…' : 'Check status'}
+          </Button>
+        </Notice>
+      )}
+      {portal.isError && (
+        <Notice tone="danger" title="Billing portal unavailable" detail="Try again later. The workspace’s status is unchanged." code={shownProblem(portal.error).code}>
+          <Button type="button" size="xs" onClick={() => portal.mutate()}>
+            Try again
+          </Button>
+        </Notice>
+      )}
+    </div>
   );
 }
 
@@ -324,8 +431,7 @@ const FEATURES: readonly (readonly [string, (plan: SubscriptionPlan) => string])
 ];
 
 /** The current plan beside every plan on offer, cheapest first; on a narrow screen the plans scroll beside their feature names. */
-function Compare({ status, chosen, busy, onChoose }: { readonly status: SubscriptionStatus; readonly chosen?: string; readonly busy: boolean; readonly onChoose: (plan: string) => void }) {
-  const current = status.term?.plan;
+function Compare({ status, current, chosen, busy, onChoose }: { readonly status: SubscriptionStatus; readonly current?: SubscriptionPlan; readonly chosen?: string; readonly busy: boolean; readonly onChoose: (plan: string) => void }) {
   const plans = [...status.offers.map(({ plan, change }) => ({ plan, change })), ...(current ? [{ plan: current, change: null }] : [])].sort(
     (a, b) => Number(a.plan.pricing.base_fee) - Number(b.plan.pricing.base_fee),
   );
@@ -496,7 +602,7 @@ function Invoice({ invoice, status }: { readonly invoice: CycleInvoice; readonly
             ? [
                 { label: 'Tax', value: known(receipt?.tax, currency) },
                 { label: 'Total', value: known(receipt?.total, currency) },
-                { label: 'Payment', value: !receipt ? 'Waiting for the billing service' : receipt.paid_at ? <>Paid <Day at={receipt.paid_at} /></> : 'Not paid yet' },
+                { label: 'Payment', value: !receipt ? 'Waiting for the billing service' : receipt.paid_at ? <>Paid <Day at={receipt.paid_at} /></> : receipt.failed_at ? 'Failed, not paid yet' : 'Not paid yet' },
               ]
             : []),
           ...status.credits.map(({ amount, receipt: returned }) => ({

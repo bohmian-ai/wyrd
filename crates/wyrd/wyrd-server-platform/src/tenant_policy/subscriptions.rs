@@ -11,7 +11,10 @@
 //! Wyrd pinned.
 //!
 //! No other route, admission decision or worker calls the authority. A cycle
-//! renews on its anniversary whether or not the authority answers.
+//! renews on its anniversary whether or not the authority answers. Only the
+//! authority's own word that collecting a renewal failed starts the unpaid
+//! clock, and only its fresh word that the invoice is still unpaid restricts or
+//! closes a workspace; [`cycles::follow`] holds those rules.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -34,6 +37,7 @@ use url::Url;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use uuid::Uuid;
+use wyrd_auth::mail::EmailAddress;
 use wyrd_auth_oidc::{ScreenedHttp, read_bounded_body};
 use wyrd_runtime::Permission;
 use wyrd_server_auth::audit;
@@ -44,15 +48,19 @@ use wyrd_spec::auth::BrowserSessionView;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{SubscriptionOperationId, TenantPolicyRevisionId};
 use wyrd_spec::subscription::{
-    AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityReceipt,
-    AuthorityRequest, BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse,
-    CycleUsage, NOTICE_SIGNATURE_HEADER, PendingSubscription, SubscriptionCatalog,
-    SubscriptionChange, SubscriptionCheckout, SubscriptionNotice, SubscriptionStatus,
+    AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityPortal,
+    AuthorityPortalRequest, AuthorityReceipt, AuthorityRequest, BillingPortalResponse,
+    BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse, CycleDelinquency,
+    CycleUsage, DelinquencyStage, NOTICE_SIGNATURE_HEADER, PendingSubscription,
+    SubscriptionCatalog, SubscriptionChange, SubscriptionCheckout, SubscriptionNotice,
+    SubscriptionStatus,
 };
+use wyrd_sql::queries::auth::contacts::billing_contacts;
 use wyrd_sql::queries::subscriptions::{
     self, Decision, OperationState, Payment, Quote, Reservation, Settlement, SubscriptionCycleRow,
     SubscriptionOperationRow,
 };
+use wyrd_sql::queries::tenant_policies::advance;
 
 use super::cycles;
 use super::routes::{decoded, operator_pool};
@@ -176,6 +184,7 @@ impl Subscriptions {
             tax: receipt.tax,
             total: receipt.total,
             paid_at: receipt.paid_at,
+            failed_at: receipt.failed_at,
         })
     }
 
@@ -211,17 +220,18 @@ impl Subscriptions {
         Ok(record)
     }
 
-    /// The record's checkout page, when it is on the configured origin.
+    /// `page`, a checkout or portal the authority answered with, when it is on
+    /// the configured origin.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` for any other address, so an authority
     /// answer can never send an administrator elsewhere.
-    fn checkout_url(&self, record: &AuthorityOperation) -> Result<String, WyrdError> {
-        Url::parse(&record.checkout_url)
+    fn hosted_page(&self, page: &str) -> Result<String, WyrdError> {
+        Url::parse(page)
             .ok()
             .filter(|url| url.origin() == self.settings.checkout_origin.origin())
             .map(String::from)
-            .ok_or_else(|| authority_unavailable("the checkout page is on another origin"))
+            .ok_or_else(|| authority_unavailable("the hosted page is on another origin"))
     }
 
     /// Applies a canonical record to the operation it settles, in one operator
@@ -297,6 +307,39 @@ impl Subscriptions {
         }
         let record = self.canonical(&row, None).await?;
         Self::settle(state, tenant, &record).await
+    }
+
+    /// Reads one invoice's canonical receipt and applies it, whatever told Wyrd
+    /// to look; an invoice already settled asks nothing.
+    ///
+    /// # Errors
+    /// Returns `NotFound` when `tenant` has no such invoice and
+    /// `ServiceUnavailable` when the store or the authority is unavailable.
+    async fn reconcile_invoice(
+        &self,
+        state: &PlatformState,
+        tenant: DataTenantId,
+        invoice: Uuid,
+    ) -> Result<(), WyrdError> {
+        let mut conn = state
+            .postgres
+            .tenant_conn(tenant)
+            .await
+            .map_err(unavailable)?;
+        let cycle = subscriptions::invoiced(&mut conn, tenant, invoice)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| WyrdError::NotFound {
+                message: "no such invoice".to_owned(),
+                details: json!({ "resource": "invoice" }),
+            })?;
+        conn.commit().await.map_err(unavailable)?;
+        let open = cycles::open(&cycle).any(|id| id == invoice);
+        let (answered, _) = self.collect(state, tenant, cycle).await?;
+        if open && !answered {
+            return Err(authority_unavailable("the invoice was not answered for"));
+        }
+        Ok(())
     }
 
     /// Reconciles every pending operation once, one at a time.
@@ -397,8 +440,8 @@ impl Subscriptions {
                     None
                 }
             };
-            let settled = self
-                .settle_cycle(state, tenant, &cycle, |fresh| {
+            let (_, settled) = self
+                .settle_cycle(state, tenant, &cycle, None, |fresh, _| {
                     if let Some(measured) = &measured
                         && fresh.segments == cycle.segments
                     {
@@ -406,20 +449,134 @@ impl Subscriptions {
                     }
                 })
                 .await?;
-            if cycles::open(&settled).next().is_none() {
-                continue;
+            let (answered, settled) = self.collect(state, tenant, settled).await?;
+            // While paying could still end it, a notice needs a current answer
+            // that says it is owed.
+            if cycles::active(&settled)
+                .is_some_and(|unpaid| answered || unpaid.stage >= DelinquencyStage::Closed)
+            {
+                self.send_notices(state, tenant, &settled).await?;
             }
-            let receipts = self.deliver_open(tenant, &settled).await;
-            self.settle_cycle(state, tenant, &settled, |fresh| {
-                for (id, receipt) in &receipts {
-                    if let Some(invoice) = &mut fresh.invoice
-                        && invoice.invoice_id == *id
-                    {
-                        invoice.receipt = Some(receipt.clone());
+        }
+        Ok(())
+    }
+
+    /// Asks the authority about every open document of `cycle`, applies what it
+    /// answers and returns the stored cycle with whether it answered for the
+    /// invoice. Without an open document nothing is asked.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when the store fails; an authority that does
+    /// not answer is no error.
+    async fn collect(
+        &self,
+        state: &PlatformState,
+        tenant: DataTenantId,
+        cycle: SubscriptionCycleRow,
+    ) -> Result<(bool, SubscriptionCycleRow), WyrdError> {
+        if cycles::open(&cycle).next().is_none() {
+            return Ok((false, cycle));
+        }
+        // The database clock before asking: what the answer is certain about.
+        let (asked, cycle) = self
+            .settle_cycle(state, tenant, &cycle, None, |_, _| {})
+            .await?;
+        let receipts = self.deliver_open(tenant, &cycle).await;
+        let invoice = cycle.invoice.as_ref().map(|invoice| invoice.invoice_id);
+        let answered = receipts.iter().any(|(id, _)| Some(*id) == invoice);
+        let (_, cycle) = self
+            .settle_cycle(
+                state,
+                tenant,
+                &cycle,
+                answered.then_some(asked),
+                |fresh, _| {
+                    for (id, receipt) in &receipts {
+                        // A payment is final: an answer from before it, applied
+                        // late, never takes it back.
+                        if let Some(invoice) = &mut fresh.invoice
+                            && invoice.invoice_id == *id
+                            && invoice.receipt.as_ref().is_none_or(|r| r.paid_at.is_none())
+                        {
+                            invoice.receipt = Some(receipt.clone());
+                        }
+                        for credit in fresh.credits.iter_mut().filter(|c| c.credit_id == *id) {
+                            credit.receipt = Some(receipt.clone());
+                        }
                     }
-                    for credit in fresh.credits.iter_mut().filter(|c| c.credit_id == *id) {
-                        credit.receipt = Some(receipt.clone());
+                },
+            )
+            .await?;
+        Ok((answered, cycle))
+    }
+
+    /// Mails the due notices of `cycle`'s unpaid renewal to the workspace's
+    /// billing administrators, one message each. The claim commits first and
+    /// what the relay accepted is recorded after, so no transaction waits on
+    /// mail, no other pass sends the same notice, and a failed message is tried
+    /// again alone. Nothing about the clock waits for mail.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when the store fails.
+    async fn send_notices(
+        &self,
+        state: &PlatformState,
+        tenant: DataTenantId,
+        cycle: &SubscriptionCycleRow,
+    ) -> Result<(), WyrdError> {
+        let mut claimed = Vec::new();
+        let (_, cycle) = self
+            .settle_cycle(state, tenant, cycle, None, |fresh, now| {
+                claimed = cycles::claim_notices(fresh, now);
+            })
+            .await?;
+        let Some(unpaid) = cycles::active(&cycle).map(CycleDelinquency::view) else {
+            return Ok(());
+        };
+        if claimed.is_empty() {
+            return Ok(());
+        }
+        let mut conn = state
+            .postgres
+            .tenant_conn(tenant)
+            .await
+            .map_err(unavailable)?;
+        let contacts = billing_contacts(&mut conn).await.map_err(unavailable)?;
+        conn.commit().await.map_err(unavailable)?;
+        let (Some(mail), false) = (&state.auth.application_mail, contacts.is_empty()) else {
+            tracing::warn!(%tenant, "no billing administrator can be mailed about an unpaid renewal");
+            return Ok(());
+        };
+        let (workspace, link) = subscription_page(state, tenant).await?;
+        for mut delivery in claimed {
+            for (user, address) in &contacts {
+                if delivery.accepted_by.contains(user) {
+                    continue;
+                }
+                let sent = async {
+                    let to = EmailAddress::parse(address, "address")?;
+                    mail.send_delinquency(&to, &workspace, link.as_str(), delivery.notice, &unpaid)
+                        .await
+                };
+                match sent.await {
+                    Ok(()) => delivery.accepted_by.push(*user),
+                    Err(error) => {
+                        tracing::warn!(%tenant, %user, %error, "an unpaid renewal notice was not sent");
                     }
+                }
+            }
+            let every = contacts
+                .iter()
+                .all(|(user, _)| delivery.accepted_by.contains(user));
+            self.settle_cycle(state, tenant, &cycle, None, |fresh, now| {
+                delivery.sent_at = every.then_some(now);
+                let known = fresh
+                    .delinquency
+                    .iter_mut()
+                    .flat_map(|unpaid| &mut unpaid.notices)
+                    .find(|known| known.notice == delivery.notice);
+                if let Some(known) = known {
+                    *known = delivery;
                 }
             })
             .await?;
@@ -428,7 +585,14 @@ impl Subscriptions {
     }
 
     /// Applies `change` to the stored state of `cycle` under the workspace's
-    /// lock, bills it as far as the time allows, and returns what was stored.
+    /// lock, moves its unpaid renewal and bills it as far as the time allows,
+    /// and returns the database clock with what was stored. `asked` is when the
+    /// authority was asked for the invoice receipt `change` stores.
+    ///
+    /// Restriction, closure and recovery each mint a policy revision in the same
+    /// transaction, which is how every replica learns of them. Closure ends the
+    /// latest cycle; recovery opens the cycles the workspace missed. Usage,
+    /// limits and data are never touched.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the store fails or the cycle is gone,
@@ -438,8 +602,9 @@ impl Subscriptions {
         state: &PlatformState,
         tenant: DataTenantId,
         cycle: &SubscriptionCycleRow,
-        change: impl FnOnce(&mut SubscriptionCycleRow) + Send,
-    ) -> Result<SubscriptionCycleRow, WyrdError> {
+        asked: Option<DateTime<Utc>>,
+        change: impl FnOnce(&mut SubscriptionCycleRow, DateTime<Utc>) + Send,
+    ) -> Result<(DateTime<Utc>, SubscriptionCycleRow), WyrdError> {
         let operator = operator_pool(state)?;
         let mut conn = operator
             .begin_platform_audited()
@@ -454,14 +619,43 @@ impl Subscriptions {
             .position(|found| found.starts_at == cycle.starts_at)
             .ok_or_else(|| unavailable("the subscription cycle was replaced"))?;
         let mut fresh = found.remove(index);
-        change(&mut fresh);
+        change(&mut fresh, now);
+        let held = subscriptions::delinquent(&mut conn, tenant)
+            .await
+            .map_err(unavailable)?
+            .filter(|held| held.starts_at != fresh.starts_at);
+        let stage = |cycle: &SubscriptionCycleRow| cycles::active(cycle).map(|unpaid| unpaid.stage);
+        let closed = |stage: Option<DelinquencyStage>| stage >= Some(DelinquencyStage::Closed);
+        let before = stage(&fresh);
+        let moved = cycles::follow(&mut fresh, asked, held.is_some(), now);
+        let after = stage(&fresh);
         let previous = index.checked_sub(1).and_then(|index| found.get(index));
-        let next = cycles::settle(&mut fresh, previous, found.get(index), now)?;
+        let next = cycles::settle(
+            &mut fresh,
+            previous,
+            found.get(index),
+            closed(held.as_ref().and_then(stage)),
+            now,
+        )?;
+        let next = cycles::next_look(&fresh, next, now);
         subscriptions::save(&mut conn, &fresh, next)
             .await
             .map_err(unavailable)?;
+        if moved {
+            tracing::info!(%tenant, ?before, ?after, "an unpaid renewal moved");
+            if closed(after) && !closed(before) {
+                subscriptions::close(&mut conn, tenant)
+                    .await
+                    .map_err(unavailable)?;
+            }
+            advance(&mut conn, tenant).await.map_err(unavailable)?;
+            // Only recovery lets this open anything.
+            subscriptions::renew(&mut conn, tenant)
+                .await
+                .map_err(unavailable)?;
+        }
         conn.commit().await.map_err(unavailable)?;
-        Ok(fresh)
+        Ok((now, fresh))
     }
 
     /// Hands every open document of `cycle` to the authority, the invoice before
@@ -589,6 +783,7 @@ pub fn subscription_router(state: PlatformState) -> OpenApiRouter<()> {
     OpenApiRouter::new()
         .routes(routes!(read_subscription, change_subscription))
         .routes(routes!(undo_scheduled_change))
+        .routes(routes!(open_billing_portal))
         .with_state(state)
 }
 
@@ -667,6 +862,7 @@ async fn read_subscription(
         undercharge: previous
             .filter(|_| row.cycle().is_some_and(|cycle| cycle.invoice.is_none()))
             .and_then(|cycle| cycle.undercharge.as_ref().map(|short| short.0.clone())),
+        delinquency: cycles::delinquency(&row),
         limits: cycles::limits(&row, None),
         members: u32::try_from(row.members).unwrap_or(u32::MAX),
         standalone_bytes: row.standalone_bytes.map(count),
@@ -727,18 +923,7 @@ async fn change_subscription(
     let request = decoded(body)?;
     let billing = configured(&state)?;
     let tenant = caller.data_tenant_id;
-    let (slug, _) = state
-        .postgres
-        .wyrd()
-        .tenant_directory_entry(tenant)
-        .await
-        .map_err(unavailable)?
-        .ok_or_else(|| unavailable("tenant is not in the directory"))?;
-    let return_url = state
-        .auth
-        .public_origin
-        .join(&format!("/t/{slug}/settings/usage"))
-        .map_err(unavailable)?;
+    let (_, return_url) = subscription_page(&state, tenant).await?;
     let catalog = &billing.settings.catalog;
     let mut conn = state
         .postgres
@@ -850,8 +1035,73 @@ async fn change_subscription(
         Json(ChangeSubscriptionResponse {
             checkout: Some(SubscriptionCheckout {
                 operation_id: record.operation_id,
-                url: billing.checkout_url(&record)?,
+                url: billing.hosted_page(&record.checkout_url)?,
             }),
+        }),
+    ))
+}
+
+/// Open the billing authority's customer portal for the caller workspace.
+///
+/// The portal takes payment of an outstanding invoice and keeps payment methods,
+/// billing details and receipts; plans are only changed through
+/// `tenant/subscription`. Opening it changes nothing here: access resumes once
+/// the authority confirms the payment, not when the browser returns.
+///
+/// # Errors
+/// Returns a stable Wyrd error without `policy:write`, or when the store or the
+/// authority is unavailable, which leaves the subscription as it was.
+#[utoipa::path(
+    post,
+    path = "/tenant/subscription/portal",
+    responses(
+        (status = 201, description = "The short-lived portal page", body = BillingPortalResponse),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 402, description = "Self-service recovery ended and an operator reviews the \
+          workspace (WYRD_AUTH_402_SUBSCRIPTION_UNPAID)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks policy:write \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 503, description = "The policy store or the billing authority is unavailable \
+          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Tenant policy"
+)]
+#[tracing::instrument(skip_all, fields(operation = "tenant.subscription.portal"))]
+async fn open_billing_portal(
+    State(state): State<PlatformState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+) -> Result<(StatusCode, Json<BillingPortalResponse>), WyrdErrorResponse> {
+    audit::authorize(
+        &state.auth,
+        state.bifrost.scribe_outbox(),
+        &caller,
+        &Permission::policy_write(),
+        "tenant.subscription.portal",
+        "tenant_policy",
+    )?;
+    let billing = configured(&state)?;
+    let tenant_id = caller.data_tenant_id;
+    let (_, mut return_url) = subscription_page(&state, tenant_id).await?;
+    // The page then says a payment is being verified; it is no proof of one.
+    return_url
+        .query_pairs_mut()
+        .append_pair("billing", "returned");
+    let request = AuthorityPortalRequest {
+        tenant_id,
+        return_url: return_url.into(),
+    };
+    let path = format!("/v1/portal-sessions/{}", Uuid::now_v7());
+    let portal: AuthorityPortal = billing.call(&path, Some(&request)).await?;
+    if portal.tenant_id != tenant_id {
+        tracing::error!(tenant = %tenant_id, "the billing authority opened another workspace's portal");
+        return Err(authority_unavailable("mismatched portal").into());
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(BillingPortalResponse {
+            url: billing.hosted_page(&portal.url)?,
         }),
     ))
 }
@@ -916,15 +1166,15 @@ async fn undo_scheduled_change(
     }
 }
 
-/// Accept the billing authority's signed notice that an operation changed and
-/// settle it from the authority's own record.
+/// Accept the billing authority's signed notice that an operation or an invoice
+/// changed and settle it from the authority's own record.
 ///
 /// Repeated, late and reordered notices are safe: the notice names an
-/// operation and nothing else.
+/// operation or an invoice and nothing else.
 ///
 /// # Errors
 /// Returns a stable Wyrd error for a missing or wrong signature, a malformed
-/// body, an unknown operation, or when the store or the authority is
+/// body, an unknown operation or invoice, or when the store or the authority is
 /// unavailable, after which the authority sends the notice again.
 #[utoipa::path(
     post,
@@ -933,11 +1183,11 @@ async fn undo_scheduled_change(
     params(("x-wyrd-billing-signature" = String, Header, description = "Lowercase hex HMAC-SHA256 \
         of the raw body under the deployment's notice secret")),
     responses(
-        (status = 204, description = "The operation is settled, or the authority still reports it pending"),
+        (status = 204, description = "The authority's current record of the operation or invoice is applied"),
         (status = 400, description = "The body is not a notice (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The signature does not verify \
           (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
-        (status = 404, description = "The workspace has no such operation \
+        (status = 404, description = "The workspace has no such operation or invoice \
           (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
         (status = 503, description = "The policy store or the billing authority is unavailable; \
           send the notice again (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
@@ -974,10 +1224,42 @@ async fn notice(
             message: "the body is not a subscription notice".to_owned(),
             details: json!({ "field": "body" }),
         })?;
-    billing
-        .reconcile(&state, notice.tenant_id, notice.operation_id.as_uuid())
-        .await?;
+    match notice {
+        SubscriptionNotice::Operation(notice) => {
+            billing
+                .reconcile(&state, notice.tenant_id, notice.operation_id.as_uuid())
+                .await?;
+        }
+        SubscriptionNotice::Invoice(notice) => {
+            billing
+                .reconcile_invoice(&state, notice.tenant_id, notice.invoice_id)
+                .await?;
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `tenant`'s display name and the console page its subscription is managed on.
+///
+/// # Errors
+/// Returns `ServiceUnavailable` when the store fails or the tenant is gone.
+async fn subscription_page(
+    state: &PlatformState,
+    tenant: DataTenantId,
+) -> Result<(String, Url), WyrdError> {
+    let (slug, name) = state
+        .postgres
+        .wyrd()
+        .tenant_directory_entry(tenant)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| unavailable("tenant is not in the directory"))?;
+    let page = state
+        .auth
+        .public_origin
+        .join(&format!("/t/{slug}/settings/usage"))
+        .map_err(unavailable)?;
+    Ok((name, page))
 }
 
 /// The deployment's billing authority.

@@ -142,7 +142,8 @@ test('each list accepts only its own columns', () => {
 
 test('a usage link names a real month and a known view, and nothing else', () => {
   expect(parseUsageSearch({ month: '2026-11', view: 'table' })).toMatchObject({ ok: true, value: { month: '2026-11', view: 'table' } });
-  for (const refused of [{ month: '2026-13' }, { month: 'november' }, { view: 'csv' }, { source: 'logs' }]) {
+  expect(parseUsageSearch({ billing: 'returned' })).toMatchObject({ ok: true, value: { billing: 'returned' } });
+  for (const refused of [{ month: '2026-13' }, { month: 'november' }, { view: 'csv' }, { billing: 'paid' }, { source: 'logs' }]) {
     expect(parseUsageSearch(refused)).toMatchObject({ ok: false });
   }
 });

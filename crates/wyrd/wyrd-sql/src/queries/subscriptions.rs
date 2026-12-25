@@ -21,8 +21,9 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::ids::SubscriptionOperationId;
 use wyrd_spec::subscription::{
-    BillingReceipt, CycleCredit, CycleInvoice, CycleSegment, CycleUndercharge, CycleUsage,
-    ScheduledChange, SubscriptionChange, SubscriptionPlan, SubscriptionQuote,
+    BillingReceipt, CycleCredit, CycleDelinquency, CycleInvoice, CycleSegment, CycleUndercharge,
+    CycleUsage, DelinquencyEnd, DelinquencyStage, ScheduledChange, SubscriptionChange,
+    SubscriptionPlan, SubscriptionQuote,
 };
 use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
 
@@ -116,6 +117,8 @@ pub struct SubscriptionCycleRow {
     pub credits: Json<Vec<CycleCredit>>,
     /// A shortfall the next invoice adds.
     pub undercharge: Option<Json<CycleUndercharge>>,
+    /// What the failed payment of that invoice did; absent unless it failed.
+    pub delinquency: Option<Json<CycleDelinquency>>,
 }
 
 impl SubscriptionCycleRow {
@@ -186,8 +189,8 @@ const OWN_SQL: &str = "
 SELECT * FROM wyrd.subscription_operations WHERE data_tenant_id = $1 AND request_id = $2";
 
 /// Everything a subscription view needs, in one row: the policy with its limit
-/// sources, the pending operation, the two latest cycles, newest first, and the
-/// workspace's members and standalone storage. The cycles come off their
+/// sources, the pending operation, the two latest cycles, newest first, the
+/// unpaid renewal holding the workspace back, and the workspace's members and standalone storage. The cycles come off their
 /// primary key in order.
 const STATUS_SQL: &str = "
 SELECT p.revision AS policy_revision, statement_timestamp() AS read_at,
@@ -198,6 +201,9 @@ SELECT p.revision AS policy_revision, statement_timestamp() AS read_at,
            SELECT * FROM wyrd.subscription_cycles
             WHERE data_tenant_id = p.data_tenant_id
             ORDER BY starts_at DESC LIMIT 2) c) AS cycles,
+       (SELECT d.delinquency FROM wyrd.subscription_cycles d
+         WHERE d.data_tenant_id = p.data_tenant_id
+           AND d.delinquency IS NOT NULL AND d.delinquency->>'ended' IS NULL) AS delinquency,
        (SELECT count(*) FROM wyrd.auth_users u
          WHERE u.data_tenant_id = p.data_tenant_id AND u.status = 'active') AS members,
        s.standalone_bytes
@@ -237,6 +243,24 @@ SELECT * FROM wyrd.subscription_cycles
 const CYCLE_AT_SQL: &str = "
 SELECT * FROM wyrd.subscription_cycles
  WHERE data_tenant_id = $1 AND starts_at <= $2 ORDER BY starts_at DESC LIMIT 1";
+
+/// The cycle whose failed renewal payment holds the workspace back; at most one.
+const DELINQUENT_SQL: &str = "
+SELECT * FROM wyrd.subscription_cycles
+ WHERE data_tenant_id = $1 AND delinquency IS NOT NULL AND delinquency->>'ended' IS NULL";
+
+/// The cycle one invoice closed.
+const INVOICED_SQL: &str = "
+SELECT * FROM wyrd.subscription_cycles
+ WHERE data_tenant_id = $1 AND invoice->>'invoice_id' = $2::text";
+
+/// Ends the latest cycle now, unless it ended before, with nothing after it.
+const CLOSE_SQL: &str = "
+UPDATE wyrd.subscription_cycles
+   SET ends_at = LEAST(ends_at, statement_timestamp()), scheduled = NULL,
+       due_at = statement_timestamp()
+ WHERE data_tenant_id = $1 AND starts_at = (
+       SELECT max(starts_at) FROM wyrd.subscription_cycles WHERE data_tenant_id = $1)";
 
 /// Opens the cycle starting at `$2` on the anniversaries of `$3`. The end is
 /// the next anniversary, counted from the anchor's month so that a short month
@@ -377,6 +401,8 @@ pub struct SubscriptionStatusRow {
     pub pending: Option<Json<SubscriptionOperationRow>>,
     /// The two latest cycles, newest first.
     pub cycles: Json<Vec<SubscriptionCycleRow>>,
+    /// The unpaid renewal holding the workspace back; absent once it ended.
+    pub delinquency: Option<Json<CycleDelinquency>>,
     /// Members with access; one whose access was revoked holds no seat.
     pub members: i64,
     /// Latest measured standalone storage.
@@ -509,6 +535,7 @@ pub async fn confirm(
             tax: payment.tax.clone(),
             total: payment.total.clone(),
             paid_at: Some(payment.confirmed_at),
+            failed_at: None,
         }),
     };
     let (starts_at, ends_at) = if quote.change == SubscriptionChange::Start {
@@ -522,6 +549,9 @@ pub async fn confirm(
         .bind(segment.effective_at)
         .execute(&mut **conn.transaction())
         .await?;
+        // A new subscription is how a workspace comes back after closure; what
+        // the old one owes stays owed.
+        end_delinquency(conn, tenant).await?;
         let previous = cycle_at(conn, tenant, DateTime::<Utc>::MAX_UTC).await?;
         if let Some(previous) = &previous {
             if previous.latest()?.plan.is_paid() {
@@ -548,7 +578,10 @@ pub async fn confirm(
         let Some(cycle) = cycle_at(conn, tenant, payment.confirmed_at).await? else {
             return Err(Error::RowNotFound);
         };
-        segment.effective_at = segment.effective_at.max(cycle.latest()?.effective_at);
+        segment.effective_at = segment
+            .effective_at
+            .min(cycle.ends_at)
+            .max(cycle.latest()?.effective_at);
         let at = segment.effective_at;
         let later = cycles(conn, tenant, cycle.ends_at).await?;
         let mut segments = cycle.segments.0;
@@ -689,7 +722,9 @@ pub async fn cycles(
 /// Opens every cycle of `tenant` that has begun, in the caller's operator
 /// transaction: each on the original anniversary with a full allowance, on the
 /// scheduled plan if there is one. A move to the free plan starts its own
-/// anniversary at that boundary. Repeating it changes nothing.
+/// anniversary at that boundary. A workspace restricted for nonpayment is not
+/// renewed; once it pays, the cycles it missed open on their own dates.
+/// Repeating it changes nothing.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement, including outside an
@@ -701,6 +736,13 @@ pub async fn renew(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<()
     let Some(mut current) = cycle_at(conn, tenant, DateTime::<Utc>::MAX_UTC).await? else {
         return Ok(());
     };
+    if delinquent(conn, tenant)
+        .await?
+        .and_then(|cycle| cycle.delinquency)
+        .is_some_and(|unpaid| unpaid.stage >= DelinquencyStage::Restricted)
+    {
+        return Ok(());
+    }
     let now = clock(conn).await?;
     while current.ends_at <= now {
         let last = current.latest()?;
@@ -725,6 +767,76 @@ pub async fn renew(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<()
         apply_plan(conn, tenant, &segment.plan).await?;
     }
     Ok(())
+}
+
+/// The cycle of `tenant` whose failed renewal payment holds it back, if any.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query or the stored cycle no
+/// longer decodes.
+pub async fn delinquent(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<Option<SubscriptionCycleRow>, Error> {
+    sqlx::query_as(DELINQUENT_SQL)
+        .bind(tenant.as_uuid())
+        .fetch_optional(&mut **conn.transaction())
+        .await
+}
+
+/// The cycle of `tenant` that `invoice_id` closed.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query or the stored cycle no
+/// longer decodes.
+pub async fn invoiced(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    invoice_id: Uuid,
+) -> Result<Option<SubscriptionCycleRow>, Error> {
+    sqlx::query_as(INVOICED_SQL)
+        .bind(tenant.as_uuid())
+        .bind(invoice_id.to_string())
+        .fetch_optional(&mut **conn.transaction())
+        .await
+}
+
+/// Ends `tenant`'s unpaid renewal because a new subscription was paid for, in
+/// the caller's operator transaction.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects a statement.
+async fn end_delinquency(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<(), Error> {
+    let Some(cycle) = delinquent(conn, tenant).await? else {
+        return Ok(());
+    };
+    let at = clock(conn).await?;
+    sqlx::query(
+        "UPDATE wyrd.subscription_cycles
+            SET delinquency = jsonb_set(delinquency, '{ended}', $3)
+          WHERE data_tenant_id = $1 AND starts_at = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(cycle.starts_at)
+    .bind(Json(DelinquencyEnd::Resubscribed { at }))
+    .execute(&mut **conn.transaction())
+    .await
+    .map(|_| ())
+}
+
+/// Closes `tenant`'s unpaid subscription in the caller's operator transaction:
+/// its latest cycle ends now, with no renewal and no scheduled change. Plan
+/// limits, retention and data stay as they are.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write, including outside an
+/// operator session.
+pub async fn close(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<(), Error> {
+    sqlx::query(CLOSE_SQL)
+        .bind(tenant.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .map(|_| ())
 }
 
 /// Schedules `plan` for the end of `tenant`'s current cycle, in the caller's
@@ -866,9 +978,9 @@ pub async fn save(
 ) -> Result<(), Error> {
     sqlx::query(
         "UPDATE wyrd.subscription_cycles
-            SET usage = $3, invoice = $4, credits = $5, undercharge = $6,
-                due_at = CASE WHEN $7::interval IS NOT NULL THEN
-                    LEAST(statement_timestamp() + $7,
+            SET usage = $3, invoice = $4, credits = $5, undercharge = $6, delinquency = $7,
+                due_at = CASE WHEN $8::interval IS NOT NULL THEN
+                    LEAST(statement_timestamp() + $8,
                           CASE WHEN ends_at > statement_timestamp() THEN ends_at END) END
           WHERE data_tenant_id = $1 AND starts_at = $2",
     )
@@ -878,6 +990,7 @@ pub async fn save(
     .bind(&cycle.invoice)
     .bind(&cycle.credits)
     .bind(&cycle.undercharge)
+    .bind(&cycle.delinquency)
     .bind(next)
     .execute(&mut **conn.transaction())
     .await
@@ -917,7 +1030,7 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{CYCLE_AT_SQL, DUE_SQL, OWN_SQL, PENDING_SQL, STATUS_SQL};
+    use super::{CYCLE_AT_SQL, DELINQUENT_SQL, DUE_SQL, OWN_SQL, PENDING_SQL, STATUS_SQL};
 
     /// Status, reservation and the background pages each seek their rows
     /// through a tenant-leading index, with 5,000 workspaces holding settled
@@ -959,6 +1072,8 @@ mod pg_tests {
              SELECT data_tenant_id, wyrd.uuid_v7(), wyrd.uuid_v7(), wyrd.uuid_v7(),
                     wyrd.uuid_v7(), 'r', '{}'
                FROM platform.tenants WHERE slug LIKE 'plan-%0';
+             UPDATE wyrd.subscription_cycles SET delinquency = jsonb_build_object('stage', 'grace', 'ended', NULL)
+              WHERE due_at IS NOT NULL;
              ANALYZE wyrd.subscription_operations; ANALYZE wyrd.tenant_policies;
              ANALYZE wyrd.subscription_cycles;",
         )
@@ -976,13 +1091,14 @@ mod pg_tests {
             ("status", STATUS_SQL),
             ("own", OWN_SQL),
             ("cycle", CYCLE_AT_SQL),
+            ("delinquent", DELINQUENT_SQL),
             ("pending", PENDING_SQL),
             ("due", DUE_SQL),
         ] {
             let sql = AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}"));
             let query = sqlx::query_scalar::<_, Value>(sql);
             let plan = match name {
-                "status" => query.bind(busiest),
+                "status" | "delinquent" => query.bind(busiest),
                 "own" => query.bind(busiest).bind(Uuid::now_v7()),
                 "cycle" => query.bind(busiest).bind(chrono::Utc::now()),
                 _ => query.bind(Uuid::nil()).bind(64_i64),

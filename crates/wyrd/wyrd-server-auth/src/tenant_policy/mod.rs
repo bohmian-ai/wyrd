@@ -31,12 +31,13 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use wyrd_runtime::Flights;
+use wyrd_runtime::{Flights, Permission, Principal};
 use wyrd_server_foundation::{EngineWorker, ServerPostgres};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{TenantPolicyRevisionId, UsagePricingRevisionId};
+use wyrd_spec::subscription::DelinquencyStage;
 use wyrd_spec::tenant_policy::{
     BudgetOrigin, BudgetState, BudgetedResource, IngressUsage, ResourceBudgetStatus,
     ResourceBudgetViolation, TenantPolicySnapshotV1, TenantResourcePolicyV1, UsagePricingRevision,
@@ -114,6 +115,8 @@ pub struct TenantBudgets {
     /// Whether the tenant has more members with access than its plan allows, which stops
     /// new covered work until a member is removed or the plan changes.
     pub over_seat_limit: bool,
+    /// How far the subscription's unpaid renewal has gone; absent without one.
+    pub delinquency: Option<DelinquencyStage>,
     /// When this replica read the row.
     pub loaded_at: Instant,
 }
@@ -202,6 +205,7 @@ impl TenantBudgets {
             snapshot,
             cycle,
             over_seat_limit: row.over_seat_limit,
+            delinquency: row.delinquency.map(|stage| stage.0),
             loaded_at: Instant::now(),
         })
     }
@@ -452,6 +456,28 @@ impl Budget {
     }
 }
 
+/// The refusal of a workspace whose unpaid renewal reached `stage`.
+fn unpaid(stage: DelinquencyStage) -> WyrdError {
+    let message = match stage {
+        DelinquencyStage::Grace | DelinquencyStage::Restricted => {
+            "the workspace's payment is overdue, so new work is refused; reading, export and \
+             cleanup still work, and an administrator can resolve the payment"
+        }
+        DelinquencyStage::Closed => {
+            "the workspace's subscription closed unpaid; only administrators can still export \
+             data, clean up, pay, or start a new subscription"
+        }
+        DelinquencyStage::Review => {
+            "the workspace's recovery period ended and it awaits operator review; nothing was \
+             erased because of the unpaid balance"
+        }
+    };
+    WyrdError::SubscriptionUnpaid {
+        message: message.to_owned(),
+        details: json!({ "stage": stage }),
+    }
+}
+
 /// One cached tenant and the fill that wrote it.
 struct Cached {
     /// Order of the fill; a later fill replaces an earlier one only.
@@ -491,6 +517,9 @@ pub struct TenantPolicies {
     /// Per-pod in-memory Scribe ingress counter synced to
     /// `wyrd.tenant_ingress_budget_usage`.
     ingress_budget: Arc<ingress_budget::IngressBudgetTracker>,
+    /// Whether the deployment sells subscriptions; without one no workspace is
+    /// ever closed, so reads are admitted without looking.
+    sells_plans: bool,
 }
 
 impl Default for TenantPolicies {
@@ -505,11 +534,21 @@ impl Default for TenantPolicies {
             sessions: AtomicU64::new(0),
             live: watch::Sender::new(false),
             ingress_budget: Arc::new(ingress_budget::IngressBudgetTracker::new()),
+            sells_plans: false,
         }
     }
 }
 
 impl TenantPolicies {
+    /// An empty cache for a deployment that `sells_plans`, or does not.
+    #[must_use]
+    pub fn new(sells_plans: bool) -> Self {
+        Self {
+            sells_plans,
+            ..Self::default()
+        }
+    }
+
     /// Returns this pod's real-time Scribe ingress budget tracker.
     #[must_use]
     pub fn ingress_budget(&self) -> &Arc<ingress_budget::IngressBudgetTracker> {
@@ -569,10 +608,12 @@ impl TenantPolicies {
     /// A tenant over its plan's seats is refused whatever it uses, so an
     /// ordinary write asks with no `resources`. Reads, cleanup, access
     /// administration and plan changes never call this, so an administrator can
-    /// always recover.
+    /// always recover. So is a tenant restricted for nonpayment, until it pays;
+    /// paying lifts only that, and every other limit still applies.
     ///
     /// # Errors
-    /// Returns `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` over the plan's seats,
+    /// Returns `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` once an unpaid renewal's
+    /// grace period ended, `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` over the plan's seats,
     /// `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted explicit `reject` budget on any of `resources`, and the retryable
     /// `ServiceUnavailable` when there is no operator pool or the cold read
     /// fails.
@@ -587,6 +628,12 @@ impl TenantPolicies {
         let Some(budgets) = self.budgets(operator, tenant).await? else {
             return Ok(());
         };
+        if let Some(stage) = budgets
+            .delinquency
+            .filter(|stage| *stage >= DelinquencyStage::Restricted)
+        {
+            return Err(unpaid(stage));
+        }
         if budgets.over_seat_limit {
             return Err(WyrdError::MemberLimitReached {
                 message: "the workspace has more members than its plan allows, so changes and new \
@@ -608,6 +655,46 @@ impl TenantPolicies {
             message: "an exhausted tenant resource budget rejects new work".to_owned(),
             details: json!({ "violations": violations }),
         })
+    }
+
+    /// Admits any request of `principal`, reads and cleanup included, against its
+    /// workspace's unpaid subscription.
+    ///
+    /// Once that closed only administrators, who hold `policy:write`, get in;
+    /// once self-service recovery ended nobody does, except to read what happened
+    /// (`reads_subscription`). Answers from [`Self::budgets`], so a cached tenant
+    /// costs no SQL, and without looking on a deployment that sells no plans.
+    ///
+    /// # Errors
+    /// Returns `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` for a refused request, and the
+    /// retryable `ServiceUnavailable` when there is no operator pool or the cold
+    /// read fails.
+    pub async fn admit_caller(
+        &self,
+        operator: Option<&OperatorPool>,
+        principal: &Principal,
+        reads_subscription: bool,
+    ) -> Result<(), WyrdError> {
+        if !self.sells_plans {
+            return Ok(());
+        }
+        let operator =
+            operator.ok_or_else(|| unavailable("no operator pool reads tenant policy"))?;
+        let stage = self
+            .budgets(operator, principal.tenant_id)
+            .await?
+            .and_then(|budgets| budgets.delinquency);
+        let admitted = match stage {
+            None | Some(DelinquencyStage::Grace | DelinquencyStage::Restricted) => return Ok(()),
+            Some(DelinquencyStage::Closed) => principal
+                .effective_permissions
+                .contains(&Permission::policy_write()),
+            Some(DelinquencyStage::Review) => reads_subscription,
+        };
+        match stage {
+            Some(stage) if !admitted => Err(unpaid(stage)),
+            _ => Ok(()),
+        }
     }
 
     /// The Gate's admission for new public Bifrost writes: [`Self::admit`]
@@ -1127,6 +1214,7 @@ mod tests {
             }),
             cycle: None,
             over_seat_limit: false,
+            delinquency: None,
             loaded_at: Instant::now(),
         }
     }

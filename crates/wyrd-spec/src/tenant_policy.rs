@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::accounting::{AccountingPeriod, BudgetExhaustionAction, Decimal};
 use crate::gateway::{CurrencyCode, GatewayContractError, GatewayGovernancePolicy};
 use crate::ids::{DataTenantId, TenantPolicyRevisionId, UsagePricingRevisionId};
-use crate::subscription::SubscriptionTerm;
+use crate::subscription::{SubscriptionDelinquency, SubscriptionTerm};
 use crate::usage::UsageStorage;
 use crate::vala::expiration::ExpirationHorizon;
 
@@ -541,6 +541,10 @@ pub struct OperatorResourcesView {
     /// The hosted subscription's current cycle, as the workspace's
     /// administrators see it; absent without one.
     pub subscription: Option<SubscriptionTerm>,
+    /// The unpaid renewal holding the workspace back, or the latest one it
+    /// paid. At stage `review` the workspace waits for an operator; nothing is
+    /// removed meanwhile.
+    pub delinquency: Option<SubscriptionDelinquency>,
 }
 
 /// The latest measured use of each budgeted resource.

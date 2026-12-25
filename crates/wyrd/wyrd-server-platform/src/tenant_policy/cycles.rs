@@ -14,9 +14,11 @@ use wyrd_gateway::{CycleCharges, GatewayCost, prorate};
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::subscription::{
-    BillingReceipt, CheckoutPayment, CycleCredit, CycleInvoice, CycleSegment, CycleUndercharge,
-    InvoiceLine, InvoiceLineKind, SubscriptionCatalog, SubscriptionChange, SubscriptionLimits,
-    SubscriptionOffer, SubscriptionPlan, SubscriptionQuote, SubscriptionTerm, SubscriptionUsage,
+    BillingReceipt, CheckoutPayment, CycleCredit, CycleDelinquency, CycleInvoice, CycleSegment,
+    CycleUndercharge, DelinquencyEnd, DelinquencyNotice, DelinquencyStage, InvoiceLine,
+    InvoiceLineKind, NoticeDelivery, SubscriptionCatalog, SubscriptionChange,
+    SubscriptionDelinquency, SubscriptionLimits, SubscriptionOffer, SubscriptionPlan,
+    SubscriptionQuote, SubscriptionTerm, SubscriptionUsage,
 };
 use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
 use wyrd_spec::vala::expiration::ExpirationHorizon;
@@ -53,6 +55,13 @@ const CORRECTION_INTERVAL: Duration = Duration::from_hours(24);
 /// would read as an overcharge while an unpaid invoice is still followed.
 const CORRECTION_LIMIT: TimeDelta = TimeDelta::days(300);
 
+/// How long one pass has to mail a notice before another may take it over.
+const NOTICE_LEASE: TimeDelta = TimeDelta::minutes(5);
+
+/// How long a closed subscription's last cycle can still be credited, as a
+/// renewed one is until its next cycle ends.
+const CLOSED_CORRECTIONS: TimeDelta = TimeDelta::days(30);
+
 /// A stored cycle that breaks an invariant of its table.
 fn corrupt() -> WyrdError {
     WyrdError::Internal {
@@ -77,6 +86,10 @@ fn sum<'a>(amounts: impl IntoIterator<Item = &'a Decimal>) -> GatewayCost {
 /// What moving from the cycle `row` is in to `target` at `at` costs and grants;
 /// `None` when the workspace cannot move there.
 ///
+/// Nothing is sold to a workspace restricted for nonpayment, which pays its
+/// invoice instead, or to one waiting for operator review. Once its
+/// subscription closed only a new one is, payable until that review.
+///
 /// # Errors
 /// Returns `Internal` when the stored cycle has no terms.
 fn quote(
@@ -84,6 +97,18 @@ fn quote(
     target: &SubscriptionPlan,
     at: DateTime<Utc>,
 ) -> Result<Option<SubscriptionQuote>, WyrdError> {
+    if let Some(unpaid) = &row.delinquency {
+        match unpaid.stage {
+            DelinquencyStage::Grace => {}
+            DelinquencyStage::Closed if target.is_paid() => {
+                return Ok(Some(SubscriptionQuote {
+                    expires_at: Some(unpaid.starts(DelinquencyStage::Review)),
+                    ..start_quote(target, at)
+                }));
+            }
+            _ => return Ok(None),
+        }
+    }
     let running = match row.cycle() {
         Some(cycle) => Some((cycle, &latest(cycle)?.plan)).filter(|(_, plan)| plan.is_paid()),
         None => None,
@@ -288,26 +313,29 @@ pub(super) fn term(row: &SubscriptionStatusRow) -> Result<Option<SubscriptionTer
     }))
 }
 
-/// What `cycle` owes now that `next` renewed it, and whether its excess is left
-/// out because its usage is not verified.
+/// What `cycle` owes now that it ended, and whether its excess is left out
+/// because its usage is not verified. `next` is charged for when it renewed
+/// `cycle`; one a checkout paid for, or none after closure, is not.
 ///
 /// # Errors
 /// Returns `Internal` when a stored cycle has no terms.
 fn owed(
     cycle: &SubscriptionCycleRow,
-    next: &SubscriptionCycleRow,
+    next: Option<&SubscriptionCycleRow>,
 ) -> Result<(Vec<InvoiceLine>, bool), WyrdError> {
-    let renewal = next.segments.first().ok_or_else(corrupt)?;
     let mut lines = Vec::new();
-    if renewal.plan.is_paid() {
-        lines.push(InvoiceLine {
-            kind: InvoiceLineKind::Renewal,
-            from: next.starts_at,
-            to: next.ends_at,
-            plans: vec![renewal.plan.name.clone()],
-            bytes: None,
-            amount: renewal.base_amount.clone(),
-        });
+    if let Some(next) = next {
+        let renewal = next.segments.first().ok_or_else(corrupt)?;
+        if renewal.plan.is_paid() && renewal.receipt.is_none() {
+            lines.push(InvoiceLine {
+                kind: InvoiceLineKind::Renewal,
+                from: next.starts_at,
+                to: next.ends_at,
+                plans: vec![renewal.plan.name.clone()],
+                bytes: None,
+                amount: renewal.base_amount.clone(),
+            });
+        }
     }
     let excess = cycle
         .usage
@@ -348,12 +376,17 @@ fn billed(cycle: &SubscriptionCycleRow, prior_period: bool) -> GatewayCost {
 /// waived otherwise. An unpaid invoice is followed until it is paid, however
 /// long ago corrections ended.
 ///
+/// A `closed` subscription's last cycle has no `next`; its excess is still
+/// billed. Without either, the cycle waits: the workspace is restricted and not
+/// renewed until it pays or closes.
+///
 /// # Errors
 /// Returns `Internal` when a stored cycle has no terms.
 pub(super) fn settle(
     cycle: &mut SubscriptionCycleRow,
     previous: Option<&SubscriptionCycleRow>,
     next: Option<&SubscriptionCycleRow>,
+    closed: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<Duration>, WyrdError> {
     let plan = &latest(cycle)?.plan;
@@ -367,10 +400,16 @@ pub(super) fn settle(
     if !plan.is_paid() {
         return Ok(None);
     }
-    let Some(next) = next else {
-        return Ok(Some(RETRY_INTERVAL));
+    if next.is_none() && !closed {
+        return Ok(Some(CLOSING_INTERVAL));
+    }
+    let next_ends = next.map_or(cycle.ends_at + CLOSED_CORRECTIONS, |next| next.ends_at);
+    let next_invoice_open = match next {
+        Some(next) => {
+            next.invoice.is_none() && next.segments.first().ok_or_else(corrupt)?.plan.is_paid()
+        }
+        None => false,
     };
-    let renewal = &next.segments.first().ok_or_else(corrupt)?.plan;
     let currency = plan.pricing.currency.clone();
     let (mut lines, excess_withheld) = owed(cycle, next)?;
 
@@ -403,11 +442,11 @@ pub(super) fn settle(
     }
 
     let mut credits = Vec::new();
-    if !excess_withheld && now < next.ends_at + CORRECTION_LIMIT {
+    if !excess_withheld && now < next_ends + CORRECTION_LIMIT {
         let owed = sum(lines.iter().map(|line| &line.amount));
         let billed = billed(cycle, false);
         credits.push((false, billed.saturating_sub(&owed)));
-        if next.invoice.is_none() && now < next.ends_at && renewal.is_paid() {
+        if next_invoice_open && now < next_ends {
             let short = owed.saturating_sub(&billed).to_decimal();
             let noticed = cycle.undercharge.take();
             cycle.undercharge = noticed
@@ -421,7 +460,7 @@ pub(super) fn settle(
         }
     }
     if let Some(previous) = previous.filter(|_| now < cycle.ends_at + CORRECTION_LIMIT) {
-        let (lines, withheld) = owed(previous, cycle)?;
+        let (lines, withheld) = owed(previous, Some(cycle))?;
         if !withheld {
             // What the previous cycle's own invoice does not already cover.
             let still =
@@ -440,8 +479,7 @@ pub(super) fn settle(
             });
         }
     }
-    let correctable =
-        now < next.ends_at + RECONCILIATION_WINDOW || (renewal.is_paid() && next.invoice.is_none());
+    let correctable = now < next_ends + RECONCILIATION_WINDOW || next_invoice_open;
     Ok(if unsent(cycle).next().is_some() {
         Some(RETRY_INTERVAL)
     } else if !correctable && !unpaid(cycle) {
@@ -496,6 +534,168 @@ pub(super) fn open(cycle: &SubscriptionCycleRow) -> impl Iterator<Item = Uuid> {
     })
 }
 
+/// Moves what `cycle`'s failed renewal payment does to the workspace as far as
+/// is certain at `now`, and says whether its stage changed.
+///
+/// `asked` is when the authority was asked for the receipt `cycle` now holds;
+/// absent when it was not, or did not answer. The clock starts only on a
+/// receipt that says collecting a renewal failed, counts from when that renewal
+/// was due however late the receipt is, and never starts twice for one invoice
+/// or while another holds the workspace (`held`). Payment before closure ends
+/// it. Restriction and closure need an answer asked for at or after their
+/// deadline that is still unpaid, so an outage only delays them; the operator's
+/// review follows closure by time alone.
+pub(super) fn follow(
+    cycle: &mut SubscriptionCycleRow,
+    asked: Option<DateTime<Utc>>,
+    held: bool,
+    now: DateTime<Utc>,
+) -> bool {
+    let due_at = cycle.ends_at + RECONCILIATION_WINDOW;
+    let Some(invoice) = &cycle.invoice else {
+        return false;
+    };
+    let receipt = invoice.receipt.as_ref();
+    let paid = receipt.is_some_and(|receipt| receipt.paid_at.is_some());
+    let mut started = false;
+    if cycle.delinquency.is_none() {
+        let renewal = |line: &InvoiceLine| line.kind == InvoiceLineKind::Renewal;
+        let failed = receipt.is_some_and(|receipt| receipt.failed_at.is_some());
+        if asked.is_none() || held || paid || !failed || !invoice.lines.iter().any(renewal) {
+            return false;
+        }
+        cycle.delinquency = Some(sqlx::types::Json(CycleDelinquency {
+            due_at,
+            stage: DelinquencyStage::Grace,
+            notices: Vec::new(),
+            ended: None,
+        }));
+        started = true;
+    }
+    let Some(unpaid) = cycle
+        .delinquency
+        .as_mut()
+        .filter(|unpaid| unpaid.ended.is_none())
+    else {
+        return false;
+    };
+    let before = unpaid.stage;
+    let certain = if before >= DelinquencyStage::Closed {
+        now
+    } else if paid {
+        unpaid.ended = Some(DelinquencyEnd::Settled { at: now });
+        return true;
+    } else if let Some(asked) = asked {
+        asked
+    } else {
+        return started;
+    };
+    let reached = DelinquencyStage::ALL
+        .into_iter()
+        .filter(|stage| unpaid.starts(*stage) <= certain)
+        .max();
+    unpaid.stage = reached.unwrap_or(before).max(before);
+    started || unpaid.stage != before
+}
+
+/// When to look at `cycle` again: `next`, or sooner for the next deadline of
+/// its unpaid renewal or a notice not delivered yet.
+pub(super) fn next_look(
+    cycle: &SubscriptionCycleRow,
+    next: Option<Duration>,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    let Some(unpaid) = active(cycle) else {
+        return next;
+    };
+    let deadline = DelinquencyStage::ALL
+        .into_iter()
+        .map(DelinquencyStage::after)
+        .chain(
+            DelinquencyNotice::ALL
+                .into_iter()
+                .map(DelinquencyNotice::after),
+        )
+        .filter_map(|after| (unpaid.due_at + after - now).to_std().ok())
+        .filter(|wait| !wait.is_zero())
+        .min();
+    let undelivered = (!due_notices(unpaid, now).is_empty()).then_some(RETRY_INTERVAL);
+    [next, deadline, undelivered].into_iter().flatten().min()
+}
+
+/// The unpaid renewal of `cycle` while it holds the workspace back.
+pub(super) fn active(cycle: &SubscriptionCycleRow) -> Option<&CycleDelinquency> {
+    let unpaid = cycle.delinquency.as_ref()?;
+    unpaid.ended.is_none().then_some(&unpaid.0)
+}
+
+/// Notices administrators should have by `now` and do not: the first, and the
+/// latest whose day and stage came. One that a later notice overtook, as when
+/// the failure was confirmed late, is skipped.
+fn due_notices(unpaid: &CycleDelinquency, now: DateTime<Utc>) -> Vec<DelinquencyNotice> {
+    let latest = DelinquencyNotice::ALL
+        .into_iter()
+        .filter(|notice| {
+            unpaid.stage < DelinquencyStage::Review
+                && notice.stage() <= unpaid.stage
+                && unpaid.due_at + notice.after() <= now
+        })
+        .max();
+    let sent = |notice: &DelinquencyNotice| {
+        let mut deliveries = unpaid.notices.iter();
+        deliveries.any(|delivery| delivery.notice == *notice && delivery.sent_at.is_some())
+    };
+    let mut due = vec![DelinquencyNotice::Failed];
+    due.extend(latest.filter(|latest| *latest != DelinquencyNotice::Failed));
+    due.retain(|notice| !sent(notice));
+    due
+}
+
+/// Takes the notices of `cycle` that are due and that no other pass is sending,
+/// each with the administrators who already have it.
+pub(super) fn claim_notices(
+    cycle: &mut SubscriptionCycleRow,
+    now: DateTime<Utc>,
+) -> Vec<NoticeDelivery> {
+    let Some(due) = active(cycle).map(|unpaid| due_notices(unpaid, now)) else {
+        return Vec::new();
+    };
+    let Some(unpaid) = &mut cycle.delinquency else {
+        return Vec::new();
+    };
+    let mut claimed = Vec::new();
+    for notice in due {
+        let known = unpaid.notices.iter().position(|d| d.notice == notice);
+        let index = known.unwrap_or(unpaid.notices.len());
+        if known.is_none() {
+            unpaid.notices.push(NoticeDelivery {
+                notice,
+                claimed_at: now - NOTICE_LEASE,
+                accepted_by: Vec::new(),
+                sent_at: None,
+            });
+        }
+        let delivery = &mut unpaid.notices[index];
+        if delivery.claimed_at + NOTICE_LEASE <= now {
+            delivery.claimed_at = now;
+            claimed.push(delivery.clone());
+        }
+    }
+    claimed
+}
+
+/// The failed renewal the workspace of `row` must resolve, or the latest one it
+/// paid; `None` without either.
+pub(super) fn delinquency(row: &SubscriptionStatusRow) -> Option<SubscriptionDelinquency> {
+    if let Some(unpaid) = &row.delinquency {
+        return Some(unpaid.view());
+    }
+    row.cycles
+        .iter()
+        .filter_map(|cycle| Some(cycle.delinquency.as_ref()?.view()))
+        .find(|view| view.settled_at.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use sqlx::types::Json;
@@ -543,6 +743,7 @@ mod tests {
             invoice: None,
             credits: Json(Vec::new()),
             undercharge: None,
+            delinquency: None,
         }
     }
 
@@ -575,9 +776,9 @@ mod tests {
     fn an_invoice_is_issued_once_and_an_overcharge_credited_once() {
         let (mut closed, next) = (cycle(0), cycle(1));
         measure(&mut closed, 600 << 20, true);
-        settle(&mut closed, None, Some(&next), hour(743)).expect("settles");
+        settle(&mut closed, None, Some(&next), false, hour(743)).expect("settles");
         assert_eq!(closed.invoice, None, "late usage can still arrive");
-        settle(&mut closed, None, Some(&next), hour(744)).expect("settles");
+        settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
         let billed = [
             (InvoiceLineKind::Renewal, "15"),
             (InvoiceLineKind::Excess, "0.59"),
@@ -588,7 +789,7 @@ mod tests {
 
         measure(&mut closed, 0, true);
         for _ in 0..2 {
-            settle(&mut closed, None, Some(&next), hour(800)).expect("settles");
+            settle(&mut closed, None, Some(&next), false, hour(800)).expect("settles");
         }
         let credits: Vec<_> = closed.credits.iter().map(|c| c.amount.as_str()).collect();
         assert_eq!(credits, ["0.59"], "credited once and in full");
@@ -606,13 +807,13 @@ mod tests {
     fn a_shortfall_is_noticed_and_billed_on_the_next_invoice_only() {
         let (mut closed, mut next, last) = (cycle(0), cycle(1), cycle(2));
         measure(&mut closed, 2 * GIB, false);
-        settle(&mut closed, None, Some(&next), hour(744)).expect("settles");
+        settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
         assert_eq!(amounts(&closed), [(InvoiceLineKind::Renewal, "15")]);
         assert!(closed.invoice.as_ref().is_some_and(|i| i.excess_withheld));
 
         measure(&mut closed, 2 * GIB, true);
         for at in [800, 900] {
-            settle(&mut closed, None, Some(&next), hour(at)).expect("settles");
+            settle(&mut closed, None, Some(&next), false, hour(at)).expect("settles");
             let noticed = closed.undercharge.as_ref().expect("a shortfall");
             assert_eq!(
                 (noticed.amount.as_str(), noticed.noticed_at),
@@ -621,27 +822,27 @@ mod tests {
         }
         // Found once the next invoice's own cycle ended: too late to notice.
         measure(&mut closed, 9 * GIB, true);
-        settle(&mut closed, None, Some(&next), hour(1441)).expect("settles");
+        settle(&mut closed, None, Some(&next), false, hour(1441)).expect("settles");
 
         measure(&mut next, 0, true);
-        settle(&mut next, Some(&closed), Some(&last), hour(1464)).expect("settles");
+        settle(&mut next, Some(&closed), Some(&last), false, hour(1464)).expect("settles");
         let billed = [
             (InvoiceLineKind::Renewal, "15"),
             (InvoiceLineKind::PriorPeriod, "2"),
         ];
         assert_eq!(amounts(&next), billed);
 
-        settle(&mut closed, None, Some(&next), hour(1500)).expect("settles");
+        settle(&mut closed, None, Some(&next), false, hour(1500)).expect("settles");
         assert!(closed.credits.is_empty(), "nothing was overcharged");
-        settle(&mut next, Some(&closed), Some(&last), hour(1500)).expect("settles");
+        settle(&mut next, Some(&closed), Some(&last), false, hour(1500)).expect("settles");
         assert_eq!(amounts(&next), billed, "later shortfalls are waived");
         assert_eq!(next.undercharge, None);
         // A reversal now returns what the next invoice added, and no more.
         measure(&mut closed, 0, true);
-        settle(&mut closed, None, Some(&next), hour(1600)).expect("settles");
+        settle(&mut closed, None, Some(&next), false, hour(1600)).expect("settles");
         assert!(closed.credits.is_empty(), "its own invoice never had it");
         for _ in 0..2 {
-            settle(&mut next, Some(&closed), Some(&last), hour(1600)).expect("settles");
+            settle(&mut next, Some(&closed), Some(&last), false, hour(1600)).expect("settles");
         }
         let credits: Vec<_> = next
             .credits
@@ -661,26 +862,188 @@ mod tests {
     fn an_unpaid_invoice_is_followed_after_corrections_end() {
         let (mut closed, mut next, last) = (cycle(0), cycle(1), cycle(2));
         measure(&mut closed, 2 * GIB, true);
-        settle(&mut closed, None, Some(&next), hour(744)).expect("settles");
-        settle(&mut next, Some(&closed), Some(&last), hour(1464)).expect("settles");
+        settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
+        settle(&mut next, Some(&closed), Some(&last), false, hour(1464)).expect("settles");
         let accepted = |paid_at| {
             Some(BillingReceipt {
                 provider_reference: "in_1".to_owned(),
                 tax: None,
                 total: None,
                 paid_at,
+                failed_at: None,
             })
         };
         let years = hour(2 * 365 * 24);
         for (at, excess) in [(hour(1500), 2 * GIB), (years, 0)] {
             measure(&mut closed, excess, true);
             closed.invoice.as_mut().expect("issued").receipt = accepted(None);
-            let again = settle(&mut closed, None, Some(&next), at).expect("settles");
+            let again = settle(&mut closed, None, Some(&next), false, at).expect("settles");
             assert_eq!(again, Some(PAYMENT_INTERVAL), "still unpaid");
         }
         closed.invoice.as_mut().expect("issued").receipt = accepted(Some(years));
-        let done = settle(&mut closed, None, Some(&next), years).expect("settles");
+        let done = settle(&mut closed, None, Some(&next), false, years).expect("settles");
         assert_eq!(done, None, "paid, and nothing left to correct");
         assert!(closed.credits.is_empty(), "expired usage is no overcharge");
+    }
+
+    /// `closed` with its renewal invoice issued and refused at the authority
+    /// `failed` hours after the first cycle began, and the cycle it renewed into.
+    fn refused(failed: i64) -> (SubscriptionCycleRow, SubscriptionCycleRow) {
+        let (mut closed, next) = (cycle(0), cycle(1));
+        measure(&mut closed, 0, true);
+        settle(&mut closed, None, Some(&next), false, hour(744)).expect("settles");
+        closed.invoice.as_mut().expect("issued").receipt = Some(BillingReceipt {
+            provider_reference: "in_1".to_owned(),
+            tax: None,
+            total: None,
+            paid_at: None,
+            failed_at: Some(hour(failed)),
+        });
+        (closed, next)
+    }
+
+    /// How far the unpaid renewal of `cycle` has gone.
+    fn stage(cycle: &SubscriptionCycleRow) -> Option<DelinquencyStage> {
+        active(cycle).map(|unpaid| unpaid.stage)
+    }
+
+    /// The unpaid clock starts only on a confirmed failure and counts from the
+    /// original due time however late that is learned. Restriction and closure
+    /// each need an answer asked for after their deadline, so an outage delays
+    /// them; a repeat changes nothing, and only the operator's review follows by
+    /// time alone.
+    ///
+    /// # Panics
+    /// Panics when a stage comes early, without an answer, or twice.
+    #[test]
+    fn a_failed_renewal_moves_only_on_a_fresh_answer() {
+        use DelinquencyStage::{Closed, Grace, Restricted, Review};
+        let day = |days: i64| hour(744 + days * 24);
+        let (mut closed, _) = refused(744 + 9 * 24);
+        let failed = closed.invoice.as_mut().expect("issued").receipt.as_mut();
+        let refused_at = failed.expect("answered").failed_at.take();
+        assert!(!follow(&mut closed, Some(day(9)), false, day(9)));
+        assert_eq!(stage(&closed), None, "unpaid is not failed");
+        let answer = closed.invoice.as_mut().expect("issued").receipt.as_mut();
+        answer.expect("answered").failed_at = refused_at;
+        assert!(!follow(&mut closed, None, false, day(9)), "nobody answered");
+        assert!(
+            !follow(&mut closed, Some(day(9)), true, day(9)),
+            "another runs"
+        );
+        assert!(follow(&mut closed, Some(day(9)), false, day(9)));
+        assert_eq!(active(&closed).expect("unpaid").due_at, day(0));
+
+        let hours = TimeDelta::hours(1);
+        for (asked, now, expected) in [
+            (Some(day(9)), day(9), Grace),
+            (None, day(20), Grace),
+            (Some(day(14) - hours), day(14) + hours, Grace),
+            (Some(day(14)), day(14), Restricted),
+            (Some(day(14)), day(14), Restricted),
+            (None, day(31), Restricted),
+            (Some(day(30)), day(31), Closed),
+            (None, day(90) - hours, Closed),
+            (None, day(90), Review),
+        ] {
+            let before = stage(&closed);
+            let moved = follow(&mut closed, asked, false, now);
+            assert_eq!(stage(&closed), Some(expected), "{asked:?} at {now}");
+            assert_eq!(moved, before != Some(expected), "{asked:?} at {now}");
+        }
+        assert_eq!(active(&closed).expect("unpaid").due_at, day(0));
+    }
+
+    /// Payment before closure ends the clock for good; after closure it settles
+    /// the invoice and nothing else, because only a new subscription reopens the
+    /// workspace. Excess left unpaid by a workspace that did not renew starts no
+    /// clock at all.
+    ///
+    /// # Panics
+    /// Panics when a payment reopens a closed subscription or fails to end an
+    /// open one, or a clock starts without a renewal.
+    #[test]
+    fn payment_ends_an_unpaid_renewal_only_before_closure() {
+        let day = |days: i64| hour(744 + days * 24);
+        for (reached, ends) in [(20, true), (40, false)] {
+            let (mut closed, _) = refused(744);
+            follow(&mut closed, Some(day(reached)), false, day(reached));
+            let answer = closed.invoice.as_mut().expect("issued").receipt.as_mut();
+            answer.expect("answered").paid_at = Some(day(reached));
+            let later = day(reached + 1);
+            assert_eq!(follow(&mut closed, Some(later), false, later), ends);
+            assert_eq!(stage(&closed).is_none(), ends, "paid on day {reached}");
+            assert!(!follow(&mut closed, Some(later), false, later), "once");
+        }
+        let (mut closed, _) = refused(744);
+        closed.invoice.as_mut().expect("issued").lines[0].kind = InvoiceLineKind::Excess;
+        assert!(!follow(&mut closed, Some(day(1)), false, day(1)));
+    }
+
+    /// Each notice is taken by one pass and never again once delivered. A
+    /// failure learned on day 8 sends the first notice and the day 7 reminder;
+    /// what a later notice overtook is skipped, and closure's own notices need
+    /// closure.
+    ///
+    /// # Panics
+    /// Panics when a notice is repeated, missing or early.
+    #[test]
+    fn a_notice_is_taken_once_until_it_is_delivered() {
+        use DelinquencyNotice::{Closed, Failed, LastDay, LastWeek, Restricted, Week};
+        let day = |days: i64| hour(744 + days * 24);
+        let taken = |cycle: &mut SubscriptionCycleRow, now| -> Vec<_> {
+            let claimed = claim_notices(cycle, now).into_iter();
+            claimed.map(|delivery| delivery.notice).collect()
+        };
+        let deliver = |cycle: &mut SubscriptionCycleRow, now| {
+            let unpaid = cycle.delinquency.as_mut().expect("unpaid");
+            for delivery in &mut unpaid.notices {
+                delivery.sent_at.get_or_insert(now);
+            }
+        };
+        let (mut closed, _) = refused(744);
+        follow(&mut closed, Some(day(8)), false, day(8));
+        assert_eq!(taken(&mut closed, day(8)), [Failed, Week]);
+        assert_eq!(taken(&mut closed, day(8)), [], "another pass is sending");
+        let retry = day(8) + NOTICE_LEASE;
+        assert_eq!(taken(&mut closed, retry), [Failed, Week], "not delivered");
+        deliver(&mut closed, retry);
+        for (at, expected) in [
+            (9, vec![]),
+            (13, vec![LastDay]),
+            (14, vec![Restricted]),
+            (29, vec![]),
+            (30, vec![Closed]),
+            (83, vec![LastWeek]),
+            (90, vec![]),
+        ] {
+            follow(&mut closed, Some(day(at)), false, day(at));
+            assert_eq!(taken(&mut closed, day(at)), expected, "day {at}");
+            deliver(&mut closed, day(at));
+            assert_eq!(taken(&mut closed, day(at)), [], "day {at} again");
+        }
+    }
+
+    /// A restricted workspace's ended cycle waits for payment or closure. Once
+    /// closed it still bills its own excess, never a renewal, not even when a
+    /// new subscription, paid at its own checkout, follows it.
+    ///
+    /// # Panics
+    /// Panics when a cycle that was not renewed is charged for the next one.
+    #[test]
+    fn a_closed_subscription_bills_its_last_excess_and_no_renewal() {
+        let (mut last, mut started) = (cycle(0), cycle(1));
+        measure(&mut last, GIB, true);
+        settle(&mut last, None, None, false, hour(800)).expect("settles");
+        assert_eq!(last.invoice, None, "it may still renew");
+        started.segments[0].receipt = refused(744)
+            .0
+            .invoice
+            .and_then(|invoice| invoice.receipt.clone());
+        for next in [None, Some(&started)] {
+            let mut last = last.clone();
+            settle(&mut last, None, next, true, hour(800)).expect("settles");
+            assert_eq!(amounts(&last), [(InvoiceLineKind::Excess, "1")]);
+        }
     }
 }

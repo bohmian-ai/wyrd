@@ -119,6 +119,35 @@ pub async fn tenant_contacts(
         .collect())
 }
 
+/// Every active User with a verified contact who can manage the workspace's
+/// billing, as `(user_id, address)`: one holding `policy:write` across the whole
+/// workspace, directly or through a Group.
+///
+/// # Errors
+/// Returns a SQLx error when the read fails.
+pub async fn billing_contacts(
+    conn: &mut TenantConn<'_>,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.user_id, c.address
+           FROM wyrd.auth_user_contacts c
+           JOIN wyrd.auth_users u ON u.id = c.user_id AND u.status = 'active'
+          WHERE EXISTS (
+                SELECT 1 FROM wyrd.auth_role_bindings b
+                  JOIN wyrd.auth_roles r ON r.id = b.role_id
+                 CROSS JOIN jsonb_array_elements(r.permissions) AS o
+                 WHERE b.scope = '\"all\"'
+                   AND (b.user_id = c.user_id OR b.group_id IN (
+                        SELECT m.group_id FROM wyrd.auth_group_memberships m
+                         WHERE m.user_id = c.user_id))
+                   AND o->>'resource' IN ('policy', 'wildcard')
+                   AND o->>'action' IN ('write', 'wildcard'))
+          ORDER BY c.user_id",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+}
+
 /// Record `address`, already proven, as `user_id`'s verified contact at
 /// revision one.
 ///

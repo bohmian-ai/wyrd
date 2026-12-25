@@ -1291,9 +1291,25 @@ export interface BifrostTableScope {
 }
 
 /**
+ * The billing authority's customer portal, opened for one administrator.
+ */
+export interface BillingPortalResponse {
+  /**
+   * The page to pay an outstanding invoice on and manage payment methods.
+   * The link is short-lived; ask again for a new one.
+   */
+  readonly url: string;
+}
+
+/**
  * The billing authority's record of a checkout, an invoice or a credit.
  */
 export interface BillingReceipt {
+  /**
+   * When the authority confirmed that collecting an invoice failed; absent
+   * while it only waits. The authority may still collect it later.
+   */
+  readonly failed_at: string | null;
   /**
    * When the authority confirmed that the money moved: the checkout or the
    * invoice was paid, or the credit was refunded. Absent while an invoice is
@@ -3788,6 +3804,15 @@ export interface DeclaredChart {
    */
   readonly title: string;
 }
+
+/**
+ * How far an unpaid renewal has gone.
+ *
+ * Stages only advance, and each starts at a deadline counted from
+ * [`CycleDelinquency::due_at`], never from a retry or a later event. None of
+ * them removes data.
+ */
+export type DelinquencyStage = "grace" | "restricted" | "closed" | "review";
 
 /**
  * How one settled delivery attempt left its dispatch.
@@ -11032,6 +11057,12 @@ export interface OperatorResourcesView {
    * Every source's budgets, those not in effect included.
    */
   readonly budgets: readonly ResourceBudgetStatus[];
+  /**
+   * The unpaid renewal holding the workspace back, or the latest one it
+   * paid. At stage `review` the workspace waits for an operator; nothing is
+   * removed meanwhile.
+   */
+  readonly delinquency?: SubscriptionDelinquency | null;
   /**
    * The tenant's display name.
    */
@@ -18346,6 +18377,42 @@ export interface SubscriptionCheckout {
 }
 
 /**
+ * A failed renewal payment and what happens while it stays unpaid.
+ *
+ * Every date counts from the original due time; a payment retry, a repeated
+ * event or a provider outage never moves one. Nothing here erases data, and
+ * the workspace's ordinary retention continues unchanged.
+ */
+export interface SubscriptionDelinquency {
+  /**
+   * When the subscription closes and access narrows to administrators.
+   */
+  readonly closes_at: string;
+  /**
+   * When the renewal was originally due.
+   */
+  readonly due_at: string;
+  /**
+   * End of normal service: new ingest, uploads, executions and Gateway calls
+   * stop, and so do renewals.
+   */
+  readonly restricts_at: string;
+  /**
+   * When self-service recovery ends and an operator reviews the workspace.
+   */
+  readonly review_at: string;
+  /**
+   * When the payment was confirmed, which restored normal access; absent
+   * while the workspace must still act.
+   */
+  readonly settled_at?: string | null;
+  /**
+   * How far it has gone, or had when it was paid.
+   */
+  readonly stage: DelinquencyStage;
+}
+
+/**
  * The limits a workspace is held to under one plan; an absent one is
  * unlimited.
  */
@@ -18469,6 +18536,11 @@ export interface SubscriptionStatus {
    * Credits and refunds of that invoice.
    */
   readonly credits: readonly CycleCredit[];
+  /**
+   * The failed renewal payment the workspace must resolve, or the latest one
+   * it did; absent without one.
+   */
+  readonly delinquency?: SubscriptionDelinquency | null;
   /**
    * The latest invoice, for the previous cycle's excess and this cycle's
    * price; absent until it is issued a day after renewal.
@@ -21627,6 +21699,7 @@ export type WyrdErrorCode =
   | "WYRD_AUTH_401_TOKEN_EXPIRED"
   | "WYRD_AUTH_401_UNAUTHENTICATED"
   | "WYRD_AUTH_401_WORKLOAD_UID_REFUSED"
+  | "WYRD_AUTH_402_SUBSCRIPTION_UNPAID"
   | "WYRD_AUTH_403_METHOD_UNAVAILABLE"
   | "WYRD_AUTH_403_ORIGIN_REFUSED"
   | "WYRD_AUTH_403_PRINCIPAL_ORPHANED"

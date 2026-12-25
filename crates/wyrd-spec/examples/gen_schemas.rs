@@ -30,25 +30,26 @@ use wyrd_spec::auth::{
     ConfigureSocialProviderRequest, ConnectionActivate, ConnectionInput, ConnectionTestRequest,
     ConnectionTestResponse, ContactRequest, ContactVerifyRequest, CreateGroupRequest,
     CreateRoleBindingRequest, CreateServicePrincipalRequest, CreateServicePrincipalResponse,
-    CreateUserCredentialRequest, CredentialListQuery, CredentialListResponse, CurrentUserProfile,
-    DiscoveryPage, DiscoveryQuery, DiscoveryRequest, DiscoveryVerifyRequest,
-    EnableSocialProviderRequest, GatewayAccess, GroupList, HumanConnectionView,
-    HumanConnectionsResponse, IssuedCredential, IssuerUrl, LoginInitResponse, LoginMethodsQuery,
-    LoginMethodsResponse, LoginPolicyChange, LoginPolicyView, LoginSettings, MailSettings,
-    MailTestRequest, MailTestResponse, PasswordChangeRequest, PasswordLoginRequest,
-    PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest, PermissionCatalog,
-    PlatformBrowserSessionView, PlatformCallbackRequest, PlatformOverview,
-    PlatformPasswordLoginRequest, PlatformPasswordReauthRequest, PlatformPrincipalListResponse,
-    PlatformPrincipalQuery, PlatformSignInMethods, PrincipalChoicePage, PrincipalChoiceQuery,
-    PrincipalKindTag, PrincipalPage, PrincipalQuery, ProofStatusResponse, ProvisionedTenant,
-    PutRoleRequest, RegisterPlatformAdminRequest, RegisterPlatformAdminResponse,
-    ReplaceOwnerInvitationRequest, ReplaceTrustedIssuerSecretRequest, ReserveTenantRequest,
-    ReservedTenant, RevokePrincipalRequest, RoleBindingList, RoleBindingQuery, RoleList, RoleQuery,
+    CreateUserCredentialRequest, CreateUserInvitationRequest, CredentialListQuery,
+    CredentialListResponse, CurrentUserProfile, DiscoveryPage, DiscoveryQuery, DiscoveryRequest,
+    DiscoveryVerifyRequest, EnableSocialProviderRequest, GatewayAccess, GroupList,
+    HumanConnectionView, HumanConnectionsResponse, IssuedCredential, IssuedUserInvitation,
+    IssuedUserInvitations, IssuerUrl, LoginInitResponse, LoginMethodsQuery, LoginMethodsResponse,
+    LoginPolicyChange, LoginPolicyView, LoginSettings, MailSettings, MailTestRequest,
+    MailTestResponse, PasswordChangeRequest, PasswordLoginRequest, PasswordResetCodeRequest,
+    PasswordResetRequest, PasswordSignupRequest, PermissionCatalog, PlatformBrowserSessionView,
+    PlatformCallbackRequest, PlatformOverview, PlatformPasswordLoginRequest,
+    PlatformPasswordReauthRequest, PlatformPrincipalListResponse, PlatformPrincipalQuery,
+    PlatformSignInMethods, PrincipalChoicePage, PrincipalChoiceQuery, PrincipalKindTag,
+    PrincipalPage, PrincipalQuery, ProofStatusResponse, ProvisionedTenant, PutRoleRequest,
+    RegisterPlatformAdminRequest, RegisterPlatformAdminResponse, ReplaceOwnerInvitationRequest,
+    ReplaceTrustedIssuerSecretRequest, ReserveTenantRequest, ReservedTenant,
+    RevokePrincipalRequest, RoleBindingList, RoleBindingQuery, RoleList, RoleQuery,
     SetPlatformPasswordRequest, SetPlatformPrincipalStatusRequest, SetTenantStatusRequest,
     SignupBeginRequest, SignupCompleteRequest, SignupCompleteResponse, SignupProofResponse,
     SignupVerifyRequest, SocialProviderTestRequest, SocialProviderTestResponse, SocialProviderView,
     SocialProvidersResponse, TenantListQuery, TenantListResponse, TokenAudience, TokenRequest,
-    TokenResponse, TrustedIssuerPage, TrustedIssuerQuery,
+    TokenResponse, TrustedIssuerPage, TrustedIssuerQuery, UserInvitationList,
 };
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::artifact::{ArtifactSpec, FrameworkAdapterRef};
@@ -75,6 +76,10 @@ use wyrd_spec::card::service::{
 };
 use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
+use wyrd_spec::destination::{
+    CreateDestinationRequest, DestinationPage, DestinationQuery, DestinationTestRequest,
+    DestinationTestResult, UpdateDestinationRequest,
+};
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::experiment::{
@@ -154,12 +159,16 @@ use wyrd_spec::short_link::{
 };
 use wyrd_spec::storage::{
     AbortResponse, DownloadInitRequest, DownloadInitResponse, DownloadPlan,
-    LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
-    UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
+    LocalBlobUploadResponse, PartUrlResponse, StoredObjectPage, StoredObjectQuery,
+    UploadCompleteRequest, UploadCompleteResponse, UploadInitRequest, UploadInitResponse,
+    UploadPlan, VerificationGuarantee, WireProtocol,
+};
+use wyrd_spec::subscription::{
+    StartSubscriptionRequest, StartSubscriptionResponse, SubscriptionStatus,
 };
 use wyrd_spec::tenant_policy::{
-    PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision, TenantResourcesRevision,
-    UsagePricingDocument, UsagePricingRevision,
+    OperatorResourcesView, PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision,
+    TenantResourcesRevision, UsagePricingDocument, UsagePricingRevision,
 };
 use wyrd_spec::usage::{UsageQuery, UsageReport, UsageSummary};
 use wyrd_spec::vala::BifrostError;
@@ -192,6 +201,11 @@ use wyrd_spec::verification::feedback::{
     SaveFindingFeedbackRequest,
 };
 use wyrd_spec::verification::report::{CodeReviewReport, ReviewInspection};
+use wyrd_spec::verification::review::{
+    PullRequestReview, PullRequestReviewMember, PullRequestReviewMembersRequest,
+    PullRequestReviewMembersResponse, ReviewAdmission, ReviewExecution, ReviewScope,
+    ReviewedPullRequest, SearchPullRequestReviewsRequest, SearchPullRequestReviewsResponse,
+};
 use wyrd_spec::verification::search::{
     ExecutionDriftHistoryResponse, ExecutionDriftPoint, ExecutionDriftQuery,
     ExecutionGroupMemberItem, ExecutionGroupMemberPage, ExecutionGroupMembersQuery,
@@ -450,8 +464,8 @@ fn contracts() -> Value {
         (CardLookupResponse, Both, Output),
         (RelatedCardsRequest, Both, Input),
         (RelatedCardsResponse, Both, Output),
-        (ListRepositoriesRequest, Sdk, Input),
-        (ListRepositoriesResponse, Sdk, Output),
+        (ListRepositoriesRequest, Both, Input),
+        (ListRepositoriesResponse, Both, Output),
         (ListVersionsResponse, SchemaOnly, Output),
         (CardLocator, SchemaOnly, Output),
         (ArtifactInventoryResponse, Both, Output),
@@ -464,10 +478,10 @@ fn contracts() -> Value {
         (LoginInitResponse, Spa, Output),
         (CallbackQuery, SchemaOnly, Output),
         (PrincipalKindTag, SchemaOnly, Output),
-        (RevokePrincipalRequest, Sdk, Input),
+        (RevokePrincipalRequest, Both, Input),
         (TokenAudience, Sdk, Output),
-        (CreateServicePrincipalRequest, Sdk, Input),
-        (CreateServicePrincipalResponse, Sdk, Output),
+        (CreateServicePrincipalRequest, Both, Input),
+        (CreateServicePrincipalResponse, Both, Output),
         (CreateUserCredentialRequest, Spa, Input),
         (IssuedCredential, Both, Output),
         (CredentialListResponse, Both, Output),
@@ -538,19 +552,23 @@ fn contracts() -> Value {
         (ServerTraceDetail, Spa, Output),
         (WyrdProblem, Spa, Output),
         // Scoped access administration.
-        (AccessSummary, Sdk, Output),
-        (AccessQuery, Sdk, Input),
-        (AccessCounts, Sdk, Output),
-        (CreateRoleBindingRequest, Sdk, Output),
+        (AccessSummary, Both, Output),
+        (AccessQuery, Both, Input),
+        (AccessCounts, Both, Output),
+        (CreateRoleBindingRequest, Both, Output),
         (RoleBindingList, Sdk, Output),
         (RoleBindingQuery, Sdk, Output),
         (RoleList, Both, Output),
         (RoleQuery, Both, Input),
-        (PutRoleRequest, Sdk, Output),
+        (PutRoleRequest, Both, Output),
         (GroupList, Sdk, Output),
         (CreateGroupRequest, Sdk, Output),
-        (PrincipalPage, Sdk, Output),
-        (PrincipalQuery, Sdk, Input),
+        (PrincipalPage, Both, Output),
+        (PrincipalQuery, Both, Input),
+        (CreateUserInvitationRequest, Spa, Input),
+        (IssuedUserInvitation, Spa, Output),
+        (IssuedUserInvitations, Spa, Output),
+        (UserInvitationList, Spa, Output),
         (PrincipalChoicePage, Both, Output),
         (PrincipalChoiceQuery, Both, Output),
         // Company sign-in, trusted issuers, and data expiration settings.
@@ -579,7 +597,7 @@ fn contracts() -> Value {
         (GatewayFallbackPolicy, Both, Input),
         (GatewayFallbackOverride, SchemaOnly, Output),
         (GatewayGovernancePolicy, Sdk, Input),
-        (GatewayCapturePolicyWrite, Sdk, Input),
+        (GatewayCapturePolicyWrite, Both, Input),
         (GatewayCapturePolicy, Sdk, Output),
         (GatewayAccountingEntryV1, SchemaOnly, Output),
         (GatewayCallPayloadV1, SchemaOnly, Output),
@@ -691,22 +709,45 @@ fn contracts() -> Value {
         (ExecutionDriftHistoryResponse, Spa, Output),
         (ExecutionReviewAssociationResponse, Spa, Output),
         (ExecutionPublicationTextResponse, Spa, Output),
+        // Retained pull request reviews (SPA).
+        (ReviewedPullRequest, Spa, Output),
+        (ReviewScope, Spa, Input),
+        (SearchPullRequestReviewsRequest, Spa, Input),
+        (PullRequestReview, Spa, Output),
+        (SearchPullRequestReviewsResponse, Spa, Output),
+        (PullRequestReviewMembersRequest, Spa, Input),
+        (ReviewAdmission, Spa, Output),
+        (ReviewExecution, Spa, Output),
+        (PullRequestReviewMember, Spa, Output),
+        (PullRequestReviewMembersResponse, Spa, Output),
         (CreateOperatorConnectionRequest, Sdk, Input),
         (UpdateOperatorConnectionRequest, Both, Input),
         (OperatorConnectionView, Both, Output),
         (OperatorConnectionQuery, Spa, Input),
         (OperatorConnectionPage, Spa, Output),
-        (GithubConnectResponse, Sdk, Output),
-        (GithubConnectionView, Sdk, Output),
+        (CreateDestinationRequest, Spa, Input),
+        (UpdateDestinationRequest, Spa, Input),
+        (DestinationQuery, Spa, Input),
+        (DestinationPage, Spa, Output),
+        (DestinationTestRequest, Spa, Input),
+        (DestinationTestResult, Spa, Output),
+        (GithubConnectResponse, Both, Output),
+        (GithubConnectionView, Both, Output),
         (GithubPullRequestReviewRequest, Sdk, Output),
         (GithubPullRequestReviewResponse, Sdk, Output),
         // Usage and tenant policy.
         (UsageQuery, Both, Input),
         (UsageReport, Both, Output),
         (UsageSummary, Spa, Output),
+        (StoredObjectQuery, Spa, Input),
+        (StoredObjectPage, Spa, Output),
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
-        (PutTenantResourcesRequest, Sdk, SplitInput),
+        (OperatorResourcesView, Spa, Output),
+        (StartSubscriptionRequest, Spa, Input),
+        (StartSubscriptionResponse, Spa, Output),
+        (SubscriptionStatus, Spa, Output),
+        (PutTenantResourcesRequest, Both, SplitInput),
         (TenantResourcesRevision, Sdk, Output),
         (UsagePricingDocument, Sdk, SplitInput),
         (UsagePricingRevision, Sdk, Output),
@@ -1162,6 +1203,7 @@ fn sample_fixtures() -> Value {
         username: Some("alice".to_owned()),
         credential: BrowserCredential::Password,
         permissions: vec!["cards:read".to_owned()],
+        hosted_billing: false,
         expires_at,
     };
     let sso_session = BrowserSessionView {
@@ -1173,6 +1215,7 @@ fn sample_fixtures() -> Value {
         username: None,
         credential: BrowserCredential::Sso,
         permissions: vec!["cards:read".to_owned()],
+        hosted_billing: false,
         expires_at,
     };
     let sessions = BrowserSessionsResponse {

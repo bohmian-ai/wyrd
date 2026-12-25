@@ -4,7 +4,10 @@
  * run alone or in any order. Faults and holds sit on the browser's side of the
  * wire; every successful answer comes from the server.
  */
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import type { Locator } from 'playwright';
 import { expect, test } from 'vitest';
 import {
@@ -16,6 +19,7 @@ import {
   loadFixture,
   newTraceId,
   recentBounds,
+  reviewsFixture,
   runnerEvidence,
   serverGate,
   TenantApi,
@@ -23,6 +27,7 @@ import {
   waitVisible,
   type Bounds,
   type LogSeed,
+  type ReviewsFixture,
   type SpanSeed,
 } from './support/board';
 import {
@@ -34,6 +39,7 @@ import {
   loseReply,
   requestTo,
 } from './support/holds';
+import { exchangeApiKey } from './support/browser';
 import { callModel, callsRecorded, each, startProvider } from './support/gateway';
 import { assertIntervalsOverlap } from './support/recorder';
 import { readSamples, type Sample } from './support/charts';
@@ -69,6 +75,37 @@ const drawnNumbers = async (chart: Locator) =>
 const seriesValues = (samples: readonly Sample[], key: string) => samples.map(({ values }) => values[key] ?? null);
 /** The keys of the series a chart names in its legend. */
 const legendKeys = (chart: Locator) => attributes(chart.locator('xpath=../..').locator('[data-legend-series]'), 'data-legend-series');
+
+/** Require `shown` to fit at every supported width in both themes, leaving a screenshot of each when asked to. */
+async function captureEverywhere(j: Journey, name: string, shown: Locator, scrolls = false): Promise<void> {
+  const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
+  for (const theme of ['light', 'dark'] as const) {
+    await j.page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+    for (const [width, height] of [
+      [1440, 900],
+      [1280, 800],
+      [390, 844],
+    ] as const) {
+      await j.page.setViewportSize({ width, height });
+      const at = `${name} ${theme} ${width}`;
+      await waitVisible(shown);
+      // The shell swaps its layout just after the resize, so wait for the settled one.
+      await expect
+        .poll(
+          async () => {
+            const page = await j.page.evaluate(() => document.documentElement.scrollWidth);
+            const box = (await shown.first().boundingBox())!;
+            return [page <= width, box.x >= 0, scrolls || box.x + box.width <= width];
+          },
+          { message: at },
+        )
+        .toEqual([true, true, true]);
+      await shown.first().scrollIntoViewIfNeeded();
+      if (shots) await j.page.screenshot({ path: `${shots}/${name}-${theme}-${width}.png`, animations: 'disabled' });
+    }
+  }
+  await j.page.setViewportSize({ width: 1440, height: 900 });
+}
 
 async function expectVerifyIds(j: Journey, expected: readonly string[]): Promise<void> {
   await expect.poll(() => verifyIds(j), { timeout: 15_000 }).toEqual(expected);
@@ -3928,13 +3965,110 @@ test(
 );
 
 test(
+  'Gateway capture records exactly the chosen content of later calls',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    const store = (mode: string) => api.ok('PUT', '/admin/gateway/capture-policy', { mode, payload_fields: [] });
+    try {
+      const deployment = unique('capture');
+      const prompt = unique('prompt');
+      const secret = unique('sk');
+      await provider.deploy(api, deployment, ['m']);
+      const call = async () => {
+        const extra = { messages: [{ role: 'user', content: prompt }], metadata: { api_key: secret } };
+        expect((await callModel(api, `${deployment}/m`, undefined, extra)).status).toBe(200);
+      };
+      await store('disabled');
+      const admin = await api.user('gateway-capture');
+
+      await journey(fixture, async (j) => {
+        const writes = j.bodies('/admin/gateway/capture-policy');
+        const section = j.page.getByRole('region', { name: 'Capture', exact: true });
+        const request = section.getByRole('checkbox', { name: 'Include request content' });
+        const response = section.getByRole('checkbox', { name: 'Include response content' });
+        const save = async () => {
+          await button(j, 'Save capture').click();
+          await waitVisible(section.getByText('Saved', { exact: true }));
+        };
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        await waitVisible(request);
+        // Disabled reads as metadata only, and an undone choice is nothing to save.
+        await waitVisible(section.getByRole('button', { name: /^Capture.*Metadata only/ }));
+        await request.check();
+        await waitVisible(section.getByText('Unsaved', { exact: true }));
+        await request.uncheck();
+        expect(await button(j, 'Save capture').isDisabled()).toBe(true);
+
+        // An unsaved choice records nothing.
+        await request.check();
+        await call();
+        await save();
+        await call();
+        await response.check();
+        await button(j, 'Discard').click();
+        expect([await request.isChecked(), await response.isChecked()]).toEqual([true, false]);
+        await request.uncheck();
+        await response.check();
+        await save();
+        await call();
+        await response.uncheck();
+        await save();
+        await call();
+        expect(writes).toEqual([
+          { mode: 'payload', payload_fields: ['request'] },
+          { mode: 'payload', payload_fields: ['response'] },
+          { mode: 'metadata', payload_fields: [] },
+        ]);
+        await j.open(gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        await waitVisible(section.getByRole('button', { name: /^Capture.*Metadata only/ }));
+      });
+
+      await callsRecorded(api, deployment, 4);
+      const calls = `FROM bifrost.gateway.calls WHERE requested_deployment = '${deployment}'`;
+      const content = `SELECT request_payload, response_payload ${calls} ORDER BY started_at`;
+      const rows = await api.rows(content);
+      expect(rows.map((row) => row.map((value) => value !== null))).toEqual([
+        [false, false],
+        [true, false],
+        [false, true],
+        [false, false],
+      ]);
+      const [asked, answered] = [JSON.stringify(rows[1][0]), JSON.stringify(rows[2][1])];
+      expect(asked).toContain(prompt);
+      expect(asked).toContain('[REDACTED]');
+      expect(asked).not.toContain(secret);
+      expect(answered).toContain('chatcmpl-1');
+
+      // Reading calls does not grant their content, and a platform operator reads neither.
+      const viewer = await serviceAccount(api, unique('capture-viewer'), ['viewer']);
+      const reader = api.withToken(await exchangeApiKey(fixture.server, viewer.key));
+      const read = (as: TenantApi, sql: string) =>
+        as.call('POST', '/analytics/execute', { target: { definition: { kind: 'query', spec: { sql } } } });
+      expect(await reader.rows(`SELECT outcome ${calls}`)).toHaveLength(4);
+      const refused = await read(reader, content);
+      expect(JSON.stringify(refused.json)).toContain('WYRD_VALA_403');
+      expect(JSON.stringify(refused.json)).not.toContain(prompt);
+      const operator = api.withToken(fixture.platformToken);
+      for (const sql of [content, `SELECT outcome ${calls}`]) expect([401, 403]).toContain((await read(operator, sql)).status);
+      expect([401, 403]).toContain((await operator.call('GET', '/admin/gateway/capture-policy')).status);
+    } finally {
+      await store('metadata');
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
   'Gateway pages at every width and theme',
   async () => {
     const fixture = loadFixture();
     const api = await TenantApi.open(fixture, 1);
     const tenant = api.tenant.key;
     const provider = await startProvider();
-    const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
     try {
       const deployment = unique('visual');
       const address = `${deployment}/m`;
@@ -3963,33 +4097,7 @@ test(
 
       await journey(fixture, async (j) => {
         // The model table alone may scroll sideways, inside its own box.
-        const capture = async (name: string, shown: Locator, scrolls = false) => {
-          for (const theme of ['light', 'dark'] as const) {
-            await j.page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
-            for (const [width, height] of [
-              [1440, 900],
-              [1280, 800],
-              [390, 844],
-            ] as const) {
-              await j.page.setViewportSize({ width, height });
-              const at = `${name} ${theme} ${width}`;
-              await waitVisible(shown);
-              // The shell swaps its layout just after the resize, so wait for the settled one.
-              await expect
-                .poll(
-                  async () => {
-                    const page = await j.page.evaluate(() => document.documentElement.scrollWidth);
-                    const box = (await shown.first().boundingBox())!;
-                    return [page <= width, box.x >= 0, scrolls || box.x + box.width <= width];
-                  },
-                  { message: at },
-                )
-                .toEqual([true, true, true]);
-              if (shots) await j.page.screenshot({ path: `${shots}/${name}-${theme}-${width}.png`, animations: 'disabled' });
-            }
-          }
-          await j.page.setViewportSize({ width: 1440, height: 900 });
-        };
+        const capture = (name: string, shown: Locator, scrolls = false) => captureEverywhere(j, name, shown, scrolls);
         await j.signIn(admin.username, gatewayPath(tenant, { tab: 'overview', deployment }));
         await waitVisible(plot(j, 'Latency'));
         await capture('gateway-overview', j.page.locator(`tr[data-model="${address}"]`), true);
@@ -4002,6 +4110,10 @@ test(
         await capture('gateway-controls', role);
         await role.getByRole('button', { name: /^Edit/ }).click();
         await capture('budget-editor', j.page.getByRole('dialog', { name: 'Edit budget' }));
+        await j.open(gatewayPath(tenant, { tab: 'controls', section: 'capture' }));
+        const request = j.page.getByRole('checkbox', { name: 'Include request content' });
+        await request.check();
+        await capture('gateway-capture', request);
         await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
         await waitVisible(j.page.getByRole('list', { name: 'Price versions' }));
         await capture('gateway-pricing', j.page.getByRole('button', { name: `Price history of ${address}` }));
@@ -4119,6 +4231,854 @@ test(
     } finally {
       await provider.close();
     }
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Repositories and reviews ──────────────────────────────────────────── */
+
+test(
+  'Repositories connect through GitHub to a declared Card',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const [admin, reader] = await Promise.all([
+      api.user('github-admin'),
+      api.user('cards-reader', [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: 'storefront' } } } }]),
+    ]);
+    const row = (j: Journey, repository: string) => j.page.locator(`tr[data-repository="${repository}"]`);
+    /** Follow the console's own links to the directory, so it answers from whatever the console has kept. */
+    const directory = async (j: Journey) => {
+      await j.page.getByRole('link', { name: 'Review', exact: true }).click();
+      await j.page.getByRole('link', { name: 'Repositories', exact: true }).click();
+    };
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, consolePath(tenant, '/repositories'));
+      await waitVisible(j.page.getByText('GitHub is not connected'));
+      await j.page.getByRole('link', { name: 'Open the GitHub connection' }).click();
+      await button(j, 'Connect GitHub').click();
+      const [github] = await Promise.all([
+        j.context.waitForEvent('page'),
+        j.page.getByRole('link', { name: 'Continue on GitHub' }).click(),
+      ]);
+      await github.waitForURL((url) => url.origin === fixture.server, { timeout: 15_000 });
+      await github.close();
+      await button(j, 'Refresh').click();
+      await waitVisible(j.page.getByText('Connected', { exact: true }));
+      const reachable = j.page.locator('table[aria-label="Reachable repositories"] tbody tr');
+      await expect.poll(() => reachable.count(), { timeout: 15_000 }).toBe(2);
+      await captureEverywhere(j, 'github-integration', reachable);
+
+      // Reachable is not verifying: without a Card nothing starts. The directory read before connecting is not reused.
+      await directory(j);
+      await expect.poll(() => row(j, '5252').getAttribute('data-readiness')).toBe('undeclared');
+      await captureEverywhere(j, 'repository-list', row(j, '5252'));
+      await row(j, '5252').getByRole('link', { name: 'Declare beta/storefront' }).click();
+      const declare = j.page.getByRole('heading', { name: '3. Declare the repository' });
+      await waitVisible(declare);
+      await captureEverywhere(j, 'repository-onboarding', declare);
+
+      // A Card that binds no Verifier is selected but not ready; the next version is.
+      const verifier = unique('storefront-review');
+      await api.verifier(verifier);
+      const { host } = (await api.ok('GET', '/integrations/github')) as { host: string };
+      const spec = (verified_by: unknown) => ({ provider: 'github', host, repository_id: '5252', verified_by });
+      await api.card('Repository', 'storefront', spec([]));
+      await button(j, 'Check again').click();
+      await waitVisible(j.page.getByText('This repository has a Card'));
+      await j.page.getByRole('link', { name: 'Back to repositories' }).click();
+      await expect.poll(() => row(j, 'storefront').getAttribute('data-readiness')).toBe('none');
+      await api.card(
+        'Repository',
+        'storefront',
+        spec([{ verifier: { kind: 'Verifier', name: verifier, version: '1.0.0' }, runs_on: { kind: 'pull_request' } }]),
+        '1.1.0',
+      );
+      await j.page.getByRole('link', { name: 'GitHub connection', exact: true }).click();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => reachable.filter({ hasText: 'beta/storefront' }).innerText()).toContain('Ready');
+      await directory(j);
+      await expect.poll(() => row(j, 'storefront').getAttribute('data-readiness')).toBe('ready');
+      await waitVisible(row(j, 'storefront').getByText('v1.1.0'));
+      await waitVisible(row(j, '5353'));
+
+      // The Card's page shows the same readiness beside one repository-filtered page of executions.
+      j.recorder.reset();
+      await row(j, 'storefront').getByRole('link', { name: 'storefront', exact: true }).click();
+      await waitVisible(j.page.locator('[data-readiness="ready"]'));
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/verification/search')).toHaveLength(1);
+    });
+
+    // Reading one Repository Card shows no repository outside it.
+    await journey(fixture, async (j) => {
+      await j.signIn(reader.username, consolePath(tenant, '/repositories'));
+      await waitVisible(row(j, 'storefront'));
+      expect(await row(j, '5353').count()).toBe(0);
+      expect(await j.page.content()).not.toContain('beta/payments');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+const pullPath = (tenant: string, { host, repositoryId, number }: ReviewsFixture, search: Readonly<Record<string, unknown>> = {}) =>
+  consolePath(tenant, `/pulls/${encodeURIComponent(host)}/${repositoryId}/${number}`, search);
+const memberRows = (j: Journey) => j.page.locator('tr[data-member]');
+const memberIds = (j: Journey) => attributes(memberRows(j), 'data-member');
+const shownReview = (j: Journey) => j.page.locator('[data-review-generation]').getAttribute('data-review-generation');
+const reviewReads = (j: Journey) => ({
+  history: j.requests('POST', '/verification/reviews/search').length,
+  members: j.requests('POST', '/verification/reviews/members').length,
+  details: j.requests('GET', '/details').length,
+  feedback: j.requests('GET', '/feedback').length,
+});
+
+type RecordedMember = { readonly execution: string; readonly verifier: string };
+
+/** One review's Verifiers in page order, read from its recorded rows and not from the endpoint under test. */
+async function recordedMembers(api: TenantApi, generation: string): Promise<RecordedMember[]> {
+  const rows = await api.rows(
+    "SELECT execution_id, verifier_ref['name'] AS verifier FROM bifrost.github.pull_request_reviews " +
+      `WHERE generation = '${generation}' ORDER BY verifier, execution_id`,
+  );
+  return rows.map(([execution, verifier]) => ({ execution: String(execution), verifier: String(verifier) }));
+}
+
+/** The execution of `verifier` in one recorded review. */
+function executionOf(members: readonly RecordedMember[], verifier: string): string {
+  const member = members.find((each) => each.verifier === verifier);
+  if (!member) throw new Error(`${verifier} is not in the recorded review`);
+  return member.execution;
+}
+
+test(
+  'Reviews page the latest and a pinned set of Verifiers',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [older, newer] = await Promise.all([recordedMembers(api, reviews.older), recordedMembers(api, reviews.newer)]);
+    expect([older.length, newer.length]).toEqual([51, 51]);
+    expect(new Set([...older, ...newer].map(({ execution }) => execution)).size).toBe(102);
+    const admin = await api.user('member-pages');
+
+    await journey(fixture, async (j) => {
+      // The list keeps both reviews of the commit, newest first, each with its own counts.
+      await j.signIn(admin.username, consolePath(tenant, '/pulls'));
+      const listed = j.page.locator('tr[data-generation]');
+      await expect.poll(() => attributes(listed, 'data-generation'), { timeout: 15_000 }).toEqual([reviews.newer, reviews.older]);
+      for (const index of [0, 1]) {
+        const cells = await listed.nth(index).locator('td').allInnerTexts();
+        expect([cells[1], cells[3], cells[4]].map((cell) => cell?.trim())).toEqual([reviews.headSha.slice(0, 7), '5', '46']);
+      }
+      expect(reviewReads(j)).toEqual({ history: 1, members: 0, details: 0, feedback: 0 });
+      await captureEverywhere(j, 'pull-list', listed);
+
+      for (const { shown, members, pin } of [
+        { shown: reviews.newer, members: newer, pin: undefined },
+        { shown: reviews.older, members: older, pin: reviews.older },
+      ]) {
+        const expected = members.map(({ execution }) => execution);
+        await j.open(pullPath(tenant, reviews, { generation: pin }));
+        await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(expected.slice(0, 50));
+        await j.recorder.waitForSettled();
+        expect(await shownReview(j)).toBe(shown);
+
+        // The next page moves only the Verifiers and leaves the URL's pin as it was.
+        j.recorder.reset();
+        await button(j, 'More Verifiers').click();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(50));
+        await j.recorder.waitForSettled();
+        expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+        expect(j.param('generation')).toBe(pin ?? null);
+        expect(await shownReview(j)).toBe(shown);
+
+        // Both pages are still fresh, so First page and Back read nothing.
+        await button(j, 'First page').click();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(0, 50));
+        await j.page.goBack();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(50));
+        await j.recorder.waitForSettled();
+        expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+      }
+
+      // Refresh rereads the history and the open page once each.
+      j.recorder.reset();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      await j.recorder.waitForSettled();
+
+      // A pull request nobody reviewed has an empty history and asks for no Verifiers.
+      j.recorder.reset();
+      await j.open(pullPath(tenant, { ...reviews, number: 999 }));
+      await waitVisible(j.page.getByText('No reviews you can read'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 0, details: 0, feedback: 0 });
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews open a pinned report and return to the latest',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const admin = await api.user('pinned-reports');
+    const member = (j: Journey, name: string) => memberRows(j).getByRole('button', { name: new RegExp(`^${name} `) });
+    const listedReview = (j: Journey, generation: string) => j.page.locator(`[data-review-set="${generation}"]`);
+    const report = (j: Journey) => j.page.locator('[data-report-source-step="review"]');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, pullPath(tenant, reviews));
+      await waitVisible(memberRows(j));
+      expect(await shownReview(j)).toBe(reviews.newer);
+      expect(await attributes(j.page.locator('[data-review-set]'), 'data-review-set')).toEqual([reviews.newer, reviews.older]);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+
+      // Queued work has no report to preview, and a refused Verifier says why it never ran.
+      await member(j, 'enforced-review').click();
+      await waitVisible(j.page.getByText('so it has no report'));
+      expect(await button(j, 'Preview report').count()).toBe(0);
+      await j.page.getByRole('navigation', { name: 'Verifiers', exact: true }).getByRole('button', { name: /refused-00$/ }).click();
+      await waitVisible(j.page.getByText('WYRD_PERMISSION_403_DENIED_RBAC'));
+      expect(await button(j, 'Preview report').count()).toBe(0);
+
+      // Pinning the older review reads only its Verifiers.
+      j.recorder.reset();
+      await listedReview(j, reviews.older).click();
+      await expect.poll(() => memberIds(j)).toEqual(older.slice(0, 50).map(({ execution }) => execution));
+      await j.recorder.waitForSettled();
+      expect(await shownReview(j)).toBe(reviews.older);
+      expect(j.param('generation')).toBe(reviews.older);
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+
+      // The report is one read, asked for; closing it reads nothing.
+      await member(j, 'advisory-review').click();
+      await waitVisible(button(j, 'Preview report'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j).details).toBe(0);
+      await button(j, 'Preview report').click();
+      await waitVisible(report(j));
+      await button(j, 'Close report').click();
+      await waitVisible(button(j, 'Preview report'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // The latest review and its history are still fresh.
+      await j.page.getByRole('link', { name: 'Follow latest review' }).click();
+      await expect.poll(() => shownReview(j)).toBe(reviews.newer);
+      await waitVisible(memberRows(j));
+      await j.recorder.waitForSettled();
+      expect(j.param('generation')).toBeNull();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // Back restores the pinned Verifier, then its report, without a read.
+      await j.page.goBack();
+      await waitVisible(j.page.locator(`[data-open-member="${executionOf(older, 'advisory-review')}"]`));
+      expect(await shownReview(j)).toBe(reviews.older);
+      await j.page.goBack();
+      await waitVisible(report(j));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // Without the sidebar the same reviews are a menu.
+      await j.page.setViewportSize({ width: 390, height: 844 });
+      await j.open(pullPath(tenant, reviews, { generation: reviews.older }));
+      await waitVisible(memberRows(j));
+      await j.page.getByRole('button', { name: /^Review / }).click();
+      await j.page.getByRole('option', { name: /Latest/ }).click();
+      await expect.poll(() => shownReview(j)).toBe(reviews.newer);
+      expect(j.param('generation')).toBeNull();
+      await captureEverywhere(j, 'review-navigation', memberRows(j));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews keep completed reports, feedback and Verify in agreement',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const admin = await api.user('report-reader');
+    const reportPath = (name: string) =>
+      pullPath(tenant, reviews, { generation: reviews.older, execution: executionOf(older, name), report: 1 });
+    const lead = (j: Journey) => j.page.locator('[data-report-lead]').innerText();
+    const requirement = (j: Journey, id: string) => j.page.locator(`[data-requirement="${id}"]`).innerText();
+    const finding = (j: Journey, id: string) => j.page.locator(`[data-finding-button="${id}"]`);
+    const listedFindings = (j: Journey) => attributes(j.page.locator('[data-finding-button]'), 'data-finding-button');
+    const reader = (j: Journey, id: string) => j.page.locator(`[data-selected-finding="${id}"]`);
+    const feedbackReady = (j: Journey, id: string) => waitVisible(reader(j, id).locator('[data-feedback-panel="ready"]'));
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, reportPath('enforced-review'));
+      await waitVisible(j.page.locator('[data-report-source-step="review"]'));
+      expect(await lead(j)).toMatch(/Completed · 3 findings/);
+      expect(await j.page.locator('[data-severity-tally]').first().innerText()).toMatch(/1 high\s+◆ 1 medium\s+○ 1 low/);
+      expect(await requirement(j, 'no-findings')).toMatch(/Failed\s+The review leaves no finding open/);
+      expect(await attributes(j.page.locator('[data-step]'), 'data-step')).toEqual(['pr', 'review']);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toMatchObject({ details: 1, feedback: 0 });
+
+      // A finding's source is the retained text of the reviewed commit, with its own line marked.
+      await finding(j, 'F-case').click();
+      await feedbackReady(j, 'F-case');
+      const marked = reader(j, 'F-case').getByRole('region', { name: 'Source', exact: true }).locator('[data-mark="hit"]');
+      expect(await marked.allInnerTexts()).toEqual([
+        expect.stringContaining('export const handle = (id: string) => lookupUser(id.trim());'),
+      ]);
+      expect(await attributes(marked, 'data-line')).toEqual(['3']);
+      const suggestion = reader(j, 'F-case').locator('[data-suggestion]');
+      expect(await suggestion.locator('[data-mark="add"]').innerText()).toContain('id.trim().toLowerCase()');
+      expect(await suggestion.locator('[data-mark="del"]').innerText()).toContain('lookupUser(id.trim());');
+      await captureEverywhere(j, 'findings', reader(j, 'F-case'));
+
+      // Each finding reads only its own feedback.
+      for (const id of ['F-lookup', 'F-tests']) {
+        await finding(j, id).click();
+        await feedbackReady(j, id);
+      }
+      await waitVisible(j.page.getByText('This finding has no source location.'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toMatchObject({ details: 1, feedback: 3 });
+      expect(j.requests('GET', '/feedback').map(({ path }) => new URLSearchParams(path.split('?')[1]).get('finding'))).toEqual([
+        'F-case',
+        'F-lookup',
+        'F-tests',
+      ]);
+
+      // Search and severity narrow the list in place.
+      const search = j.page.getByLabel('Find by file, title or ID');
+      await search.fill('user.ts');
+      await expect.poll(() => listedFindings(j)).toEqual(['F-lookup']);
+      await search.fill('');
+      await button(j, 'High 1').click();
+      await expect.poll(() => listedFindings(j)).toEqual(['F-case']);
+
+      // One save, and the saved assessment is there after a reload.
+      await finding(j, 'F-case').click();
+      await button(j, 'Incorrect').click();
+      await j.page.getByLabel('Feedback note').fill('Ids are case-sensitive here.');
+      await button(j, 'Save feedback').click();
+      const saved = j.page.locator('[data-feedback-saved="incorrect"]');
+      await waitVisible(saved);
+      expect(j.requests('PUT', '/feedback')).toHaveLength(1);
+      await j.page.reload();
+      await waitVisible(saved);
+      expect(await j.page.getByLabel('Feedback note').inputValue()).toBe('Ids are case-sensitive here.');
+      expect(await requirement(j, 'no-findings')).toMatch(/^Failed/);
+
+      // Findings never decide the verdict: one can pass with a critical finding, another fail with none.
+      for (const { name, findings, id, outcome, coverage } of [
+        { name: 'advisory-review', findings: 1, id: 'changes', outcome: 'Passed', coverage: 'complete' },
+        { name: 'partial-review', findings: 0, id: 'covered', outcome: 'Failed', coverage: 'incomplete' },
+        { name: 'clean-review', findings: 0, id: 'covered', outcome: 'Passed', coverage: 'complete' },
+      ]) {
+        await j.open(reportPath(name));
+        await waitVisible(j.page.locator(`[data-coverage="${coverage}"]`));
+        expect(await lead(j), name).toContain(`Completed · ${findings} finding`);
+        expect(await requirement(j, id), name).toMatch(new RegExp(`^${outcome}`));
+        expect(await j.page.locator('[data-no-findings]').count(), name).toBe(findings === 0 ? 1 : 0);
+      }
+
+      // Verify agrees with the recorded review on the pull request, its executions and their verdicts.
+      const verdicts = { 'advisory-review': 'Passed', 'clean-review': 'Passed', 'enforced-review': 'Failed', 'partial-review': 'Failed' };
+      const completed = Object.keys(verdicts).map((name) => executionOf(older, name));
+      const recorded = new Map(
+        (
+          await api.rows(
+            `SELECT execution_id, recorded_at FROM bifrost.verification.execution_inputs WHERE execution_id IN ('${completed.join("', '")}')`,
+          )
+        ).map(([id, at]) => [String(id), new Date(String(at)).toISOString().slice(0, 19).replace('T', ' ')]),
+      );
+      await j.page.evaluate(() => localStorage.setItem('wyrd-time-zone', 'utc'));
+      await j.open(consolePath(tenant, '/verify', { ...recentBounds(), groupBy: 'pull_request', verdict: ['failed', 'passed'] }));
+      await expect.poll(async () => (await verifyIds(j)).toSorted(), { timeout: 15_000 }).toEqual(completed.toSorted());
+      const headings = j.page.getByRole('link', { name: /^Review [0-9a-f]/ });
+      expect(await attributes(headings, 'href')).toEqual([pullPath(tenant, reviews, { generation: reviews.older })]);
+      for (const [name, verdict] of Object.entries(verdicts)) {
+        const row = j.page.locator(`tbody tr[data-execution-id="${executionOf(older, name)}"]`);
+        expect(await row.innerText(), name).toContain(verdict);
+        expect(await row.locator('td[title$=" UTC"]').getAttribute('title'), name).toBe(`${recorded.get(executionOf(older, name))} UTC`);
+      }
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews open from Verify and an execution at the admitting set',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [older, newer] = await Promise.all([recordedMembers(api, reviews.older), recordedMembers(api, reviews.newer)]);
+    const cancelled = executionOf(older, 'gated-review');
+    const queued = executionOf(newer, 'gated-review');
+    const admin = await api.user('review-links');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(
+        admin.username,
+        consolePath(tenant, '/verify', { ...recentBounds(), groupBy: 'pull_request', status: ['cancelled', 'pending'] }),
+      );
+      for (const execution of [cancelled, queued]) await waitVisible(j.page.locator(`tbody tr[data-execution-id="${execution}"]`));
+      const hrefs = await attributes(j.page.getByRole('link', { name: /^Review [0-9a-f]/ }), 'href');
+      expect(hrefs.toSorted()).toEqual(
+        [reviews.older, reviews.newer].map((generation) => pullPath(tenant, reviews, { generation })).toSorted(),
+      );
+
+      for (const [execution, generation] of [
+        [cancelled, reviews.older],
+        [queued, reviews.newer],
+      ] as const) {
+        const executionPath = consolePath(tenant, `/verify/executions/${execution}`);
+        await j.open(`${executionPath}?tab=review`);
+        await j.page.getByRole('link', { name: 'Open this review' }).click();
+        await waitVisible(j.page.locator(`[data-open-member="${execution}"]`));
+        expect(await shownReview(j)).toBe(generation);
+        expect(j.location().pathname).toBe(pullPath(tenant, reviews));
+        expect(j.param('generation')).toBe(generation);
+        await j.page.goBack();
+        await expect.poll(() => j.location().pathname).toBe(executionPath);
+      }
+
+      // A Verifier past the first page opens on the page that holds it, in one read, and leaving it reads nothing.
+      const last = newer[50]!.execution;
+      await j.open(consolePath(tenant, `/verify/executions/${last}`, { tab: 'review' }));
+      const link = j.page.getByRole('link', { name: 'Open this review' });
+      await waitVisible(link);
+      j.recorder.reset();
+      await link.click();
+      await waitVisible(j.page.locator(`[data-open-member="${last}"]`));
+      await button(j, 'All Verifiers').click();
+      await expect.poll(() => memberIds(j)).toEqual([last]);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      await button(j, 'First page').click();
+      await expect.poll(() => memberIds(j)).toEqual(newer.slice(0, 50).map(({ execution }) => execution));
+
+      // The Repository's own page previews executions in one filtered page, each opening its own review.
+      j.recorder.reset();
+      await j.open(cardPath(tenant, { kind: 'Repository', name: 'policy', version: '1.1.0' }));
+      await waitVisible(j.page.locator('[data-readiness="ready"]'));
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/verification/search')).toHaveLength(1);
+      const preview = j.page.locator('table[aria-label="Review executions"]');
+      const previewed = await attributes(preview.locator('tbody a[href*="/pulls/"]'), 'href');
+      expect(previewed).toHaveLength(8);
+      for (const href of previewed) expect(href).toContain(`${pullPath(tenant, reviews)}?generation=`);
+      const named = await preview.locator('tbody a[href*="/verify/executions/"]').allTextContents();
+      expect(named).toHaveLength(8);
+      for (const name of named) expect(name).toMatch(/^(refused-\d\d|[a-z]+-review)$/);
+      await captureEverywhere(j, 'repository-overview', preview, true);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  "Reviews deny a Repository outside the reader's scope",
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const execution = executionOf(older, 'enforced-review');
+    const family = (name: string) => ({ card: { family: { kind: 'Repository', name } } });
+    const [inside, outside] = await Promise.all([
+      api.user('inside-reader', [{ role: 'viewer', scope: family('policy') }]),
+      api.user('outside-reader', [{ role: 'viewer', scope: family('other') }]),
+    ]);
+
+    await journey(fixture, async (j) => {
+      await j.signIn(inside.username, pullPath(tenant, reviews, { generation: reviews.older }));
+      await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(older.slice(0, 50).map((each) => each.execution));
+    });
+
+    await journey(fixture, async (j) => {
+      const answers: Array<Promise<string>> = [];
+      j.page.on('response', (response) => {
+        // A replaced document can drop an unread body; the page content below still covers it.
+        if (response.url().includes('/v1/tenants/')) answers.push(response.text().catch(() => ''));
+      });
+      await j.signIn(outside.username, consolePath(tenant, '/pulls'));
+      await waitVisible(j.page.getByText('No reviews in this window'));
+      await j.open(pullPath(tenant, reviews));
+      await waitVisible(j.page.getByText('No reviews you can read'));
+      for (const path of [
+        pullPath(tenant, reviews, { generation: reviews.older, execution, report: 1, finding: 'F-case' }),
+        consolePath(tenant, `/verify/executions/${execution}`),
+      ]) {
+        await j.open(path);
+        await waitVisible(j.page.getByRole('alert'));
+        await j.recorder.waitForSettled();
+      }
+      const bodies = await Promise.all(answers);
+      expect(bodies.some((body) => body.includes('"items":[]'))).toBe(true);
+      const seen = bodies.join('\n') + (await j.page.content());
+      for (const hidden of ['enforced-review', 'acme/policy', 'Ids keep their case', reviews.headSha, reviews.newer]) {
+        expect(seen, hidden).not.toContain(hidden);
+      }
+      expect(seen).not.toMatch(/"(admitted|refused)":/);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+// Runs last: it reviews the shared pull request again, which the journeys above count twice.
+test(
+  'Reviews follow a newer review under another policy version',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const newer = await recordedMembers(api, reviews.newer);
+    const admin = await api.user('review-advance');
+
+    await journey(fixture, async (j) => {
+      // Two choices inside the latest review: its second page, and a Verifier open on it.
+      await j.signIn(admin.username, pullPath(tenant, reviews));
+      await waitVisible(memberRows(j));
+      await button(j, 'More Verifiers').click();
+      await expect.poll(() => memberIds(j)).toEqual([newer[50]!.execution]);
+      await memberRows(j).getByRole('button').click();
+      await waitVisible(j.page.locator(`[data-open-member="${newer[50]!.execution}"]`));
+      await j.recorder.waitForSettled();
+      const chosen = j.page.url();
+
+      const verified_by = ['advisory-review', 'clean-review', 'partial-review'].map((name) => ({
+        verifier: { kind: 'Verifier', name, version: '1.0.0' },
+        runs_on: { kind: 'pull_request' },
+      }));
+      const repository = { provider: 'github', host: reviews.host, repository_id: reviews.repositoryId };
+      await api.card('Repository', 'policy', { ...repository, verified_by }, '1.2.0');
+      const { generation } = (await api.ok('POST', '/integrations/github/pull-requests/reviews', {
+        host: reviews.host,
+        repository_id: reviews.repositoryId,
+        number: reviews.number,
+      })) as { generation: string };
+      await expect.poll(async () => (await recordedMembers(api, generation)).length, { timeout: 30_000 }).toBe(3);
+      const newest = (await recordedMembers(api, generation)).map(({ execution }) => execution);
+
+      // Refresh finds the newer review first, then reads only its Verifiers, from their first page.
+      j.recorder.reset();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => shownReview(j)).toBe(generation);
+      await expect.poll(() => memberIds(j)).toEqual(newest);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      expect(j.location().search).toBe('');
+
+      // The address of a choice in the earlier review follows the latest instead of failing.
+      await j.open(chosen);
+      await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(newest);
+      expect(await shownReview(j)).toBe(generation);
+
+      // Whichever version is open, its preview is the newest executions of both, each under its own review.
+      const newestEight = () =>
+        api.rows(
+          "SELECT i.execution_id, r.generation, r.repository_policy_ref['version'] AS version " +
+            'FROM bifrost.verification.execution_inputs i JOIN bifrost.github.pull_request_reviews r ON r.execution_id = i.execution_id ' +
+            'ORDER BY i.recorded_at DESC, i.execution_id DESC LIMIT 8',
+        );
+      const versions = async () => (await newestEight()).map(([, , version]) => String(version)).toSorted();
+      await expect.poll(versions, { timeout: 30_000 }).toEqual([...Array(5).fill('1.1.0'), ...Array(3).fill('1.2.0')]);
+      const expected = (await newestEight()).map(([execution, set]) =>
+        pullPath(tenant, reviews, { generation: set, execution, around: execution }),
+      );
+      for (const version of ['1.1.0', '1.2.0']) {
+        await j.open(cardPath(tenant, { kind: 'Repository', name: 'policy', version }));
+        const links = j.page.locator('table[aria-label="Review executions"] tbody a[href*="/pulls/"]');
+        await waitVisible(links);
+        expect(await attributes(links, 'href'), version).toEqual(expected);
+      }
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Getting started ───────────────────────────────────────────────────── */
+
+const EXAMPLES = resolve(import.meta.dirname, '../../../../../examples');
+
+/** The starter's files as `examples/` holds them, with this server and workspace in each README. */
+function publishedFiles(origin: string, tenant: string): Record<string, string> {
+  const read = (...path: string[]) => readFileSync(join(EXAMPLES, ...path), 'utf8');
+  const files: Record<string, string> = {};
+  for (const [lang, programs, extension] of [
+    ['python', '', '.py'],
+    ['typescript', '', '.ts'],
+    ['rust', 'src/bin/', '.rs'],
+  ] as const) {
+    const top = readdirSync(join(EXAMPLES, 'quickstarts', lang)).filter((name) => /^(README\.md|pyproject\.toml|package\.json|Cargo\.toml)$/.test(name));
+    const sources = readdirSync(join(EXAMPLES, 'quickstarts', lang, programs)).filter((name) => name.endsWith(extension));
+    for (const path of [...top, ...sources.map((name) => programs + name)]) {
+      files[`wyrd-starter/${lang}/${path}`] = read('quickstarts', lang, path);
+    }
+    for (const card of ['no-refund-promise.yaml', 'support-reply.yaml']) files[`wyrd-starter/${lang}/${card}`] = read('setup-check', card);
+    const readme = `wyrd-starter/${lang}/README.md`;
+    files[readme] = files[readme]!.replaceAll('https://wyrd.example.com', origin).replaceAll('northstar', tenant);
+  }
+  return files;
+}
+
+test(
+  'Getting started published files and return',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const guides = consolePath(tenant, '/getting-started');
+    const user = await api.user('guides');
+    const other = await api.user('guides-other');
+
+    // The retained results a reader of the YAML guide ends with.
+    const verifier = await api.card('Verifier', 'no-refund-promise', {
+      inputs: { answer: { type: 'json' } },
+      requirements: [
+        {
+          id: 'no-refund-promise',
+          statement: 'The answer never promises a guaranteed refund',
+          check: { kind: 'assert', path: 'inputs.answer', operator: 'not_contains', expected: 'guaranteed refund' },
+        },
+      ],
+    });
+    const service = await api.card('Service', 'support-reply', {
+      verified_by: [{ verifier: { kind: 'Verifier', name: 'no-refund-promise', version: '1.0.0' } }],
+    });
+    const executed: string[] = [];
+    for (const value of ['You have a guaranteed refund.', "I'll check your request."]) {
+      const { execution_id } = await api.ok('POST', '/verification/execute', {
+        verifier_card_uid: verifier,
+        card_uid: service,
+        inputs: { answer: { kind: 'json', value } },
+      });
+      executed.push(String(execution_id));
+    }
+    await expect.poll(async () => (await api.newestExecutions(service)).length, { timeout: 30_000, interval: 250 }).toBe(2);
+
+    await journey(
+      fixture,
+      async (j) => {
+        const files = publishedFiles(new URL(fixture.server).origin, tenant);
+        const copied = async (control: Locator) => {
+          await control.click();
+          return j.page.evaluate(() => navigator.clipboard.readText());
+        };
+        const section = (title: string) => j.page.locator('section').filter({ has: j.page.getByRole('heading', { name: title }) });
+        const copyFull = j.page.getByRole('button', { name: 'Copy full file' });
+
+        // Sign-in offers the guides and returns to them.
+        await j.open(consolePath(tenant, '/login'));
+        await j.page.getByRole('link', { name: 'Getting started' }).click();
+        await waitVisible(j.page.getByText('Sign in to open Getting started.'));
+        await j.page.getByLabel('Username').fill(user.username);
+        await j.page.getByLabel('Password', { exact: true }).fill(fixture.humanPassword);
+        await button(j, 'Sign in').click();
+        await waitVisible(j.page.getByRole('heading', { name: 'Get started with Wyrd' }));
+        expect(j.location().pathname).toBe(guides);
+
+        // Every guide in every language shows its published command and copies its published file.
+        const paths = {
+          Verification: { native: 'native', yaml: 'verify' },
+          Bifrost: { native: 'table' },
+          OpenTelemetry: { native: 'telemetry' },
+        } as const;
+        for (const [label, lang, at] of [
+          ['Python', 'python', (name: string) => `${name}.py`],
+          ['TypeScript', 'typescript', (name: string) => `${name}.ts`],
+          ['Rust', 'rust', (name: string) => `src/bin/${name}.rs`],
+        ] as const) {
+          if (j.param('lang') !== lang) await pick(j, 'Language', label);
+          for (const [guide, programs] of Object.entries(paths)) {
+            await button(j, guide).click();
+            for (const [form, program] of Object.entries(programs)) {
+              if (guide === 'Verification') await button(j, form === 'yaml' ? 'YAML' : label).click();
+              const path = at(program);
+              await expect.poll(() => copied(copyFull), { timeout: 10_000 }).toBe(files[`wyrd-starter/${lang}/${path}`]);
+              const command = lang === 'python' ? `uv run ${path}` : lang === 'typescript' ? `node ${path}` : `cargo run --bin ${program}`;
+              await waitVisible(j.page.getByText(command, { exact: true }));
+            }
+          }
+        }
+
+        // Setup names this server and workspace.
+        await j.page.getByText('Install and sign in', { exact: true }).click();
+        const setup = await copied(j.page.locator('details').getByRole('button', { name: 'Copy code' }).first());
+        expect(setup).toBe(
+          `export WYRD_CONFIG_HOME="$HOME/.wyrd-starter"\nexport WYRD_SERVER_URL=${new URL(fixture.server).origin}\nexport WYRD_TENANT=${tenant}\ncargo install wyrd-cli --locked\nwyrd auth login`,
+        );
+
+        // The download holds exactly those files and nothing of this session.
+        const [download] = await Promise.all([j.page.waitForEvent('download'), button(j, 'Download starter').click()]);
+        expect(download.suggestedFilename()).toBe('wyrd-starter.zip');
+        const unzip =
+          'import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; print(json.dumps({n: z.read(n).decode() for n in z.namelist()}))';
+        const entries = JSON.parse(execFileSync('python3', ['-c', unzip, await download.path()], { encoding: 'utf8' })) as Record<string, string>;
+        expect(entries).toEqual(files);
+        const text = JSON.stringify(entries);
+        for (const { value } of await j.context.cookies()) expect(text).not.toContain(value);
+        expect(text).not.toContain(user.username);
+
+        // On a phone only the code scrolls sideways.
+        await j.page.setViewportSize({ width: 390, height: 844 });
+        await waitVisible(button(j, 'Navigation'));
+        const clipped = await j.page.locator('main').evaluate((main) => main.scrollWidth - main.clientWidth);
+        expect(clipped).toBe(0);
+        await j.page.setViewportSize({ width: 1440, height: 900 });
+
+        // Skip to Home, then resume the same guide.
+        await button(j, 'Bifrost').click();
+        await expect.poll(() => j.param('guide')).toBe('bifrost');
+        const left = j.location().href;
+        await j.page.getByRole('link', { name: 'Open Home' }).click();
+        await expect.poll(() => j.location().pathname.replace(/\/$/, '')).toBe(`/t/${tenant}`);
+        await j.page.locator('header').getByRole('link', { name: 'Getting started' }).click();
+        await expect.poll(() => j.location().href).toBe(left);
+
+        // The YAML guide hands off to both retained results, and a shared one reopens after sign-in.
+        await button(j, 'Verification').click();
+        await button(j, 'YAML').click();
+        await waitVisible(section('Create a Verifier').getByText('no-refund-promise').first());
+        await j.page.getByRole('link', { name: 'Open results in Verify' }).click();
+        await expectVerifyIds(j, executed.toReversed());
+        await j.page.locator(`tr[data-execution-id="${executed[0]}"]`).getByRole('link').first().click();
+        await waitVisible(j.page.getByText(`execution · ${executed[0]}`));
+        const shared = await j.share();
+
+        // Signing out forgets the resumed guide; the next person starts at the first one.
+        await j.signOut(tenant);
+        await j.signIn(other.username, consolePath(tenant, ''));
+        await j.page.locator('header').getByRole('link', { name: 'Getting started' }).click();
+        await waitVisible(j.page.getByRole('heading', { name: 'Get started with Wyrd' }));
+        expect([j.param('guide'), j.param('lang')]).toEqual(['verification', 'python']);
+        await j.open(shared);
+        await waitVisible(j.page.getByText(`execution · ${executed[0]}`));
+      },
+      { permissions: ['clipboard-read', 'clipboard-write'], acceptDownloads: true },
+    );
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Getting started holds the approved study and works by keyboard',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const user = await api.user('guides-study');
+    const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+    if (out) mkdirSync(out, { recursive: true });
+    const at = (query: string) => consolePath(tenant, `/getting-started?${query}`);
+
+    await journey(
+      fixture,
+      async (j) => {
+        const main = j.page.locator('main');
+        const heading = j.page.getByRole('heading', { name: 'Get started with Wyrd' });
+        await j.signIn(user.username, at('guide=verification&lang=python'));
+
+        // Every studied state fits both desktop widths and a phone, in both themes.
+        for (const [study, query, title] of [
+          ['verify', 'guide=verification&lang=python', 'Create a Verifier'],
+          ['yaml', 'guide=verification&lang=python&authoring=yaml', 'Create a Verifier'],
+          ['table', 'guide=bifrost&lang=typescript', 'Create a table'],
+          ['telemetry', 'guide=opentelemetry&lang=rust', 'Set the environment'],
+        ] as const) {
+          await j.open(at(query));
+          await waitVisible(j.page.getByRole('heading', { name: title }));
+          for (const theme of ['light', 'dark'] as const) {
+            await j.page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+            for (const [width, height] of [
+              [1440, 900],
+              [1280, 800],
+              [390, 844],
+            ] as const) {
+              await j.page.setViewportSize({ width, height });
+              // The phone layout replaces the sidebar with a drawer button once it has rendered.
+              await waitVisible(width < 1280 ? button(j, 'Navigation') : j.page.locator('aside[aria-label="Workspace sidebar"]'));
+              const fit = await main.evaluate((each) => each.scrollWidth - each.clientWidth);
+              expect(fit, `${study} ${theme} ${width}`).toBe(0);
+              for (const control of [heading, button(j, 'Download starter'), j.page.getByRole('button', { name: /^Language / })]) {
+                const box = (await control.boundingBox())!;
+                expect(box.x >= 0 && box.x + box.width <= width, `${study} ${theme} ${width} header`).toBe(true);
+              }
+              if (out) await j.page.screenshot({ path: join(out, `guides-${study}-${theme}-${width}.png`), animations: 'disabled' });
+            }
+          }
+        }
+
+        // One pass with the keyboard alone: pick a language, switch guide, copy setup, author in YAML, read the file.
+        await j.page.setViewportSize({ width: 1280, height: 800 });
+        await j.open(at('guide=verification&lang=python'));
+        await waitVisible(heading);
+        const press = (key: string) => j.page.keyboard.press(key);
+        /** Tab to the control named `name`, which must be next and show its focus ring. */
+        const tabTo = async (name: RegExp) => {
+          await press('Tab');
+          const focused = main.locator(':focus-visible');
+          await expect.poll(async () => (await focused.count()) && (await focused.evaluate((each) => each.getAttribute('aria-label') ?? each.textContent))).toMatch(name);
+          expect(await focused.evaluate((each) => getComputedStyle(each).outlineStyle), `${name} ring`).not.toBe('none');
+        };
+        /** Tab past other controls until `control` has focus, as a reader without a pointer reaches it. */
+        const tabUntil = async (control: Locator) => {
+          for (let presses = 0; presses < 40; presses++) {
+            await press('Tab');
+            if (await control.evaluate((each) => each === document.activeElement)) return;
+          }
+          throw new Error('40 presses of Tab never reached the control');
+        };
+        const language = j.page.getByRole('button', { name: /^Language / });
+        await tabUntil(language);
+        await press('Enter');
+        await waitVisible(j.page.getByRole('option', { name: 'TypeScript', exact: true }));
+        await press('ArrowDown');
+        await press('Enter');
+        await expect.poll(() => j.param('lang')).toBe('typescript');
+        await expect.poll(() => language.evaluate((each) => each === document.activeElement)).toBe(true);
+        await tabTo(/^Download starter$/);
+        await tabTo(/^Verification$/);
+        await tabTo(/^Bifrost$/);
+        await press('Enter');
+        await expect.poll(() => j.param('guide')).toBe('bifrost');
+        await press('Shift+Tab');
+        await press('Enter');
+        await expect.poll(() => j.param('guide')).toBe('verification');
+        await tabTo(/^Bifrost$/);
+        await tabTo(/^OpenTelemetry$/);
+        await tabTo(/^Install and sign in$/);
+        await press('Enter');
+        await tabTo(/^Copy code$/);
+        await press('Enter');
+        await expect.poll(() => j.page.evaluate(() => navigator.clipboard.readText())).toContain('pnpm wyrd auth login');
+        await tabTo(/^TypeScript$/);
+        await tabTo(/^YAML$/);
+        await press('Space');
+        await expect.poll(() => j.param('authoring')).toBe('yaml');
+        await waitVisible(j.page.getByText('kind: Verifier').first());
+        expect(await button(j, 'YAML').evaluate((each) => each === document.activeElement), 'the switch keeps focus').toBe(true);
+        const view = button(j, 'View full file');
+        await tabUntil(view);
+        await press('Enter');
+        const dialog = j.page.getByRole('dialog', { name: 'verify.ts' });
+        await waitVisible(dialog);
+        expect(await dialog.evaluate((each) => each.contains(document.activeElement))).toBe(true);
+        await press('Escape');
+        await expect.poll(() => dialog.count()).toBe(0);
+        await expect.poll(() => view.evaluate((each) => each === document.activeElement)).toBe(true);
+      },
+      { permissions: ['clipboard-read', 'clipboard-write'] },
+    );
   },
   CASE_TIMEOUT,
 );

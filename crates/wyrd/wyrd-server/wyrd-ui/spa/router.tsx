@@ -24,6 +24,7 @@ import { PageHeader, ProblemNotice } from './components/ui/core';
 import {
   GATEWAY_WINDOWS,
   OBSERVE_DEFAULT_RANGE_MS,
+  PULLS_DEFAULT_RANGE_MS,
   VERIFY_DEFAULT_RANGE_MS,
   gatewayWindowRange,
   parseCardSearch,
@@ -33,21 +34,31 @@ import {
   parseGatewaySearch,
   parseHomeSearch,
   parseObserveSearch,
+  parsePullRoute,
+  parsePullSearch,
+  parsePullsSearch,
   parseQuerySearch,
+  parseRepositoriesSearch,
   parseSearchValue,
   parseShortLinkRoute,
   parseTraceSearch,
   parseUsageSearch,
   parseVerifySearch,
+  withDefaultRange,
   type CardSearch,
   type CardsSearch,
   type GatewaySearch,
   type ObserveSearch,
+  type PullRoute,
+  type PullSearch,
+  type PullsSearch,
   type RawSearch,
+  type RepositoriesSearch,
   type SearchResult,
   type UsageSearch,
   type VerifySearch,
 } from './lib/investigation';
+import { parseGuideSearch } from './features/guides/guide-search';
 import { parseDirectorySearch } from './features/platform/directory-search';
 import { parsePerformanceSearch, parseServerTraceSearch } from './features/platform/performance-search';
 import { selectedSessionQueryOptions } from './lib/queries';
@@ -88,7 +99,7 @@ async function ensureChunkLoaded(
 
 /**
  * Cache a dynamic route import alongside a render wrapper so `beforeLoad` can
- * cancel failed chunk loads for EVERY split route (not only placeholders)
+ * cancel failed chunk loads for EVERY split route
  * without losing unsaved drafts or triggering reload loops.
  */
 function createGuardedLoader<P extends object>(
@@ -185,6 +196,15 @@ const gatewaySearch: SearchParser<GatewaySearch> = (_params, search) => parseGat
 const observeSearch: SearchParser<ObserveSearch> = (_params, search) => parseObserveSearch(search);
 const cardsSearch: SearchParser<CardsSearch> = (_params, search) => parseCardsSearch(search);
 const cardSearch: SearchParser<CardSearch> = (_params, search) => parseCardSearch(search);
+const pullsSearch: SearchParser<PullsSearch & UtcRange> = (_params, search) =>
+  withDefaultRange(parsePullsSearch(search), PULLS_DEFAULT_RANGE_MS);
+const pullSearch: SearchParser<{ readonly route: PullRoute; readonly search: PullSearch }> = (params, search) => {
+  const route = parsePullRoute(params);
+  if (!route.ok) return route;
+  const parsed = parsePullSearch(search);
+  return parsed.ok ? { ok: true, value: { route: route.value, search: parsed.value } } : parsed;
+};
+const repositoriesSearch: SearchParser<RepositoriesSearch> = (_params, search) => parseRepositoriesSearch(search);
 const homeSearch: SearchParser<RawSearch> = (_params, search) => parseHomeSearch(search);
 const usageSearch: SearchParser<UsageSearch> = (_params, search) => parseUsageSearch(search);
 const querySearch: SearchParser<RawSearch> = (_params, search) => parseQuerySearch(search);
@@ -320,6 +340,15 @@ export function createSpaRouter(controller: SessionController) {
         {() => tenantHomeEntry.render({})}
       </ValidatedSearch>
     ),
+  });
+
+  const guidesEntry = createGuardedLoader(() => import('./features/guides/GuidesPage'), getRouter);
+  const tenantGuidesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/getting-started',
+    validateSearch: parseGuideSearch,
+    beforeLoad: guidesEntry.guard,
+    component: () => guidesEntry.render({}),
   });
 
   const verifyEntry = createGuardedLoader(() => import('./features/verify/VerifyPage'), getRouter);
@@ -473,6 +502,46 @@ export function createSpaRouter(controller: SessionController) {
     component: () => accountEntry.render({ controller }),
   });
 
+  const peopleEntry = createGuardedLoader(() => import('./routes/tenant/PeoplePage'), getRouter);
+  const tenantPeopleRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/people',
+    validateSearch: (search: Record<string, unknown>) => ({
+      tab: search.tab === 'invitations' ? ('invitations' as const) : undefined,
+      q: optionalText(search.q),
+      role: optionalText(search.role),
+      after: optionalText(search.after),
+      person: optionalText(search.person),
+    }),
+    beforeLoad: peopleEntry.guard,
+    component: () => peopleEntry.render({}),
+  });
+
+  const rolesEntry = createGuardedLoader(() => import('./routes/tenant/RolesPage'), getRouter);
+  const tenantRolesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/roles',
+    validateSearch: (search: Record<string, unknown>) => ({
+      q: optionalText(search.q),
+      after: optionalText(search.after),
+      open: optionalText(search.open),
+    }),
+    beforeLoad: rolesEntry.guard,
+    component: () => rolesEntry.render({}),
+  });
+
+  const serviceAccountsEntry = createGuardedLoader(() => import('./routes/tenant/ServiceAccountsPage'), getRouter);
+  const tenantServiceAccountsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/service-accounts',
+    validateSearch: (search: Record<string, unknown>) => ({
+      after: optionalText(search.after),
+      account: optionalText(search.account),
+    }),
+    beforeLoad: serviceAccountsEntry.guard,
+    component: () => serviceAccountsEntry.render({}),
+  });
+
   const gatewayEntry = createGuardedLoader(() => import('./features/gateway/GatewayPage'), getRouter);
   const tenantGatewayRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -535,6 +604,18 @@ export function createSpaRouter(controller: SessionController) {
     component: () => secretsEntry.render({}),
   });
 
+  const notificationsEntry = createGuardedLoader(() => import('./routes/tenant/NotificationsPage'), getRouter);
+  const tenantNotificationsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/integrations/notifications',
+    validateSearch: (search: Record<string, unknown>) => ({
+      after: optionalText(search.after),
+      destination: optionalText(search.destination),
+    }),
+    beforeLoad: notificationsEntry.guard,
+    component: () => notificationsEntry.render({}),
+  });
+
   const expirationEntry = createGuardedLoader(() => import('./routes/tenant/ExpirationPage'), getRouter);
   const tenantExpirationRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -547,15 +628,66 @@ export function createSpaRouter(controller: SessionController) {
     component: () => expirationEntry.render({}),
   });
 
-  // Honest destination routes for the remaining rail links (no fabricated data).
-  const placeholderEntry = createGuardedLoader(() => import('./routes/tenant/PlaceholderPage'), getRouter);
-  const placeholder = (path: string, title: string) =>
-    createRoute({
-      getParentRoute: () => tenantLayoutRoute,
-      path,
-      beforeLoad: placeholderEntry.guard,
-      component: () => placeholderEntry.render({ title }),
-    });
+  const pullsEntry = createGuardedLoader(() => import('./features/reviews/PullsPage'), getRouter);
+  const tenantPullsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/pulls',
+    validateSearch: canonicalSearch(parsePullsSearch),
+    beforeLoad: ({ location }) => {
+      resolveDefaultRange(parsePullsSearch, PULLS_DEFAULT_RANGE_MS, location);
+      return pullsEntry.guard();
+    },
+    component: () => (
+      <ValidatedSearch title="Pull requests" parse={pullsSearch}>
+        {(search) => pullsEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const pullEntry = createGuardedLoader(() => import('./features/reviews/PullPage'), getRouter);
+  const tenantPullRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/pulls/$host/$repositoryId/$number',
+    validateSearch: canonicalSearch(parsePullSearch),
+    beforeLoad: pullEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Pull request" parse={pullSearch}>
+        {(place) => pullEntry.render(place)}
+      </ValidatedSearch>
+    ),
+  });
+
+  const repositoriesEntry = createGuardedLoader(() => import('./features/repositories/RepositoriesPage'), getRouter);
+  const tenantRepositoriesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/repositories',
+    validateSearch: canonicalSearch(parseRepositoriesSearch),
+    beforeLoad: repositoriesEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Repositories" parse={repositoriesSearch}>
+        {(search) => repositoriesEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const declareEntry = createGuardedLoader(() => import('./features/repositories/DeclarePage'), getRouter);
+  const tenantDeclareRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/repositories/declare/$repositoryId',
+    beforeLoad: declareEntry.guard,
+    component: () => {
+      const { repositoryId } = tenantDeclareRoute.useParams();
+      return declareEntry.render({ repositoryId });
+    },
+  });
+
+  const integrationsEntry = createGuardedLoader(() => import('./routes/tenant/IntegrationsPage'), getRouter);
+  const tenantIntegrationsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/integrations',
+    beforeLoad: integrationsEntry.guard,
+    component: () => integrationsEntry.render({}),
+  });
 
   // The platform console: its own sign-in, session and shell, never a workspace's.
   const platformLoginEntry = createGuardedLoader(() => import('./features/platform/LoginPage'), getRouter);
@@ -600,6 +732,7 @@ export function createSpaRouter(controller: SessionController) {
       ...platformPage('/tenants', () => import('./features/platform/WorkspacesPage')),
       validateSearch: parseDirectorySearch,
     }),
+    createRoute(platformPage('/tenants/$tenantId/resources', () => import('./features/platform/ResourcesPage'))),
     createRoute({
       ...platformPage('/admins', () => import('./features/platform/AdminsPage')),
       validateSearch: parseDirectorySearch,
@@ -633,12 +766,18 @@ export function createSpaRouter(controller: SessionController) {
     tenantContactVerifyRoute,
     tenantLayoutRoute.addChildren([
       tenantHomeRoute,
+      tenantGuidesRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
+      tenantPeopleRoute,
+      tenantRolesRoute,
+      tenantServiceAccountsRoute,
       tenantGatewayRoute,
       tenantSignInRoute,
       tenantSecretsRoute,
+      tenantNotificationsRoute,
       tenantExpirationRoute,
+      tenantIntegrationsRoute,
       tenantUsageRoute,
       tenantVerifyRoute,
       tenantExecutionRoute,
@@ -650,7 +789,10 @@ export function createSpaRouter(controller: SessionController) {
       tenantShortLinkRoute,
       tenantCardsRoute,
       tenantCardRoute,
-      placeholder('/pulls', 'Review'),
+      tenantPullsRoute,
+      tenantPullRoute,
+      tenantRepositoriesRoute,
+      tenantDeclareRoute,
     ]),
   ]);
 

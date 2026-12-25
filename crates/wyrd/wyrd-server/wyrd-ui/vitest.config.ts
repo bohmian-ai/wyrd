@@ -8,6 +8,8 @@ export default defineConfig({
       '@spa': fileURLToPath(new URL('./spa', import.meta.url)),
     },
   },
+  // Getting started bundles the runnable examples from the repository root.
+  server: { fs: { allow: ['.', '../../../../examples'].map((path) => fileURLToPath(new URL(path, import.meta.url))) } },
   plugins: [ciCases()],
   test: {
     environment: 'node',

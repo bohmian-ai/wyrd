@@ -13626,8 +13626,8 @@ export interface TenantResourcePolicyV1Input {
 /**
  * One source of a tenant's resource rules at the effective revision.
  *
- * The platform operator reads and writes its own protected rules through
- * this shape; the tenant's view is [`TenantPolicyRevision`].
+ * Answers a write of either source. The operator reads its rules as
+ * [`OperatorResourcesView`]; the tenant's view is [`TenantPolicyRevision`].
  */
 export interface TenantResourcesRevision {
   /**

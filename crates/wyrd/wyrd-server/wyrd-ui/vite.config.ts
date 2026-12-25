@@ -34,6 +34,8 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     strictPort: true,
+    // Getting started bundles the runnable examples from the repository root.
+    fs: { allow: [root, path.resolve(root, '../../../../examples')] },
     proxy: {
       '/auth': backendProxy(),
       '/v1': backendProxy(),

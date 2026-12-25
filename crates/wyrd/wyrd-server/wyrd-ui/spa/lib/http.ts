@@ -8,6 +8,8 @@
  * replies are surfaced distinctly without fabricating server problems.
  */
 import type {
+  AccessCounts,
+  AccessSummary,
   AgentSpec,
   AnalyticsAsset,
   AnalyticsAssetList,
@@ -43,15 +45,26 @@ import type {
   ContactVerifyRequest,
   Coverage,
   CreateAnalyticsAssetRequest,
+  CreateDestinationRequest,
+  CreateRoleBindingRequest,
+  CreateServicePrincipalRequest,
+  CreateServicePrincipalResponse,
   CreateShortLinkRequest,
   CreateShortLinkResponse,
   CreateUserCredentialRequest,
+  CreateUserInvitationRequest,
   CredentialListQuery,
   CredentialListResponse,
   CurrentUserProfile,
   DashboardExecution,
   DataSpec,
   DecideApprovalRequest,
+  DestinationId,
+  DestinationPage,
+  DestinationQuery,
+  DestinationTestRequest,
+  DestinationTestResult,
+  DestinationView,
   DiscoveryPage,
   DiscoveryQuery,
   DiscoveryRequest,
@@ -72,11 +85,13 @@ import type {
   ExecutionReviewAssociationResponse,
   ExperimentSpec,
   Finding,
+  FindingFeedback,
   FindingFeedbackPage,
   FindingFeedbackQuery,
   GatewayControlsView,
   GatewayDeploymentsView,
   GatewayFallbackPolicy,
+  GatewayCapturePolicyWrite,
   GatewayGovernancePatch,
   GatewayOverviewView,
   GatewayPriceRetirement,
@@ -88,6 +103,8 @@ import type {
   GatewayUsageSummaryResponse,
   GatewayViewQuery,
   GetCardResponse,
+  GithubConnectionView,
+  GithubConnectResponse,
   HardwareSamplePage,
   HomeServicesRequest,
   HomeServicesResponse,
@@ -95,10 +112,14 @@ import type {
   HumanConnectionView,
   InvocationPage,
   IssuedCredential,
+  IssuedUserInvitation,
+  IssuedUserInvitations,
   JsonValue,
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
   LoginInitResponse,
   LoginMethodsQuery,
   LoginMethodsResponse,
@@ -147,6 +168,7 @@ import type {
   OperatorConnectionPage,
   OperatorConnectionQuery,
   OperatorConnectionView,
+  OperatorResourcesView,
   PasswordChangeRequest,
   PasswordLoginRequest,
   PasswordResetCodeRequest,
@@ -154,6 +176,7 @@ import type {
   PasswordSignupRequest,
   MetricsQueryRequest,
   MetricsQueryResponse,
+  PermissionCatalog,
   PlatformBrowserSessionView,
   PlatformCallbackRequest,
   PlatformOverview,
@@ -164,6 +187,8 @@ import type {
   PlatformSignInMethods,
   PrincipalChoicePage,
   PrincipalChoiceQuery,
+  PrincipalPage,
+  PrincipalQuery,
   PromptSpec,
   ProofStatusResponse,
   ProviderCredentialInventory,
@@ -172,7 +197,11 @@ import type {
   Publication,
   PublicationPage,
   PublicationSelector,
+  PullRequestReviewMembersRequest,
+  PullRequestReviewMembersResponse,
+  PutRoleRequest,
   PutTableExpirationRequest,
+  PutTenantResourcesRequest,
   RegisterPlatformAdminRequest,
   RegisterPlatformAdminResponse,
   RelatedCardsRequest,
@@ -184,8 +213,10 @@ import type {
   ReservedTenant,
   ReserveTenantRequest,
   ResolvedShortLink,
+  RevokePrincipalRequest,
   RoleList,
   RoleQuery,
+  RoleView,
   RumExplorer,
   RumExplorerQuery,
   RunFilePage,
@@ -198,6 +229,9 @@ import type {
   RunTablePreview,
   RunTablePreviewRequest,
   RunTablesRequest,
+  SaveFindingFeedbackRequest,
+  SearchPullRequestReviewsRequest,
+  SearchPullRequestReviewsResponse,
   SelectAnalyticsHomeRequest,
   ServiceSpec,
   SetPlatformPasswordRequest,
@@ -209,6 +243,9 @@ import type {
   SignupCompleteRequest,
   SignupCompleteResponse,
   SignupProofResponse,
+  StartSubscriptionRequest,
+  StartSubscriptionResponse,
+  SubscriptionStatus,
   SignupVerifyRequest,
   SocialProvider,
   SocialProvidersResponse,
@@ -235,9 +272,13 @@ import type {
   TrustedIssuerQuery,
   TrustedIssuerView,
   UpdateAnalyticsAssetRequest,
+  UpdateDestinationRequest,
   UpdateOperatorConnectionRequest,
+  StoredObjectPage,
+  StoredObjectQuery,
   UsageQuery,
   UsageReport,
+  UserInvitationList,
   VerificationDetails,
   VerificationExecutionState,
   VerifierSpec,
@@ -292,6 +333,12 @@ function parseExactIntegers(text: string): unknown {
   return JSON.parse(text, exact as (key: string, value: unknown) => unknown);
 }
 
+/** `JSON.stringify` writing each exact `bigint` as the integer literal it was read from. */
+function stringifyExact(body: unknown): string {
+  const { rawJSON } = JSON as unknown as { rawJSON: (text: string) => unknown };
+  return JSON.stringify(body, (_key, value: unknown) => (typeof value === 'bigint' ? rawJSON(String(value)) : value));
+}
+
 /**
  * Execute one same-origin fetch, surfacing abort, network failure, server
  * problems, unexpected 2xx status codes, and malformed JSON bodies distinctly.
@@ -302,18 +349,19 @@ async function sendSameOrigin(
   method: RequestMethod,
   path: string,
   expectedStatus: number,
-  options: { body?: unknown; signal?: AbortSignal; expectEmpty?: boolean; exactIntegers?: boolean } = {},
+  options: { body?: unknown; signal?: AbortSignal; expectEmpty?: boolean; exactIntegers?: boolean; createOnly?: boolean } = {},
 ): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(path, {
       method,
       credentials: 'same-origin',
-      headers:
-        options.body === undefined
-          ? { accept: 'application/json' }
-          : { accept: 'application/json', 'content-type': 'application/json' },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      headers: {
+        accept: 'application/json',
+        ...(options.body !== undefined && { 'content-type': 'application/json' }),
+        ...(options.createOnly && { 'if-none-match': '*' }),
+      },
+      body: options.body === undefined ? undefined : stringifyExact(options.body),
       signal: options.signal,
     });
   } catch (cause) {
@@ -1000,6 +1048,99 @@ export async function getExecutionFeedback(
   return raw as unknown as FindingFeedbackPage;
 }
 
+/** `PUT /v1/tenants/{tenantKey}/verification/executions/{executionId}/feedback` (200): the caller's own assessment. */
+export async function putExecutionFeedback(
+  tenantKey: string,
+  executionId: string,
+  body: SaveFindingFeedbackRequest,
+): Promise<FindingFeedback> {
+  const raw = expectObject(
+    await sendSameOrigin(
+      'PUT',
+      tenantApi(tenantKey, `/verification/executions/${encodeURIComponent(executionId)}/feedback`),
+      200,
+      { body },
+    ),
+    200,
+  );
+  if (typeof raw.revision !== 'number') malformed(200);
+  return raw as unknown as FindingFeedback;
+}
+
+/** `POST /v1/tenants/{tenantKey}/verification/reviews/search` (200): one page of pull request reviews, newest first. */
+export async function postReviewSearch(
+  tenantKey: string,
+  body: SearchPullRequestReviewsRequest,
+  signal?: AbortSignal,
+): Promise<SearchPullRequestReviewsResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/verification/reviews/search'), 200, { body, signal }),
+    200,
+  );
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchPullRequestReviewsResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/verification/reviews/members` (200): one page of one exact review's Verifiers. */
+export async function postReviewMembers(
+  tenantKey: string,
+  body: PullRequestReviewMembersRequest,
+  signal?: AbortSignal,
+): Promise<PullRequestReviewMembersResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/verification/reviews/members'), 200, { body, signal }),
+    200,
+  );
+  if (!isRecord(raw.review) || !Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as PullRequestReviewMembersResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/integrations/github` (200). */
+export async function getGithubConnection(tenantKey: string, signal?: AbortSignal): Promise<GithubConnectionView> {
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, '/integrations/github'), 200, { signal }),
+    200,
+  );
+  if (typeof raw.state !== 'string' || !isRecord(raw.app) || !Array.isArray(raw.repositories)) malformed(200);
+  return raw as unknown as GithubConnectionView;
+}
+
+/** `POST /v1/tenants/{tenantKey}/integrations/github/connect` (201): where GitHub continues the installation. */
+export async function postGithubConnect(tenantKey: string): Promise<GithubConnectResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/integrations/github/connect'), 201, { body: {} }), 201);
+  if (typeof raw.authorization_url !== 'string' || !URL.canParse(raw.authorization_url)) malformed(201);
+  return raw as unknown as GithubConnectResponse;
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/integrations/github` (200): releases the installation and answers with the connection left. */
+export async function deleteGithubConnection(tenantKey: string): Promise<GithubConnectionView> {
+  const raw = expectObject(await sendSameOrigin('DELETE', tenantApi(tenantKey, '/integrations/github'), 200), 200);
+  if (typeof raw.state !== 'string') malformed(200);
+  return raw as unknown as GithubConnectionView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/cards/repositories` (200): declared and reachable repositories with their readiness. */
+export async function listRepositories(
+  tenantKey: string,
+  query: ListRepositoriesRequest,
+  signal?: AbortSignal,
+): Promise<ListRepositoriesResponse> {
+  const qs = encodeQuery([
+    ['query', query.query],
+    ['show', query.show],
+    ['repository_id', query.repository_id],
+    ['reachable', query.reachable],
+    ['limit', query.limit],
+    ['cursor', query.cursor],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/cards/repositories${qs}`), 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw.items) || typeof raw.total !== 'number') malformed(200);
+  return raw as unknown as ListRepositoriesResponse;
+}
+
 /** `GET /v1/tenants/{tenantKey}/verification/executions/{executionId}/publications/{stepId}/{name}/text` (200). */
 export async function getExecutionPublicationText(
   tenantKey: string,
@@ -1404,6 +1545,36 @@ export async function getUsage(tenantKey: string, query: UsageQuery, signal?: Ab
   ]);
   const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/usage${qs}`), 200, { signal, exactIntegers: true }), 200);
   return raw as unknown as UsageReport;
+}
+
+/** `GET /v1/tenants/{tenantKey}/storage/objects` (200). */
+export async function listStoredObjects(tenantKey: string, query: StoredObjectQuery, signal?: AbortSignal): Promise<StoredObjectPage> {
+  const qs = encodeQuery([
+    ['limit', query.limit],
+    ['cursor', query.cursor],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/storage/objects${qs}`), 200, { signal, exactIntegers: true }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as StoredObjectPage;
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/storage/files/{uploadId}` (204). */
+export async function deleteStoredFile(tenantKey: string, uploadId: string): Promise<void> {
+  await sendSameOrigin('DELETE', tenantApi(tenantKey, `/storage/files/${encodeURIComponent(uploadId)}`), 204, { expectEmpty: true });
+}
+
+/** `GET /v1/tenants/{tenantKey}/tenant/subscription` (200): only where the session says the deployment sells plans. */
+export async function getSubscription(tenantKey: string, signal?: AbortSignal): Promise<SubscriptionStatus> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/tenant/subscription'), 200, { signal }), 200);
+  if (!Array.isArray(raw.plans)) malformed(200);
+  return raw as unknown as SubscriptionStatus;
+}
+
+/** `POST /v1/tenants/{tenantKey}/tenant/subscription` (201): the same request again continues the same change. */
+export async function postSubscription(tenantKey: string, body: StartSubscriptionRequest): Promise<StartSubscriptionResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/tenant/subscription'), 201, { body }), 201);
+  if (typeof raw.checkout_url !== 'string') malformed(201);
+  return raw as unknown as StartSubscriptionResponse;
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */
@@ -2029,6 +2200,11 @@ export async function putGatewayFallback(tenantKey: string, body: GatewayFallbac
   await sendSameOrigin('PUT', tenantApi(tenantKey, '/admin/gateway/fallback-policy'), 200, { body });
 }
 
+/** `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy` (200). */
+export async function putGatewayCapture(tenantKey: string, body: GatewayCapturePolicyWrite): Promise<void> {
+  await sendSameOrigin('PUT', tenantApi(tenantKey, '/admin/gateway/capture-policy'), 200, { body });
+}
+
 /** `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices` (201). */
 export async function postGatewayModelPrice(tenantKey: string, body: GatewayPriceVersionWrite): Promise<void> {
   await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/model-prices'), 201, { body });
@@ -2058,21 +2234,6 @@ export async function getPrincipalChoices(
   );
   if (!Array.isArray(raw.choices)) malformed(200);
   return raw as unknown as PrincipalChoicePage;
-}
-
-/** `GET /v1/tenants/{tenantKey}/access/roles` (200). */
-export async function listRoles(tenantKey: string, query: RoleQuery, signal?: AbortSignal): Promise<RoleList> {
-  const qs = encodeQuery([
-    ['q', query.q],
-    ['name', query.name],
-    ['after', query.after],
-  ]);
-  const raw = expectObject(
-    await sendSameOrigin('GET', tenantApi(tenantKey, `/access/roles${qs}`), 200, { signal }),
-    200,
-  );
-  if (!Array.isArray(raw.roles)) malformed(200);
-  return raw as unknown as RoleList;
 }
 
 /* ── Platform console ───────────────────────────────────────────────────── */
@@ -2238,6 +2399,20 @@ export async function getPlatformTenants(query: TenantListQuery, signal?: AbortS
 /** `PUT /platform/tenants/{id}/status` (200). */
 export async function putTenantStatus(tenantId: string, body: SetTenantStatusRequest): Promise<void> {
   await sendSameOrigin('PUT', `/platform/tenants/${encodeURIComponent(tenantId)}/status`, 200, { body, expectEmpty: true });
+}
+
+const tenantPolicyPath = (tenantId: string) => `/platform/tenants/${encodeURIComponent(tenantId)}/policy`;
+
+/** `GET /platform/tenants/{id}/policy` (200). */
+export async function getTenantResources(tenantId: string, signal?: AbortSignal): Promise<OperatorResourcesView> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantPolicyPath(tenantId), 200, { signal, exactIntegers: true }), 200);
+  if (typeof raw.revision !== 'string' || !isRecord(raw.resources) || !Array.isArray(raw.budgets) || !isRecord(raw.usage)) malformed(200);
+  return raw as unknown as OperatorResourcesView;
+}
+
+/** `PUT /platform/tenants/{id}/policy` (200): refused when the policy moved past `expected_revision`. */
+export async function putTenantResources(tenantId: string, body: PutTenantResourcesRequest): Promise<void> {
+  await sendSameOrigin('PUT', tenantPolicyPath(tenantId), 200, { body });
 }
 
 /** `POST /platform/tenants/reservations` (201). */
@@ -2468,6 +2643,54 @@ export async function patchOperatorConnection(
   return decodeOperatorConnection(await sendSameOrigin('PATCH', path, 200, { body }), 200);
 }
 
+function destinationPath(tenantKey: string, id: DestinationId): string {
+  return tenantApi(tenantKey, `/destinations/${encodeURIComponent(id)}`);
+}
+
+function decodeDestination(value: unknown, status: number): DestinationView {
+  const raw = expectObject(value, status);
+  if (typeof raw.destination_id !== 'string' || !isRecord(raw.channel)) malformed(status);
+  return raw as unknown as DestinationView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/destinations` (200): one page in name order. */
+export async function listDestinations(tenantKey: string, query: DestinationQuery, signal?: AbortSignal): Promise<DestinationPage> {
+  const qs = encodeQuery([
+    ['limit', query.limit],
+    ['after', query.after],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/destinations${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.destinations)) malformed(200);
+  return raw as unknown as DestinationPage;
+}
+
+/** `GET /v1/tenants/{tenantKey}/destinations/{destinationId}` (200). */
+export async function getDestination(tenantKey: string, id: DestinationId, signal?: AbortSignal): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('GET', destinationPath(tenantKey, id), 200, { signal }), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/destinations` (201). */
+export async function postDestination(tenantKey: string, body: CreateDestinationRequest): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('POST', tenantApi(tenantKey, '/destinations'), 201, { body }), 201);
+}
+
+/** `PATCH /v1/tenants/{tenantKey}/destinations/{destinationId}` (200): omitted fields are preserved. */
+export async function patchDestination(tenantKey: string, id: DestinationId, body: UpdateDestinationRequest): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('PATCH', destinationPath(tenantKey, id), 200, { body }), 200);
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/destinations/{destinationId}` (204). */
+export async function deleteDestination(tenantKey: string, id: DestinationId): Promise<void> {
+  await sendSameOrigin('DELETE', destinationPath(tenantKey, id), 204, { expectEmpty: true });
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-tests` (200): sends one real, marked message and saves nothing. */
+export async function postDestinationTest(tenantKey: string, body: DestinationTestRequest): Promise<DestinationTestResult> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-tests'), 200, { body }), 200);
+  if (typeof raw.outcome !== 'string') malformed(200);
+  return raw as unknown as DestinationTestResult;
+}
+
 /** `POST /v1/tenants/{tenantKey}/operator-connections/{connectionId}/renew-encryption` (200). */
 export async function postRenewOperatorConnection(tenantKey: string, id: OperatorConnectionId): Promise<OperatorConnectionView> {
   const path = tenantApi(tenantKey, `/operator-connections/${encodeURIComponent(id)}/renew-encryption`);
@@ -2566,4 +2789,123 @@ export async function putDefaultRetention(tenantKey: string, body: TenantDefault
     await sendSameOrigin('PUT', tenantApi(tenantKey, '/bifrost/expiration/default'), 200, { body }),
     200,
   ) as unknown as TenantDefaultRetention;
+}
+
+/* ── Access ────────────────────────────────────────────────────────────── */
+
+/** `GET /v1/access/permissions?tenant=` (200): the shared permission vocabulary, which grants nothing. */
+export async function getPermissionCatalog(tenantKey: string, signal?: AbortSignal): Promise<PermissionCatalog> {
+  const raw = expectObject(await sendSameOrigin('GET', `/v1/access/permissions${encodeQuery([['tenant', tenantKey]])}`, 200, { signal }), 200);
+  if (!Array.isArray(raw.permissions)) malformed(200);
+  return raw as unknown as PermissionCatalog;
+}
+
+/** `GET /v1/tenants/{tenantKey}/access/counts` (200). */
+export async function getAccessCounts(tenantKey: string, signal?: AbortSignal): Promise<AccessCounts> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/access/counts'), 200, { signal }), 200);
+  if (typeof raw.roles !== 'number' || !isRecord(raw.people) || !isRecord(raw.services)) malformed(200);
+  return raw as unknown as AccessCounts;
+}
+
+/** `GET /v1/tenants/{tenantKey}/principals` (200): one page of accounts, with counts over the whole filter. */
+export async function listPrincipals(tenantKey: string, query: PrincipalQuery, signal?: AbortSignal): Promise<PrincipalPage> {
+  const qs = encodeQuery([
+    ['kind', query.kind],
+    ['limit', query.limit],
+    ['name', query.name],
+    ['email', query.email],
+    ['role', query.role],
+    ['after', query.after],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/principals${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.principals) || !isRecord(raw.counts)) malformed(200);
+  return raw as unknown as PrincipalPage;
+}
+
+/** `GET /v1/tenants/{tenantKey}/principals/{principalId}/access` (200): one page of grants and what they add up to. */
+export async function getPrincipalAccess(tenantKey: string, principalId: string, after: string | null, signal?: AbortSignal): Promise<AccessSummary> {
+  const path = `/principals/${encodeURIComponent(principalId)}/access${encodeQuery([['after', after]])}`;
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, path), 200, { signal }), 200);
+  if (!Array.isArray(raw.grants) || typeof raw.status !== 'string') malformed(200);
+  return raw as unknown as AccessSummary;
+}
+
+/** `POST /v1/tenants/{tenantKey}/principals` (200): the account, its optional grant and its first key, all or nothing. */
+export async function postServiceAccount(tenantKey: string, body: CreateServicePrincipalRequest): Promise<CreateServicePrincipalResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/principals'), 200, { body }), 200);
+  if (typeof raw.principal_id !== 'string' || typeof raw.credential !== 'string') malformed(200);
+  return raw as unknown as CreateServicePrincipalResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/principals/{principalId}/credentials` (200): another key for a Service account, which takes no body. */
+export async function postServiceCredential(tenantKey: string, principalId: string): Promise<IssuedCredential> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, principalCredentialsBasePath(principalId)), 200), 200);
+  if (typeof raw.id !== 'string' || typeof raw.credential !== 'string') malformed(200);
+  return raw as unknown as IssuedCredential;
+}
+
+/** `POST /v1/tenants/{tenantKey}/principals/{principalId}/revoke` (200, empty): suspends the account. */
+export async function postSuspendPrincipal(tenantKey: string, principalId: string, body: RevokePrincipalRequest): Promise<void> {
+  await sendSameOrigin('POST', tenantApi(tenantKey, `/principals/${encodeURIComponent(principalId)}/revoke`), 200, { body, expectEmpty: true });
+}
+
+/** `POST /v1/tenants/{tenantKey}/access/bindings` (200). */
+export async function postRoleBinding(tenantKey: string, body: CreateRoleBindingRequest): Promise<void> {
+  await sendSameOrigin('POST', tenantApi(tenantKey, '/access/bindings'), 200, { body, expectEmpty: true });
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/access/bindings/{bindingId}` (200). */
+export async function deleteRoleBinding(tenantKey: string, bindingId: string): Promise<void> {
+  await sendSameOrigin('DELETE', tenantApi(tenantKey, `/access/bindings/${encodeURIComponent(bindingId)}`), 200, { expectEmpty: true });
+}
+
+/** `GET /v1/tenants/{tenantKey}/access/roles` (200): 50 roles by name, or the one named exactly. */
+export async function listRoles(tenantKey: string, query: RoleQuery, signal?: AbortSignal): Promise<RoleList> {
+  const qs = encodeQuery([
+    ['q', query.q],
+    ['name', query.name],
+    ['after', query.after],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/access/roles${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.roles)) malformed(200);
+  return raw as unknown as RoleList;
+}
+
+/** `PUT /v1/tenants/{tenantKey}/access/roles/{role}` (200): replaces a custom role whole, or with `createOnly` creates it and answers 409 when the name is taken. */
+export async function putRole(tenantKey: string, role: string, body: PutRoleRequest, createOnly: boolean): Promise<RoleView> {
+  const raw = expectObject(await sendSameOrigin('PUT', tenantApi(tenantKey, `/access/roles/${encodeURIComponent(role)}`), 200, { body, createOnly }), 200);
+  if (typeof raw.name !== 'string') malformed(200);
+  return raw as unknown as RoleView;
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/access/roles/{role}` (200): refused while anyone holds it. */
+export async function deleteRole(tenantKey: string, role: string): Promise<void> {
+  await sendSameOrigin('DELETE', tenantApi(tenantKey, `/access/roles/${encodeURIComponent(role)}`), 200, { expectEmpty: true });
+}
+
+/** `GET /v1/tenants/{tenantKey}/principals/users/invitations` (200): pending invitations, never their links. */
+export async function listInvitations(tenantKey: string, signal?: AbortSignal): Promise<UserInvitationList> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/principals/users/invitations'), 200, { signal }), 200);
+  if (!Array.isArray(raw.invitations)) malformed(200);
+  return raw as unknown as UserInvitationList;
+}
+
+/** `POST /v1/tenants/{tenantKey}/principals/users/invitations` (201): each link is returned once. */
+export async function postInvitations(tenantKey: string, body: CreateUserInvitationRequest): Promise<IssuedUserInvitations> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/principals/users/invitations'), 201, { body }), 201);
+  if (!Array.isArray(raw.invitations)) malformed(201);
+  return raw as unknown as IssuedUserInvitations;
+}
+
+/** `POST /v1/tenants/{tenantKey}/principals/users/invitations/{id}/resend` (200): replaces the link, returned once. */
+export async function postResendInvitation(tenantKey: string, id: string): Promise<IssuedUserInvitation> {
+  const path = tenantApi(tenantKey, `/principals/users/invitations/${encodeURIComponent(id)}/resend`);
+  const raw = expectObject(await sendSameOrigin('POST', path, 200), 200);
+  if (typeof raw.invitation_link !== 'string' || !isRecord(raw.invitation)) malformed(200);
+  return raw as unknown as IssuedUserInvitation;
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/principals/users/invitations/{id}` (204). */
+export async function deleteInvitation(tenantKey: string, id: string): Promise<void> {
+  await sendSameOrigin('DELETE', tenantApi(tenantKey, `/principals/users/invitations/${encodeURIComponent(id)}`), 204, { expectEmpty: true });
 }

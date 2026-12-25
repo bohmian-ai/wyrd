@@ -2773,7 +2773,9 @@ executors, typed binds, cancellation and limits. Hardware scopes to exact Run/
 Experiment, optional name and observation bounds; page by observed_at,
 run_sequence, record_ordinal and preserve loaded ranges/gaps. get_run exposes
 enabled state/limitations, not unbounded samples. Native tables are not Artifact
-reader files. No hardware-only route or browser-owned data store is added.
+reader files. The console's typed `runs/{runId}/hardware` route reads through
+the authenticated Bifrost query engine so built-in SQL stays out of TypeScript;
+no separate tracking stream or browser-owned data store is added.
 
 Changed built-ins follow creation-only rebuild policy: no schema migration,
 backfill, alias or automatic destructive reset. Approved PostgreSQL schema

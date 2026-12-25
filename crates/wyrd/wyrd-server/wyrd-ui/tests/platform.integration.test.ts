@@ -15,6 +15,7 @@ import { browserContext, mailCount, newestMail } from './support/browser';
 import { startFakeGoogle, type GoogleAccount } from './support/fake-google';
 import { readSamples } from './support/charts';
 import { holdRequest, holdResponse, requestTo } from './support/holds';
+import { SpaRequestRecorder, computeWaves } from './support/recorder';
 
 type Fixture = {
   origin: string;
@@ -694,6 +695,189 @@ test('platform directories page, filter and administer from one bounded read', a
     const self = page.getByRole('complementary', { name: `${JORDAN.name} details` });
     await self.getByRole('button', { name: 'Sign out' }).waitFor();
     expect(await self.getByRole('button', { name: 'Suspend' }).count()).toBe(0);
+  } finally {
+    await context.close();
+  }
+}, journeyTimeout);
+
+const GIB = 1024 ** 3;
+
+test("a platform operator raises a workspace's limit without resetting its use", async () => {
+  const slug = `quota-${run}`;
+  const name = `Northstar ${run}`;
+  const made = (await headless('POST', '/platform/tenants', { slug, display_name: name })) as {
+    tenant: { id: string };
+    admin: { credential: string };
+  };
+  const policy = `/platform/tenants/${made.tenant.id}/policy`;
+  type Policy = {
+    revision: string;
+    resources: Record<string, unknown>;
+    budgets: { origin: string; resource: string; limiting: boolean; limit_bytes: number }[];
+    usage: { ingress_month: { bytes: number } };
+  };
+  const stored = async () => (await headless('GET', policy)) as Policy;
+  const storedText = async () =>
+    (await fetch(fixture.origin + policy, { headers: { 'x-wyrd-access-token': `Bearer ${fixture.operator}` } })).text();
+  // A limit this page never edits, past what a double holds exactly, so another operator restates it.
+  const EXACT = '9007199254740993';
+  const { rawJSON } = JSON as unknown as { rawJSON: (text: string) => unknown };
+  const exactStorage = { bytes: rawJSON(EXACT), on_exhaustion: 'reject' };
+  const operatorPut = async (change: Record<string, unknown>) => {
+    const { revision, resources } = await stored();
+    await headless('PUT', policy, { expected_revision: revision, resources: { ...resources, object_storage: exactStorage, ...change } });
+  };
+  /** Replace the workspace's own rules, as its administrator. */
+  const workspacePut = async (resources: Record<string, unknown>) => {
+    const exchanged = await fetch(`${fixture.origin}/auth/token`, {
+      method: 'POST',
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        subject_token: made.admin.credential,
+        subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
+      }),
+    });
+    expect(exchanged.status, await exchanged.clone().text()).toBe(200);
+    const { access_token } = (await exchanged.json()) as { access_token: string };
+    const written = await fetch(`${fixture.origin}/v1/tenants/${slug}/tenant/policy/resources`, {
+      method: 'PUT',
+      headers: { 'x-wyrd-access-token': `Bearer ${access_token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ expected_revision: (await stored()).revision, resources }),
+    });
+    expect(written.status, await written.text()).toBe(200);
+  };
+  const monthly = (gib: number) => ({ period: 'calendar_month_utc', bytes: gib * GIB, on_exhaustion: 'reject' });
+  expect((await fetch(`${fixture.clock}/quota/${made.tenant.id}`, { method: 'POST' })).status).toBe(204);
+  await operatorPut({ member_limit: 50, default_retention: { amount: 30, unit: 'days' } });
+
+  const { context, page } = await visitor();
+  const recorder = new SpaRequestRecorder(page, fixture.origin);
+  const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
+  if (shots) mkdirSync(shots, { recursive: true });
+  const ingress = page.getByRole('button', { name: 'Edit monthly ingress limit' });
+  const editor = page.getByRole('region', { name: 'Monthly ingress limit' });
+  const limit = editor.getByLabel('New platform limit (GiB)');
+  const applyButton = editor.getByRole('button', { name: 'Apply override' });
+  /**
+   * Once the page has settled, everything it sent since the last call, whatever
+   * its path or outcome, was `expected`, one after another in `waves`, beside
+   * modules and assets, and nothing left this origin.
+   */
+  const sentOnly = async (step: string, expected: readonly string[], waves = expected.length) => {
+    await recorder.waitForSettled();
+    const sent = recorder.all().filter(({ category }) => category !== 'module' && category !== 'asset');
+    expect(sent.map(({ method, path, status }) => `${method} ${path} ${status}`), step).toEqual(expected);
+    expect(computeWaves(sent).length, `${step}: waves`).toBe(waves);
+    const { firstUsefulRenderMs, settledMs } = recorder.summary();
+    console.info(`resources ${step}: ${sent.length} requests, first render ${firstUsefulRenderMs ?? '-'} ms, settled ${settledMs} ms`);
+    recorder.reset();
+  };
+  const read = `GET ${policy} 200`;
+  /** The view fits every width in both themes with its editor reachable. */
+  const capture = async (study: string) => {
+    for (const theme of ['dark', 'light'] as const) {
+      await page.evaluate((dark) => document.documentElement.classList.toggle('dark', dark), theme === 'dark');
+      for (const [width, height] of [
+        [1440, 900],
+        [1280, 800],
+        [390, 844],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth), `${study} ${theme} ${width}`).toBeLessThanOrEqual(width);
+        if (shots) await page.screenshot({ path: join(shots, `${study}-${theme}-${width}.png`), animations: 'disabled' });
+        await ingress.scrollIntoViewIfNeeded();
+        expect(await ingress.isVisible()).toBe(true);
+      }
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  };
+  try {
+    await signIn(page);
+    await workspacesPage(page);
+    await page.getByLabel('Search workspaces').fill(slug);
+    // The narrowed directory replaces the rows, and with them an open inspector.
+    await page.getByText('1 shown').waitFor();
+    await openRow(page, name);
+    await recorder.waitForSettled();
+    recorder.reset();
+    await page.getByRole('link', { name: 'Resource limits' }).click();
+    await heading(page, name);
+    await ingress.getByText('5 GiB of 5 GiB').waitFor();
+    recorder.markFirstUsefulRender();
+    await ingress.getByText('At limit').waitFor();
+    await ingress.getByText('Plan allowance').waitFor();
+    await ingress.getByText(/^Measured .* UTC$/).waitFor();
+    // Storage nobody measured is unknown, never an unused allowance.
+    const storage = page.getByRole('button', { name: 'Edit standalone storage limit' });
+    await storage.getByText('Unknown').waitFor();
+    await sentOnly('warm entry', [read]);
+    await page.reload();
+    await ingress.getByText('5 GiB of 5 GiB').waitFor();
+    recorder.markFirstUsefulRender();
+    await sentOnly('cold entry', [`GET ${new URL(page.url()).pathname} 200`, 'GET /platform/browser/session 200', read]);
+
+    // The preview is worked out without asking the server, and a limit under the plan cannot be sent.
+    await ingress.click();
+    expect(await limit.inputValue(), 'the editor starts from the current value').toBe('5');
+    expect(await applyButton.isDisabled()).toBe(true);
+    await limit.fill('8');
+    await editor.getByText('3 GiB available after refresh at current usage.').waitFor();
+    await sentOnly('editing', []);
+    await capture('quota-edit');
+
+    // Another operator saves first: nothing is saved here, and the entry needs a second look.
+    await operatorPut({ bifrost_ingress: monthly(6) });
+    await applyButton.click();
+    await editor.getByText('Policy changed · Nothing saved').waitFor();
+    await sentOnly('conflict', [`PUT ${policy} 409`]);
+    expect((await stored()).resources.bifrost_ingress).toEqual(monthly(6));
+    await capture('quota-conflict');
+    await editor.getByRole('button', { name: 'Reload policy' }).click();
+    await editor.getByText('Platform override').locator('..').getByText('6 GiB').waitFor();
+    expect(await limit.inputValue(), 'the entry is kept').toBe('8');
+    await sentOnly('reload after conflict', [read]);
+
+    // Applying again asks for fresh proof when the server wants it, then changes only this limit.
+    const before = await stored();
+    await age('proof');
+    await applyButton.click();
+    const confirm = dialog(page, 'Confirm and apply override');
+    await confirm.getByText('8 GiB total').waitFor();
+    await confirm.getByLabel('Platform password').fill(JORDAN.password);
+    await confirm.getByRole('button', { name: 'Confirm and save' }).click();
+    await page.getByText('Policy saved. Enforcement updates as replicas refresh.').waitFor();
+    await ingress.getByText('5 GiB of 8 GiB').waitFor();
+    await ingress.getByText('Within limit').waitFor();
+    await ingress.getByText('Platform override').waitFor();
+    await sentOnly('confirmed change', [`PUT ${policy} 403`, 'POST /platform/browser/password/reauth 200', `PUT ${policy} 200`, read]);
+    const after = await stored();
+    expect(after.resources).toEqual({ ...before.resources, bifrost_ingress: monthly(8) });
+    expect(await storedText(), 'an unrelated limit keeps every digit').toContain(`"bytes":${EXACT}`);
+    expect(after.usage.ingress_month.bytes, 'use is not reset').toBe(before.usage.ingress_month.bytes);
+    await capture('quota-saved');
+
+    // A tighter workspace budget keeps blocking, and the preview says so before anything is sent.
+    await workspacePut({ bifrost_ingress: monthly(5) });
+    await page.reload();
+    await ingress.getByText('Workspace budget').waitFor();
+    await ingress.getByText('At limit').waitFor();
+    await ingress.click();
+    await limit.fill('10');
+    await editor.getByText('5 GiB · Reject').waitFor();
+    await editor.getByText('The workspace budget still blocks ingress.').waitFor();
+    await capture('quota-blocked');
+    await workspacePut({});
+
+    // Removing the override previews and restores the plan's allowance.
+    await page.reload();
+    await ingress.click();
+    await editor.getByRole('button', { name: 'Remove override' }).click();
+    await editor.getByText('New writes will be blocked after policy refresh. Existing data stays intact.').waitFor();
+    await capture('quota-remove');
+    await editor.getByRole('button', { name: 'Remove override' }).click();
+    await ingress.getByText('5 GiB of 5 GiB').waitFor();
+    await ingress.getByText('Plan allowance').waitFor();
+    expect((await stored()).resources).toEqual({ ...before.resources, bifrost_ingress: null });
   } finally {
     await context.close();
   }

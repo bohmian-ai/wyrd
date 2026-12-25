@@ -37,11 +37,13 @@ import {
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
+  Link2,
   ListChecks,
   LogOut,
   Moon,
   PanelLeft,
   PanelTop,
+  Plug,
   ScrollText,
   Search,
   Server,
@@ -52,6 +54,7 @@ import {
   Sun,
   Table2,
   User,
+  Users,
   Wallet,
   Waypoints,
   Workflow,
@@ -115,10 +118,11 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     id: 'review',
     label: 'Review',
     suffix: '/pulls',
+    owns: ['/pulls', '/repositories'],
     icon: GitPullRequest,
     sections: [
       { label: 'Pull requests', suffix: '/pulls', icon: GitPullRequest },
-      { label: 'Repositories', suffix: '/cards', icon: GitBranch, search: { kind: 'Repository' } },
+      { label: 'Repositories', suffix: '/repositories', icon: GitBranch },
     ],
   },
   {
@@ -168,9 +172,14 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     icon: Settings,
     sections: [
       { label: 'Account', suffix: '/settings/account', icon: User, scope: 'Account' },
-      { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace' },
+      { label: 'People', suffix: '/settings/people', icon: Users, scope: 'Workspace' },
+      { label: 'Roles', suffix: '/settings/roles', icon: ShieldCheck, scope: 'Workspace' },
+      { label: 'Service accounts', suffix: '/settings/service-accounts', icon: Server, scope: 'Workspace' },
+      { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace', divided: true },
       { label: 'Secrets', suffix: '/settings/secrets', icon: KeyRound, scope: 'Workspace' },
+      { label: 'Integrations', suffix: '/settings/integrations/notifications', icon: Link2, scope: 'Workspace', divided: true },
       { label: 'Data expiration', suffix: '/settings/expiration', icon: Clock, scope: 'Workspace', divided: true },
+      { label: 'Integrations', suffix: '/settings/integrations', icon: Plug, scope: 'Workspace' },
       { label: 'Usage', suffix: '/settings/usage', icon: Activity, scope: 'Workspace' },
     ],
   },
@@ -180,14 +189,14 @@ const under = (path: string, prefix: string) => path === prefix || path.startsWi
 
 /** The product owning a workspace-relative path. Products are listed so Gateway claims its path before Settings. */
 function productAt(path: string): RailProduct | undefined {
-  if (path === '' || path === '/') return RAIL_PRODUCTS[0];
+  if (path === '' || path === '/' || under(path, '/getting-started')) return RAIL_PRODUCTS[0];
   return RAIL_PRODUCTS.find((product) => product.id !== 'home' && (product.owns ?? [product.suffix]).some((prefix) => under(path, prefix)));
 }
 
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
   if (product?.id === 'gateway') return product.sections.find((section) => section.tab === (tab ?? 'overview'));
-  if (product?.id === 'settings') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
+  if (product?.id === 'settings' || product?.id === 'review') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
   if (product?.id !== 'observe') return product?.sections[0];
   if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');
@@ -208,7 +217,8 @@ function sidebarGroups(product: RailProduct): { product: RailProduct; heading: s
 function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
   if (!product) return 'Shared link';
   if (under(path, '/verify/executions')) return 'Execution';
-  return section?.label;
+  if (under(path, '/getting-started')) return 'Getting started';
+  return section?.crumb ?? section?.label;
 }
 
 const DESKTOP = '(min-width: 1280px)';
@@ -273,9 +283,13 @@ export function WorkspaceShell({
   /** The list a page showing one of its records goes back to. */
   const parent = path.startsWith('/dashboards/')
     ? { label: 'Dashboards', suffix: '/dashboards' }
-    : path === '/cards/detail'
-      ? { label: 'Cards', suffix: '/cards' }
-      : null;
+    : path.startsWith('/pulls/')
+      ? { label: 'Pull requests', suffix: '/pulls' }
+      : path.startsWith('/repositories/')
+        ? { label: 'Repositories', suffix: '/repositories' }
+        : path === '/cards/detail'
+          ? { label: 'Cards', suffix: '/cards' }
+          : null;
   const traceId = under(path, '/observe/traces') ? path.split('/')[3] : undefined;
 
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, () => true);
@@ -650,6 +664,14 @@ export function WorkspaceShell({
                     </li>
                   ) : (
                     <li className={cn('min-w-0 truncate', !traceId && 'text-[var(--muted)]')}>{product && !onHome ? product.label : tenantName}</li>
+                  )}
+                  {under(path, '/getting-started') && (
+                    <li className="hidden shrink-0 items-center gap-[7px] text-[var(--muted)] sm:flex">
+                      <ChevronRight size={16} aria-hidden="true" />
+                      <Link to={base} className={cn('rounded-sm text-[var(--muted)] no-underline hover:text-[var(--declare)]', FOCUS)}>
+                        Home
+                      </Link>
+                    </li>
                   )}
                   {section?.scope === 'Workspace' && (
                     <li className="hidden shrink-0 items-center gap-[7px] text-[var(--muted)] sm:flex">

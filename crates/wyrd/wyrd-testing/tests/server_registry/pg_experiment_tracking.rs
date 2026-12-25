@@ -77,7 +77,9 @@ async fn connected(builder: WyrdTestServerBuilder) -> (WyrdTestServer, WyrdClien
 /// # Panics
 /// Panics when the server, the administrator, or the client cannot start.
 async fn authenticated(builder: WyrdTestServerBuilder) -> (WyrdTestServer, String, WyrdClient) {
-    let server = builder.start_bound().await.expect("bound server starts");
+    let server = Box::pin(builder.start_bound())
+        .await
+        .expect("bound server starts");
     let Bootstrap::User { jwt, .. } = server
         .bootstrap_user("tracking-admin", &["admin"])
         .await

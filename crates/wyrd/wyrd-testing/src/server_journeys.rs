@@ -171,7 +171,7 @@ pub async fn send_json(
 ///
 /// # Panics
 /// Panics when the request cannot be built or the route fails to respond.
-async fn send_uri(
+pub async fn send_uri(
     server: &WyrdTestServer,
     jwt: &str,
     method: Method,

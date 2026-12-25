@@ -8,10 +8,13 @@
 
 use chrono::{SubsecRound as _, TimeDelta};
 use wyrd_gateway::GatewayCost;
+use wyrd_server_http::middleware::seat_limit::STILL_AVAILABLE;
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::CurrencyCode;
-use wyrd_spec::subscription::{InvoiceLineKind, SubscriptionChange, SubscriptionOffer};
-use wyrd_testing::billing::BillingDocument;
+use wyrd_spec::subscription::{
+    BillingReceipt, InvoiceLineKind, SubscriptionChange, SubscriptionOffer,
+};
+use wyrd_testing::billing::BillingLedger;
 
 use super::*;
 
@@ -94,7 +97,7 @@ async fn operator_sql(
     tx.commit().await.expect("commits");
 }
 
-/// Moves every cycle of the workspace `by` into the past.
+/// Moves every cycle of the workspace, and any notice on it, `by` into the past.
 ///
 /// # Panics
 /// Panics when the cycles cannot be rewritten.
@@ -105,6 +108,8 @@ async fn age(srv: &WyrdTestServer, by: TimeDelta) {
             "UPDATE wyrd.subscription_cycles c
                 SET starts_at = starts_at - d.by, ends_at = ends_at - d.by,
                     anchor_at = ends_at - d.by,
+                    undercharge = undercharge || jsonb_build_object('noticed_at',
+                        (undercharge->>'noticed_at')::timestamptz - d.by),
                     segments = (SELECT jsonb_agg(jsonb_set(s, '{effective_at}',
                                        to_jsonb((s->>'effective_at')::timestamptz - d.by)) ORDER BY n)
                                   FROM jsonb_array_elements(segments) WITH ORDINALITY AS t(s, n))
@@ -278,6 +283,7 @@ async fn an_upgrade_adds_to_the_running_cycle_and_keeps_earlier_charges() {
         "an unpaid upgrade grants nothing"
     );
     simulator.set_now(Utc::now().trunc_subsecs(6));
+    simulator.set_tax(Some("8"));
     pay(&srv, &simulator, operation).await;
     accept(&srv, Utc::now(), 1, 2 * GIB).await;
     let seen = reconciled(&srv, &admin, |seen| accepted(seen, 32 * GIB)).await;
@@ -288,10 +294,17 @@ async fn an_upgrade_adds_to_the_running_cycle_and_keeps_earlier_charges() {
         (before.starts_at, before.ends_at)
     );
     assert_eq!(term.included_bytes, 25 * GIB + 75 * GIB / 2);
+    let checkout = term.checkout.as_ref().expect("paid at checkout");
     assert_eq!(
-        term.base_tax, None,
-        "no tax was calculated, which is not $0"
+        (
+            checkout.amount.as_str(),
+            checkout.tax.as_ref().map(Decimal::as_str),
+            checkout.total.as_ref().map(Decimal::as_str)
+        ),
+        ("32", None, None),
+        "the first payment's tax is unknown, so the sum is too"
     );
+    assert_eq!(term.paid_amount.as_str(), "32");
     let usage = term.usage.as_ref().expect("measured");
     assert!(about(usage.remaining_bytes, 71 * GIB / 2), "{usage:?}");
     assert_eq!(
@@ -324,14 +337,17 @@ async fn an_upgrade_adds_to_the_running_cycle_and_keeps_earlier_charges() {
     );
 }
 
-/// An ended cycle renews at once with a full allowance. For a day, usage it
+/// An ended cycle renews at once with a full allowance, and nothing calls the
+/// new period paid before its invoice is. For a day, usage the closed cycle
 /// accepted but reports late still counts there and takes nothing from the new
-/// allowance; then one invoice bills 100 excess deliveries of 6 MiB together
-/// as $0.59 and never changes. Usage found later is noticed, an overcharge is
-/// credited, each once, and the actual tax is shown.
+/// allowance; then one invoice bills 100 excess deliveries of 6 MiB together as
+/// $0.59 and never changes. A shortfall found later is noticed days before the
+/// next invoice adds it, and the one after that does not carry it again. Tax
+/// and total are the authority's: taxable, exempt, then not calculated.
 ///
 /// # Panics
-/// Panics when usage lands in the wrong cycle or anything is billed twice.
+/// Panics when usage lands in the wrong cycle, anything is billed twice or
+/// unnoticed, or an amount is shown that the authority did not confirm.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_cycle_is_billed_once_in_its_own_period() {
     let simulator = BillingSimulator::start().expect("simulator starts");
@@ -340,9 +356,11 @@ async fn a_closed_cycle_is_billed_once_in_its_own_period() {
     let bought = subscribe(&srv, &simulator, &admin, "individual").await;
     let ends = bought.term.expect("the paid term").ends_at;
     let closed = Utc::now().trunc_subsecs(6) - TimeDelta::hours(23);
+    // Early enough to stay in this cycle when later ones end too.
+    let used = closed - TimeDelta::days(10);
     age(&srv, ends - closed).await;
-    accept(&srv, closed - TimeDelta::days(3), 1, 25 * GIB).await;
-    accept(&srv, closed - TimeDelta::days(2), 99, 6 << 20).await;
+    accept(&srv, used, 1, 25 * GIB).await;
+    accept(&srv, used + TimeDelta::hours(1), 99, 6 << 20).await;
     let renewed = reconciled(&srv, &admin, |seen| {
         seen.term
             .as_ref()
@@ -351,82 +369,285 @@ async fn a_closed_cycle_is_billed_once_in_its_own_period() {
     })
     .await;
     assert_eq!(renewed.invoice, None, "late usage can still arrive");
+    let paid = |seen: &SubscriptionStatus| {
+        let term = seen.term.as_ref().expect("the term");
+        (
+            term.base_amount.as_str().to_owned(),
+            term.paid_amount.as_str().to_owned(),
+        )
+    };
+    let owed = ("15".to_owned(), "0".to_owned());
+    assert_eq!(paid(&renewed), owed, "accrued, not paid");
 
     // The last delivery reports only now.
-    accept(&srv, closed - TimeDelta::hours(3), 1, 6 << 20).await;
-    simulator.set_tax(Some("1.25"));
-    let shift = TimeDelta::hours(2);
-    age(&srv, shift).await;
+    accept(&srv, used + TimeDelta::hours(2), 1, 6 << 20).await;
+    simulator.set_tax(Some("8"));
+    simulator.set_outage(true);
+    age(&srv, TimeDelta::hours(2)).await;
+    let issued = reconciled(&srv, &admin, |seen| seen.invoice.is_some()).await;
+    let invoice = issued.invoice.clone().expect("issued");
+    assert_eq!(invoice.receipt, None, "the authority has not answered");
+    assert_eq!(paid(&issued), owed, "invoiced, not paid");
+    simulator.collect_later();
+    simulator.set_outage(false);
+    let sent = reconciled(&srv, &admin, |seen| receipt(seen).is_some()).await;
+    assert_eq!(receipt(&sent).and_then(|r| r.paid_at), None);
+    assert_eq!(paid(&sent), owed, "accepted, not paid");
+    simulator.collect();
     let billed = reconciled(&srv, &admin, |seen| {
-        seen.invoice.as_ref().is_some_and(|i| i.receipt.is_some())
+        receipt(seen).is_some_and(|r| r.paid_at.is_some())
     })
     .await;
+    assert_eq!(paid(&billed), ("15".to_owned(), "15".to_owned()));
     let fresh = billed.term.as_ref().expect("the new term");
     let usage = fresh.usage.as_ref().expect("measured");
-    assert_eq!(fresh.base_amount.as_str(), "15");
     assert!(
         about(usage.remaining_bytes, 25 * GIB),
         "the new allowance is whole: {usage:?}"
     );
-    let invoice = billed.invoice.clone().expect("issued");
-    let lines: Vec<_> = invoice
-        .lines
-        .iter()
-        .map(|line| (line.kind, line.amount.as_str()))
-        .collect();
     assert_eq!(
-        lines,
+        lines(&billed),
         [
-            (InvoiceLineKind::Renewal, "15"),
-            (InvoiceLineKind::Excess, "0.59")
+            (InvoiceLineKind::Renewal, "15".to_owned()),
+            (InvoiceLineKind::Excess, "0.59".to_owned())
         ]
     );
     assert_eq!(invoice.subtotal.as_str(), "15.59");
-    let receipt = invoice.receipt.as_ref().expect("collected");
-    assert_eq!(receipt.tax.as_ref().map(Decimal::as_str), Some("1.25"));
+    assert_eq!(taxed(receipt(&billed)), (Some("1.25"), Some("16.84")));
 
-    accept(&srv, closed - shift - TimeDelta::hours(1), 1, GIB).await;
+    accept(&srv, used + TimeDelta::hours(3), 1, GIB).await;
     let short = reconciled(&srv, &admin, |seen| seen.undercharge.is_some()).await;
     let noticed = short.undercharge.clone().expect("noticed");
     assert_eq!(noticed.amount.as_str(), "1");
     let again = reconciled(&srv, &admin, |_| true).await;
     assert_eq!(again.undercharge, Some(noticed), "noticed once");
-    assert_eq!(again.invoice, Some(invoice), "the invoice is preserved");
+    assert_eq!(lines(&again), lines(&billed), "the invoice is preserved");
     assert_eq!(simulator.documents().len(), 1);
 
-    // The invoice had billed $2 of excess that the counts do not support.
+    let first = invoice.invoice_id;
+    simulator.set_tax(Some("0"));
+    end_period(&srv).await;
+    let next = |seen: &SubscriptionStatus, last: Uuid| {
+        receipt(seen).is_some() && seen.invoice.as_ref().is_some_and(|i| i.invoice_id != last)
+    };
+    let second = reconciled(&srv, &admin, |seen| next(seen, first)).await;
+    assert_eq!(
+        lines(&second),
+        [
+            (InvoiceLineKind::Renewal, "15".to_owned()),
+            (InvoiceLineKind::PriorPeriod, "1".to_owned())
+        ]
+    );
+    assert_eq!(taxed(receipt(&second)), (Some("0"), Some("16")));
+    let notice: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT (undercharge->>'noticed_at')::timestamptz FROM wyrd.subscription_cycles
+          WHERE data_tenant_id = $1 AND undercharge IS NOT NULL",
+    )
+    .bind(srv.data_tenant_id().as_uuid())
+    .fetch_one(&srv.pg_fixture().superuser_pool().expect("superuser pool"))
+    .await
+    .expect("the notice is kept");
+    let second = second.invoice.expect("issued");
+    assert!(second.issued_at - notice >= TimeDelta::hours(24));
+
+    simulator.set_tax(None);
+    end_period(&srv).await;
+    let third = reconciled(&srv, &admin, |seen| next(seen, second.invoice_id)).await;
+    assert_eq!(
+        lines(&third),
+        [(InvoiceLineKind::Renewal, "15".to_owned())],
+        "a shortfall is added once"
+    );
+    assert_eq!(taxed(receipt(&third)), (None, None), "never a guessed zero");
+    assert_eq!(simulator.documents().len(), 3);
+}
+
+/// What the authority said of the latest invoice.
+fn receipt(seen: &SubscriptionStatus) -> Option<&BillingReceipt> {
+    seen.invoice.as_ref()?.receipt.as_ref()
+}
+
+/// The tax and total of `receipt`, as far as the authority calculated them.
+fn taxed(receipt: Option<&BillingReceipt>) -> (Option<&str>, Option<&str>) {
+    (
+        receipt.and_then(|r| r.tax.as_ref()).map(Decimal::as_str),
+        receipt.and_then(|r| r.total.as_ref()).map(Decimal::as_str),
+    )
+}
+
+/// The latest invoice's lines.
+fn lines(seen: &SubscriptionStatus) -> Vec<(InvoiceLineKind, String)> {
+    seen.invoice
+        .iter()
+        .flat_map(|invoice| &invoice.lines)
+        .map(|line| (line.kind, line.amount.as_str().to_owned()))
+        .collect()
+}
+
+/// Leaves the fixture workspace on a renewed Individual plan, administered with
+/// `admin`: last period's $15.59 invoice is paid with 8% tax and a $1 shortfall
+/// is noticed. The authority keeps calculating that tax, on the host's clock.
+///
+/// # Panics
+/// Panics when a payment or a billing pass fails.
+pub(crate) async fn billed_workspace(
+    srv: &WyrdTestServer,
+    simulator: &BillingSimulator,
+    admin: &str,
+) {
+    simulator.set_tax(Some("8"));
+    let bought = subscribe(srv, simulator, admin, "individual").await;
+    simulator.set_now(None);
+    let ends = bought.term.expect("the paid term").ends_at;
+    let closed = Utc::now().trunc_subsecs(6) - TimeDelta::hours(25);
+    let used = closed - TimeDelta::days(10);
+    accept(srv, used, 1, 25 * GIB).await;
+    accept(srv, used + TimeDelta::hours(1), 100, 6 << 20).await;
+    age(srv, ends - closed).await;
+    reconciled(srv, admin, |seen| {
+        receipt(seen).is_some_and(|receipt| receipt.paid_at.is_some())
+    })
+    .await;
+    accept(srv, used + TimeDelta::hours(2), 1, GIB).await;
+    reconciled(srv, admin, |seen| seen.undercharge.is_some()).await;
+}
+
+/// Ends the running cycle after three days, more than a day ago, so its
+/// invoice is due while usage of the cycles before it still falls in them.
+///
+/// # Panics
+/// Panics when the cycles cannot be rewritten.
+async fn end_period(srv: &WyrdTestServer) {
+    let length = TimeDelta::days(3);
     operator_sql(
-        &srv,
+        srv,
         sqlx::query(
             "UPDATE wyrd.subscription_cycles
-                SET invoice = jsonb_set(invoice, '{lines,1,amount}', '\"3.59\"')
-              WHERE data_tenant_id = $1 AND invoice IS NOT NULL",
+                SET ends_at = starts_at + $2::bigint * interval '1 microsecond'
+              WHERE data_tenant_id = $1 AND ends_at > statement_timestamp()",
         )
-        .bind(srv.data_tenant_id().as_uuid()),
+        .bind(srv.data_tenant_id().as_uuid())
+        .bind(length.num_microseconds().expect("a short interval")),
     )
     .await;
+    // Past the length, so no moved period starts where another still does.
+    age(srv, length + TimeDelta::hours(1)).await;
+}
+
+/// An upgrade paid inside a cycle but confirmed only after that cycle was
+/// invoiced turns $51 billed into $49 owed. The $2 difference is credited once:
+/// refunded when the invoice was paid, and taken off what is owed when it was
+/// not, so a later collection takes the net amount.
+///
+/// # Panics
+/// Panics when a credit is missing, repeated or of another amount, or money
+/// moves twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overcharge_is_credited_once_whether_or_not_the_invoice_was_paid() {
+    let (paid, unpaid) = tokio::join!(late_upgrade(false), late_upgrade(true));
+    let ledger = |collected: &str, refunded: &str, outstanding: &str| BillingLedger {
+        collected: collected.to_owned(),
+        refunded: refunded.to_owned(),
+        outstanding: outstanding.to_owned(),
+    };
+    let (_paid_srv, _, simulator, seen) = paid;
+    assert!(
+        seen.credits[0]
+            .receipt
+            .as_ref()
+            .is_some_and(|r| r.paid_at.is_some())
+    );
+    assert_eq!(simulator.ledger(), ledger("56.1", "2.2", "0"));
+
+    let (srv, admin, simulator, seen) = unpaid;
+    assert!(
+        seen.credits[0]
+            .receipt
+            .as_ref()
+            .is_some_and(|r| r.paid_at.is_none())
+    );
+    assert_eq!(receipt(&seen).and_then(|r| r.paid_at), None);
+    assert_eq!(simulator.ledger(), ledger("0", "0", "53.9"));
+    simulator.collect();
+    let seen = reconciled(&srv, &admin, |seen| {
+        receipt(seen).is_some_and(|r| r.paid_at.is_some())
+    })
+    .await;
+    assert_eq!(seen.credits.len(), 1);
+    assert_eq!(simulator.ledger(), ledger("53.9", "0", "0"));
+}
+
+/// Runs one workspace up to the credit
+/// [`an_overcharge_is_credited_once_whether_or_not_the_invoice_was_paid`]
+/// checks, with its invoice left unpaid when `collects_later`. Returns the
+/// server, its administrator, the authority and the final status.
+///
+/// # Panics
+/// Panics when the first invoice or the credit differs, or either is repeated.
+async fn late_upgrade(
+    collects_later: bool,
+) -> (WyrdTestServer, String, BillingSimulator, SubscriptionStatus) {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let admin = user(&srv, "late-admin", &["admin"]).await;
+    let bought = subscribe(&srv, &simulator, &admin, "individual").await;
+    let term = bought.term.expect("the paid term");
+    let now = Utc::now().trunc_subsecs(6);
+    age(
+        &srv,
+        term.starts_at + (term.ends_at - term.starts_at) / 2 - now,
+    )
+    .await;
+    let quoted = status(&srv, &admin).await;
+    let left = quoted.term.as_ref().expect("the term").ends_at - now;
+    let upgrade = started(change(&srv, &admin, &quoted, "team").await);
+
+    // The payment and all usage fall in the cycle, which then ends unheard.
+    let shift = left + TimeDelta::hours(25);
+    let paid_at = Utc::now().trunc_subsecs(6) - shift;
+    simulator.set_outage(true);
+    simulator.set_tax(Some("10"));
+    simulator.set_now(paid_at);
+    simulator.confirm(upgrade);
+    simulator.set_now(Utc::now().trunc_subsecs(6));
+    accept(&srv, paid_at - TimeDelta::days(1), 1, 25 * GIB).await;
+    accept(&srv, paid_at + TimeDelta::days(1), 1, 36 * GIB).await;
+    age(&srv, shift).await;
+    let billed = reconciled(&srv, &admin, |seen| seen.invoice.is_some()).await;
+    assert_eq!(
+        lines(&billed),
+        [
+            (InvoiceLineKind::Renewal, "15".to_owned()),
+            (InvoiceLineKind::Excess, "36".to_owned())
+        ]
+    );
+    assert_eq!(receipt(&billed), None);
+
+    if collects_later {
+        simulator.collect_later();
+    }
+    simulator.set_outage(false);
     let credited =
         |seen: &SubscriptionStatus| seen.credits.iter().any(|credit| credit.receipt.is_some());
     reconciled(&srv, &admin, credited).await;
     let seen = reconciled(&srv, &admin, credited).await;
+    assert_eq!(seen.term.as_ref().expect("the term").plan.name, "team");
     assert_eq!(seen.undercharge, None);
-    let credits: Vec<_> = simulator
-        .documents()
-        .into_iter()
-        .filter_map(|document| match document {
-            BillingDocument::Credit(credit) => Some(credit.amount.as_str().to_owned()),
-            BillingDocument::Invoice(_) => None,
-        })
-        .collect();
-    assert_eq!(credits, ["2"], "credited once, for the difference");
+    let amounts: Vec<_> = seen.credits.iter().map(|c| c.amount.as_str()).collect();
+    assert_eq!(amounts, ["2"], "credited once, for the difference");
+    let returned = seen.credits[0].receipt.as_ref();
+    assert_eq!(taxed(returned), (Some("0.2"), Some("2.2")));
     assert_eq!(simulator.documents().len(), 2);
+    (srv, admin, simulator, seen)
 }
 
 /// A cheaper plan waits for renewal, asks the authority nothing, blocks another
-/// change and can be undone. Cancelling warns about shorter retention, keeps
+/// change and can be undone by any administrator who saw it, never once another
+/// replaced it. Cancelling warns about shorter retention, keeps
 /// the paid terms to the end of the cycle, then holds the workspace to Free:
-/// with more members than Free allows, new ingest is refused by name while
-/// reads work, until an operator's own limit lifts it.
+/// with more members than Free allows, ingest and ordinary HTTP and MCP writes
+/// are refused by name while reads, cleanup and plan and access administration
+/// work, until an operator's own limit lifts it or members lose access.
 ///
 /// # Panics
 /// Panics when the change applies early, is lost, or the restriction differs.
@@ -435,8 +656,14 @@ async fn a_lower_plan_waits_for_renewal_and_can_be_undone() {
     let simulator = BillingSimulator::start().expect("simulator starts");
     let srv = selling(&simulator).await;
     let admin = user(&srv, "cancel-admin", &["admin"]).await;
-    let _member = user(&srv, "cancel-member", &["viewer"]).await;
+    let second = user(&srv, "cancel-second", &["admin"]).await;
+    let member = user(&srv, "cancel-member", &["viewer"]).await;
     let paid = subscribe(&srv, &simulator, &admin, "team").await;
+    let connection = json!({ "provider": "http", "name": "kept", "origin": "https://kept.example.com",
+        "auth": { "scheme": "header", "name": "X-Api-Key", "value": "kept-key" } });
+    let uri = "/v1/tenants/test-tenant-1/operator-connections";
+    let (code_, kept_connection) = tenant(&srv, &admin, Method::POST, uri, Some(connection)).await;
+    assert_eq!(code_, StatusCode::CREATED, "{kept_connection}");
     let asked = simulator.requests();
     let term = paid.term.clone().expect("the paid term");
     let lower = offer(&paid, "individual");
@@ -465,16 +692,32 @@ async fn a_lower_plan_waits_for_renewal_and_can_be_undone() {
     assert!(waiting.offers.is_empty());
     let (code_, body) = change(&srv, &admin, &waiting, "growth").await;
     assert_eq!(code_, StatusCode::CONFLICT, "{body}");
-    for expected in [StatusCode::NO_CONTENT, StatusCode::CONFLICT] {
-        let request = Request::delete(SCHEDULED)
-            .body(Body::empty())
-            .expect("request builds");
-        let answer = srv
-            .oneshot_authenticated(&admin, request)
-            .await
-            .expect("route responds");
-        assert_eq!(answer.status(), expected);
-    }
+    let undo = async |jwt: &str, change: &Value| {
+        let uri = format!("{SCHEDULED}/{}", change.as_str().expect("an id"));
+        answered(&srv, jwt, Method::DELETE, &uri, None).await
+    };
+    // Both saw the first change. One undoes it and the other replaces it, so
+    // what the first still shows is no longer theirs to undo.
+    let seen = request["request_id"].clone();
+    assert_eq!(
+        undo(&admin, &json!("latest")).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(undo(&second, &seen).await, StatusCode::NO_CONTENT);
+    let replacement = quote(&status(&srv, &second).await, "individual");
+    let (code_, body) = start(&srv, &second, &replacement).await;
+    assert_eq!(code_, StatusCode::CREATED, "{body}");
+    assert_eq!(undo(&admin, &seen).await, StatusCode::CONFLICT);
+    let kept = status(&srv, &admin).await.term.and_then(|t| t.scheduled);
+    assert_eq!(
+        kept.map(|change| json!(change.request_id)),
+        Some(replacement["request_id"].clone()),
+        "the replacement stays"
+    );
+    assert_eq!(
+        undo(&admin, &replacement["request_id"]).await,
+        StatusCode::NO_CONTENT
+    );
     let undone = status(&srv, &admin).await;
     assert_eq!(
         settled_terms(&undone)[1],
@@ -528,13 +771,188 @@ async fn a_lower_plan_waits_for_renewal_and_can_be_undone() {
         "WYRD_AUTH_409_MEMBER_LIMIT_REACHED".to_owned(),
     );
     assert_eq!(within_propagation(&refused, ingest).await, refused);
-    let current = policy(&srv, &admin).await;
+
+    let connections = "/v1/tenants/test-tenant-1/operator-connections";
+    let hook = |name: &str| {
+        json!({ "provider": "http", "name": name, "origin": "https://hooks.example.com",
+                "auth": { "scheme": "header", "name": "X-Api-Key", "value": "over-seat-key" } })
+    };
+    let refusal = |(status, body): (StatusCode, Value)| (status, code(&body).to_owned());
+    let write = async |name: &str| {
+        refusal(tenant(&srv, &admin, Method::POST, connections, Some(hook(name))).await)
+    };
+    assert_eq!(write("refused").await, refused);
+    let destination = json!({ "name": "alerts", "channel": { "kind": "slack",
+        "connection": "ops", "channel_id": "C1", "text": "failed" } });
+    let destinations = "/v1/tenants/test-tenant-1/destinations";
+    let answer = tenant(&srv, &admin, Method::POST, destinations, Some(destination)).await;
+    assert_eq!(refusal(answer), refused);
+    let answer = mcp(
+        &srv,
+        &admin,
+        "wyrd.write",
+        "operator_connections.create",
+        json!({ "request": hook("refused") }),
+    )
+    .await;
+    assert_eq!(answer["error"]["data"]["code"], refused.1, "{answer}");
+
+    let answer = mcp(
+        &srv,
+        &admin,
+        "wyrd.read",
+        "operator_connections.list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(answer["error"], Value::Null, "{answer}");
+    let (code_, body) = tenant(&srv, &admin, Method::GET, connections, None).await;
+    assert_eq!(code_, StatusCode::OK, "{body}");
+    let query = Request::post("/v1/tenants/test-tenant-1/query")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
+        ))
+        .expect("request builds");
+    let answer = srv
+        .oneshot_authenticated(&admin, query)
+        .await
+        .expect("query responds");
+    assert_eq!(answer.status(), StatusCode::OK, "a read with a body");
+    let kept_uri = format!(
+        "{connections}/{}",
+        kept_connection["connection_id"].as_str().expect("an id")
+    );
+    let (code_, body) = tenant(&srv, &admin, Method::DELETE, &kept_uri, None).await;
+    assert_eq!(code_, StatusCode::OK, "cleanup: {body}");
+    let own =
+        json!({ "expected_revision": policy(&srv, &admin).await["revision"], "resources": {} });
+    let own_uri = format!("{POLICY}/resources");
+    let (code_, body) = tenant(&srv, &admin, Method::PUT, &own_uri, Some(own)).await;
+    assert_eq!(code_, StatusCode::OK, "{body}");
+    let quoted = status(&srv, &admin).await;
+    assert_eq!(quoted.members, 3);
+    started(change(&srv, &admin, &quoted, "team").await);
+
     let session = operator(&srv).await;
     let uri = format!("/platform/tenants/{}/policy", srv.data_tenant_id());
-    let raise = json!({ "expected_revision": current["revision"],
-                        "resources": { "member_limit": 5 } });
-    let (code_, body) = platform(&srv, &session, Method::PUT, &uri, Some(raise)).await;
-    assert_eq!(code_, StatusCode::OK, "{body}");
+    let override_ = async |resources: Value| {
+        let change = json!({ "expected_revision": policy(&srv, &admin).await["revision"],
+                             "resources": resources });
+        let (code_, body) = platform(&srv, &session, Method::PUT, &uri, Some(change)).await;
+        assert_eq!(code_, StatusCode::OK, "{body}");
+    };
+    override_(json!({ "member_limit": 5 })).await;
     let admitted = (StatusCode::OK, String::new());
     assert_eq!(within_propagation(&admitted, ingest).await, admitted);
+    assert_eq!(write("raised").await.0, StatusCode::CREATED);
+    override_(json!({})).await;
+    assert_eq!(within_propagation(&refused, ingest).await, refused);
+
+    for gone in [&second, &member] {
+        let me = "/v1/tenants/test-tenant-1/principals/me";
+        let (_, profile) = tenant(&srv, gone, Method::GET, me, None).await;
+        let id = profile["principal_id"].as_str().expect("a principal id");
+        let uri = format!("/v1/tenants/test-tenant-1/principals/{id}/revoke");
+        let reason = json!({ "principal_kind": "user", "reason": "seat freed" });
+        let revoked = answered(&srv, &admin, Method::POST, &uri, Some(reason)).await;
+        assert_eq!(revoked, StatusCode::OK);
+    }
+    assert_eq!(status(&srv, &admin).await.members, 1);
+    let deadline = tokio::time::Instant::now() + SEAT_RELEASE;
+    while write("freed").await.0 != StatusCode::CREATED {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "writes never resumed"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    // Every route kept available is a served one, so a rename cannot close it.
+    let request = Request::get("/openapi.json")
+        .body(Body::empty())
+        .expect("request builds");
+    let answer = srv.oneshot(request).await.expect("the contract is served");
+    let contract = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .expect("the contract reads");
+    let served: Value = serde_json::from_slice(&contract).expect("the contract decodes");
+    for (method, route) in STILL_AVAILABLE {
+        let path = format!("/v1/tenants/{{tenantKey}}/{route}");
+        let method = method.as_str().to_lowercase();
+        assert!(
+            served["paths"][&path][&method].is_object(),
+            "{method} {path}"
+        );
+    }
+}
+
+/// The status of one tenant-plane request whose answer may have no body.
+///
+/// # Panics
+/// Panics when the route does not respond.
+async fn answered(
+    srv: &WyrdTestServer,
+    jwt: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> StatusCode {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .expect("request builds");
+    let answer = srv.oneshot_authenticated(jwt, request).await;
+    answer.expect("route responds").status()
+}
+
+/// Longest a revoked member's seat may stay counted: one policy cache reconcile
+/// and its slack.
+const SEAT_RELEASE: Duration = Duration::from_secs(90);
+
+/// Runs `operation` through the MCP dispatcher `tool` and returns its answer.
+///
+/// # Panics
+/// Panics when the transport does not answer with JSON-RPC.
+async fn mcp(
+    srv: &WyrdTestServer,
+    jwt: &str,
+    tool: &str,
+    operation: &str,
+    arguments: Value,
+) -> Value {
+    let version = "2026-07-28";
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": { "operation": operation, "arguments": arguments },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientInfo": { "name": "seat-journey", "version": "1" },
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    });
+    let request = Request::post("/mcp")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", version)
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", tool)
+        .body(Body::from(call.to_string()))
+        .expect("request builds");
+    let answer = srv
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("MCP responds");
+    let bytes = axum::body::to_bytes(answer.into_body(), 1 << 22)
+        .await
+        .expect("the answer reads");
+    let text = String::from_utf8_lossy(&bytes);
+    let message = text.lines().find_map(|line| line.strip_prefix("data:"));
+    serde_json::from_str(message.unwrap_or(&text).trim()).expect("a JSON-RPC answer")
 }

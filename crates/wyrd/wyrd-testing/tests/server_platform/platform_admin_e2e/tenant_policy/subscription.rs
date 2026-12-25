@@ -17,7 +17,7 @@ use wyrd_testing::principal::within_propagation;
 use super::*;
 
 /// Upgrades, renewals, invoices and scheduled changes.
-mod cycles;
+pub(crate) mod cycles;
 
 /// The fixture workspace's subscription route.
 const SUBSCRIPTION: &str = "/v1/tenants/test-tenant-1/tenant/subscription";
@@ -825,7 +825,7 @@ async fn only_a_configured_authority_makes_a_deployment_commercial() {
             (Method::POST, SUBSCRIPTION),
             (
                 Method::DELETE,
-                "/v1/tenants/test-tenant-1/tenant/subscription/scheduled",
+                "/v1/tenants/test-tenant-1/tenant/subscription/scheduled/01890000-0000-7000-8000-000000000000",
             ),
             (Method::POST, "/v1/billing/notices"),
         ] {
@@ -843,16 +843,20 @@ async fn only_a_configured_authority_makes_a_deployment_commercial() {
 }
 
 /// The hosted status is one metadata statement however long the workspace's
-/// billing history, and asks neither Bifrost nor the authority.
+/// billing history, and the operator's view of a subscribed workspace three
+/// however many retention rules it has as well. Neither asks Bifrost or the
+/// authority.
 ///
 /// # Panics
 /// Panics when the read grows with history or leaves PostgreSQL.
 #[tokio::test]
-async fn the_status_read_costs_one_statement_however_long_the_history() {
-    let capture = StatementCapture::installed(&["read_subscription"]);
+async fn subscription_reads_cost_fixed_statements_however_long_the_history() {
+    let capture = StatementCapture::installed(&["read_subscription", "read_operator_resources"]);
     let simulator = BillingSimulator::start().expect("simulator starts");
     let srv = selling(&simulator).await;
     let admin = user(&srv, "history-admin", &["admin"]).await;
+    let session = operator(&srv).await;
+    let operator_uri = format!("/platform/tenants/{}/policy", srv.data_tenant_id());
     let superuser = srv
         .pg_fixture()
         .superuser_pool()
@@ -871,7 +875,7 @@ async fn the_status_read_costs_one_statement_however_long_the_history() {
                     jsonb_build_array(jsonb_build_object(
                         'operation_id', NULL, 'plan', $2, 'base_amount', '15',
                         'effective_at', 'epoch'::timestamptz + make_interval(months => g),
-                        'added_bytes', 0, 'tax', NULL))
+                        'added_bytes', 0, 'receipt', NULL))
                FROM generate_series($3::int, $4::int) g",
         )
         .bind(srv.data_tenant_id().as_uuid())
@@ -881,6 +885,16 @@ async fn the_status_read_costs_one_statement_however_long_the_history() {
         .execute(&mut *history)
         .await
         .expect("history seeds");
+        sqlx::query(
+            "INSERT INTO vala.operator_expiration_rules (data_tenant_id, fqn, horizon_amount, horizon_unit)
+             SELECT $1, 'bifrost.datasets.rule_' || g, 30, 'days' FROM generate_series($2::int, $3::int) g",
+        )
+        .bind(srv.data_tenant_id().as_uuid())
+        .bind(first)
+        .bind(last)
+        .execute(&mut *history)
+        .await
+        .expect("operator rules seed");
         history.commit().await.expect("history commits");
         capture.take();
         let _ = capture.take_submissions();
@@ -894,12 +908,28 @@ async fn the_status_read_costs_one_statement_however_long_the_history() {
             "the latest term is the one shown"
         );
         // Everything the handler ran but its transaction's own framing.
-        let mut statements = capture.take();
-        statements.retain(|(_, sql)| {
-            let sql = sql.trim();
-            sql != "COMMIT" && !sql.starts_with("SELECT set_config('app.current_tenant'")
-        });
+        let product = |mut statements: Vec<(String, String)>| {
+            statements.retain(|(_, sql)| {
+                let sql = sql.trim();
+                sql != "COMMIT" && !sql.starts_with("SELECT set_config('app.current_tenant'")
+            });
+            statements
+        };
+        let statements = product(capture.take());
         assert_eq!(statements.len(), 1, "{last} cycles: {statements:?}");
+        let (code_, body) = platform(&srv, &session, Method::GET, &operator_uri, None).await;
+        assert_eq!(code_, StatusCode::OK, "{body}");
+        assert!(body["subscription"].is_object(), "{body}");
+        assert_eq!(
+            body["resources"]["retention"].as_array().map(Vec::len),
+            usize::try_from(last).ok()
+        );
+        let statements = product(capture.take());
+        assert_eq!(
+            statements.len(),
+            3,
+            "{last} rules and cycles: {statements:?}"
+        );
         assert_eq!(capture.take_submissions(), 0);
     }
     assert_eq!(simulator.requests(), []);

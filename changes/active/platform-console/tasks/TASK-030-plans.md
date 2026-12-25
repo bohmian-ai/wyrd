@@ -29,13 +29,14 @@ An administrator of a hosted workspace opens Usage and sees the current billing 
 ### Behavior
 
 - `wyrd.subscription_cycles` (migration `20261209100000`, STORE-1 "Policy and subscription") holds one row per billing period: its grant segments, measured use, scheduled change, invoice, credits and undercharge. It leads with `data_tenant_id` and forces RLS, and a trigger lets only an operator session write it. No migration outside STORE-1 was needed.
-- The row is control metadata, not usage or audit history. STORE-1 names its cycle anchor, grant boundaries, correction identities and scheduled changes, and hosted status may cost only one local metadata statement and no Bifrost query. Usage history stays in `bifrost.system.usage_hourly`; the row keeps one refreshed byte total per segment, as `wyrd.tenant_storage_summary` does for storage. The invoice, credit and undercharge fields are the state that keeps each from being issued twice.
+- STORE-1 as amended on trunk in `902f5b23eb` authorizes every field of that row: "Preserve cycle anchor, grant boundaries, refreshed per-segment byte totals (measured in the background from `bifrost.system.usage_hourly`), non-secret issued invoice line amounts, provider-supplied tax and total, correction identities and amounts, and scheduled changes across restart. No provider secrets, card details or raw events."
 - `wyrd-gateway::charges` is the only charge calculation. Quotes, the running total, invoices, the operator's view and the calendar estimate's ingress line all use it.
 - Changing plan needs `policy:write`, the current policy and catalog revisions, and a quote priced at most 15 minutes ago by the server's clock. A plan that keeps data for less time also needs an explicit acknowledgment.
-- An upgrade is paid first. The authority's confirmation adds a segment to the running period, so earlier excess and unused bytes stay. A downgrade or cancellation is stored and applied at renewal without asking the authority.
-- The reconcile worker renews each period on its original anniversary, measures its accepted bytes from Bifrost by acceptance time, and issues one invoice 24 hours after renewal. Excess it cannot verify by then is left out. A later overcharge becomes a credit for the difference. A later shortfall is shown on the status and added to the next invoice only.
+- An upgrade is paid first. The authority's confirmation adds a segment to the running period, so earlier excess and unused bytes stay. A downgrade or cancellation is stored and applied at renewal without asking the authority. Undo names the scheduled change it was shown; when another administrator replaced that change, it is refused and the newer one stays.
+- The reconcile worker renews each period on its original anniversary, measures its accepted bytes from Bifrost by acceptance time, and issues one invoice 24 hours after renewal. Excess it cannot verify by then is left out. A later overcharge becomes a credit for the difference, refunded or taken off an unpaid invoice. A later shortfall is shown on the status and added to the next invoice only.
+- Price, paid amount and invoice are separate. A renewal counts as paid only once the authority's receipt says its invoice was collected; the worker asks again hourly until then. Tax and total come only from the authority and stay absent until it supplies them.
 - The plan's monthly ingress allowance is now measured over the billing period, not the calendar month. The plan's default retention applies wherever the operator sets no default.
-- Members past the plan's limit refuse new metered work with `WYRD_AUTH_409_MEMBER_LIMIT_REACHED`. Reads, cleanup and member removal continue. Storage past the limit refuses new files only, as before.
+- A workspace over its plan's seats is refused every write with `WYRD_AUTH_409_MEMBER_LIMIT_REACHED`, on HTTP and MCP, unless the route or operation is listed as still available. Those are reads, cleanup, ending accepted work, plan and limit changes, and access, sign-in and secret administration. A new write is refused by default. A member whose access was revoked no longer holds a seat. Storage past the limit refuses new files only, as before.
 
 ### Acceptance
 
@@ -43,16 +44,21 @@ An administrator of a hosted workspace opens Usage and sees the current billing 
 |---|---|
 | 1. Quote, administrator and revision rechecked | `racing_administrators_reserve_one_change_and_only_the_authority_grants_it` (stale revisions, missing acknowledgment, viewer refused); `an_upgrade_adds_to_the_running_cycle_and_keeps_earlier_charges` (a quote 16 minutes old and one from the future are refused); `an_outage_pauses_only_checkout` (lapsed administrator) |
 | 1. Both OSS views | `only_a_configured_authority_makes_a_deployment_commercial` (all four routes are 404, unpriced and priced); browser case "available: an administrator of a deployment that sells nothing is offered nothing" (one priced and one unpriced workspace: no section, no status call) |
-| 1. Local status | `the_status_read_costs_one_statement_however_long_the_history` (1 and 50 periods, no Bifrost read, no authority call) |
+| 1. Local status | `subscription_reads_cost_fixed_statements_however_long_the_history` (1 and 50 periods and retention rules: status one statement, operator read three, no Bifrost read, no authority call); `the_operator_read_is_one_wave` on a selling deployment |
 | 1. Refresh, return, sign-out, tenant switch | browser case "hosted: an administrator buys, upgrades and cancels a plan through the simulated checkout" |
 | 2. Midpoint $17 and 37.5 GiB, $5 kept, then 35.5 GiB and $37 | `charges::upgrades_add_prospectively_and_keep_what_accrued` (exact); `an_upgrade_adds_to_the_running_cycle_and_keeps_earlier_charges` (through payment, metering, status and the operator view, then a second upgrade) |
 | 2. Clamped anniversaries, exact boundaries | `cycles_keep_their_anniversary_and_apply_one_scheduled_change` (SQL) |
 | 2. Tighter limits and overrides | the racing journey (operator's 30 replaces the plan's one seat; the workspace's own 40 stays) and the upgrade journey (own limit of 3 survives two upgrades) |
-| 2. Seats and storage apart, retention warning, downgrade, cancel, undo | `a_lower_plan_waits_for_renewal_and_can_be_undone`; `SubscriptionSection.dom.test.tsx` |
+| 2. Seats and storage apart, retention warning, downgrade, cancel | `a_lower_plan_waits_for_renewal_and_can_be_undone`; `SubscriptionSection.dom.test.tsx` |
+| 2. Undo with two administrators | same journey: one undoes, the other schedules a replacement, the stale undo is a 409 and the replacement stays |
+| 2. Over seats | same journey: ingest, a connection, a destination and an MCP write are refused; reads, a query, a delete, own limits and a new checkout work; an operator limit and revoking two members each restore writes |
 | 3. $0.59 aggregate | `charges::invoice_lines_round_the_aggregate_once_half_up`; `a_closed_cycle_is_billed_once_in_its_own_period` (100 metered deliveries) |
 | 3. New allowance at renewal, late bytes in the window | `a_closed_cycle_is_billed_once_in_its_own_period`: the hundredth delivery reports after renewal, is billed to the closed period, and the new allowance stays whole |
-| 3. Invoice preserved, corrections once | same journey (one invoice, one undercharge notice, one credit across repeated passes); `cycles::an_invoice_is_issued_once_and_an_overcharge_credited_once`; `cycles::a_shortfall_is_noticed_and_billed_on_the_next_invoice_only` |
-| 3. Actual tax or unavailable | the billing journey (receipt tax 1.25), the upgrade journey (unknown tax is absent, not zero), and the DOM test |
+| 3. Accrued, invoiced, paid | same journey: paid stays $0 through the window, an outage and an uncollected invoice, then becomes $15 on collection |
+| 3. Undercharge | same journey: noticed once, more than 24 hours before the next invoice adds it, absent from the third invoice |
+| 3. Overcharge, paid and unpaid | `an_overcharge_is_credited_once_whether_or_not_the_invoice_was_paid`: an upgrade confirmed after invoicing turns $51 into $49; one $2 credit is refunded, or reduces what a later collection takes |
+| 3. Invoice preserved, corrections once | `cycles::an_invoice_is_issued_once_and_an_overcharge_credited_once`; `cycles::a_shortfall_is_noticed_and_billed_on_the_next_invoice_only` |
+| 3. Actual tax and total | the billing journey (8% gives $1.25 and $16.84, exempt gives $0 and $16, not calculated leaves both absent), the credit journey ($0.20 and $2.20), the DOM test and both hosted browser cases |
 
 `crates/wyrd/wyrd-gateway/fixtures/pricing-cases.csv` is an unchanged copy of the packet's independent amounts, so the test outlives the packet.
 
@@ -63,23 +69,49 @@ An administrator of a hosted workspace opens Usage and sees the current billing 
 
 ### Limits of this proof
 
-- The journeys move stored periods into the past with SQL to reach an anniversary. Payments, renewal, metering, invoicing and delivery run through the real code.
-- The credit journey alters the stored invoice line to create an overcharge, because the meter only ever adds bytes.
-- Configuration writes that never ask for admission, such as notification destinations, are not refused over the seat limit.
+- The journeys move stored periods into the past, and shorten later ones, with SQL to reach an anniversary. Payments, renewal, metering, invoicing and delivery run through the real code.
+- After a member's access is revoked, writes resume when the policy cache next reconciles, within about a minute. The journey allows 90 seconds.
 - An undercharge is announced on the Usage page only; no email is sent.
 
-### Commands
+### Visual comparison (VIS-1, AC-1)
 
-```sh
-cargo clippy --keep-going --locked -p wyrd-spec -p wyrd-gateway -p wyrd-sql -p vala-sql -p wyrd-server-auth -p wyrd-server-analytics -p wyrd-server-platform -p wyrd-server-verification -p wyrd-server -p wyrd-testing --all-targets -- -D warnings   # WYRD_REQUIRE_SPA=1
-cargo nextest run --locked -p wyrd-gateway -p wyrd-spec -p wyrd-server-platform -p wyrd-server-auth -p wyrd-server --lib -E 'not test(pg_tests) & (test(charges::) | test(pricing::) | test(subscription) | test(tenant_policy) | test(billing))'
-scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner; cargo nextest run --locked -p wyrd-sql -p vala-sql -p wyrd-server-auth -E "test(pg_subscriptions) | test(pg_table_expiration) | (package(wyrd-sql) & test(subscription)) | (package(wyrd-sql) & test(tenant_polic)) | (package(vala-sql) & test(usage)) | (package(vala-sql) & test(forge_catalog)) | (package(wyrd-server-auth) & test(tenant_policy::pg_tests))"'
-mise run dev:journey -- server_platform 'test(platform_admin_e2e::tenant_policy)'
-mise run dev:journey -- scribe 'test(ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_outage)'
-mise run codegen:check
-mise run ui:check
-uv run python scripts/check_tenant_isolation.py
-mise run check:deps
-flock /tmp/wyrd-identity-providers.lock env WYRD_UI_FILTER='^hosted: |sells nothing' mise run test:identity:ui
-flock /tmp/wyrd-identity-providers.lock env WYRD_UI_FILTER='raises a workspace' mise run test:identity:ui
-```
+Captured from the real pages at 1440, 1280 and 390 pixels in both themes (Usage also at 820), and compared with the approved studies `usage/c`, `subscription`, `lifecycle/{c,active,pending,cancel,narrow}`, `billing/{active,c}` and `quota/{c,saved,blocked,remove,narrow}`.
+
+| Page and states | Finding |
+|---|---|
+| Usage | Matches: month switch, daily chart, source table and the four figures on the right, stacked below at 1280 and narrower. |
+| Subscription: no plan, preview, waiting, paid, scheduled | The first capture did not match: it listed plans in rows and had no meters. Fixed. It now has the approved summary with ingress and storage meters, the plan comparison with the chosen plan tinted, and the preview beside it ending in the amount due and the action. It stacks in that order at 390. |
+| Billing: renewed and paid, over seats, shortfall noticed | Matches: latest invoice on the right with lines, tax, total and payment; a preview takes its place while a plan is chosen. |
+| Platform Resources: editing, conflict, saved, blocked, removing, subscribed | Matches. The billing period of a subscribed workspace is an added panel under the limits, in the same card style. |
+
+Differences kept on purpose:
+
+- The subscription is a section of Usage, not a page of its own, so it needs no second route or read.
+- The comparison shows every plan on offer, not two. Beside an open panel at 1280, and at 390, its last columns scroll inside the table while the feature names stay in place.
+- The preview lists its consequences as labelled facts, not a timeline, and does not estimate tax before the authority calculates it.
+- Waiting and scheduled changes are a notice under the summary, not a panel beside it. Waiting offers Continue to payment, which returns to the same checkout, where the study offers Check payment status.
+- Payment recovery and invoice history stay with the billing provider.
+
+Seen but not changed: the Settings sidebar lists Integrations twice, once for notifications and once for GitHub. That predates this task.
+
+The browser cases also check, at every width, that nothing is cut off outside a scrolling box, that the main controls are reached by Tab with a visible outline, and that no page threw an error.
+
+### Commands and outcomes
+
+Run on the committed tree. Clippy used `WYRD_REQUIRE_SPA=1`.
+
+| Command | Outcome |
+|---|---|
+| `cargo clippy --keep-going --locked -p wyrd-spec -p wyrd-gateway -p wyrd-sql -p vala-sql -p wyrd-server-auth -p wyrd-server-analytics -p wyrd-server-http -p wyrd-server-mcp -p wyrd-server-platform -p wyrd-server-verification -p wyrd-server -p wyrd-testing --all-targets -- -D warnings` | pass, no warnings |
+| `cargo nextest run --locked -p wyrd-gateway -p wyrd-spec -p wyrd-server-platform -p wyrd-server-auth -p wyrd-server-http -p wyrd-server-mcp -p wyrd-server --lib -E 'not test(pg_tests) & (test(charges::) \| test(pricing::) \| test(subscription) \| test(tenant_policy) \| test(billing) \| package(wyrd-server-mcp) \| package(wyrd-server-http))'` | pass, 72 of 72 |
+| `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner; cargo nextest run --locked -p wyrd-sql -p vala-sql -p wyrd-server-auth -E "test(pg_subscriptions) \| test(pg_table_expiration) \| (package(wyrd-sql) & test(subscription)) \| (package(wyrd-sql) & test(tenant_polic)) \| (package(vala-sql) & test(usage)) \| (package(vala-sql) & test(forge_catalog)) \| (package(wyrd-server-auth) & test(tenant_policy::pg_tests))"'` | pass, 33 of 33 |
+| `mise run dev:journey -- server_platform 'test(platform_admin_e2e::tenant_policy)'` | pass, 21 of 21. An earlier run failed `a_closed_cycle_is_billed_once_in_its_own_period` on a key collision in its own period-shifting helper; fixed there, then passed four more repeats |
+| `mise run dev:journey -- server_transport 'test(pg_openapi_contract)'` | pass, 30 of 30 |
+| `mise run ui:check` | pass, 175 tests |
+| `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_CAPTURE_DIR=/tmp/t030/shots WYRD_UI_VISUAL_OUT_DIR=/tmp/t030/shots WYRD_UI_FILTER='^hosted: \|sells nothing\|raises a workspace\|usage-only member' mise run test:identity:ui` | pass, 6 browser cases, 108 captures |
+| `mise run codegen:check` | pass |
+| `mise run check:deps` | pass |
+| `mise run fmt:check` | pass |
+| `uv run python scripts/check_tenant_isolation.py` | pass |
+
+`mise run dev:journey -- scribe 'test(ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_outage)'` passed 1 of 1 on `1ed5d4e862` and was not rerun; nothing it covers changed since.

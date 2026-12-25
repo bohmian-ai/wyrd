@@ -14,9 +14,9 @@ use wyrd_gateway::{CycleCharges, GatewayCost, prorate};
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::subscription::{
-    CycleCredit, CycleInvoice, CycleSegment, CycleUndercharge, InvoiceLine, InvoiceLineKind,
-    SubscriptionCatalog, SubscriptionChange, SubscriptionLimits, SubscriptionOffer,
-    SubscriptionPlan, SubscriptionQuote, SubscriptionTerm, SubscriptionUsage,
+    BillingReceipt, CheckoutPayment, CycleCredit, CycleInvoice, CycleSegment, CycleUndercharge,
+    InvoiceLine, InvoiceLineKind, SubscriptionCatalog, SubscriptionChange, SubscriptionLimits,
+    SubscriptionOffer, SubscriptionPlan, SubscriptionQuote, SubscriptionTerm, SubscriptionUsage,
 };
 use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
 use wyrd_spec::vala::expiration::ExpirationHorizon;
@@ -40,6 +40,10 @@ const CLOSING_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Interval before documents the authority has not accepted are sent again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Interval between questions whether an accepted invoice was paid, or what tax
+/// a document came to.
+const PAYMENT_INTERVAL: Duration = Duration::from_hours(1);
 
 /// Interval between looks for corrections of an issued invoice.
 const CORRECTION_INTERVAL: Duration = Duration::from_hours(24);
@@ -207,18 +211,44 @@ pub(super) fn offers(
     Ok(offers)
 }
 
-/// `cycle` as its workspace and the platform operator see it.
+/// The current cycle of `row` as its workspace and the platform operator see it;
+/// `None` for a workspace that never had a paid plan.
+///
+/// A checkout's segment is paid by its own confirmation. A renewal is paid only
+/// once the authority says the previous cycle's invoice was.
 ///
 /// # Errors
 /// Returns `Internal` when the stored cycle has no terms.
-pub(super) fn term(cycle: &SubscriptionCycleRow) -> Result<SubscriptionTerm, WyrdError> {
+pub(super) fn term(row: &SubscriptionStatusRow) -> Result<Option<SubscriptionTerm>, WyrdError> {
+    let Some(cycle) = row.cycle() else {
+        return Ok(None);
+    };
     let segment = latest(cycle)?;
     let base = sum(cycle.segments.iter().map(|segment| &segment.base_amount));
-    let taxes: Option<Vec<&Decimal>> = cycle
+    let settled = |receipt: &BillingReceipt| receipt.paid_at.is_some();
+    let renewal = row
+        .cycles
+        .get(1)
+        .and_then(|previous| previous.invoice.as_ref())
+        .filter(|invoice| invoice.receipt.as_ref().is_some_and(settled))
+        .into_iter()
+        .flat_map(|invoice| &invoice.lines)
+        .filter(|line| line.kind == InvoiceLineKind::Renewal)
+        .map(|line| &line.amount);
+    let checkouts: Vec<_> = cycle
         .segments
         .iter()
-        .map(|segment| segment.tax.as_ref())
+        .filter_map(|segment| Some((&segment.base_amount, segment.receipt.as_ref()?)))
         .collect();
+    let every = |part: fn(&BillingReceipt) -> Option<&Decimal>| {
+        let known: Option<Vec<_>> = checkouts.iter().map(|(_, receipt)| part(receipt)).collect();
+        known.map(|known| sum(known).to_decimal())
+    };
+    let checkout = (!checkouts.is_empty()).then(|| CheckoutPayment {
+        amount: sum(checkouts.iter().map(|(amount, _)| *amount)).to_decimal(),
+        tax: every(|receipt| receipt.tax.as_ref()),
+        total: every(|receipt| receipt.total.as_ref()),
+    });
     let usage = cycle.usage.as_ref().and_then(|usage| {
         let charges = CycleCharges::new(&cycle.segments, &usage.accepted_bytes)?;
         let excess = charges.excess();
@@ -230,7 +260,7 @@ pub(super) fn term(cycle: &SubscriptionCycleRow) -> Result<SubscriptionTerm, Wyr
             measured_at: usage.measured_at,
         })
     });
-    Ok(SubscriptionTerm {
+    Ok(Some(SubscriptionTerm {
         operation_id: segment.operation_id,
         plan: segment.plan.clone(),
         starts_at: cycle.starts_at,
@@ -241,10 +271,16 @@ pub(super) fn term(cycle: &SubscriptionCycleRow) -> Result<SubscriptionTerm, Wyr
             .map(|segment| segment.added_bytes)
             .sum(),
         base_amount: base.to_decimal(),
-        base_tax: taxes.map(|taxes| sum(taxes).to_decimal()),
+        paid_amount: sum(checkouts
+            .iter()
+            .filter(|(_, receipt)| settled(receipt))
+            .map(|(amount, _)| *amount)
+            .chain(renewal))
+        .to_decimal(),
+        checkout,
         usage,
         scheduled: cycle.scheduled.as_ref().map(|change| change.0.clone()),
-    })
+    }))
 }
 
 /// Bills an ended `cycle` as far as `now` allows, and says when to look again;
@@ -363,31 +399,52 @@ pub(super) fn settle(
                 });
         }
     }
+    let correctable = now < next.ends_at + RECONCILIATION_WINDOW
+        || (renewal.plan.is_paid() && next.invoice.is_none());
     Ok(if unsent(cycle).next().is_some() {
         Some(RETRY_INTERVAL)
-    } else if now < next.ends_at + RECONCILIATION_WINDOW
-        || (renewal.plan.is_paid() && next.invoice.is_none())
-    {
-        Some(CORRECTION_INTERVAL)
-    } else {
+    } else if !correctable {
         None
+    } else if open(cycle).next().is_some() {
+        Some(PAYMENT_INTERVAL)
+    } else {
+        Some(CORRECTION_INTERVAL)
     })
 }
 
-/// The identities of `cycle`'s documents the authority has not accepted yet. An
+/// `cycle`'s documents and their receipts, the invoice before its credits. An
 /// invoice for nothing is never sent.
-pub(super) fn unsent(cycle: &SubscriptionCycleRow) -> impl Iterator<Item = Uuid> + '_ {
+fn documents(
+    cycle: &SubscriptionCycleRow,
+) -> impl Iterator<Item = (Uuid, Option<&BillingReceipt>)> {
     let invoice = cycle
         .invoice
         .iter()
-        .filter(|invoice| invoice.receipt.is_none() && !invoice.subtotal.is_zero())
-        .map(|invoice| invoice.invoice_id);
+        .filter(|invoice| !invoice.subtotal.is_zero())
+        .map(|invoice| (invoice.invoice_id, invoice.receipt.as_ref()));
     let credits = cycle
         .credits
         .iter()
-        .filter(|credit| credit.receipt.is_none())
-        .map(|credit| credit.credit_id);
+        .map(|credit| (credit.credit_id, credit.receipt.as_ref()));
     invoice.chain(credits)
+}
+
+/// The identities of `cycle`'s documents the authority has not accepted yet.
+fn unsent(cycle: &SubscriptionCycleRow) -> impl Iterator<Item = Uuid> {
+    documents(cycle).filter_map(|(id, receipt)| receipt.is_none().then_some(id))
+}
+
+/// The identities of `cycle`'s documents the authority still has something to
+/// say about: not accepted yet, an unpaid invoice, or a total it has not
+/// calculated. Sending one again only reads its current receipt.
+pub(super) fn open(cycle: &SubscriptionCycleRow) -> impl Iterator<Item = Uuid> {
+    let invoice = cycle.invoice.as_ref().map(|invoice| invoice.invoice_id);
+    documents(cycle).filter_map(move |(id, receipt)| {
+        let settled = receipt.is_some_and(|receipt| {
+            receipt.total.is_some() && (receipt.paid_at.is_some() || Some(id) != invoice)
+        });
+        (!settled).then_some(id)
+    })
 }
 
 #[cfg(test)]
@@ -430,7 +487,7 @@ mod tests {
                 plan: individual(),
                 base_amount: "15".parse().expect("a decimal"),
                 added_bytes: 25 * GIB,
-                tax: None,
+                receipt: None,
             }]),
             usage: None,
             scheduled: None,

@@ -21,8 +21,8 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::Decimal;
 use wyrd_spec::ids::SubscriptionOperationId;
 use wyrd_spec::subscription::{
-    CycleCredit, CycleInvoice, CycleSegment, CycleUndercharge, CycleUsage, ScheduledChange,
-    SubscriptionChange, SubscriptionPlan, SubscriptionQuote,
+    BillingReceipt, CycleCredit, CycleInvoice, CycleSegment, CycleUndercharge, CycleUsage,
+    ScheduledChange, SubscriptionChange, SubscriptionPlan, SubscriptionQuote,
 };
 use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
 
@@ -199,7 +199,7 @@ SELECT p.revision AS policy_revision, statement_timestamp() AS read_at,
             WHERE data_tenant_id = p.data_tenant_id
             ORDER BY starts_at DESC LIMIT 2) c) AS cycles,
        (SELECT count(*) FROM wyrd.auth_users u
-         WHERE u.data_tenant_id = p.data_tenant_id AND u.status <> 'deleted') AS members,
+         WHERE u.data_tenant_id = p.data_tenant_id AND u.status = 'active') AS members,
        s.standalone_bytes
   FROM wyrd.tenant_policies p
   LEFT JOIN wyrd.tenant_storage_summary s ON s.data_tenant_id = p.data_tenant_id
@@ -377,7 +377,7 @@ pub struct SubscriptionStatusRow {
     pub pending: Option<Json<SubscriptionOperationRow>>,
     /// The two latest cycles, newest first.
     pub cycles: Json<Vec<SubscriptionCycleRow>>,
-    /// Members the workspace has.
+    /// Members with access; one whose access was revoked holds no seat.
     pub members: i64,
     /// Latest measured standalone storage.
     pub standalone_bytes: Option<i64>,
@@ -461,6 +461,8 @@ pub struct Payment {
     pub confirmed_at: DateTime<Utc>,
     /// Tax the authority charged on it, when it says.
     pub tax: Option<Decimal>,
+    /// Total the authority charged with tax, when it says.
+    pub total: Option<Decimal>,
 }
 
 /// Grants the terms `operation_id` pinned in the caller's operator transaction.
@@ -502,7 +504,12 @@ pub async fn confirm(
         plan: row.plan.0.clone(),
         base_amount: quote.amount_due,
         added_bytes: quote.added_bytes,
-        tax: payment.tax.clone(),
+        receipt: Some(BillingReceipt {
+            provider_reference: settlement.provider_reference.to_owned(),
+            tax: payment.tax.clone(),
+            total: payment.total.clone(),
+            paid_at: Some(payment.confirmed_at),
+        }),
     };
     let (starts_at, ends_at) = if quote.change == SubscriptionChange::Start {
         // Free cycles the payment overlaps give way; a paid one never does.
@@ -707,7 +714,7 @@ pub async fn renew(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<()
             plan: plan.clone(),
             base_amount: plan.pricing.base_fee.clone(),
             added_bytes: plan.included_bytes(),
-            tax: None,
+            receipt: None,
         };
         let anchor = if last.plan.is_paid() && !plan.is_paid() {
             current.ends_at
@@ -762,21 +769,27 @@ pub async fn schedule(
     Ok(true)
 }
 
-/// Drops the change scheduled for the end of `tenant`'s current cycle, in the
-/// caller's operator transaction; the cycle, its use and its grants stay as
-/// they are. Returns `false` when nothing is scheduled any more.
+/// Drops the change `request_id` scheduled for the end of `tenant`'s current
+/// cycle, in the caller's operator transaction; the cycle, its use and its
+/// grants stay as they are. Returns `false`, changing nothing, when that change
+/// is no longer the scheduled one, so nobody undoes a change they never saw.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement, including outside an
 /// operator session.
-pub async fn undo(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<bool, Error> {
+pub async fn undo(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    request_id: Uuid,
+) -> Result<bool, Error> {
     lock_policy(conn, tenant).await?;
     let undone = sqlx::query(
         "UPDATE wyrd.subscription_cycles SET scheduled = NULL
-          WHERE data_tenant_id = $1 AND scheduled IS NOT NULL
+          WHERE data_tenant_id = $1 AND scheduled->>'request_id' = $2::text
             AND ends_at > statement_timestamp()",
     )
     .bind(tenant.as_uuid())
+    .bind(request_id.to_string())
     .execute(&mut **conn.transaction())
     .await?
     .rows_affected()

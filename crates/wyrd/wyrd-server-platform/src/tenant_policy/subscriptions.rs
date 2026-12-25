@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Path, State};
 use chrono::{DateTime, TimeDelta, Utc};
 use http::{HeaderMap, StatusCode};
 use reqwest::Method;
@@ -38,7 +38,7 @@ use wyrd_auth_oidc::{ScreenedHttp, read_bounded_body};
 use wyrd_runtime::Permission;
 use wyrd_server_auth::audit;
 use wyrd_server_auth::tenant_policy::unavailable;
-use wyrd_server_http::WyrdErrorResponse;
+use wyrd_server_http::{TenantKey, WyrdErrorResponse};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::BrowserSessionView;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
@@ -174,6 +174,8 @@ impl Subscriptions {
         Ok(BillingReceipt {
             provider_reference: receipt.provider_reference,
             tax: receipt.tax,
+            total: receipt.total,
+            paid_at: receipt.paid_at,
         })
     }
 
@@ -249,6 +251,7 @@ impl Subscriptions {
                 let payment = Payment {
                     confirmed_at,
                     tax: record.tax.clone(),
+                    total: record.total.clone(),
                 };
                 subscriptions::confirm(&mut conn, tenant, operation, settlement, &payment).await
             }
@@ -403,10 +406,10 @@ impl Subscriptions {
                     }
                 })
                 .await?;
-            if cycles::unsent(&settled).next().is_none() {
+            if cycles::open(&settled).next().is_none() {
                 continue;
             }
-            let receipts = self.deliver_unsent(tenant, &settled).await;
+            let receipts = self.deliver_open(tenant, &settled).await;
             self.settle_cycle(state, tenant, &settled, |fresh| {
                 for (id, receipt) in &receipts {
                     if let Some(invoice) = &mut fresh.invoice
@@ -461,10 +464,11 @@ impl Subscriptions {
         Ok(fresh)
     }
 
-    /// Hands every document of `cycle` the authority has not accepted to it, the
-    /// invoice before its credits, and returns the receipts; a failure is logged
-    /// and leaves the rest for the next pass, under the same identities.
-    async fn deliver_unsent(
+    /// Hands every open document of `cycle` to the authority, the invoice before
+    /// its credits, and returns the current receipts; one it already accepted
+    /// only answers whether it was paid since. A failure is logged and leaves
+    /// the rest for the next pass, under the same identities.
+    async fn deliver_open(
         &self,
         tenant: DataTenantId,
         cycle: &SubscriptionCycleRow,
@@ -473,7 +477,7 @@ impl Subscriptions {
         let Some(invoice) = &cycle.invoice else {
             return receipts;
         };
-        for id in cycles::unsent(cycle) {
+        for id in cycles::open(cycle) {
             let delivered = if id == invoice.invoice_id {
                 let document = AuthorityInvoice {
                     tenant_id: tenant,
@@ -656,7 +660,7 @@ async fn read_subscription(
         catalog_revision: catalog.revision.clone(),
         quoted_at: row.read_at,
         offers: cycles::offers(catalog, &row)?,
-        term: row.cycle().map(cycles::term).transpose()?,
+        term: cycles::term(&row)?,
         invoice: previous.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.0.clone())),
         credits: previous.map_or_else(Vec::new, |cycle| cycle.credits.0.clone()),
         // Once the next invoice carries it, its line shows it instead.
@@ -852,23 +856,27 @@ async fn change_subscription(
     ))
 }
 
-/// Drop the change scheduled for the end of the caller workspace's cycle. The
-/// cycle keeps its plan, dates, use and allowance; nothing is charged.
+/// Drop the change one request scheduled for the end of the caller workspace's
+/// cycle. The cycle keeps its plan, dates, use and allowance; nothing is
+/// charged. A change another administrator scheduled since is never dropped.
 ///
 /// # Errors
-/// Returns a stable Wyrd error without `policy:write`, when the change already
-/// applied, or when the store is unavailable.
+/// Returns a stable Wyrd error without `policy:write`, when that change already
+/// applied, was dropped or was replaced, or when the store is unavailable.
 #[utoipa::path(
     delete,
-    path = "/tenant/subscription/scheduled",
+    path = "/tenant/subscription/scheduled/{request_id}",
+    params(("request_id" = Uuid, Path, description = "The scheduled change's request_id, as the \
+        subscription read shows it")),
     responses(
-        (status = 204, description = "No change is scheduled"),
+        (status = 204, description = "That change is no longer scheduled"),
+        (status = 400, description = "The request id is not a UUID (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal lacks policy:write \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
-        (status = 409, description = "Nothing is scheduled any more; read the subscription again \
+        (status = 409, description = "That change is not the scheduled one any more; read the subscription again \
           (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
         (status = 503, description = "The policy store is unavailable \
           (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
@@ -879,6 +887,7 @@ async fn change_subscription(
 async fn undo_scheduled_change(
     State(state): State<PlatformState>,
     wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    path: Result<Path<(TenantKey, Uuid)>, PathRejection>,
 ) -> Result<StatusCode, WyrdErrorResponse> {
     audit::authorize(
         &state.auth,
@@ -888,19 +897,23 @@ async fn undo_scheduled_change(
         "tenant.subscription.undo",
         "tenant_policy",
     )?;
+    let Path((_, request_id)) = path.map_err(|_| WyrdError::Validation {
+        message: "request_id is not a UUID".to_owned(),
+        details: json!({ "field": "request_id" }),
+    })?;
     let operator = operator_pool(&state)?;
     let mut conn = operator
         .begin_platform_audited()
         .await
         .map_err(unavailable)?;
-    let undone = subscriptions::undo(&mut conn, caller.data_tenant_id)
+    let undone = subscriptions::undo(&mut conn, caller.data_tenant_id, request_id)
         .await
         .map_err(unavailable)?;
     conn.commit().await.map_err(unavailable)?;
     if undone {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(conflict("scheduled", "no plan change is scheduled").into())
+        Err(conflict("request_id", "this change is not scheduled any more").into())
     }
 }
 

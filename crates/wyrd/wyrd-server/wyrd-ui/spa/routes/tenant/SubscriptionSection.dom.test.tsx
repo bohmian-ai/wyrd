@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, test, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { BrowserSessionView, SubscriptionOffer, SubscriptionPlan, SubscriptionStatus, SubscriptionTerm } from '@spa/generated/contracts';
+import type { BillingReceipt, BrowserSessionView, SubscriptionOffer, SubscriptionPlan, SubscriptionStatus, SubscriptionTerm } from '@spa/generated/contracts';
 import { queryKeys } from '@spa/lib/queries';
 import { SubscriptionSection } from './SubscriptionSection';
 
@@ -26,7 +26,8 @@ const TERM: SubscriptionTerm = {
   ends_at: '2026-02-01T00:00:00Z',
   included_bytes: 62.5 * GIB,
   base_amount: '32',
-  base_tax: null,
+  paid_amount: '32',
+  checkout: { amount: '32', tax: null, total: null },
   usage: { accepted_bytes: 32 * GIB, remaining_bytes: 35.5 * GIB, excess_amount: '5', total_amount: '37', measured_at: AT },
   scheduled: null,
 };
@@ -90,22 +91,33 @@ test.each<[string, Partial<SubscriptionStatus>]>([
   ['bought', { term: TERM }],
 ])('a plan %s shows every digit it charges', async (_, status) => {
   const { host } = await shown(status);
-  expect(host.textContent).toContain('then $1.0049 per 1 GiB');
-  if (_ !== 'scheduled') expect(host.textContent).toContain('$1,234,567,890,123,456.789 per month');
+  expect(host.textContent).toContain(_ === 'scheduled' ? 'then $1.0049 per 1 GiB' : '$1,234,567,890,123,456.789');
+  if (_ === 'on offer') expect(host.textContent).toContain('$1.0049 per 1 GiB');
 });
 
 test('a running cycle shows what is left and owed, and never a tax nobody calculated', async () => {
   const { host } = await shown({ term: TERM });
-  expect(host.textContent).toContain('35.5 GiB of 62.5 GiB');
+  expect(host.textContent).toContain('32 GiB · 62.5 GiB included35.5 GiB left · $5.00 past the allowance');
   expect(host.textContent).toContain('$37.00');
-  expect(host.textContent).toContain('Tax paidNot available yet');
+  expect(host.textContent).toContain('Paid before tax$32');
+  expect(host.textContent).toContain('Tax at checkoutNot available yet');
+  expect(host.textContent).toContain('Charged at checkoutNot available yet');
+});
+
+test('a renewal is never called paid before its payment is confirmed', async () => {
+  const renewal: SubscriptionTerm = { ...TERM, base_amount: '15', paid_amount: '0', checkout: null };
+  const { host } = await shown({ term: renewal });
+  expect(host.textContent).toContain('Price this period$15');
+  expect(host.textContent).toContain('Not yet, the renewal is invoiced a day after it starts');
+  expect(host.textContent).not.toContain('at checkout');
 });
 
 test('a smaller plan names seats and storage apart and waits for its retention warning', async () => {
   const { host, button, press } = await shown({ term: TERM, offers: [OFFER] });
   expect(host.textContent).not.toContain('allowed');
+  expect([...host.querySelectorAll('thead th')].map((each) => each.textContent)).toEqual(['Plan features', 'Small', 'Metered']);
   await press('Choose Small');
-  expect(host.textContent).toContain('8 members, 1 allowed. New work is refused until 7 are removed.');
+  expect(host.textContent).toContain('8 members, 1 allowed. Changes and new work are refused until 7 lose access.');
   expect(host.textContent).toContain('35 GiB of standalone storage, 10 GiB allowed.');
   expect(host.textContent).toContain('Feb 1, 2026');
   expect(button('Schedule change')?.disabled).toBe(true);
@@ -113,8 +125,13 @@ test('a smaller plan names seats and storage apart and waits for its retention w
   expect(button('Schedule change')?.disabled).toBe(false);
 });
 
-test('an invoice shows its lines, its actual tax and what came back', async () => {
-  const receipt = { provider_reference: 'sim', tax: '1.25' };
+const PAID: BillingReceipt = { provider_reference: 'sim', tax: '1.25', total: '16.84', paid_at: AT };
+test.each<[string, BillingReceipt | null, BillingReceipt | null, string[]]>([
+  ['paid and refunded', PAID, { ...PAID, tax: '0.02', total: '0.22' }, ['Tax$1.25', 'Total$16.84', 'PaymentPaid Jan 16, 2026', 'Refunded$0.22 with tax']],
+  ['exempt and unpaid', { ...PAID, tax: '0', total: '15.59', paid_at: null }, { ...PAID, tax: '0', total: '0.2', paid_at: null }, ['Tax$0.00', 'Total$15.59', 'PaymentNot paid yet', 'Taken off this invoice$0.20 with tax']],
+  ['without a tax calculation', { ...PAID, tax: null, total: null }, { ...PAID, tax: null, total: null }, ['TaxNot available yet', 'TotalNot available yet', 'Refunded$0.20 before tax']],
+  ['during an outage', null, null, ['TaxNot available yet', 'TotalNot available yet', 'PaymentWaiting for the billing service', 'Credit waiting$0.20 before tax']],
+])('an invoice %s says only what the provider confirmed', async (_, receipt, returned, texts) => {
   const line = { from: TERM.starts_at, to: TERM.ends_at, plan: 'metered', bytes: null };
   const { host } = await shown({
     term: TERM,
@@ -130,8 +147,8 @@ test('an invoice shows its lines, its actual tax and what came back', async () =
       excess_withheld: false,
       receipt,
     },
-    credits: [{ credit_id: TERM.operation_id!, created_at: AT, amount: '0.2', receipt }],
+    credits: [{ credit_id: TERM.operation_id!, created_at: AT, amount: '0.2', receipt: returned }],
     undercharge: { amount: '1', noticed_at: AT },
   });
-  for (const text of ['$0.59', '$15.59', 'Tax$1.25', 'Credited$0.20', '$1.00 will be added to the next invoice']) expect(host.textContent).toContain(text);
+  for (const text of ['$0.59', '$15.59', '$1.00 will be added to the invoice after Feb 1, 2026', ...texts]) expect(host.textContent).toContain(text);
 });

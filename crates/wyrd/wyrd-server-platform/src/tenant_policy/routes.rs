@@ -652,9 +652,9 @@ async fn operator_sections(
             }
             let term = subscription
                 .as_ref()
-                .and_then(|row| row.cycle())
                 .map(super::cycles::term)
-                .transpose()?;
+                .transpose()?
+                .flatten();
             return Ok((row, retention, term));
         }
     }

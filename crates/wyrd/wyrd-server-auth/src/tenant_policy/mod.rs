@@ -111,7 +111,7 @@ pub struct TenantBudgets {
     /// The subscription's current cycle, which the plan's monthly ingress
     /// allowance covers instead of the calendar month; absent without one.
     pub cycle: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    /// Whether the tenant holds more members than its plan allows, which stops
+    /// Whether the tenant has more members with access than its plan allows, which stops
     /// new covered work until a member is removed or the plan changes.
     pub over_seat_limit: bool,
     /// When this replica read the row.
@@ -566,13 +566,14 @@ impl TenantPolicies {
     /// exhausted budget admits; tracking is reported by the usage and policy
     /// reads, not here. A tenant with no policy row is unbudgeted.
     ///
-    /// A tenant over its plan's seats is refused whatever it uses; reads,
-    /// cleanup, member removal and plan changes never call this, so an
-    /// administrator can always recover.
+    /// A tenant over its plan's seats is refused whatever it uses, so an
+    /// ordinary write asks with no `resources`. Reads, cleanup, access
+    /// administration and plan changes never call this, so an administrator can
+    /// always recover.
     ///
     /// # Errors
-    /// Returns `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` over the plan's seats, `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted
-    /// explicit `reject` budget on any of `resources`, and the retryable
+    /// Returns `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` over the plan's seats,
+    /// `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted explicit `reject` budget on any of `resources`, and the retryable
     /// `ServiceUnavailable` when there is no operator pool or the cold read
     /// fails.
     pub async fn admit(
@@ -588,8 +589,9 @@ impl TenantPolicies {
         };
         if budgets.over_seat_limit {
             return Err(WyrdError::MemberLimitReached {
-                message: "the workspace holds more members than its plan allows, so new work is \
-                          refused; an administrator can delete members or change the plan"
+                message: "the workspace has more members than its plan allows, so changes and new \
+                          work are refused; an administrator can revoke members' access or \
+                          change the plan"
                     .to_owned(),
                 details: json!({ "limit": "member_limit" }),
             });

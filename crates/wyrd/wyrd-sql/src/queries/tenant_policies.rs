@@ -76,7 +76,7 @@ pub struct TenantPolicyEntryRow {
     pub storage_stored_bytes: Option<i64>,
     /// Real reconciliation timestamp of the storage summary, when present.
     pub storage_measured_at: Option<DateTime<Utc>>,
-    /// Whether the tenant holds more members than its plan, or the operator's
+    /// Whether the tenant has more members with access than its plan, or the operator's
     /// override of the plan, allows.
     pub over_seat_limit: bool,
     /// Start of the subscription's current cycle; absent without one.
@@ -158,7 +158,7 @@ SELECT p.data_tenant_id, p.revision, p.has_budget,
        s.measured_at AS storage_measured_at,
        p.plan_resources->>'member_limit' IS NOT NULL AND EXISTS (
            SELECT 1 FROM wyrd.auth_users m
-            WHERE m.data_tenant_id = p.data_tenant_id AND m.status <> 'deleted'
+            WHERE m.data_tenant_id = p.data_tenant_id AND m.status = 'active'
            OFFSET COALESCE((p.operator_resources->>'member_limit')::integer,
                            (p.plan_resources->>'member_limit')::integer) LIMIT 1
        ) AS over_seat_limit,

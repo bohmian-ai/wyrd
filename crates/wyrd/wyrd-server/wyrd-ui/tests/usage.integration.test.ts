@@ -15,7 +15,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium, type Browser, type Locator, type Page } from 'playwright';
-import { afterAll, beforeAll, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import { browserContext, submitPasswordLogin } from './support/browser';
 import { SpaRequestRecorder } from './support/recorder';
 
@@ -31,17 +31,20 @@ type Fixture = {
   largeReader: Member;
   storageTenant: string;
   storageAdmin: Member;
+  billedTenant: string;
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture | null;
-if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader || !fixture.storageTenant || !fixture.storageAdmin) {
+if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader || !fixture.storageTenant || !fixture.storageAdmin || !fixture.billedTenant) {
   throw new Error('WYRD_UI_USAGE fixture is missing required fields');
 }
-const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader, storageTenant, storageAdmin } = fixture;
+const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader, storageTenant, storageAdmin, billedTenant } = fixture;
 const usagePage = (workspace: string) => `${origin}/t/${workspace}/settings/usage`;
 const widths = [1440, 1280, 820, 390];
 const timeout = 90_000;
 let chrome: Browser;
+/** Errors no page handled since the last case. */
+const uncaught: string[] = [];
 
 beforeAll(async () => {
   chrome = await chromium.launch();
@@ -51,11 +54,16 @@ afterAll(async () => {
   await chrome?.close();
 });
 
+afterEach(() => {
+  expect(uncaught.splice(0), 'no page threw').toEqual([]);
+});
+
 /** Sign `member` in to `workspace` on a fresh profile and record every request the page sends from then on. */
 async function signedIn(member: Member, workspace = tenant): Promise<{ page: Page; recorder: SpaRequestRecorder }> {
   const context = await chrome.newContext(browserContext);
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
+  page.on('pageerror', (error) => uncaught.push(String(error)));
   await page.goto(`${origin}/t/${workspace}/login`);
   await submitPasswordLogin(page, member.username, member.password);
   await page.waitForURL((url) => !url.pathname.endsWith('/login'));
@@ -146,6 +154,11 @@ async function capture(page: Page, name: string) {
 }
 
 const region = (page: Page, name: string) => page.getByRole('region', { name, exact: true });
+
+/** The value a labelled list inside `within` gives `label`. */
+function fact(within: Locator, label: string): Locator {
+  return within.locator('dt', { hasText: new RegExp(`^${label}$`) }).locator('xpath=following-sibling::dd[1]');
+}
 
 /** Export the shown month with `trigger` and return the file's name and lines. */
 async function exported(page: Page, trigger: () => Promise<void>): Promise<{ name: string; lines: string[] }> {
@@ -418,11 +431,12 @@ test('hosted: an administrator buys, upgrades and cancels a plan through the sim
   const { page, recorder } = await signedIn(admin);
   await page.goto(usagePage(tenant));
   const subscription = region(page, 'Subscription');
-  await subscription.getByText('No paid plan.').waitFor();
+  await subscription.getByText('No paid plan').waitFor();
   await settledReads(recorder, 1, { cold: true, sold: true });
   await nothingIsClipped(page);
   await capture(page, 'plans');
   const checkout = page.getByRole('heading', { name: 'Simulated checkout' });
+  const onPlan = (plan: string) => expect.poll(() => fact(subscription, 'Current plan').textContent(), { timeout: 15_000 }).toBe(plan);
   /** Previews `plan` and accepts what it costs, and its shorter retention where it has one. */
   const accept = async (plan: string, accepting: string) => {
     await subscription.getByRole('button', { name: plan }).click();
@@ -449,7 +463,7 @@ test('hosted: an administrator buys, upgrades and cancels a plan through the sim
   await pressWithKeyboard(page, preview.getByRole('button', { name: 'Continue to payment' }), 'Enter');
   await checkout.waitFor();
   await page.getByRole('button', { name: 'Refuse payment' }).click();
-  await subscription.getByText('No paid plan.').waitFor();
+  await subscription.getByText('No paid plan').waitFor();
 
   // Leaving the payment page neither pays nor loses the change, which is the only one there can be.
   await accept('Choose Individual', 'Continue to payment');
@@ -457,16 +471,21 @@ test('hosted: an administrator buys, upgrades and cancels a plan through the sim
   await page.goBack();
   await subscription.getByText('Waiting for payment of Individual · $15.00 now, before tax').waitFor();
   expect(await subscription.getByRole('button', { name: /^Choose/ }).count()).toBe(0);
+  await nothingIsClipped(page);
   await capture(page, 'waiting');
   await subscription.getByRole('button', { name: 'Continue to payment' }).click();
   await page.getByRole('button', { name: 'Confirm and notify twice' }).click();
 
   // The confirmed term is the quoted one, for a whole month.
-  await subscription.getByText('Individual · $15.00 per month', { exact: true }).waitFor();
-  await subscription.getByText('25 GiB ingress, then $1.00 per 1 GiB · 10 GiB standalone storage · 1 member', { exact: true }).waitFor();
+  await onPlan('Individual$15.00 per month');
+  await fact(subscription, 'Ingress this period').getByText('25 GiB included').waitFor();
+  await fact(subscription, 'Standalone storage').getByText('10 GiB limit').waitFor();
+  await fact(subscription, 'Members').getByText('1 allowed').waitFor();
   const [starts, ends] = await subscription.locator('time').evaluateAll((times) => times.map((time) => new Date(time.getAttribute('datetime') ?? '')));
   expect(ends.getTime() - starts.getTime()).toBeGreaterThanOrEqual(28 * 24 * 60 * 60_000);
-  await subscription.getByText('Not available yet').waitFor();
+  expect(await fact(subscription, 'Paid before tax').textContent()).toBe('$15.00');
+  expect(await fact(subscription, 'Tax at checkout').textContent()).toBe('$1.20');
+  expect(await fact(subscription, 'Charged at checkout').textContent()).toBe('$16.20');
   await nothingIsClipped(page);
   await capture(page, 'subscribed');
 
@@ -474,16 +493,18 @@ test('hosted: an administrator buys, upgrades and cancels a plan through the sim
   await accept('Choose Team', 'Continue to payment');
   await page.getByText('34 USD now').waitFor();
   await page.getByRole('button', { name: 'Confirm payment' }).click();
-  await subscription.getByText('Team · $49.00 per month', { exact: true }).waitFor();
+  await onPlan('Team$49.00 per month');
   const kept = await subscription.locator('time').evaluateAll((times) => times.map((time) => new Date(time.getAttribute('datetime') ?? '')));
   expect(kept).toEqual([starts, ends]);
+  expect(await fact(subscription, 'Charged at checkout').textContent()).toBe('$52.92');
 
   // Cancelling is scheduled here, survives a refresh and can be undone.
   await accept('Cancel plan', 'Schedule cancellation');
   await subscription.getByText(/^Free starts /).waitFor();
   await page.reload();
   await subscription.getByText(/^Free starts /).waitFor();
-  await subscription.getByText('Team · $49.00 per month', { exact: true }).waitFor();
+  await onPlan('Team$49.00 per month');
+  await nothingIsClipped(page);
   await capture(page, 'scheduled');
   await subscription.getByRole('button', { name: 'Keep Team' }).click();
   await subscription.getByRole('button', { name: 'Cancel plan' }).waitFor();
@@ -494,8 +515,8 @@ test('hosted: an administrator buys, upgrades and cancels a plan through the sim
   await submitPasswordLogin(page, admin.username, admin.password);
   await page.waitForURL((url) => !url.pathname.endsWith('/login'));
   await page.goto(usagePage(otherTenant));
-  await subscription.getByText('No paid plan.').waitFor();
-  expect(await subscription.getByText(/Team · \$49\.00 per month$/).count(), 'only the offer').toBe(1);
+  await subscription.getByText('No paid plan').waitFor();
+  expect(await fact(subscription, 'Current plan').textContent()).toMatch(/^No paid plan/);
   await page.goto(usagePage(tenant));
   await subscription.getByText('Billing period').waitFor();
 
@@ -506,6 +527,38 @@ test('hosted: an administrator buys, upgrades and cancels a plan through the sim
   await page.goBack();
   await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenant}/login`);
   expect(await subscription.count()).toBe(0);
+  await page.context().close();
+}, timeout);
+
+test('hosted: a renewed workspace over its seats sees what it paid, what it owes and what to do', async () => {
+  const { page, recorder } = await signedIn(admin, billedTenant);
+  await page.goto(usagePage(billedTenant));
+  const subscription = region(page, 'Subscription');
+  await expect.poll(() => fact(subscription, 'Current plan').textContent()).toBe('Individual$15.00 per month');
+  await settledReads(recorder, 1, { cold: true, sold: true, workspace: billedTenant });
+  await subscription.getByText(/^2 members, 1 allowed\. Changes and new work are refused until 1 loses access\./).waitFor();
+  await subscription.getByText(/^\$1\.00 will be added to the invoice after /).waitFor();
+  const invoice = subscription.getByRole('region', { name: 'Latest invoice' });
+  for (const [label, value] of [
+    ['Renewal', /^\$15\.00/],
+    ['Ingress past the allowance', /^\$0\.59/],
+    ['Before tax', /^\$15\.59$/],
+    ['Tax', /^\$1\.25$/],
+    ['Total', /^\$16\.84$/],
+    ['Payment', /^Paid /],
+  ] as const) {
+    expect(await fact(invoice, label).textContent(), label).toMatch(value);
+  }
+  await nothingIsClipped(page);
+  await capture(page, 'invoice');
+
+  // A preview takes the invoice's place, reached and left with a keyboard.
+  await pressWithKeyboard(page, subscription.getByRole('button', { name: 'Choose Team' }), 'Enter');
+  await subscription.getByRole('region', { name: 'Change to Team' }).waitFor();
+  expect(await invoice.count()).toBe(0);
+  await nothingIsClipped(page);
+  await capture(page, 'upgrade');
+
   await page.context().close();
 }, timeout);
 

@@ -27,6 +27,8 @@ use wyrd_testing::billing::BillingSimulator;
 use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
 
+use crate::platform_admin_e2e::tenant_policy::subscription::cycles::billed_workspace;
+
 /// Keycloak realm issuer the lane's compose service serves.
 fn keycloak_issuer() -> String {
     std::env::var("WYRD_KEYCLOAK_ISSUER")
@@ -395,8 +397,10 @@ const USAGE_MEASURED_CASES: &[&str] =
     &["measured: capacity falls by the deleted Files once measured, and nothing is pending"];
 
 /// Active usage Chromium cases that read a deployment selling the fixture plans.
-const USAGE_HOSTED_CASES: &[&str] =
-    &["hosted: an administrator buys, upgrades and cancels a plan through the simulated checkout"];
+const USAGE_HOSTED_CASES: &[&str] = &[
+    "hosted: an administrator buys, upgrades and cancels a plan through the simulated checkout",
+    "hosted: a renewed workspace over its seats sees what it paid, what it owes and what to do",
+];
 
 /// Active usage Chromium cases that read a deployment without accounting.
 const USAGE_UNAVAILABLE_CASES: &[&str] =
@@ -1212,6 +1216,7 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<bool, String> {
             "largeReader": member("ui-usage-large-human"),
             "storageTenant": "ui-usage-storage",
             "storageAdmin": member("ui-usage-storage-human"),
+            "billedTenant": "test-tenant-1",
         }),
         filter: Some(&exact),
         required_cases: &selected,
@@ -1617,19 +1622,23 @@ async fn hosted_usage_cases() {
         .start_bound()
         .await
         .expect("server starts");
-    let mut tenants = Vec::new();
+    let mut tenants = vec![srv.data_tenant_id()];
     for slug in ["ui-usage", "ui-usage-other"] {
-        let tenant = srv.seed_tenant(slug).await.expect("tenant seeds");
-        tenants.push(tenant);
+        tenants.push(srv.seed_tenant(slug).await.expect("tenant seeds"));
+    }
+    let slugs = ["test-tenant-1", "ui-usage", "ui-usage-other"];
+    let mut tokens = Vec::new();
+    for (tenant, slug) in tenants.iter().copied().zip(slugs) {
         let admin = srv
             .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
             .await
             .expect("admin bootstraps");
         let key = admin.api_key().expect("admin key").expose_secret();
+        tokens.push(access_token(&origin, key).await);
         call(
             &origin,
             &http_addr.to_string(),
-            &access_token(&origin, key).await,
+            tokens.last().expect("just pushed"),
             reqwest::Method::POST,
             &format!("/v1/tenants/{slug}/principals/users"),
             json!({
@@ -1640,17 +1649,19 @@ async fn hosted_usage_cases() {
         )
         .await;
     }
+    billed_workspace(&srv, &simulator, &tokens[0]).await;
     let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
     let charges = simulator.charges();
     srv.shutdown().await.expect("server shuts down");
     if hosted.expect("hosted usage UI journey passes") {
         let charged: Vec<_> = charges
             .iter()
+            .filter(|charge| charge.tenant != tenants[0])
             .map(|charge| (charge.tenant, charge.amount.as_str()))
             .collect();
         assert_eq!(
             charged,
-            [(tenants[0], "15"), (tenants[0], "34")],
+            [(tenants[1], "15"), (tenants[1], "34")],
             "a purchase and an upgrade are one charge each"
         );
     }
@@ -3473,9 +3484,13 @@ async fn platform_ui_journey() {
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let origin = format!("http://{http_addr}");
     let google = format!("http://127.0.0.1:{}", free_port());
+    let simulator = BillingSimulator::start().expect("the billing simulator starts");
+    simulator.send_notices_to(Some(&origin));
+    simulator.set_tax(Some("8"));
     let srv = WyrdTestServerBuilder::default()
         .with_bind_addrs_for_test(http_addr, grpc_addr)
         .with_public_url_for_test(&origin)
+        .with_billing_for_test(&simulator)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.clone()),
             ..Default::default()

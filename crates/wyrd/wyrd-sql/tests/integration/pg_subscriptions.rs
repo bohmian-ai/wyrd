@@ -167,6 +167,7 @@ mod pg_tests {
         Payment {
             confirmed_at: at,
             tax: None,
+            total: None,
         }
     }
 
@@ -276,8 +277,14 @@ mod pg_tests {
                 .expect("answers"),
             "the quote is outdated once used"
         );
-        assert!(undo(&mut conn, tenant).await.expect("undoes"));
-        assert!(!undo(&mut conn, tenant).await.expect("answers"));
+        for (request, undone) in [
+            (Uuid::now_v7(), false),
+            (cancel.request_id, true),
+            (cancel.request_id, false),
+        ] {
+            let answer = undo(&mut conn, tenant, request).await.expect("answers");
+            assert_eq!(answer, undone, "only the scheduled change is undone");
+        }
         let after = status(&mut conn, tenant)
             .await
             .expect("reads")

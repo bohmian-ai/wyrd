@@ -12,7 +12,8 @@
 import { useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { X } from 'lucide-react';
-import { Button, Checkbox, KeyValueList, Notice, ProblemNotice, Section } from '@spa/components/ui/core';
+import { Button, Checkbox, KeyValueList, Notice, ProblemNotice, Section, Table, TableCell, TableHead, TableHeaderCell, TableRow } from '@spa/components/ui/core';
+import { Meter } from '@spa/features/observe/shared';
 import type {
   BrowserSessionView,
   ChangeSubscriptionRequest,
@@ -67,7 +68,7 @@ function overLimits(status: SubscriptionStatus, limits: SubscriptionLimits): str
   const found = [];
   if (seats && status.members > seats) {
     found.push(
-      `${members(status.members)}, ${fmtNumber(seats)} allowed. New work is refused until ${fmtNumber(status.members - seats)} ${status.members - seats === 1 ? 'is' : 'are'} removed. Reading and cleanup stay available.`,
+      `${members(status.members)}, ${fmtNumber(seats)} allowed. Changes and new work are refused until ${fmtNumber(status.members - seats)} ${status.members - seats === 1 ? 'loses' : 'lose'} access. Reading, cleanup and access settings stay available.`,
     );
   }
   if (bytes != null && status.standalone_bytes != null && BigInt(status.standalone_bytes) > BigInt(bytes)) {
@@ -78,8 +79,8 @@ function overLimits(status: SubscriptionStatus, limits: SubscriptionLimits): str
   return found;
 }
 
-/** Provider-calculated tax, or that there is none to show; never a zero nobody calculated. */
-const tax = (amount: string | null | undefined, currency: string) => (amount == null ? 'Not available yet' : fmtExact(amount, currency));
+/** A tax or total the provider calculated, or that there is none to show; never one nobody calculated. */
+const known = (amount: string | null | undefined, currency: string) => (amount == null ? 'Not available yet' : fmtExact(amount, currency));
 
 export function SubscriptionSection({ session }: { readonly session: BrowserSessionView }) {
   const client = useQueryClient();
@@ -98,7 +99,7 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
     // The change may have been reserved before it failed, and a refused quote needs a new one.
     onError: reread,
   });
-  const undo = useMutation({ mutationFn: () => deleteScheduledSubscription(session.tenant), onSettled: reread });
+  const undo = useMutation({ mutationFn: (requestId: string) => deleteScheduledSubscription(session.tenant, requestId), onSettled: reread });
   const busy = change.isPending || undo.isPending;
   const failed = change.error ?? undo.error;
   const status = query.data;
@@ -152,17 +153,12 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
   const over = overLimits(status, status.limits);
   return (
     <Section title="Subscription" aria-label="Subscription" className="[&>header]:bg-[var(--surface-2)]">
+      <Summary status={status} />
       <div className={side ? 'grid items-start gap-5 @min-[760px]:grid-cols-[minmax(0,1fr)_minmax(0,320px)]' : 'grid'}>
         <div className="grid min-w-0 gap-3">
           {failed && <ProblemNotice title="The plan was not changed" problem={shownProblem(failed)} />}
           {query.isError && <p className={NOTE}>The latest subscription could not be read. This is the last one that was.</p>}
-          {term ? (
-            <Term term={term} />
-          ) : (
-            <p className="m-0 text-[14px]">
-              <span className="font-semibold">No paid plan.</span> Current limits stay until a payment is confirmed.
-            </p>
-          )}
+          {term && <Charges term={term} renewed={invoice} />}
           {over.length > 0 && (
             <Notice tone="warn" title="Over this plan’s limits">
               {over.map((text) => (
@@ -174,7 +170,7 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
           )}
           {status.undercharge && term && (
             <Notice
-              title={`${fmtExact(status.undercharge.amount, term.plan.pricing.currency)} will be added to the next invoice`}
+              title={`${fmtExact(status.undercharge.amount, term.plan.pricing.currency)} will be added to the invoice after ${DATE.format(Date.parse(term.ends_at))}`}
               detail={`Ingress from the previous billing period was confirmed after its invoice. Noticed ${fmtInstant(Date.parse(status.undercharge.noticed_at))}.`}
             />
           )}
@@ -183,7 +179,7 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
               title={`${term.scheduled.plan.label} starts ${DATE.format(Date.parse(term.ends_at))}`}
               detail={`${term.plan.label} stays until then. ${terms(term.scheduled.plan)}.`}
             >
-              <Button type="button" size="xs" disabled={busy} onClick={() => undo.mutate()}>
+              <Button type="button" size="xs" disabled={busy} onClick={() => undo.mutate(term.scheduled!.request_id)}>
                 {undo.isPending ? 'Undoing…' : `Keep ${term.plan.label}`}
               </Button>
             </Notice>
@@ -212,23 +208,7 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
               </Button>
             </Notice>
           )}
-          {offers.length > 0 && (
-            <ul className="m-0 grid list-none gap-0 border-t border-[var(--border)] p-0">
-              {offers.map(({ plan, change: kind }) => (
-                <li key={plan.name} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[var(--border)] py-3 last:border-b-0 last:pb-0">
-                  <div className="grid min-w-0 gap-0.5">
-                    <p className={LEAD}>
-                      {plan.label} · {price(plan)}
-                    </p>
-                    <p className={NOTE}>{terms(plan)}</p>
-                  </div>
-                  <Button type="button" disabled={busy} aria-pressed={plan.name === chosen} onClick={() => choose(plan.name)}>
-                    {kind === 'cancel' ? 'Cancel plan' : `Choose ${plan.label}`}
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )}
+          {offers.length > 0 && <Compare status={status} chosen={offer?.plan.name} busy={busy} onChoose={choose} />}
         </div>
         {side}
       </div>
@@ -236,32 +216,171 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
   );
 }
 
-/** The cycle's terms, use and running charges. */
-function Term({ term }: { readonly term: SubscriptionTerm }) {
-  const { plan, usage } = term;
+/** What of the period's price is paid, and what the rest waits for. */
+function paidText({ base_amount: owed, paid_amount: paid, plan }: SubscriptionTerm, renewed: CycleInvoice | null | undefined): string {
+  const { currency } = plan.pricing;
+  if (Number(paid) >= Number(owed)) return fmtExact(paid, currency);
+  const waits = renewed ? 'see the latest invoice' : 'the renewal is invoiced a day after it starts';
+  return `${Number(paid) === 0 ? 'Not yet' : fmtExact(paid, currency)}, ${waits}`;
+}
+
+/** One figure of the summary: its value, what bounds it, a meter where it has one, and what follows from it. */
+function Figure({ label, value, of, share, children }: { readonly label: string; readonly value: string; readonly of?: string; readonly share?: number; readonly children?: ReactNode }) {
+  return (
+    <div className="grid min-w-0 content-start gap-1">
+      <dt className="text-[13px] text-[var(--muted)]">{label}</dt>
+      <dd className="m-0 grid gap-1.5">
+        <span>
+          <span className="text-[18px] font-semibold">{value}</span>
+          {of && <span className="text-[13px] font-semibold text-[var(--muted)]"> · {of}</span>}
+        </span>
+        {share !== undefined && <Meter share={share} color="var(--declare)" />}
+        {children && <span className="text-[13px] text-[var(--muted)]">{children}</span>}
+      </dd>
+    </div>
+  );
+}
+
+/** What the workspace is on and how much of it is used, kept in view while plans are compared. */
+function Summary({ status }: { readonly status: SubscriptionStatus }) {
+  const { term, limits, members: held, standalone_bytes: stored } = status;
+  const { object_storage_bytes: room, member_limit: seats } = limits;
+  const usage = term?.usage;
+  return (
+    <dl className="m-0 mb-4 grid gap-x-6 gap-y-4 border-b border-[var(--border)] pb-4 @min-[420px]:grid-cols-2 @min-[760px]:grid-cols-4">
+      <Figure label="Current plan" value={term ? term.plan.label : 'No paid plan'}>
+        {term ? price(term.plan) : 'Current limits stay until a payment is confirmed.'}
+      </Figure>
+      {term && (
+        <Figure
+          label="Ingress this period"
+          value={usage ? fmtCapacity(usage.accepted_bytes) : 'Not measured yet'}
+          of={`${fmtCapacity(term.included_bytes)} included`}
+          share={usage ? Number(usage.accepted_bytes) / Number(term.included_bytes) : undefined}
+        >
+          {usage && (Number(usage.excess_amount) > 0 ? `${fmtCapacity(usage.remaining_bytes)} left · ${fmtMoney(usage.excess_amount, term.plan.pricing.currency)} past the allowance` : `${fmtCapacity(usage.remaining_bytes)} left`)}
+        </Figure>
+      )}
+      <Figure
+        label="Standalone storage"
+        value={stored == null ? 'Not measured yet' : fmtCapacity(stored)}
+        of={room == null ? undefined : `${fmtCapacity(room)} limit`}
+        share={stored == null || room == null ? undefined : Number(stored) / Number(room)}
+      >
+        {room == null ? 'No limit' : stored != null && Number(stored) <= Number(room) && `${fmtCapacity(Number(room) - Number(stored))} available`}
+      </Figure>
+      <Figure label="Members" value={fmtNumber(held)}>
+        {seats ? `${fmtNumber(seats)} allowed` : 'No limit'}
+      </Figure>
+    </dl>
+  );
+}
+
+/** The billing period and what it costs, apart from what of that is paid. */
+function Charges({ term, renewed }: { readonly term: SubscriptionTerm; readonly renewed: CycleInvoice | null | undefined }) {
+  const { plan, usage, checkout } = term;
   const { currency } = plan.pricing;
   return (
-    <div className="grid gap-1">
-      <p className={LEAD}>
-        {plan.label} · {price(plan)}
-      </p>
-      <p className={NOTE}>{terms(plan)}</p>
-      <p className={NOTE}>
-        Billing period <Day at={term.starts_at} /> to <Day at={term.ends_at} /> · UTC
-      </p>
+    <div className="grid gap-2">
+      <h3 className={LEAD}>Billing period</h3>
       <KeyValueList
-        layout="grid"
-        className="mt-2"
         items={[
-          { label: 'Included left', value: usage ? `${fmtCapacity(usage.remaining_bytes)} of ${fmtCapacity(term.included_bytes)}` : 'Not measured yet' },
-          { label: 'Accepted', value: usage ? fmtCapacity(usage.accepted_bytes) : 'Not measured yet' },
-          { label: 'Paid for this period', value: fmtExact(term.base_amount, currency) },
+          {
+            label: 'Dates',
+            value: (
+              <>
+                <Day at={term.starts_at} /> to <Day at={term.ends_at} /> · UTC
+              </>
+            ),
+          },
+          { label: 'Price this period', value: fmtExact(term.base_amount, currency) },
+          ...(Number(term.base_amount) === 0 ? [] : [{ label: 'Paid before tax', value: paidText(term, renewed) }]),
           { label: 'Past the allowance', value: usage ? fmtMoney(usage.excess_amount, currency) : 'Not measured yet' },
           { label: 'Period total before tax', value: usage ? fmtMoney(usage.total_amount, currency) : 'Not measured yet' },
-          ...(Number(plan.pricing.base_fee) === 0 ? [] : [{ label: 'Tax paid', value: tax(term.base_tax, currency) }]),
+          ...(checkout
+            ? [
+                { label: 'Tax at checkout', value: known(checkout.tax, currency) },
+                { label: 'Charged at checkout', value: known(checkout.total, currency) },
+              ]
+            : []),
         ]}
       />
       {usage && <p className={NOTE}>Measured {fmtInstant(Date.parse(usage.measured_at))}. Ingress past the allowance is billed after renewal.</p>}
+    </div>
+  );
+}
+
+const FEATURES: readonly (readonly [string, (plan: SubscriptionPlan) => string])[] = [
+  ['Monthly price', ({ pricing }) => fmtExact(pricing.base_fee, pricing.currency)],
+  ['Included ingress', ({ pricing: { bifrost_ingress: ingress } }) => (ingress ? fmtCapacity(ingress.included_bytes) : 'None')],
+  [
+    'Extra ingress',
+    ({ pricing: { base_fee, bifrost_ingress: ingress, currency } }) =>
+      ingress && Number(base_fee) > 0 ? `${fmtExact(ingress.overage.amount, currency)} per ${fmtCapacity(ingress.overage.per_bytes)}` : 'Not available',
+  ],
+  ['Standalone storage', ({ resources: { object_storage: storage } }) => (storage ? fmtCapacity(storage.bytes) : 'No limit')],
+  ['Default retention', ({ resources: { default_retention: kept } }) => (kept ? fmtHorizon(kept) : 'No limit')],
+  ['Members', ({ resources: { member_limit: seats } }) => (seats ? fmtNumber(seats) : 'No limit')],
+];
+
+/** The current plan beside every plan on offer, cheapest first; on a narrow screen the plans scroll beside their feature names. */
+function Compare({ status, chosen, busy, onChoose }: { readonly status: SubscriptionStatus; readonly chosen?: string; readonly busy: boolean; readonly onChoose: (plan: string) => void }) {
+  const current = status.term?.plan;
+  const plans = [...status.offers.map(({ plan, change }) => ({ plan, change })), ...(current ? [{ plan: current, change: null }] : [])].sort(
+    (a, b) => Number(a.plan.pricing.base_fee) - Number(b.plan.pricing.base_fee),
+  );
+  const tint = (name: string) => (name === chosen ? 'bg-[var(--selected)]' : '');
+  const named = 'sticky left-0 z-[1] bg-[var(--bg)] text-left font-normal text-[var(--muted)]';
+  return (
+    <div className="grid min-w-0 gap-2">
+      <h3 className={LEAD}>Compare plans</h3>
+      <div className="min-w-0 overflow-hidden rounded-md border border-[var(--border)]">
+        <Table aria-label="Compare plans">
+          <TableHead>
+            <tr>
+              <TableHeaderCell scope="col" className="sticky left-0 z-[1] bg-[var(--surface-2)]">
+                Plan features
+              </TableHeaderCell>
+              {plans.map(({ plan }) => (
+                <TableHeaderCell key={plan.name} scope="col" className={tint(plan.name)}>
+                  {plan.label}
+                </TableHeaderCell>
+              ))}
+            </tr>
+          </TableHead>
+          <tbody>
+            {FEATURES.map(([feature, value]) => (
+              <TableRow key={feature}>
+                <TableHeaderCell scope="row" className={named}>
+                  {feature}
+                </TableHeaderCell>
+                {plans.map(({ plan }) => (
+                  <TableCell key={plan.name} className={`whitespace-nowrap ${tint(plan.name)}`}>
+                    {value(plan)}
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+            <TableRow>
+              <TableHeaderCell scope="row" className={named}>
+                Change
+              </TableHeaderCell>
+              {plans.map(({ plan, change }) => (
+                <TableCell key={plan.name} className={`whitespace-nowrap ${tint(plan.name)}`}>
+                  {change ? (
+                    <Button type="button" size="xs" disabled={busy} aria-pressed={plan.name === chosen} onClick={() => onChoose(plan.name)}>
+                      {change === 'cancel' ? 'Cancel plan' : `Choose ${plan.label}`}
+                    </Button>
+                  ) : (
+                    'Current plan'
+                  )}
+                </TableCell>
+              ))}
+            </TableRow>
+          </tbody>
+        </Table>
+      </div>
+      <p className={NOTE}>Prices are per workspace and month, before tax. Storage is measured separately from ingress.</p>
     </div>
   );
 }
@@ -309,7 +428,6 @@ function Preview({
     >
       <KeyValueList
         items={[
-          { label: 'Due now', value: `${fmtExact(offer.amount_due, currency)} before tax` },
           { label: 'Starts', value: later ? <Day at={later} /> : 'When payment is confirmed' },
           {
             label: 'Renews',
@@ -334,6 +452,12 @@ function Preview({
           <Checkbox label="I understand" checked={acknowledged} disabled={busy} onChange={(event) => setAcknowledged(event.currentTarget.checked)} />
         </Notice>
       )}
+      <p className="m-0 flex flex-wrap items-baseline justify-between gap-2 border-t border-[var(--border)] pt-3 text-[14px]">
+        Due now
+        <span>
+          <span className="text-[18px] font-semibold">{fmtExact(offer.amount_due, currency)}</span> <span className="text-[13px] text-[var(--muted)]">before tax</span>
+        </span>
+      </p>
       <Button type="button" variant="primary" disabled={busy || (Boolean(shorter) && !acknowledged)} onClick={() => onAccept(acknowledged)}>
         {busy ? 'Sending…' : DECIDED[change]}
       </Button>
@@ -341,9 +465,10 @@ function Preview({
   );
 }
 
-/** The latest invoice, its tax and anything returned since. */
+/** The latest invoice, what the provider says of its tax and payment, and anything returned since. */
 function Invoice({ invoice, status }: { readonly invoice: CycleInvoice; readonly status: SubscriptionStatus }) {
   const { currency, receipt } = invoice;
+  const owed = Number(invoice.subtotal) > 0;
   return (
     <Panel title="Latest invoice">
       <KeyValueList
@@ -360,16 +485,22 @@ function Invoice({ invoice, status }: { readonly invoice: CycleInvoice; readonly
             ),
           })),
           { label: 'Before tax', value: fmtExact(invoice.subtotal, currency) },
-          { label: 'Tax', value: tax(receipt?.tax, currency) },
-          ...status.credits.map((credit) => ({
-            label: credit.receipt ? 'Credited' : 'Credit waiting',
-            value: `${fmtExact(credit.amount, currency)} before tax`,
+          ...(owed
+            ? [
+                { label: 'Tax', value: known(receipt?.tax, currency) },
+                { label: 'Total', value: known(receipt?.total, currency) },
+                { label: 'Payment', value: !receipt ? 'Waiting for the billing service' : receipt.paid_at ? <>Paid <Day at={receipt.paid_at} /></> : 'Not paid yet' },
+              ]
+            : []),
+          ...status.credits.map(({ amount, receipt: returned }) => ({
+            label: !returned ? 'Credit waiting' : returned.paid_at ? 'Refunded' : 'Taken off this invoice',
+            value: returned?.total == null ? `${fmtExact(amount, currency)} before tax` : `${fmtExact(returned.total, currency)} with tax`,
           })),
         ]}
       />
       {invoice.excess_withheld && <p className={NOTE}>Ingress past the allowance could not be confirmed in time and was left out.</p>}
       <p className={NOTE}>
-        Issued {fmtInstant(Date.parse(invoice.issued_at))}.{!receipt && Number(invoice.subtotal) > 0 && ' Waiting for the billing service.'}
+        Issued {fmtInstant(Date.parse(invoice.issued_at))}.{!owed && ' Nothing to pay.'}
       </p>
     </Panel>
   );

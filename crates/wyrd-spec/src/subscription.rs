@@ -255,7 +255,7 @@ pub struct SubscriptionStatus {
     /// The limits in force now, with the operator's overrides and the
     /// workspace's own tighter limits.
     pub limits: SubscriptionLimits,
-    /// Members the workspace has now.
+    /// Members with access now; one whose access was revoked holds no seat.
     pub members: u32,
     /// Latest measured standalone storage; absent until measured.
     pub standalone_bytes: Option<u64>,
@@ -305,7 +305,7 @@ pub struct SubscriptionOffer {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionLimits {
-    /// Most members before normal writes stop.
+    /// Most members with access before normal writes stop.
     pub member_limit: Option<u32>,
     /// Standalone storage before new objects are refused.
     pub object_storage_bytes: Option<u64>,
@@ -327,15 +327,33 @@ pub struct SubscriptionTerm {
     pub ends_at: DateTime<Utc>,
     /// Bytes included in this cycle, with every upgrade's addition.
     pub included_bytes: u64,
-    /// This cycle's price before tax, with every upgrade's addition.
+    /// This cycle's price before tax, with every upgrade's addition, whether or
+    /// not it was invoiced or paid yet.
     pub base_amount: Decimal,
-    /// Tax the billing authority reported on `base_amount`; absent while it is
-    /// unknown, which is never a confirmed zero.
-    pub base_tax: Option<Decimal>,
+    /// The part of `base_amount` whose payment the billing authority confirmed,
+    /// before tax.
+    pub paid_amount: Decimal,
+    /// What this cycle's checkouts were charged; absent without one. A renewal
+    /// is charged by an invoice instead.
+    pub checkout: Option<CheckoutPayment>,
     /// Use measured so far; absent until measured.
     pub usage: Option<SubscriptionUsage>,
     /// The change that replaces the plan when the cycle ends.
     pub scheduled: Option<ScheduledChange>,
+}
+
+/// What the confirmed checkouts of one cycle were charged together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutPayment {
+    /// Amount before tax.
+    pub amount: Decimal,
+    /// Tax the billing authority calculated; absent while any of it is unknown,
+    /// which is never a confirmed zero.
+    pub tax: Option<Decimal>,
+    /// Total the billing authority charged; absent while any of it is unknown.
+    pub total: Option<Decimal>,
 }
 
 /// One cycle's measured ingress and what it costs before tax.
@@ -389,8 +407,9 @@ pub struct CycleSegment {
     pub base_amount: Decimal,
     /// Bytes this segment added to the cycle's allowance.
     pub added_bytes: u64,
-    /// Tax the billing authority reported on `base_amount`.
-    pub tax: Option<Decimal>,
+    /// The billing authority's confirmation of the checkout that paid for the
+    /// segment; absent on a renewal, which the previous cycle's invoice charges.
+    pub receipt: Option<BillingReceipt>,
 }
 
 /// Accepted ingress measured over one cycle.
@@ -482,12 +501,12 @@ pub struct CycleCredit {
 pub struct CycleUndercharge {
     /// Amount the next invoice adds, before tax.
     pub amount: Decimal,
-    /// When administrators could first see it, before the cycle it is added to
-    /// ended.
+    /// When administrators could first see it: always before the running cycle
+    /// ends, so at least a day before the invoice that adds it.
     pub noticed_at: DateTime<Utc>,
 }
 
-/// The billing authority's acceptance of an invoice or a credit.
+/// The billing authority's record of a checkout, an invoice or a credit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -497,6 +516,13 @@ pub struct BillingReceipt {
     /// Tax the authority calculated; absent while it is unknown, which is
     /// never a confirmed zero.
     pub tax: Option<Decimal>,
+    /// Total the authority charges or returns with tax; absent while it is
+    /// unknown.
+    pub total: Option<Decimal>,
+    /// When the authority confirmed that the money moved: the checkout or the
+    /// invoice was paid, or the credit was refunded. Absent while an invoice is
+    /// unpaid, and on a credit that reduced an unpaid invoice.
+    pub paid_at: Option<DateTime<Utc>>,
 }
 
 /// What a pending change was quoted, pinned when it was reserved.
@@ -582,6 +608,9 @@ pub struct AuthorityOperation {
     /// Tax it calculated on `amount_due`; absent while it is unknown.
     #[serde(default)]
     pub tax: Option<Decimal>,
+    /// Total it charges with tax; absent while it is unknown.
+    #[serde(default)]
+    pub total: Option<Decimal>,
     /// The authority's own name for it.
     pub provider_reference: String,
     /// The authority's latest checkout page, which soon expires.
@@ -611,7 +640,8 @@ pub enum AuthorityOutcome {
 ///
 /// Sent as `PUT /v1/invoices/{invoice_id}` and answered with an
 /// [`AuthorityReceipt`]. The authority keeps the first document it receives
-/// under an identity, so a repeat never charges again.
+/// under an identity, so a repeat never charges again; it answers with the
+/// current receipt, which is how Wyrd learns that the invoice was paid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityInvoice {
@@ -659,6 +689,13 @@ pub struct AuthorityReceipt {
     /// Tax it calculated; absent while it is unknown.
     #[serde(default)]
     pub tax: Option<Decimal>,
+    /// Total with tax; absent while it is unknown.
+    #[serde(default)]
+    pub total: Option<Decimal>,
+    /// When the invoice was paid or the credit refunded; absent while the
+    /// invoice is unpaid, and on a credit that reduced an unpaid one.
+    #[serde(default)]
+    pub paid_at: Option<DateTime<Utc>>,
 }
 
 /// The authority's signed notice that an operation changed.

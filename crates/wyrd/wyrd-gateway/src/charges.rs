@@ -209,7 +209,7 @@ mod tests {
             plan: plan.clone(),
             base_amount: base.parse().expect("a decimal"),
             added_bytes: bytes,
-            tax: None,
+            receipt: None,
         }
     }
 

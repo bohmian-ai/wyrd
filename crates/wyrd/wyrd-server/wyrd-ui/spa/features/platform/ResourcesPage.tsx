@@ -14,7 +14,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Activity, ArrowRight, ChevronRight, CircleAlert, CircleCheck, Database, X } from 'lucide-react';
 import type { BudgetedResource, OperatorResourcesView, ResourceBudgetStatus, SubscriptionTerm } from '@spa/generated/contracts';
 import { Button, FOCUS, Field, Input, KeyValueList, LINK, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
-import { fmtInstant, fmtMoney } from '@spa/lib/format';
+import { fmtExact, fmtInstant, fmtMoney } from '@spa/lib/format';
 import { putTenantResources } from '@spa/lib/http';
 import { PLATFORM_TENANTS, platformKeys, tenantResourcesOptions } from '@spa/lib/platform';
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
@@ -170,6 +170,7 @@ function Subscription({ term }: { term: SubscriptionTerm }) {
           { label: 'Billing period', value: `${fmtInstant(Date.parse(term.starts_at))} to ${fmtInstant(Date.parse(term.ends_at))}` },
           { label: 'Included left', value: usage ? `${fmtCapacity(usage.remaining_bytes)} of ${fmtCapacity(term.included_bytes)}` : 'Not measured yet' },
           { label: 'Past allowance', value: usage ? fmtMoney(usage.excess_amount, currency) : 'Not measured yet' },
+          { label: 'Paid before tax', value: `${fmtExact(term.paid_amount, currency)} of ${fmtExact(term.base_amount, currency)}` },
           { label: 'Total before tax', value: usage ? fmtMoney(usage.total_amount, currency) : 'Not measured yet' },
           ...(term.scheduled ? [{ label: 'At renewal', value: term.scheduled.plan.label }] : []),
         ]}

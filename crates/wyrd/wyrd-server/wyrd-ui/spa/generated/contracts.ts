@@ -1291,9 +1291,15 @@ export interface BifrostTableScope {
 }
 
 /**
- * The billing authority's acceptance of an invoice or a credit.
+ * The billing authority's record of a checkout, an invoice or a credit.
  */
 export interface BillingReceipt {
+  /**
+   * When the authority confirmed that the money moved: the checkout or the
+   * invoice was paid, or the credit was refunded. Absent while an invoice is
+   * unpaid, and on a credit that reduced an unpaid invoice.
+   */
+  readonly paid_at?: string | null;
   /**
    * The authority's own name for the document.
    */
@@ -1303,6 +1309,11 @@ export interface BillingReceipt {
    * never a confirmed zero.
    */
   readonly tax?: Decimal | null;
+  /**
+   * Total the authority charges or returns with tax; absent while it is
+   * unknown.
+   */
+  readonly total?: Decimal | null;
 }
 
 /**
@@ -2232,6 +2243,25 @@ export interface CheckTrace {
    * JSONPath into the assembled trace document.
    */
   readonly span_selector: JsonPath;
+}
+
+/**
+ * What the confirmed checkouts of one cycle were charged together.
+ */
+export interface CheckoutPayment {
+  /**
+   * Amount before tax.
+   */
+  readonly amount: Decimal;
+  /**
+   * Tax the billing authority calculated; absent while any of it is unknown,
+   * which is never a confirmed zero.
+   */
+  readonly tax?: Decimal | null;
+  /**
+   * Total the billing authority charged; absent while any of it is unknown.
+   */
+  readonly total?: Decimal | null;
 }
 
 /**
@@ -3232,8 +3262,8 @@ export interface CycleUndercharge {
    */
   readonly amount: Decimal;
   /**
-   * When administrators could first see it, before the cycle it is added to
-   * ended.
+   * When administrators could first see it: always before the running cycle
+   * ends, so at least a day before the invoice that adds it.
    */
   readonly noticed_at: string;
 }
@@ -18309,7 +18339,7 @@ export interface SubscriptionCheckout {
  */
 export interface SubscriptionLimits {
   /**
-   * Most members before normal writes stop.
+   * Most members with access before normal writes stop.
    */
   readonly member_limit?: number | null;
   /**
@@ -18438,7 +18468,7 @@ export interface SubscriptionStatus {
    */
   readonly limits: SubscriptionLimits;
   /**
-   * Members the workspace has now.
+   * Members with access now; one whose access was revoked holds no seat.
    */
   readonly members: number;
   /**
@@ -18478,14 +18508,15 @@ export interface SubscriptionStatus {
  */
 export interface SubscriptionTerm {
   /**
-   * This cycle's price before tax, with every upgrade's addition.
+   * This cycle's price before tax, with every upgrade's addition, whether or
+   * not it was invoiced or paid yet.
    */
   readonly base_amount: Decimal;
   /**
-   * Tax the billing authority reported on `base_amount`; absent while it is
-   * unknown, which is never a confirmed zero.
+   * What this cycle's checkouts were charged; absent without one. A renewal
+   * is charged by an invoice instead.
    */
-  readonly base_tax?: Decimal | null;
+  readonly checkout?: CheckoutPayment | null;
   /**
    * Exclusive end of the cycle: the subscription's own UTC day and time,
    * clamped to the last day of a short month.
@@ -18499,6 +18530,11 @@ export interface SubscriptionTerm {
    * The operation that granted the plan; absent on the free plan.
    */
   readonly operation_id?: SubscriptionOperationId | null;
+  /**
+   * The part of `base_amount` whose payment the billing authority confirmed,
+   * before tax.
+   */
+  readonly paid_amount: Decimal;
   /**
    * The pinned terms, whatever the catalog offers now.
    */

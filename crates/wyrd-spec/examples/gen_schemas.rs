@@ -151,8 +151,9 @@ use wyrd_spec::short_link::{
 };
 use wyrd_spec::storage::{
     AbortResponse, DownloadInitRequest, DownloadInitResponse, DownloadPlan,
-    LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
-    UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
+    LocalBlobUploadResponse, PartUrlResponse, StoredObjectPage, StoredObjectQuery,
+    UploadCompleteRequest, UploadCompleteResponse, UploadInitRequest, UploadInitResponse,
+    UploadPlan, VerificationGuarantee, WireProtocol,
 };
 use wyrd_spec::tenant_policy::{
     PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision, TenantResourcesRevision,
@@ -686,6 +687,8 @@ fn contracts() -> Value {
         (UsageQuery, Both, Input),
         (UsageReport, Both, Output),
         (UsageSummary, Spa, Output),
+        (StoredObjectQuery, Spa, Input),
+        (StoredObjectPage, Spa, Output),
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
         (PutTenantResourcesRequest, Sdk, SplitInput),

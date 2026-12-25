@@ -185,6 +185,8 @@ import type {
   TrustedIssuerView,
   UpdateAnalyticsAssetRequest,
   UpdateOperatorConnectionRequest,
+  StoredObjectPage,
+  StoredObjectQuery,
   UsageQuery,
   UsageReport,
   VerificationDetails,
@@ -1353,6 +1355,22 @@ export async function getUsage(tenantKey: string, query: UsageQuery, signal?: Ab
   ]);
   const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/usage${qs}`), 200, { signal, exactIntegers: true }), 200);
   return raw as unknown as UsageReport;
+}
+
+/** `GET /v1/tenants/{tenantKey}/storage/objects` (200). */
+export async function listStoredObjects(tenantKey: string, query: StoredObjectQuery, signal?: AbortSignal): Promise<StoredObjectPage> {
+  const qs = encodeQuery([
+    ['limit', query.limit],
+    ['cursor', query.cursor],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/storage/objects${qs}`), 200, { signal, exactIntegers: true }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as StoredObjectPage;
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/storage/files/{uploadId}` (204). */
+export async function deleteStoredFile(tenantKey: string, uploadId: string): Promise<void> {
+  await sendSameOrigin('DELETE', tenantApi(tenantKey, `/storage/files/${encodeURIComponent(uploadId)}`), 204, { expectEmpty: true });
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */

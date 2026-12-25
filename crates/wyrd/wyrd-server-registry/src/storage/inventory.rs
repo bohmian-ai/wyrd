@@ -12,7 +12,8 @@
 //! [`ObjectInventory::file_object`], and standalone stored bytes sum through
 //! [`ObjectInventory::stored_bytes`], under a SYSTEM principal granted only
 //! this table, after the caller's domain
-//! authorization; an absent row is retryable readiness, never proof of
+//! authorization. [`ObjectInventory::stored_objects`] lists what a caller may
+//! see, a bounded span of history per page; an absent row is retryable readiness, never proof of
 //! deletion.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,26 +28,36 @@ use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::tables::DomainTable as _;
 use bifrost_oracle::tables::storage::ObjectsTable;
 pub use bifrost_oracle::tables::storage::{ObjectOrigin, ObjectState};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+use wyrd_runtime::Permission;
+use wyrd_runtime::permission::CardPermissionScope;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::{RelativeArtifactPath, StoredArtifactEntry};
-use wyrd_spec::storage::UploadId;
+use wyrd_spec::storage::{
+    MAX_STORED_OBJECT_PAGE, StoredObject, StoredObjectKind, StoredObjectPage, StoredObjectQuery,
+    UploadId,
+};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam, QueryTerminalOutcome};
 use wyrd_spec::vala::managed_columns::SUBJECT_CARD_UID;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::cards::{ObjectOwners, object_owners};
 use wyrd_storage::tenant_path::{self, ValidatedPath};
 
+use crate::cards::operations::authorize_card_objects;
 use crate::state::RegistryState;
+use crate::storage::coverage::CLOCK_BOUND;
 use crate::storage::lifetimes::{Effect, ORDER_BOUND};
 use std::sync::Arc;
-use wyrd_server_auth::SystemReadAuthority;
+use wyrd_server_auth::{Caller, SystemReadAuthority};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND, sql_quote_text};
+use wyrd_server_foundation::registry_db_error;
 
 /// Fully qualified name of the inventory table.
 const OBJECTS: &str = "bifrost.storage.objects";
@@ -115,6 +126,99 @@ fn latest_effects_sql(filter: &str) -> String {
 
 /// Paths one [`ObjectInventory::latest_effects`] statement names.
 const PATH_CHUNK: usize = 500;
+
+/// History one listing page reads.
+const PAGE_SPAN: TimeDelta = TimeDelta::days(31);
+
+/// More than the database's clock, which stamps an upload's completion, and a
+/// server's, which stamps its deletion, can differ by.
+const CLOCK_SLACK: TimeDelta = TimeDelta::minutes(1);
+
+/// One listing page: the newest `rows` objects of `scope` completed in
+/// `[$1, $2)`, or at `$2` past the path `after`, that no deletion since `$3`
+/// names by path or by Card, each beside the latest of those deletions. One
+/// row of null objects carries that instant for an empty page.
+///
+/// A deletion always follows its object's completion, so none older than the
+/// page's span matters and the span's daily partitions bound both sides.
+fn page_sql(scope: &str, after: Option<&str>, rows: u32) -> String {
+    let tied = after.map_or_else(String::new, |path| {
+        format!(
+            " OR (recorded_at = $2 AND storage_path > {})",
+            sql_quote_text(path)
+        )
+    });
+    format!(
+        "WITH deleted AS (SELECT backend, storage_path, {SUBJECT_CARD_UID}, recorded_at \
+         FROM {OBJECTS} WHERE state = 'deleted' AND recorded_at >= $3 AND ({scope})), \
+         stored AS (SELECT backend, storage_path, max(recorded_at) AS recorded_at, \
+         last_value(origin ORDER BY recorded_at) AS origin, \
+         last_value(size_bytes ORDER BY recorded_at) AS size_bytes, \
+         max({SUBJECT_CARD_UID}) AS card_uid, max(relative_path) AS relative_path, \
+         max(sha256) AS sha256, max(content_type) AS content_type \
+         FROM {OBJECTS} WHERE state = 'completed' AND recorded_at >= $1 \
+         AND recorded_at <= $2 AND (recorded_at < $2{tied}) AND ({scope}) \
+         GROUP BY backend, storage_path), \
+         page AS (SELECT stored.* FROM stored \
+         LEFT ANTI JOIN deleted ON stored.backend = deleted.backend \
+         AND stored.storage_path = deleted.storage_path \
+         LEFT ANTI JOIN deleted AS card ON stored.card_uid = card.{SUBJECT_CARD_UID} \
+         ORDER BY stored.recorded_at DESC, stored.storage_path LIMIT {rows}) \
+         SELECT latest.last_deleted_at, page.* \
+         FROM (SELECT max(recorded_at) AS last_deleted_at FROM deleted) AS latest \
+         LEFT JOIN page ON true ORDER BY page.recorded_at DESC, page.storage_path"
+    )
+}
+
+/// Where one listing page continues: objects stored before `before`, and
+/// those stored at it whose path follows `after`.
+#[derive(Debug, Serialize, Deserialize)]
+struct PagePosition {
+    /// The instant the page starts below.
+    before: DateTime<Utc>,
+    /// The last path already listed at `before`.
+    after: Option<String>,
+}
+
+impl PagePosition {
+    /// The position `cursor` names, or the newest object without one.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` when it is not a cursor.
+    fn decode(cursor: Option<&str>) -> Result<Self, WyrdError> {
+        let Some(cursor) = cursor else {
+            // A completion stamped by a clock ahead of this one still counts.
+            return Ok(Self {
+                before: Utc::now() + CLOCK_SLACK,
+                after: None,
+            });
+        };
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cursor)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or_else(|| invalid_query("cursor", "cursor was not issued by this listing"))
+    }
+
+    /// The opaque cursor naming this position.
+    ///
+    /// # Errors
+    /// Returns an internal error when serialization fails.
+    fn encode(&self) -> Result<String, WyrdError> {
+        let bytes = serde_json::to_vec(self).map_err(|error| {
+            WyrdError::internal(format!("cursor serialization failed: {error}"))
+        })?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    }
+}
+
+/// Refuses the listing query's `field`.
+fn invalid_query(field: &str, message: &str) -> WyrdError {
+    WyrdError::Validation {
+        message: message.to_owned(),
+        details: serde_json::json!({ "field": field }),
+    }
+}
 
 /// One Card's recorded objects, as readers serve them.
 #[derive(Debug, Default)]
@@ -244,8 +348,9 @@ impl<'s> ObjectInventory<'s> {
     /// `tenant`, which no upload session records; `None` when the inventory
     /// holds none.
     ///
-    /// Only a `file_upload` record minted under `upload_id` qualifies, and
-    /// never one whose path a deletion names. The returned path is the
+    /// Only a `file_upload` record whose path was minted under `upload_id`
+    /// qualifies, and never one whose path a deletion names. The path decides
+    /// because a record the storage reconciler restored carries no upload. The returned path is the
     /// recorded location, validated as this tenant's File object. A missing
     /// record does not prove the File was never produced.
     ///
@@ -261,14 +366,200 @@ impl<'s> ObjectInventory<'s> {
             .rows(
                 tenant,
                 &format!(
-                    "origin = {} AND (upload_id = {} OR state = {})",
+                    "origin = {} AND (storage_path LIKE {} OR state = {})",
                     sql_quote_text(ObjectOrigin::FileUpload.as_str()),
-                    sql_quote_text(&upload_id.to_string()),
+                    sql_quote_text(&format!("%/{upload_id}")),
                     sql_quote_text(ObjectState::Deleted.as_str())
                 ),
             )
             .await?;
         Self::file_fold(tenant, None, &batches)
+    }
+
+    /// One page of the stored objects `caller` may see, newest first.
+    ///
+    /// Files need an explicit `storage:delete` grant, and Card files and
+    /// definitions Card read, within its granted families and versions. Both
+    /// decisions are audited and either suffices. What the caller may see and
+    /// what is still stored are decided inside the one inventory statement,
+    /// before the page is cut. One registry statement names the Cards: before
+    /// the page for a scoped Card reader, whose Cards narrow it, and after it
+    /// for anyone else. Gateway captures and RUM source maps are not listed;
+    /// they count only in the measured capacity.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` for a limit outside 1 to 100 or an
+    /// undecodable cursor, the permission refusal of a caller with neither
+    /// grant, registry unavailability, the errors of [`Self::query`], and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` for a malformed row.
+    #[tracing::instrument(skip_all, fields(tenant = %caller.data_tenant_id))]
+    pub async fn stored_objects(
+        &self,
+        caller: &Caller,
+        query: &StoredObjectQuery,
+    ) -> Result<StoredObjectPage, WyrdError> {
+        const OPERATION: &str = "storage.object.list";
+        let limit = query.limit.unwrap_or(MAX_STORED_OBJECT_PAGE);
+        if !(1..=MAX_STORED_OBJECT_PAGE).contains(&limit) {
+            return Err(invalid_query("limit", "limit must be between 1 and 100"));
+        }
+        let position = PagePosition::decode(query.cursor.as_deref())?;
+        let searched_from = position
+            .before
+            .checked_sub_signed(PAGE_SPAN)
+            .ok_or_else(|| invalid_query("cursor", "cursor is out of range"))?;
+        let deleted_from = searched_from
+            .checked_sub_signed(CLOCK_SLACK)
+            .ok_or_else(|| invalid_query("cursor", "cursor is out of range"))?;
+
+        let files = self
+            .state
+            .authorize(caller, &Permission::storage_delete(), OPERATION, "files");
+        let cards = authorize_card_objects(self.state, caller, OPERATION, "cards");
+        let files_included = files.is_ok();
+        let visible = match (files, cards) {
+            (Err(refused), Err(_)) => return Err(refused),
+            (Ok(()), Err(_)) => Some(Vec::new()),
+            (_, Ok(visible)) => visible,
+        };
+        let owners = match &visible {
+            Some(visible) => Some(self.owners(caller, None, Some(visible)).await?),
+            None => None,
+        };
+
+        let quoted = |origin: ObjectOrigin| sql_quote_text(origin.as_str());
+        let mut scope = Vec::new();
+        if files_included {
+            scope.push(format!("origin = {}", quoted(ObjectOrigin::FileUpload)));
+        }
+        let card_origins = format!(
+            "origin IN ({}, {})",
+            quoted(ObjectOrigin::CardFile),
+            quoted(ObjectOrigin::CardEnvelope)
+        );
+        match &owners {
+            None => scope.push(card_origins),
+            // ponytail: names every Card a scoped reader may see; record the
+            // Card family on inventory rows if grants cover thousands.
+            Some(owners) if !owners.cards.is_empty() => {
+                let uids: Vec<_> = owners
+                    .cards
+                    .keys()
+                    .map(|uid| sql_quote_text(uid.as_str()))
+                    .collect();
+                scope.push(format!(
+                    "{card_origins} AND {SUBJECT_CARD_UID} IN ({})",
+                    uids.join(", ")
+                ));
+            }
+            Some(_) => {}
+        }
+        let mut page = StoredObjectPage {
+            items: Vec::new(),
+            searched_from,
+            files_included,
+            capacity_pending_until: None,
+            next_cursor: None,
+        };
+        if scope.is_empty() {
+            return Ok(page);
+        }
+        let batches = self
+            .query(
+                caller.data_tenant_id,
+                page_sql(&scope.join(" OR "), position.after.as_deref(), limit + 1),
+                vec![
+                    instant(searched_from),
+                    instant(position.before),
+                    instant(deleted_from),
+                ],
+            )
+            .await?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                page.capacity_pending_until =
+                    optional::<TimestampMicrosecondType>(batch, "last_deleted_at", row)?
+                        .map(|at| at_micros(at).map(|at| at + CLOCK_BOUND))
+                        .transpose()?;
+                rows.extend(ListedRow::decode(caller.data_tenant_id, batch, row)?);
+            }
+        }
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let owners = if let Some(owners) = owners {
+            owners
+        } else {
+            let uids: BTreeSet<_> = rows.iter().filter_map(|row| row.card.clone()).collect();
+            let uids: Vec<_> = uids.into_iter().collect();
+            self.owners(caller, Some(&uids), None).await?
+        };
+        let next = match rows.last() {
+            Some(last) if more => Some(PagePosition {
+                before: last.object.recorded_at,
+                after: Some(last.storage_path.clone()),
+            }),
+            _ if searched_from > owners.since - CLOCK_SLACK => Some(PagePosition {
+                before: searched_from,
+                after: None,
+            }),
+            _ => None,
+        };
+        page.next_cursor = next.map(|next| next.encode()).transpose()?;
+        if let (true, Some(last)) = (more, rows.last()) {
+            page.searched_from = last.object.recorded_at;
+        }
+        page.items = rows
+            .into_iter()
+            .map(|row| StoredObject {
+                owner: row.card.and_then(|uid| owners.cards.get(&uid).cloned()),
+                ..row.object
+            })
+            .collect();
+        Ok(page)
+    }
+
+    /// The Cards a listing may name, by `uids` or else inside `visible`, and
+    /// the tenant's start.
+    ///
+    /// # Errors
+    /// Returns registry unavailability, also for a tenant without a SYSTEM
+    /// principal.
+    async fn owners(
+        &self,
+        caller: &Caller,
+        uids: Option<&[CardUid]>,
+        visible: Option<&[CardPermissionScope]>,
+    ) -> Result<ObjectOwners, WyrdError> {
+        let mut conn = self
+            .state
+            .registry_tenant_conn(caller.data_tenant_id)
+            .await?;
+        let owners = object_owners(&mut conn, uids, visible).await?;
+        conn.commit().await.map_err(registry_db_error)?;
+        owners.ok_or_else(|| WyrdError::registry_unavailable("the tenant has no SYSTEM principal"))
+    }
+
+    /// The executed plan of the first listing page over every File of
+    /// `tenant` stored before `before`.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn explain_stored_files(
+        &self,
+        tenant: DataTenantId,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        let scope = format!(
+            "origin = {}",
+            sql_quote_text(ObjectOrigin::FileUpload.as_str())
+        );
+        let sql = page_sql(&scope, None, MAX_STORED_OBJECT_PAGE + 1);
+        let from = before - PAGE_SPAN;
+        let params = vec![instant(from), instant(before), instant(from - CLOCK_SLACK)];
+        self.query(tenant, format!("EXPLAIN ANALYZE {sql}"), params)
+            .await
     }
 
     /// Bytes of `tenant`'s objects stored at `cutoff`, by origin: each
@@ -663,6 +954,102 @@ impl<'s> ObjectInventory<'s> {
         }
         Ok(objects)
     }
+}
+
+/// One object a listing page read, before its owner is named.
+struct ListedRow {
+    /// The backend path, which orders objects stored at one instant.
+    storage_path: String,
+    /// The owning Card.
+    card: Option<CardUid>,
+    /// The listed object, without its owner.
+    object: StoredObject,
+}
+
+impl ListedRow {
+    /// Decodes `row` of a [`page_sql`] batch; `None` for the row an empty page
+    /// carries.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the row is
+    /// malformed, or a File's path is not `tenant`'s.
+    fn decode(
+        tenant: DataTenantId,
+        batch: &RecordBatch,
+        row: usize,
+    ) -> Result<Option<Self>, WyrdError> {
+        let text = |column: &str| -> Result<Option<String>, WyrdError> {
+            let values = batch
+                .column_by_name(column)
+                .and_then(|values| values.as_string_opt::<i32>())
+                .ok_or_else(|| malformed(column))?;
+            Ok((!values.is_null(row)).then(|| values.value(row).to_owned()))
+        };
+        let Some(storage_path) = text("storage_path")? else {
+            return Ok(None);
+        };
+        let origin = text("origin")?.and_then(|origin| ObjectOrigin::parse(&origin));
+        let kind = match origin {
+            Some(ObjectOrigin::FileUpload) => StoredObjectKind::File,
+            Some(ObjectOrigin::CardFile) => StoredObjectKind::CardFile,
+            Some(ObjectOrigin::CardEnvelope) => StoredObjectKind::CardDefinition,
+            _ => return Err(malformed("origin")),
+        };
+        // A File's path names its digest and upload, which a record the
+        // storage reconciler restored does not repeat.
+        let file = (kind == StoredObjectKind::File)
+            .then(|| {
+                let path = tenant_path::validate_evidence(&storage_path, tenant).ok();
+                path.and_then(|path| {
+                    let mut segments = path.full.rsplit('/');
+                    let upload_id = segments.next()?.parse::<UploadId>().ok()?;
+                    Some((upload_id, segments.next()?.to_owned()))
+                })
+                .ok_or_else(|| malformed("storage_path"))
+            })
+            .transpose()?;
+        let (upload_id, digest) = file.unzip();
+        let card = text("card_uid")?
+            .map(|uid| CardUid::new(&uid).map_err(|_| malformed("card_uid")))
+            .transpose()?;
+        let size = cell::<Int64Type>(batch, "size_bytes", row)?;
+        Ok(Some(Self {
+            card,
+            object: StoredObject {
+                kind,
+                upload_id,
+                path: text("relative_path")?,
+                sha256: text("sha256")?.or(digest),
+                content_type: text("content_type")?,
+                size_bytes: u64::try_from(size).map_err(|_| malformed("size_bytes"))?,
+                recorded_at: at_micros(cell::<TimestampMicrosecondType>(
+                    batch,
+                    "recorded_at",
+                    row,
+                )?)?,
+                owner: None,
+            },
+            storage_path,
+        }))
+    }
+}
+
+/// The value of `column` in `row`, a primitive of type `T`, or `None` when it
+/// is null.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the column is
+/// missing or of another type.
+fn optional<T: ArrowPrimitiveType>(
+    batch: &RecordBatch,
+    column: &str,
+    row: usize,
+) -> Result<Option<T::Native>, WyrdError> {
+    batch
+        .column_by_name(column)
+        .and_then(|values| values.as_primitive_opt::<T>())
+        .map(|values| (!values.is_null(row)).then(|| values.value(row)))
+        .ok_or_else(|| malformed(column))
 }
 
 /// The value of `column` in `row`, a non-null primitive of type `T`.

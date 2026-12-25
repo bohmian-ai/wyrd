@@ -13622,6 +13622,98 @@ export interface StepResult {
 export type StepStatus = "succeeded" | "failed" | "skipped";
 
 /**
+ * One stored standalone object the caller may see.
+ */
+export interface StoredObject {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  /**
+   * What the object is.
+   */
+  readonly kind: StoredObjectKind;
+  /**
+   * The owning Card; `None` for a File, or for a Card no longer registered.
+   */
+  readonly owner?: CardRef | null;
+  /**
+   * The path a Card file has inside its Card.
+   */
+  readonly path?: string | null;
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * The declared SHA-256 as lowercase hex, when recorded.
+   */
+  readonly sha256?: string | null;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+  /**
+   * The id that deletes a [`StoredObjectKind::File`]; `None` for an object
+   * deleted with its Card.
+   */
+  readonly upload_id?: UploadId | null;
+}
+
+/**
+ * What a listed stored object is, which decides how it is deleted.
+ */
+export type StoredObjectKind = "file" | "card_file" | "card_definition";
+
+/**
+ * One page of the stored objects the caller may see, newest first.
+ *
+ * A page reads a bounded span of history, so it can hold fewer objects than
+ * its limit, or none, while `next_cursor` still names older ones.
+ */
+export interface StoredObjectPage {
+  /**
+   * Capacity measured at or before this instant may still count a deleted
+   * object: the latest deletion of an object the caller may see, among
+   * those since `searched_from`, plus the most a server's clock and the
+   * measuring clock can differ by. `None` when none was deleted.
+   */
+  readonly capacity_pending_until?: string | null;
+  /**
+   * Whether standalone Files are listed, which needs an explicit
+   * `storage:delete` grant.
+   */
+  readonly files_included: boolean;
+  /**
+   * The page's objects, newest first.
+   */
+  readonly items: readonly StoredObject[];
+  /**
+   * Continues with older objects; `None` once all of them were searched.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The page holds every visible object stored from this instant up to
+   * where the page began.
+   */
+  readonly searched_from: string;
+}
+
+/**
+ * Position and size of one stored-object page.
+ */
+export interface StoredObjectQuery {
+  /**
+   * The previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size from 1 to 100; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
  * The Wyrd subsystem a registered server operation belongs to.
  */
 export type Subsystem = "http" | "verification" | "gateway" | "bifrost" | "otlp";
@@ -14707,6 +14799,11 @@ export interface UpdateOperatorConnectionRequestSlack {
    */
   readonly workspace_id?: string | null;
 }
+
+/**
+ * Typed upload identifier displayed as `wyu_{uuid_v7}`.
+ */
+export type UploadId = string;
 
 /**
  * Accepted ingress of one source in one bucket.

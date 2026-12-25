@@ -329,6 +329,16 @@ const USAGE_AVAILABLE_CASES: &[&str] = &[
     "available: bytes past 2^53 stay exact in the totals, the table and the export",
 ];
 
+/// Active usage Chromium cases that free storage before it is measured again.
+const USAGE_CLEANUP_CASES: &[&str] = &[
+    "cleanup: a confirmed and an interrupted deletion free Files while capacity waits to be measured",
+    "cleanup: a usage-only member is refused the listing",
+];
+
+/// Active usage Chromium cases that follow the freed storage's measurement.
+const USAGE_MEASURED_CASES: &[&str] =
+    &["measured: capacity falls by the deleted Files once measured, and nothing is pending"];
+
 /// Active usage Chromium cases that read a deployment without accounting.
 const USAGE_UNAVAILABLE_CASES: &[&str] =
     &["unavailable: unreadable accounting is a problem, never zero"];
@@ -341,6 +351,8 @@ fn identity_family() -> Vec<&'static str> {
         PLATFORM_CASES,
         ACCOUNT_PROVIDER_CASES,
         USAGE_AVAILABLE_CASES,
+        USAGE_CLEANUP_CASES,
+        USAGE_MEASURED_CASES,
         USAGE_UNAVAILABLE_CASES,
     ]
     .concat()
@@ -1136,6 +1148,8 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
             "viewer": member("ui-usage-viewer-human"),
             "largeTenant": "ui-usage-large",
             "largeReader": member("ui-usage-large-human"),
+            "storageTenant": "ui-usage-storage",
+            "storageAdmin": member("ui-usage-storage-human"),
         }),
         filter: Some(&exact),
         required_cases: &selected,
@@ -1144,9 +1158,86 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Seeds the `ui-usage-storage` workspace: a member who may read usage and
+/// Cards and delete Files, one registered Prompt, and measured standalone
+/// Files of 1, 1 and 8 GiB.
+///
+/// # Panics
+/// Panics when seeding, storing or measuring fails.
+async fn seed_storage_tenant(srv: &WyrdTestServer, server: &str) {
+    use wyrd_spec::auth::Sha256Hex;
+    use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+
+    let slug = "ui-usage-storage";
+    let tenant = srv.seed_tenant(slug).await.expect("tenant seeds");
+    let admin = srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-storage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let key = admin.api_key().expect("admin key").expose_secret();
+    let token = access_token(server, key).await;
+    call(
+        server,
+        server.trim_start_matches("http://"),
+        &token,
+        reqwest::Method::PUT,
+        &format!("/v1/tenants/{slug}/access/roles/storage_cleaner"),
+        json!({ "operations": [
+            { "resource": "usage", "action": "read" },
+            { "resource": "cards", "action": "read" },
+            { "resource": "storage", "action": "delete" },
+        ] }),
+    )
+    .await;
+    post(
+        server,
+        &token,
+        &format!("/v1/tenants/{slug}/principals/users"),
+        json!({
+            "username": "ui-usage-storage-human",
+            "password": USAGE_PASSWORD,
+            "assignments": [{ "role": "storage_cleaner", "scope": "all" }],
+        }),
+    )
+    .await;
+    post(
+        server,
+        &token,
+        &format!("/v1/tenants/{slug}/cards"),
+        json!({ "submissions": [{
+            "apiVersion": "wyrd/v1", "kind": "Prompt",
+            "metadata": { "name": "storage-prompt", "version": "1.0.0" },
+            "spec": {
+                "provider": "openai", "model": "gpt-test",
+                "messages": [{ "role": "user", "content": "Answer." }]
+            },
+            "artifacts": []
+        }] }),
+    )
+    .await;
+    let root = srv.local_storage_root().expect("local storage");
+    for (content, gib) in [(b"first", 1), (b"other", 1), (b"large", 8_u64)] {
+        let size = gib * 1024 * 1024 * 1024;
+        let path = wyrd_storage::tenant_path::evidence(
+            tenant,
+            &Sha256Hex::digest(content),
+            &UploadId::from_uuid(uuid::Uuid::now_v7()),
+        );
+        let full = root.join(&path.full);
+        std::fs::create_dir_all(full.parent().expect("a parent")).expect("directory creates");
+        std::fs::File::create(&full)
+            .and_then(|file| file.set_len(size))
+            .expect("the sparse File writes");
+        srv.record_object_for_test(&path, ObjectState::Completed, size, ObjectDetail::default())
+            .await
+            .expect("the File records");
+    }
+}
+
 /// The usage report over HTTP and in Chromium: exact accounting of rows the
-/// SDK wrote, refusal without `usage:read`, tenant isolation, and an outage
-/// that never reads as zero.
+/// SDK wrote, refusal without `usage:read`, tenant isolation, Files freed
+/// before and after capacity is measured again, and an outage that never reads
+/// as zero.
 ///
 /// # Panics
 /// Panics when seeding, accounting projection, a usage read, or a browser case
@@ -1318,6 +1409,7 @@ async fn usage_ui_journey() {
         )
         .await
         .expect("large usage is recorded");
+    seed_storage_tenant(&srv, &server).await;
     srv.project_usage().await.expect("usage is recorded");
 
     let http = reqwest::Client::new();
@@ -1402,6 +1494,9 @@ async fn usage_ui_journey() {
     assert_eq!(cross.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let available = run_usage_cases(&origin, USAGE_AVAILABLE_CASES).await;
+    let cleanup = run_usage_cases(&origin, USAGE_CLEANUP_CASES).await;
+    srv.project_usage().await.expect("storage is measured");
+    let measured = run_usage_cases(&origin, USAGE_MEASURED_CASES).await;
 
     // 4. Unreadable accounting surfaces unavailable problem (5xx), never zero.
     sqlx::query("DELETE FROM vala.usage_accounting")
@@ -1425,6 +1520,8 @@ async fn usage_ui_journey() {
 
     srv.shutdown().await.expect("server shuts down");
     available.expect("usage UI journey passes");
+    cleanup.expect("storage cleanup UI journey passes");
+    measured.expect("measured storage UI journey passes");
     unavailable.expect("unavailable usage UI journey passes");
 }
 

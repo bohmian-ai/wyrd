@@ -33,6 +33,13 @@ import subprocess
 import sys
 import tomllib
 from collections import deque
+from pathlib import Path
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_required_jobs import PLAN_SCHEMA_VERSION, plan_digest
 
 # Global paths configure every lane at once.
 GLOBAL = re.compile(
@@ -549,6 +556,253 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
     return sel, outputs
 
 
+def sdk_matrices(
+    event: str,
+    *,
+    full_gate: bool,
+    rust_client: bool,
+    typescript: bool,
+    python: bool,
+) -> dict[str, list]:
+    """Return direct SDK matrices for the route and event."""
+    is_pr = event == "pull_request"
+    os_list = ["macos-15"] if full_gate else ["ubuntu-24.04", "macos-15"]
+    python_list = (
+        [{"os": "macos-15", "python-version": "3.13"}]
+        if full_gate
+        else [
+            {"os": "ubuntu-24.04", "python-version": "3.13"},
+            {"os": "macos-15", "python-version": "3.13"},
+        ]
+    )
+    if is_pr:
+        python_list.append({"os": "ubuntu-24.04", "python-version": "3.14"})
+    return {
+        "rust_client": list(os_list) if (full_gate or rust_client) else [],
+        "typescript": list(os_list) if (full_gate or typescript) else [],
+        "python": python_list if (full_gate or python) else [],
+    }
+
+
+def _parse_optional_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return value if value >= 1 else None
+
+
+def build_plan(
+    sel: Selection,
+    outputs: dict[str, str],
+    planned_ci_jobs: list[dict],
+    *,
+    event: str,
+    full_gate: bool,
+    bifrost_only: bool,
+    candidate: dict[str, str],
+    run_id: int | None,
+    plan_attempt: int,
+) -> tuple[dict, dict[str, list]]:
+    """Build the single effective CI plan and direct workflow matrices."""
+    sdks = sdk_matrices(
+        event,
+        full_gate=full_gate,
+        rust_client=bool(sel.flags.get("rust_client")),
+        typescript=bool(sel.flags.get("typescript")),
+        python=bool(sel.flags.get("python")),
+    )
+    debian_matrix = (
+        ["ubuntu-24.04", "ubuntu-24.04-arm"]
+        if (full_gate or bool(sel.flags.get("package_server_debian")))
+        else []
+    )
+    rocky_selected = full_gate or bool(sel.flags.get("package_server_rocky"))
+    docs_selected = (not full_gate) and bool(sel.flags.get("docs"))
+    ui_selected = full_gate or bool(sel.flags.get("ui"))
+
+    changed_packages = outputs["changed_packages"].split() if outputs["changed_packages"] else []
+    rust_packages = [] if full_gate else (outputs["rust_packages"].split() if outputs["rust_packages"] else [])
+
+    jobs: list[dict] = []
+    for job in planned_ci_jobs:
+        jobs.append(
+            {
+                "role": "ci",
+                "name": f"ci ({job['name']})",
+                "matrix": {"job": job["name"]},
+                "partition": None,
+                "lanes": job["lanes"].split(),
+                "packages": list(rust_packages),
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": "runs-on-8cpu-linux-x64" if job.get("runs_on") else "ubuntu-24.04",
+                "needs": [],
+            }
+        )
+    for os_name in sdks["rust_client"]:
+        jobs.append(
+            {
+                "role": "rust-client",
+                "name": f"rust client ({os_name})",
+                "matrix": {"os": os_name},
+                "partition": None,
+                "lanes": ["test:wyrd-sdk", "test:wyrd-client"],
+                "packages": ["wyrd-ai", "wyrd-client"],
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": os_name,
+                "needs": [],
+            }
+        )
+    for os_name in sdks["typescript"]:
+        jobs.append(
+            {
+                "role": "typescript",
+                "name": f"typescript ({os_name})",
+                "matrix": {"os": os_name},
+                "partition": None,
+                "lanes": ["ts:typecheck", "ts:test:unit"],
+                "packages": ["wyrd-sdk-ts"],
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": os_name,
+                "needs": [],
+            }
+        )
+    for entry in sdks["python"]:
+        os_name = entry["os"]
+        py_ver = entry["python-version"]
+        py_lanes = ["py:format:check", "py:lints", "py:typecheck", "py:test:unit"]
+        if py_ver == "3.13":
+            py_lanes.append("py:test:tensorflow")
+        if os_name == "ubuntu-24.04" and py_ver == "3.13":
+            py_lanes.append("examples:python:datacard")
+        jobs.append(
+            {
+                "role": "python",
+                "name": f"python ({os_name} / py{py_ver})",
+                "matrix": {"os": os_name, "python-version": py_ver},
+                "partition": None,
+                "lanes": py_lanes,
+                "packages": ["wyrd-sdk-python"],
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": f"{os_name} / py{py_ver}",
+                "needs": [],
+            }
+        )
+    if docs_selected:
+        jobs.append(
+            {
+                "role": "docs",
+                "name": "docs",
+                "matrix": {},
+                "partition": None,
+                "lanes": ["docs:check"],
+                "packages": [],
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": "ubuntu-24.04",
+                "needs": [],
+            }
+        )
+    if ui_selected:
+        jobs.append(
+            {
+                "role": "ui",
+                "name": "ui",
+                "matrix": {},
+                "partition": None,
+                "lanes": ["ui:check"],
+                "packages": [],
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": "ubuntu-24.04",
+                "needs": [],
+            }
+        )
+    for os_name in debian_matrix:
+        jobs.append(
+            {
+                "role": "image",
+                "name": f"image ({os_name})",
+                "matrix": {"os": os_name},
+                "partition": None,
+                "lanes": ["test:server:startup", "test:identity:ui:container"],
+                "packages": ["wyrd-server"],
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": f"image ({os_name})",
+                "needs": [],
+            }
+        )
+    if rocky_selected:
+        jobs.append(
+            {
+                "role": "build-rocky-bundle",
+                "name": "rocky bundle (amd64)",
+                "matrix": {},
+                "partition": None,
+                "lanes": ["build:rocky-bundle"],
+                "packages": ["wyrd-server"],
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": "rockylinux:9",
+                "needs": [],
+            }
+        )
+        jobs.append(
+            {
+                "role": "image-rocky",
+                "name": "image (rocky-9-amd64)",
+                "matrix": {},
+                "partition": None,
+                "lanes": ["test:server:startup", "test:identity:ui:container"],
+                "packages": ["wyrd-server"],
+                "targets": [],
+                "features": [],
+                "filters": [],
+                "environment": "image (rocky-9-amd64)",
+                "needs": ["build-rocky-bundle"],
+            }
+        )
+
+    plan = {
+        "version": PLAN_SCHEMA_VERSION,
+        "event": event,
+        "run_id": run_id,
+        "plan_attempt": plan_attempt,
+        "candidate": candidate,
+        "full_gate": full_gate,
+        "full_gate_reason": sel.full_gate_reason,
+        "bifrost_only": bifrost_only,
+        "accounted_empty": (not full_gate) and (len(jobs) == 0),
+        "selection": {
+            "changed_packages": changed_packages,
+            "rust_packages": rust_packages,
+            "lanes": [] if full_gate else list(sel.lanes),
+            "targets": [],
+            "features": [],
+            "filters": [],
+        },
+        "jobs": jobs,
+    }
+    plan["plan_digest"] = plan_digest(plan)
+    matrices = {**sdks, "image_debian": debian_matrix}
+    return plan, matrices
+
+
 def write_outputs(result):
     with open(
         os.environ.get("GITHUB_OUTPUT", "/dev/stdout"), "a", encoding="utf-8"
@@ -571,6 +825,34 @@ def main():
     sel, outputs = select(paths, root)
 
     full_gate = bool(sel.full_gate_reason)
+    bifrost_only = bool(outputs.get("bifrost_only")) and not full_gate
+    event = os.environ.get("WYRD_EVENT_NAME") or os.environ.get("GITHUB_EVENT_NAME") or "pull_request"
+    candidate = {
+        "base_sha": os.environ.get("WYRD_CHANGE_BASE", ""),
+        "head_sha": os.environ.get("WYRD_CHANGE_HEAD", ""),
+        "tested_sha": os.environ.get("WYRD_TESTED_SHA") or os.environ.get("GITHUB_SHA", ""),
+    }
+    run_id = _parse_optional_int(os.environ.get("GITHUB_RUN_ID"))
+    plan_attempt = _parse_optional_int(os.environ.get("GITHUB_RUN_ATTEMPT")) or 1
+    planned_ci_jobs = gate_jobs(root) if full_gate else ci_jobs(sel, outputs, root)
+    plan, matrices = build_plan(
+        sel,
+        outputs,
+        planned_ci_jobs,
+        event=event,
+        full_gate=full_gate,
+        bifrost_only=bifrost_only,
+        candidate=candidate,
+        run_id=run_id,
+        plan_attempt=plan_attempt,
+    )
+    plan_json = json.dumps(plan, separators=(",", ":"))
+
+    if plan_file := os.environ.get("WYRD_PLAN_FILE"):
+        plan_path = Path(plan_file)
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        plan_path.write_text(plan_json + "\n", encoding="utf-8")
+
     flags = [
         "docs",
         "ui",
@@ -587,18 +869,22 @@ def main():
         "any": str(bool(paths)).lower(),
         "full_gate": str(full_gate).lower(),
         "full_gate_reason": sel.full_gate_reason,
-        "bifrost_only": "true"
-        if outputs.get("bifrost_only") and not full_gate
-        else "false",
+        "bifrost_only": str(bifrost_only).lower(),
         "changed_packages": outputs["changed_packages"],
         # The full gate runs every lane over every package itself; a package
         # filter would make its family lanes test only the affected closure.
         "rust_packages": "" if full_gate else outputs["rust_packages"],
         "ci_lanes": "" if full_gate else " ".join(sel.lanes),
-        "ci_jobs": json.dumps(
-            gate_jobs(root) if full_gate else ci_jobs(sel, outputs, root),
-            separators=(",", ":"),
-        ),
+        "ci_jobs": json.dumps(planned_ci_jobs, separators=(",", ":")),
+        "event_name": event,
+        "change_base": candidate["base_sha"],
+        "change_head": candidate["head_sha"],
+        "tested_sha": candidate["tested_sha"],
+        "rust_client_matrix": json.dumps(matrices["rust_client"], separators=(",", ":")),
+        "typescript_matrix": json.dumps(matrices["typescript"], separators=(",", ":")),
+        "python_matrix": json.dumps(matrices["python"], separators=(",", ":")),
+        "image_debian_matrix": json.dumps(matrices["image_debian"], separators=(",", ":")),
+        "ci_plan": plan_json,
     }
     for name in flags:
         # Unknown impact selects every platform job and the complete package matrix.
@@ -610,13 +896,32 @@ def main():
 
     write_outputs(result)
 
+    plan_lines = [
+        f"- {job['role']}: {job['name']} "
+        f"(env={job['environment']}, lanes={' '.join(job['lanes']) or '-'})"
+        for job in plan["jobs"]
+    ] or ["- (none; accounted empty plan)"]
     report = [
+        "Candidate:",
+        f"- event: {event}",
+        f"- base_sha: {candidate['base_sha'] or 'unknown'}",
+        f"- head_sha: {candidate['head_sha'] or 'unknown'}",
+        f"- tested_sha: {candidate['tested_sha'] or 'unknown'}",
+        f"- run_id: {run_id if run_id is not None else 'unknown'}",
+        f"- plan_attempt: {plan_attempt}",
+        "",
         "Changed files:",
         *(f"- {p}" for p in paths),
         "",
         "Selection:",
         *(f"- {note}" for note in sel.notes),
-        *(f"- {name}={value}" for name, value in result.items()),
+        "",
+        f"Planned jobs ({len(plan['jobs'])}, accounted_empty={str(plan['accounted_empty']).lower()}, "
+        f"digest={plan['plan_digest'][:12]}):",
+        *plan_lines,
+        "",
+        "Outputs:",
+        *(f"- {name}={value}" for name, value in result.items() if name != "ci_plan"),
     ]
     print("\n".join(report))
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

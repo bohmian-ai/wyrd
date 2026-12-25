@@ -212,23 +212,37 @@ how reviewed same-method references are qualified and promoted.
 
 ### What CI selects
 
-`.github/scripts/select-ci.py` plans the `ci` jobs. It maps each changed file to its workspace package
-and expands it to that package's consumers via `cargo metadata`. A pull request
-runs `check`, the boundary checks, and the owning lanes of the affected
-packages. Those lanes cover the family lanes, filtered by `WYRD_TEST_PACKAGES`,
-along with codegen, the SDK platform jobs, and the Python, TypeScript,
-Bifrost, gateway, identity, and storage journeys that consume them. The selector writes
-every reason to the job summary. Any global, mixed, or unknown change, or a
-package it cannot place, takes `gate`, run as one job per `gate:*` shard, and
-the SDK platform jobs then run on macOS only because the shards cover Linux.
-Every pull request that selects the Python jobs adds Python 3.14 on Ubuntu, a
-job pushes to `main` do not run.
-`mise run check:ci-selection` pins every route, along with the cloud triggers,
-the publishers' artifact checks, and the docs deploy paths.
+On pull requests, `.github/scripts/detect-changes.sh` verifies that checkout
+`HEAD` equals the event merge SHA and has exact ordered parents `(base, reviewed
+head)` before invoking `.github/scripts/select-ci.py`; every downstream job
+verifies its checkout against that candidate SHA. `.github/scripts/select-ci.py`
+produces the single effective `ci_plan` and direct Linux, SDK, and Debian image
+matrices for the candidate and event (retiring `matrix-plan`), and uploads
+`ci-plan-attempt-<N>` for reconciliation. It maps each changed file to its
+workspace package and expands it to that package's consumers via `cargo metadata`.
+A pull request runs `check`, the boundary checks, and the owning lanes of the
+affected packages. Those lanes cover the family lanes, filtered by
+`WYRD_TEST_PACKAGES`, along with codegen, the SDK platform jobs, and the Python,
+TypeScript, Bifrost, gateway, identity, and storage journeys that consume them.
+The selector writes the candidate SHAs, changed paths, reasons, and planned jobs
+to the job summary. Any global, mixed, or unknown change, or a package it cannot
+place, takes `gate`, run as one job per `gate:*` shard, and the SDK platform
+jobs then run on macOS only because the shards cover Linux. Every pull request
+that selects the Python jobs adds Python 3.14 on Ubuntu, a job pushes to `main`
+do not run. `mise run check:ci-selection` pins every route, candidate
+verification, required-job reconciliation, cloud triggers, publisher artifact
+checks, and docs deploy paths.
 
-A green pull request proves the lanes, SDK platforms, and image builds selected
-for its diff, and nothing else. A skipped job counts as unselected, not as
-passed. These checks belong to other events:
+`ci complete` runs `.github/scripts/verify-required-jobs.sh` (the only job with
+`actions: read`) to require successful detection, a valid plan, successful
+dependency results for every selected role, and complete paginated Actions job
+records for every planned job and matrix child—accepting carried successes on
+partial reruns only when retained plan evidence binds them to the same run,
+verified candidate, and unchanged effective selection. An unavailable or
+incomplete listing blocks success as an infrastructure failure, while the run
+timing summary stays best effort. A green pull request proves the lanes, SDK
+platforms, and image builds selected for its diff, and nothing else; only
+unselected jobs may skip. These checks belong to other events:
 
 | Event | Workflow | What it covers |
 |---|---|---|

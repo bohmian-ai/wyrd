@@ -382,11 +382,13 @@ for workflow in lints-test.yml:ci nightly.yml:gate; do
 done
 ci_complete="$(job lints-test.yml ci-complete)"
 if ! grep -q '^  deps:' "$WORKFLOWS/lints-test.yml" "$WORKFLOWS/nightly.yml" \
+  && ! grep -q '^  matrix-plan:' "$WORKFLOWS/lints-test.yml" \
+  && ! grep -q 'matrix-plan' "$WORKFLOWS/lints-test.yml" \
   && ! grep -q 'needs\.deps' <<< "$ci_complete" \
-  && grep -q 'needs: \[changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, build-rocky-bundle, image-rocky\]' <<< "$ci_complete"; then
-  ok "no warm-up job; ci complete aggregates every job including Debian and Rocky images"
+  && grep -q 'needs: \[changes, ci, rust-client, typescript, python, docs, ui, image, build-rocky-bundle, image-rocky\]' <<< "$ci_complete"; then
+  ok "no warm-up or matrix-plan job; ci complete aggregates every job directly including Debian and Rocky images"
 else
-  fail "ci complete must aggregate every job including build-rocky-bundle and image-rocky and no warm-up job may remain"
+  fail "ci complete must aggregate every job directly without matrix-plan or deps"
 fi
 # Verify test:identity:journey:suite never indirectly runs test:identity:ui:suite
 # so SDK-only changes stay decoupled from the SPA identity browser suite.
@@ -463,34 +465,89 @@ else
   fail "mixed build.sh + TypeScript native change must yield a non-empty wyrd family package intersection"
 fi
 rm -f "$mixed_files" "$mixed_outputs"
-# Verify lints-test.yml gates Debian and Rocky image jobs on their respective flags.
+# Verify lints-test.yml gates Debian and Rocky image jobs on their direct detection outputs.
 image_debian_job="$(job lints-test.yml image)"
 image_rocky_job="$(job lints-test.yml image-rocky)"
-if grep -q 'outputs.package_server_debian' <<< "$image_debian_job" \
+if grep -q 'needs.changes.outputs.image_debian_matrix' <<< "$image_debian_job" \
   && grep -q 'scripts/build.sh image debian' <<< "$image_debian_job" \
   && grep -q 'outputs.package_server_rocky' <<< "$image_rocky_job" \
   && grep -q 'docker/official/rocky/Dockerfile' <<< "$image_rocky_job"; then
-  ok "Debian and Rocky image CI jobs map cleanly to their owning flags and Dockerfiles"
+  ok "Debian and Rocky image CI jobs map cleanly to their owning detection outputs and Dockerfiles"
 else
-  fail "image and image-rocky jobs must gate on package_server_debian / package_server_rocky"
+  fail "image and image-rocky jobs must gate on image_debian_matrix / package_server_rocky"
 fi
-for sdk_job in rust-client typescript python; do
+for sdk_entry in rust-client:rust_client_matrix typescript:typescript_matrix python:python_matrix; do
+  sdk_job="${sdk_entry%%:*}"
+  sdk_out="${sdk_entry#*:}"
   block="$(job lints-test.yml "$sdk_job")"
-  if grep -q 'matrix-plan.outputs.\(os\|python\)' <<< "$block" && grep -q 'outputs.full_gate' <<< "$block"; then
-    ok "$sdk_job runs on the planned platforms and on the full gate"
+  if grep -q "needs: changes$" <<< "$block" \
+    && grep -q "needs.changes.outputs.${sdk_out}" <<< "$block" \
+    && ! grep -q 'matrix-plan' <<< "$block"; then
+    ok "$sdk_job consumes direct detection matrix $sdk_out without matrix-plan"
   else
-    fail "$sdk_job must run on the planned platforms and on the full gate"
+    fail "$sdk_job must consume needs.changes.outputs.$sdk_out directly without matrix-plan"
   fi
 done
-if grep -q '"macos-15"' <<< "$(job lints-test.yml matrix-plan)"; then
-  ok "SDK platform matrix includes macOS"
-else
-  fail "SDK platform matrix must include macOS"
-fi
 if ! grep -q "\\\${{ *secrets\\." "$WORKFLOWS/lints-test.yml"; then
   ok "lints-test.yml uses no secrets"
 else
   fail "lints-test.yml must not reach secrets from pull-request code"
+fi
+# Verify parsed YAML contracts for lints-test.yml: permissions, concurrency,
+# offline mise lock check, direct checkouts, and ci-complete reconciliation wiring.
+if uv run --quiet --no-project --with pyyaml==6.0.3 python3 - "$WORKFLOWS/lints-test.yml" <<'PY'
+import sys, yaml
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    wf = yaml.safe_load(fh)
+
+assert wf.get("permissions") == {"contents": "read"}, f"unexpected top-level permissions: {wf.get('permissions')}"
+conc = wf.get("concurrency", {})
+assert conc.get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}", conc
+
+jobs = wf["jobs"]
+assert "matrix-plan" not in jobs, "matrix-plan must be removed"
+for job_id, job_def in jobs.items():
+    perms = job_def.get("permissions")
+    if job_id == "ci-complete":
+        assert perms == {"contents": "read", "actions": "read"}, f"ci-complete permissions wrong: {perms}"
+    else:
+        assert perms is None or "actions" not in perms, f"{job_id} must not have actions permission: {perms}"
+    for step in job_def.get("steps", []):
+        if str(step.get("uses", "")).startswith("actions/checkout@"):
+            with_cfg = step.get("with") or {}
+            assert "ref" not in with_cfg, f"{job_id} checkout overrides ref: {with_cfg}"
+    if job_id != "changes":
+        job_yaml = yaml.safe_dump(job_def)
+        assert "WYRD_TESTED_SHA" in job_yaml or "WYRD_VERIFY_CHECKOUT" in job_yaml, (
+            f"{job_id} must verify checkout against tested_sha"
+        )
+
+changes_steps = jobs["changes"]["steps"]
+assert any(
+    s.get("uses") == "./.github/actions/setup-mise"
+    and (s.get("with") or {}).get("install") is False
+    and (s.get("with") or {}).get("cache") is False
+    for s in changes_steps
+), "offline setup-mise check must be preserved"
+assert any("mise lock --check" in str(s.get("run", "")) for s in changes_steps), "mise lock --check must be preserved"
+assert any(
+    str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    and "ci-plan-attempt-" in str((s.get("with") or {}).get("name", ""))
+    for s in changes_steps
+), "changes must upload ci-plan-attempt artifact"
+
+ci_complete = jobs["ci-complete"]
+assert ci_complete.get("if") == "${{ !cancelled() }}", ci_complete.get("if")
+assert ci_complete.get("needs") == [
+    "changes", "ci", "rust-client", "typescript", "python",
+    "docs", "ui", "image", "build-rocky-bundle", "image-rocky",
+], ci_complete.get("needs")
+PY
+then
+  ok "lints-test.yml parsed YAML contracts (actions:read scope, concurrency, checkouts, offline lock check, plan artifact)"
+else
+  fail "lints-test.yml parsed YAML contracts failed"
 fi
 # Reads parsed YAML, so commented-out triggers, steps, and paths do not count.
 if uv run --quiet --script "$SCRIPT_DIR/check-workflow-contracts.py"; then
@@ -568,24 +625,246 @@ fi
 
 ci_complete_block="$(job lints-test.yml ci-complete)"
 if grep -q 'build-rocky-bundle' <<< "$ci_complete_block" \
-  && grep -q 'needs\.build-rocky-bundle\.result' <<< "$ci_complete_block" \
-  && grep -q 'needs\.image-rocky\.result' <<< "$ci_complete_block"; then
+  && grep -q 'build-rocky-bundle=\${{ needs\.build-rocky-bundle\.result }}' <<< "$ci_complete_block" \
+  && grep -q 'image-rocky=\${{ needs\.image-rocky\.result }}' <<< "$ci_complete_block"; then
   ok "ci-complete aggregates build-rocky-bundle and image-rocky directly"
 else
   fail "ci-complete must list and aggregate build-rocky-bundle and image-rocky"
 fi
 
-VERIFY_REQUIRED="$SCRIPT_DIR/../verify-required-jobs.sh"
-if ! bash "$VERIFY_REQUIRED" success success success skipped skipped skipped skipped skipped skipped failure skipped > /dev/null 2>&1; then
-  ok "selected Rocky bundle failure fails required-job aggregation even when image-rocky is skipped"
+# --- Scenario 4: REQ-004 direct SDK/image matrices and single effective plan --
+
+if python3 - "$DETECT" "$SCRIPT_DIR/.." <<'PY'
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+detect = sys.argv[1]
+scripts_dir = sys.argv[2]
+sys.path.insert(0, scripts_dir)
+from verify_required_jobs import parse_plan
+
+def run_detect(event: str, *paths: str) -> dict[str, str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        changed = root / "changed.txt"
+        changed.write_text("\n".join(paths) + ("\n" if paths else ""), encoding="utf-8")
+        out = root / "out.txt"
+        plan_file = root / "plan.json"
+        env = {
+            **os.environ,
+            "WYRD_CHANGED_FILES": str(changed),
+            "WYRD_EVENT_NAME": event,
+            "WYRD_CHANGE_BASE": "1" * 40,
+            "WYRD_CHANGE_HEAD": "2" * 40,
+            "WYRD_MERGE_SHA": "3" * 40 if event == "pull_request" else "",
+            "GITHUB_RUN_ID": "42",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_OUTPUT": str(out),
+            "WYRD_PLAN_FILE": str(plan_file),
+        }
+        subprocess.run(["bash", detect], env=env, check=True, stdout=subprocess.DEVNULL)
+        parsed = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines() if "=" in line)
+        assert parsed["ci_plan"] == plan_file.read_text(encoding="utf-8").strip()
+        parse_plan(json.loads(parsed["ci_plan"]))
+        return parsed
+
+scoped_os = ["ubuntu-24.04", "macos-15"]
+full_os = ["macos-15"]
+py_scoped_push = [
+    {"os": "ubuntu-24.04", "python-version": "3.13"},
+    {"os": "macos-15", "python-version": "3.13"},
+]
+py_scoped_pr = [*py_scoped_push, {"os": "ubuntu-24.04", "python-version": "3.14"}]
+py_full_push = [{"os": "macos-15", "python-version": "3.13"}]
+py_full_pr = [*py_full_push, {"os": "ubuntu-24.04", "python-version": "3.14"}]
+
+for event, py_scoped, py_full in (
+    ("push", py_scoped_push, py_full_push),
+    ("pull_request", py_scoped_pr, py_full_pr),
+):
+    # Scoped Rust client only
+    r = run_detect(event, "sdks/wyrd-sdk-rust/src/lib.rs")
+    assert json.loads(r["rust_client_matrix"]) == scoped_os
+    assert json.loads(r["typescript_matrix"]) == []
+    assert json.loads(r["python_matrix"]) == []
+
+    # Scoped TypeScript only
+    r = run_detect(event, "sdks/wyrd-sdk-ts/wyrd/src/index.ts")
+    assert json.loads(r["rust_client_matrix"]) == []
+    assert json.loads(r["typescript_matrix"]) == scoped_os
+    assert json.loads(r["python_matrix"]) == []
+
+    # Scoped Python only
+    r = run_detect(event, "sdks/wyrd-sdk-python/python/wyrd/__init__.py")
+    assert json.loads(r["rust_client_matrix"]) == []
+    assert json.loads(r["typescript_matrix"]) == []
+    assert json.loads(r["python_matrix"]) == py_scoped
+
+    # All three SDKs together (shared client)
+    r = run_detect(event, "crates/shared/wyrd-client/src/config.rs")
+    assert json.loads(r["rust_client_matrix"]) == scoped_os
+    assert json.loads(r["typescript_matrix"]) == scoped_os
+    assert json.loads(r["python_matrix"]) == py_scoped
+
+    # Full gate (global input): full Linux shards cover Linux 3.13 & docs, SDKs follow REQ-004
+    r = run_detect(event, "Cargo.lock")
+    assert json.loads(r["rust_client_matrix"]) == full_os
+    assert json.loads(r["typescript_matrix"]) == full_os
+    assert json.loads(r["python_matrix"]) == py_full
+    assert json.loads(r["image_debian_matrix"]) == ["ubuntu-24.04", "ubuntu-24.04-arm"]
+    full_plan = json.loads(r["ci_plan"])
+    roles = {job["role"] for job in full_plan["jobs"]}
+    assert "docs" not in roles, "full gate runs docs:check inside gate:checks, not standalone docs"
+    assert {"ci", "rust-client", "typescript", "python", "ui", "image", "build-rocky-bundle", "image-rocky"} <= roles
+    rocky_img = next(job for job in full_plan["jobs"] if job["role"] == "image-rocky")
+    assert rocky_img["needs"] == ["build-rocky-bundle"]
+
+    # Empty route (accounted)
+    r = run_detect(event, "changes/active/example/spec.md")
+    empty_plan = json.loads(r["ci_plan"])
+    assert empty_plan["accounted_empty"] is True and empty_plan["jobs"] == []
+    assert json.loads(r["rust_client_matrix"]) == []
+    assert json.loads(r["typescript_matrix"]) == []
+    assert json.loads(r["python_matrix"]) == []
+    assert json.loads(r["image_debian_matrix"]) == []
+
+    # Docs standalone vs UI vs Debian vs Rocky
+    docs_plan = json.loads(run_detect(event, "docs/src/index.mdx")["ci_plan"])
+    assert [job["name"] for job in docs_plan["jobs"]] == ["docs"]
+    ui_plan = json.loads(run_detect(event, "crates/wyrd/wyrd-server/wyrd-ui/tests/account.integration.test.ts")["ci_plan"])
+    assert "ui" in [job["name"] for job in ui_plan["jobs"]]
+    deb_plan = json.loads(run_detect(event, "docker/official/debian/Dockerfile")["ci_plan"])
+    assert [job["name"] for job in deb_plan["jobs"]] == ["image (ubuntu-24.04)", "image (ubuntu-24.04-arm)"]
+    rocky_plan = json.loads(run_detect(event, "docker/official/rocky/Dockerfile")["ci_plan"])
+    assert [job["name"] for job in rocky_plan["jobs"]] == ["rocky bundle (amd64)", "image (rocky-9-amd64)"]
+PY
+then
+  ok "REQ-004 four-row SDK inventory, direct matrices, and single effective plan hold on PR and push"
 else
-  fail "failed build-rocky-bundle with skipped image-rocky must fail verify-required-jobs.sh"
+  fail "REQ-004 four-row SDK inventory and effective plan check failed"
 fi
-if bash "$VERIFY_REQUIRED" success success success skipped skipped skipped skipped skipped skipped skipped skipped > /dev/null 2>&1; then
-  ok "unselected Rocky bundle and image skips pass required-job aggregation"
-else
-  fail "unselected skipped Rocky jobs must pass verify-required-jobs.sh"
-fi
+
+# --- Scenario 5: REQ-001 real Git candidate verification ---------------------
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+git_meta="$(mktemp)"
+cargo metadata --no-deps --format-version 1 --locked > "$git_meta"
+git_sandbox="$(mktemp -d)"
+(
+  cd "$git_sandbox"
+  git init -q -b main
+  cp "$REPO_ROOT/mise.toml" mise.toml
+  printf 'initial\n' > README.md
+  git add mise.toml README.md
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "base"
+  base_sha="$(git rev-parse HEAD)"
+
+  git checkout -q -b feature
+  mkdir -p docs/src
+  printf '# guide\n' > docs/src/index.mdx
+  git add docs/src/index.mdx
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "feature docs"
+  head_sha="$(git rev-parse HEAD)"
+
+  git checkout -q main
+  printf 'trunk\n' > README.md
+  git add README.md
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "trunk advance"
+  base2_sha="$(git rev-parse HEAD)"
+
+  # Valid GitHub PR merge commit: parent 1 = base2_sha, parent 2 = head_sha
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$head_sha" -m "pr merge"
+  merge_sha="$(git rev-parse HEAD)"
+
+  # Swapped parent order merge: parent 1 = head_sha, parent 2 = base2_sha
+  git checkout -q -b swapped "$head_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$base2_sha" -m "swapped merge"
+  swapped_sha="$(git rev-parse HEAD)"
+
+  # 3-parent octopus merge
+  git checkout -q -b side "$base_sha"
+  printf 'side\n' > NOTES.md
+  git add NOTES.md
+  git -c user.name=Test -c user.email=test@example.com commit -q -m "side"
+  side_sha="$(git rev-parse HEAD)"
+  git checkout -q -b octopus "$base2_sha"
+  git -c user.name=Test -c user.email=test@example.com merge -q --no-ff "$head_sha" "$side_sha" -m "octopus"
+  octopus_sha="$(git rev-parse HEAD)"
+
+  # Checkout valid merge commit for positive test.
+  git checkout -q "$merge_sha"
+
+  out_ok="$git_sandbox/out_ok.txt"
+  sum_ok="$git_sandbox/sum_ok.md"
+  plan_ok="$git_sandbox/plan_ok.json"
+  WYRD_CARGO_METADATA="$git_meta" \
+    WYRD_EVENT_NAME=pull_request \
+    WYRD_CHANGE_BASE="$base2_sha" \
+    WYRD_CHANGE_HEAD="$head_sha" \
+    WYRD_MERGE_SHA="$merge_sha" \
+    WYRD_PLAN_FILE="$plan_ok" \
+    GITHUB_OUTPUT="$out_ok" \
+    GITHUB_STEP_SUMMARY="$sum_ok" \
+    bash "$DETECT" > /dev/null
+
+  grep -qx "change_base=$base2_sha" "$out_ok"
+  grep -qx "change_head=$head_sha" "$out_ok"
+  grep -qx "tested_sha=$merge_sha" "$out_ok"
+  grep -qx "event_name=pull_request" "$out_ok"
+  grep -qx "docs=true" "$out_ok"
+  grep -q "$base2_sha" "$sum_ok"
+  grep -q "$head_sha" "$sum_ok"
+  grep -q "$merge_sha" "$sum_ok"
+  grep -q "docs/src/index.mdx" "$sum_ok"
+  grep -q "Planned jobs" "$sum_ok"
+
+  # verify-checkout.sh accepts matching HEAD and rejects mismatched HEAD.
+  bash "$SCRIPT_DIR/../verify-checkout.sh" "$merge_sha"
+  if bash "$SCRIPT_DIR/../verify-checkout.sh" "$head_sha" 2>/dev/null; then
+    echo "verify-checkout.sh accepted wrong HEAD" >&2
+    exit 1
+  fi
+
+  # Push non-zero base..head works cleanly.
+  out_push="$git_sandbox/out_push.txt"
+  WYRD_CARGO_METADATA="$git_meta" \
+    WYRD_EVENT_NAME=push \
+    WYRD_CHANGE_BASE="$base_sha" \
+    WYRD_CHANGE_HEAD="$head_sha" \
+    GITHUB_OUTPUT="$out_push" \
+    bash "$DETECT" > /dev/null
+  grep -qx "event_name=push" "$out_push"
+  grep -qx "tested_sha=$head_sha" "$out_push"
+  grep -qx "docs=true" "$out_push"
+
+  # Negative PR candidate checks: every mismatch must exit non-zero with a diagnostic.
+  expect_candidate_fail() {
+    local desc="$1" b="$2" h="$3" m="$4" co="$5"
+    git checkout -q "$co"
+    local err
+    if err="$(WYRD_CARGO_METADATA="$git_meta" WYRD_EVENT_NAME=pull_request \
+      WYRD_CHANGE_BASE="$b" WYRD_CHANGE_HEAD="$h" WYRD_MERGE_SHA="$m" \
+      GITHUB_OUTPUT=/dev/null bash "$DETECT" 2>&1 >/dev/null)"; then
+      echo "expected candidate verification failure for $desc" >&2
+      exit 1
+    fi
+    if [[ "$err" != *"candidate verification failed"* ]]; then
+      echo "missing diagnostic for $desc: $err" >&2
+      exit 1
+    fi
+  }
+
+  expect_candidate_fail "missing base commit" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "$head_sha" "$merge_sha" "$merge_sha"
+  expect_candidate_fail "missing head commit" "$base2_sha" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "$merge_sha" "$merge_sha"
+  expect_candidate_fail "missing merge commit" "$base2_sha" "$head_sha" "cccccccccccccccccccccccccccccccccccccccc" "$merge_sha"
+  expect_candidate_fail "wrong checkout HEAD" "$base2_sha" "$head_sha" "$merge_sha" "$head_sha"
+  expect_candidate_fail "1-parent non-merge commit" "$base_sha" "$head_sha" "$head_sha" "$head_sha"
+  expect_candidate_fail "3-parent octopus merge" "$base2_sha" "$head_sha" "$octopus_sha" "$octopus_sha"
+  expect_candidate_fail "swapped parent order" "$base2_sha" "$head_sha" "$swapped_sha" "$swapped_sha"
+  expect_candidate_fail "wrong parent value" "$base_sha" "$head_sha" "$merge_sha" "$merge_sha"
+) && ok "real Git PR candidate verification, summary metadata, push range, and negative mismatches pass" \
+  || fail "real Git PR candidate verification failed"
+rm -rf "$git_sandbox" "$git_meta"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

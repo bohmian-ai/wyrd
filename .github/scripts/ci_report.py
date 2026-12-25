@@ -113,6 +113,10 @@ class StepRecord:
         return next((phase for phase, names in STEP_PHASES if re.match(names, self.name)), "other")
 
 
+class ActionsLookupError(RuntimeError):
+    """Raised when the Actions API listing is unavailable, malformed, or incomplete."""
+
+
 @dataclass(frozen=True)
 class JobRecord:
     """One job attempt; a None field was absent from the API record."""
@@ -127,6 +131,9 @@ class JobRecord:
     started_at: str | None
     completed_at: str | None
     steps: tuple[StepRecord, ...]
+    id: int | None = None
+    run_id: int | None = None
+    head_sha: str | None = None
 
     @classmethod
     def from_api(cls, raw: Mapping[str, object]) -> JobRecord:
@@ -147,6 +154,9 @@ class JobRecord:
             started_at=text_field(raw, "started_at"),
             completed_at=text_field(raw, "completed_at"),
             steps=tuple(StepRecord.from_api(step) for step in steps),
+            id=int_field(raw, "id"),
+            run_id=int_field(raw, "run_id"),
+            head_sha=text_field(raw, "head_sha"),
         )
 
     def never_ran(self) -> bool:
@@ -302,6 +312,16 @@ def lane_block(lanes: Sequence[LaneOutcome]) -> str:
 
 def run_lanes(names: Sequence[str]) -> int:
     """Run each lane with mise until one fails; return the exit status."""
+    if "WYRD_TESTED_SHA" in os.environ:
+        expected_sha = os.environ["WYRD_TESTED_SHA"].strip()
+        checker = Path(__file__).resolve().parent / "verify-checkout.sh"
+        check = subprocess.run(
+            ["bash", str(checker), expected_sha],
+            env={**os.environ, "WYRD_TESTED_SHA": expected_sha},
+            check=False,
+        )
+        if check.returncode != 0:
+            return check.returncode
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     lanes = [LaneOutcome(name) for name in names]
     recorders = [LaneRecorder(Path(".dev/ci-cases"), name) for name in names]
@@ -433,16 +453,101 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def fetch(run_id: str) -> tuple[RunRecord, list[JobRecord]]:
+def parse_jobs_pages(pages: object) -> tuple[list[JobRecord], int]:
+    """Validate paginated Actions job pages and verify count completeness.
+
+    `pages` is a list of page objects as returned by `gh api --paginate --slurp`,
+    each carrying `total_count` and `jobs`. Raises ActionsLookupError if any page
+    is malformed, `total_count` is missing or invalid, or fewer jobs were
+    received than `total_count` requires.
+    """
+    if not isinstance(pages, list) or not pages:
+        raise ActionsLookupError("Actions job listing returned no pages")
+    jobs: list[JobRecord] = []
+    expected_counts: list[int] = []
+    for index, page in enumerate(pages, start=1):
+        if not isinstance(page, Mapping):
+            raise ActionsLookupError(f"Actions job listing page {index} is not an object")
+        try:
+            total = int_field(page, "total_count")
+        except ValueError as error:
+            raise ActionsLookupError(
+                f"Actions job listing page {index} has a malformed total_count: {error}"
+            ) from error
+        if total is None or total < 0:
+            raise ActionsLookupError(f"Actions job listing page {index} is missing a valid total_count")
+        raw_jobs = page.get("jobs")
+        if not isinstance(raw_jobs, list) or not all(isinstance(item, Mapping) for item in raw_jobs):
+            raise ActionsLookupError(f"Actions job listing page {index} has a malformed jobs list")
+        expected_counts.append(total)
+        for item in raw_jobs:
+            try:
+                jobs.append(JobRecord.from_api(item))
+            except ValueError as error:
+                raise ActionsLookupError(
+                    f"Actions job listing page {index} has a malformed job: {error}"
+                ) from error
+    expected_total = max(expected_counts)
+    if len(jobs) < expected_total:
+        raise ActionsLookupError(
+            f"Actions job listing is incomplete: received {len(jobs)} job(s), "
+            f"expected at least {expected_total} across {len(pages)} page(s)"
+        )
+    ids = [job.id for job in jobs if job.id is not None]
+    if len(ids) == len(jobs) and len(set(ids)) < expected_total:
+        raise ActionsLookupError(
+            f"Actions job listing is incomplete: received {len(set(ids))} distinct job id(s), "
+            f"expected at least {expected_total} across {len(pages)} page(s)"
+        )
+    return jobs, expected_total
+
+
+def fetch_run_and_jobs(run_id: str) -> tuple[RunRecord, list[JobRecord]]:
     """Read a run and every attempt of its jobs from the Actions API."""
+    try:
+        numeric_run_id = int(run_id)
+    except (TypeError, ValueError) as error:
+        raise ActionsLookupError(f"invalid run id {run_id!r}") from error
 
     def api(*args: str) -> str:
-        return subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+        try:
+            proc = subprocess.run(
+                ["gh", "api", *args],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as error:
+            raise ActionsLookupError(f"failed to invoke gh api: {error}") from error
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or error.stdout or "").strip()
+            raise ActionsLookupError(
+                f"gh api {' '.join(args)} failed (exit {error.returncode}): {detail}"
+            ) from error
+        return proc.stdout
 
-    path = f"repos/{{owner}}/{{repo}}/actions/runs/{int(run_id)}"
-    listing = api("--paginate", f"{path}/jobs?filter=all&per_page=100", "--jq", ".jobs[] | tojson")
-    jobs = [JobRecord.from_api(json.loads(line)) for line in listing.splitlines()]
-    return RunRecord.from_api(json.loads(api(path))), jobs
+    path = f"repos/{{owner}}/{{repo}}/actions/runs/{numeric_run_id}"
+    try:
+        raw_run = json.loads(api(path))
+        if not isinstance(raw_run, Mapping):
+            raise ActionsLookupError("Actions run record is not a JSON object")
+        run_record = RunRecord.from_api(raw_run)
+    except (json.JSONDecodeError, ValueError) as error:
+        raise ActionsLookupError(f"malformed Actions run record: {error}") from error
+
+    try:
+        raw_pages = json.loads(api("--paginate", "--slurp", f"{path}/jobs?filter=all&per_page=100"))
+    except json.JSONDecodeError as error:
+        raise ActionsLookupError(f"malformed Actions jobs listing JSON: {error}") from error
+
+    jobs, _ = parse_jobs_pages(raw_pages)
+    return run_record, jobs
+
+
+def fetch(run_id: str) -> tuple[RunRecord, list[JobRecord]]:
+    """Read a run and every attempt of its jobs from the Actions API."""
+    return fetch_run_and_jobs(run_id)
 
 
 def main() -> None:

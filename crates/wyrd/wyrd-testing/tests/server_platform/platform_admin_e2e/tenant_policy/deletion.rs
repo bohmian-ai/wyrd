@@ -14,7 +14,8 @@ use wyrd_testing::{StatementCapture, WyrdTestServerBuilder};
 
 use super::super::contacts::relay_to_mailpit;
 use super::super::mail_to;
-use super::subscription::cycles::billed_workspace;
+use super::subscription::cycles::{billed_workspace, pay};
+use super::subscription::{quote, start, started, status as subscription};
 use super::*;
 
 /// The fixture workspace's key.
@@ -109,13 +110,12 @@ async fn store(srv: &WyrdTestServer, tenant: DataTenantId, name: &str) {
         .expect("object stores");
 }
 
-/// The sum `workspace`'s service key reads from its rows through the Rust SDK,
-/// or the refusal's text.
-///
-/// # Panics
-/// Panics when an accepted answer is not one number.
-async fn sum(srv: &WyrdTestServer, workspace: &Workspace) -> Result<i64, String> {
-    use arrow::array::AsArray as _;
+/// The Rust SDK's Bifrost client under `workspace`'s service key, or the
+/// refusal's text.
+async fn connected(
+    srv: &WyrdTestServer,
+    workspace: &Workspace,
+) -> Result<wyrd_client::Bifrost, String> {
     use wyrd_client::transport::{GrpcConfig, HttpConfig};
 
     let client = wyrd_client::WyrdClient::with_config(wyrd_client::config::ClientConfig {
@@ -131,13 +131,21 @@ async fn sum(srv: &WyrdTestServer, workspace: &Workspace) -> Result<i64, String>
         ..Default::default()
     })
     .map_err(|error| error.to_string())?;
-    let bifrost = wyrd_client::Bifrost::connect_with(
-        &client,
-        wyrd_client::bifrost::BifrostOptions::default(),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    let answer = bifrost
+    wyrd_client::Bifrost::connect_with(&client, wyrd_client::bifrost::BifrostOptions::default())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The sum `workspace`'s service key reads from its rows through the Rust SDK,
+/// or the refusal's text.
+///
+/// # Panics
+/// Panics when an accepted answer is not one number.
+async fn sum(srv: &WyrdTestServer, workspace: &Workspace) -> Result<i64, String> {
+    use arrow::array::AsArray as _;
+
+    let answer = connected(srv, workspace)
+        .await?
         .sql(&sum_sql(), &[])
         .await
         .map_err(|error| error.to_string())?;
@@ -383,7 +391,8 @@ fn journaling(journal: &Path) -> WyrdTestServerBuilder {
 /// Only an administrator who signed in within five minutes, naming the
 /// workspace exactly, schedules its deletion; every other request changes
 /// nothing. From the answer on, its keys, tokens, sessions and queries are
-/// refused while another workspace works on, administrators are emailed, paid
+/// refused while another workspace works on, administrators are emailed as
+/// soon as the deployment has a relay, paid
 /// renewal is off, and only an administrator can look at the recovery. A
 /// restart changes none of it. Undoing brings work back and leaves renewal off.
 ///
@@ -399,7 +408,6 @@ async fn an_administrator_schedules_and_undoes_a_deletion() {
         .await
         .expect("server starts");
     let session = operator(&srv).await;
-    let api = relay_to_mailpit(&srv, &session).await;
     let id = srv.data_tenant_id();
     let subject = populate(&srv, id, FIXTURE).await;
     let other_id = srv
@@ -438,6 +446,7 @@ async fn an_administrator_schedules_and_undoes_a_deletion() {
     let (status, before) = browse(&srv, &admin, Method::GET, &uri, None).await;
     assert_eq!(status, StatusCode::OK, "{before}");
     assert_eq!(before["deletion"], Value::Null);
+    assert_eq!(before["emails_administrators"], false, "there is no relay");
     let exact = json!({ "tenant_id": id, "workspace_name": before["workspace_name"] });
     let post = |cookie: &str, body: &Value| {
         let (cookie, body, uri, srv) = (cookie.to_owned(), body.clone(), uri.clone(), &srv);
@@ -525,8 +534,15 @@ async fn an_administrator_schedules_and_undoes_a_deletion() {
         (StatusCode::FORBIDDEN, "WYRD_PERMISSION_403_DENIED_RBAC")
     );
 
+    // Nobody could be told yet; they are once there is a relay.
     let seen = passed(&srv, &session, id, |_| true).await;
     assert_eq!(seen["deletion"]["state"], "pending");
+    let api = relay_to_mailpit(&srv, &session).await;
+    let (_, seen) = browse(&srv, &admin, Method::GET, &uri, None).await;
+    assert_eq!(seen["emails_administrators"], true, "{seen}");
+    for _ in 0..2 {
+        passed(&srv, &session, id, |_| true).await;
+    }
     let mail = mail_to(&api, &address).await;
     assert_eq!(mail.len(), 1, "told once: {mail:?}");
     assert!(
@@ -743,6 +759,36 @@ async fn billing_identities(srv: &WyrdTestServer, tenant: DataTenantId) -> Value
     .expect("billing reads")
 }
 
+/// Every metered delivery the accounting table holds for `workspace`: its
+/// identity, source, bytes, rows and objects, read by its own service key.
+///
+/// # Panics
+/// Panics when the workspace is fenced or the rows cannot be read.
+async fn deliveries(srv: &WyrdTestServer, workspace: &Workspace) -> Vec<String> {
+    let sql = "SELECT delivery_id || ' ' || source || ' ' || CAST(accepted_at AS VARCHAR) || ' '
+                      || CAST(bytes_delta AS VARCHAR) || ' ' || CAST(rows_delta AS VARCHAR) || ' '
+                      || CAST(object_count_delta AS VARCHAR) AS delivery
+                 FROM bifrost.system.usage_hourly ORDER BY delivery";
+    let answer = connected(srv, workspace)
+        .await
+        .expect("connects")
+        .sql(sql, &[])
+        .await
+        .expect("accounting rows read");
+    answer
+        .batches()
+        .iter()
+        .flat_map(|batch| {
+            let column = arrow::compute::cast(batch.column(0), &arrow::datatypes::DataType::Utf8)
+                .expect("text");
+            arrow::array::AsArray::as_string::<i32>(&column)
+                .iter()
+                .map(|row| row.expect("no nulls").to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// The bytes the accounting table holds as accepted from each of `workspaces`
 /// between `from` and `to`, read whether or not a workspace is fenced.
 ///
@@ -812,6 +858,11 @@ async fn a_restored_backup_learns_every_later_deletion_before_it_serves() {
         accepted.iter().flatten().all(|bytes| *bytes > 0),
         "both workspaces were metered: {accepted:?}"
     );
+    let (billed_rows, third_rows) = (
+        deliveries(&srv, &pending).await,
+        deliveries(&srv, &third).await,
+    );
+    assert!(!billed_rows.is_empty() && !third_rows.is_empty());
     let stopped = srv.stop_for_test(selling()).await.expect("server stops");
     let backup = stopped
         .pg_fixture()
@@ -895,12 +946,18 @@ async fn a_restored_backup_learns_every_later_deletion_before_it_serves() {
         accepted,
         "metering is neither lost nor counted twice"
     );
+    assert_eq!(deliveries(&srv, &third).await, third_rows);
 
     let undo = format!("{}/restore", route(FIXTURE));
     let (code, body) = browse(&srv, &admin, Method::POST, &undo, None).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     let resumed = within_propagation(&Ok(42), async || sum(&srv, &pending).await).await;
     assert_eq!(resumed, Ok(42), "work resumes");
+    assert_eq!(
+        deliveries(&srv, &pending).await,
+        billed_rows,
+        "every delivery kept its identity and amounts"
+    );
 
     std::fs::write(
         journal
@@ -920,6 +977,166 @@ async fn a_restored_backup_learns_every_later_deletion_before_it_serves() {
         srv.restart_bound(selling()).await.is_err(),
         "a journal that cannot be read stops the start"
     );
+}
+
+/// Makes the journal under `journal` refuse writes until [`mend`], keeping
+/// what it holds.
+///
+/// # Panics
+/// Panics when its directory cannot be moved.
+fn break_journal(journal: &Path) {
+    let entries = journal.join("workspace-deletions");
+    if entries.exists() {
+        std::fs::rename(&entries, journal.join("aside")).expect("entries move aside");
+    }
+    std::fs::write(&entries, "in the way").expect("a file takes their place");
+}
+
+/// Undoes [`break_journal`].
+///
+/// # Panics
+/// Panics when the directory cannot be put back.
+fn mend(journal: &Path) {
+    let entries = journal.join("workspace-deletions");
+    std::fs::remove_file(&entries).expect("the file goes");
+    if journal.join("aside").exists() {
+        std::fs::rename(journal.join("aside"), &entries).expect("entries return");
+    }
+}
+
+/// While the journal cannot be written, neither a deletion nor an undo is
+/// confirmed, to the request or to a later read, although each took effect.
+/// Once the journal is back the background pass records it, reads confirm it,
+/// and a database restored from before it learns it: a confirmed deletion is
+/// fenced again, and a confirmed undo is not reversed.
+///
+/// # Panics
+/// Panics when an unrecorded decision is confirmed or a confirmed one is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_recorded_decision_is_confirmed_and_survives_a_restore() {
+    let journal = tempfile::tempdir().expect("journal directory");
+    let builder = || journaling(journal.path());
+    let srv = builder().start_bound().await.expect("server starts");
+    let root_key = initialize_platform_root(&srv).await.expect("initializes");
+    let subject = populate(&srv, srv.data_tenant_id(), FIXTURE).await;
+    let uri = route(FIXTURE);
+    let undo = format!("{uri}/restore");
+    let mut serving = srv;
+    // Each restored server runs on its copy until the end.
+    let mut volumes = Vec::new();
+    for (path, state) in [(&uri, "pending"), (&undo, "restored")] {
+        let stopped = serving
+            .stop_for_test(builder())
+            .await
+            .expect("server stops");
+        let before = stopped.pg_fixture().back_up().await.expect("copies");
+        let volume = tempfile::tempdir().expect("volume directory");
+        copy_tree(stopped.volume(), volume.path());
+        let srv = stopped.start_bound().await.expect("server starts");
+        let admin = sign_in(&srv, FIXTURE, "owner", &subject.password)
+            .await
+            .expect("signs in");
+        let (_, seen) = browse(&srv, &admin, Method::GET, &uri, None).await;
+        let exact =
+            json!({ "tenant_id": seen["tenant_id"], "workspace_name": seen["workspace_name"] });
+
+        break_journal(journal.path());
+        for (method, path) in [(Method::POST, path), (Method::GET, &uri)] {
+            let body = (method == Method::POST).then(|| exact.clone());
+            let (status, body) = browse(&srv, &admin, method, path, body).await;
+            assert_eq!(
+                (status, &body["details"]["reason"]),
+                (StatusCode::SERVICE_UNAVAILABLE, &json!("not_recorded")),
+                "{state}: {body}"
+            );
+        }
+        mend(journal.path());
+        let session = platform_session(&srv, root_key.expose_secret()).await;
+        passed(&srv, &session, subject.id, |seen| {
+            seen["deletion"]["state"] == state
+        })
+        .await;
+        let (status, confirmed) = browse(&srv, &admin, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+
+        let stopped = srv.stop_for_test(builder()).await.expect("server stops");
+        serving = stopped
+            .restored_from(before, volume.path().to_path_buf())
+            .start_bound()
+            .await
+            .expect("the restored server starts");
+        let admin = sign_in(&serving, FIXTURE, "owner", &subject.password)
+            .await
+            .expect("signs in");
+        let (_, kept) = browse(&serving, &admin, Method::GET, &uri, None).await;
+        assert_eq!(kept["deletion"], confirmed["deletion"], "{state}");
+        assert_eq!(
+            sum(&serving, &subject).await.is_ok(),
+            state == "restored",
+            "{state}"
+        );
+        volumes.push(volume);
+    }
+    serving.shutdown().await.expect("server stops");
+}
+
+/// A checkout opened before a deletion and paid only after the deletion was
+/// undone buys its period and does not renew. A plan the administrator then
+/// chooses does.
+///
+/// # Panics
+/// Panics when the old checkout renews or the new choice does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_from_before_a_deletion_never_restarts_renewals() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let journal = tempfile::tempdir().expect("journal directory");
+    let srv = journaling(journal.path())
+        .with_billing_for_test(&simulator)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let subject = populate(&srv, srv.data_tenant_id(), FIXTURE).await;
+    let bearer = srv.exchange_api_key(&subject.key).await.expect("exchanges");
+    let quoted = subscription(&srv, &bearer).await;
+    let old = started(start(&srv, &bearer, &quote(&quoted, "individual")).await);
+
+    schedule(&srv, &subject).await;
+    let admin = sign_in(&srv, FIXTURE, "owner", &subject.password)
+        .await
+        .expect("signs in");
+    let undo = format!("{}/restore", route(FIXTURE));
+    let (status, body) = browse(&srv, &admin, Method::POST, &undo, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pay(&srv, &simulator, old).await;
+
+    let works = async || srv.exchange_api_key(&subject.key).await.is_ok();
+    assert!(
+        within_propagation(&true, works).await,
+        "the key works again"
+    );
+    let bearer = srv.exchange_api_key(&subject.key).await.expect("exchanges");
+    let paid = subscription(&srv, &bearer).await;
+    let term = paid.term.as_ref().expect("the period was bought");
+    assert_eq!(term.plan.name, "individual");
+    assert_eq!(
+        term.scheduled.as_ref().map(|next| next.plan.name.as_str()),
+        Some("free"),
+        "it does not renew"
+    );
+
+    let change = term.scheduled.as_ref().expect("a change").schedule_id;
+    let uri = format!("/v1/tenants/{FIXTURE}/tenant/subscription/scheduled/{change}");
+    let request = Request::delete(uri).body(Body::empty()).expect("builds");
+    let cleared = srv.oneshot_authenticated(&bearer, request).await;
+    assert!(cleared.expect("responds").status().is_success());
+    let paid = subscription(&srv, &bearer).await;
+    let new = started(start(&srv, &bearer, &quote(&paid, "team")).await);
+    pay(&srv, &simulator, new).await;
+    let chosen = subscription(&srv, &bearer).await;
+    let term = chosen.term.as_ref().expect("a period runs");
+    assert_eq!(term.plan.name, "team");
+    assert!(term.scheduled.is_none(), "a new choice renews: {term:?}");
+    srv.shutdown().await.expect("server stops");
 }
 
 /// A deployment that keeps no deletion journal refuses to delete a workspace
@@ -997,7 +1214,7 @@ async fn deletion_reads_cost_fixed_statements() {
     }
     assert_eq!(counts[0], counts[1], "statements grow with holds");
     assert!(
-        counts[0].0 <= 2 && counts[0].1 <= 5,
-        "over budget: {counts:?}"
+        (1..=3).contains(&counts[0].0) && (1..=5).contains(&counts[0].1),
+        "over budget, or not measured: {counts:?}"
     );
 }

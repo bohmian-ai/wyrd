@@ -102,14 +102,20 @@ pub struct WorkspaceHoldRow {
     pub placed_by: Uuid,
     /// When.
     pub placed_at: DateTime<Utc>,
+    /// The platform principal that released it; absent while it is in force.
+    #[serde(default)]
+    pub released_by: Option<Uuid>,
+    /// When it was released.
+    #[serde(default)]
+    pub released_at: Option<DateTime<Utc>>,
 }
 
-/// One decision as it is kept outside the database, with the holds in force.
+/// One decision as it is kept outside the database, with every hold ever placed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletionDecision {
     /// The deletion as decided.
     pub deletion: WorkspaceDeletionRow,
-    /// Holds in force at that point.
+    /// Every hold placed on the workspace so far, with its release.
     pub holds: Vec<WorkspaceHoldRow>,
 }
 
@@ -199,6 +205,16 @@ async fn move_status(
         .is_some())
 }
 
+/// Reads a workspace's latest deletion and whether it can still be undone.
+fn deletion_sql() -> String {
+    format!(
+        "SELECT {COLUMNS},
+                state = 'pending' AND COALESCE(recover_until > statement_timestamp(), false)
+                    AS recoverable
+           FROM platform.workspace_deletions WHERE data_tenant_id = $1"
+    )
+}
+
 /// Reads one workspace's latest deletion with whether it can still be undone,
 /// on the database clock.
 ///
@@ -216,16 +232,11 @@ pub async fn deletion(
         row: WorkspaceDeletionRow,
         recoverable: bool,
     }
-    Ok(sqlx::query_as::<_, Read>(AssertSqlSafe(format!(
-        "SELECT {COLUMNS},
-                state = 'pending' AND COALESCE(recover_until > statement_timestamp(), false)
-                    AS recoverable
-           FROM platform.workspace_deletions WHERE data_tenant_id = $1"
-    )))
-    .bind(tenant.as_uuid())
-    .fetch_optional(operator.pool())
-    .await?
-    .map(|read| (read.row, read.recoverable)))
+    Ok(sqlx::query_as::<_, Read>(AssertSqlSafe(deletion_sql()))
+        .bind(tenant.as_uuid())
+        .fetch_optional(operator.pool())
+        .await?
+        .map(|read| (read.row, read.recoverable)))
 }
 
 /// Fences `tenant` and records its deletion in the caller's operator
@@ -430,12 +441,70 @@ pub async fn holds(
     operator: &OperatorPool,
     tenant: DataTenantId,
 ) -> Result<Vec<WorkspaceHoldRow>, Error> {
-    sqlx::query_as(
-        "SELECT hold_id, reason, placed_by, placed_at FROM platform.workspace_holds
-          WHERE data_tenant_id = $1 AND released_at IS NULL ORDER BY placed_at, hold_id",
+    sqlx::query_as(HOLDS_SQL)
+        .bind(tenant.as_uuid())
+        .fetch_all(operator.pool())
+        .await
+}
+
+/// A workspace's holds in force, oldest first.
+const HOLDS_SQL: &str = "
+SELECT hold_id, reason, placed_by, placed_at, released_by, released_at
+  FROM platform.workspace_holds
+ WHERE data_tenant_id = $1 AND released_at IS NULL ORDER BY placed_at, hold_id";
+
+/// Reads `tenant`'s latest decision as it is kept outside the database, with
+/// every hold it ever had, in the caller's operator transaction. The row's
+/// lock makes both the state of one revision.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects a statement.
+pub async fn decision(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+) -> Result<Option<DeletionDecision>, Error> {
+    let deletion: Option<WorkspaceDeletionRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM platform.workspace_deletions
+          WHERE data_tenant_id = $1 FOR SHARE"
+    )))
+    .bind(tenant.as_uuid())
+    .fetch_optional(&mut **conn.transaction())
+    .await?;
+    let Some(deletion) = deletion else {
+        return Ok(None);
+    };
+    let holds = sqlx::query_as(
+        "SELECT hold_id, reason, placed_by, placed_at, released_by, released_at
+           FROM platform.workspace_holds WHERE data_tenant_id = $1 ORDER BY placed_at, hold_id",
     )
     .bind(tenant.as_uuid())
-    .fetch_all(operator.pool())
+    .fetch_all(&mut **conn.transaction())
+    .await?;
+    Ok(Some(DeletionDecision { deletion, holds }))
+}
+
+/// Who stopped `operation`'s plan from renewing, in the caller's operator
+/// transaction: the administrator whose deletion request it was reserved
+/// before, undone or not, or the one whose deletion is still in force. Absent
+/// for a purchase made after a deletion was undone.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the statement.
+pub async fn renewal_stopped_by(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    operation: Uuid,
+) -> Result<Option<Uuid>, Error> {
+    sqlx::query_scalar(
+        "SELECT d.requested_by
+           FROM platform.workspace_deletions d
+           JOIN wyrd.subscription_operations o USING (data_tenant_id)
+          WHERE d.data_tenant_id = $1 AND o.operation_id = $2
+            AND (d.state <> 'restored' OR o.created_at < d.requested_at)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(operation)
+    .fetch_optional(&mut **conn.transaction())
     .await
 }
 
@@ -828,14 +897,18 @@ pub async fn reapply(
     for hold in holds {
         sqlx::query(
             "INSERT INTO platform.workspace_holds
-                    (data_tenant_id, hold_id, reason, placed_by, placed_at)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+                    (data_tenant_id, hold_id, reason, placed_by, placed_at, released_by, released_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (data_tenant_id, hold_id) DO UPDATE
+                SET released_by = EXCLUDED.released_by, released_at = EXCLUDED.released_at",
         )
         .bind(tenant.as_uuid())
         .bind(hold.hold_id)
         .bind(&hold.reason)
         .bind(hold.placed_by)
         .bind(hold.placed_at)
+        .bind(hold.released_by)
+        .bind(hold.released_at)
         .execute(&mut **conn.transaction())
         .await?;
     }
@@ -860,22 +933,24 @@ pub async fn reapply(
 
 #[cfg(test)]
 mod pg_tests {
-    //! Plan of the background claim over many finished deletions.
+    //! Plans of the deletion reads and the background claim over many
+    //! workspaces, deletions and holds.
 
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::DUE_SQL;
+    use super::{DUE_SQL, HOLDS_SQL, deletion_sql};
 
     /// The claim every replica repeats walks the open deletions in due order,
-    /// with 5,000 finished ones beside 50 open.
+    /// with 5,000 finished ones beside 50 open. A workspace's deletion and its
+    /// holds in force come off their indexes, holds already in order.
     ///
     /// # Panics
     /// Panics when the fixture, seeding or `EXPLAIN` fails, or the plan scans
     /// the table or sorts.
     #[tokio::test]
-    async fn the_claim_walks_only_open_deletions() {
+    async fn deletion_reads_and_the_claim_seek_their_indexes() {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let pool = fixture.operator_pool().pool();
         let mut tx = pool.begin().await.expect("transaction");
@@ -891,22 +966,46 @@ mod pg_tests {
                     CASE WHEN n > 50 THEN statement_timestamp() END
                FROM (SELECT data_tenant_id, row_number() OVER () AS n
                        FROM platform.tenants WHERE slug LIKE 'gone-%') t;
-             ANALYZE platform.workspace_deletions;",
+             INSERT INTO platform.workspace_holds
+                    (data_tenant_id, hold_id, reason, placed_by, placed_at, released_by, released_at)
+             SELECT data_tenant_id, wyrd.uuid_v7(), 'dispute', data_tenant_id,
+                    statement_timestamp() - make_interval(hours => g),
+                    CASE WHEN g > 1 THEN data_tenant_id END,
+                    CASE WHEN g > 1 THEN statement_timestamp() END
+               FROM platform.workspace_deletions, generate_series(1, 4) g;
+             ANALYZE platform.workspace_deletions; ANALYZE platform.workspace_holds;",
         )
         .execute(&mut *tx)
         .await
         .expect("deletions seed");
-        let plan = sqlx::query_scalar::<_, Value>(AssertSqlSafe(format!(
-            "EXPLAIN (FORMAT JSON) {DUE_SQL}"
-        )))
-        .fetch_one(&mut *tx)
-        .await
-        .expect("claim explains")
-        .to_string();
-        assert!(plan.contains("workspace_deletions_open"), "{plan}");
-        assert!(
-            !plan.contains("Seq Scan") && !plan.contains("\"Sort\""),
-            "{plan}"
-        );
+        let tenant: uuid::Uuid =
+            sqlx::query_scalar("SELECT data_tenant_id FROM platform.workspace_deletions LIMIT 1")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("a workspace");
+        for (sql, index) in [
+            (DUE_SQL.to_owned(), "workspace_deletions_open"),
+            (deletion_sql(), "workspace_deletions_pkey"),
+            (HOLDS_SQL.to_owned(), "workspace_holds_active"),
+        ] {
+            let explain = sqlx::query_scalar::<_, Value>(AssertSqlSafe(format!(
+                "EXPLAIN (FORMAT JSON) {sql}"
+            )));
+            let explain = if sql.contains("$1") {
+                explain.bind(tenant)
+            } else {
+                explain
+            };
+            let plan = explain
+                .fetch_one(&mut *tx)
+                .await
+                .expect("statement explains")
+                .to_string();
+            assert!(plan.contains(index), "reads through {index}: {plan}");
+            assert!(
+                !plan.contains("Seq Scan") && !plan.contains("\"Sort\""),
+                "{plan}"
+            );
+        }
     }
 }

@@ -54,7 +54,7 @@ use wyrd_sql::queries::subscriptions::{
     self, Decision, OperationState, Payment, Quote, Reservation, Settlement, SubscriptionCycleRow,
     SubscriptionOperationRow,
 };
-use wyrd_sql::queries::workspace_deletions::{self as deletions, DeletionState};
+use wyrd_sql::queries::workspace_deletions as deletions;
 
 use super::cycles;
 use super::routes::{decoded, operator_pool};
@@ -268,23 +268,17 @@ impl Subscriptions {
             }
         }
         .map_err(unavailable)?;
-        // A payment that lands after a deletion was requested still buys its
-        // period, but never the next one.
+        // A checkout from before a deletion still buys its period when it is
+        // paid, but never the next one, even once the deletion was undone.
         if settled
             && let Some(billing) = &state.subscriptions
-            && let Some((deletion, _)) = deletions::deletion(&operator, tenant)
+            && let Some(by) = deletions::renewal_stopped_by(&mut conn, tenant, operation)
                 .await
                 .map_err(unavailable)?
-            && deletion.state != DeletionState::Restored
         {
-            subscriptions::stop_renewal(
-                &mut conn,
-                tenant,
-                deletion.requested_by,
-                billing.free_plan(),
-            )
-            .await
-            .map_err(unavailable)?;
+            subscriptions::stop_renewal(&mut conn, tenant, by, billing.free_plan())
+                .await
+                .map_err(unavailable)?;
         }
         conn.commit().await.map_err(unavailable)?;
         if settled {

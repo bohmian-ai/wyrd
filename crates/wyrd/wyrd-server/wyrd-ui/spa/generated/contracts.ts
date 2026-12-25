@@ -21582,6 +21582,12 @@ export interface WorkspaceDeletionStatus {
    */
   readonly deletion?: WorkspaceDeletion | null;
   /**
+   * Whether the deployment can email the other administrators about a
+   * deletion. Without it they learn of one only when they open the
+   * workspace.
+   */
+  readonly emails_administrators: boolean;
+  /**
    * Whether this session signed in recently enough to request a deletion
    * now. Informational only; the request checks again.
    */

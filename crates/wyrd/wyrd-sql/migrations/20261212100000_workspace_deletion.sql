@@ -67,6 +67,11 @@ CREATE TABLE platform.workspace_holds (
     CHECK ((released_by IS NULL) = (released_at IS NULL))
 );
 
+-- Holds in force, oldest first.
+CREATE INDEX workspace_holds_active
+    ON platform.workspace_holds (data_tenant_id, placed_at, hold_id)
+    WHERE released_at IS NULL;
+
 ALTER TABLE platform.workspace_deletions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform.workspace_deletions FORCE ROW LEVEL SECURITY;
 CREATE POLICY operator_access ON platform.workspace_deletions TO CURRENT_USER

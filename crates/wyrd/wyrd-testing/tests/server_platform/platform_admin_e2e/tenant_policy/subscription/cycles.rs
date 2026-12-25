@@ -66,7 +66,7 @@ async fn change(
 ///
 /// # Panics
 /// Panics when the notice is not accepted.
-async fn pay(
+pub(crate) async fn pay(
     srv: &WyrdTestServer,
     simulator: &BillingSimulator,
     operation: SubscriptionOperationId,

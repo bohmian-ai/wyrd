@@ -132,8 +132,12 @@ function Review({
       controller.broadcast(tenant, 'switch');
       await client.invalidateQueries({ queryKey: queryKeys.session(tenant) });
     },
-    // The sign-in may have grown stale, or the workspace been renamed.
-    onError: () => client.invalidateQueries({ queryKey: queryKeys.deletion(tenant, viewer) }),
+    // The sign-in may have grown stale, the workspace been renamed, or it stopped without that being confirmed yet.
+    onError: () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: queryKeys.deletion(tenant, viewer) }),
+        client.invalidateQueries({ queryKey: queryKeys.session(tenant) }),
+      ]),
   });
   const deadline = fmtDeadline(readAt + days * DAY_MS);
   const link = cn(LINK, 'text-[13px]');
@@ -172,7 +176,10 @@ function Review({
           <Section title="What happens next">
             <ul className="m-0 -my-3.5 list-none p-0 pb-3.5">
               <Point icon={Lock} title="Immediately · Access stops">
-                Members lose access. API calls, ingestion and executions stop. We’ll notify all workspace admins.
+                Members lose access. API calls, ingestion and executions stop.{' '}
+                {status.emails_administrators
+                  ? 'We’ll email the workspace admins who have a contact address.'
+                  : 'This deployment can’t send email, so tell the other workspace admins yourself.'}
               </Point>
               {hosted && (
                 <Point icon={Wallet} title="Plan renewals stop">
@@ -234,7 +241,7 @@ function Review({
               <ShieldCheck size={15} aria-hidden="true" />
               Identity verified
             </p>
-            {schedule.isError && <ProblemNotice title="No deletion was scheduled" problem={shownProblem(schedule.error)} />}
+            {schedule.isError && <ProblemNotice title="The deletion was not confirmed" problem={shownProblem(schedule.error)} />}
             <div className="flex flex-wrap justify-end gap-2.5">
               <Link to={overview} className={CONTROL}>
                 Cancel

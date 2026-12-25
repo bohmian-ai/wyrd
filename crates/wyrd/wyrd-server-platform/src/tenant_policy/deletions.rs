@@ -154,7 +154,9 @@ impl WorkspaceDeletions {
     /// Returns `Validation` when `name` is not the workspace's name,
     /// `Conflict` when it is not in ordinary use or the deployment has no
     /// journal, and `ServiceUnavailable` when the store fails; none of them
-    /// changes anything.
+    /// changes anything. Returns `ServiceUnavailable` with reason
+    /// `not_recorded` when the workspace stopped but the journal could not be
+    /// written: a restore could still lose the request, so it is not confirmed.
     pub async fn request(
         &self,
         tenant: DataTenantId,
@@ -195,8 +197,7 @@ impl WorkspaceDeletions {
                 });
             }
         }
-        self.keep_now(&operator, tenant).await;
-        Ok(())
+        self.keep(&operator, tenant).await
     }
 
     /// Undoes `tenant`'s deletion while it still can be, then keeps that
@@ -204,7 +205,8 @@ impl WorkspaceDeletions {
     ///
     /// # Errors
     /// Returns `Conflict` when there is nothing left to undo and
-    /// `ServiceUnavailable` when the store fails.
+    /// `ServiceUnavailable` when the store fails, or with reason
+    /// `not_recorded` when the undo could not be written to the journal yet.
     pub async fn restore(&self, tenant: DataTenantId, by: Uuid) -> Result<(), WyrdError> {
         let operator = self.operator()?;
         let mut conn = operator
@@ -223,57 +225,86 @@ impl WorkspaceDeletions {
         }
         conn.commit().await.map_err(unavailable)?;
         tracing::info!(%tenant, "workspace deletion undone");
-        self.keep_now(&operator, tenant).await;
-        Ok(())
+        self.keep(&operator, tenant).await
     }
 
     /// Reads `tenant`'s latest deletion.
     ///
     /// # Errors
-    /// Returns `ServiceUnavailable` when the store fails.
+    /// Returns `ServiceUnavailable` when the store fails, and with reason
+    /// `not_recorded` while the latest decision is not in the journal: a
+    /// restore could still lose it, so it is never shown as fact.
     async fn latest(
         &self,
         tenant: DataTenantId,
     ) -> Result<Option<(WorkspaceDeletionRow, bool)>, WyrdError> {
-        deletions::deletion(&self.operator()?, tenant)
+        let latest = deletions::deletion(&self.operator()?, tenant)
             .await
-            .map_err(unavailable)
-    }
-
-    /// Keeps `tenant`'s latest decision outside the database before the caller
-    /// answers. A failure is only logged: the decision is committed, and the
-    /// background pass keeps it before anything irreversible.
-    async fn keep_now(&self, operator: &OperatorPool, tenant: DataTenantId) {
-        if let Err(error) = self.keep(operator, tenant).await {
-            tracing::warn!(%tenant, %error, "a deletion decision is not kept outside the database yet");
+            .map_err(unavailable)?;
+        match latest {
+            Some((row, _)) if row.journaled_revision < row.revision => Err(not_recorded()),
+            latest => Ok(latest),
         }
     }
 
     /// Writes `tenant`'s latest decision to the journal and records that it is
-    /// there. Decisions are create-only, one object per revision.
+    /// there; a decision already there is left alone. Entries are create-only,
+    /// one object per revision. Nothing is confirmed to a caller, and nothing
+    /// irreversible starts, before this succeeds; the background pass repeats
+    /// it after a failure.
     ///
     /// # Errors
-    /// Returns `ServiceUnavailable` when either store fails.
+    /// Returns `ServiceUnavailable`, with reason `not_recorded` when the
+    /// journal cannot be written or holds another decision at this revision.
     async fn keep(&self, operator: &OperatorPool, tenant: DataTenantId) -> Result<(), WyrdError> {
-        let Some((deletion, _)) = deletions::deletion(operator, tenant)
+        let mut conn = operator
+            .begin_platform_audited()
             .await
-            .map_err(unavailable)?
-        else {
+            .map_err(unavailable)?;
+        let decision = deletions::decision(&mut conn, tenant)
+            .await
+            .map_err(unavailable)?;
+        conn.commit().await.map_err(unavailable)?;
+        let Some(decision) = decision else {
             return Ok(());
         };
-        let holds = deletions::holds(operator, tenant)
+        let revision = decision.deletion.revision;
+        if decision.deletion.journaled_revision >= revision {
+            return Ok(());
+        }
+        let failed = |error: &dyn std::fmt::Display| {
+            tracing::warn!(%tenant, revision, %error, "a deletion decision is not in the journal yet");
+            not_recorded()
+        };
+        let journal = self.journal()?;
+        let path = entry(tenant, format!("{JOURNAL}/{tenant}/{revision:020}.json"));
+        let bytes = serde_json::to_vec(&decision).map_err(unavailable)?;
+        let created = journal
+            .create_object(&path, bytes)
             .await
-            .map_err(unavailable)?;
-        let revision = deletion.revision;
-        let decision =
-            serde_json::to_vec(&DeletionDecision { deletion, holds }).map_err(unavailable)?;
-        self.journal()?
-            .create_object(
-                &entry(tenant, format!("{JOURNAL}/{tenant}/{revision:020}.json")),
-                decision,
-            )
-            .await
-            .map_err(unavailable)?;
+            .map_err(|error| failed(&error))?;
+        if !created {
+            // An earlier attempt whose answer was lost, unless the database
+            // was restored without this journal and went its own way since.
+            let bytes = journal
+                .get_object(&path)
+                .await
+                .map_err(|error| failed(&error))?;
+            let kept: DeletionDecision =
+                serde_json::from_slice(&bytes).map_err(|error| failed(&error))?;
+            let same = |row: &WorkspaceDeletionRow| {
+                (
+                    row.state,
+                    row.requested_at,
+                    row.restored_at,
+                    row.removing_at,
+                    row.removed_at,
+                )
+            };
+            if same(&kept.deletion) != same(&decision.deletion) {
+                return Err(failed(&"it holds another decision at this revision"));
+            }
+        }
         deletions::journaled(operator, tenant, revision)
             .await
             .map_err(unavailable)
@@ -389,8 +420,14 @@ impl WorkspaceDeletions {
         tenant: DataTenantId,
         claimed: &WorkspaceDeletionRow,
     ) -> Result<(), WyrdError> {
-        if claimed.journaled_revision < claimed.revision {
-            self.keep(operator, tenant).await?;
+        if claimed.journaled_revision < claimed.revision
+            && let Err(error) = self.keep(operator, tenant).await
+        {
+            // Somebody may be waiting for the confirmation, so not a whole lease.
+            deletions::look_again(operator, claimed, PASS_INTERVAL)
+                .await
+                .map_err(unavailable)?;
+            return Err(error);
         }
         let next = match claimed.state {
             DeletionState::Restored | DeletionState::Removed => return Ok(()),
@@ -459,7 +496,8 @@ impl WorkspaceDeletions {
 
     /// Emails every administrator not yet told of the request and returns
     /// whether nobody is left to tell. An erasure without recovery tells
-    /// nobody, and without a mail relay there is no way to.
+    /// nobody. Without a mail relay everybody is still to be told, and is once
+    /// the operator configures one while the deletion is pending.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the store fails. An undelivered
@@ -471,12 +509,11 @@ impl WorkspaceDeletions {
         tenant: DataTenantId,
         claimed: &WorkspaceDeletionRow,
     ) -> Result<bool, WyrdError> {
-        let (None, Some(recover_until), Some(mail)) = (
-            claimed.notified_at,
-            claimed.recover_until,
-            &state.auth.application_mail,
-        ) else {
+        let (None, Some(recover_until)) = (claimed.notified_at, claimed.recover_until) else {
             return Ok(true);
+        };
+        let Some(mail) = &state.auth.application_mail else {
+            return Ok(false);
         };
         let Some((slug, name)) = self
             .postgres
@@ -517,6 +554,16 @@ impl WorkspaceDeletions {
             .await
             .map_err(unavailable)?;
         Ok(all)
+    }
+}
+
+/// A decision that took effect here but is not yet safe from a restore.
+fn not_recorded() -> WyrdError {
+    WyrdError::ServiceUnavailable {
+        message: "the workspace changed, but the change is not recorded outside the database yet, \
+                  so it is not confirmed; it is retried in the background, so read it again shortly"
+            .to_owned(),
+        details: json!({ "reason": "not_recorded" }),
     }
 }
 
@@ -604,11 +651,16 @@ async fn status(
         .map_err(unavailable)?
         .ok_or_else(|| unavailable("tenant is not in the directory"))?;
     let deletion = state.deletions.latest(tenant).await?;
+    let emails_administrators = match &state.auth.application_mail {
+        Some(mail) => mail.configured().await?,
+        None => false,
+    };
     Ok(Json(WorkspaceDeletionStatus {
         tenant_id: tenant,
         workspace_name,
         recovery_days: RECOVERY_DAYS,
         recent_login,
+        emails_administrators,
         deletion: deletion.map(|(row, recoverable)| view(&row, recoverable)),
     }))
 }
@@ -649,8 +701,8 @@ fn view(row: &WorkspaceDeletionRow, recoverable: bool) -> WorkspaceDeletion {
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal does not administer the workspace \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
-        (status = 503, description = "The store is unavailable \
-          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+        (status = 503, description = "The store is unavailable, or the latest decision is not \
+          recorded outside the database yet (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Tenant policy"
 )]
@@ -691,8 +743,8 @@ async fn read_deletion(
           WYRD_AUTH_403_RECENT_LOGIN_REQUIRED)", body = WyrdProblem),
         (status = 409, description = "The workspace is already being deleted, or the deployment \
           has no deletion journal (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
-        (status = 503, description = "The store is unavailable \
-          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+        (status = 503, description = "The store is unavailable, or the latest decision is not \
+          recorded outside the database yet (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Tenant policy"
 )]
@@ -753,8 +805,8 @@ async fn request_deletion(
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 409, description = "No deletion can still be undone \
           (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
-        (status = 503, description = "The store is unavailable \
-          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+        (status = 503, description = "The store is unavailable, or the latest decision is not \
+          recorded outside the database yet (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Tenant policy"
 )]
@@ -788,8 +840,8 @@ async fn restore_workspace(
           (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "Platform session required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
         (status = 403, description = "Tenant reading not granted (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
-        (status = 503, description = "The platform store is unavailable \
-          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+        (status = 503, description = "The platform store is unavailable, or the latest decision \
+          is not recorded outside the database yet (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Platform"
 )]
@@ -861,8 +913,8 @@ async fn read_operator_deletion(
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 409, description = "Removal already began, there is no such tenant, or the hold \
           was already released (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
-        (status = 503, description = "The platform store is unavailable \
-          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+        (status = 503, description = "The platform store is unavailable, or the latest decision \
+          is not recorded outside the database yet (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Platform"
 )]
@@ -907,7 +959,7 @@ async fn place_hold(
         }
         .into());
     }
-    state.deletions.keep_now(&operator, tenant).await;
+    state.deletions.keep(&operator, tenant).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -932,8 +984,8 @@ async fn place_hold(
         (status = 403, description = "Tenant administration not granted \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 404, description = "No such hold is in force (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
-        (status = 503, description = "The platform store is unavailable \
-          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+        (status = 503, description = "The platform store is unavailable, or the latest decision \
+          is not recorded outside the database yet (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Platform"
 )]
@@ -961,7 +1013,7 @@ async fn release_hold(
     }
     state
         .deletions
-        .keep_now(&state.deletions.operator()?, tenant)
-        .await;
+        .keep(&state.deletions.operator()?, tenant)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

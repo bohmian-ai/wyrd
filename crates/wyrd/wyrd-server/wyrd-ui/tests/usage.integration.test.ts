@@ -592,6 +592,8 @@ test("deleting: an administrator verifies, schedules and undoes a workspace's de
   const schedule = page.getByRole('button', { name: 'Schedule deletion' });
   await page.getByText(`${workspace} will stop accepting work immediately.`).waitFor();
   await page.getByText('Plan renewals stop').waitFor();
+  // No relay is configured here, and the page says so before anyone relies on it.
+  await page.getByText('This deployment can’t send email, so tell the other workspace admins yourself.').waitFor();
   await typed.fill(`${workspace} `);
   expect(await schedule.isDisabled()).toBe(true);
   await typed.fill(workspace);
@@ -607,6 +609,7 @@ test("deleting: an administrator verifies, schedules and undoes a workspace's de
   await pressWithKeyboard(page, schedule, 'Enter');
   await page.getByRole('heading', { name: `${workspace} is scheduled for deletion` }).waitFor();
   await page.getByText('30 days remaining').waitFor();
+  await page.getByText('Other admins were not emailed').waitFor();
   expect(await page.getByRole('navigation').count(), 'no page of the workspace is offered').toBe(0);
   await nothingIsClipped(page);
   await capture(page, 'deletion-pending');

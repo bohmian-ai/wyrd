@@ -408,6 +408,18 @@ impl ApplicationMail {
             .await
     }
 
+    /// Whether the deployment has a relay to send through. It may still refuse
+    /// a message.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::AuthVerifyUnavailable`] when the read fails.
+    pub async fn configured(&self) -> Result<bool, WyrdError> {
+        Ok(mail_relay(&self.operator)
+            .await
+            .map_err(store_error)?
+            .is_some())
+    }
+
     /// Send one message through the configured relay.
     ///
     /// # Errors

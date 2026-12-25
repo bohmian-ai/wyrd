@@ -718,13 +718,17 @@ impl StorageHandle {
         };
         let endpoint = endpoint.filter(|_| !url.starts_with("file:"));
         let backend = BackendConfig::from_url(url, endpoint, region)?;
-        if backend.overlaps(&self.backend_config) {
-            return Err(StorageError::ConfigParse {
-                var: "WYRD_DELETION_JOURNAL_URL",
-                source: ConfigParseError::InvalidUrl(
-                    "must name a store apart from WYRD_STORAGE_URL".to_owned(),
-                ),
-            });
+        let refused = |source| StorageError::ConfigParse {
+            var: "WYRD_DELETION_JOURNAL_URL",
+            source,
+        };
+        if backend
+            .overlaps(&self.backend_config)
+            .map_err(|error| refused(ConfigParseError::InvalidPath(error.to_string())))?
+        {
+            return Err(refused(ConfigParseError::InvalidUrl(
+                "must name a store apart from WYRD_STORAGE_URL".to_owned(),
+            )));
         }
         Self::from_settings(StorageSettings {
             backend,

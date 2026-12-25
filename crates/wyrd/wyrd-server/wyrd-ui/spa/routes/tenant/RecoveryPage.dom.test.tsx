@@ -27,13 +27,13 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-/** The recovery page over `deletion`, as last read at `NOW`, for a member who can or cannot see billing. */
-async function shown(deletion: WorkspaceDeletion, hosted = false) {
+/** The recovery page over `deletion`, as last read at `NOW`, on a deployment that sells plans or not and can email or not. */
+async function shown(deletion: WorkspaceDeletion, hosted = false, emails = true) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('fetch', () => new Promise(() => {}));
   const session = { tenant: 'northstar', tenant_name: 'Northstar', principal_id: 'user-1', hosted_billing: hosted } as BrowserSessionView;
   const client = new QueryClient();
-  const status = { tenant_id: 'id', workspace_name: 'Northstar', recovery_days: 30, recent_login: false, deletion };
+  const status = { tenant_id: 'id', workspace_name: 'Northstar', recovery_days: 30, recent_login: false, emails_administrators: emails, deletion };
   client.setQueryData(queryKeys.deletion('northstar', 'user-1'), status, { updatedAt: NOW });
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -69,6 +69,12 @@ test('the last hour is still one day, and billing is named only where plans are 
   const host = await shown({ ...PENDING, recover_until: until });
   expect(host.textContent).toContain('1 day remaining');
   expect(host.textContent).not.toContain('Subscription');
+});
+
+test('admins are said to be unreached only where nothing can email them', async () => {
+  expect((await shown(PENDING)).textContent).not.toContain('emailed');
+  await unmount();
+  expect((await shown(PENDING, false, false)).textContent).toContain('Other admins were not emailed');
 });
 
 test.each<[string, Partial<WorkspaceDeletion>, string]>([

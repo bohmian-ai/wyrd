@@ -5,7 +5,7 @@
  */
 import { useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { Database, Wallet } from 'lucide-react';
+import { Database, Mail, Wallet } from 'lucide-react';
 import { Button, ProblemNotice, WyrdLogo } from '@spa/components/ui/core';
 import type { BrowserSessionView } from '@spa/generated/contracts';
 import { DAY_MS, fmtDeadline } from '@spa/lib/deletion';
@@ -122,8 +122,13 @@ export function RecoveryPage({ session, controller }: { readonly session: Browse
             Restoring {name} won’t restart charges or reset allowances. Previously incurred charges remain due.
           </Point>
         )}
+        {!query.data.emails_administrators && (
+          <Point icon={Mail} title="Other admins were not emailed">
+            This deployment can’t send email. Admins see this page when they open {name}.
+          </Point>
+        )}
       </ul>
-      {restore.isError && <ProblemNotice title={`${name} was not restored`} problem={shownProblem(restore.error)} />}
+      {restore.isError && <ProblemNotice title="The restore was not confirmed" problem={shownProblem(restore.error)} />}
       <Actions>
         {restoring ? (
           <>

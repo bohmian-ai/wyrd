@@ -69,6 +69,10 @@ pub struct WorkspaceDeletionStatus {
     /// Whether this session signed in recently enough to request a deletion
     /// now. Informational only; the request checks again.
     pub recent_login: bool,
+    /// Whether the deployment can email the other administrators about a
+    /// deletion. Without it they learn of one only when they open the
+    /// workspace.
+    pub emails_administrators: bool,
     /// The latest deletion; absent when none was ever requested.
     pub deletion: Option<WorkspaceDeletion>,
 }

@@ -42,7 +42,7 @@ async fn selling(simulator: &BillingSimulator) -> WyrdTestServer {
 ///
 /// # Panics
 /// Panics when the read is refused or does not decode.
-async fn status(srv: &WyrdTestServer, admin: &str) -> SubscriptionStatus {
+pub(super) async fn status(srv: &WyrdTestServer, admin: &str) -> SubscriptionStatus {
     let (status, body) = tenant(srv, admin, Method::GET, SUBSCRIPTION, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     serde_json::from_value(body).expect("the status decodes")
@@ -59,7 +59,7 @@ fn settled_terms(seen: &SubscriptionStatus) -> Value {
 }
 
 /// A request for `plan` at the quote `quoted` shows, accepting its retention.
-fn quote(quoted: &SubscriptionStatus, plan: &str) -> Value {
+pub(super) fn quote(quoted: &SubscriptionStatus, plan: &str) -> Value {
     json!({
         "request_id": Uuid::now_v7(),
         "plan": plan,
@@ -74,7 +74,11 @@ fn quote(quoted: &SubscriptionStatus, plan: &str) -> Value {
 ///
 /// # Panics
 /// Panics when the route does not respond.
-async fn start(srv: &WyrdTestServer, admin: &str, request: &Value) -> (StatusCode, Value) {
+pub(super) async fn start(
+    srv: &WyrdTestServer,
+    admin: &str,
+    request: &Value,
+) -> (StatusCode, Value) {
     tenant(
         srv,
         admin,
@@ -89,7 +93,7 @@ async fn start(srv: &WyrdTestServer, admin: &str, request: &Value) -> (StatusCod
 ///
 /// # Panics
 /// Panics when the start was refused.
-fn started((status, body): (StatusCode, Value)) -> SubscriptionOperationId {
+pub(super) fn started((status, body): (StatusCode, Value)) -> SubscriptionOperationId {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     serde_json::from_value(body["checkout"]["operation_id"].clone()).expect("an operation id")
 }

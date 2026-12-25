@@ -414,14 +414,11 @@ mod pg_tests {
             "dispute"
         )));
         // The journal holds JSON, so the decision crosses it here too.
-        let decision = DeletionDecision {
-            deletion: read(&source, tenant).await.0,
-            holds: deletions::holds(source.operator_pool(), tenant)
-                .await
-                .expect("holds read"),
+        let kept = async || -> DeletionDecision {
+            let decision = decide!(source, |c| deletions::decision(&mut c, tenant));
+            serde_json::from_value(json!(decision.expect("a decision"))).expect("round-trips")
         };
-        let pending: DeletionDecision =
-            serde_json::from_value(json!(decision)).expect("round-trips");
+        let pending = kept().await;
 
         let older = PgFixture::start().await.expect("fixture starts");
         older
@@ -440,12 +437,32 @@ mod pg_tests {
         let held = deletions::holds(older.operator_pool(), tenant).await;
         assert_eq!(held.expect("holds read"), pending.holds);
 
-        let mut removed = pending.clone();
+        // The hold is in this database, and its release only in the journal.
+        assert!(decide!(source, |c| deletions::release_hold(
+            &mut c,
+            tenant,
+            hold,
+            Uuid::now_v7()
+        )));
+        let released = kept().await;
+        assert!(released.holds[0].released_by.is_some());
+        assert!(decide!(older, |c| deletions::reapply(&mut c, &released)));
+        let known = decide!(older, |c| deletions::decision(&mut c, tenant));
+        assert_eq!(known.expect("a decision").holds, released.holds);
+        end_recovery(&older, tenant).await;
+        assert!(
+            matches!(
+                decide!(older, |c| deletions::start_removal(&mut c, tenant)),
+                RemovalStart::Started(_)
+            ),
+            "nothing holds it any longer"
+        );
+
+        let mut removed = released.clone();
         removed.deletion.revision += 2;
         removed.deletion.state = DeletionState::Removed;
         removed.deletion.removing_at = Some(removed.deletion.requested_at);
         removed.deletion.removed_at = Some(removed.deletion.requested_at);
-        removed.holds.clear();
         assert!(decide!(older, |c| deletions::reapply(&mut c, &removed)));
         assert_eq!(read(&older, tenant).await.0.state, DeletionState::Removing);
         assert_eq!(

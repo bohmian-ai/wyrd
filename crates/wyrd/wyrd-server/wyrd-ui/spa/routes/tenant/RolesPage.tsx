@@ -101,7 +101,7 @@ function RoleEditor({ role, onClose }: { role?: RoleView; onClose: () => void })
             Changes will affect {accounts(role.member_count)}.
           </p>
         )}
-        <div className={cn('grid gap-4', !role && 'md:grid-cols-[300px_minmax(0,1fr)]')}>
+        <div className={cn('grid items-start gap-4', !role && 'md:grid-cols-[300px_minmax(0,1fr)]')}>
           {!role && (
             <Field label="Name" hint="Lowercase letters, digits and underscores." error={taken !== null && taken === name ? `A role named ${taken} already exists.` : undefined}>
               <Input required maxLength={64} pattern="[a-z0-9_]+" autoComplete="off" value={name} onChange={(event) => setName(event.currentTarget.value)} />

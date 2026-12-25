@@ -192,6 +192,109 @@ export function AccountInspector({ id, account, icon, onClose }: { id: string; a
     close();
   };
 
+  const roleSection = (
+    <InspectorSection
+      key="roles"
+      title="Roles"
+      action={
+        access &&
+        administers && (
+          <Button type="button" size="xs" onClick={() => setDialog('add')}>
+            <Plus size={14} aria-hidden="true" />
+            Add role
+          </Button>
+        )
+      }
+    >
+      {read.error ? (
+        <div className="p-4">
+          <ReadFailed read={read} title="This account’s access could not be read" />
+        </div>
+      ) : !access ? (
+        <Empty>Reading…</Empty>
+      ) : (
+        <>
+          {access.grants.length === 0 && <Empty>No roles assigned.</Empty>}
+          {access.grants.map((grant) => (
+            <div key={grant.binding_id} className={ITEM}>
+              <div className="min-w-0 [overflow-wrap:anywhere]">
+                <b className="font-semibold">{grant.role}</b>
+                <p className="m-0 mt-1 text-[var(--muted)]">{scopeLabel(grant.scope)}</p>
+                <p className="m-0 mt-0.5 text-[var(--muted)]">{sourceLabel(grant.source)}</p>
+              </div>
+              {administers && grant.source.kind === 'direct' && (
+                <button type="button" className={cn(LINK, 'shrink-0 text-[13px]')} aria-label={`Remove ${grant.role} at ${scopeLabel(grant.scope)}`} onClick={() => setDialog({ remove: grant })}>
+                  Remove
+                </button>
+              )}
+            </div>
+          ))}
+          <Pages noun="roles" paged={grantsAfter !== null} next={access.next_cursor} onPage={setGrantsAfter} />
+        </>
+      )}
+    </InspectorSection>
+  );
+  // A refused key read leaves the section out: this viewer manages access without seeing keys.
+  const keySection = !(keysRead.error && 'status' in keysRead.error && keysRead.error.status === 403) && (
+    <InspectorSection
+      key="keys"
+      title="API keys"
+      action={
+        service &&
+        managesAccounts &&
+        access?.status === 'active' && (
+          <Button type="button" size="xs" disabled={issue.isPending} onClick={() => issue.mutate()}>
+            <Plus size={14} aria-hidden="true" />
+            {issue.isPending ? 'Issuing…' : 'Issue key'}
+          </Button>
+        )
+      }
+    >
+      {issue.data && (
+        <div className="border-b border-[var(--border)] p-4">
+          <IssuedKey credential={issue.data.credential} onDismiss={issue.reset} />
+        </div>
+      )}
+      {issue.error && (
+        <div className="p-4">
+          <ReadFailed read={{ error: issue.error, refetch: () => issue.mutate() }} title="No key was issued" />
+        </div>
+      )}
+      {keysRead.error ? (
+        <div className="p-4">
+          <ReadFailed read={keysRead} title="Keys could not be read" />
+        </div>
+      ) : !keys ? (
+        <Empty>Reading…</Empty>
+      ) : (
+        <>
+          {keys.credentials.length === 0 && <Empty>No API keys.</Empty>}
+          {keys.credentials.map((credential) => {
+            const state = keyState(credential);
+            return (
+              <div key={credential.id} className={ITEM}>
+                <div className="min-w-0">
+                  <span className="font-mono [overflow-wrap:anywhere]">{credential.prefix}…</span>
+                  {state !== 'active' && <span className="ml-2 text-[var(--muted)]">{state === 'revoked' ? 'Revoked' : 'Expired'}</span>}
+                  <p className="m-0 mt-1 text-[var(--muted)]">
+                    Created {formatAccountTimestamp(credential.created_at)} · {credential.last_used_at ? `Used ${formatAccountTimestamp(credential.last_used_at)}` : 'Never used'}
+                  </p>
+                </div>
+                {managesAccounts && state !== 'revoked' && (
+                  <button type="button" className={cn(LINK, 'shrink-0 text-[13px]')} aria-label={`Revoke key ${credential.prefix}`} onClick={() => setDialog({ revoke: credential })}>
+                    Revoke
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          <Pages noun="keys" paged={keysAfter !== null} next={keys.next_cursor} onPage={setKeysAfter} />
+        </>
+      )}
+      {service && status === 'active' && <InspectorNote icon={KeyRound}>To rotate a key, deploy its replacement and verify it works before revoking the old key.</InspectorNote>}
+    </InspectorSection>
+  );
+
   return (
     <>
       <InspectorHeading title={name} icon={icon} onClose={onClose}>
@@ -208,105 +311,7 @@ export function AccountInspector({ id, account, icon, onClose }: { id: string; a
         </InspectorSection>
       )}
 
-      <InspectorSection
-        title="Roles"
-        action={
-          access &&
-          administers && (
-            <Button type="button" size="xs" onClick={() => setDialog('add')}>
-              <Plus size={14} aria-hidden="true" />
-              Add role
-            </Button>
-          )
-        }
-      >
-        {read.error ? (
-          <div className="p-4">
-            <ReadFailed read={read} title="This account’s access could not be read" />
-          </div>
-        ) : !access ? (
-          <Empty>Reading…</Empty>
-        ) : (
-          <>
-            {access.grants.length === 0 && <Empty>No roles assigned.</Empty>}
-            {access.grants.map((grant) => (
-              <div key={grant.binding_id} className={ITEM}>
-                <div className="min-w-0 [overflow-wrap:anywhere]">
-                  <b className="font-semibold">{grant.role}</b>
-                  <p className="m-0 mt-1 text-[var(--muted)]">{scopeLabel(grant.scope)}</p>
-                  <p className="m-0 mt-0.5 text-[var(--muted)]">{sourceLabel(grant.source)}</p>
-                </div>
-                {administers && grant.source.kind === 'direct' && (
-                  <button type="button" className={cn(LINK, 'shrink-0 text-[13px]')} aria-label={`Remove ${grant.role} at ${scopeLabel(grant.scope)}`} onClick={() => setDialog({ remove: grant })}>
-                    Remove
-                  </button>
-                )}
-              </div>
-            ))}
-            <Pages noun="roles" paged={grantsAfter !== null} next={access.next_cursor} onPage={setGrantsAfter} />
-          </>
-        )}
-      </InspectorSection>
-
-      {/* A refused key read leaves the section out: this viewer manages access without seeing keys. */}
-      {!(keysRead.error && 'status' in keysRead.error && keysRead.error.status === 403) && (
-        <InspectorSection
-          title="API keys"
-          action={
-            service &&
-            managesAccounts &&
-            access?.status === 'active' && (
-              <Button type="button" size="xs" disabled={issue.isPending} onClick={() => issue.mutate()}>
-                <Plus size={14} aria-hidden="true" />
-                {issue.isPending ? 'Issuing…' : 'Issue key'}
-              </Button>
-            )
-          }
-        >
-          {issue.data && (
-            <div className="border-b border-[var(--border)] p-4">
-              <IssuedKey credential={issue.data.credential} onDismiss={issue.reset} />
-            </div>
-          )}
-          {issue.error && (
-            <div className="p-4">
-              <ReadFailed read={{ error: issue.error, refetch: () => issue.mutate() }} title="No key was issued" />
-            </div>
-          )}
-          {keysRead.error ? (
-            <div className="p-4">
-              <ReadFailed read={keysRead} title="Keys could not be read" />
-            </div>
-          ) : !keys ? (
-            <Empty>Reading…</Empty>
-          ) : (
-            <>
-              {keys.credentials.length === 0 && <Empty>No API keys.</Empty>}
-              {keys.credentials.map((credential) => {
-                const state = keyState(credential);
-                return (
-                  <div key={credential.id} className={ITEM}>
-                    <div className="min-w-0">
-                      <span className="font-mono">{credential.prefix}…</span>
-                      {state !== 'active' && <span className="ml-2 text-[var(--muted)]">{state === 'revoked' ? 'Revoked' : 'Expired'}</span>}
-                      <p className="m-0 mt-1 text-[var(--muted)]">
-                        Created {formatAccountTimestamp(credential.created_at)} · {credential.last_used_at ? `Used ${formatAccountTimestamp(credential.last_used_at)}` : 'Never used'}
-                      </p>
-                    </div>
-                    {managesAccounts && state !== 'revoked' && (
-                      <button type="button" className={cn(LINK, 'shrink-0 text-[13px]')} aria-label={`Revoke key ${credential.prefix}`} onClick={() => setDialog({ revoke: credential })}>
-                        Revoke
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-              <Pages noun="keys" paged={keysAfter !== null} next={keys.next_cursor} onPage={setKeysAfter} />
-            </>
-          )}
-          {service && status === 'active' && <InspectorNote icon={KeyRound}>To rotate a key, deploy its replacement and verify it works before revoking the old key.</InspectorNote>}
-        </InspectorSection>
-      )}
+      {service ? [keySection, roleSection] : [roleSection, keySection]}
 
       {access && (
         <InspectorSection

@@ -2707,7 +2707,7 @@ test('A viewer reads People on the next request after an administrator grants a 
     await page.getByRole('button', { name: 'New role' }).click();
     const editor = page.getByRole('dialog', { name: 'New role' });
     const create = editor.getByRole('button', { name: 'Create role' });
-    await editor.getByLabel('Name').fill(role);
+    await editor.getByLabel('Name', { exact: true }).fill(role);
     expect(await create.isDisabled(), 'a role needs a permission').toBe(true);
     for (const permission of ['Administer Service accounts', 'Read Cards', 'Run Verifiers', 'Invoke destinations']) {
       await editor.getByRole('checkbox', { name: new RegExp(`^${permission}`) }).check();
@@ -2722,7 +2722,7 @@ test('A viewer reads People on the next request after an administrator grants a 
 
     // A second role with the same name is refused in place of replacing the first.
     await page.getByRole('button', { name: 'New role' }).click();
-    await editor.getByLabel('Name').fill(role);
+    await editor.getByLabel('Name', { exact: true }).fill(role);
     await editor.getByRole('checkbox', { name: /^Read audit log/ }).check();
     await create.click();
     await expect.poll(() => editor.innerText()).toContain(`A role named ${role} already exists.`);
@@ -2884,6 +2884,7 @@ test('Service accounts are created with or without one scoped role and refresh t
     const second = await details.locator('[data-secret]').innerText();
     secrets.push(second);
     await details.getByRole('button', { name: 'Dismiss' }).click();
+    await expect.poll(() => page.locator('[data-secret]').count()).toBe(0);
     await expectNotKept(page, secrets);
     const keys = details.getByRole('region', { name: 'API keys' });
     await expect.poll(() => keys.getByRole('button', { name: /^Revoke key/ }).count()).toBe(2);
@@ -2920,7 +2921,7 @@ test('Access studies hold at 1280, 1440, and 390 in both themes', async () => {
     const people = page.getByRole('table', { name: 'People' });
     await people.waitFor();
     await captureStudy(page, 'people');
-    await people.getByRole('button').first().click();
+    await people.getByRole('button', { name: 'beta-human', exact: true }).click();
     await expect.poll(() => page.getByRole('complementary', { name: 'Person details' }).innerText()).toContain('Direct');
     await captureStudy(page, 'people-open', false);
     await page.getByRole('button', { name: 'Close details' }).click();
@@ -2943,8 +2944,10 @@ test('Access studies hold at 1280, 1440, and 390 in both themes', async () => {
 
     await sidebar.getByRole('link', { name: 'Service accounts', exact: true }).click();
     await page.getByRole('table', { name: 'Service accounts' }).getByRole('button').first().click();
-    await expect.poll(() => page.getByRole('complementary', { name: 'Service account details' }).innerText()).toContain('Never used');
+    await expect.poll(() => page.getByRole('complementary', { name: 'Service account details' }).innerText()).toContain('Created 20');
     await captureStudy(page, 'service-accounts', false);
+    // Keys differ only at the end of their prefix, so none of it may be cut off.
+    expect(await page.getByRole('region', { name: 'API keys' }).evaluate((keys) => keys.scrollWidth <= keys.clientWidth)).toBe(true);
     await page.getByRole('button', { name: 'New service account' }).click();
     await dialog.getByRole('checkbox', { name: 'Assign an initial role' }).check();
     await captureStudy(page, 'service-accounts-create', false);

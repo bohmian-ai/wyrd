@@ -81,8 +81,9 @@ pub struct WorkspaceDeletions {
     postgres: Arc<ServerPostgres>,
     /// The deployment's object store, which removal empties.
     storage: Arc<StorageHandle>,
-    /// Where decisions are kept, outside the database.
-    journal: Arc<StorageHandle>,
+    /// Where decisions are kept, outside everything a restore rolls back;
+    /// without one no deletion is accepted.
+    journal: Option<Arc<StorageHandle>>,
     /// How long backups keep data, when the deployment said.
     backup_retention: Option<Duration>,
     /// The free plan of a deployment that sells plans.
@@ -98,14 +99,15 @@ impl std::fmt::Debug for WorkspaceDeletions {
 }
 
 impl WorkspaceDeletions {
-    /// Builds the owner over the deployment's stores. `journal` should survive
-    /// what a restore rolls back; it may be `storage` itself, which keeps
-    /// decisions through a database restore alone.
+    /// Builds the owner over the deployment's stores. `journal` survives what a
+    /// restore rolls back, so it is never `storage` itself. Without one
+    /// [`Self::request`] refuses, because a restore could bring back what it
+    /// deleted.
     #[must_use]
     pub const fn new(
         postgres: Arc<ServerPostgres>,
         storage: Arc<StorageHandle>,
-        journal: Arc<StorageHandle>,
+        journal: Option<Arc<StorageHandle>>,
         backup_retention: Option<Duration>,
         free_plan: Option<SubscriptionPlan>,
     ) -> Self {
@@ -116,6 +118,20 @@ impl WorkspaceDeletions {
             backup_retention,
             free_plan,
         }
+    }
+
+    /// The store that keeps decisions.
+    ///
+    /// # Errors
+    /// Returns `Conflict` when the deployment configured none.
+    fn journal(&self) -> Result<&StorageHandle, WyrdError> {
+        self.journal.as_deref().ok_or_else(|| WyrdError::Conflict {
+            message: "this deployment cannot delete a workspace yet: its operator must set \
+                      WYRD_DELETION_JOURNAL_URL, so that restoring a backup cannot bring the \
+                      workspace back"
+                .to_owned(),
+            details: json!({ "reason": "deletion_journal_not_configured" }),
+        })
     }
 
     /// The operator pool every deletion write uses.
@@ -136,8 +152,9 @@ impl WorkspaceDeletions {
     ///
     /// # Errors
     /// Returns `Validation` when `name` is not the workspace's name,
-    /// `Conflict` when it is not in ordinary use, and `ServiceUnavailable`
-    /// when the store fails; none of them changes anything.
+    /// `Conflict` when it is not in ordinary use or the deployment has no
+    /// journal, and `ServiceUnavailable` when the store fails; none of them
+    /// changes anything.
     pub async fn request(
         &self,
         tenant: DataTenantId,
@@ -145,6 +162,7 @@ impl WorkspaceDeletions {
         name: &str,
         recovery: Option<Duration>,
     ) -> Result<(), WyrdError> {
+        self.journal()?;
         let operator = self.operator()?;
         let mut conn = operator
             .begin_platform_audited()
@@ -249,7 +267,7 @@ impl WorkspaceDeletions {
         let revision = deletion.revision;
         let decision =
             serde_json::to_vec(&DeletionDecision { deletion, holds }).map_err(unavailable)?;
-        self.journal
+        self.journal()?
             .create_object(
                 &entry(tenant, format!("{JOURNAL}/{tenant}/{revision:020}.json")),
                 decision,
@@ -272,10 +290,12 @@ impl WorkspaceDeletions {
     // ponytail: reads one object per workspace ever deleted on every start;
     // compact the journal if that ever slows a start down.
     pub async fn reapply(&self) -> Result<(), WyrdError> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
         let operator = self.operator()?;
         let mut latest = BTreeMap::new();
-        for key in self
-            .journal
+        for key in journal
             .list_objects(&entry(DataTenantId::SYSTEM_OWNER, JOURNAL.to_owned()))
             .await
             .map_err(unavailable)?
@@ -296,8 +316,7 @@ impl WorkspaceDeletions {
             }
         }
         for (tenant, key) in latest {
-            let bytes = self
-                .journal
+            let bytes = journal
                 .get_object(&entry(tenant, key.clone()))
                 .await
                 .map_err(unavailable)?;
@@ -670,8 +689,8 @@ async fn read_deletion(
         (status = 403, description = "The principal does not administer the workspace, or did not \
           sign in as a person within five minutes (WYRD_PERMISSION_403_DENIED_RBAC, \
           WYRD_AUTH_403_RECENT_LOGIN_REQUIRED)", body = WyrdProblem),
-        (status = 409, description = "The workspace is already being deleted \
-          (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
+        (status = 409, description = "The workspace is already being deleted, or the deployment \
+          has no deletion journal (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
         (status = 503, description = "The store is unavailable \
           (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),

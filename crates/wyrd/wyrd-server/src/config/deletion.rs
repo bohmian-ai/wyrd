@@ -19,8 +19,8 @@ pub struct DeletionConfig {
     /// Storage URL that keeps deletion decisions
     /// (`WYRD_DELETION_JOURNAL_URL`), in the form of `WYRD_STORAGE_URL` and
     /// reached with the same credentials. It must not be rolled back with a
-    /// restore. Unset, decisions are kept in the deployment's own object
-    /// store, which survives a database restore but not a restore of both.
+    /// restore, so the server refuses to start with one inside its own store.
+    /// Unset, no workspace can be deleted.
     #[serde(default)]
     pub journal_url: Option<String>,
     /// Days the deployment's backups keep data

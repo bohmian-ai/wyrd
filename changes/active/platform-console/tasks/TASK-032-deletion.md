@@ -37,6 +37,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 - Removal starts only from `pending`, after the deadline. Under the row's lock it checks again for a hold, a paid period still running, and an unsettled checkout or cycle, and stores which of them stopped it.
 - Removal runs in passes: Bifrost catalog, Postgres rows, objects. A pass can be repeated after a crash. The first pass that removes nothing marks the workspace `removed`. The date its last backup copy expires is a separate field, absent while the operator has not said how long backups are kept.
 - Every decision is also written as a new object outside the database, and irreversible work starts only once that write succeeded. At start the server puts back any decision its database lacks, before any role runs. If it cannot read them it does not start.
+- That place is `WYRD_DELETION_JOURNAL_URL` and has no default. Without it the server refuses to schedule a deletion with a 409 naming the setting. If it names the deployment's own bucket or directory, the server does not start.
 - This lifecycle has its own table and clock, and reads nothing of nonpayment. `WorkspaceDeletions::request` without a recovery window starts the same removal for an erasure an operator approved. No route calls it that way yet; that is TASK-031's.
 - Surfaces: browser routes for the workspace and platform routes for holds. No CLI, MCP or SDK operation, since only a person may ask.
 
@@ -57,6 +58,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 | 4. Decisions reapplied first | same journey: the first requests to the restored server find the removed workspace refused, the pending one fenced with its original deadline, and the third reading its rows. The copy's data of the removed workspace is removed again |
 | 4. Billing and metering | same journey: the billed workspace's operations, provider references, invoices, corrections and use equal the values read before the copy. So do the bytes metered for it and for the unaffected workspace |
 | 4. Fails closed | same journey: a damaged journal entry stops the start |
+| 4. No deletion a restore could undo | `nothing_is_deleted_without_a_separate_journal`; `overlapping_stores_are_recognized` |
 | Shared removal for operator approval | `an_approved_erasure_removes_one_workspace_only` |
 
 ### Budgets
@@ -70,7 +72,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 - The journeys end the 30 days and make passes due with SQL. The rest runs through the real server.
 - The journeys' billed workspace is the pending one. The unaffected workspace has metering but no paid plan.
 - Without a mail relay nobody is emailed. The settings and recovery pages still show the deletion.
-- `WYRD_DELETION_JOURNAL_URL` defaults to the main bucket. Restoring that bucket and the database together then loses the decisions. The deployment guide says to use a second bucket that is never rolled back. The journey uses a separate one.
+- The server can tell that the journal is a separate store, not that the operator never rolls it back. The deployment guide says so.
 - Usage, storage and audit tables, and the billing records, stay until their own retention.
 - A hold on a workspace with no pending deletion is kept outside the database only once a deletion is requested.
 - The restore copies a stopped deployment on local storage. It does not exercise a cloud bucket or point-in-time recovery.
@@ -113,4 +115,6 @@ Database lanes ran through `scripts/postgres/with-test-postgres.sh` after `db:mi
 | `flock /tmp/wyrd-identity-providers.lock` with `WYRD_UI_FILTER='^hosted: \|^(deleting\|ended):' mise run test:identity:ui` | pass, 4 cases |
 | Clippy, all targets, `-D warnings`, on the 13 touched crates | pass before the last fixes. Afterwards only `mise run lint:crate` ran, on `wyrd-sql`, `vala-sql` and `wyrd-testing`: pass. That covers their libraries, not the test files changed since |
 | `mise run codegen:check`, `check:deps`, `docs:check`, `fmt:check`, `scripts/check_tenant_isolation.py` | pass |
+| After making the separate journal mandatory: `wyrd-storage` library, `tenant_policy::deletion` and `pg_openapi_contract` | pass, 111 of 111 |
+| After the same change: the four Identity cases above, `codegen:check`, `check:deps`, `docs:check`, `fmt:check`, tenant isolation, and `lint:crate` on `wyrd-storage`, `wyrd-server-platform`, `wyrd-server` and `wyrd-testing` | pass |
 | `mise run lint:workspace:governance` | **fails**, 35 files over the 2,500-line limit against its base `5d9a0ab7f464`. Seven were touched here. Five failed before this change; `wyrd-auth/src/authority.rs` (+21) and `wyrd-server/src/config.rs` (+7) are new. Both additions belong to the type they extend, so neither file was split |

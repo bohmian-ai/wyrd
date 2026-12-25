@@ -363,7 +363,7 @@ pub(crate) mod test_support {
         let deletions = Arc::new(WorkspaceDeletions::new(
             Arc::clone(&postgres),
             Arc::clone(&storage),
-            Arc::clone(&storage),
+            None,
             None,
             None,
         ));

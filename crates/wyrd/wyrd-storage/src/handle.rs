@@ -1,6 +1,6 @@
 //! Storage handle shared by server-tier crates.
 
-use crate::error::StorageError;
+use crate::error::{ConfigParseError, StorageError};
 use crate::local::LocalSigner;
 use crate::recorded::{
     ObjectAck, ObjectAcks, ObjectRecorder, ObjectScope, PendingObject, RecordedObjectStore,
@@ -707,8 +707,8 @@ impl StorageHandle {
     /// for data that must not share this store's fate.
     ///
     /// # Errors
-    /// Returns [`StorageError`] when `url` is not a storage URL or its store
-    /// cannot be opened.
+    /// Returns [`StorageError`] when `url` is not a storage URL, names this
+    /// handle's own store, or its store cannot be opened.
     pub async fn beside(&self, url: &str) -> Result<Arc<Self>, StorageError> {
         let (endpoint, region) = match &self.backend_config {
             BackendConfig::Local { .. } => (None, None),
@@ -717,8 +717,17 @@ impl StorageHandle {
             BackendConfig::Azure(azure) => (azure.endpoint_url.clone(), None),
         };
         let endpoint = endpoint.filter(|_| !url.starts_with("file:"));
+        let backend = BackendConfig::from_url(url, endpoint, region)?;
+        if backend.overlaps(&self.backend_config) {
+            return Err(StorageError::ConfigParse {
+                var: "WYRD_DELETION_JOURNAL_URL",
+                source: ConfigParseError::InvalidUrl(
+                    "must name a store apart from WYRD_STORAGE_URL".to_owned(),
+                ),
+            });
+        }
         Self::from_settings(StorageSettings {
-            backend: BackendConfig::from_url(url, endpoint, region)?,
+            backend,
             require_encryption: self.require_encryption,
             presign_ttl: self.presign_ttl,
             part_size_bytes: self.default_part_size_bytes,

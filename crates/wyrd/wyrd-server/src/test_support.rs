@@ -178,7 +178,7 @@ pub fn shell_owners(
     let deletions = Arc::new(wyrd_server_platform::WorkspaceDeletions::new(
         Arc::clone(&postgres),
         Arc::clone(&storage),
-        Arc::clone(&storage),
+        None,
         None,
         None,
     ));

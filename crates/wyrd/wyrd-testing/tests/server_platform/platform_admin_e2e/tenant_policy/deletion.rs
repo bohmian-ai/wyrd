@@ -922,6 +922,41 @@ async fn a_restored_backup_learns_every_later_deletion_before_it_serves() {
     );
 }
 
+/// A deployment that keeps no deletion journal refuses to delete a workspace
+/// and says what its operator must set, and the workspace works on. One whose
+/// journal is its own storage does not start.
+///
+/// # Panics
+/// Panics when a deletion is accepted or the server starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_deleted_without_a_separate_journal() {
+    let srv = WyrdTestServer::start_bound().await.expect("server starts");
+    let subject = populate(&srv, srv.data_tenant_id(), FIXTURE).await;
+    let admin = sign_in(&srv, FIXTURE, "owner", &subject.password)
+        .await
+        .expect("signs in");
+    let uri = route(FIXTURE);
+    let (_, before) = browse(&srv, &admin, Method::GET, &uri, None).await;
+    let exact = json!({ "tenant_id": subject.id, "workspace_name": before["workspace_name"] });
+    let (status, body) = browse(&srv, &admin, Method::POST, &uri, Some(exact)).await;
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (
+            StatusCode::CONFLICT,
+            &json!("deletion_journal_not_configured")
+        )
+    );
+    let (_, after) = browse(&srv, &admin, Method::GET, &uri, None).await;
+    assert_eq!(after["deletion"], Value::Null);
+    assert_eq!(sum(&srv, &subject).await, Ok(42), "the workspace works on");
+
+    let own = srv.local_storage_root().expect("local storage").to_owned();
+    assert!(
+        srv.restart_bound(journaling(&own)).await.is_err(),
+        "a journal inside the deployment's own storage stops the start"
+    );
+}
+
 /// Reading a deletion costs the same statements with one hold and one
 /// administrator as with fifty of each.
 ///

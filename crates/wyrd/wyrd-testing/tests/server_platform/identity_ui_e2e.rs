@@ -1642,10 +1642,12 @@ async fn hosted_usage_cases() {
     let origin = format!("http://{http_addr}");
     let simulator = BillingSimulator::start().expect("the billing simulator starts");
     simulator.send_notices_to(Some(&origin));
+    let journal = tempfile::tempdir().expect("journal directory");
     let srv = WyrdTestServerBuilder::default()
         .with_bind_addrs_for_test(http_addr, grpc_addr)
         .with_public_url_for_test(&origin)
         .with_billing_for_test(&simulator)
+        .with_deletion_journal_for_test(journal.path(), 35)
         .start_bound()
         .await
         .expect("server starts");

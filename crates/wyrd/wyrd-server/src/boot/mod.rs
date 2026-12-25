@@ -639,8 +639,8 @@ impl AppState {
                 ))
             });
         let journal = match &config.deletion.journal_url {
-            Some(url) => dependencies.storage.beside(url).await?,
-            None => Arc::clone(&dependencies.storage),
+            Some(url) => Some(dependencies.storage.beside(url).await?),
+            None => None,
         };
         let deletions = Arc::new(wyrd_server_platform::WorkspaceDeletions::new(
             Arc::clone(&dependencies.postgres),

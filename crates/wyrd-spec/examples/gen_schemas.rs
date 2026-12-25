@@ -160,6 +160,9 @@ use wyrd_spec::storage::{
     LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
     UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
 };
+use wyrd_spec::subscription::{
+    StartSubscriptionRequest, StartSubscriptionResponse, SubscriptionStatus,
+};
 use wyrd_spec::tenant_policy::{
     OperatorResourcesView, PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision,
     TenantResourcesRevision, UsagePricingDocument, UsagePricingRevision,
@@ -725,6 +728,9 @@ fn contracts() -> Value {
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
         (OperatorResourcesView, Spa, Output),
+        (StartSubscriptionRequest, Spa, Input),
+        (StartSubscriptionResponse, Spa, Output),
+        (SubscriptionStatus, Spa, Output),
         (PutTenantResourcesRequest, Both, SplitInput),
         (TenantResourcesRevision, Sdk, Output),
         (UsagePricingDocument, Sdk, SplitInput),
@@ -1166,6 +1172,7 @@ fn sample_fixtures() -> Value {
         username: Some("alice".to_owned()),
         credential: BrowserCredential::Password,
         permissions: vec!["cards:read".to_owned()],
+        hosted_billing: false,
         expires_at,
     };
     let sso_session = BrowserSessionView {
@@ -1177,6 +1184,7 @@ fn sample_fixtures() -> Value {
         username: None,
         credential: BrowserCredential::Sso,
         permissions: vec!["cards:read".to_owned()],
+        hosted_billing: false,
         expires_at,
     };
     let sessions = BrowserSessionsResponse {

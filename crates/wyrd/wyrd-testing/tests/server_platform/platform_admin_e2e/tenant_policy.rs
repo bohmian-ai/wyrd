@@ -33,6 +33,9 @@ use super::{
     token_exchange,
 };
 
+/// Hosted subscription changes against a loopback billing authority.
+mod subscription;
+
 /// Sends one tenant-plane request as `jwt` and returns its status and body.
 ///
 /// # Panics

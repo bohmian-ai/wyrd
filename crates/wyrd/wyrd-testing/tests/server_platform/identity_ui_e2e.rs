@@ -23,6 +23,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_sql::queries::gateway::gateway_credential_secret;
 use wyrd_sql::queries::operator_connections::{get_connection, list_connections};
+use wyrd_testing::billing::BillingSimulator;
 use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
 
@@ -366,7 +367,12 @@ const USAGE_AVAILABLE_CASES: &[&str] = &[
     "available: a usage-only member reads, switches and exports exact usage for each month",
     "available: a viewer without usage:read sees a refusal, never zero",
     "available: bytes past 2^53 stay exact in the totals, the table and the export",
+    "available: an administrator of a deployment that sells nothing is offered nothing",
 ];
+
+/// Active usage Chromium cases that read a deployment selling the fixture plans.
+const USAGE_HOSTED_CASES: &[&str] =
+    &["hosted: an administrator buys a plan through the simulated checkout"];
 
 /// Active usage Chromium cases that read a deployment without accounting.
 const USAGE_UNAVAILABLE_CASES: &[&str] =
@@ -381,6 +387,7 @@ fn identity_family() -> Vec<&'static str> {
         ACCOUNT_PROVIDER_CASES,
         USAGE_AVAILABLE_CASES,
         USAGE_UNAVAILABLE_CASES,
+        USAGE_HOSTED_CASES,
     ]
     .concat()
 }
@@ -1146,21 +1153,22 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
 }
 
 /// Runs the `cases` of the usage suite that `WYRD_UI_FILTER` selects against
-/// `origin`, or none when it selects only another suite's.
+/// `origin`, or none when it selects only another suite's. Returns whether any
+/// ran.
 ///
 /// # Errors
 /// Returns the launcher's diagnostic when a selected case does not pass.
 ///
 /// # Panics
 /// Panics when the filter is invalid or matches no Identity case.
-async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
+async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<bool, String> {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
     let selected = resolve_family_selection(&identity_family(), cases, filter.as_deref())
         .expect("usage UI case selection is valid");
     if selected.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let member = |username: &str| json!({ "username": username, "password": USAGE_PASSWORD });
     let exact = exact_case_filter(&selected);
@@ -1173,6 +1181,7 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
             "otherTenant": "ui-usage-other",
             "reader": member("ui-usage-reader-human"),
             "viewer": member("ui-usage-viewer-human"),
+            "admin": member("ui-usage-admin-human"),
             "largeTenant": "ui-usage-large",
             "largeReader": member("ui-usage-large-human"),
         }),
@@ -1180,16 +1189,17 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
         required_cases: &selected,
     })
     .await
-    .map(|_| ())
+    .map(|_| true)
 }
 
 /// The usage report over HTTP and in Chromium: exact accounting of rows the
 /// SDK wrote, refusal without `usage:read`, tenant isolation, and an outage
-/// that never reads as zero.
+/// that never reads as zero. A second deployment sells plans through the
+/// billing simulator, and charges its one purchase once.
 ///
 /// # Panics
-/// Panics when seeding, accounting projection, a usage read, or a browser case
-/// fails.
+/// Panics when seeding, accounting projection, a usage read, a purchase, or a
+/// browser case fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "exercises real Bifrost usage accounting against Postgres"]
 async fn usage_ui_journey() {
@@ -1250,6 +1260,7 @@ async fn usage_ui_journey() {
     }
     for ((key, token), username, role) in [
         (&tokens[0], "ui-usage-viewer-human", "viewer"),
+        (&tokens[0], "ui-usage-admin-human", "admin"),
         (&tokens[0], "ui-usage-reader-human", "usage_reader"),
         (&tokens[1], "ui-usage-large-human", "usage_reader"),
     ] {
@@ -1465,6 +1476,57 @@ async fn usage_ui_journey() {
     srv.shutdown().await.expect("server shuts down");
     available.expect("usage UI journey passes");
     unavailable.expect("unavailable usage UI journey passes");
+    hosted_usage_cases().await;
+}
+
+/// Run the hosted usage cases against a fresh deployment whose billing
+/// authority is a [`BillingSimulator`], then check what it charged.
+///
+/// # Panics
+/// Panics when seeding or a browser case fails, or when the purchase was not
+/// charged exactly once.
+async fn hosted_usage_cases() {
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let origin = format!("http://{http_addr}");
+    let simulator = BillingSimulator::start().expect("the billing simulator starts");
+    simulator.send_notices_to(Some(&origin));
+    let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
+        .with_public_url_for_test(&origin)
+        .with_billing_for_test(&simulator)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
+    let admin = srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let key = admin.api_key().expect("admin key").expose_secret();
+    call(
+        &origin,
+        &http_addr.to_string(),
+        &access_token(&origin, key).await,
+        reqwest::Method::POST,
+        "/v1/tenants/ui-usage/principals/users",
+        json!({
+            "username": "ui-usage-admin-human",
+            "password": USAGE_PASSWORD,
+            "assignments": [{ "role": "admin", "scope": "all" }],
+        }),
+    )
+    .await;
+    let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
+    let charges = simulator.charges();
+    srv.shutdown().await.expect("server shuts down");
+    if hosted.expect("hosted usage UI journey passes") {
+        assert_eq!(charges.len(), 1, "one purchase is one charge: {charges:?}");
+        assert_eq!(
+            (charges[0].tenant, charges[0].amount.as_str()),
+            (tenant, "15")
+        );
+    }
 }
 
 /// Seed a lightweight workspace, human user, and known personal credentials

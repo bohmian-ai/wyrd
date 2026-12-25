@@ -205,3 +205,17 @@ maintainer-approved PR `#274` (`95d82d7e82`) updating
 reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
 `docs:check`, clippy on touched crates, and `pg_openapi_contract`. Evidence is
 recorded in [TASK-016-destinations.md](tasks/TASK-016-destinations.md).
+
+## TASK-029 · Confirmation
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `069cd57522154a0cf8cdba772d35a26452f2add5` (base
+`b79771f7f6`, Round-1 `546caaf3aa`) after closing all five Round-1 findings
+(30-minute expiring checkout links with single-charge continuation, real-boundary
+hot-path isolation during billing outage, exact decimal `fmtExact` pricing,
+unfiltered handler SQL status budget, and fail-closed `dev-server.sh` seeding).
+`STORE-1` migration `20261208100000_subscription_operations.sql` passed review.
+Merged cleanly with `ee9979aaa6` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, `check:deps`, `check:tenant-isolation`, clippy on
+touched crates, and `migrations_apply_and_are_idempotent`. Evidence is recorded
+in [TASK-029-confirmation.md](tasks/TASK-029-confirmation.md).

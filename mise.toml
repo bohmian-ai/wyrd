@@ -1584,11 +1584,6 @@ python3 .github/scripts/tests/test_ci_report.py
 uv run --no-project --with pytest==8.4.2 python .github/scripts/tests/test_ci_cases.py
 """
 
-[tasks."ci:diagnose-build"]
-hide = true
-description = "Temporary: record memory of every process in the failing workspace test build"
-run = "bash scripts/ci/diagnose-build.sh"
-
 [tasks."check:tenant-isolation"]
 hide = true
 description = "Assert query and server code reach tenant tables only through TenantConn and never leak raw pools"

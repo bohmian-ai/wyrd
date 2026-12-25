@@ -1252,10 +1252,11 @@ impl<'a> GatewayInvocation<'a> {
     /// resolution and object get, put, and read-back are bounded by the
     /// admitted call's absolute deadline, so a hung dependency cannot hold
     /// facts, object bytes, or this task past the call; payload work that
-    /// fails or is still running when it passes drops only the payload,
-    /// releasing what it held, and the row is still staged with both payload
-    /// columns null. Staging never waits under any policy: a full outbox
-    /// sheds the record, and otherwise owns its encoding and delivery. `body`
+    /// fails or is still running when it passes drops only the payload, and
+    /// the row is still recorded with both payload columns null. Staging
+    /// never waits or reserves under any policy: a full outbox sheds the
+    /// record and nothing is stored, and otherwise the record is admitted
+    /// before its objects are stored and delivered once they settle. `body`
     /// is the call's request body, moved in so capture redacts and encodes it
     /// without a copy.
     async fn capture(
@@ -1281,23 +1282,23 @@ impl<'a> GatewayInvocation<'a> {
             if let Some(drop) = unavailable {
                 capture.drop_payload(drop);
             }
-            // The record's space comes first: a shed record must not leave
-            // stored objects that no row references.
-            let Some(held) = outbox.hold(tenant, capture.payload_bytes()) else {
-                return Err(CaptureDrop::Shed);
-            };
-            match tokio::time::timeout_at(call.deadline, capture.persist(&state.storage)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(drop)) => capture.drop_payload(drop),
-                Err(_) => capture.drop_payload(CaptureDrop::Unavailable),
-            }
             let payload = capture.payload_drop();
-            let custody = capture.take_custody();
-            if held.stage(capture, custody) {
-                payload.map_or(Ok(()), Err)
-            } else {
-                Err(CaptureDrop::Shed)
+            // Only an admitted record's objects are stored, so a shed one
+            // leaves nothing behind that no row references.
+            let objects = capture.defer_objects();
+            let staged = match capture.take_custody() {
+                Some(custody) => outbox.stage_charged(tenant, capture, custody),
+                None => outbox.stage(tenant, capture),
+            };
+            if !staged {
+                return Err(CaptureDrop::Shed);
             }
+            if let Some(objects) = objects {
+                tokio::time::timeout_at(call.deadline, objects.persist(&state.storage))
+                    .await
+                    .unwrap_or(Err(CaptureDrop::Unavailable))?;
+            }
+            payload.map_or(Ok(()), Err)
         }
         .instrument(tracing::debug_span!("gateway.capture"));
         let result = work.await;

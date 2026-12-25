@@ -76,6 +76,62 @@ mod tests {
         call_capture_from_facts(facts).expect("metadata projects")
     }
 
+    /// Captures waiting for their objects hold back neither their tenant's
+    /// other records nor another tenant's, even with more of them than
+    /// writers, and none is delivered early. Once the objects are given up,
+    /// each call is recorded without any reference to them.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a decision or call is not recorded in time, a waiting call
+    /// is recorded early, or a row references an object that was not stored.
+    #[tokio::test]
+    async fn waiting_captures_hold_back_no_other_record() {
+        let scribe = Arc::new(RecordingScribe::default());
+        let outbox = ScribeSink::local_outbox(scribe.clone(), None);
+        let tenants: Vec<_> = std::iter::repeat_with(DataTenantId::new_v7)
+            .take(SCRIBE_WRITERS + 1)
+            .collect();
+        let mut waiting = Vec::new();
+        for tenant in &tenants {
+            let mut facts = facts(policy(
+                GatewayCaptureMode::Payload,
+                &[GatewayPayloadField::Request],
+            ));
+            facts.tenant = *tenant;
+            let mut call = call_capture_from_facts(facts).expect("payload projects");
+            let weight = call.content_bytes();
+            waiting.push(call.defer_objects().expect("the request holds an image"));
+            assert_eq!(
+                call.content_bytes(),
+                weight,
+                "waiting objects stay accounted"
+            );
+            assert!(outbox.stage(*tenant, call));
+        }
+        for tenant in &tenants {
+            assert!(outbox.stage(*tenant, decision("gateway.chat")));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while scribe.audit_decisions().len() < tenants.len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("every decision is recorded while the captures wait");
+        assert_eq!(outbox.pending(), tenants.len());
+        assert!(scribe.calls().is_empty(), "no waiting call is recorded");
+
+        drop(waiting);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(outbox.settle(deadline).await, 0);
+        assert_eq!(scribe.calls().len(), tenants.len());
+        assert!(
+            !scribe.published().contains("sha256:"),
+            "no row references an object that was never stored"
+        );
+    }
+
     /// A fresh Card UID.
     ///
     /// # Panics

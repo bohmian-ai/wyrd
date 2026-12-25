@@ -27,7 +27,8 @@
 //! Verifier execution, so one call's decision and capture, or one
 //! execution's inputs and result, keep their order while different calls
 //! and executions are written concurrently; pull request review history
-//! has a lane of its own, so no Verifier write waits behind it. These producer lanes are not
+//! has a lane of its own, so no Verifier write waits behind it, and so do
+//! gateway captures whose objects are still being stored. These producer lanes are not
 //! Scribe shards: Scribe routes every frame it admits by its own key. Each
 //! delivery, from the start of its encoding until Scribe answers it, holds
 //! one of the process's [`SCRIBE_DELIVERIES`] permits, so encoding work a
@@ -149,9 +150,9 @@ pub type ScribeOutbox = Outbox<ScribeSink>;
 pub const SCRIBE_WRITERS: usize = 4;
 
 /// Lanes each tenant's Scribe writes spread over: [`HASHED_LANES`] shared
-/// by key, [`PULL_REQUEST_HISTORY_LANE`], and [`USAGE_DELIVERY_LANE`]; see
-/// [`ScribeSink::lane`].
-pub const SCRIBE_LANES: usize = HASHED_LANES + 2;
+/// by key, [`PULL_REQUEST_HISTORY_LANE`], [`USAGE_DELIVERY_LANE`], and
+/// [`OBJECT_CAPTURE_LANE`]; see [`ScribeSink::lane`].
+pub const SCRIBE_LANES: usize = HASHED_LANES + 3;
 
 /// Lanes a tenant's keyed writes are hashed over.
 const HASHED_LANES: usize = 4;
@@ -166,6 +167,16 @@ pub const PULL_REQUEST_HISTORY_LANE: u64 = HASHED_LANES as u64;
 /// pressure never head-of-line block the usage delivery that unblocks
 /// retirement of pressure-sealed generations.
 const USAGE_DELIVERY_LANE: u64 = HASHED_LANES as u64 + 1;
+
+/// The lane of every gateway capture that waits for its objects, apart from
+/// the hashed lanes, so slow object storage never holds back an audit
+/// decision or another call's record.
+const OBJECT_CAPTURE_LANE: u64 = HASHED_LANES as u64 + 2;
+
+/// Longest one write waits for its captures' objects before it gives its
+/// writer back and is retried, so slow object storage never occupies the
+/// process's [`SCRIBE_WRITERS`]. The producer bounds the whole wait.
+const OBJECT_SETTLE_WAIT: Duration = Duration::from_millis(100);
 
 /// Default of `scribe.outbox_capacity`: the most writes the process Scribe
 /// outbox admits at once, queued, retrying, or in flight.
@@ -198,10 +209,10 @@ const SCRIBE_BATCH_WRITES: usize = 4_096;
 const SCRIBE_BATCH_BYTES: usize = 32 << 20;
 
 /// Default of `scribe.outbox_bytes`: the most accounted bytes the process
-/// Scribe outbox admits at once, as [`ScribeSink::weight`]. Reserved writes,
-/// gateway captures, may hold three quarters of it, which bounds the
-/// captured content a saturated gateway keeps in memory; the remaining
-/// 256 MiB holds unreserved writes such as audit decisions and server spans.
+/// Scribe outbox admits at once, as [`ScribeSink::weight`]. Reserved writes may
+/// hold three quarters of it; the remaining 256 MiB holds unreserved writes
+/// such as gateway captures, audit decisions and server spans, which bounds
+/// the captured content a saturated gateway keeps in memory.
 pub const SCRIBE_BYTES: usize = 1 << 30;
 
 /// Longest a peer Scribe may take to acknowledge one frame.
@@ -1057,6 +1068,10 @@ pub enum ScribeRefusal {
     /// failed; the slice is retried.
     #[error("group scheduling failed")]
     Scheduling,
+    /// A capture's objects are still being stored; nothing was submitted and
+    /// the slice is retried.
+    #[error("captured objects are still being stored")]
+    Objects,
 }
 
 impl ScribeRefusal {
@@ -1067,6 +1082,7 @@ impl ScribeRefusal {
             Self::Unavailable => "unavailable",
             Self::Rejected => "rejected",
             Self::Scheduling => "scheduling",
+            Self::Objects => "objects",
         }
     }
 
@@ -2543,7 +2559,8 @@ impl OutboxSink for ScribeSink {
 
     /// A gateway capture and every audit decision lane by their request
     /// correlation ID, so one call's decision and capture share a lane and
-    /// different calls spread. A Verifier execution's inputs record and its
+    /// different calls spread; a capture that waits for its objects takes
+    /// [`OBJECT_CAPTURE_LANE`] instead. A Verifier execution's inputs record and its
     /// result lane by their `execution_id`, so the inputs, staged first,
     /// commit no later than the result while different executions spread. A
     /// queued execution's inputs record lanes by
@@ -2563,6 +2580,9 @@ impl OutboxSink for ScribeSink {
     fn lane(item: &ScribeWrite) -> u64 {
         let execution;
         let key = match item {
+            ScribeWrite::Capture(capture) if capture.awaited.is_some() => {
+                return OBJECT_CAPTURE_LANE;
+            }
             ScribeWrite::Capture(capture) => Some(capture.request_id()),
             ScribeWrite::Audit(Some(row)) | ScribeWrite::QueryProfile(Some(row)) => {
                 row.text(WYRD_REQUEST_ID)
@@ -2640,6 +2660,8 @@ impl OutboxSink for ScribeSink {
     /// Writes one tenant's slice as destination frames: every detail frame,
     /// then, once all are acknowledged, every result summary frame.
     ///
+    /// A slice whose captures' objects are still being stored submits nothing
+    /// and is retried, so a row never references an object that is not there.
     /// Within each phase up to [`FRAMES_IN_FLIGHT`] frames await Scribe at
     /// once, so their acknowledgement order is not their row order. Every
     /// frame of this attempt is submitted to the same Scribe, so a retry
@@ -2660,7 +2682,8 @@ impl OutboxSink for ScribeSink {
     ///
     /// # Errors
     ///
-    /// Returns the retryable refusal of the first frame Scribe could not take.
+    /// Returns the retryable refusal of the first frame Scribe could not take,
+    /// or [`ScribeRefusal::Objects`] while a capture's objects are unsettled.
     ///
     /// # Panics
     ///
@@ -2677,6 +2700,16 @@ impl OutboxSink for ScribeSink {
             tracing::warn!(outbox = Self::NAME, %tenant, lost = items.len(), "this process reaches no Scribe; writes are dropped");
             return Ok(());
         };
+        let objects = futures_util::future::join_all(items.iter().filter_map(|item| match item {
+            ScribeWrite::Capture(capture) => capture.objects_settled(),
+            _ => None,
+        }));
+        if tokio::time::timeout(OBJECT_SETTLE_WAIT, objects)
+            .await
+            .is_err()
+        {
+            return Err(ScribeRefusal::Objects);
+        }
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         let mut lost = BTreeSet::new();
         let projecting = Instant::now();

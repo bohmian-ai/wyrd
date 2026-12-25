@@ -4971,7 +4971,7 @@ async fn gateway_selected_speech_persists_one_retrievable_object() {
 
 /// Proves captured generated speech keeps its memory charge from the relay's
 /// clean end until the capture settles: while its object read is parked the
-/// bytes stay counted against gateway work; a failed payload store drops the
+/// bytes stay counted against process memory; a failed payload store drops the
 /// payload, stages the metadata row, and returns the charge, and an unparked
 /// capture stages its row with
 /// the outbox taking the charge over, so process memory returns to its
@@ -5087,7 +5087,7 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
     // The capture's object read blocks opening the FIFO until a writer opens
     // it, so the capture cannot settle and its charge must still be held.
     assert!(
-        workloads.workload_bytes(Workload::Gateway) >= spoken.len() as u64,
+        memory.used() - idle >= spoken.len() as u64,
         "captured speech stays charged while storage holds it"
     );
     // Opening the write end returns once the read has opened the FIFO; the
@@ -5147,11 +5147,20 @@ async fn shed_binary_capture_stores_no_object() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
-    let (state, scribe) = crate::state::test_support::attach_recording_scribe(
-        replica_with_fixture_catalog(&fixture, dispatch.clone()).await,
-    );
+    let state = replica_with_fixture_catalog(&fixture, dispatch.clone()).await;
     configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
     capture_payload(&state, tenant).await;
+    drain_gateway(&state).await;
+    let hold = Arc::new(wyrd_server_outbox::EncodingHold::default());
+    let scribe = Arc::new(RecordingScribe::default());
+    let mut owners = state.into_owners_for_test();
+    Arc::get_mut(&mut owners.bifrost)
+        .expect("unshared shell")
+        .replace_scribe_outbox_for_test(hold.stalled_outbox(scribe.clone()));
+    owners.auth = owners
+        .auth
+        .rebound_for_test(&owners.postgres, owners.bifrost.scribe_outbox());
+    let state = GatewayState::from_owners_for_test(owners);
     let caller = invoker(tenant, 1, [open_access()]);
     let digest = format!(
         "sha256:{}",
@@ -5166,8 +5175,8 @@ async fn shed_binary_capture_stores_no_object() {
             .expect("the digest derives a key")
             .full,
     );
-    let speak = async || {
-        dispatch.push(Step::Return(media_completed(PAYLOAD_OBJECT_BYTES)));
+    let call = async |answer| {
+        dispatch.push(Step::Return(answer));
         let answered = GatewayInvocation::new(&state)
             .invoke(&caller, request("dep-a/a", None, Duration::from_secs(10)))
             .await
@@ -5175,18 +5184,25 @@ async fn shed_binary_capture_stores_no_object() {
         settle_gateway_tasks(&state).await;
         answered.call_id
     };
+    for _ in 0..8 {
+        call(completed(100, 50)).await;
+    }
+    let full = state.bifrost.scribe_outbox().pending();
+    let before = state.gateway.recorder().health(tenant);
+    call(media_completed(PAYLOAD_OBJECT_BYTES)).await;
+    let after = state.gateway.recorder().health(tenant);
+    let stored = object.exists();
+    hold.release();
+    assert_eq!(full, 8, "ordinary staging was full");
+    assert_eq!(
+        (after.staged, after.dropped),
+        (before.staged, before.dropped + 1)
+    );
+    assert_eq!(after.last_drop_reason.as_deref(), Some("shed"));
+    assert!(!stored, "a shed record stores no object");
+
     drain_gateway(&state).await;
-
-    let outbox = state.bifrost.scribe_outbox();
-    let full: Vec<_> = std::iter::from_fn(|| outbox.hold(tenant, 0)).collect();
-    speak().await;
-    let health = state.gateway.recorder().health(tenant);
-    assert_eq!((health.staged, health.dropped), (0, 1));
-    assert_eq!(health.last_drop_reason.as_deref(), Some("shed"));
-    assert!(!object.exists(), "a shed record stores no object");
-
-    drop(full);
-    let recorded = speak().await;
+    let recorded = call(media_completed(PAYLOAD_OBJECT_BYTES)).await;
     drain_gateway(&state).await;
     captured(&scribe, recorded);
     assert!(scribe.published().contains(&digest));

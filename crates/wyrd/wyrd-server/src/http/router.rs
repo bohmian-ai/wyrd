@@ -34,9 +34,10 @@ use wyrd_server_http::middleware::authenticate::{
 use wyrd_server_platform::{
     admin_router, auth_router, identity_router, operator_connections_router,
     permissions_catalog_router, platform_auth_router, platform_console_router,
-    platform_credentials_router, platform_identity_router, platform_login_router, platform_router,
-    platform_social_router, platform_stored_secrets_router, platform_telemetry_router,
-    platform_tenant_policy_router, principals_router, tenant_policy_router,
+    platform_credentials_router, platform_identity_router, platform_login_router,
+    platform_reservations_router, platform_router, platform_social_router,
+    platform_stored_secrets_router, platform_telemetry_router, platform_tenant_policy_router,
+    principals_router, tenant_policy_router,
 };
 use wyrd_server_registry::{cards_router, experiments_router, storage_router};
 use wyrd_server_verification::verification_router;
@@ -194,6 +195,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(platform_login_router(platform.clone()))
         .merge(platform_console_router(platform.clone()))
         .merge(platform_router(platform.clone()))
+        .merge(platform_reservations_router(platform.clone()))
         .merge(platform_tenant_policy_router(platform.clone()))
         .merge(platform_identity_router(platform.clone()))
         .merge(platform_social_router(platform.clone()))

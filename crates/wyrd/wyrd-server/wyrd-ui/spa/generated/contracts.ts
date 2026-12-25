@@ -2040,6 +2040,60 @@ export interface Condition {
 export type Confidence = "high" | "medium" | "low";
 
 /**
+ * Body of `PUT /platform/mail`: the deployment's one SMTP relay, replacing
+ * any earlier one. Provider accounts and sending domains are set up outside
+ * Wyrd; any standard SMTP relay works.
+ */
+export interface ConfigureMailRelayRequest {
+  /**
+   * Relay host name or address.
+   */
+  readonly host: string;
+  /**
+   * Password for `username`; sealed before storage and never returned.
+   * Omit it to keep the stored password while `username` is unchanged;
+   * a changed `username` needs its password. Omitting `username`
+   * removes the stored password.
+   */
+  readonly password?: string | null;
+  /**
+   * Relay TCP port.
+   */
+  readonly port: number;
+  /**
+   * Sender address invitations are sent from, such as `invites@example.com`.
+   */
+  readonly sender: string;
+  /**
+   * How the connection is secured.
+   */
+  readonly tls: SmtpTls;
+  /**
+   * Username, when the relay requires authentication.
+   */
+  readonly username?: string | null;
+}
+
+/**
+ * Body of `PUT /platform/social/providers/{provider}`: register or replace a
+ * shared provider's OAuth client.
+ *
+ * Storing a client always starts a new, untested, disabled revision, so a
+ * replaced secret or client id is never used for sign-in before it passes a
+ * real provider test.
+ */
+export interface ConfigureSocialProviderRequest {
+  /**
+   * The OAuth client id the provider console issued.
+   */
+  readonly client_id: string;
+  /**
+   * The OAuth client secret; sealed before storage and never returned.
+   */
+  readonly client_secret: string;
+}
+
+/**
  * `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/activate` body.
  */
 export interface ConnectionActivate {
@@ -3378,6 +3432,20 @@ export interface DriftWindow {
    * Inclusive window start.
    */
   readonly start: string;
+}
+
+/**
+ * Body of `PUT /platform/social/providers/{provider}/enabled`.
+ */
+export interface EnableSocialProviderRequest {
+  /**
+   * Whether the provider is offered for sign-in.
+   */
+  readonly enabled: boolean;
+  /**
+   * The revision being enabled; it must be the tested current revision.
+   */
+  readonly expected_revision: number;
 }
 
 /**
@@ -5277,6 +5345,14 @@ export interface InputWait {
 export type InspectionUnavailableReason = "definition_unavailable";
 
 /**
+ * What became of an invitation's most recent link when Wyrd tried to email it.
+ *
+ * `accepted` means the SMTP relay accepted the message, not that it reached
+ * an inbox.
+ */
+export type InvitationDelivery = "not_emailed" | "accepted" | "failed";
+
+/**
  * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` response.
  */
 export interface InvocationPage {
@@ -5627,6 +5703,24 @@ export interface LogConnectionSplunk {
 }
 
 /**
+ * Platform-administrator login initiation response.
+ *
+ * The platform plane posts the provider's `code` and `state` back itself, so
+ * it receives the state here. Tenant human login never does: the browser
+ * carries it to the provider inside the authorization redirect.
+ */
+export interface LoginInitResponse {
+  /**
+   * Authorization URL used as the redirect target.
+   */
+  readonly authorization_url: AbsoluteUrl;
+  /**
+   * Opaque login state echoed for SDK correlation.
+   */
+  readonly state: string;
+}
+
+/**
  * Query of `GET /auth/browser/methods`.
  */
 export interface LoginMethodsQuery {
@@ -5764,6 +5858,124 @@ export interface LoginPolicyView {
    * are not counted.
    */
   readonly users_without_company_identity: number;
+}
+
+/**
+ * Deployment-wide login settings.
+ *
+ * Password starts enabled and public signup starts disabled.
+ */
+export interface LoginSettings {
+  /**
+   * Whether tenant-local username/password sign-in is available.
+   */
+  readonly password_enabled: boolean;
+  /**
+   * The optional human challenge browser workspace creation must pass;
+   * `null` requires none. Writing `null` or omitting it removes it.
+   */
+  readonly signup_challenge: SignupChallenge | null;
+  /**
+   * Whether a visitor may create a new workspace with an enabled provider.
+   */
+  readonly signup_enabled: boolean;
+  /**
+   * The most unretired signup-created workspaces one proven identity may
+   * own; failed and provisioning claims count until retired.
+   */
+  readonly signup_workspace_cap: number;
+}
+
+/**
+ * Deployment-wide login settings.
+ *
+ * Password starts enabled and public signup starts disabled.
+ */
+export interface LoginSettingsInput {
+  /**
+   * Whether tenant-local username/password sign-in is available.
+   */
+  readonly password_enabled: boolean;
+  /**
+   * The optional human challenge browser workspace creation must pass;
+   * `null` requires none. Writing `null` or omitting it removes it.
+   */
+  readonly signup_challenge?: SignupChallenge | null;
+  /**
+   * Whether a visitor may create a new workspace with an enabled provider.
+   */
+  readonly signup_enabled: boolean;
+  /**
+   * The most unretired signup-created workspaces one proven identity may
+   * own; failed and provisioning claims count until retired.
+   */
+  readonly signup_workspace_cap?: number;
+}
+
+/**
+ * The configured SMTP relay as management reads it, never its password.
+ */
+export interface MailRelayView {
+  /**
+   * Relay host name or address.
+   */
+  readonly host: string;
+  /**
+   * Whether a password is stored.
+   */
+  readonly password_set: boolean;
+  /**
+   * Relay TCP port.
+   */
+  readonly port: number;
+  /**
+   * Sender address.
+   */
+  readonly sender: string;
+  /**
+   * How the connection is secured.
+   */
+  readonly tls: SmtpTls;
+  /**
+   * Username, when the relay authenticates.
+   */
+  readonly username?: string | null;
+}
+
+/**
+ * Response of `GET`/`PUT /platform/mail`.
+ */
+export interface MailSettings {
+  /**
+   * The relay; `null` when Wyrd emails nothing and invitations are only
+   * copied.
+   */
+  readonly relay?: MailRelayView | null;
+}
+
+/**
+ * Body of `POST /platform/mail/test`.
+ */
+export interface MailTestRequest {
+  /**
+   * Address to send the test message to.
+   */
+  readonly recipient: string;
+}
+
+/**
+ * Response of `POST /platform/mail/test`. Acceptance means the relay took
+ * the message, not that it reached an inbox.
+ */
+export interface MailTestResponse {
+  /**
+   * Whether the relay accepted the message.
+   */
+  readonly accepted: boolean;
+  /**
+   * The relay or connection error when it did not.
+   */
+  readonly error?: string | null;
 }
 
 /**
@@ -8114,6 +8326,31 @@ export interface OutcomeDetails {
 }
 
 /**
+ * The pending first-administrator invitation of a reserved tenant, without
+ * its link.
+ */
+export interface OwnerInvitationView {
+  /**
+   * When its current link was issued.
+   */
+  readonly created_at: string;
+  /**
+   * What became of emailing its current link.
+   */
+  readonly delivery: InvitationDelivery;
+  /**
+   * When its current link stops working. An expired invitation can still be
+   * replaced.
+   */
+  readonly expires_at: string;
+  /**
+   * The email address it is for. It names whom the operator invited and
+   * proves nothing about who accepts.
+   */
+  readonly recipient: string;
+}
+
+/**
  * PagerDuty Events API v2 severities.
  */
 export type PagerDutySeverity = "critical" | "error" | "warning" | "info";
@@ -8659,6 +8896,216 @@ export interface PhysicalLayoutWire {
 }
 
 /**
+ * How a platform browser session was created.
+ */
+export type PlatformBrowserMethod = "password" | "oidc";
+
+/**
+ * Safe metadata of the platform browser session a request presents. It
+ * carries no session identifier, API token, bootstrap key or provider token.
+ */
+export interface PlatformBrowserSessionView {
+  /**
+   * The absolute deadline; activity never extends it.
+   */
+  readonly expires_at: string;
+  /**
+   * The idle deadline after this request's activity.
+   */
+  readonly idle_expires_at: string;
+  /**
+   * How the session was created.
+   */
+  readonly method: PlatformBrowserMethod;
+  /**
+   * Its operator-facing name.
+   */
+  readonly name: string;
+  /**
+   * The signed-in platform principal.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Whether the session holds fresh human proof, which destructive
+   * platform operations require.
+   */
+  readonly recent: boolean;
+}
+
+/**
+ * Complete a platform federated login.
+ */
+export interface PlatformCallbackRequest {
+  /**
+   * Authorization code returned by the provider.
+   */
+  readonly code: string;
+  /**
+   * RFC 9207 authorization-response issuer identifier, when the provider
+   * sends one. It must equal the login's recorded issuer exactly, and is
+   * required when the provider's discovery advertises
+   * `authorization_response_iss_parameter_supported`.
+   */
+  readonly iss?: string | null;
+  /**
+   * Opaque state key issued when the login began.
+   */
+  readonly state: string;
+}
+
+/**
+ * Response of `GET /platform/overview`: the deployment at a glance, without
+ * any directory rows.
+ */
+export interface PlatformOverview {
+  /**
+   * Live tenants whose status is `active`.
+   */
+  readonly active_workspaces: number;
+  /**
+   * The deployment login settings.
+   */
+  readonly login_settings: LoginSettings;
+  /**
+   * Whether an application-mail relay is configured.
+   */
+  readonly mail_relay_configured: boolean;
+  /**
+   * Shared sign-in providers currently enabled.
+   */
+  readonly providers_enabled: number;
+  /**
+   * Shared sign-in providers the deployment offers.
+   */
+  readonly providers_total: number;
+}
+
+/**
+ * Body of `POST /platform/browser/password/login`: sign a platform `user` in
+ * to the platform console with its platform-user password.
+ */
+export interface PlatformPasswordLoginRequest {
+  /**
+   * The platform-user password.
+   */
+  readonly password: string;
+  /**
+   * The platform principal's operator-facing name.
+   */
+  readonly username: string;
+}
+
+/**
+ * Body of `POST /platform/browser/password/reauth`: prove the signed-in
+ * platform `user`'s password again before a destructive operation.
+ */
+export interface PlatformPasswordReauthRequest {
+  /**
+   * The signed-in platform user's password.
+   */
+  readonly password: string;
+}
+
+/**
+ * Every platform principal, including the ones no longer permitted to act.
+ */
+export interface PlatformPrincipalListResponse {
+  /**
+   * `after` for the next page; `null` when no further principal exists.
+   */
+  readonly next: PrincipalId | null;
+  /**
+   * Principals, newest first.
+   */
+  readonly principals: readonly PlatformPrincipalSummary[];
+}
+
+/**
+ * Query of `GET /platform/admins`: keyset paging, newest first. Without
+ * `limit` every principal is listed.
+ */
+export interface PlatformPrincipalQuery {
+  /**
+   * Last `principal_id` of the previous page.
+   */
+  readonly after?: PrincipalId | null;
+  /**
+   * `false` leaves deleted principals out; omitted or `true` lists them.
+   */
+  readonly include_deleted?: boolean | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep principals whose name or matching claim contains this text,
+   * ignoring case. At most 128 characters.
+   */
+  readonly q?: string | null;
+  /**
+   * Keep principals in this lifecycle state.
+   */
+  readonly status?: PlatformPrincipalStatusFilter | null;
+}
+
+/**
+ * The lifecycle states the administrator directory can be filtered by.
+ */
+export type PlatformPrincipalStatusFilter = "active" | "suspended";
+
+/**
+ * One platform principal as an operator sees it.
+ */
+export interface PlatformPrincipalSummary {
+  /**
+   * Whether this administrator can sign in with a platform-user password.
+   */
+  readonly has_password: boolean;
+  /**
+   * Claim a human administrator was registered against.
+   */
+  readonly match_claim?: string | null;
+  /**
+   * Operator-facing name.
+   */
+  readonly name: string;
+  /**
+   * Durable principal id.
+   */
+  readonly principal_id: PrincipalId;
+  /**
+   * Principal kind: `global_admin` for the deployment root, `user` for a
+   * human administrator.
+   */
+  readonly principal_kind: string;
+  /**
+   * Lifecycle status: `active`, `suspended`, or `deleted`.
+   */
+  readonly status: string;
+  /**
+   * Subject pinned at first login, once one has happened. `None` means this
+   * administrator has never signed in.
+   */
+  readonly subject?: string | null;
+}
+
+/**
+ * Response of `GET /platform/browser/methods`: the sign-in methods the
+ * signed-out platform entry may offer. Hiding a method enforces nothing;
+ * each sign-in path still decides.
+ */
+export interface PlatformSignInMethods {
+  /**
+   * Whether a platform OIDC connection exists, so OIDC sign-in can begin.
+   */
+  readonly oidc: boolean;
+  /**
+   * Whether platform-user password sign-in is available.
+   */
+  readonly password: boolean;
+}
+
+/**
  * Polars interface metadata.
  */
 export interface PolarsMeta {
@@ -9162,6 +9609,38 @@ export type ProviderId = string;
 export type ProviderName = string;
 
 /**
+ * The tenant that was provisioned.
+ */
+export interface ProvisionedTenant {
+  /**
+   * Human-readable tenant name.
+   */
+  readonly display_name: string;
+  /**
+   * Server-assigned tenant isolation key.
+   */
+  readonly id: DataTenantId;
+  /**
+   * The invitation a reserved tenant is waiting on: its first administrator
+   * activates it by accepting. Absent for every other tenant.
+   */
+  readonly owner_invitation?: OwnerInvitationView | null;
+  /**
+   * Whether this is the deployment's own system tenant, which can never be
+   * suspended.
+   */
+  readonly protected: boolean;
+  /**
+   * URL-safe tenant identifier.
+   */
+  readonly slug: TenantSlug;
+  /**
+   * Lifecycle state. `active` once the tenant is usable.
+   */
+  readonly status: string;
+}
+
+/**
  * PSI numeric binning strategy.
  */
 export type PsiBinningStrategy = PsiBinningStrategyEqualWidth | PsiBinningStrategyQuantile;
@@ -9605,6 +10084,42 @@ export interface RefSibling {
  * Scope reference: inputs.<slot>, steps.<id>.output, steps.<id>.status, steps.<id>.requirements.<id>.outcome|reason, requirement.id, requirement.statement, item, item_index, iteration.output, iteration.previous, or iteration.index, with .field, [n], and (in assert each) [*] selectors below inputs, step outputs, item, and iteration outputs; an Agent workspace source may also mount steps.<id>.publications or steps.<id>.publications.<name>.
  */
 export type Reference = string;
+
+/**
+ * Pre-register a human platform administrator.
+ */
+export interface RegisterPlatformAdminRequest {
+  /**
+   * Claim value matched on this administrator's first login through the
+   * platform OIDC connection only. After that the pinned subject resolves
+   * them and this is no longer consulted. Omit it to register a platform
+   * `user` that signs in with a platform-user password instead; no
+   * connection is then required.
+   */
+  readonly match_claim?: string | null;
+  /**
+   * Operator-facing name, unique across the deployment.
+   */
+  readonly name: string;
+  /**
+   * The platform-user password, held to the same policy as
+   * `PUT /platform/admins/{principal_id}/password`. The identity, password
+   * and grant are created together or not at all. When it and
+   * `match_claim` are both absent the user cannot sign in until a password
+   * is set.
+   */
+  readonly password?: string | null;
+}
+
+/**
+ * A registered human platform administrator, awaiting first login.
+ */
+export interface RegisterPlatformAdminResponse {
+  /**
+   * Durable principal id, stable across every later login.
+   */
+  readonly principal_id: PrincipalId;
+}
 
 /**
  * Registered `Agent` Card envelope.
@@ -10147,6 +10662,17 @@ export interface Repeat {
 }
 
 /**
+ * Body of `POST /platform/tenants/{tenant_id}/owner-invitation`: replace the
+ * pending first-administrator invitation's link.
+ */
+export interface ReplaceOwnerInvitationRequest {
+  /**
+   * Invite this address instead; the current one is kept when absent.
+   */
+  readonly owner_email?: string | null;
+}
+
+/**
  * `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret` body: the replacement client
  * secret for a `SecretBasic` or `SecretPost` issuer.
  *
@@ -10418,6 +10944,52 @@ export interface RequirementResult {
    * Owning step of a step requirement.
    */
   readonly step?: TaskId | null;
+}
+
+/**
+ * Body of `POST /platform/tenants/reservations`: reserve a workspace key and
+ * invite its first administrator.
+ */
+export interface ReserveTenantRequest {
+  /**
+   * Human-readable tenant name.
+   */
+  readonly display_name: string;
+  /**
+   * Email address of the first administrator.
+   */
+  readonly owner_email: string;
+  /**
+   * URL-safe tenant identifier, unique across the deployment.
+   */
+  readonly slug: TenantSlug;
+}
+
+/**
+ * A reserved tenant and the one disclosure of its first administrator's
+ * link.
+ *
+ * The reservation confers no credential and no membership on the operator:
+ * the tenant becomes active only when the invited person enrolls.
+ */
+export interface ReservedTenant {
+  /**
+   * The reserved tenant.
+   */
+  readonly id: DataTenantId;
+  /**
+   * Its pending invitation, with the outcome of emailing it.
+   */
+  readonly invitation: OwnerInvitationView;
+  /**
+   * The single-use enrollment link, shown once so it can be handed over
+   * when no relay emailed it.
+   */
+  readonly invitation_link: string;
+  /**
+   * Its URL-safe identifier.
+   */
+  readonly slug: TenantSlug;
 }
 
 /**
@@ -12152,6 +12724,47 @@ export interface SetMaintainerRequest {
 }
 
 /**
+ * Body of `PUT /platform/admins/{principal_id}/password`: set or replace a
+ * platform `user`'s platform-user password.
+ *
+ * The password follows the tenant local-password policy: 15–128 characters
+ * after NFC normalization, no control characters and not blocklisted.
+ * Replacing it ends every platform browser session it created.
+ */
+export interface SetPlatformPasswordRequest {
+  /**
+   * The new password; never stored or returned.
+   */
+  readonly password: string;
+}
+
+/**
+ * Change whether a platform principal may act.
+ */
+export interface SetPlatformPrincipalStatusRequest {
+  /**
+   * `active` to restore, `suspended` to stop this principal acting.
+   */
+  readonly status: string;
+}
+
+/**
+ * Request to move a tenant between `active` and `suspended`.
+ *
+ * Suspension is reversible and destroys nothing: the tenant's rows, grants,
+ * and credentials survive, so resuming restores exactly what was there. The
+ * states a tenant reaches on its own — `provisioning`, `failed` — are not
+ * settable here, because an operator declaring them would contradict what
+ * provisioning observed.
+ */
+export interface SetTenantStatusRequest {
+  /**
+   * Either `active` or `suspended`.
+   */
+  readonly status: string;
+}
+
+/**
  * A finding's impact. It describes the finding, not the verdict.
  */
 export type Severity = "critical" | "high" | "medium" | "low";
@@ -12628,6 +13241,21 @@ export interface SignupBeginRequestSocial {
 }
 
 /**
+ * A Cloudflare Turnstile challenge for browser workspace creation.
+ */
+export interface SignupChallenge {
+  /**
+   * The Siteverify secret; write-only, sealed before storage and never
+   * returned. Omit it to keep the stored secret.
+   */
+  readonly secret?: string | null;
+  /**
+   * The widget's public site key.
+   */
+  readonly site_key: string;
+}
+
+/**
  * Body of `POST /auth/signup/complete`: create the workspace the proven
  * identity will administer.
  */
@@ -12712,12 +13340,83 @@ export interface SklearnMeta {
 export type SlotName = string;
 
 /**
+ * How Wyrd secures its connection to the SMTP relay.
+ */
+export type SmtpTls = "none" | "starttls" | "tls";
+
+/**
  * A shared social sign-in provider an operator can enable.
  *
  * Deliberately closed: Google and GitHub.com are the only shared providers,
  * not instances of a generic provider framework.
  */
 export type SocialProvider = "google" | "github";
+
+/**
+ * Lifecycle state of a shared provider's current revision.
+ */
+export type SocialProviderState = "untested" | "tested" | "enabled";
+
+/**
+ * Body of `POST /platform/social/providers/{provider}/test`.
+ */
+export interface SocialProviderTestRequest {
+  /**
+   * The revision the operator is testing; a newer revision refuses.
+   */
+  readonly expected_revision: number;
+}
+
+/**
+ * Response of a begun provider test: where the operator's browser signs in.
+ */
+export interface SocialProviderTestResponse {
+  /**
+   * The provider authorization URL for this one test sign-in.
+   */
+  readonly authorization_url: AbsoluteUrl;
+}
+
+/**
+ * A shared provider as operator management reads it, never with its secret.
+ */
+export interface SocialProviderView {
+  /**
+   * The exact callback URL to register in the provider console.
+   */
+  readonly callback_url: AbsoluteUrl;
+  /**
+   * The configured OAuth client id, or `None` when unconfigured.
+   */
+  readonly client_id?: string | null;
+  /**
+   * Which provider.
+   */
+  readonly provider: SocialProvider;
+  /**
+   * What to do in the provider console before configuring Wyrd.
+   */
+  readonly registration_instructions: string;
+  /**
+   * The current configuration revision, or `None` when unconfigured.
+   */
+  readonly revision?: number | null;
+  /**
+   * Lifecycle of the current revision, or `None` when unconfigured.
+   */
+  readonly state?: SocialProviderState | null;
+}
+
+/**
+ * Response of `GET /platform/social/providers`: every shared provider, in
+ * display order, configured or not.
+ */
+export interface SocialProvidersResponse {
+  /**
+   * Google, then GitHub.com.
+   */
+  readonly providers: readonly SocialProviderView[];
+}
 
 /**
  * Sort direction of one declared physical sort key.
@@ -13422,9 +14121,56 @@ export interface TenantDefaultRetention {
 }
 
 /**
+ * Query of `GET /platform/tenants`: keyset paging, newest first. Without
+ * `limit` every live tenant is listed.
+ */
+export interface TenantListQuery {
+  /**
+   * Last tenant `id` of the previous page.
+   */
+  readonly after?: DataTenantId | null;
+  /**
+   * Page size between 1 and 200; every row when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep tenants whose slug or display name contains this text, ignoring
+   * case. At most 128 characters.
+   */
+  readonly q?: string | null;
+  /**
+   * Keep tenants in this lifecycle state.
+   */
+  readonly status?: TenantStatusFilter | null;
+}
+
+/**
+ * The live tenant directory.
+ *
+ * Every lifecycle state is listed, soft-deleted rows excluded: an operator's
+ * first question about a tenant is usually why it is not active, so filtering
+ * to `active` would hide exactly the rows worth looking at.
+ */
+export interface TenantListResponse {
+  /**
+   * `after` for the next page; `null` when no further tenant exists.
+   */
+  readonly next: DataTenantId | null;
+  /**
+   * Tenants newest first.
+   */
+  readonly tenants: readonly ProvisionedTenant[];
+}
+
+/**
  * Human-visible tenant slug resolved to a DataTenantId at the auth boundary.
  */
 export type TenantSlug = string;
+
+/**
+ * The lifecycle states a tenant directory page can be filtered by.
+ */
+export type TenantStatusFilter = "active" | "suspended" | "provisioning" | "failed";
 
 /**
  * Config for the Tensorflow model interface.

@@ -39,9 +39,9 @@ use crate::platform::recovery::TenantRecovery;
 use crate::state::PlatformState;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-use wyrd_server_http::DirectoryLimit;
 use wyrd_server_http::PublicOrigin;
 use wyrd_server_http::no_store;
+use wyrd_server_http::{DirectoryLimit, directory_search};
 use wyrd_server_http::{WyrdErrorResponse, internal_failure, path_rejection, query_rejection};
 
 /// Build the authenticated platform control-plane routes.
@@ -172,9 +172,13 @@ pub(crate) fn platform_session_response(session: &str) -> TokenResponse {
 
 /// Restore administrative access to a tenant that has lost it.
 ///
+/// Headless only: the deployment root's platform credential performs it, and
+/// no browser session or ordinary human administrator can.
+///
 /// # Errors
-/// Returns a stable Wyrd error when the caller is unauthorized, the tenant has
-/// no administrative principal, or a write fails.
+/// Returns a stable Wyrd error when the caller is a browser session or is
+/// unauthorized, the tenant has no administrative principal, or a write
+/// fails.
 #[utoipa::path(
     post,
     path = "/platform/tenants/admin/credentials",
@@ -197,6 +201,7 @@ async fn recover_tenant_admin(
     wyrd_server_http::HttpPlatformCaller(caller): wyrd_server_http::HttpPlatformCaller,
     Json(request): Json<RecoverTenantAdminRequest>,
 ) -> Result<Json<ProvisionedTenantAdmin>, WyrdErrorResponse> {
+    caller.require_headless()?;
     let Some(operator) = state.postgres.operator_pool() else {
         return Err(not_configured());
     };
@@ -215,7 +220,7 @@ async fn recover_tenant_admin(
 }
 
 /// The platform plane has no operator connection or signing key configured.
-fn not_configured() -> WyrdErrorResponse {
+pub(crate) fn not_configured() -> WyrdErrorResponse {
     WyrdErrorResponse::from(WyrdError::Internal {
         message: "platform control plane is not configured".to_owned(),
         details: serde_json::json!({ "plane": "platform" }),
@@ -230,10 +235,13 @@ fn not_configured() -> WyrdErrorResponse {
 /// origin under `/t/{slug}/login`; only a request naming one needs a usable
 /// `Host`.
 ///
+/// Headless only, because the reply discloses a tenant credential. A browser
+/// session reserves the workspace for an invited administrator instead.
+///
 /// # Errors
-/// Returns a stable Wyrd error when the human administrator is invalid, the
-/// caller is unauthorized, the slug is taken, the platform plane is
-/// unconfigured, or provisioning fails.
+/// Returns a stable Wyrd error when the caller is a browser session, the human
+/// administrator is invalid, the caller is unauthorized, the slug is taken,
+/// the platform plane is unconfigured, or provisioning fails.
 #[utoipa::path(
     post,
     path = "/platform/tenants",
@@ -256,6 +264,7 @@ async fn create_tenant(
     PublicOrigin(origin): PublicOrigin,
     Json(request): Json<CreateTenantRequest>,
 ) -> Result<Json<CreateTenantResponse>, WyrdErrorResponse> {
+    caller.require_headless()?;
     let provisioning = directory(&state)?;
     let human_admin = match &request.human_admin {
         Some(human) => {
@@ -271,14 +280,14 @@ async fn create_tenant(
     // acquired here, at the boundary that owns pool composition, and the
     // acquisition result is handed on so provisioning can retire the row it
     // already committed if the tenant boundary is unreachable.
-    let tenant_id = provisioning
-        .claim(&caller, &request)
+    let claim = provisioning
+        .claim(&caller, &request.slug, &request.display_name)
         .await
         .map_err(provision_error)?;
-    let conn = state.postgres.tenant_conn(tenant_id).await;
+    let conn = state.postgres.tenant_conn(claim.tenant_id).await;
 
     provisioning
-        .provision(&caller, tenant_id, request, human_admin, conn)
+        .provision(&caller, claim, request, human_admin, conn)
         .await
         .map(Json)
         .map_err(provision_error)
@@ -303,6 +312,10 @@ pub(crate) fn provision_error(error: ProvisionError) -> WyrdErrorResponse {
             message: "no active tenant to act on".to_owned(),
             details: serde_json::json!({ "resource": "tenant" }),
         }),
+        ProvisionError::NotReserved => WyrdErrorResponse::from(WyrdError::Conflict {
+            message: "the workspace is not waiting for its first administrator".to_owned(),
+            details: serde_json::json!({ "resource": "owner_invitation" }),
+        }),
         ProvisionError::WorkspaceLimit => {
             WyrdErrorResponse::from(WyrdError::SignupWorkspaceLimit {
                 message: "this identity already owns the most workspaces signup allows; \
@@ -318,12 +331,14 @@ pub(crate) fn provision_error(error: ProvisionError) -> WyrdErrorResponse {
 }
 
 /// List the tenant directory, newest first: every live tenant, or one page
-/// when `limit` is given.
+/// when `limit` is given, matching `q` and `status`. A reserved workspace's
+/// row carries its pending first-administrator invitation, so showing it needs
+/// no further read.
 ///
 /// # Errors
-/// Returns a stable Wyrd error when the query is malformed or its limit is
-/// outside 1–200, the caller is unauthorized, the platform plane is
-/// unconfigured, or the read fails.
+/// Returns a stable Wyrd error when the query is malformed, its limit is
+/// outside 1–200 or its search text is too long, the caller is unauthorized,
+/// the platform plane is unconfigured, or the read fails.
 #[utoipa::path(
     get,
     path = "/platform/tenants",
@@ -351,8 +366,9 @@ async fn list_tenants(
 ) -> Result<Json<TenantListResponse>, WyrdErrorResponse> {
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     let limit = DirectoryLimit::new(query.limit)?;
+    let search = directory_search(query.q.as_deref())?;
     directory(&state)?
-        .list(&caller, query.after, limit)
+        .list(&caller, query.after, limit, search, query.status)
         .await
         .map(Json)
         .map_err(provision_error)
@@ -471,7 +487,7 @@ mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_runtime::Permission;
     use wyrd_spec::DataTenantId;
-    use wyrd_spec::auth::{TenantListQuery, TenantListResponse};
+    use wyrd_spec::auth::{TenantListQuery, TenantListResponse, TenantStatusFilter};
     use wyrd_spec::error::WyrdError;
 
     use super::{directory, list_tenants};
@@ -501,24 +517,32 @@ mod pg_tests {
         .expect("tenants seed");
     }
 
-    /// One directory request and the statements naming `platform.tenants`.
+    /// One directory request and how many statements it issued.
     async fn page(
         state: &PlatformState,
         permissions: &[Permission],
-        limit: Option<u32>,
-        after: Option<DataTenantId>,
+        query: TenantListQuery,
     ) -> (Result<TenantListResponse, WyrdError>, usize) {
         let (result, log) = StatementLog::capture(list_tenants(
             State(state.clone()),
             wyrd_server_http::HttpPlatformCaller(platform_caller(permissions.iter().cloned())),
-            Ok(Query(TenantListQuery { limit, after })),
+            Ok(Query(query)),
         ))
         .await;
-        let reads = log.naming(&["platform.tenants"]).len();
+        let reads = log.product().len();
         (
             result.map(|Json(page)| page).map_err(|error| error.0),
             reads,
         )
+    }
+
+    /// The unfiltered page of `limit` tenants after `after`.
+    fn plain(limit: Option<u32>, after: Option<DataTenantId>) -> TenantListQuery {
+        TenantListQuery {
+            limit,
+            after,
+            ..TenantListQuery::default()
+        }
     }
 
     /// A directory page is one tenant read whether it shows one tenant or
@@ -536,24 +560,24 @@ mod pg_tests {
 
         let (before, log) = StatementLog::capture(owner.count_active(&caller)).await;
         let before = before.expect("small count");
-        assert_eq!(log.naming(&["platform.tenants"]).len(), 1, "{:?}", log.0);
+        assert_eq!(log.product().len(), 1, "{:?}", log.0);
 
-        let (one, reads) = page(&state, &read, Some(1), None).await;
+        let (one, reads) = page(&state, &read, plain(Some(1), None)).await;
         let one = one.expect("one-tenant page");
         assert_eq!((one.tenants.len(), reads), (1, 1));
 
         seed(&fixture, 60).await;
         let (after, log) = StatementLog::capture(owner.count_active(&caller)).await;
         assert_eq!(after.expect("large count"), before + 60);
-        assert_eq!(log.naming(&["platform.tenants"]).len(), 1, "{:?}", log.0);
+        assert_eq!(log.product().len(), 1, "{:?}", log.0);
 
-        let (all, reads) = page(&state, &read, None, None).await;
+        let (all, reads) = page(&state, &read, plain(None, None)).await;
         let all = all.expect("complete directory");
         assert_eq!((all.next, reads), (None, 1));
-        let (first, reads) = page(&state, &read, Some(50), None).await;
+        let (first, reads) = page(&state, &read, plain(Some(50), None)).await;
         let first = first.expect("first page");
         assert_eq!((first.tenants.len(), reads), (50, 1));
-        let (rest, reads) = page(&state, &read, Some(200), first.next).await;
+        let (rest, reads) = page(&state, &read, plain(Some(200), first.next)).await;
         let rest = rest.expect("last page");
         assert_eq!((rest.next, reads), (None, 1));
         let paged: Vec<DataTenantId> = first
@@ -565,15 +589,74 @@ mod pg_tests {
         let listed: Vec<DataTenantId> = all.tenants.iter().map(|tenant| tenant.id).collect();
         assert_eq!(paged, listed);
 
+        // A reservation deep in the directory is found by either name, in any
+        // case, or by status, with its pending invitation in the same read.
+        let deepest = DataTenantId::SYSTEM_OWNER;
+        let reserved = paged
+            .iter()
+            .rev()
+            .find(|id| **id != deepest)
+            .expect("a seeded tenant");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query(
+            "WITH reserved AS (
+                 UPDATE platform.tenants
+                    SET display_name = 'Zoë Labs', status = 'provisioning',
+                        owner_attempt_id = $1
+                  WHERE data_tenant_id = $1
+                 RETURNING data_tenant_id)
+             INSERT INTO wyrd.auth_user_invitations
+                 (id, data_tenant_id, owner_attempt_id, code_hash, issuer_principal_id,
+                  recipient, assignments, created_at, expires_at)
+             SELECT $1, data_tenant_id, $1, decode(repeat('ab', 32), 'hex'), $1,
+                    'zoe@example.test', '[{}]', now(), now() + interval '24 hours'
+               FROM reserved",
+        )
+        .bind(reserved.as_uuid())
+        .execute(&superuser)
+        .await
+        .expect("tenant reserved");
+        for (q, status) in [
+            (Some("  zoë l "), None),
+            (None, Some(TenantStatusFilter::Provisioning)),
+        ] {
+            let query = TenantListQuery {
+                q: q.map(str::to_owned),
+                status,
+                ..plain(Some(1), None)
+            };
+            let (found, reads) = page(&state, &read, query).await;
+            let found = found.expect("filtered page");
+            assert_eq!((found.next, reads), (None, 1));
+            assert_eq!(found.tenants[0].id, *reserved);
+            assert_eq!(
+                found.tenants[0]
+                    .owner_invitation
+                    .as_ref()
+                    .map(|invitation| invitation.recipient.as_str()),
+                Some("zoe@example.test")
+            );
+        }
+        let long = TenantListQuery {
+            q: Some("a".repeat(129)),
+            ..plain(Some(1), None)
+        };
+        let (refused, reads) = page(&state, &read, long).await;
+        assert!(
+            matches!(refused, Err(WyrdError::Validation { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(reads, 0);
+
         for limit in [0, 201] {
-            let (refused, reads) = page(&state, &read, Some(limit), None).await;
+            let (refused, reads) = page(&state, &read, plain(Some(limit), None)).await;
             assert!(
                 matches!(refused, Err(WyrdError::Validation { .. })),
                 "{refused:?}"
             );
             assert_eq!(reads, 0);
         }
-        let (denied, reads) = page(&state, &[], Some(20), None).await;
+        let (denied, reads) = page(&state, &[], plain(Some(20), None)).await;
         assert!(
             matches!(denied, Err(WyrdError::PermissionDeniedRbac { .. })),
             "{denied:?}"

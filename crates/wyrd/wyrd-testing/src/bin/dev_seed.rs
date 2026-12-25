@@ -82,7 +82,7 @@ use wyrd_spec::verification::execution::{
 use wyrd_spec::verification::{TaskId, VerificationVerdict};
 use wyrd_sql::WyrdPostgres;
 use wyrd_sql::dsn::ResolvedDsns;
-use wyrd_sql::queries::platform::tenants::list_tenants;
+use wyrd_sql::queries::auth::owner_invitations::list_tenants;
 use wyrd_sql::queries::rum::{RumApplicationRow, rum_application};
 use wyrd_storage::BackendConfig;
 
@@ -847,9 +847,10 @@ async fn load_tenant_context(
     let operator = wyrd_pg
         .operator_pool()
         .ok_or("platform operator pool is required to resolve tenant slug and Iceberg catalog")?;
-    let tenants = list_tenants(&operator, None, None).await?;
+    let tenants = list_tenants(&operator, None, None, None, None).await?;
     let tenant_row = tenants
         .into_iter()
+        .map(|row| row.tenant)
         .find(|row| row.slug == slug && row.status == "active")
         .ok_or_else(|| format!("active tenant '{slug}' not found in platform.tenants"))?;
     let tenant = DataTenantId::new(tenant_row.data_tenant_id)?;

@@ -19,12 +19,14 @@ import type {
   BrowserLoginResponse,
   BrowserLogoutRequest,
   BrowserSessionQuery,
-  BrowserSessionView,
   BrowserSessionsResponse,
+  BrowserSessionView,
   CancelExecutionResponse,
   CardInventoryResponse,
   CodeReviewReport,
   Confidence,
+  ConfigureMailRelayRequest,
+  ConfigureSocialProviderRequest,
   ConnectionActivate,
   ConnectionInput,
   ConnectionTestRequest,
@@ -46,6 +48,7 @@ import type {
   DiscoveryRequest,
   DiscoveryVerifyRequest,
   DownloadInitResponse,
+  EnableSocialProviderRequest,
   ExecuteAnalyticsRequest,
   ExecuteDashboardDefinitionRequest,
   ExecuteDashboardRequest,
@@ -70,11 +73,17 @@ import type {
   InvocationPage,
   IssuedCredential,
   JsonValue,
-  LoginMethodsQuery,
   ListAnalyticsAssetsQuery,
+  LoginInitResponse,
+  LoginMethodsQuery,
   LoginMethodsResponse,
   LoginPolicyChange,
   LoginPolicyView,
+  LoginSettings,
+  LoginSettingsInput,
+  MailSettings,
+  MailTestRequest,
+  MailTestResponse,
   ObserveAttributeKeysRequest,
   ObserveAttributeKeysResponse,
   ObserveFacetValuesRequest,
@@ -112,6 +121,14 @@ import type {
   PasswordResetCodeRequest,
   PasswordResetRequest,
   PasswordSignupRequest,
+  PlatformBrowserSessionView,
+  PlatformCallbackRequest,
+  PlatformOverview,
+  PlatformPasswordLoginRequest,
+  PlatformPasswordReauthRequest,
+  PlatformPrincipalListResponse,
+  PlatformPrincipalQuery,
+  PlatformSignInMethods,
   ProofStatusResponse,
   ProviderCredentialInventory,
   ProviderCredentialView,
@@ -120,12 +137,20 @@ import type {
   PublicationPage,
   PublicationSelector,
   PutTableExpirationRequest,
+  RegisterPlatformAdminRequest,
+  RegisterPlatformAdminResponse,
   Remediation,
+  ReplaceOwnerInvitationRequest,
   ReplaceTrustedIssuerSecretRequest,
+  ReservedTenant,
+  ReserveTenantRequest,
   ResolvedShortLink,
   RumExplorer,
   RumExplorerQuery,
   SelectAnalyticsHomeRequest,
+  SetPlatformPasswordRequest,
+  SetPlatformPrincipalStatusRequest,
+  SetTenantStatusRequest,
   Severity,
   SignupBeginRequestEmail,
   SignupBeginRequestSocial,
@@ -133,12 +158,19 @@ import type {
   SignupCompleteResponse,
   SignupProofResponse,
   SignupVerifyRequest,
+  SocialProvider,
+  SocialProvidersResponse,
+  SocialProviderTestRequest,
+  SocialProviderTestResponse,
+  SocialProviderView,
   SourceAnchor,
   SuggestedEdit,
   TableExpirationList,
   TableExpirationListQuery,
   TableExpirationView,
   TenantDefaultRetention,
+  TenantListQuery,
+  TenantListResponse,
   TraceSpanDetailResponse,
   TraceSpansPageRequest,
   TraceSpansPageResponse,
@@ -1624,6 +1656,215 @@ export async function getShortLink(
   );
   if (typeof raw.link_id !== 'string' || typeof raw.route_kind !== 'string') malformed(200);
   return raw as unknown as ResolvedShortLink;
+}
+
+/* ── Platform console ───────────────────────────────────────────────────── */
+
+const PLATFORM_SESSION = '/platform/browser';
+
+function decodePlatformSession(value: unknown): PlatformBrowserSessionView {
+  const raw = expectObject(value, 200);
+  if (typeof raw.principal_id !== 'string' || typeof raw.name !== 'string' || typeof raw.recent !== 'boolean') malformed(200);
+  return raw as unknown as PlatformBrowserSessionView;
+}
+
+function decodeLoginInit(value: unknown): LoginInitResponse {
+  const raw = expectObject(value, 200);
+  if (typeof raw.authorization_url !== 'string' || typeof raw.state !== 'string') malformed(200);
+  return raw as unknown as LoginInitResponse;
+}
+
+function decodeLoginSettings(value: unknown): LoginSettings {
+  const raw = expectObject(value, 200);
+  if (typeof raw.password_enabled !== 'boolean' || typeof raw.signup_enabled !== 'boolean' || typeof raw.signup_workspace_cap !== 'number') {
+    malformed(200);
+  }
+  return raw as unknown as LoginSettings;
+}
+
+function decodeSocialProvider(value: unknown): SocialProviderView {
+  const raw = expectObject(value, 200);
+  if (typeof raw.provider !== 'string' || typeof raw.callback_url !== 'string') malformed(200);
+  return raw as unknown as SocialProviderView;
+}
+
+function decodeMailSettings(value: unknown): MailSettings {
+  const raw = expectObject(value, 200);
+  if (raw.relay !== null && !isRecord(raw.relay)) malformed(200);
+  return raw as unknown as MailSettings;
+}
+
+function decodeReservedTenant(value: unknown, status: number): ReservedTenant {
+  const raw = expectObject(value, status);
+  if (typeof raw.id !== 'string' || typeof raw.invitation_link !== 'string' || !isRecord(raw.invitation)) malformed(status);
+  return raw as unknown as ReservedTenant;
+}
+
+/** The set members of `query` as a query string, or nothing. */
+function directoryQuery(query: TenantListQuery | PlatformPrincipalQuery): string {
+  const params = new URLSearchParams();
+  for (const [name, value] of Object.entries(query)) {
+    if (value !== undefined && value !== null && value !== '') params.set(name, String(value));
+  }
+  return params.size ? `?${params}` : '';
+}
+
+/** `GET /platform/browser/methods` (200). */
+export async function getPlatformMethods(signal?: AbortSignal): Promise<PlatformSignInMethods> {
+  const raw = expectObject(await sendSameOrigin('GET', `${PLATFORM_SESSION}/methods`, 200, { signal }), 200);
+  if (typeof raw.password !== 'boolean' || typeof raw.oidc !== 'boolean') malformed(200);
+  return raw as unknown as PlatformSignInMethods;
+}
+
+/** `GET /platform/browser/session` (200). */
+export async function getPlatformSession(signal?: AbortSignal): Promise<PlatformBrowserSessionView> {
+  return decodePlatformSession(await sendSameOrigin('GET', `${PLATFORM_SESSION}/session`, 200, { signal }));
+}
+
+/** `POST /platform/browser/password/login` (200). */
+export async function postPlatformPasswordLogin(body: PlatformPasswordLoginRequest): Promise<PlatformBrowserSessionView> {
+  return decodePlatformSession(await sendSameOrigin('POST', `${PLATFORM_SESSION}/password/login`, 200, { body }));
+}
+
+/** `POST /platform/browser/password/reauth` (200). */
+export async function postPlatformPasswordReauth(body: PlatformPasswordReauthRequest): Promise<PlatformBrowserSessionView> {
+  return decodePlatformSession(await sendSameOrigin('POST', `${PLATFORM_SESSION}/password/reauth`, 200, { body }));
+}
+
+/** `POST /platform/browser/oidc/login` (200). */
+export async function postPlatformOidcLogin(): Promise<LoginInitResponse> {
+  return decodeLoginInit(await sendSameOrigin('POST', `${PLATFORM_SESSION}/oidc/login`, 200));
+}
+
+/** `POST /platform/browser/oidc/reauth` (200). */
+export async function postPlatformOidcReauth(): Promise<LoginInitResponse> {
+  return decodeLoginInit(await sendSameOrigin('POST', `${PLATFORM_SESSION}/oidc/reauth`, 200));
+}
+
+/** `DELETE /platform/browser/oidc/reauth` (204). */
+export async function deletePlatformOidcReauth(): Promise<void> {
+  await sendSameOrigin('DELETE', `${PLATFORM_SESSION}/oidc/reauth`, 204, { expectEmpty: true });
+}
+
+/** `POST /platform/browser/oidc/callback` (200). */
+export async function postPlatformOidcCallback(body: PlatformCallbackRequest): Promise<PlatformBrowserSessionView> {
+  return decodePlatformSession(await sendSameOrigin('POST', `${PLATFORM_SESSION}/oidc/callback`, 200, { body }));
+}
+
+/** `POST /platform/browser/logout` (204). */
+export async function postPlatformLogout(): Promise<void> {
+  await sendSameOrigin('POST', `${PLATFORM_SESSION}/logout`, 204, { expectEmpty: true });
+}
+
+/** `GET /platform/overview` (200). */
+export async function getPlatformOverview(signal?: AbortSignal): Promise<PlatformOverview> {
+  const raw = expectObject(await sendSameOrigin('GET', '/platform/overview', 200, { signal }), 200);
+  if (typeof raw.active_workspaces !== 'number' || typeof raw.mail_relay_configured !== 'boolean') malformed(200);
+  decodeLoginSettings(raw.login_settings);
+  return raw as unknown as PlatformOverview;
+}
+
+/** `PUT /platform/login-settings` (200). */
+export async function putLoginSettings(body: LoginSettingsInput): Promise<LoginSettings> {
+  return decodeLoginSettings(await sendSameOrigin('PUT', '/platform/login-settings', 200, { body }));
+}
+
+/** `GET /platform/tenants` (200). */
+export async function getPlatformTenants(query: TenantListQuery, signal?: AbortSignal): Promise<TenantListResponse> {
+  const raw = expectObject(await sendSameOrigin('GET', `/platform/tenants${directoryQuery(query)}`, 200, { signal }), 200);
+  if (!Array.isArray(raw.tenants) || !raw.tenants.every((row) => isRecord(row) && typeof row.id === 'string')) malformed(200);
+  return raw as unknown as TenantListResponse;
+}
+
+/** `PUT /platform/tenants/{id}/status` (200). */
+export async function putTenantStatus(tenantId: string, body: SetTenantStatusRequest): Promise<void> {
+  await sendSameOrigin('PUT', `/platform/tenants/${encodeURIComponent(tenantId)}/status`, 200, { body, expectEmpty: true });
+}
+
+/** `POST /platform/tenants/reservations` (201). */
+export async function postTenantReservation(body: ReserveTenantRequest): Promise<ReservedTenant> {
+  return decodeReservedTenant(await sendSameOrigin('POST', '/platform/tenants/reservations', 201, { body }), 201);
+}
+
+/** `POST /platform/tenants/{id}/owner-invitation` (200). */
+export async function postOwnerInvitation(tenantId: string, body: ReplaceOwnerInvitationRequest): Promise<ReservedTenant> {
+  return decodeReservedTenant(
+    await sendSameOrigin('POST', `/platform/tenants/${encodeURIComponent(tenantId)}/owner-invitation`, 200, { body }),
+    200,
+  );
+}
+
+/** `DELETE /platform/tenants/{id}/owner-invitation` (204). */
+export async function deleteOwnerInvitation(tenantId: string): Promise<void> {
+  await sendSameOrigin('DELETE', `/platform/tenants/${encodeURIComponent(tenantId)}/owner-invitation`, 204, { expectEmpty: true });
+}
+
+/** `GET /platform/admins` (200). */
+export async function getPlatformAdmins(query: PlatformPrincipalQuery, signal?: AbortSignal): Promise<PlatformPrincipalListResponse> {
+  const raw = expectObject(await sendSameOrigin('GET', `/platform/admins${directoryQuery(query)}`, 200, { signal }), 200);
+  if (!Array.isArray(raw.principals) || !raw.principals.every((row) => isRecord(row) && typeof row.principal_id === 'string')) {
+    malformed(200);
+  }
+  return raw as unknown as PlatformPrincipalListResponse;
+}
+
+/** `POST /platform/admins` (200). */
+export async function postPlatformAdmin(body: RegisterPlatformAdminRequest): Promise<RegisterPlatformAdminResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', '/platform/admins', 200, { body }), 200);
+  if (typeof raw.principal_id !== 'string') malformed(200);
+  return raw as unknown as RegisterPlatformAdminResponse;
+}
+
+/** `PUT /platform/admins/{id}/status` (204). */
+export async function putPlatformAdminStatus(principalId: string, body: SetPlatformPrincipalStatusRequest): Promise<void> {
+  await sendSameOrigin('PUT', `/platform/admins/${encodeURIComponent(principalId)}/status`, 204, { body, expectEmpty: true });
+}
+
+/** `PUT /platform/admins/{id}/password` (204). */
+export async function putPlatformAdminPassword(principalId: string, body: SetPlatformPasswordRequest): Promise<void> {
+  await sendSameOrigin('PUT', `/platform/admins/${encodeURIComponent(principalId)}/password`, 204, { body, expectEmpty: true });
+}
+
+/** `GET /platform/social/providers` (200). */
+export async function getSocialProviders(signal?: AbortSignal): Promise<SocialProvidersResponse> {
+  const raw = expectObject(await sendSameOrigin('GET', '/platform/social/providers', 200, { signal }), 200);
+  if (!Array.isArray(raw.providers)) malformed(200);
+  raw.providers.forEach(decodeSocialProvider);
+  return raw as unknown as SocialProvidersResponse;
+}
+
+/** `PUT /platform/social/providers/{provider}` (200). */
+export async function putSocialProvider(provider: SocialProvider, body: ConfigureSocialProviderRequest): Promise<SocialProviderView> {
+  return decodeSocialProvider(await sendSameOrigin('PUT', `/platform/social/providers/${provider}`, 200, { body }));
+}
+
+/** `POST /platform/social/providers/{provider}/test` (200). */
+export async function postSocialProviderTest(provider: SocialProvider, body: SocialProviderTestRequest): Promise<SocialProviderTestResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', `/platform/social/providers/${provider}/test`, 200, { body }), 200);
+  if (typeof raw.authorization_url !== 'string') malformed(200);
+  return raw as unknown as SocialProviderTestResponse;
+}
+
+/** `PUT /platform/social/providers/{provider}/enabled` (200). */
+export async function putSocialProviderEnabled(provider: SocialProvider, body: EnableSocialProviderRequest): Promise<SocialProviderView> {
+  return decodeSocialProvider(await sendSameOrigin('PUT', `/platform/social/providers/${provider}/enabled`, 200, { body }));
+}
+
+/** `GET /platform/mail` (200). */
+export async function getMailSettings(signal?: AbortSignal): Promise<MailSettings> {
+  return decodeMailSettings(await sendSameOrigin('GET', '/platform/mail', 200, { signal }));
+}
+
+/** `PUT /platform/mail` (200). */
+export async function putMailSettings(body: ConfigureMailRelayRequest): Promise<MailSettings> {
+  return decodeMailSettings(await sendSameOrigin('PUT', '/platform/mail', 200, { body }));
+}
+
+/** `POST /platform/mail/test` (200). */
+export async function postMailTest(body: MailTestRequest): Promise<MailTestResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', '/platform/mail/test', 200, { body }), 200);
+  if (typeof raw.accepted !== 'boolean') malformed(200);
+  return raw as unknown as MailTestResponse;
 }
 
 /* ── Workspace security settings ───────────────────────────────────────── */

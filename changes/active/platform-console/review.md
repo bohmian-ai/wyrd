@@ -43,3 +43,17 @@ after closing all five Round-1 findings (`F-01`–`F-05`). Verified with
 usage), `test:identity:journey`, `platform_admin_e2e` (37 cases), and
 `pg_openapi_contract` (30 cases). Evidence is recorded in
 [TASK-020-security.md](tasks/TASK-020-security.md).
+
+## TASK-021 · Platform
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `5fd5e6060dc6d73b63e6c5854838381b10e3ae2a` (code
+`f412fa7e6a12c7cb82e4d2783a1baf479c09f6da`, base `576cc7bd400311849399010beb42a27482bddd1a`)
+after closing all six Round-1 findings (`F-01`–`F-06`). Verified with
+`fmt:check`, `codegen:check`, `ui:check` (105 tests), `check:deps`,
+`check:tenant-isolation`, `docs:check`, clippy `-D warnings`, 2,006 SQL/unit
+tests (including `StatementCapture` and 20k-row `EXPLAIN`), `platform_admin_e2e`
+(122 cases), `server_transport` (74 cases), and `test:identity:ui` (5 journeys,
+10/10 platform cases). Merged cleanly with `017a22a37a` (`TASK-020`) and
+reverified `codegen:check`, `ui:check`, `docs:check`, and `fmt:check`. Evidence
+is recorded in [TASK-021-platform.md](tasks/TASK-021-platform.md).

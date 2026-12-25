@@ -2,8 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use chrono::{DateTime, Utc};
+
 use crate::DataTenantId;
-use crate::auth::{LoginSettings, PrincipalId, SecretBearer};
+use crate::auth::{InvitationDelivery, LoginSettings, PrincipalId, SecretBearer};
 use crate::ids::TenantSlug;
 
 /// Request to provision a new tenant.
@@ -62,6 +64,104 @@ pub struct ProvisionedTenant {
     pub display_name: String,
     /// Lifecycle state. `active` once the tenant is usable.
     pub status: String,
+    /// Whether this is the deployment's own system tenant, which can never be
+    /// suspended.
+    #[serde(default)]
+    pub protected: bool,
+    /// The invitation a reserved tenant is waiting on: its first administrator
+    /// activates it by accepting. Absent for every other tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_invitation: Option<OwnerInvitationView>,
+}
+
+/// The pending first-administrator invitation of a reserved tenant, without
+/// its link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct OwnerInvitationView {
+    /// The email address it is for. It names whom the operator invited and
+    /// proves nothing about who accepts.
+    pub recipient: String,
+    /// What became of emailing its current link.
+    pub delivery: InvitationDelivery,
+    /// When its current link was issued.
+    pub created_at: DateTime<Utc>,
+    /// When its current link stops working. An expired invitation can still be
+    /// replaced.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Body of `POST /platform/tenants/reservations`: reserve a workspace key and
+/// invite its first administrator.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReserveTenantRequest {
+    /// URL-safe tenant identifier, unique across the deployment.
+    pub slug: TenantSlug,
+    /// Human-readable tenant name.
+    pub display_name: String,
+    /// Email address of the first administrator.
+    pub owner_email: String,
+}
+
+/// Body of `POST /platform/tenants/{tenant_id}/owner-invitation`: replace the
+/// pending first-administrator invitation's link.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceOwnerInvitationRequest {
+    /// Invite this address instead; the current one is kept when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_email: Option<String>,
+}
+
+/// A reserved tenant and the one disclosure of its first administrator's
+/// link.
+///
+/// The reservation confers no credential and no membership on the operator:
+/// the tenant becomes active only when the invited person enrolls.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct ReservedTenant {
+    /// The reserved tenant.
+    pub id: DataTenantId,
+    /// Its URL-safe identifier.
+    pub slug: TenantSlug,
+    /// Its pending invitation, with the outcome of emailing it.
+    pub invitation: OwnerInvitationView,
+    /// The single-use enrollment link, shown once so it can be handed over
+    /// when no relay emailed it.
+    #[schemars(with = "String")]
+    pub invitation_link: SecretBearer,
+}
+
+/// The lifecycle states a tenant directory page can be filtered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TenantStatusFilter {
+    /// Usable tenants.
+    Active,
+    /// Frozen tenants.
+    Suspended,
+    /// Tenants being created or waiting for their first administrator.
+    Provisioning,
+    /// Tenants whose creation did not complete.
+    Failed,
+}
+
+impl TenantStatusFilter {
+    /// The stored status label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+            Self::Provisioning => "provisioning",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// The tenant's administrative principal and its one-time credential.
@@ -132,6 +232,16 @@ pub struct TenantListQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "server", param(value_type = Option<String>))]
     pub after: Option<DataTenantId>,
+    /// Keep tenants whose slug or display name contains this text, ignoring
+    /// case. At most 128 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 128))]
+    #[cfg_attr(feature = "server", param(max_length = 128))]
+    pub q: Option<String>,
+    /// Keep tenants in this lifecycle state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", param(inline))]
+    pub status: Option<TenantStatusFilter>,
 }
 
 /// Response of `GET /platform/overview`: the deployment at a glance, without

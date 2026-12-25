@@ -57,7 +57,7 @@ pub fn platform_console_router(state: PlatformState) -> OpenApiRouter<()> {
         .routes(routes!(oidc_login))
         .routes(routes!(oidc_callback))
         .routes(routes!(password_reauth))
-        .routes(routes!(oidc_reauth))
+        .routes(routes!(oidc_reauth, cancel_oidc_reauth))
         .routes(routes!(methods))
         .with_state(state)
 }
@@ -349,7 +349,8 @@ async fn oidc_login(
 /// re-authentication, presented with the session it began from, refreshes
 /// that session's proof and sets no new cookie. A missing or foreign
 /// binding, a replay, an unregistered subject, another operator's or an old
-/// authentication, or a connection replaced since begin changes nothing.
+/// authentication, a cancelled re-authentication, or a connection replaced
+/// since begin changes nothing.
 ///
 /// # Errors
 /// `403 WYRD_AUTH_403_ORIGIN_REFUSED` without this deployment's exact
@@ -454,13 +455,14 @@ fn browser_session(caller: PlatformCaller) -> Result<PlatformBrowserSession, Wyr
 ///
 /// Counted in the source's sign-in window. Only the session's own
 /// principal's password is checked, so another operator's password or a
-/// bootstrap key refreshes nothing.
+/// bootstrap key refreshes nothing. A session signed in through the platform
+/// IdP takes no password.
 ///
 /// # Errors
-/// `401 WYRD_AUTH_401_UNAUTHENTICATED` without a live platform session or
-/// when the password is not accepted; `403 WYRD_AUTH_403_ORIGIN_REFUSED`
-/// without this deployment's exact `Origin`; `429
-/// WYRD_AUTH_429_SIGN_IN_ATTEMPTS` while the window is exhausted; `503
+/// `401 WYRD_AUTH_401_UNAUTHENTICATED` without a live platform session, for
+/// one not signed in by password, or when the password is not accepted; `403
+/// WYRD_AUTH_403_ORIGIN_REFUSED` without this deployment's exact `Origin`;
+/// `429 WYRD_AUTH_429_SIGN_IN_ATTEMPTS` while the window is exhausted; `503
 /// WYRD_AUTH_503_VERIFY_UNAVAILABLE` when the store fails.
 #[utoipa::path(
     post,
@@ -468,7 +470,8 @@ fn browser_session(caller: PlatformCaller) -> Result<PlatformBrowserSession, Wyr
     request_body = PlatformPasswordReauthRequest,
     responses(
         (status = 200, description = "Proof refreshed", body = PlatformBrowserSessionView),
-        (status = 401, description = "No live session, or password not accepted \
+        (status = 401, description = "No live session, one not signed in by password, or \
+          password not accepted \
           (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
         (status = 403, description = "Origin absent or foreign \
           (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
@@ -507,10 +510,12 @@ async fn password_reauth(
 ///
 /// Counted in the source's sign-in window. The provider is asked for a new
 /// login (`prompt=login`, `max_age=0`) and returns to the console callback,
-/// which this session must then present with the binding cookie set here.
+/// which this session must then present with the binding cookie set here. A
+/// session signed in by password cannot begin one.
 ///
 /// # Errors
-/// `401 WYRD_AUTH_401_UNAUTHENTICATED` without a live platform session;
+/// `401 WYRD_AUTH_401_UNAUTHENTICATED` without a live platform session or for
+/// one signed in by password;
 /// `403 WYRD_AUTH_403_ORIGIN_REFUSED` without this deployment's exact
 /// `Origin`; `404 WYRD_SPEC_404_NOT_FOUND` without a connection; `429
 /// WYRD_AUTH_429_SIGN_IN_ATTEMPTS` while the window is exhausted; `503
@@ -522,7 +527,7 @@ async fn password_reauth(
         (status = 200, description = "Re-authentication begun; a login binding cookie is set",
           body = LoginInitResponse,
           headers(("Set-Cookie" = String, description = "The login binding cookie"))),
-        (status = 401, description = "No live platform session \
+        (status = 401, description = "No live platform session, or one signed in by password \
           (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
         (status = 403, description = "Origin absent or foreign \
           (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
@@ -547,6 +552,44 @@ async fn oidc_reauth(
     let session = browser_session(caller)?;
     admit_sign_in(&state, source).await?;
     begin_console_login(&state, &origin, Some(&session)).await
+}
+
+/// `DELETE /platform/browser/oidc/reauth` — cancel this session's pending
+/// platform IdP re-authentication.
+///
+/// The provider's return for it, however late, is then refused and leaves the
+/// session's proof as it was. Cancelling when nothing is pending succeeds.
+///
+/// # Errors
+/// `401 WYRD_AUTH_401_UNAUTHENTICATED` without a live platform session; `403
+/// WYRD_AUTH_403_ORIGIN_REFUSED` without this deployment's exact `Origin`;
+/// `503 WYRD_AUTH_503_VERIFY_UNAVAILABLE` when the store fails.
+#[utoipa::path(
+    delete,
+    path = "/platform/browser/oidc/reauth",
+    responses(
+        (status = 204, description = "No re-authentication of this session is pending"),
+        (status = 401, description = "No live platform session \
+          (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
+        (status = 403, description = "Origin absent or foreign \
+          (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
+        (status = 503, description = "The store is unavailable \
+          (WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    security(("wyrdPlatformBrowserSession" = [])),
+    tag = "Platform"
+)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn cancel_oidc_reauth(
+    State(state): State<PlatformState>,
+    wyrd_server_http::HttpPlatformCaller(caller): wyrd_server_http::HttpPlatformCaller,
+) -> Result<StatusCode, WyrdErrorResponse> {
+    let session = browser_session(caller)?;
+    platform_sessions(&state)?
+        .cancel_reauthentication(&session)
+        .await
+        .map_err(session_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Begin a console OIDC login returning to the fixed console callback,

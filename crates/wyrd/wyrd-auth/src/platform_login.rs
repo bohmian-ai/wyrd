@@ -25,7 +25,7 @@ use wyrd_auth_oidc::{
     RelyingPartyError, ScreenedHttp, VerifiedIdToken,
 };
 use wyrd_kms::WyrdKms;
-use wyrd_spec::auth::{LoginInitResponse, Sha256Hex};
+use wyrd_spec::auth::{LoginInitResponse, PlatformBrowserMethod, Sha256Hex};
 use wyrd_spec::error::WyrdError;
 use wyrd_sql::queries::platform::identity::{
     NewPlatformLoginState, PlatformLoginBinding, PlatformLoginStateRow, PlatformOidcConnectionRow,
@@ -212,16 +212,23 @@ impl PlatformLogin {
     /// that browser can finish it and a connection replaced meanwhile
     /// refuses it. A re-authentication also records the session it
     /// refreshes and asks the provider for a new login (`prompt=login`,
-    /// `max_age=0`).
+    /// `max_age=0`); only a session signed in through this connection may
+    /// begin one.
     ///
     /// # Errors
-    /// As [`Self::begin`].
+    /// As [`Self::begin`], and [`PlatformLoginError::NotAccepted`] when the
+    /// session to re-authenticate was signed in by password.
     #[tracing::instrument(level = "info", skip(self, reauthenticate), err)]
     pub async fn begin_browser(
         &self,
         redirect_uri: String,
         reauthenticate: Option<&PlatformBrowserSession>,
     ) -> Result<BegunPlatformBrowserLogin, PlatformLoginError> {
+        if let Some(session) = reauthenticate {
+            session
+                .require_method(PlatformBrowserMethod::Oidc)
+                .map_err(session_error)?;
+        }
         let (connection, revision) = self.connection().await?;
         let provider = self
             .relying_party

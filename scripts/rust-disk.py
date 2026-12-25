@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
+import stat
 import subprocess
-import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -15,6 +16,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TEMP_CHECK_NAMES = ("napi-check", "benchmark-sdk")
 TEMP_CHECK_PREFIXES = ("napi-check.",)
 FAST_CACHE_NAMES = ("release-fast", "profiling", "benchmark-sdk")
+# Cargo's hashed, extensionless executable names in deps/.
+HASHED_EXECUTABLE = re.compile(r"[^.]+-[0-9a-f]{16}")
 
 
 def _target_root() -> Path:
@@ -272,15 +275,46 @@ def cmd_clean_fast(target: Path) -> int:
     return 0
 
 
+def cmd_clean_test_binaries(target: Path) -> int:
+    """Remove finished test executables from debug/deps, which Cargo relinks when a later command needs one.
+
+    Cargo hardlinks each `[[bin]]` from deps/ into debug/, so a link count of one marks an executable
+    nothing outside deps/ uses.
+    """
+    _require_idle_cargo(target)
+    deps = target / "debug" / "deps"
+    if not deps.is_dir():
+        print(f"nothing to clean: {deps} does not exist")
+        return 0
+    removed = 0
+    reclaimed = 0
+    for path in sorted(deps.iterdir()):
+        if not HASHED_EXECUTABLE.fullmatch(path.name):
+            continue
+        st = path.lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_mode & 0o111:
+            path.unlink()
+            removed += 1
+            reclaimed += st.st_size
+    free = shutil.disk_usage(target).free
+    print(
+        f"clean-test-binaries: removed {removed} test binaries, "
+        f"reclaimed {_fmt_bytes(reclaimed)}, {_fmt_bytes(free)} free"
+    )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("inspect", "clean-stale", "clean-fast"))
+    parser.add_argument("action", choices=("inspect", "clean-stale", "clean-fast", "clean-test-binaries"))
     args = parser.parse_args()
     target = _target_root()
     if args.action == "inspect":
         return cmd_inspect(target)
     if args.action == "clean-stale":
         return cmd_clean_stale(target)
+    if args.action == "clean-test-binaries":
+        return cmd_clean_test_binaries(target)
     return cmd_clean_fast(target)
 
 

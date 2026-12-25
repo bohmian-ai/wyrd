@@ -176,9 +176,9 @@ async fn disabled_capture_records_metadata_and_status_reports_quota() {
 /// The neighbor tenant is seeded first and the server then restarts with the
 /// smallest outbox a server boots with, [`SHED_CAPACITY`], whose unreserved
 /// share, the room rows such as call metadata and audit decisions may use, is
-/// [`UNRESERVED`] writes. A barrier holds the next audit write, the
-/// administrator's status read, and that many more status reads queue behind
-/// it, so the share stays full until the call has answered.
+/// [`UNRESERVED`] writes. A barrier holds every audit write, whichever outbox
+/// lane carries it, while the administrator reads status more times than the
+/// share has room for, so the share stays full until the call has answered.
 ///
 /// # Panics
 /// Panics when the call does not answer, or the recorded loss differs.
@@ -210,9 +210,10 @@ async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
     let server = inference.deployment.server();
     server.flush_bifrost().await.expect("setup settles");
     let before = gateway.status().await.expect("status reads").recording;
+    server.flush_bifrost().await.expect("before status settles");
 
     let barrier = server
-        .stall_next_bifrost_write_into("bifrost.system.audit_log")
+        .stall_bifrost_writes_into("bifrost.system.audit_log")
         .expect("Scribe stalls");
     gateway.status().await.expect("status reads");
     barrier.wait_entered().await;

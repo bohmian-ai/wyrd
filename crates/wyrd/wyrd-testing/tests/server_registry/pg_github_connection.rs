@@ -309,7 +309,8 @@ async fn installation_tokens_follow_repository_access() {
 }
 
 /// A tenant connected to installation `101` (repositories 1, 2 and 3)
-/// through its administrator's browser, with the administrator's token.
+/// through its administrator's browser, with the same administrator's token:
+/// GitHub setup binds a connection to the principal that began it.
 struct Connected {
     /// GitHub's side.
     mock: GithubAppMock,
@@ -339,27 +340,24 @@ impl Connected {
             .await
             .expect("test server starts");
         let base = server.base_url().expect("bound").to_owned();
-        let admin = server
-            .bootstrap_service_in_tenant(server.data_tenant_id(), "github_admin", &["admin"])
+        let (_, password, api_key) = server
+            .bootstrap_password_user_key_in_tenant(
+                server.data_tenant_id(),
+                server.pg_fixture().tenant_slug(),
+                "github_admin",
+                &["admin"],
+                &["wildcard:wildcard"],
+            )
             .await
             .expect("administrator bootstraps");
-        let api_key = admin.api_key().expect("a machine principal").clone();
         let token = server
             .exchange_api_key(&api_key)
             .await
             .expect("api key exchanges");
-        let (_, username, password) = server
-            .bootstrap_password_user_in_tenant(
-                server.data_tenant_id(),
-                "github_admin_browser",
-                &["admin"],
-            )
-            .await
-            .expect("browser administrator bootstraps");
         let mut browser = GithubBrowser::sign_in_password(
             &base,
             server.pg_fixture().tenant_slug(),
-            &username,
+            "github_admin",
             password.expose_secret(),
         )
         .await

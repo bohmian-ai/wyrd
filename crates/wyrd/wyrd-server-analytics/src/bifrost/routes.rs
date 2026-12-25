@@ -337,9 +337,9 @@ fn parse_idempotency_key(headers: &HeaderMap) -> Result<uuid::Uuid, WyrdError> {
     responses(
         (status = 200, description = "Bulk load atomically committed", body = BulkLoadReceipt),
         (status = 400, description = "Missing or invalid Content-Type / Idempotency-Key header, \
-          malformed query parameter or Arrow IPC stream, reserved column, or unsupported table \
-          policy (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM, \
-          WYRD_VALA_400_BIFROST_RESERVED_COLUMN, WYRD_VALA_400_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY)",
+          malformed query parameter or Arrow IPC stream, or reserved column \
+          (WYRD_SPEC_400_VALIDATION, WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM, \
+          WYRD_VALA_400_BIFROST_RESERVED_COLUMN)",
          body = WyrdProblem, content_type = "application/problem+json"),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
@@ -350,25 +350,27 @@ fn parse_idempotency_key(headers: &HeaderMap) -> Result<uuid::Uuid, WyrdError> {
          body = WyrdProblem, content_type = "application/problem+json"),
         (status = 404, description = "No table of that name is visible to this tenant \
           (WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 408, description = "Idle-read timeout expired waiting for the next Arrow IPC \
+          chunk (WYRD_VALA_408_BIFROST_BULK_LOAD_TIMEOUT)",
+         body = WyrdProblem, content_type = "application/problem+json"),
         (status = 409, description = "Table version conflict or batch schema mismatch \
           (WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT, WYRD_VALA_409_BIFROST_FINGERPRINT_MISMATCH)",
          body = WyrdProblem, content_type = "application/problem+json"),
         (status = 413, description = "An Arrow IPC wire message or decoded frame exceeded its \
-          configured byte limit (WYRD_VALA_413_BIFROST_PAYLOAD_TOO_LARGE)",
+          configured byte limit (WYRD_VALA_413_PAYLOAD_TOO_LARGE)",
+         body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 422, description = "The table declares a physical policy bulk load does not \
+          support (WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY)",
          body = WyrdProblem, content_type = "application/problem+json"),
         (status = 429, description = "Bulk load concurrency, partition, memory, or commit retry \
-          capacity was exceeded (WYRD_VALA_429_BIFROST_BULK_LOAD_CAPACITY_EXCEEDED)",
+          capacity was exceeded (WYRD_VALA_429_BIFROST_BULK_LOAD_CAPACITY)",
          body = WyrdProblem, content_type = "application/problem+json"),
-        (status = 503, description = "Bulk load capability is unavailable or the server is \
-          shutting down (WYRD_VALA_503_SCRIBE_ROLE_UNAVAILABLE, \
-          WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE)",
+        (status = 503, description = "Bulk load capability is unavailable, the server is \
+          shutting down, or the Iceberg commit outcome is indeterminate \
+          (WYRD_VALA_503_SCRIBE_ROLE_UNAVAILABLE, WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE, \
+          WYRD_VALA_503_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE)",
          body = WyrdProblem, content_type = "application/problem+json"),
-        (status = 504, description = "Idle-read timeout expired waiting for the next Arrow IPC \
-          chunk (WYRD_VALA_504_BIFROST_BULK_LOAD_TIMEOUT)",
-         body = WyrdProblem, content_type = "application/problem+json"),
-        (status = "default", description = "Indeterminate Iceberg commit outcome or internal \
-          failure (WYRD_VALA_500_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE, \
-          WYRD_VALA_500_BIFROST_INTERNAL)",
+        (status = "default", description = "Internal failure (WYRD_VALA_500_BIFROST_INTERNAL)",
          body = WyrdProblem, content_type = "application/problem+json")
     ),
     tag = "Bifrost"

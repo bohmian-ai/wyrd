@@ -15,6 +15,13 @@ use axum::http::{Request, StatusCode};
 use wyrd_server::components::health::{ProbeOutcome, ProbeReason, ReadinessSnapshot};
 use wyrd_testing::WyrdTestServer;
 
+use forge_passes::{
+    FORGE_READINESS_CEILING, await_blocked_debt_read, await_boot_scheduler_pass, await_forge_role,
+    drive_maintenance_pass, drive_scheduler_pass,
+};
+
+mod forge_passes;
+
 /// Build an upload-init request body that is well formed enough to pass the
 /// auth layer and reach its handler.
 fn upload_init_body() -> axum::body::Body {
@@ -763,138 +770,8 @@ const MALFORMED_PLAN: &str = r#"{"version":1,"inputs":["a.parquet"],"parameters"
 const LIVE_REWRITE_PLAN: &str =
     r#"{"version":1,"inputs":["a.parquet"],"parameters":{"kind":"live_rewrite"}}"#;
 
-/// Diagnostic ceiling for one Forge role transition.
-///
-/// Every transition this matrix drives is caused by an explicit scheduler pass,
-/// worker run, or durable seed, so the wait is a deadlock detector rather than a
-/// schedule. It is deliberately far shorter than the production scheduler
-/// interval: a wait that could absorb one natural wake would let a missing
-/// trigger pass as a slow success.
-const FORGE_READINESS_CEILING: std::time::Duration = std::time::Duration::from_secs(15);
-
 /// Diagnostic ceiling for the readiness loop's first computed snapshot.
 const SNAPSHOT_PUBLICATION_CEILING: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Drives exactly one production Forge scheduler pass and returns when it ends.
-///
-/// The scheduler is passive between wakes, so every coordinator transition in
-/// this matrix is caused here rather than waited for. Completion is read from
-/// the production pass counter, which advances whether the pass planned,
-/// stood by, overflowed, or rolled back, so the caller may assert the resulting
-/// readiness bit immediately instead of polling it.
-///
-/// # Panics
-///
-/// Panics when the requested pass does not complete within
-/// [`FORGE_READINESS_CEILING`], which means the scheduler loop is not running or
-/// is wedged rather than merely unready.
-async fn drive_scheduler_pass(server: &WyrdTestServer, label: &str) {
-    drive_forge_pass(
-        server,
-        label,
-        WyrdTestServer::request_forge_scheduler_pass_for_test,
-    )
-    .await;
-}
-
-/// Requests one leader maintenance pass and waits until the timer loop returns.
-///
-/// Maintenance runs manifest rewrite, expiry, and cleanup apart from the
-/// heartbeat, so it publishes no readiness of its own; the caller drives a
-/// heartbeat pass afterwards to observe the coordinator bit.
-///
-/// # Panics
-///
-/// Panics when the requested pass does not complete within
-/// [`FORGE_READINESS_CEILING`].
-async fn drive_maintenance_pass(server: &WyrdTestServer, label: &str) {
-    drive_forge_pass(
-        server,
-        label,
-        WyrdTestServer::request_forge_maintenance_pass_for_test,
-    )
-    .await;
-}
-
-/// Issues one test-trigger request and waits for the pass counter to advance.
-///
-/// Both the heartbeat and maintenance loops count a returned pass on the same
-/// trigger, so one bounded wait serves either request.
-///
-/// # Panics
-///
-/// Panics when the requested pass does not complete within
-/// [`FORGE_READINESS_CEILING`], which means the loop is not running or is
-/// wedged rather than merely unready.
-async fn drive_forge_pass(server: &WyrdTestServer, label: &str, request: fn(&WyrdTestServer)) {
-    let before = server.completed_forge_scheduler_passes_for_test();
-    request(server);
-    tokio::time::timeout(
-        FORGE_READINESS_CEILING,
-        server.wait_for_forge_scheduler_passes_for_test(before + 1),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        let ready = server.state().forge().expect("Forge role").coordinator_readiness().is_ready();
-        let completed = server.completed_forge_scheduler_passes_for_test();
-        server.state().shutdown_token.cancel();
-        panic!("{label}: scheduler timed out; ready={ready}, completed passes={completed}, requested={}", before + 1)
-    });
-}
-
-/// Waits for the maintenance pass the coordinator runs as soon as it starts.
-///
-/// The leader maintenance timer's first tick is immediate, so a test that
-/// drives its own passes must observe the boot pass first; otherwise the next
-/// pass it drives is the boot pass still in flight, and its assertions describe
-/// a pass that ran before the test finished arranging the world.
-///
-/// # Panics
-///
-/// Panics when the boot pass does not complete within the readiness budget.
-async fn await_boot_scheduler_pass(server: &WyrdTestServer, label: &str) {
-    tokio::time::timeout(
-        FORGE_READINESS_CEILING,
-        server.wait_for_forge_scheduler_passes_for_test(1),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        server.state().shutdown_token.cancel();
-        panic!("{label}: the coordinator's boot planning pass never completed");
-    });
-}
-
-/// Polls one Forge role bit until it reaches `expected`.
-///
-/// The composed in-process server does not run the background readiness loop,
-/// so the contract is observed at the same shared bit `/readyz` reads.
-///
-/// # Panics
-///
-/// Panics when the bit never reaches `expected` within the budget.
-async fn await_forge_role(
-    server: &WyrdTestServer,
-    expected: bool,
-    select: fn(&wyrd_server_bifrost::Forge) -> bifrost_oracle::forge::ForgeRoleReadiness,
-    label: &str,
-) {
-    let readiness = select(server.state().forge().expect("Forge role"));
-    if tokio::time::timeout(FORGE_READINESS_CEILING, async {
-        while readiness.is_ready() != expected {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .is_err()
-    {
-        let ready = readiness.is_ready();
-        server.state().shutdown_token.cancel();
-        panic!(
-            "{label}: expected ready={expected}, last ready={ready}, completed passes={}",
-            server.completed_forge_scheduler_passes_for_test()
-        );
-    }
-}
 
 /// Publishes one readiness snapshot for a composed server and returns it.
 ///
@@ -2324,6 +2201,80 @@ async fn coordinator_promotion_debt_read_failure_clears_readiness() {
     server.shutdown().await.expect("server shuts down");
 }
 
+/// A coordinator is unready from acquiring a term until that term's first
+/// promotion-debt read returns, on its first term and on a reacquired one.
+///
+/// A lock on `vala.file_list` holds the read open, so the acquired term is
+/// observed while its debt is still unread.
+///
+/// # Panics
+///
+/// Panics when either term is ready while its first debt read is blocked, or
+/// stays unready once that read returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinator_is_unready_until_each_term_reads_its_debt() {
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let readiness = server
+        .state()
+        .forge()
+        .expect("Forge")
+        .coordinator_readiness();
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool");
+    let stop = server.state().shutdown_token.child_token();
+    let mut handle = None;
+    for term in ["initial", "reacquired"] {
+        let mut held = pool.begin().await.expect("lock transaction begins");
+        sqlx::query("LOCK TABLE vala.file_list IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *held)
+            .await
+            .expect("hold the debt read");
+        if handle.is_none() {
+            handle = Some(spawn_coordinator(&server, &stop));
+        } else {
+            // The lapsed term is refused renewal and won back in one heartbeat.
+            sqlx::query(
+                "UPDATE vala.forge_scheduler_state \
+                 SET expires_at=statement_timestamp()-interval '1 second' WHERE singleton",
+            )
+            .execute(&pool)
+            .await
+            .expect("expire the held term");
+        }
+        server.request_forge_scheduler_pass_for_test();
+        await_forge_role(
+            &server,
+            false,
+            wyrd_server_bifrost::Forge::coordinator_readiness,
+            term,
+        )
+        .await;
+        await_blocked_debt_read(&pool).await;
+        for _ in 0..20 {
+            assert!(
+                !readiness.is_ready(),
+                "the {term} term advertised ready before its first debt read"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        held.rollback().await.expect("release the debt read");
+        await_forge_role(
+            &server,
+            true,
+            wyrd_server_bifrost::Forge::coordinator_readiness,
+            term,
+        )
+        .await;
+    }
+    stop.cancel();
+    join_forge_loop(&server, handle.expect("the coordinator was spawned"))
+        .await
+        .expect("coordinator stops");
+    server.shutdown().await.expect("server shuts down");
+}
+
 /// A real boot composes Forge only for a Forge process.
 ///
 /// Composition runs against the same Postgres-backed graph the worker later
@@ -2968,12 +2919,12 @@ async fn console_public_origin() {
     server.shutdown().await.expect("shutdown");
 }
 
-/// A configured origin controls issuer metadata and browser admission independently
-/// of the private listener host. Run once per deployment origin in isolated processes.
+/// The configured origin, not the listener host, sets issuer links and browser admission.
 ///
 /// # Panics
 /// Panics when forwarding changes a link or bypasses exact Origin verification.
 #[tokio::test]
+#[ignore = "requires WYRD_PUBLIC_URL; run via test:bifrost:integration:server"]
 async fn console_configured_origin() {
     let public = std::env::var("WYRD_PUBLIC_URL").expect("set the test deployment origin");
     assert_ne!(public, "http://localhost:8080");
@@ -3395,11 +3346,16 @@ async fn console_private_responses() {
 
     // The edge refuses an oversized anonymous body before authentication or
     // any handler runs (a handler would have answered 401), and that refusal
-    // is private too.
+    // is private too. The declared length alone earns the refusal, so the body
+    // never sends a byte: writing one would race the server closing the
+    // connection it refused.
     let oversized = http
         .post(format!("{root}/cards"))
         .header("content-type", "application/json")
-        .body(vec![b' '; 2 * 1_048_576])
+        .header("content-length", 2 * 1_048_576)
+        .body(reqwest::Body::wrap_stream(tokio_stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >()))
         .send()
         .await
         .expect("oversized");

@@ -483,14 +483,19 @@ impl TenantPolicies {
         })
     }
 
-    /// Replaces `tenant`'s own resource rules with `resources`, seeds
-    /// `used_bytes` into `wyrd.tenant_ingress_budget_usage` (current UTC day
-    /// and month) and `wyrd.tenant_storage_summary`, and waits until this
-    /// replica answers from the updated totals.
+    /// Seeds `used_bytes` into `wyrd.tenant_ingress_budget_usage` (current UTC
+    /// day and month) and `wyrd.tenant_storage_summary`, then replaces
+    /// `tenant`'s own resource rules with `resources`, and waits until this
+    /// replica answers from the new revision.
+    ///
+    /// The rules commit last, and a replica reads rules and totals in one
+    /// statement, so serving the new revision proves it serves the seeded
+    /// totals. Ingress may already read above `used_bytes`: a running server's
+    /// sync adds its own accepted bytes, audit rows included.
     ///
     /// # Panics
     /// Panics when the tenant has no policy, a write fails, or the replica
-    /// does not serve the updated totals within ten seconds.
+    /// does not serve the new revision within ten seconds.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn set_usage_for_test(
         &self,
@@ -505,22 +510,6 @@ impl TenantPolicies {
             write_resources,
         };
 
-        let mut conn = postgres.tenant_conn(tenant).await.expect("tenant connects");
-        let current = tenant_policy(&mut conn, tenant)
-            .await
-            .expect("policy reads")
-            .expect("the tenant has a policy");
-        let revision = write_resources(
-            &mut conn,
-            tenant,
-            current.revision,
-            ResourceWrite::Tenant(resources),
-        )
-        .await
-        .expect("policy writes")
-        .expect("the revision is current")
-        .revision;
-        conn.commit().await.expect("policy commits");
         let operator = postgres.operator_pool().expect("an operator pool");
         let now = Utc::now();
         let (day_start, _) = AccountingPeriod::CalendarDayUtc
@@ -557,38 +546,47 @@ impl TenantPolicies {
         )
         .await
         .expect("seeds ingress budget usage");
-        upsert_tenant_storage_summary(
-            &operator,
-            &TenantStorageSummaryRow {
-                data_tenant_id: tenant.as_uuid(),
-                standalone_bytes: signed,
-                bifrost_bytes: 0,
-                stored_bytes: signed,
-                measured_at: now,
-                reconciled_through: now,
-            },
+        let summary = TenantStorageSummaryRow {
+            data_tenant_id: tenant.as_uuid(),
+            standalone_bytes: signed,
+            bifrost_bytes: 0,
+            stored_bytes: signed,
+            measured_at: now,
+            reconciled_through: Some(now),
+        };
+        upsert_tenant_storage_summary(&operator, &summary)
+            .await
+            .expect("seeds storage summary");
+        let mut conn = postgres.tenant_conn(tenant).await.expect("tenant connects");
+        let current = tenant_policy(&mut conn, tenant)
+            .await
+            .expect("policy reads")
+            .expect("the tenant has a policy");
+        let revision = write_resources(
+            &mut conn,
+            tenant,
+            current.revision,
+            ResourceWrite::Tenant(resources),
         )
         .await
-        .expect("seeds storage summary");
+        .expect("policy writes")
+        .expect("the revision is current")
+        .revision;
+        conn.commit().await.expect("policy commits");
         let expected_rev = TenantPolicyRevisionId::new(revision).expect("a v7 revision");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let served = self.budgets(&operator, tenant).await.expect("budgets read");
-            if let Some(budgets) = served
-                && budgets.revision == expected_rev
-                && let Some(snapshot) = budgets.snapshot.as_ref()
-                && snapshot
-                    .ingress_day
-                    .as_ref()
-                    .is_some_and(|d| d.bytes == used_bytes)
-                && snapshot
-                    .storage
-                    .as_ref()
-                    .is_some_and(|s| s.standalone_bytes == used_bytes)
+            if served
+                .as_ref()
+                .is_some_and(|budgets| budgets.revision == expected_rev)
             {
                 return;
             }
-            assert!(Instant::now() < deadline, "the replica serves the snapshot");
+            assert!(
+                Instant::now() < deadline,
+                "the replica serves the new revision: {served:?}"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }

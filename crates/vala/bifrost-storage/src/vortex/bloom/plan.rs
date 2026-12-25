@@ -20,6 +20,7 @@ use vortex::array::aggregate_fn::fns::max::Max;
 use vortex::array::aggregate_fn::fns::min::Min;
 use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::ConstantArray;
+use vortex::array::builtins::ArrayBuiltins;
 use vortex::array::dtype::DType;
 use vortex::array::scalar_fn::builtin::boolean::Boolean;
 use vortex::array::scalar_fn::builtin::compare::Compare;
@@ -222,6 +223,17 @@ impl PlanVTable for WyrdBloomPlanVTable {
         ))
     }
 
+    /// Compiles `plan` over the rows of `rows` that `mask` selects.
+    ///
+    /// A data plan compiles as its data child. A pruning plan compiles to a
+    /// [`BloomV2PruningSource`] that reads only the packed filter segment and
+    /// emits one exclusion boolean of the plan's dtype per selected row.
+    /// Returns `None` when no row is selected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error when a data plan's child is missing or cannot be
+    /// built or compiled.
     fn compile(
         plan: &Plan<Self>,
         rows: Range<u64>,
@@ -235,8 +247,13 @@ impl PlanVTable for WyrdBloomPlanVTable {
             let data = plan.slot_required(0)?;
             return compiler.compile(&data, rows, mask);
         };
-        let source =
-            BloomV2PruningSource::new(plan.data().directory.clone(), probe, rows, mask.clone());
+        let source = BloomV2PruningSource::new(
+            plan.data().directory.clone(),
+            probe,
+            plan.dtype().clone(),
+            rows,
+            mask.clone(),
+        );
         Ok(Some(compiler.join(Vec::new(), source)))
     }
 }
@@ -347,23 +364,39 @@ fn is_root_stat<A: vortex::array::aggregate_fn::AggregateFnVTable>(expr: &BoundE
 /// Non-blocking V2 pipeline source that fetches the single packed `wyrd.bloom.v2` segment (if any)
 /// via [`Cx::request_read`], probes the file-level summary filter and coarse sub-blocks, and
 /// emits a boolean exclusion mask (`true` = excluded by Bloom) aligned to `mask`'s selected rows.
+///
+/// The emitted array has exactly the plan's `dtype`. The exclusion itself is never null, but a
+/// falsifier over a nullable column is a nullable boolean, and a parent that assembles several
+/// columns' results into a struct trusts each child to match its declared type.
 struct BloomV2PruningSource {
+    /// Validated filter directory of the column.
     directory: BloomData,
+    /// Values the falsified predicate looks for.
     probe: Probe,
+    /// The plan's boolean type, which the emitted array must have.
+    dtype: DType,
+    /// Rows of the column this source covers.
     rows: Range<u64>,
+    /// Rows of `rows` that are selected; one boolean is emitted for each.
     mask: Mask,
+    /// Packed filter segment, absent when the column has no non-null value.
     segment: Option<SegmentId>,
+    /// Whether the segment read was requested.
     requested: bool,
+    /// The fetched segment, until the exclusion is computed.
     segment_bytes: Option<vortex::buffer::ByteBuffer>,
+    /// Whether the exclusion was emitted, after which the source has ended.
     emitted: bool,
 }
 
 impl BloomV2PruningSource {
-    fn new(directory: BloomData, probe: Probe, rows: Range<u64>, mask: Mask) -> Self {
+    /// Creates a source emitting `dtype` booleans for the rows of `rows` that `mask` selects.
+    fn new(directory: BloomData, probe: Probe, dtype: DType, rows: Range<u64>, mask: Mask) -> Self {
         let segment = directory.segment();
         Self {
             directory,
             probe,
+            dtype,
             rows,
             mask,
             segment,
@@ -371,6 +404,57 @@ impl BloomV2PruningSource {
             segment_bytes: None,
             emitted: false,
         }
+    }
+
+    /// The non-nullable exclusion of every selected row, from the fetched segment.
+    ///
+    /// Keeps every row when the segment is malformed, so ordinary predicate evaluation decides.
+    fn exclusion(&mut self) -> ArrayRef {
+        let out_len = self.mask.true_count();
+        let Some(bytes) = self.segment_bytes.take() else {
+            // No packed segment means zero non-null values in the column, so exclude iff the probe
+            // cannot match an empty filter.
+            return ConstantArray::new(!self.probe.may_match(None), out_len).into_array();
+        };
+
+        // Fail open on malformed optional Bloom payloads so ordinary predicate evaluation still
+        // returns exact rows; missing-object and transport I/O errors fail earlier in the I/O
+        // layer before `compute` runs.
+        if let Err(error) = validate_packed_segment(
+            bytes.as_slice(),
+            self.directory.packed_segment_length(),
+            self.directory.summary_bitset_length(),
+            self.directory.blocks().len(),
+        ) {
+            tracing::debug!(%error, "skipping unreadable Bloom v2 packed segment in V2 scan");
+            return ConstantArray::new(false, out_len).into_array();
+        }
+
+        let slice = bytes.as_slice();
+        let summary_len = self.directory.summary_bitset_length();
+        let summary_slice = &slice[PACKED_HEADER_BYTES..PACKED_HEADER_BYTES + summary_len];
+        let summary = Sbbf::new(summary_slice);
+        if !self.probe.may_match(Some(&summary)) {
+            return ConstantArray::new(true, out_len).into_array();
+        }
+
+        let blocks = self.directory.blocks();
+        if blocks.is_empty() {
+            return ConstantArray::new(false, out_len).into_array();
+        }
+
+        evaluate_overlapping_blocks(blocks, summary_len, &self.rows, &self.mask, |block| {
+            let end = block.bitset_offset.checked_add(block.bitset_length)?;
+            if end > slice.len() {
+                return None;
+            }
+            let filter = Sbbf::new(&slice[block.bitset_offset..end]);
+            Some(!self.probe.may_match(Some(&filter)))
+        })
+        .unwrap_or_else(|| {
+            tracing::debug!("skipping Bloom v2 packed segment with out-of-bounds block slice");
+            ConstantArray::new(false, out_len).into_array()
+        })
     }
 }
 
@@ -398,61 +482,17 @@ impl Source for BloomV2PruningSource {
 }
 
 impl Operator for BloomV2PruningSource {
+    /// Emits the whole exclusion in the plan's `dtype` once, then ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error when the exclusion cannot be cast to `dtype`.
     fn compute(&mut self, _input: Input, _cx: &mut Cx<'_>) -> VortexResult<Step> {
         if self.emitted {
             return Ok(Step::End);
         }
         self.emitted = true;
-        let out_len = self.mask.true_count();
-        let Some(bytes) = self.segment_bytes.take() else {
-            // No packed segment means zero non-null values in the column, so exclude iff the probe
-            // cannot match an empty filter.
-            return Ok(Step::Final(
-                ConstantArray::new(!self.probe.may_match(None), out_len).into_array(),
-            ));
-        };
-
-        // Fail open on malformed optional Bloom payloads so ordinary predicate evaluation still
-        // returns exact rows; missing-object and transport I/O errors fail earlier in the I/O
-        // layer before `compute` runs.
-        if let Err(error) = validate_packed_segment(
-            bytes.as_slice(),
-            self.directory.packed_segment_length(),
-            self.directory.summary_bitset_length(),
-            self.directory.blocks().len(),
-        ) {
-            tracing::debug!(%error, "skipping unreadable Bloom v2 packed segment in V2 scan");
-            return Ok(Step::Final(ConstantArray::new(false, out_len).into_array()));
-        }
-
-        let slice = bytes.as_slice();
-        let summary_len = self.directory.summary_bitset_length();
-        let summary_slice = &slice[PACKED_HEADER_BYTES..PACKED_HEADER_BYTES + summary_len];
-        let summary = Sbbf::new(summary_slice);
-        if !self.probe.may_match(Some(&summary)) {
-            return Ok(Step::Final(ConstantArray::new(true, out_len).into_array()));
-        }
-
-        let blocks = self.directory.blocks();
-        if blocks.is_empty() {
-            return Ok(Step::Final(ConstantArray::new(false, out_len).into_array()));
-        }
-
-        let Some(array) =
-            evaluate_overlapping_blocks(blocks, summary_len, &self.rows, &self.mask, |block| {
-                let end = block.bitset_offset.checked_add(block.bitset_length)?;
-                if end > slice.len() {
-                    return None;
-                }
-                let filter = Sbbf::new(&slice[block.bitset_offset..end]);
-                Some(!self.probe.may_match(Some(&filter)))
-            })
-        else {
-            tracing::debug!("skipping Bloom v2 packed segment with out-of-bounds block slice");
-            return Ok(Step::Final(ConstantArray::new(false, out_len).into_array()));
-        };
-
-        Ok(Step::Final(array))
+        Ok(Step::Final(self.exclusion().cast(self.dtype.clone())?))
     }
 }
 

@@ -609,17 +609,20 @@ mod tests {
     use super::*;
     use crate::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
 
-    /// A code action that takes 50 ms of external time.
-    struct Slow;
+    /// A code action that takes the held duration of external time.
+    struct Slow(
+        /// How long each action call sleeps before it answers.
+        Duration,
+    );
 
     #[async_trait]
     impl ActionExecutor for Slow {
-        /// Sleep 50 ms, then output `{}`.
+        /// Sleep the held duration, then output `{}`.
         ///
         /// # Errors
         /// Never fails.
         async fn execute(&self, _call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(self.0).await;
             Ok(ActionOutput {
                 output: serde_json::json!({}).into(),
                 provenance: None,
@@ -640,9 +643,10 @@ mod tests {
         }
     }
 
-    /// An engine on the execution's clock spends a 50 ms action as Verifier
+    /// An engine on the execution's clock spends a 200 ms action as Verifier
     /// time: the engine phase and Verifier time hold it and the overhead
-    /// does not.
+    /// does not. The overhead bound is half the action, so scheduling delay
+    /// on a loaded host fits under it and an absorbed action does not.
     ///
     /// # Panics
     /// Panics when the run fails or the overhead absorbs the action.
@@ -652,7 +656,7 @@ mod tests {
         let handle = recorder.handle();
         let _guard = metrics::set_default_local_recorder(&recorder);
         let telemetry = ExecutionTelemetry::start(ExecutionMode::Direct, None);
-        let blocks = Arc::new(Slow);
+        let blocks = Arc::new(Slow(Duration::from_millis(200)));
         let engine = VerificationEngine::new(
             Arc::clone(&blocks) as Arc<dyn ActionExecutor>,
             blocks,
@@ -691,9 +695,9 @@ mod tests {
             sum(r#"wyrd_verification_verifier_seconds_sum{mode="direct",outcome="completed"}"#);
         let overhead =
             sum(r#"wyrd_verification_overhead_seconds_sum{mode="direct",outcome="completed"}"#);
-        assert!(engine >= 0.05, "{text}");
-        assert!(verifier >= 0.05, "{text}");
-        assert!(overhead < 0.025, "{text}");
+        assert!(engine >= 0.2, "{text}");
+        assert!(verifier >= 0.2, "{text}");
+        assert!(overhead < 0.1, "{text}");
     }
 
     /// Two concurrent 50 ms actions of one real engine run land in the
@@ -717,7 +721,7 @@ mod tests {
         timing::install().expect("the benchmark recorder installs");
         let before = timing::snapshot();
         let telemetry = ExecutionTelemetry::start(ExecutionMode::Direct, None);
-        let blocks = Arc::new(Slow);
+        let blocks = Arc::new(Slow(Duration::from_millis(50)));
         let engine = VerificationEngine::new(
             Arc::clone(&blocks) as Arc<dyn ActionExecutor>,
             blocks,

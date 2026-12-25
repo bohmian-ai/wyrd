@@ -501,6 +501,7 @@ This page is generated from the error definitions in the Wyrd source.
 
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
+| `WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM` | 400 | Invalid bulk load stream | Send a valid Arrow IPC stream with Content-Type application/vnd.apache.arrow.stream, a valid UUID Idempotency-Key header, and columns matching the target table schema. |
 | `WYRD_VALA_400_BIFROST_INVALID_COMPACTION_TARGET` | 400 | Invalid Bifrost compaction target | Omit compaction_target_file_size_bytes to follow the deployment default, or supply at least 134217728 bytes. |
 | `WYRD_VALA_400_BIFROST_INVALID_PHYSICAL_LAYOUT` | 400 | Invalid Bifrost physical layout | Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most five unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns. |
 | `WYRD_VALA_400_BIFROST_INVALID_TABLE_EDIT` | 400 | Invalid Bifrost table edit | Describe the table and send at least one effective change: nullable top-level custom columns to add, existing top-level custom columns to rename to unused names, or partition, sort, and Bloom lists. |
@@ -536,6 +537,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND` | 404 | Query profile not found | Run the query again with profiling requested; a profile is retained only for the deployment's retention window and is not recorded when recording fails. |
 | `WYRD_VALA_404_RUNNING_QUERY_NOT_FOUND` | 404 | Running query not found | Verify the request identity or list currently running queries for the authenticated tenant. |
 | `WYRD_VALA_404_TRACE_NOT_FOUND` | 404 | Trace not found | Confirm the trace_id and that it falls within the queried time window. |
+| `WYRD_VALA_408_BIFROST_BULK_LOAD_TIMEOUT` | 408 | Bulk load stream timed out | Send Arrow IPC frames continuously within the server idle-read timeout, or split the transfer and retry with a new Idempotency-Key. |
 | `WYRD_VALA_409_BIFROST_BATCH_CONFLICT` | 409 | Batch id already committed with different rows | Another batch already committed this batch_id with different rows. Read the table to learn what was accepted; send new rows under a new batch_id. |
 | `WYRD_VALA_409_BIFROST_COMMIT_CONFLICT` | 409 | Concurrent OLAP commit conflict | Retry the write; another writer committed to the same table concurrently. |
 | `WYRD_VALA_409_BIFROST_COMPACTION_TARGET_MISMATCH` | 409 | Bifrost compaction target mismatch | Retry with the table's registered compaction target, omit it, or register a different table. |
@@ -552,7 +554,9 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VALA_413_PAYLOAD_TOO_LARGE` | 413 | Ingest payload too large | Reduce the request below the enforced limit reported in this problem and retry. |
 | `WYRD_VALA_413_QUERY_RESULT_TOO_LARGE` | 413 | Query result too large | Add a LIMIT or narrower filters for large result sets. |
 | `WYRD_VALA_413_VARIANT_TOO_LARGE` | 413 | Variant value too large | Keep each Variant value at most 8388608 encoded bytes (metadata plus value); split large payloads across rows. |
+| `WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY` | 422 | Bulk load unsupported table policy | Use the streaming ingest API for tables with unsupported bulk-load policies, or alter the table definition to remove the unsupported policy. |
 | `WYRD_VALA_422_QUERY_MEMORY_REQUEST_TOO_LARGE` | 422 | Query memory request too large | Reduce the requested range or query memory footprint; retrying unchanged will not succeed. |
+| `WYRD_VALA_429_BIFROST_BULK_LOAD_CAPACITY` | 429 | Bulk load capacity exceeded | Retry after a bounded delay, reduce concurrent bulk loads, or narrow the number of partitions per stream. |
 | `WYRD_VALA_429_INGEST_BUSY` | 429 | Ingest writer busy | The per-table ingest buffer is full. Back off and retry the full request; no rows were written. |
 | `WYRD_VALA_429_QUERY_ADMISSION_REJECTED` | 429 | Query admission rejected | Retry after the supplied bounded delay or reduce demand. |
 | `WYRD_VALA_429_QUERY_QUEUE_FULL` | 429 | Query queue full | Retry after capacity becomes available. |
@@ -567,6 +571,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VALA_500_SCHEMA_DRIFT` | 500 | Domain table schema fingerprint drift | A domain table schema changed without a coordinated migration. Restore the previous schema or run the migration runbook. |
 | `WYRD_VALA_502_QUERY_STREAM_INCOMPLETE` | 502 | Query stream incomplete | Discard partial output; retry because no terminal was observed. |
 | `WYRD_VALA_502_QUERY_STREAM_PROTOCOL` | 502 | Query stream protocol violation | Discard partial output and retry through a healthy server. |
+| `WYRD_VALA_503_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE` | 503 | Bulk load commit outcome indeterminate | Retry the bulk load with the same Idempotency-Key so the server can reconcile whether the snapshot committed. |
 | `WYRD_VALA_503_BIFROST_CATALOG_UNREACHABLE` | 503 | OLAP catalog unreachable | Check the catalog database connection and retry. |
 | `WYRD_VALA_503_BIFROST_STORAGE_UNREACHABLE` | 503 | OLAP object storage unreachable | Check the object storage configuration and credentials, then retry. |
 | `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` | 503 | Bifrost writer unavailable | The writer actor for this table is not running. Restart the write operation. |

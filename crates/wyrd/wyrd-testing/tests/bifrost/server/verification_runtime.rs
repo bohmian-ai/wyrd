@@ -82,6 +82,10 @@ use super::query::{ServerJourneyError, scheduled_context};
 
 /// Direct verification keeps running while queued capacity is held.
 mod isolated_capacity;
+/// Waits that run the production runtime until its work settles.
+mod settlement;
+
+use settlement::{settle_until, settled_sessions};
 
 /// Upper bound on the wait for the remote runner to settle the run.
 const WAIT: Duration = Duration::from_mins(1);
@@ -7846,32 +7850,10 @@ async fn settle_all(
     seed: &VerificationFixture,
     count: usize,
 ) -> Result<Vec<ExecutionRow>, ServerJourneyError> {
-    let runtime = VerificationRuntime::builder(server.state().verification_state())
-        .build()
-        .ok_or("the runtime did not compose")?;
-    let stop = CancellationToken::new();
-    let task = tokio::spawn(runtime.run(stop.clone()));
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let rows = loop {
-        let mut rows = Vec::with_capacity(count);
-        for execution in seed.executions().await? {
-            rows.push(seed.execution(execution).await?);
-        }
-        if rows.len() == count
-            && rows
-                .iter()
-                .all(|row| !["pending", "running", "retrying"].contains(&row.status.as_str()))
-        {
-            break rows;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("{count} executions never settled: {rows:?}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    stop.cancel();
-    tokio::time::timeout(WAIT, task).await??;
-    Ok(rows)
+    settle_until(server, seed, async |rows| {
+        Ok((rows.len() == count).then(|| rows.iter().map(|(_, row)| row.clone()).collect()))
+    })
+    .await
 }
 
 /// A completed execution's status returns its own canonical result through
@@ -8318,8 +8300,8 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
 /// The Verify execution page reads a session execution through
 /// `GET /v1/tenants/{tenantKey}/verification/executions/{id}` once per selection, then pages its
 /// recorded members through one analytical read. The `support` Service
-/// enqueues one conversation of one turn and another of fifty; the
-/// production runtime judges the turns and hands each group off once. Read
+/// enqueues one conversation of fifty turns and another of one; the
+/// production runtime judges the turns and each whole conversation. Read
 /// inside one caller span, the one-member execution is read twice and the
 /// fifty-member execution once: each lists exactly its own turns, and the
 /// later reads run no PostgreSQL statement the first did not, nor more of
@@ -8337,7 +8319,6 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
 async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_members()
 -> Result<(), ServerJourneyError> {
     use tracing::Instrument as _;
-    use wyrd_client::verify::Execution;
     use wyrd_spec::verification::execution::VerificationExecutionState;
 
     let statements = wyrd_testing::StatementCapture::installed(&["ui.execution"]);
@@ -8390,7 +8371,7 @@ async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_me
         .await?;
     let service = native_client(server, &token)?;
     let mut turns: BTreeMap<&str, Vec<ExecutionId>> = BTreeMap::new();
-    for (group, count) in [("one", 1), ("fifty", 50)] {
+    for (group, count) in [("fifty", 50), ("one", 1)] {
         for _ in 0..count {
             let accepted: Value = service
                 .request_json(
@@ -8410,17 +8391,7 @@ async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_me
                 .push(await_queued(&seed, &accepted).await?);
         }
     }
-    settle_all(server, &seed, 51 + 2).await?;
-    let mut sessions = BTreeMap::new();
-    for execution in seed.executions().await? {
-        let state = Execution::connect_with(execution, &admin)
-            .await?
-            .status()
-            .await?;
-        if let (Some(group), Some(_)) = (state.group_id, state.group) {
-            sessions.insert(group.to_string(), execution);
-        }
-    }
+    let sessions = settled_sessions(server, &seed, &admin, &turns).await?;
 
     let reader = server.bootstrap_user("members-reader", &["admin"]).await?;
     let jwt = reader.jwt().ok_or("a user carries a token")?.to_owned();

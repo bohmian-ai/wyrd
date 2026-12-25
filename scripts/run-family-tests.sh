@@ -55,4 +55,18 @@ if [[ " ${cargo_args[*]} " == *" wyrd-storage "* ]]; then
   cargo_args+=("-E" "not (package(wyrd-storage) and binary(integration) and test(/^(integration_(azurite|gcs|rustfs)::|handle_crud::(azure|gcs|s3)_)/))")
 fi
 
-exec cargo nextest run --locked "${cargo_args[@]}"
+cargo nextest run --locked "${cargo_args[@]}"
+
+# This ignored case needs a deployment origin the other server tests must not
+# see, so it runs in its own invocation with that origin set.
+if [[ " ${cargo_args[*]} " == *" wyrd-testing "* ]]; then
+  WYRD_PUBLIC_URL=https://console.example.test:8443 cargo nextest run --locked \
+    -p wyrd-testing --test server_transport --test-threads=1 --run-ignored=only \
+    -E 'test(=pg_router_smoke::console_configured_origin)'
+fi
+
+# The families share one hosted runner whose disk cannot hold every family's
+# test binaries, and no later family reuses a finished one.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  python3 "$(dirname "${BASH_SOURCE[0]}")/rust-disk.py" clean-test-binaries
+fi

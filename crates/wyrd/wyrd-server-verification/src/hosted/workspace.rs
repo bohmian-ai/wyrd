@@ -1744,8 +1744,6 @@ impl Workspace {
         references: &EvidenceReferences,
     ) -> Result<Value, ToolError> {
         let units = self.evidence(path)?;
-        #[cfg(test)]
-        let _pressure = pg_tests::pressure_after_projection();
         let mut out = Collected::new(
             &json!({"path": path, "units": [], "next": usize::MAX}),
             self.limits.tool_result_max_bytes,

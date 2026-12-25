@@ -10,8 +10,10 @@ mod pg_tests {
 
     use chrono::{Datelike as _, Timelike as _, Utc};
     use sqlx::postgres::PgListener;
+    use tracing::Instrument as _;
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::statements::StatementCapture;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::accounting::{AccountingPeriod, BudgetExhaustionAction, Decimal};
     use wyrd_spec::gateway::CurrencyCode;
@@ -491,6 +493,149 @@ mod pg_tests {
         assert_eq!(foreign, None, "pricing never crosses tenants");
     }
 
+    /// The startup capacity pass lists only budgeted tenants with no storage
+    /// summary. Its insert writes nothing and hints no replica once the budget
+    /// is disabled, claims no reconciled hour, and keeps an existing summary.
+    ///
+    /// # Panics
+    /// Panics when a fixture write or read fails, an unbudgeted or measured
+    /// tenant is listed, or the insert writes for a disabled budget, claims
+    /// reconciled history or replaces a summary.
+    #[tokio::test]
+    async fn startup_capacity_measures_only_live_unmeasured_budgets() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let operator = fixture.operator_pool();
+        let budgeted = seed(&fixture, "budgeted").await;
+        let idle = seed(&fixture, "idle").await;
+        let revision = policy(&fixture, budgeted).await.revision;
+        let enabled = write(&fixture, budgeted, revision, &rejecting_storage())
+            .await
+            .expect("budget writes");
+        let list = || async {
+            tenant_policies::budget_measurement_page(operator, None)
+                .await
+                .expect("page reads")
+                .unmeasured
+        };
+        let listed = list().await;
+        assert!(listed.contains(&budgeted), "{listed:?}");
+        assert!(!listed.contains(&idle), "{listed:?}");
+
+        let now = Utc::now();
+        let insert = |bytes| async move {
+            let summary = TenantStorageSummaryRow {
+                data_tenant_id: budgeted.as_uuid(),
+                standalone_bytes: bytes,
+                bifrost_bytes: 0,
+                stored_bytes: bytes,
+                measured_at: now,
+                reconciled_through: None,
+            };
+            tenant_policies::insert_tenant_storage_summary(operator, &summary)
+                .await
+                .expect("the startup insert runs");
+        };
+        let stored = || async {
+            tenant_policies::read_tenant_storage_summary_operator(operator, budgeted)
+                .await
+                .expect("summary reads")
+        };
+
+        // The budget is disabled between the listing and the insert.
+        let disabled = write(
+            &fixture,
+            budgeted,
+            enabled.revision,
+            &TenantResourcePolicyV1::default(),
+        )
+        .await
+        .expect("budget disables");
+        let mut listener = PgListener::connect_with(&superuser)
+            .await
+            .expect("listener connects");
+        listener
+            .listen("wyrd_tenant_policy")
+            .await
+            .expect("listener subscribes");
+        insert(700).await;
+        assert_eq!(stored().await, None, "a disabled budget is not measured");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.recv())
+                .await
+                .is_err(),
+            "a disabled budget hints no replica"
+        );
+
+        write(&fixture, budgeted, disabled.revision, &rejecting_storage())
+            .await
+            .expect("budget re-enables");
+        insert(900).await;
+        insert(1).await;
+        let kept = stored().await.expect("the budget is measured");
+        assert_eq!(kept.standalone_bytes, 900, "an existing summary is kept");
+        assert_eq!(kept.reconciled_through, None, "no history was reconciled");
+        let listed = list().await;
+        assert!(!listed.contains(&budgeted), "{listed:?}");
+    }
+
+    /// A startup page costs one statement for 1 or 50 budgeted tenants, and
+    /// past a full page the next one continues without gap or repeat.
+    ///
+    /// # Panics
+    /// Panics when seeding fails, the statement count grows with rows, or a
+    /// tenant is missed or listed twice.
+    #[tokio::test]
+    async fn budget_measurement_pages_are_bounded_and_complete() {
+        let capture = StatementCapture::installed(&["budget_measurement"]);
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let page = |after| {
+            tenant_policies::budget_measurement_page(fixture.operator_pool(), after)
+                .instrument(tracing::info_span!("budget_measurement"))
+        };
+        let mut tenants: Vec<Uuid> = Vec::new();
+        for (total, pages) in [(1, 1), (50, 1), (300, 2)] {
+            let added: Vec<Uuid> = sqlx::query_scalar(
+                "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+                 SELECT wyrd.uuid_v7(), 'paged-' || g, 'Paged', 'active'
+                   FROM generate_series($1::int, $2::int) g
+                 RETURNING data_tenant_id",
+            )
+            .bind(i32::try_from(tenants.len()).expect("count") + 1)
+            .bind(total)
+            .fetch_all(&superuser)
+            .await
+            .expect("tenants seed");
+            let budgeted = sqlx::query(
+                "UPDATE wyrd.tenant_policies
+                    SET resources = '{\"object_storage\": {\"bytes\": 1000}}'
+                  WHERE data_tenant_id = ANY($1)",
+            )
+            .bind(&added)
+            .execute(&superuser)
+            .await
+            .expect("budgets seed");
+            assert_eq!(budgeted.rows_affected(), added.len() as u64);
+            tenants.extend(added);
+            tenants.sort_unstable();
+
+            let mut listed = Vec::new();
+            let mut after = None;
+            loop {
+                let read = page(after).await.expect("page reads");
+                listed.extend(read.unmeasured.iter().map(DataTenantId::as_uuid));
+                after = read.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(listed, tenants, "each tenant lists once, in order");
+            let statements = capture.take();
+            assert_eq!(statements.len(), pages, "{total} tenants: {statements:?}");
+        }
+    }
+
     /// Policy, changed ingress totals, and storage summary updates hint
     /// replicas after commit while unchanged ingress heartbeats stay quiet.
     /// Deleting a tenant cascades all policy and usage rows and hints removal.
@@ -610,7 +755,7 @@ mod pg_tests {
                 bifrost_bytes: 300,
                 stored_bytes: 1_200,
                 measured_at: now,
-                reconciled_through: now,
+                reconciled_through: Some(now),
             },
         )
         .await

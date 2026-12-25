@@ -619,6 +619,49 @@ def _load_mise_tasks(root: str) -> dict[str, dict]:
         return tomllib.load(manifest).get("tasks", {})
 
 
+def _expand_shell_functions(script: str) -> str:
+    """Inline simple shell functions that take positional arguments (`$1`, `$2`, ...).
+
+    Removes uninvoked parameterized bodies so helper wrappers like `sdk_phase`
+    contribute their concrete call-site filters rather than literal `$1`.
+    """
+    func_pattern = re.compile(
+        r"^([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{\n(.*?)\n\}\s*$",
+        re.MULTILINE | re.DOTALL,
+    )
+    functions: dict[str, str] = {}
+
+    def _collect(match: re.Match[str]) -> str:
+        name, body = match.group(1), match.group(2)
+        if re.search(r"\$[1-9]\b|\$\{[1-9]\}", body):
+            functions[name] = body
+            return ""
+        return match.group(0)
+
+    stripped = func_pattern.sub(_collect, script)
+    if not functions:
+        return script
+
+    expanded_lines: list[str] = []
+    for line in stripped.splitlines():
+        s = line.strip()
+        matched = False
+        if s and not s.startswith("#"):
+            try:
+                toks = shlex.split(s, comments=True)
+            except ValueError:
+                toks = []
+            if toks and toks[0] in functions:
+                body = functions[toks[0]]
+                for idx, arg in enumerate(toks[1:], start=1):
+                    body = body.replace(f"${{{idx}}}", arg).replace(f"${idx}", arg)
+                expanded_lines.append(body)
+                matched = True
+        if not matched:
+            expanded_lines.append(line)
+    return "\n".join(expanded_lines)
+
+
 def _split_shell_commands(script: str) -> list[list[str]]:
     """Split a shell snippet into tokenized commands, unwrapping `bash -lc` strings."""
     cleaned = script.replace("\\\n", " ")
@@ -942,7 +985,8 @@ def _extract_command_metadata(
             before = (len(targets), len(features), len(filters))
             if script_path is not None and script_path not in seen_scripts:
                 seen_scripts.add(script_path)
-                for inner_cmd in _split_shell_commands(script_path.read_text(encoding="utf-8")):
+                expanded_script = _expand_shell_functions(script_path.read_text(encoding="utf-8"))
+                for inner_cmd in _split_shell_commands(expanded_script):
                     _extract_command_metadata(
                         inner_cmd,
                         targets,

@@ -1702,13 +1702,25 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                             "ci (gate:rust:families)": [storage_exclusion, origin_filter],
                             "python (macos-15 / py3.13)": ["-m not tensorflow", "-m tensorflow"],
                             "image (ubuntu-24.04)": [
-                                "test(=startup_image_journey::$1)",
+                                "test(=startup_image_journey::startup_image_write)",
+                                "test(=startup_image_journey::startup_image_verify)",
+                                "test(=identity_ui_e2e::production_ui_container_journey)",
+                            ],
+                            "image (ubuntu-24.04-arm)": [
+                                "test(=startup_image_journey::startup_image_write)",
+                                "test(=startup_image_journey::startup_image_verify)",
                                 "test(=identity_ui_e2e::production_ui_container_journey)",
                             ],
                             "image (rocky-9-amd64)": [
-                                "test(=startup_image_journey::$1)",
+                                "test(=startup_image_journey::startup_image_write)",
+                                "test(=startup_image_journey::startup_image_verify)",
                                 "test(=identity_ui_e2e::production_ui_container_journey)",
                             ],
+                        },
+                        absent_filters={
+                            "image (ubuntu-24.04)": ["test(=startup_image_journey::$1)"],
+                            "image (ubuntu-24.04-arm)": ["test(=startup_image_journey::$1)"],
+                            "image (rocky-9-amd64)": ["test(=startup_image_journey::$1)"],
                         },
                     )
                 ),

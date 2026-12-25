@@ -90,8 +90,8 @@ pub use role_bindings::{
     list_scope_bindings, replace_idp_user_bindings, subject_scopes,
 };
 pub use roles::{
-    RoleRow, RoleSelection, delete_role, insert_role, role_by_id, role_by_name, role_holder_counts,
-    role_page, role_total, roles_by_name, set_role_description,
+    RoleRow, RoleSelection, create_role, delete_role, insert_role, role_by_id, role_by_name,
+    role_holder_counts, role_page, role_total, roles_by_name, set_role_description,
 };
 pub use service_accounts::{
     ApiKeyLookupRow, ApiKeyOwner, ApiKeyStatus, ServiceAccountPrincipalRow, api_key_by_prefix,

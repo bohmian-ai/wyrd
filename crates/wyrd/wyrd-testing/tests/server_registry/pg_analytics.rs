@@ -1913,6 +1913,20 @@ async fn declare_checkout(server: &WyrdTestServer, jwt: &str) -> Value {
 /// # Panics
 /// Panics when the declaration is refused.
 async fn declare_service(server: &WyrdTestServer, jwt: &str, name: &str, version: &str) -> Value {
+    declare_charts(server, jwt, (name, version), &json!([])).await
+}
+
+/// Declare Service `name` at `version` with its own `charts` as `jwt` and
+/// return its UID.
+///
+/// # Panics
+/// Panics when the declaration is refused.
+async fn declare_charts(
+    server: &WyrdTestServer,
+    jwt: &str,
+    (name, version): (&str, &str),
+    charts: &Value,
+) -> Value {
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
@@ -1925,7 +1939,7 @@ async fn declare_service(server: &WyrdTestServer, jwt: &str, name: &str, version
             json!({"submissions": [{
                 "apiVersion": "wyrd/v1", "kind": "Service",
                 "metadata": {"name": name, "version": version},
-                "spec": {"service_type": "agent"},
+                "spec": {"service_type": "agent", "charts": charts},
                 "artifacts": []
             }]})
             .to_string(),
@@ -2043,6 +2057,183 @@ async fn service_charts_and_their_family_dashboard_run_in_one_request() {
     }
     // No Card; the family dashboard and its chart pins once each.
     assert_eq!(costs, [[0, 2], [0, 2], [0, 2]]);
+}
+
+/// Run the Service preset of the version `uid` over the last hour.
+///
+/// # Panics
+/// Panics when the route cannot be reached.
+async fn run_service(server: &WyrdTestServer, jwt: &str, uid: &Value) -> (StatusCode, Value) {
+    send(
+        server,
+        jwt,
+        Method::POST,
+        "/analytics/dashboards/execute",
+        Some(json!({
+            "preset": {"service": {"service_uid": uid}},
+            "selections": {"range": {"last": "1h"}}
+        })),
+    )
+    .await
+}
+
+/// The Service preset runs the charts of the exact version it names, in
+/// declared order and over the whole family's rows, beside the family's
+/// charts: four starters until the family saves a layout, and nothing once it
+/// saved an empty one. A failed declared chart keeps its siblings, repeated
+/// declared reads run once, and the Service is read once however many charts
+/// it declares. An exact-version reader is refused, never given the starters.
+///
+/// # Panics
+/// Panics when seeding or a route fails, or a panel, value or count differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_preset_runs_one_version_beside_its_family_or_starters() {
+    StatementLog::install();
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("test server starts");
+    server
+        .ensure_traces_spans_table_for_test(server.data_tenant_id())
+        .await
+        .expect("traces table provisions");
+    let (_, alice) = user(&server, "sp-alice", &["admin"]).await;
+    write_service_spans(&server, &alice, ("checkout", "2.0.0"), &[2, 5]).await;
+    write_service_spans(&server, &alice, ("search", "1.0.0"), &[2]).await;
+    let stat = |name: &str, sql: &str| {
+        json!({
+            "name": name,
+            "title": name,
+            "chart": {"visualization": {"type": "stat", "y": "n"}, "query": {"inline": {"sql": sql, "parameters": []}}}
+        })
+    };
+    let count = "SELECT count(*) AS n FROM bifrost.traces.spans";
+    let small = declare_charts(
+        &server,
+        &alice,
+        ("checkout", "1.0.0"),
+        &json!([
+            stat("zeta", count),
+            stat("broken", "SELECT missing AS n FROM bifrost.traces.spans"),
+            stat("alpha", count),
+        ]),
+    )
+    .await;
+    let many: Vec<Value> = (0..25)
+        .map(|index| {
+            stat(
+                &format!("chart-{index}"),
+                &format!("{count} WHERE '{index}' <> ''"),
+            )
+        })
+        .collect();
+    let large = declare_charts(&server, &alice, ("checkout", "3.0.0"), &json!(many)).await;
+
+    let ids = |execution: &Value| -> Vec<String> {
+        execution["panels"]
+            .as_array()
+            .expect("panels")
+            .iter()
+            .map(|panel| panel["id"].as_str().expect("panel id").to_owned())
+            .collect()
+    };
+    let mut costs = Vec::new();
+    // Four starters and each version's distinct declared reads; the broken
+    // chart is refused while planning.
+    for (uid, declared, reads) in [(&small, 3, 1 + 4), (&large, 25, 25 + 4)] {
+        let before = server.bifrost_read_decision_count().await.expect("reads");
+        let ((status, run), executed) =
+            StatementLog::capture(run_service(&server, &alice, uid)).await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        assert_eq!(ids(&run).len(), declared, "{run}");
+        assert!(run["family"]["asset"].is_null(), "{run}");
+        assert_eq!(
+            ids(&run["family"]),
+            ["operations", "errors", "duration", "verification"]
+        );
+        let ran = server.bifrost_read_decision_count().await.expect("reads") - before;
+        assert_eq!(ran, reads, "{run}");
+        costs.push([
+            executed.count("FROM wyrd.cards"),
+            executed.count("analytics_"),
+        ]);
+    }
+    assert_eq!(costs, [[1, 1], [1, 1]], "one Card and one layout lookup");
+
+    let (_, run) = run_service(&server, &alice, &small).await;
+    assert_eq!(ids(&run), ["zeta", "broken", "alpha"], "declared order");
+    let first = |at: usize| run["panels"][at]["outcome"]["result"]["rows"][0][0].clone();
+    assert_eq!(
+        [first(0), first(2)],
+        [json!(2), json!(2)],
+        "both checkout spans of version 2.0.0 and no search span: {run}"
+    );
+    assert_eq!(run["panels"][1]["outcome"]["state"], "failed", "{run}");
+    let starter = |at: usize, column: usize| {
+        run["family"]["panels"][at]["outcome"]["result"]["rows"][0][column]
+            .as_f64()
+            .unwrap_or_else(|| panic!("no value in {run}"))
+    };
+    let bucket = run["family"]["bucket"].as_str().expect("bucket");
+    assert_eq!(bucket, "1 minute", "the rate below divides by it");
+    assert!((starter(0, 1) - 2.0 / 60.0).abs() < 1e-9, "{run}");
+    assert!(starter(1, 1).abs() < 1e-9, "no ERROR span: {run}");
+    assert!((starter(2, 1) - 1.0).abs() < 1e-9, "p50 in ms: {run}");
+
+    let (status, saved) = send(
+        &server,
+        &alice,
+        Method::POST,
+        "/analytics/assets",
+        Some(json!({
+            "title": "checkout charts",
+            "definition": empty_dashboard(),
+            "association": {"service_family": {"name": "checkout"}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, run) = run_service(&server, &alice, &small).await;
+    assert_eq!(
+        run["family"]["asset"]["summary"]["id"],
+        saved["summary"]["id"]
+    );
+    assert_eq!(
+        run["family"]["panels"],
+        json!([]),
+        "saved empty stays empty"
+    );
+
+    let reference: wyrd_spec::reference::CardRef = serde_json::from_value(
+        json!({"kind": "Service", "name": "checkout", "version": "1.0.0", "uid": small}),
+    )
+    .expect("reference");
+    let uid = wyrd_spec::ids::CardUid::new(small.as_str().expect("uid")).expect("uid");
+    server
+        .seed_role(
+            "checkout_v1_charts",
+            &[
+                wyrd_spec::auth::Permission {
+                    resource: wyrd_spec::auth::Resource::Cards,
+                    action: wyrd_spec::auth::Action::Read,
+                    scope: wyrd_spec::auth::PermissionScope::Card(
+                        wyrd_spec::auth::CardPermissionScope::exact(&reference, uid),
+                    ),
+                },
+                wyrd_spec::auth::Permission::bifrost_query_read(),
+            ],
+        )
+        .await
+        .expect("role seeds");
+    let (_, reader) = user(&server, "sp-reader", &["checkout_v1_charts"]).await;
+    let (status, refused) = run_service(&server, &reader, &small).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (
+            StatusCode::NOT_FOUND,
+            Some("WYRD_REGISTRY_404_CARD_NOT_FOUND")
+        ),
+        "{refused}"
+    );
 }
 
 /// The dashboard's range reaches a saved chart only through the query's
@@ -3305,6 +3496,14 @@ async fn a_preset_refuses_every_other_selection_of_what_runs() {
         (
             json!({"preset": "home_starters", "definition": board}),
             "preset",
+        ),
+        (
+            json!({"preset": {"service": {"service_uid": Uuid::now_v7()}}, "family": true}),
+            "family",
+        ),
+        (
+            json!({"preset": {"service": {"service_uid": Uuid::now_v7()}}, "selections": {"service": "checkout"}}),
+            "selections.service",
         ),
         (json!({}), "definition"),
     ] {

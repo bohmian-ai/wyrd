@@ -22,10 +22,15 @@ import {
 } from '@tanstack/react-router';
 import { PageHeader, ProblemNotice } from './components/ui/core';
 import {
+  GATEWAY_WINDOWS,
   OBSERVE_DEFAULT_RANGE_MS,
   VERIFY_DEFAULT_RANGE_MS,
+  gatewayWindowRange,
+  parseCardSearch,
+  parseCardsSearch,
   parseDashboardSearch,
   parseExecutionSearch,
+  parseGatewaySearch,
   parseHomeSearch,
   parseObserveSearch,
   parseQuerySearch,
@@ -34,6 +39,9 @@ import {
   parseTraceSearch,
   parseUsageSearch,
   parseVerifySearch,
+  type CardSearch,
+  type CardsSearch,
+  type GatewaySearch,
   type ObserveSearch,
   type RawSearch,
   type SearchResult,
@@ -173,7 +181,10 @@ function ValidatedSearch<T>({
 }
 
 const verifySearch: SearchParser<VerifySearch> = (_params, search) => parseVerifySearch(search);
+const gatewaySearch: SearchParser<GatewaySearch> = (_params, search) => parseGatewaySearch(search);
 const observeSearch: SearchParser<ObserveSearch> = (_params, search) => parseObserveSearch(search);
+const cardsSearch: SearchParser<CardsSearch> = (_params, search) => parseCardsSearch(search);
+const cardSearch: SearchParser<CardSearch> = (_params, search) => parseCardSearch(search);
 const homeSearch: SearchParser<RawSearch> = (_params, search) => parseHomeSearch(search);
 const usageSearch: SearchParser<UsageSearch> = (_params, search) => parseUsageSearch(search);
 const querySearch: SearchParser<RawSearch> = (_params, search) => parseQuerySearch(search);
@@ -369,6 +380,32 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
+  const cardsEntry = createGuardedLoader(() => import('./features/cards/CardsPage'), getRouter);
+  const tenantCardsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/cards',
+    validateSearch: canonicalSearch(parseCardsSearch),
+    beforeLoad: cardsEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Cards" parse={cardsSearch}>
+        {(search) => cardsEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const cardEntry = createGuardedLoader(() => import('./features/cards/CardPage'), getRouter);
+  const tenantCardRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/cards/detail',
+    validateSearch: canonicalSearch(parseCardSearch),
+    beforeLoad: cardEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Card" parse={cardSearch}>
+        {(search) => cardEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
   const queryEntry = createGuardedLoader(() => import('./features/query/QueryPage'), getRouter);
   const tenantQueryRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -436,6 +473,70 @@ export function createSpaRouter(controller: SessionController) {
     component: () => accountEntry.render({ controller }),
   });
 
+  const peopleEntry = createGuardedLoader(() => import('./routes/tenant/PeoplePage'), getRouter);
+  const tenantPeopleRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/people',
+    validateSearch: (search: Record<string, unknown>) => ({
+      tab: search.tab === 'invitations' ? ('invitations' as const) : undefined,
+      q: optionalText(search.q),
+      role: optionalText(search.role),
+      after: optionalText(search.after),
+      person: optionalText(search.person),
+    }),
+    beforeLoad: peopleEntry.guard,
+    component: () => peopleEntry.render({}),
+  });
+
+  const rolesEntry = createGuardedLoader(() => import('./routes/tenant/RolesPage'), getRouter);
+  const tenantRolesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/roles',
+    validateSearch: (search: Record<string, unknown>) => ({
+      q: optionalText(search.q),
+      after: optionalText(search.after),
+      open: optionalText(search.open),
+    }),
+    beforeLoad: rolesEntry.guard,
+    component: () => rolesEntry.render({}),
+  });
+
+  const serviceAccountsEntry = createGuardedLoader(() => import('./routes/tenant/ServiceAccountsPage'), getRouter);
+  const tenantServiceAccountsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/service-accounts',
+    validateSearch: (search: Record<string, unknown>) => ({
+      after: optionalText(search.after),
+      account: optionalText(search.account),
+    }),
+    beforeLoad: serviceAccountsEntry.guard,
+    component: () => serviceAccountsEntry.render({}),
+  });
+
+  const gatewayEntry = createGuardedLoader(() => import('./features/gateway/GatewayPage'), getRouter);
+  const tenantGatewayRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/gateway',
+    validateSearch: canonicalSearch(parseGatewaySearch),
+    beforeLoad: ({ location }) => {
+      const parsed = parseGatewaySearch(location.search);
+      // Usage is read over one window that stays fixed while its panels load and its models page.
+      if (parsed.ok && (parsed.value.tab ?? 'overview') === 'overview' && parsed.value.from === undefined) {
+        throw redirect({
+          to: location.pathname as never,
+          search: { ...parsed.value, ...gatewayWindowRange(GATEWAY_WINDOWS[1]) } as never,
+          replace: true,
+        });
+      }
+      return gatewayEntry.guard();
+    },
+    component: () => (
+      <ValidatedSearch title="Gateway" parse={gatewaySearch}>
+        {(search) => gatewayEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
   const usageEntry = createGuardedLoader(() => import('./routes/tenant/UsagePage'), getRouter);
   const tenantUsageRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -486,7 +587,7 @@ export function createSpaRouter(controller: SessionController) {
     component: () => expirationEntry.render({}),
   });
 
-  // Honest destination routes for the remaining 6 rail links (no fabricated data).
+  // Honest destination routes for the remaining rail links (no fabricated data).
   const placeholderEntry = createGuardedLoader(() => import('./routes/tenant/PlaceholderPage'), getRouter);
   const placeholder = (path: string, title: string) =>
     createRoute({
@@ -575,6 +676,10 @@ export function createSpaRouter(controller: SessionController) {
       tenantHomeRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
+      tenantPeopleRoute,
+      tenantRolesRoute,
+      tenantServiceAccountsRoute,
+      tenantGatewayRoute,
       tenantSignInRoute,
       tenantSecretsRoute,
       tenantExpirationRoute,
@@ -587,9 +692,9 @@ export function createSpaRouter(controller: SessionController) {
       tenantDashboardsRoute,
       tenantDashboardRoute,
       tenantShortLinkRoute,
-      placeholder('/cards', 'Registry'),
+      tenantCardsRoute,
+      tenantCardRoute,
       placeholder('/pulls', 'Review'),
-      placeholder('/settings/gateway', 'Gateway'),
     ]),
   ]);
 

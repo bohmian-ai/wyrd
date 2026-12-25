@@ -3,6 +3,7 @@
  * a tenant API client that seeds real Cards, executions and telemetry, and one
  * Chromium page per journey. Callers own navigation and assertions.
  */
+import { createHash } from 'node:crypto';
 import { chromium, type BrowserContext, type BrowserContextOptions, type Locator, type Page } from 'playwright';
 import { expect } from 'vitest';
 import { browserContext, createHumanUser, exchangeApiKey, submitPasswordLogin } from './browser';
@@ -164,6 +165,16 @@ export class TenantApi {
     return new TenantApi(fixture, tenant, await exchangeApiKey(fixture.server, tenant.adminKey));
   }
 
+  /** This API under a new credential of the Service itself, whose verifications are recorded as its own. */
+  async asService(name: string, uid: string): Promise<TenantApi> {
+    const { credential } = await this.ok('POST', '/principals', {
+      name: unique('runtime'),
+      assignments: [{ role: 'editor', scope: 'all' }],
+      workload_restriction: { mode: 'family', kind: 'Service', name },
+    });
+    return new TenantApi(this.fixture, this.tenant, await exchangeApiKey(this.fixture.server, String(credential), uid));
+  }
+
   /** The tenant's API path for `path`. */
   path(path: string): string {
     return `/v1/tenants/${encodeURIComponent(this.tenant.key)}${path}`;
@@ -190,11 +201,37 @@ export class TenantApi {
     return json;
   }
 
-  /** Register version 1.0.0 of one Card and return its uid. */
-  async card(kind: 'Service' | 'Prompt' | 'Verifier', name: string, spec: unknown): Promise<string> {
-    const submission = { apiVersion: 'wyrd/v1', kind, metadata: { name, version: '1.0.0' }, spec, artifacts: [] };
-    const { root } = await this.ok('POST', '/cards', { submissions: [submission] });
-    return (root as { uid: string }).uid;
+  /** Register one Card version, storing `files` with it, and return its uid. */
+  async card(
+    kind: 'Service' | 'Prompt' | 'Verifier' | 'Agent' | 'Model' | 'Data' | 'Mcp' | 'Repository',
+    name: string,
+    spec: unknown,
+    version = '1.0.0',
+    files: Readonly<Record<string, Uint8Array>> = {},
+  ): Promise<string> {
+    const artifacts = Object.entries(files).map(([relative_path, bytes]) => ({
+      relative_path,
+      sha256: createHash('sha256').update(bytes).digest('base64'),
+      size_bytes: bytes.length,
+    }));
+    const submission = { apiVersion: 'wyrd/v1', kind, metadata: { name, version }, spec, artifacts };
+    const { root, upload_plans } = (await this.ok('POST', '/cards', { submissions: [submission] })) as {
+      root: { uid: string };
+      upload_plans: Array<{ entries: Array<{ relative_path: string; upload_id: string; plan: { data: { put_url: string } } }> }>;
+    };
+    const entries = upload_plans.flatMap((plan) => plan.entries);
+    if (entries.length !== artifacts.length) throw new Error(`${name} was planned ${entries.length} uploads`);
+    for (const { relative_path, upload_id, plan } of entries) {
+      const stored = await fetch(new URL(plan.data.put_url, this.fixture.server), {
+        method: 'PUT',
+        headers: { 'x-wyrd-access-token': `Bearer ${this.token}` },
+        body: files[relative_path] as Uint8Array<ArrayBuffer>,
+      });
+      if (!stored.ok) throw new Error(`PUT ${relative_path} answered ${stored.status}: ${await stored.text()}`);
+      await this.ok('POST', `/cards/upload/${upload_id}/complete`, { protocol: 'single_put', data: {} });
+    }
+    if (entries.length > 0) await this.ok('POST', `/cards/${root.uid}/complete`);
+    return root.uid;
   }
 
   prompt(name: string): Promise<string> {
@@ -230,8 +267,8 @@ export class TenantApi {
   }
 
   /** Save revision 1 of an analytics asset and return its id. */
-  async asset(title: string, definition: unknown): Promise<string> {
-    const { summary } = await this.ok('POST', '/analytics/assets', { title, definition });
+  async asset(title: string, definition: unknown, association?: unknown): Promise<string> {
+    const { summary } = await this.ok('POST', '/analytics/assets', { title, definition, association });
     return (summary as { id: string }).id;
   }
 

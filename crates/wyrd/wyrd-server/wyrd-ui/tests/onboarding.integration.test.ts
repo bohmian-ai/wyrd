@@ -402,26 +402,23 @@ test('the administrator invites a teammate who enrolls and approves a CLI sign-i
   const admin = await visitor();
   try {
     await signIn(admin.page, slug, ws.username, ws.password);
-    // Authenticated invitation setup via the tenant API (Settings -> People UI returns in TASK-008).
-    const inviteStatus = await admin.page.evaluate(
-      async ([tenant, email]) => {
-        const res = await fetch(`/v1/tenants/${encodeURIComponent(tenant)}/principals/users/invitations`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'content-type': 'application/json',
-            'idempotency-key': crypto.randomUUID(),
-          },
-          body: JSON.stringify({
-            recipients: [email],
-            assignments: [{ role: 'viewer', scope: 'all' }],
-          }),
-        });
-        return { status: res.status, text: await res.text() };
-      },
-      [slug, teammate] as const,
-    );
-    expect([200, 201], inviteStatus.text).toContain(inviteStatus.status);
+    await admin.page.goto(`${journey.origin}/t/${slug}/settings/people`);
+    await admin.page.getByRole('button', { name: 'Invite people' }).click();
+    const dialog = admin.page.getByRole('dialog', { name: 'Invite people' });
+    const send = dialog.getByRole('button', { name: 'Send invitation' });
+    await dialog.getByLabel('Email addresses').fill(teammate);
+    // An invitation without a role cannot be sent.
+    expect(await send.isDisabled()).toBe(true);
+    await dialog.getByRole('button', { name: /^Role / }).click();
+    await dialog.getByRole('option', { name: 'viewer', exact: true }).click();
+    await send.click();
+    const issued = admin.page.getByRole('dialog', { name: 'Invitation ready' });
+    await expect.poll(() => issued.innerText()).toContain('Emailed');
+    expect(await issued.locator('[data-secret]').innerText()).toContain('#invitation=');
+    await issued.getByRole('button', { name: 'Done' }).click();
+    expect(await admin.page.locator('[data-secret]').count()).toBe(0);
+    await admin.page.getByRole('button', { name: /^Invitations 1/ }).click();
+    await expect.poll(() => admin.page.getByRole('table', { name: 'Invitations' }).innerText()).toContain(teammate);
   } finally {
     await admin.context.close();
   }
@@ -454,6 +451,29 @@ test('the administrator invites a teammate who enrolls and approves a CLI sign-i
     });
     expect(me.status).toBe(200);
     expect(((await me.json()) as { username: string }).username).toBe('teammate');
+
+    // The administrator finds the enrolled teammate and suspends them, which ends the approved sign-in.
+    const again = await visitor();
+    try {
+      await signIn(again.page, slug, ws.username, ws.password);
+      await again.page.goto(`${journey.origin}/t/${slug}/settings/people`);
+      await again.page.getByRole('table', { name: 'People' }).getByRole('button', { name: 'teammate', exact: true }).click();
+      const details = again.page.getByRole('complementary', { name: 'Person details' });
+      await details.getByRole('button', { name: 'Suspend' }).click();
+      const confirm = again.page.getByRole('dialog', { name: 'Suspend teammate?' });
+      await confirm.getByRole('button', { name: 'Suspend', exact: true }).click();
+      expect(await confirm.isVisible(), 'a reason is required').toBe(true);
+      await confirm.getByLabel('Reason').fill('Left the team');
+      await confirm.getByRole('button', { name: 'Suspend', exact: true }).click();
+      await expect.poll(() => details.innerText()).toContain('Suspended');
+      await expect.poll(() => again.page.locator('main').innerText()).toContain('1 active · 1 suspended');
+    } finally {
+      await again.context.close();
+    }
+    const refused = await fetch(`${journey.server}/v1/tenants/${slug}/principals/me`, {
+      headers: { 'x-wyrd-access-token': `Bearer ${token.access_token}` },
+    });
+    expect(refused.status).toBe(401);
   } finally {
     await context.close();
   }

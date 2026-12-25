@@ -19,7 +19,7 @@ use wyrd_spec::ids::{CardUid, TenantSlug};
 use wyrd_spec::registry::StoredArtifactEntry;
 use wyrd_spec::storage::{
     AbortResponse, AzureBlockBlobComplete, DownloadInitRequest, DownloadInitResponse, DownloadPlan,
-    MultipartComplete, ObjectDetail, ObjectState, PartUrlResponse, StorageBackendKind,
+    EffectTime, MultipartComplete, ObjectDetail, ObjectState, PartUrlResponse, StorageBackendKind,
     StoredObjectRef, UploadCompleteRequest, UploadCompleteResponse, UploadId, UploadIdParseError,
     UploadInitRequest, UploadInitResponse, UploadPlan, WireProtocol,
 };
@@ -748,8 +748,10 @@ async fn finish_upload(
                 content_type: stored.content_type.clone(),
                 sse_marker: stored.sse_marker.clone(),
                 intake_id: Some(upload_id),
-                recorded_at: Some(completed_at),
-                began_at: Some(row.created_at),
+                time: EffectTime::Database {
+                    began_at: row.created_at,
+                    recorded_at: completed_at,
+                },
             },
         ));
     }
@@ -807,7 +809,7 @@ pub async fn put_file(
         upload_id: Some(upload_id.to_string()),
         sha256: Some(digest.clone()),
         intake_id: Some(upload_id.to_string()),
-        recorded_at: Some(created_at),
+        time: EffectTime::At(created_at),
         ..ObjectDetail::default()
     };
     storage

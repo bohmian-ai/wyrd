@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::storage::{ObjectDetail, ObjectOrigin, ObjectState, StorageBackendKind};
+use wyrd_spec::storage::{EffectTime, ObjectDetail, ObjectOrigin, ObjectState, StorageBackendKind};
 
 /// Error returned by [`StorageHandle::health_probe`].
 #[derive(Debug, thiserror::Error)]
@@ -623,7 +623,7 @@ impl StorageHandle {
                 state,
                 size_bytes,
                 ObjectDetail {
-                    recorded_at: Some(observed_at),
+                    time: EffectTime::At(observed_at),
                     ..ObjectDetail::default()
                 },
             )

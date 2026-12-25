@@ -33,7 +33,7 @@ use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::ids::{CardName, CardUid, DataTenantId};
 use wyrd_spec::reference::{CardRef, InlineableRef};
 use wyrd_spec::registry::{CardLifecycleStatus, CardListOrder, DeclarationOutcomeKind};
-use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+use wyrd_spec::storage::{EffectTime, ObjectDetail, ObjectState, UploadId};
 use wyrd_sql::queries::cards::{get_card_by_uid, lock_version_line};
 use wyrd_sql::queries::verification::{InactivityTimeout, binding_activity};
 use wyrd_sql::queries::verifier_executions::{
@@ -6840,7 +6840,7 @@ async fn deleted_objects_survive_completion_replay() {
                 11,
                 ObjectDetail {
                     intake_id: Some("unowned-intake".to_owned()),
-                    recorded_at: Some(completed_at),
+                    time: EffectTime::At(completed_at),
                     ..ObjectDetail::default()
                 },
             )
@@ -6913,7 +6913,7 @@ async fn deleted_objects_survive_completion_replay() {
             29,
             ObjectDetail {
                 intake_id: Some("archived-intake".to_owned()),
-                recorded_at: Some(old),
+                time: EffectTime::At(old),
                 ..ObjectDetail::default()
             },
         )
@@ -7037,7 +7037,7 @@ async fn deleted_objects_survive_completion_replay() {
                         .encode(sha2::Sha256::digest(prompt.artifact)),
                 ),
                 content_type: Some("text/plain".to_owned()),
-                recorded_at: Some(completed_at),
+                time: EffectTime::At(completed_at),
                 ..ObjectDetail::default()
             },
         )

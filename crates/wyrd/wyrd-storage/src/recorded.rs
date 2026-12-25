@@ -36,7 +36,9 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
-use wyrd_spec::storage::{ObjectDetail, ObjectFact, ObjectOrigin, ObjectState, StorageBackendKind};
+use wyrd_spec::storage::{
+    EffectTime, ObjectDetail, ObjectFact, ObjectOrigin, ObjectState, StorageBackendKind,
+};
 use wyrd_spec::vala::BifrostError;
 
 use crate::error::StorageError;
@@ -491,10 +493,9 @@ impl PendingObject {
     /// acknowledgement its durable acceptance fires, `None` when no stage is
     /// bound.
     ///
-    /// The fact is stamped `detail.recorded_at`, else now, and stamped
-    /// unresolved when `detail` names no attribution. It began when the
-    /// mutation did, or at that stamp when the stamp is earlier; a fact whose
-    /// `detail.began_at` the database stamped takes nothing from this
+    /// The fact is stamped as `detail.time` says, and unresolved when `detail`
+    /// names no attribution. It began when the mutation did, or at its stamp
+    /// when that is earlier; one the database stamped takes nothing from this
     /// recorder, so any server replays it identically.
     pub fn confirm(
         self,
@@ -503,10 +504,14 @@ impl PendingObject {
         detail: ObjectDetail,
     ) -> Option<ObjectAck> {
         let slots = self.slots.0?;
-        let recorded_at = detail.recorded_at.unwrap_or_else(Utc::now);
-        let (recorder_id, began_at) = detail
-            .began_at
-            .map_or((self.recorder.id, self.began_at), |at| (Uuid::nil(), at));
+        let (recorder_id, began_at, recorded_at) = match detail.time {
+            EffectTime::Confirmed => (self.recorder.id, self.began_at, Utc::now()),
+            EffectTime::At(at) => (self.recorder.id, self.began_at, at),
+            EffectTime::Database {
+                began_at,
+                recorded_at,
+            } => (Uuid::nil(), began_at, recorded_at),
+        };
         let fact = ObjectFact {
             storage_path: self.path.to_string(),
             backend: self.backend,
@@ -1106,7 +1111,7 @@ pub(crate) mod tests {
         let at = Utc::now() - chrono::TimeDelta::days(3);
         let detail = ObjectDetail {
             upload_id: Some("u1".to_owned()),
-            recorded_at: Some(at),
+            time: EffectTime::At(at),
             ..ObjectDetail::default()
         };
         let mut opts = PutOptions::default();
@@ -1155,7 +1160,7 @@ pub(crate) mod tests {
         let completed_at = Utc::now() - chrono::TimeDelta::minutes(1);
         let created_at = completed_at - chrono::TimeDelta::minutes(5);
         let facts = [recorded(1), recorded(1)].map(|(store, captured)| {
-            store
+            let acked = store
                 .reserve(&path, ObjectState::Completed)
                 .expect("a slot is free")
                 .expect("a File path is recorded")
@@ -1164,12 +1169,14 @@ pub(crate) mod tests {
                     5,
                     ObjectDetail {
                         intake_id: Some("u1".to_owned()),
-                        recorded_at: Some(completed_at),
-                        began_at: Some(created_at),
+                        time: EffectTime::Database {
+                            began_at: created_at,
+                            recorded_at: completed_at,
+                        },
                         ..ObjectDetail::default()
                     },
-                )
-                .expect("the fact is staged");
+                );
+            assert!(acked.is_some(), "the fact is staged");
             captured.facts().remove(0)
         });
         assert_eq!(facts[0], facts[1]);

@@ -27,7 +27,7 @@ use wyrd_server_outbox::usage::ScribeUsageEmitter;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_spec::auth::Sha256Hex;
-use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+use wyrd_spec::storage::{EffectTime, ObjectDetail, ObjectState, UploadId};
 use wyrd_spec::tenant_policy::UsagePricingDocument;
 use wyrd_spec::usage::{USAGE_HOURLY_TABLE, USAGE_METER_VERSION};
 use wyrd_spec::vala::api::BifrostQueryRequest;
@@ -2328,7 +2328,7 @@ async fn effect(
     at: chrono::DateTime<Utc>,
 ) {
     let detail = ObjectDetail {
-        recorded_at: Some(at),
+        time: EffectTime::At(at),
         ..ObjectDetail::default()
     };
     server

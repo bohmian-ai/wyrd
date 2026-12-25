@@ -161,3 +161,61 @@ request + Oracle submission probe, and seeded 2,000-tenant / 20,000-rule
 `fmt:check`, `check:tenant-isolation`, clippy on touched crates, and
 `migrations_apply_and_are_idempotent`. Evidence is recorded in
 [TASK-027-quotas.md](tasks/TASK-027-quotas.md).
+
+## TASK-024 · Capture
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `1bec18b56f5ae565a01107fe476e140077e84d12` (base
+`6e290899e5`, Round-1 `db41d60a5f`, Round-2 `1cafc55e29`, Round-3
+`08edcc2ee1`) after closing all findings (non-waiting record admission before
+async binary object persistence without holding staging capacity, same-lane
+request-ID affinity with audit decisions, real Bifrost saturation and recovery
+journey, shutdown byte-counter fix, `docs:check`, and TS SDK checks). Merged
+cleanly with `b79771f7f6` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, `docs:check`, and clippy on touched crates.
+Evidence is recorded in [TASK-024-capture.md](tasks/TASK-024-capture.md).
+
+## TASK-018 · Reviews
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `747ed8d97b6cd72692433d4ce4093e1e4a0a5337` (base
+`e08e54fa16`, Round-1 `3efb0a64b0`, Round-2 `e7eb130954`) after closing all
+Round-1 and Round-2 findings (latest refresh cursor/selection reset,
+Integrations/Declare directory cache invalidation, member-51 `execution_id`
+page lookup, cross-version preview proof across `1.1.0`/`1.2.0`, and two-size
+1-vs-50 `StatementCapture` cardinality assertions). Verified with `pg_github_`
+(73), `verify_`, `pg_openapi_contract`, `http::spa` (5), `codegen:check`,
+`ui:check`, `fmt:check`, `docs:check`, clippy on touched crates, and filtered
+Board UI (`Repositories|Reviews`, 7/7). Merged cleanly with `95d82d7e82` and
+reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
+`docs:check`, and clippy on touched crates. Evidence is recorded in
+[TASK-018-reviews.md](tasks/TASK-018-reviews.md).
+
+## TASK-016 · Destinations
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed Round-2 candidate `37e661595936acfa7de3255282c01fbc1a92a629` (base
+`deb0346c38`, Round-1 `a3c7183b27`) on all implementation, test, budget, and
+doc findings (`F2`–`F4` closed: invoke-only browser testing matrix, bounded
+100-row default destination pagination, populated 1-vs-50 HTTP/browser budgets
+with 20,300-row EXPLAIN, and `docs:check`). Finding 1 (`wyrd-peer` mTLS
+capture RPC allowlist for `bifrost.system.destination_tests`) was resolved by
+maintainer-approved PR `#274` (`95d82d7e82`) updating
+`architecture/wyrd-security-posture.md`. Merged cleanly with `1a87910faa` and
+reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
+`docs:check`, clippy on touched crates, and `pg_openapi_contract`. Evidence is
+recorded in [TASK-016-destinations.md](tasks/TASK-016-destinations.md).
+
+## TASK-029 · Confirmation
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `069cd57522154a0cf8cdba772d35a26452f2add5` (base
+`b79771f7f6`, Round-1 `546caaf3aa`) after closing all five Round-1 findings
+(30-minute expiring checkout links with single-charge continuation, real-boundary
+hot-path isolation during billing outage, exact decimal `fmtExact` pricing,
+unfiltered handler SQL status budget, and fail-closed `dev-server.sh` seeding).
+`STORE-1` migration `20261208100000_subscription_operations.sql` passed review.
+Merged cleanly with `ee9979aaa6` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, `check:deps`, `check:tenant-isolation`, clippy on
+touched crates, and `migrations_apply_and_are_idempotent`. Evidence is recorded
+in [TASK-029-confirmation.md](tasks/TASK-029-confirmation.md).

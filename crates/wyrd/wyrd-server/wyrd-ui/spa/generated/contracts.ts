@@ -2669,6 +2669,20 @@ export interface CreateAnalyticsAssetRequest {
 }
 
 /**
+ * `POST /v1/tenants/{tenantKey}/destinations` body.
+ */
+export interface CreateDestinationRequest {
+  /**
+   * Connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * Immutable name bindings declare, unique in the workspace.
+   */
+  readonly name: DestinationName;
+}
+
+/**
  * Request to bind one role to one account or group at one scope.
  */
 export interface CreateRoleBindingRequest {
@@ -3587,6 +3601,140 @@ export type DestinationId = string;
 export type DestinationName = string;
 
 /**
+ * One page of the workspace's destinations, ordered by name.
+ */
+export interface DestinationPage {
+  /**
+   * Destinations.
+   */
+  readonly destinations: readonly DestinationView[];
+  /**
+   * `after` for the next page; `null` when no further destination exists.
+   */
+  readonly next: DestinationName | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/destinations`: keyset paging in name
+ * order. Every reply is one bounded page; follow `next` for the rest.
+ */
+export interface DestinationQuery {
+  /**
+   * Last `name` of the previous page.
+   */
+  readonly after?: DestinationName | null;
+  /**
+   * Page size between 1 and 200; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * Durable identity of one notification destination test send.
+ *
+ * The server mints it before sending; it is the PagerDuty dedup key of
+ * the test event and the batch identity of the retained test record.
+ */
+export type DestinationTestId = string;
+
+/**
+ * What is known about one test send.
+ */
+export type DestinationTestOutcome = "accepted" | "failed" | "unknown";
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-tests` body: the target one
+ * synthetic message is sent to.
+ */
+export type DestinationTestRequest = DestinationTestRequestSaved | DestinationTestRequestDraft;
+
+/**
+ * An unsaved target. Needs workspace `destinations:write` and
+ * `destinations:invoke` plus `connections:use` on its connection, even
+ * when it edits a saved destination. Nothing is saved.
+ */
+export interface DestinationTestRequestDraft {
+  /**
+   * The unsaved connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * The saved destination this draft edits, when there is one.
+   */
+  readonly destination_id?: DestinationId | null;
+  readonly target: "draft";
+}
+
+/**
+ * The saved target, unchanged. Needs only `destinations:invoke` on it.
+ */
+export interface DestinationTestRequestSaved {
+  /**
+   * The destination to test.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * The revision whose target was confirmed; when given, a destination
+   * changed since then is refused instead of sent to.
+   */
+  readonly revision?: number | null;
+  readonly target: "saved";
+}
+
+/**
+ * The result of one test send.
+ */
+export interface DestinationTestResult {
+  /**
+   * What is known about the send.
+   */
+  readonly outcome: DestinationTestOutcome;
+  /**
+   * The provider the message was sent through.
+   */
+  readonly provider: OperatorProvider;
+  /**
+   * Stable reason of a `failed` or `unknown` outcome, such as
+   * `provider_rejected`; never provider response content.
+   */
+  readonly reason: string | null;
+  /**
+   * Identity of this test and its retained record.
+   */
+  readonly test_id: DestinationTestId;
+  /**
+   * When the outcome was known.
+   */
+  readonly tested_at: string;
+}
+
+/**
+ * One workspace destination.
+ */
+export interface DestinationView {
+  /**
+   * Connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * Destination identity, kept across every edit.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * Immutable name.
+   */
+  readonly name: DestinationName;
+  /**
+   * Advances by one on every change.
+   */
+  readonly revision: number;
+  /**
+   * Whether bindings, delivery, and tests may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+}
+
+/**
  * One dimension in a field shape.
  */
 export type Dim = DimFixed | DimDynamic;
@@ -4444,6 +4592,10 @@ export interface ExecutionReviewAssociationResponse {
    */
   readonly head_sha?: string | null;
   /**
+   * Provider host of the reviewed pull request, such as `github.com`.
+   */
+  readonly host: string;
+  /**
    * Pull request number when recorded.
    */
   readonly pr_number?: number | null;
@@ -4451,6 +4603,10 @@ export interface ExecutionReviewAssociationResponse {
    * Repository Card name or identifier.
    */
   readonly repository: string;
+  /**
+   * Stable provider id of the pull request's base repository.
+   */
+  readonly repository_id: string;
 }
 
 /**
@@ -5193,6 +5349,20 @@ export interface GatewayCapturePolicy {
    * Version that increases only when effective content changes.
    */
   readonly version: number;
+}
+
+/**
+ * `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy` body.
+ */
+export interface GatewayCapturePolicyWrite {
+  /**
+   * Capture mode.
+   */
+  readonly mode: GatewayCaptureMode;
+  /**
+   * Payload fields; empty unless `mode` is `payload`.
+   */
+  readonly payload_fields: readonly GatewayPayloadField[];
 }
 
 /**
@@ -6176,6 +6346,37 @@ export interface GetCardResponse {
 }
 
 /**
+ * The deployment's configured GitHub App.
+ */
+export interface GithubAppIdentity {
+  /**
+   * GitHub App id.
+   */
+  readonly id: number;
+  /**
+   * GitHub App slug, as in `https://github.com/apps/<slug>`.
+   */
+  readonly slug: string;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/integrations/github/connect` response: a durable, bounded
+ * connection transaction.
+ */
+export interface GithubConnectResponse {
+  /**
+   * GitHub's install page for the configured App. It carries the
+   * transaction's one-use state, which completes only in a browser signed
+   * in to Wyrd as the principal that began it.
+   */
+  readonly authorization_url: AbsoluteUrl;
+  /**
+   * Instant after which the transaction can no longer complete.
+   */
+  readonly expires_at: string;
+}
+
+/**
  * Stable identity of a tenant's GitHub connection slot.
  *
  * Minted when the tenant first associates an installation and kept
@@ -6183,6 +6384,47 @@ export interface GetCardResponse {
  * names the same connection for the tenant's lifetime.
  */
 export type GithubConnectionId = string;
+
+/**
+ * Lifecycle state of a tenant's GitHub connection.
+ */
+export type GithubConnectionState = "not_connected" | "active" | "suspended";
+
+/**
+ * `GET /v1/tenants/{tenantKey}/integrations/github` response, and the result of a completed
+ * callback or a disconnect: the redacted connection and access view.
+ */
+export interface GithubConnectionView {
+  /**
+   * The deployment's configured App.
+   */
+  readonly app: GithubAppIdentity;
+  /**
+   * When the current association was verified; `None` when not connected.
+   */
+  readonly connected_at?: string | null;
+  /**
+   * Configured GitHub web host, such as `github.com`.
+   */
+  readonly host: string;
+  /**
+   * Verified installation id; `None` when not connected.
+   */
+  readonly installation_id?: number | null;
+  /**
+   * Selected repositories the installation can currently reach, by id.
+   */
+  readonly repositories: readonly GithubRepositoryAccess[];
+  /**
+   * Connection state.
+   */
+  readonly state: GithubConnectionState;
+  /**
+   * Last change to the association or its access; `None` when not
+   * connected.
+   */
+  readonly updated_at?: string | null;
+}
 
 /**
  * The GitHub delivery of one `pull_request` execution's current state: its
@@ -6216,6 +6458,21 @@ export type GithubDeliveryReason = "superseded" | "access_removed" | "github_ref
  * One outcome of GitHub delivery.
  */
 export type GithubDeliveryStatus = "pending" | "delivered" | "skipped" | "failed";
+
+/**
+ * A repository the tenant selected that its installation can currently
+ * reach.
+ */
+export interface GithubRepositoryAccess {
+  /**
+   * `owner/name` as GitHub last reported it; display only, not identity.
+   */
+  readonly full_name: string;
+  /**
+   * Stable provider repository id as a positive decimal string.
+   */
+  readonly repository_id: string;
+}
 
 /**
  * Grant one account or group access to one library asset.
@@ -7336,6 +7593,64 @@ export interface ListCardsResponse {
 }
 
 /**
+ * List the tenant's Repository Card families, and the reachable GitHub
+ * repositories no Card names.
+ */
+export interface ListRepositoriesRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Maximum rows, `1..=200`; 50 when omitted.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep rows whose family name or `owner/name` contains this text,
+   * ignoring case.
+   */
+  readonly query?: string | null;
+  /**
+   * Keep only rows the GitHub connection currently reaches.
+   */
+  readonly reachable?: boolean;
+  /**
+   * Keep only the row of this provider repository id.
+   */
+  readonly repository_id?: string | null;
+  /**
+   * Keep rows of this readiness group; `all` when omitted.
+   */
+  readonly show?: RepositoryShow | null;
+}
+
+/**
+ * One page of repositories: Card families by name, then undeclared
+ * repositories by `owner/name`.
+ */
+export interface ListRepositoriesResponse {
+  /**
+   * Page rows.
+   */
+  readonly items: readonly RepositoryEntry[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * Every row the `query`, `show`, `repository_id` and `reachable`
+   * filters keep, across all pages; the cursor does not change it.
+   */
+  readonly total: number;
+  /**
+   * Whether undeclared repositories are listed: only for a caller who may
+   * read the GitHub connection. When false, a repository without a row
+   * may still be reachable.
+   */
+  readonly undeclared_included: boolean;
+}
+
+/**
  * The username and password of a workspace's first local administrator.
  */
 export interface LocalCredentials {
@@ -8181,6 +8496,62 @@ export interface NonSecretValueObject {
 export interface NonSecretValueStr {
   readonly type: "str";
   readonly value: string;
+}
+
+/**
+ * Typed notification target: a connection, non-secret routing, and message
+ * templates.
+ *
+ * A workspace destination stores one as its configuration; a dispatch freezes
+ * the effective one, with any binding message override applied.
+ */
+export type NotifyChannel = NotifyChannelPagerDuty | NotifyChannelSlack;
+
+/**
+ * PagerDuty Events API v2 trigger through a tenant Global Integration key.
+ */
+export interface NotifyChannelPagerDuty {
+  /**
+   * Name of the tenant's `pager_duty` connection.
+   */
+  readonly connection: ConnectionName;
+  /**
+   * Optional de-duplication key template; the dispatch ID when omitted.
+   */
+  readonly dedup_key?: string | null;
+  readonly kind: "pager_duty";
+  /**
+   * Route sent as `payload.custom_details.wyrd_route` for PagerDuty
+   * Service Routes.
+   */
+  readonly route: string;
+  /**
+   * PagerDuty event severity.
+   */
+  readonly severity: PagerDutySeverity;
+  /**
+   * Event summary template.
+   */
+  readonly summary: string;
+}
+
+/**
+ * Slack `chat.postMessage` through a tenant workspace bot token.
+ */
+export interface NotifyChannelSlack {
+  /**
+   * Slack conversation ID the app may post in.
+   */
+  readonly channel_id: string;
+  /**
+   * Name of the tenant's `slack` connection.
+   */
+  readonly connection: ConnectionName;
+  readonly kind: "slack";
+  /**
+   * Message text template.
+   */
+  readonly text: string;
 }
 
 /**
@@ -9993,6 +10364,11 @@ export interface OperatorDispatchState {
 export type OperatorDispatchStatus = "pending" | "running" | "retrying" | "delivered" | "failed";
 
 /**
+ * The closed set of Operator connection providers.
+ */
+export type OperatorProvider = "slack" | "pager_duty" | "http";
+
+/**
  * What a platform operator needs to change one tenant's limits: the
  * operator's own rules at the effective revision, and every source's
  * budgets beside the use they are measured against.
@@ -10109,6 +10485,11 @@ export interface OwnerInvitationView {
    */
   readonly recipient: string;
 }
+
+/**
+ * PagerDuty Events API v2 severities.
+ */
+export type PagerDutySeverity = "critical" | "error" | "warning" | "info";
 
 /**
  * Pandas interface metadata.
@@ -12172,6 +12553,137 @@ export interface PullRequestRef {
 }
 
 /**
+ * One review as admission froze it. A later rename or edit of the pull
+ * request never changes it.
+ */
+export interface PullRequestReview {
+  /**
+   * What admitted the review: the delivered pull request action, or
+   * `fresh_review` for an explicit request.
+   */
+  readonly admission_cause: string;
+  /**
+   * Verifier executions accepted to run.
+   */
+  readonly admitted: number;
+  /**
+   * Base repository `owner/name` at admission.
+   */
+  readonly full_name: string;
+  /**
+   * The review's opaque identity; the head commit does not identify it.
+   */
+  readonly generation: string;
+  /**
+   * Reviewed head commit.
+   */
+  readonly head_sha: string;
+  /**
+   * When admission observed the pull request.
+   */
+  readonly observed_at: string;
+  /**
+   * The exact Repository Card version whose bindings admitted it.
+   */
+  readonly policy: CardRef;
+  /**
+   * The reviewed pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+  /**
+   * Verifier executions refused at admission, which never started.
+   */
+  readonly refused: number;
+  /**
+   * Pull request title at admission.
+   */
+  readonly title: string;
+}
+
+/**
+ * One Verifier of a review and its execution.
+ */
+export interface PullRequestReviewMember {
+  /**
+   * The admission decision.
+   */
+  readonly admission: ReviewAdmission;
+  /**
+   * Its recorded execution; absent when none is readable yet.
+   */
+  readonly execution?: ReviewExecution | null;
+  /**
+   * The member's execution.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * Refusal code of a refused member.
+   */
+  readonly refusal_code?: string | null;
+  /**
+   * Refusal message of a refused member.
+   */
+  readonly refusal_message?: string | null;
+  /**
+   * The exact Verifier admission froze; deleting its Card never renames it.
+   */
+  readonly verifier: CardRef;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/reviews/members`.
+ */
+export interface PullRequestReviewMembersRequest {
+  /**
+   * Opaque cursor from the previous page of the same review.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Open the page holding this execution instead of the first, or the first
+   * when the review holds no readable such member. Excludes `cursor`.
+   */
+  readonly execution_id?: ExecutionId | null;
+  /**
+   * The exact review; there is no implicit latest.
+   */
+  readonly generation: string;
+  /**
+   * Page size, `1..=50`; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * The reviewed pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/reviews/members`.
+ */
+export interface PullRequestReviewMembersResponse {
+  /**
+   * Why no member carries an execution, when that read failed.
+   */
+  readonly executions_problem?: WyrdProblem | null;
+  /**
+   * Members on this page by Verifier name, version, UID and execution.
+   */
+  readonly items: readonly PullRequestReviewMember[];
+  /**
+   * Why no execution carries failed requirements, when that read failed.
+   */
+  readonly judgments_problem?: WyrdProblem | null;
+  /**
+   * Opaque cursor for the next page, absent on the last.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The review, with the counts of its whole membership.
+   */
+  readonly review: PullRequestReview;
+}
+
+/**
  * Request to create or replace a custom role's operations.
  */
 export interface PutRoleRequest {
@@ -12942,6 +13454,45 @@ export interface ReportSource {
 export type ReportVersion = 1;
 
 /**
+ * One Repository Card family, or one reachable repository without a Card.
+ */
+export interface RepositoryEntry {
+  /**
+   * Bindings the selected version declares; 0 without one.
+   */
+  readonly bindings: number;
+  /**
+   * The connected `owner/name`; absent when the connection does not reach
+   * the repository.
+   */
+  readonly full_name: string | null;
+  /**
+   * The Card family name; absent for an undeclared repository.
+   */
+  readonly name: CardName | null;
+  /**
+   * The version a reader opens: the selected one, else the newest.
+   */
+  readonly opens: VersionBlock | null;
+  /**
+   * Whether pull requests start verification.
+   */
+  readonly readiness: RepositoryReadiness;
+  /**
+   * The provider repository id.
+   */
+  readonly repository_id: string | null;
+  /**
+   * The family's selected version.
+   */
+  readonly selected_version: VersionBlock | null;
+  /**
+   * Readable versions of the family.
+   */
+  readonly versions: number;
+}
+
+/**
  * Stable provider repository id: a positive decimal integer, as a string, that survives repository renames and transfers.
  */
 export type RepositoryId = string;
@@ -12950,6 +13501,16 @@ export type RepositoryId = string;
  * Source-hosting provider of a Repository.
  */
 export type RepositoryProvider = "github";
+
+/**
+ * Whether a repository's pull requests start verification.
+ */
+export type RepositoryReadiness = "ready" | "inactive" | "none" | "unselected" | "undeclared";
+
+/**
+ * Which repositories a [`ListRepositoriesRequest`] keeps.
+ */
+export type RepositoryShow = "all" | "ready" | "inactive" | "undeclared";
 
 /**
  * A connected provider repository and the Verifiers bound to it.
@@ -13392,6 +13953,34 @@ export interface ResourceUsage {
 export type ResponseFormat = NamedResponseFormat | Readonly<Record<string, JsonValue>>;
 
 /**
+ * Whether admission accepted a Verifier execution.
+ */
+export type ReviewAdmission = "reserved" | "refused";
+
+/**
+ * What one member's execution has recorded so far.
+ */
+export interface ReviewExecution {
+  /**
+   * Requirements the selected result recorded as failed; absent when its
+   * judgments could not be read or are not retained.
+   */
+  readonly failed_requirements?: readonly string[] | null;
+  /**
+   * The selected result.
+   */
+  readonly result_id?: string | null;
+  /**
+   * Lifecycle status, independent of the verdict.
+   */
+  readonly status: string;
+  /**
+   * Verdict of the selected result; absent until one is recorded.
+   */
+  readonly verdict?: string | null;
+}
+
+/**
  * What a completed execution's selected result holds of a standard code
  * review report, derived by the server at read time from
  * [`select_report`] over its accepted final step outputs.
@@ -13472,6 +14061,55 @@ export interface ReviewInspectionUnavailable {
    */
   readonly reason: InspectionUnavailableReason;
   readonly state: "unavailable";
+}
+
+/**
+ * Which reviews a search lists.
+ */
+export type ReviewScope = ReviewScopeWindow | ReviewScopePullRequest;
+
+/**
+ * Every retained review of one pull request.
+ */
+export interface ReviewScopePullRequest {
+  readonly kind: "pull_request";
+  /**
+   * The pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+}
+
+/**
+ * Every readable review observed in a half-open time range.
+ */
+export interface ReviewScopeWindow {
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  readonly kind: "window";
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One pull request by its provider identity, which a rename never changes.
+ */
+export interface ReviewedPullRequest {
+  /**
+   * Provider web host, such as `github.com`.
+   */
+  readonly host: string;
+  /**
+   * Pull request number in that repository.
+   */
+  readonly number: number;
+  /**
+   * Stable provider id of the base repository.
+   */
+  readonly repository_id: RepositoryId;
 }
 
 /**
@@ -14916,6 +15554,38 @@ export interface ScopedRoleAssignment {
    * Objects the role's operations reach.
    */
   readonly scope: PermissionScope;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/reviews/search`.
+ */
+export interface SearchPullRequestReviewsRequest {
+  /**
+   * Opaque cursor from the previous page of the same scope.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, `1..=50`; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Which reviews to list.
+   */
+  readonly scope: ReviewScope;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/reviews/search`.
+ */
+export interface SearchPullRequestReviewsResponse {
+  /**
+   * Authorized reviews on this page, newest first.
+   */
+  readonly items: readonly PullRequestReview[];
+  /**
+   * Opaque cursor for the next page, absent on the last.
+   */
+  readonly next_cursor?: string | null;
 }
 
 /**
@@ -17684,6 +18354,27 @@ export interface UpdateAnalyticsAssetRequest {
 }
 
 /**
+ * `PATCH /v1/tenants/{tenantKey}/destinations/{destination_id}` body.
+ *
+ * Omitted fields are kept. The name is not patchable.
+ */
+export interface UpdateDestinationRequest {
+  /**
+   * Replacement connection, routing, and default message.
+   */
+  readonly channel?: NotifyChannel | null;
+  /**
+   * The revision this edit was prepared from; a destination changed since
+   * then refuses it.
+   */
+  readonly revision: number;
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+}
+
+/**
  * `PATCH /v1/tenants/{tenantKey}/operator-connections/{connection_id}` body.
  *
  * Omitted fields are preserved; a supplied secret replaces the encrypted
@@ -18704,6 +19395,14 @@ export interface VerifyExecutionRow {
    */
   readonly result_id?: string | null;
   /**
+   * Provider host of the reviewed pull request, such as `github.com`.
+   */
+  readonly review_host?: string | null;
+  /**
+   * Stable provider id of the reviewed pull request's base repository.
+   */
+  readonly review_repository_id?: string | null;
+  /**
    * Admitting pull-request review generation.
    */
   readonly review_set?: string | null;
@@ -19492,6 +20191,10 @@ export type WyrdErrorCode =
   | "WYRD_DATA_400_TARGET_COLUMN_UNKNOWN"
   | "WYRD_DATA_400_UNKNOWN_DATA_TYPE"
   | "WYRD_DATA_400_VALIDATION"
+  | "WYRD_DESTINATION_404_NOT_FOUND"
+  | "WYRD_DESTINATION_409_CONFLICT"
+  | "WYRD_DESTINATION_409_IN_USE"
+  | "WYRD_DESTINATION_429_TEST_ATTEMPTS"
   | "WYRD_DRIFT_400_PROFILE_REQUIRED"
   | "WYRD_DRIFT_400_SIGNAL_METHOD_MISMATCH"
   | "WYRD_DRIFT_400_VALIDATION"
@@ -19508,7 +20211,6 @@ export type WyrdErrorCode =
   | "WYRD_GATEWAY_409_RESOURCE_CONFLICT"
   | "WYRD_GATEWAY_422_COST_UNBOUNDED"
   | "WYRD_GATEWAY_429_BUDGET_EXCEEDED"
-  | "WYRD_GATEWAY_429_CAPTURE_STAGING_FULL"
   | "WYRD_GATEWAY_429_LIMIT_EXCEEDED"
   | "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE"
   | "WYRD_GATEWAY_504_DEADLINE_EXCEEDED"

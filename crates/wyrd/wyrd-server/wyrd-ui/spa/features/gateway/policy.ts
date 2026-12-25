@@ -8,10 +8,13 @@ import type {
   FallbackRule,
   FallbackScope,
   GatewayBudget,
+  GatewayCapturePolicy,
+  GatewayCapturePolicyWrite,
   GatewayControlsView,
   GatewayFallbackPolicy,
   GatewayLimit,
   GatewayOperation,
+  GatewayPayloadField,
   GatewayPolicySubject,
   GatewayPolicyTarget,
   GatewayPriceRate,
@@ -246,3 +249,15 @@ export function credentialName({ auth }: Pick<ProviderDeployment, 'auth'>): stri
   if (auth === 'none') return null;
   return 'bearer' in auth ? auth.bearer.credential : auth.api_key_header.credential;
 }
+
+/* ── Capture ───────────────────────────────────────────────────────────── */
+
+/** The content a policy records; Disabled and Metadata both record none. */
+export const capturedFields = ({ mode, payload_fields }: GatewayCapturePolicy): readonly GatewayPayloadField[] =>
+  mode === 'payload' ? payload_fields : [];
+
+/** The policy that records exactly `fields` beside each call's metadata. */
+export const captureWrite = (fields: readonly GatewayPayloadField[]): GatewayCapturePolicyWrite => ({
+  mode: fields.length > 0 ? 'payload' : 'metadata',
+  payload_fields: fields,
+});

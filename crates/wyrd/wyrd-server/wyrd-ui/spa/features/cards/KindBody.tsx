@@ -29,9 +29,11 @@ import type {
   ServiceSpec,
   VerifierSpec,
 } from '@spa/generated/contracts';
+import { READINESS } from '@spa/features/repositories/readiness';
+import { PullLink, memberSearch } from '@spa/features/reviews/links';
 import { fmtBytes, fmtCode, fmtNumber, fmtShortId, fmtYaml } from '@spa/lib/format';
 import { narrowSpec } from '@spa/lib/http';
-import { VERIFY_DEFAULT_RANGE_MS, type CardSearch, type VerifySearch } from '@spa/lib/investigation';
+import { PULLS_DEFAULT_RANGE_MS, VERIFY_DEFAULT_RANGE_MS, type CardSearch, type VerifySearch } from '@spa/lib/investigation';
 import { shownProblem } from '@spa/lib/problems';
 import { exactCardQueryOptions, verifySearchQueryOptions } from '@spa/lib/queries';
 import { fmtTimestamp, presetRange, readTimeZoneMode } from '@spa/lib/time';
@@ -904,6 +906,14 @@ const RECENT_EXECUTIONS = 8;
 function RepositoryBody({ card, spec, search, apply }: KindBodyProps & { readonly spec: RepositorySpec }) {
   const status = card.status?.repository;
   const fullName = status?.full_name;
+  // The registered version decides readiness, whichever version is open.
+  const readiness = !status?.selected_version
+    ? 'unselected'
+    : !fullName
+      ? 'inactive'
+      : status.selected_bindings > 0
+        ? 'ready'
+        : 'none';
   return (
     <>
       <header className={cn(PAD, 'flex flex-wrap items-center gap-3.5 border-b border-[var(--border)] py-4')}>
@@ -916,6 +926,11 @@ function RepositoryBody({ card, spec, search, apply }: KindBodyProps & { readonl
             {spec.host ?? 'github.com'} · Repository ID{' '}
             <span className="font-mono">{spec.repository_id == null ? 'not set' : String(spec.repository_id)}</span>
           </p>
+          {status && (
+            <p data-readiness={readiness} className={cn(NOTE, 'mt-0.5')}>
+              Auto-verification: <b className="font-semibold text-[var(--text)]">{READINESS[readiness].label}</b>. {READINESS[readiness].why}.
+            </p>
+          )}
         </div>
         {status && (
           <p className="m-0 ml-auto text-right text-[13px] max-[740px]:ml-0 max-[740px]:text-left">
@@ -938,25 +953,30 @@ function RepositoryBody({ card, spec, search, apply }: KindBodyProps & { readonl
         )}
       </header>
       <Verification title="Review policy" bindings={ownBindings(spec.verified_by)} search={search} apply={apply} />
-      {fullName && <ReviewExecutions repository={fullName} />}
+      <ReviewExecutions repository={card.metadata.name} />
     </>
   );
 }
 
 function ReviewExecutions({ repository }: { readonly repository: string }) {
   const { tenant, principal_id } = useTenantSession();
-  const [range] = useState(() => presetRange(VERIFY_DEFAULT_RANGE_MS));
+  const [range] = useState(() => presetRange(PULLS_DEFAULT_RANGE_MS));
   const recent = useQuery(
-    verifySearchQueryOptions(tenant, principal_id, { ...range, filters: { repositories: [repository] }, limit: RECENT_EXECUTIONS }),
+    verifySearchQueryOptions(tenant, principal_id, {
+      ...range,
+      filters: { repositories: [repository] },
+      limit: RECENT_EXECUTIONS,
+      include_labels: true,
+    }),
   );
   const rows = recent.data?.items ?? [];
   const timeZone = readTimeZoneMode();
   return (
     <Band
       title="Review executions"
-      actions={<VerifyLink selection={{ repository: [repository] }}>View all</VerifyLink>}
+      actions={<VerifyLink selection={{ repository: [repository], ...range }}>View all</VerifyLink>}
     >
-      <p className={cn(NOTE, PAD, 'pb-3')}>All policy versions, last 24 hours</p>
+      <p className={cn(NOTE, PAD, 'pb-3')}>All policy versions, last 30 days</p>
       {recent.error ? (
         <div className={cn(PAD, 'pb-4')}>
           <ProblemNotice problem={shownProblem(recent.error)} title="Review executions unavailable" />
@@ -969,17 +989,29 @@ function ReviewExecutions({ repository }: { readonly repository: string }) {
         <table aria-label="Review executions" className="w-full table-fixed border-collapse text-left">
           <TableHead>
             <tr>
-              <Head className="w-[16%]">Pull request</Head>
+              <Head className="w-[16%] max-[740px]:w-[30%]">Pull request</Head>
               <Head className={cn(WIDE, 'w-[14%]')}>Head</Head>
               <Head>Verifier</Head>
-              <Head className="w-[20%]">Verdict</Head>
+              <Head className="w-[20%] max-[740px]:w-[30%]">Verdict</Head>
               <Head className={cn(WIDE, 'w-[22%] text-right')}>Recorded</Head>
             </tr>
           </TableHead>
           <tbody>
             {rows.map((row) => (
               <TableRow key={row.execution_id} className="h-9 border-[var(--border-soft)]">
-                <td className={TH}>{row.pr_number == null ? '—' : `#${row.pr_number}`}</td>
+                <td className={TH}>
+                  {row.pr_number != null && row.review_set && row.review_host && row.review_repository_id ? (
+                    <PullLink
+                      pull={{ host: row.review_host, repository_id: row.review_repository_id, number: row.pr_number }}
+                      search={memberSearch(row.review_set, row.execution_id)}
+                      className="text-[13px]"
+                    >
+                      #{row.pr_number}
+                    </PullLink>
+                  ) : (
+                    '—'
+                  )}
+                </td>
                 <td className={cn(CELL, WIDE, 'font-mono text-[12px] text-[var(--muted)]')}>{row.head_sha?.slice(0, 7) ?? '—'}</td>
                 <td className={CELL}>
                   <Link

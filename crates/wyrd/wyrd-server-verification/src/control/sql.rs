@@ -235,12 +235,14 @@ impl VerifySql {
     pub fn page(&self, tenant: &str, page: &VerifyPage<'_>) -> Result<VerifyPageSql, WyrdError> {
         let mut params = self.range_params();
         let mut clauses = self.clauses(&self.filters, &mut params);
-        let reviews = self.needs_reviews(&self.filters, page.group_by, None);
+        // A Repository's executions are read with the reviews that ran them.
+        let reviews = self.needs_reviews(&self.filters, page.group_by, None)
+            || !self.filters.repositories.is_empty();
         let review_columns = if reviews {
-            "pull_request, pr_number, review_set, head, policy"
+            "pull_request, pr_number, review_set, head, policy, review_host, review_repository_id"
         } else {
             "NULL AS pull_request, NULL AS pr_number, NULL AS review_set, NULL AS head, \
-             NULL AS policy"
+             NULL AS policy, NULL AS review_host, NULL AS review_repository_id"
         };
         let selection = format!(
             "{} SELECT execution_id, result_id, status, verdict, origin, \
@@ -590,7 +592,7 @@ impl VerifySql {
     /// retained.
     #[must_use]
     pub fn drift_current(execution_id: ExecutionId) -> Statement {
-        let cte = ExecutionSelection::exact_execution("$1").cte_sql();
+        let cte = ExecutionSelection::exact_executions("$1").cte_sql();
         Statement::new(
             format!(
                 "{cte} SELECT e.result_id, e.binding_id, e.ended_at, e.window_start, \
@@ -646,7 +648,7 @@ impl VerifySql {
         Statement::new(
             format!(
                 "SELECT i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, \
-                   p.repository_policy_ref['name'] AS repository, \
+                   p.repository_policy_ref['name'] AS repository, p.host, p.repository_id, \
                    p.generation, p.pr_number, p.head_sha \
                  FROM {VERIFY_EXECUTION_INPUTS} i \
                  JOIN {VERIFY_PR_REVIEWS} p \
@@ -990,13 +992,13 @@ fn escape_like(text: &str) -> String {
 }
 
 /// A short stable digest of a cursor's `context`.
-fn fingerprint(context: &serde_json::Value) -> String {
+pub(super) fn fingerprint(context: &serde_json::Value) -> String {
     hex::encode(&Sha256::digest(context.to_string().as_bytes())[..12])
 }
 
 /// The refusal of a cursor in request field `field` that does not continue
 /// this read.
-fn foreign_cursor(field: &str) -> WyrdError {
+pub(super) fn foreign_cursor(field: &str) -> WyrdError {
     WyrdError::Validation {
         message: "cursor is not a continuation of this read".to_owned(),
         details: serde_json::json!({ "field": field }),
@@ -1004,7 +1006,7 @@ fn foreign_cursor(field: &str) -> WyrdError {
 }
 
 /// Encode `cursor` as opaque URL-safe text.
-fn encode_cursor<T: Serialize>(cursor: &T) -> String {
+pub(super) fn encode_cursor<T: Serialize>(cursor: &T) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(serde_json::to_vec(cursor).unwrap_or_default())
 }
@@ -1015,7 +1017,7 @@ fn encode_cursor<T: Serialize>(cursor: &T) -> String {
 /// # Errors
 /// Returns [`WyrdError::Validation`] when `raw` is empty, oversized or
 /// malformed.
-fn decode_cursor<T: DeserializeOwned>(raw: &str, field: &str) -> Result<T, WyrdError> {
+pub(super) fn decode_cursor<T: DeserializeOwned>(raw: &str, field: &str) -> Result<T, WyrdError> {
     (!raw.is_empty() && raw.len() <= CURSOR_MAX_BYTES)
         .then(|| {
             base64::engine::general_purpose::URL_SAFE_NO_PAD

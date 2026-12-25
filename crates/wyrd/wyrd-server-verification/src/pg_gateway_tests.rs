@@ -185,9 +185,8 @@ fn chat(
 /// original deadline rather than a full budget after admission. A cancelled
 /// wait ends at once. A call admitted after a lane wait reaches the provider
 /// with the deadline fixed before its lane wait. A bound that passes once
-/// preparation and a capture slot are in hand refuses the
-/// call before its ledger write, uncaptured, with its completed invoke
-/// decisions still audited. No expiry
+/// preparation is in hand refuses the call before its ledger write,
+/// uncaptured, with its completed invoke decisions still audited. No expiry
 /// or cancellation keeps a permit, the gateway captures each expired call as
 /// timed out, and the next call is answered.
 ///
@@ -347,9 +346,8 @@ async fn lane_wait_spends_the_agent_call_budget() {
     assert_eq!(permits.available_permits(), 1);
     drain_gateway(state.gateway_state()).await;
 
-    // With the replica's snapshot and policy caches warm, preparation and an
-    // open capture slot complete without waiting, so a bound that has already
-    // passed reaches the check before the ledger write: the call is refused
+    // With the replica's snapshot and policy caches warm, preparation
+    // completes without waiting, so a bound that has already passed reaches the check before the ledger write: the call is refused
     // there, never admitted, executed, or captured. The lane's nested calls
     // never read resource policies, so the policy cache is warmed here.
     warm(state.gateway_state(), [tenant]).await;

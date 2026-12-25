@@ -1060,6 +1060,99 @@ export function parseShortLinkRoute(params: RawSearch, raw: RawSearch): SearchRe
   });
 }
 
+/* ── Reviews ───────────────────────────────────────────────────────────── */
+
+export const PULLS_DEFAULT_RANGE_MS = 30 * 24 * 60 * 60_000;
+
+/** The Review list: one window of pull request reviews. */
+export interface PullsSearch extends Partial<UtcRange> {
+  cursor?: string;
+}
+
+export function parsePullsSearch(raw: RawSearch): SearchResult<PullsSearch> {
+  return attempt(() => closed<PullsSearch>(raw, { from: undefined, to: undefined, ...range(raw), cursor: cursor(raw, 'cursor') }));
+}
+
+/** The pull request a review page's path names. */
+export interface PullRoute {
+  readonly host: string;
+  readonly repositoryId: string;
+  readonly number: number;
+}
+
+/**
+ * What one pull request's page shows; without `generation` it follows the
+ * latest review. A choice made inside a review names that review, as
+ * `generation` or, while following, as `latest`: it means nothing in another.
+ */
+export interface PullSearch {
+  generation?: string;
+  latest?: string;
+  history?: string;
+  /** The page of Verifiers after this cursor. */
+  members?: string;
+  /** The page of Verifiers holding this execution. */
+  around?: string;
+  execution?: string;
+  report?: 1;
+  finding?: string;
+  feedbackCursor?: string;
+}
+
+export function parsePullRoute(params: RawSearch): SearchResult<PullRoute> {
+  return attempt(() => ({
+    host: required('host', matching(params, 'host', /^[a-z0-9.:-]{1,253}$/i, 'a provider host')),
+    repositoryId: required('repositoryId', matching(params, 'repositoryId', /^[1-9]\d{0,19}$/, 'a repository ID')),
+    number: required('number', integer(params, 'number', 1)),
+  }));
+}
+
+export function parsePullSearch(raw: RawSearch): SearchResult<PullSearch> {
+  return attempt(() => {
+    const search = closed<PullSearch>(raw, {
+      generation: text(raw, 'generation'),
+      latest: text(raw, 'latest'),
+      history: cursor(raw, 'history'),
+      members: cursor(raw, 'members'),
+      around: uuid(raw, 'around'),
+      execution: uuid(raw, 'execution'),
+      report: setFlag(raw, 'report'),
+      finding: text(raw, 'finding'),
+      feedbackCursor: cursor(raw, 'feedbackCursor'),
+    });
+    // The latest review is on the first page, so an older page keeps the review it was opened beside.
+    if (search.history !== undefined && search.generation === undefined) refuse('history', 'needs `generation`.');
+    if (search.generation !== undefined && search.latest !== undefined) refuse('latest', 'excludes `generation`.');
+    if (search.members !== undefined && search.around !== undefined) refuse('around', 'excludes `members`.');
+    const reviewed = search.generation ?? search.latest;
+    for (const field of ['members', 'around', 'execution'] as const) {
+      if (search[field] !== undefined && reviewed === undefined) refuse(field, 'needs `generation` or `latest`.');
+    }
+    if (search.report !== undefined && search.execution === undefined) refuse('report', 'needs `execution`.');
+    if (search.finding !== undefined && search.report === undefined) refuse('finding', 'needs `report=1`.');
+    if (search.feedbackCursor !== undefined && search.finding === undefined) refuse('feedbackCursor', 'needs `finding`.');
+    return search;
+  });
+}
+
+/* ── Repositories ──────────────────────────────────────────────────────── */
+
+export const REPOSITORY_SHOWS = ['ready', 'inactive', 'undeclared'] as const;
+
+export interface RepositoriesSearch {
+  q?: string;
+  show?: (typeof REPOSITORY_SHOWS)[number];
+}
+
+export function parseRepositoriesSearch(raw: RawSearch): SearchResult<RepositoriesSearch> {
+  return attempt(() =>
+    closed<RepositoriesSearch>(raw, {
+      q: rawText(raw, 'q')?.trim() || undefined,
+      show: oneOf(raw, 'show', REPOSITORY_SHOWS),
+    }),
+  );
+}
+
 /** Rows on one page of an investigation list. */
 export const LIST_PAGE_ROWS = 50;
 

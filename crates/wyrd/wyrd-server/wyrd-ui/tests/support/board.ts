@@ -57,10 +57,28 @@ export type RunnerEvidence = {
   readonly expired: { readonly executionId: string };
 };
 
+/**
+ * One pull request reviewed twice at one head commit, on its own server. The
+ * older review ran to its verdicts; the newer one is still queued, and
+ * cancelled what the older had left waiting.
+ */
+export type ReviewsFixture = {
+  readonly server: string;
+  readonly tenantKey: string;
+  readonly adminKey: string;
+  readonly host: string;
+  readonly repositoryId: string;
+  readonly number: number;
+  readonly headSha: string;
+  readonly older: string;
+  readonly newer: string;
+};
+
 export type BoardFixture = {
   readonly origin: string;
   readonly server: string;
   readonly humanPassword: string;
+  readonly platformToken: string;
   readonly delayControlUrl: string;
   readonly tenants: readonly [TenantFixture, TenantFixture, ...TenantFixture[]];
   readonly boardExecution: {
@@ -70,6 +88,8 @@ export type BoardFixture = {
     readonly subjectUid: string;
   };
   readonly runnerEvidence?: Partial<RunnerEvidence>;
+  /** Seeded only when a review journey is selected. */
+  readonly reviews?: ReviewsFixture;
 };
 
 export function loadFixture(): BoardFixture {
@@ -85,6 +105,16 @@ export function runnerEvidence<K extends keyof RunnerEvidence>(fixture: BoardFix
   const evidence = fixture.runnerEvidence?.[part];
   if (!evidence) throw new Error(`WYRD_UI_BOARD.runnerEvidence.${part} was not seeded by the launcher`);
   return evidence as RunnerEvidence[K];
+}
+
+/** The reviewed pull request, and this fixture pointed at the server that holds it. */
+export function reviewsFixture(): { readonly fixture: BoardFixture; readonly reviews: ReviewsFixture } {
+  const board = loadFixture();
+  const { reviews } = board;
+  if (!reviews) throw new Error('WYRD_UI_BOARD.reviews was not seeded by the launcher');
+  const { server, tenantKey: key, adminKey } = reviews;
+  const [first, ...rest] = board.tenants;
+  return { reviews, fixture: { ...board, origin: server, server, tenants: [{ ...first, key, adminKey }, ...rest] } };
 }
 
 /** A name no other journey on the shared server uses. */
@@ -163,6 +193,11 @@ export class TenantApi {
   static async open(fixture: BoardFixture, index: 0 | 1 = 0): Promise<TenantApi> {
     const tenant = fixture.tenants[index];
     return new TenantApi(fixture, tenant, await exchangeApiKey(fixture.server, tenant.adminKey));
+  }
+
+  /** The same tenant's API under another access token. */
+  withToken(token: string): TenantApi {
+    return new TenantApi(this.fixture, this.tenant, token);
   }
 
   /** This API under a new credential of the Service itself, whose verifications are recorded as its own. */

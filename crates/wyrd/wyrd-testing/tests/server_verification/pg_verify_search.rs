@@ -16,6 +16,7 @@ use wyrd_runtime::Permission;
 use wyrd_server_analytics::query::collect::BoundedQuery;
 use wyrd_server_auth::Caller;
 use wyrd_server_outbox::scribe_outbox::ScribeWrite;
+use wyrd_server_verification::control::reviews::{build_members_sql, build_reviews_sql};
 use wyrd_server_verification::control::search::{
     VerifyFacetPosition, VerifySql, build_facet_sql, build_summary_timeline_sql,
     build_summary_verifiers_sql, build_verify_page_sql,
@@ -25,7 +26,9 @@ use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, Resul
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::card::verifier::{Check, SourceText};
 use wyrd_spec::envelope::CardKind;
-use wyrd_spec::ids::{BindingId, CardName, CardUid, ExecutionId, SlotName, VerificationResultId};
+use wyrd_spec::ids::{
+    BindingId, CardName, CardUid, ExecutionId, RepositoryId, SlotName, VerificationResultId,
+};
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::QueryParam;
 use wyrd_spec::verification::VerificationVerdict;
@@ -33,6 +36,10 @@ use wyrd_spec::verification::execution::{
     ExecutedOutcome, ExecutedRequirement, RequirementOutcome, RequirementResult,
 };
 use wyrd_spec::verification::ids::TaskId;
+use wyrd_spec::verification::review::{
+    PullRequestReviewMembersRequest, ReviewScope, ReviewedPullRequest,
+    SearchPullRequestReviewsRequest,
+};
 use wyrd_spec::verification::search::{
     VerifyFacetField, VerifyFilter, VerifyGroupBy, VerifySearchRequest,
 };
@@ -1946,6 +1953,128 @@ async fn verify_statements_bound_every_scan_and_sort() {
         &server, &caller, from, to, judged[0],
     ))
     .await;
+    Box::pin(verify_review_plans(&server, &caller, from, to)).await;
+}
+
+/// Every pull request review statement restricts its one review scan to the
+/// caller's selection, in both plan layers, and sorts only within its page.
+///
+/// # Panics
+/// Panics when a scan loses a selected column or a sort is unbounded.
+async fn verify_review_plans(
+    server: &WyrdTestServer,
+    caller: &Caller,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) {
+    const MEMBER_ORDER: [&str; 4] = [
+        "verifier_name ASC",
+        "verifier_version ASC",
+        "verifier_card_uid ASC",
+        "execution_id ASC",
+    ];
+    let tenant = caller.data_tenant_id.to_string();
+    let pull_request = ReviewedPullRequest {
+        host: "github.com".to_owned(),
+        repository_id: RepositoryId::new("4242").expect("repository ID"),
+        number: 7,
+    };
+    let list = |scope| {
+        build_reviews_sql(
+            &tenant,
+            &SearchPullRequestReviewsRequest {
+                scope,
+                limit: Some(50),
+                cursor: None,
+            },
+        )
+        .expect("review statement")
+    };
+    let members = |execution_id| {
+        build_members_sql(
+            &tenant,
+            &PullRequestReviewMembersRequest {
+                pull_request: pull_request.clone(),
+                generation: "generation-1".to_owned(),
+                limit: Some(50),
+                cursor: None,
+                execution_id,
+            },
+        )
+        .expect("member statement")
+    };
+    let (first_page, located_page) = (members(None), members(Some(ExecutionId::new_v7())));
+    let selected: &[&str] = &["repository_id", "pr_number"];
+    for (label, statement, equals, ranged) in [
+        (
+            "list",
+            list(ReviewScope::Window { from, to }),
+            &[][..],
+            true,
+        ),
+        (
+            "history",
+            list(ReviewScope::PullRequest {
+                pull_request: pull_request.clone(),
+            }),
+            selected,
+            false,
+        ),
+        (
+            "members",
+            first_page,
+            &["repository_id", "pr_number", "generation"][..],
+            false,
+        ),
+        (
+            "located members",
+            located_page,
+            &["repository_id", "pr_number", "generation"][..],
+            false,
+        ),
+    ] {
+        let plan = explain(server, caller, &statement.sql, &statement.params).await;
+        for (layer, root) in [("logical", &plan.logical), ("physical", &plan.physical)] {
+            let paths = root.paths();
+            let scans: Vec<_> = paths
+                .iter()
+                .filter(|path| path.last().is_some_and(|node| node.is_scan()))
+                .collect();
+            assert_eq!(scans.len(), 1, "{layer} {label}: {root:#?}");
+            let restrictions = scan_restrictions(scans[0]);
+            for column in equals {
+                assert!(
+                    compares(&restrictions, column, &["="]),
+                    "{layer} {label} scans every {column}: {root:#?}"
+                );
+            }
+            if ranged {
+                for bound in [&[">=", ">"][..], &["<", "<="][..]] {
+                    assert!(
+                        compares(&restrictions, "observed_at", bound),
+                        "{layer} {label} has no {bound:?} time bound: {root:#?}"
+                    );
+                }
+            }
+            let nodes = || paths.iter().filter_map(|path| path.last());
+            // Numbering one review's members already orders them, so that page
+            // only stops at its limit.
+            let numbered = label == "located members";
+            assert!(
+                nodes().any(|node| {
+                    ["Sort", "TopK"]
+                        .iter()
+                        .any(|name| node.operator.contains(name))
+                        && if numbered {
+                            orders_by(&node.attrs, &MEMBER_ORDER)
+                        } else {
+                            fetches(&node.attrs, 51)
+                        }
+                }) && nodes().any(|node| fetches(&node.attrs, 51)),
+                "{layer} {label} is not ordered within its page: {root:#?}"
+            );
+        }
+    }
 }
 
 /// One broken statement: the [`PlanCase`] label it starts from, the SQL edit,
@@ -2053,7 +2182,7 @@ async fn verify_plan_mutations(server: &WyrdTestServer, caller: &Caller, cases: 
 }
 
 /// Plans outside the shared population contract: reviews join only for a
-/// predicate naming a review column, and a group page expands a constant range
+/// repository selection or a predicate naming a review column, and a group page expands a constant range
 /// of ordinals from one exact parent, first, final or past the end.
 ///
 /// # Panics
@@ -2068,14 +2197,23 @@ async fn verify_optional_plan_branches(
 ) {
     const REVIEWS: &str = "github.pull_request_reviews";
     let tenant = caller.data_tenant_id.to_string();
-    for (predicate, joined) in [("head = 'abc123'", true), ("status = 'head'", false)] {
+    let predicate = |sql: &str| VerifyFilter {
+        where_sql: Some(sql.to_owned()),
+        ..VerifyFilter::default()
+    };
+    let repository = VerifyFilter {
+        repositories: vec!["checkout".to_owned()],
+        ..VerifyFilter::default()
+    };
+    for (label, filters, joined) in [
+        ("review column", predicate("head = 'abc123'"), true),
+        ("review word", predicate("status = 'head'"), false),
+        ("repository", repository, true),
+    ] {
         let request = VerifySearchRequest {
             from,
             to,
-            filters: VerifyFilter {
-                where_sql: Some(predicate.to_owned()),
-                ..VerifyFilter::default()
-            },
+            filters,
             sort: None,
             direction: None,
             group_by: None,
@@ -2092,7 +2230,7 @@ async fn verify_optional_plan_branches(
         assert_eq!(
             (statement.sql.contains(REVIEWS), scanned),
             (joined, joined),
-            "`{predicate}` joins reviews only when it names one of their columns"
+            "{label}: the page joins reviews only when it needs them"
         );
     }
 

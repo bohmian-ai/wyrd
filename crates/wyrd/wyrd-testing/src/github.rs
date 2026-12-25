@@ -19,6 +19,7 @@
 //! configured secret, or deliberately missigned.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::Router;
@@ -27,9 +28,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
 use base64::Engine as _;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 use wyrd_server::config::GithubConfig;
@@ -53,6 +57,43 @@ pub use wyrd_dev_fixtures::github::{APP_PRIVATE_KEY_PEM, APP_PUBLIC_KEY_PEM};
 pub const USER_TOKEN_PREFIX: &str = "gho_wyrdmock_";
 /// Prefix of every installation token the mock issues.
 pub const INSTALLATION_TOKEN_PREFIX: &str = "ghs_wyrdmock_";
+
+/// Forty copies of `ch`, a commit or tree id.
+#[must_use]
+pub fn sha(ch: char) -> String {
+    ch.to_string().repeat(40)
+}
+
+/// Git blob id of `bytes`.
+#[must_use]
+pub fn blob(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", bytes.len()).as_bytes());
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Gzipped tarball of `files` under GitHub's single top-level directory.
+///
+/// # Panics
+/// Panics if building or compressing the archive fails.
+#[must_use]
+pub fn tarball(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, bytes) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, format!("acme-policy-ccccccc/{path}"), *bytes)
+            .expect("entry");
+    }
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&builder.into_inner().expect("tar"))
+        .expect("gzip");
+    gz.finish().expect("gzip finish")
+}
 
 /// One installation as GitHub holds it.
 #[derive(Debug, Clone)]
@@ -601,6 +642,103 @@ impl GithubAppMock {
         self.state()
             .content
             .insert((repository, path.to_owned()), (status, body));
+    }
+
+    /// Serve `value` at `path` below `repository`, as
+    /// [`Self::serve_repository`] does with `200 OK`.
+    pub fn serve_json(&self, repository: u64, path: &str, value: &Value) {
+        self.serve_repository(
+            repository,
+            path,
+            StatusCode::OK,
+            value.to_string().into_bytes(),
+        );
+    }
+
+    /// Serve `repository`, named `full_name`, whose `main` is `commit` with
+    /// root `tree` holding `files` and which has no closed pull request.
+    ///
+    /// # Panics
+    /// Panics if `files` cannot be archived.
+    pub fn serve_default_branch(
+        &self,
+        repository: u64,
+        full_name: &str,
+        commit: &str,
+        tree: &str,
+        files: &[(&str, &[u8])],
+    ) {
+        self.serve_json(
+            repository,
+            "",
+            &json!({"id": repository, "full_name": full_name, "default_branch": "main", "private": true}),
+        );
+        self.serve_json(
+            repository,
+            "/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=1",
+            &json!([]),
+        );
+        self.serve_json(
+            repository,
+            "/branches/main",
+            &json!({"name": "main", "commit": {"sha": commit, "commit": {
+                "tree": {"sha": tree}, "committer": {"date": "2026-02-01T12:00:00Z"}}}}),
+        );
+        self.serve_commit(repository, commit, tree, files);
+        self.serve_repository(
+            repository,
+            &format!("/tarball/{commit}"),
+            StatusCode::OK,
+            tarball(files),
+        );
+    }
+
+    /// Serve `commit` of `repository` with root `tree` holding `files`, its
+    /// recursive listing and every blob.
+    pub fn serve_commit(&self, repository: u64, commit: &str, tree: &str, files: &[(&str, &[u8])]) {
+        self.serve_json(
+            repository,
+            &format!("/git/commits/{commit}"),
+            &json!({"sha": commit, "tree": {"sha": tree}, "committer": {"date": "2026-03-01T00:00:00Z"}}),
+        );
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(path, bytes)| {
+                self.serve_repository(
+                    repository,
+                    &format!("/git/blobs/{}", blob(bytes)),
+                    StatusCode::OK,
+                    bytes.to_vec(),
+                );
+                json!({"path": path, "mode": "100644", "type": "blob", "sha": blob(bytes), "size": bytes.len()})
+            })
+            .collect();
+        self.serve_json(
+            repository,
+            &format!("/git/trees/{tree}?recursive=1"),
+            &json!({"sha": tree, "truncated": false, "tree": entries}),
+        );
+    }
+
+    /// Serve the comparison `base...head` of `repository`, `head` ahead of
+    /// `merge_base`, modifying `file` (path and new contents) with `patch`.
+    pub fn serve_comparison(
+        &self,
+        repository: u64,
+        [base, head]: [&str; 2],
+        merge_base: &str,
+        (path, contents): (&str, &[u8]),
+        patch: &str,
+    ) {
+        self.serve_json(
+            repository,
+            &format!("/compare/{base}...{head}"),
+            &json!({"status": "ahead", "base_commit": {"sha": base},
+                    "merge_base_commit": {"sha": merge_base},
+                    "commits": [{"sha": head}],
+                    "files": [{"filename": path, "status": "modified",
+                               "sha": blob(contents), "patch": patch}]}),
+        );
     }
 
     /// Every installation read below `repository`, pull request reads

@@ -50,8 +50,15 @@ The independent review of `ea06ad4b71c2d6f4911ddbe6e4cd439670e02c88` returned
 | F-05 · Statement evidence too narrow | `StatementLog::product` counts every statement. `plan_nodes` and `plan_indexes` in `wyrd-dev-fixtures` replace five plan parsers | The directory statement tests and four plan tests named above, with exact index lists |
 | F-06 · Cache and retry policy bypassed | Settings reads use `CACHE_TIERS.settings` and live counts `CACHE_TIERS.progress`. Confirmed changes invalidate the overview. `ReadProblem` is the manual retry. The server's provider-test page signals completion, which replaces the focus listener | `a platform read that keeps failing offers a retry`, no repeated read on a fresh revisit in the navigation case, and the provider case with no synthetic focus |
 
-The three Rust journeys for F-01 to F-03 were each seen to fail with their
-fix removed.
+The second review, of `c841723473d4d31e0e2868f024fd86643957864c`, closed every
+finding but one case of F-04, fixed in `f412fa7e6a12c7cb82e4d2783a1baf479c09f6da`:
+
+| Finding | Fix | Proof |
+| --- | --- | --- |
+| F-04 · Expired SSO confirmation kept the console | After any refused SSO return, `confirm.tsx` reads the session again, as refused passwords already did. A live session keeps the draft and names the expected person. An ended one clears the console and returns to sign-in | `a platform SSO administrator confirms only as themselves and only while the change is pending`: the wrong person keeps the draft, and a session that expires while the provider is answering leaves for sign-in with the change never sent |
+
+The Rust journeys for F-01 to F-03 and the expired SSO case were each seen to
+fail with their fix removed.
 
 Only full Chromium keeps pages for Back, so `test:identity:ui` installs it
 beside the headless shell the other cases use.

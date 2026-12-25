@@ -3091,7 +3091,7 @@ export type DestinationId = string;
 export type DestinationName = string;
 
 /**
- * The workspace's destinations, or one page of them, ordered by name.
+ * One page of the workspace's destinations, ordered by name.
  */
 export interface DestinationPage {
   /**
@@ -3106,7 +3106,7 @@ export interface DestinationPage {
 
 /**
  * Query of `GET /v1/tenants/{tenantKey}/destinations`: keyset paging in name
- * order. Without `limit` every destination is listed.
+ * order. Every reply is one bounded page; follow `next` for the rest.
  */
 export interface DestinationQuery {
   /**
@@ -3114,7 +3114,7 @@ export interface DestinationQuery {
    */
   readonly after?: DestinationName | null;
   /**
-   * Page size between 1 and 200; every row when absent.
+   * Page size between 1 and 200; 100 when absent.
    */
   readonly limit?: number | null;
 }

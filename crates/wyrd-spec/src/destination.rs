@@ -60,13 +60,13 @@ pub struct DestinationView {
 }
 
 /// Query of `GET /v1/tenants/{tenantKey}/destinations`: keyset paging in name
-/// order. Without `limit` every destination is listed.
+/// order. Every reply is one bounded page; follow `next` for the rest.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "server", into_params(parameter_in = Query))]
 #[serde(deny_unknown_fields)]
 pub struct DestinationQuery {
-    /// Page size between 1 and 200; every row when absent.
+    /// Page size between 1 and 200; 100 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 200))]
     #[cfg_attr(feature = "server", param(minimum = 1, maximum = 200))]
@@ -77,7 +77,7 @@ pub struct DestinationQuery {
     pub after: Option<DestinationName>,
 }
 
-/// The workspace's destinations, or one page of them, ordered by name.
+/// One page of the workspace's destinations, ordered by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]

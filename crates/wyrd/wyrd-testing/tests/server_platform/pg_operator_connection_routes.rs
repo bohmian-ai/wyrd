@@ -1954,3 +1954,107 @@ async fn test_results_report_only_what_the_provider_answered() {
         "an unknown test is not sent again"
     );
 }
+
+/// Reading destinations over HTTP costs the same at one and fifty of them.
+///
+/// The directory and one destination each add a single destination statement to
+/// what authenticating the same bearer costs, submit nothing to Bifrost, and
+/// return exactly the created destinations in name order. A caller without
+/// `destinations:read` is refused before any destination is read.
+///
+/// # Panics
+/// Panics when a probe misses its control request, or any status, row, order,
+/// or count differs.
+#[tokio::test]
+async fn destination_reads_cost_the_same_at_one_and_fifty() {
+    use tracing::Instrument as _;
+
+    let capture = wyrd_testing::StatementCapture::installed(&["destination.request"]);
+    let fixture = Notifications::start().await;
+    let denied = fixture
+        .holder("nd-unread", &[("destination_tester", PermissionScope::All)])
+        .await;
+    let measure = async |jwt: &str, uri: &str| {
+        capture.take();
+        let _ = capture.take_submissions();
+        let answer = call(&fixture.server, jwt, Method::GET, uri, None)
+            .instrument(tracing::info_span!("destination.request"))
+            .await;
+        let statements: Vec<String> = capture.take().into_iter().map(|(_, sql)| sql).collect();
+        (answer, statements, capture.take_submissions())
+    };
+
+    // The submission probe registers a query known to reach Bifrost.
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/tenants/test-tenant-1/query")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
+        ))
+        .expect("request builds");
+    let response = fixture
+        .server
+        .oneshot_authenticated(&fixture.admin, request)
+        .instrument(tracing::info_span!("destination.request"))
+        .await
+        .expect("query responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("query drains");
+    assert_eq!(capture.take_submissions(), 1);
+
+    let mut created: Vec<Value> = Vec::new();
+    for count in [1, 50] {
+        for index in created.len()..count {
+            let channel = slack_channel("ops-slack", &format!("C-{index:02}"));
+            created.push(
+                fixture
+                    .destination(&format!("alerts-{index:02}"), channel)
+                    .await,
+            );
+        }
+        let last = created.last().expect("a destination").clone();
+        for (uri, expected) in [
+            (
+                format!("{DESTINATIONS}?limit=50"),
+                json!({ "destinations": created, "next": null }),
+            ),
+            (item(&last), last),
+        ] {
+            // The path is refused after authentication and before any read, so
+            // this is what authenticating costs, once its caches are warm.
+            let malformed = format!("{DESTINATIONS}/not-a-uuid");
+            measure(&fixture.admin, &malformed).await;
+            let ((status, _), authentication, _) = measure(&fixture.admin, &malformed).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let ((status, body), statements, submitted) = measure(&fixture.admin, &uri).await;
+            assert_eq!((status, &body), (StatusCode::OK, &expected), "{uri}");
+            assert_eq!(submitted, 0, "{uri}");
+            assert_eq!(
+                statements[..authentication.len()],
+                authentication,
+                "{uri} authenticates as the refused path does"
+            );
+            let [read, commit] = &statements[authentication.len()..] else {
+                panic!("{count} rows, {uri}: {statements:#?}");
+            };
+            assert!(read.contains("FROM wyrd.destinations"), "{uri}: {read}");
+            assert_eq!(commit.trim_end_matches(';'), "COMMIT", "{uri}");
+
+            let ((status, problem), statements, submitted) = measure(&denied, &uri).await;
+            assert_eq!(
+                (status, problem["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some(DENIED)),
+                "{uri}"
+            );
+            assert!(
+                !statements.iter().any(|sql| sql.contains("destinations")),
+                "{uri}: {statements:#?}"
+            );
+            assert_eq!(submitted, 0, "{uri}");
+        }
+    }
+}

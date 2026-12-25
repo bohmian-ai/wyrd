@@ -4,7 +4,8 @@
  * bindings notify, with the selected one's settings or its editor beside the
  * list. Opening the page reads one page of destinations; connections are read
  * only when an editor needs them. A test names the exact target it sends to,
- * saves nothing, and is sent only when its confirmation is pressed.
+ * saves nothing, and is sent only when its confirmation is pressed. Testing and
+ * creating need no read grant, so a refused list still offers both by ID.
  */
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
@@ -12,7 +13,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bell, ChevronRight, Hash, Play, Plus } from 'lucide-react';
 import { ReadFailed, Refused } from '@spa/components/settings/controls';
 import { Button, EmptyState, Field, Input, LINK, Modal, Notice, SelectMenu, StatusBadge, Textarea, cn } from '@spa/components/ui/core';
-import type { DestinationTestRequest, DestinationTestResult, DestinationView, NotifyChannel, PagerDutySeverity } from '@spa/generated/contracts';
+import type { DestinationId, DestinationTestRequest, DestinationTestResult, DestinationView, NotifyChannel, PagerDutySeverity } from '@spa/generated/contracts';
 import { deleteDestination, patchDestination, postDestination, postDestinationTest } from '@spa/lib/http';
 import { problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { currentData } from '@spa/lib/query';
@@ -30,7 +31,10 @@ type Draft = {
   readonly message: string;
 };
 /** The exact target a test confirmation names, and how the server is told of it. */
-type Target = { readonly channel: NotifyChannel; readonly request: DestinationTestRequest };
+type Target =
+  | { readonly channel: NotifyChannel; readonly request: DestinationTestRequest }
+  /** A saved destination whose settings the viewer may not read. */
+  | { readonly channel?: undefined; readonly request: Extract<DestinationTestRequest, { target: 'saved' }> };
 
 const PROVIDERS = {
   slack: { label: 'Slack', routing: 'Channel ID', message: 'Default message', icon: Hash },
@@ -105,7 +109,8 @@ function ProviderIcon({ kind }: { kind: NotifyChannel['kind'] }) {
 /** Whether the request may have reached the provider although no result came back. */
 const isUnanswered = ({ status = 0 }: ShownProblem) => status < 400 || (status >= 500 && status !== 503);
 
-function TestOutcome({ kind, result }: { kind: NotifyChannel['kind']; result?: DestinationTestResult }) {
+/** `kind` is unknown until a result names it when the viewer cannot read the destination. */
+function TestOutcome({ kind, result }: { kind?: string; result?: DestinationTestResult }) {
   if (result?.outcome === 'accepted') {
     return (
       <Notice
@@ -123,7 +128,7 @@ function TestOutcome({ kind, result }: { kind: NotifyChannel['kind']; result?: D
     <Notice
       tone="warn"
       title="Delivery is unknown."
-      detail={`No answer arrived, so the test may have been delivered. Wyrd will not send it again. Check ${PROVIDERS[kind].label} before testing again.`}
+      detail={`No answer arrived, so the test may have been delivered. Wyrd will not send it again. Check ${kind === 'slack' ? 'Slack' : kind === 'pager_duty' ? 'PagerDuty' : 'its provider'} before testing again.`}
       code={result?.reason ?? undefined}
     />
   );
@@ -131,20 +136,21 @@ function TestOutcome({ kind, result }: { kind: NotifyChannel['kind']; result?: D
 
 function TestDialog({ target: { channel, request }, onClose }: { target: Target; onClose: () => void }) {
   const { tenant } = useTenantSession();
-  const { label, routing } = PROVIDERS[channel.kind];
   const test = useMutation({ mutationFn: () => postDestinationTest(tenant, request) });
   const problem = test.error && shownProblem(test.error);
   const isSettled = test.isSuccess || test.isError;
   return (
-    <Modal open onOpenChange={(open) => !open && !test.isPending && onClose()} title={`Test ${label} delivery`} className="w-[420px]">
+    <Modal open onOpenChange={(open) => !open && !test.isPending && onClose()} title={channel ? `Test ${PROVIDERS[channel.kind].label} delivery` : 'Test saved destination'} className="w-[420px]">
       <div className="grid gap-4 text-[13px]">
         <p className="m-0 text-[var(--muted)] [overflow-wrap:anywhere]">
-          {routing} · {routingOf(channel)} · {channel.connection}
+          {channel ? `${PROVIDERS[channel.kind].routing} · ${routingOf(channel)} · ${channel.connection}` : `Destination ID · ${request.destination_id}`}
         </p>
         {!isSettled && (
           <>
             <p className="m-0">
-              {channel.kind === 'slack'
+              {!channel
+                ? 'This sends a real test through the saved settings. Slack posts a message marked [Wyrd test]. PagerDuty may create an incident and page the on-call team.'
+                : channel.kind === 'slack'
                 ? 'This posts a real message marked [Wyrd test] to the selected Slack channel.'
                 : 'This sends a real test event. PagerDuty may create an incident and page the on-call team.'}
             </p>
@@ -152,7 +158,7 @@ function TestDialog({ target: { channel, request }, onClose }: { target: Target;
           </>
         )}
         {problem && !isUnanswered(problem) && <Refused problem={problem}>{`${problemGuidance(problem)} Nothing was sent.`}</Refused>}
-        {(test.data || (problem && isUnanswered(problem))) && <TestOutcome kind={channel.kind} result={test.data} />}
+        {(test.data || (problem && isUnanswered(problem))) && <TestOutcome kind={channel?.kind ?? test.data?.provider} result={test.data} />}
         <div className="flex justify-between gap-2">
           <Button type="button" disabled={test.isPending} onClick={onClose}>
             {isSettled ? 'Close' : 'Cancel'}
@@ -212,12 +218,15 @@ function ConnectionField({ kind, value, onChange }: { kind: NotifyChannel['kind'
 
 function DestinationEditor({
   stored,
+  unread,
   onTest,
   onSaved,
   onClose,
 }: {
   /** The destination as it was when editing began; absent for a new one. */
   stored?: DestinationView;
+  /** A saved destination the viewer may not read: its edit can be tested, not saved. */
+  unread?: DestinationId;
   onTest: (target: Target) => void;
   onSaved: (view: DestinationView) => void;
   onClose: () => void;
@@ -240,24 +249,27 @@ function DestinationEditor({
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!save.isPending) save.mutate();
+    if (!save.isPending && !unread) save.mutate();
   }
   function test() {
     if (stored && isUnchanged(stored.channel, channel)) return onTest(savedTarget(stored));
-    onTest({ channel, request: { target: 'draft', channel, ...(stored && { destination_id: stored.destination_id }) } });
+    const destination_id = stored?.destination_id ?? unread;
+    onTest({ channel, request: { target: 'draft', channel, ...(destination_id && { destination_id }) } });
   }
 
   return (
     <form onSubmit={submit} className="grid gap-3.5 p-[18px]">
       <div>
-        <h2 className="m-0 text-[15px] font-semibold tracking-[-0.025em] [overflow-wrap:anywhere]">{stored ? `Edit ${stored.name}` : 'New destination'}</h2>
-        <p className="m-0 mt-2 text-[13px] text-[var(--muted)]">Use an existing workspace connection.</p>
+        <h2 className="m-0 text-[15px] font-semibold tracking-[-0.025em] [overflow-wrap:anywhere]">{stored ? `Edit ${stored.name}` : unread ? 'Test edited settings' : 'New destination'}</h2>
+        <p className="m-0 mt-2 text-[13px] text-[var(--muted)] [overflow-wrap:anywhere]">
+          {unread ? `You cannot read ${unread}, so enter every setting to test. Nothing is saved.` : 'Use an existing workspace connection.'}
+        </p>
       </div>
       {save.error && <Refused problem={shownProblem(save.error)} />}
       <Choice label="Provider">
         <SelectMenu ariaLabel="Provider" options={PROVIDER_OPTIONS} value={draft.kind} onChange={(kind) => kind !== draft.kind && set({ kind, connection: '', routing: '' })} />
       </Choice>
-      {!stored && (
+      {!stored && !unread && (
         <Field label="Name" hint="Bindings use this name. It cannot be changed later.">
           <Input
             required
@@ -293,9 +305,11 @@ function DestinationEditor({
       <Field label={message}>
         <Textarea required className="font-mono text-[12px]" value={draft.message} onChange={(event) => set({ message: event.target.value })} />
       </Field>
-      <p className="m-0 text-[13px] text-[var(--muted)]">
-        Bindings can override this text. Changes apply to new dispatches. Pending retries keep their original target and message.
-      </p>
+      {!unread && (
+        <p className="m-0 text-[13px] text-[var(--muted)]">
+          Bindings can override this text. Changes apply to new dispatches. Pending retries keep their original target and message.
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <Button type="button" disabled={!draft.connection || !draft.routing.trim() || stored?.status === 'disabled'} onClick={test}>
           <Play size={14} aria-hidden="true" />
@@ -304,8 +318,47 @@ function DestinationEditor({
         <Button type="button" disabled={save.isPending} onClick={onClose}>
           Cancel
         </Button>
-        <Button type="submit" variant="primary" className="ml-auto" disabled={save.isPending || !draft.connection}>
-          {save.isPending ? 'Saving…' : stored ? 'Save changes' : 'Create destination'}
+        {!unread && (
+          <Button type="submit" variant="primary" className="ml-auto" disabled={save.isPending || !draft.connection}>
+            {save.isPending ? 'Saving…' : stored ? 'Save changes' : 'Create destination'}
+          </Button>
+        )}
+      </div>
+    </form>
+  );
+}
+
+/** Tests one destination by ID for a viewer who may invoke it but not list or read it. */
+function TestById({ id, onTest, onEdit }: { id: string; onTest: (target: Target) => void; onEdit: (id: DestinationId) => void }) {
+  const [typed, setTyped] = useState(id);
+  const destination_id = typed.trim();
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        onTest({ request: { target: 'saved', destination_id } });
+      }}
+      className={cn(CARD, 'grid max-w-[520px] gap-3.5 p-[18px]')}
+    >
+      <h2 className="m-0 text-[15px] font-semibold tracking-[-0.025em]">Test a destination by ID</h2>
+      <Field label="Destination ID" hint="Ask whoever manages the destination for its ID.">
+        <Input
+          required
+          autoComplete="off"
+          className="font-mono"
+          pattern="\s*[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\s*"
+          title="A destination ID, such as 01890a5d-ac96-774b-bcce-b302099a8057"
+          value={typed}
+          onChange={(event) => setTyped(event.target.value)}
+        />
+      </Field>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" variant="primary">
+          <Play size={14} aria-hidden="true" />
+          Test
+        </Button>
+        <Button type="button" onClick={(event) => event.currentTarget.form?.reportValidity() && onEdit(destination_id)}>
+          Test edited settings
         </Button>
       </div>
     </form>
@@ -431,7 +484,7 @@ export default function NotificationsPage() {
   const { tenant, principal_id: viewer } = useTenantSession();
   const navigate = useNavigate();
   const search = useSearch({ strict: false }) as Search;
-  const [editor, setEditor] = useState<{ readonly stored?: DestinationView } | null>(null);
+  const [editor, setEditor] = useState<{ readonly stored?: DestinationView; readonly unread?: DestinationId } | null>(null);
   const [target, setTarget] = useState<Target | null>(null);
   const [said, setSaid] = useState<string | null>(null);
   const base = `/t/${encodeURIComponent(tenant)}/settings/integrations/notifications`;
@@ -439,8 +492,9 @@ export default function NotificationsPage() {
   const list = useQuery(destinationsQueryOptions(tenant, viewer, search.after ?? null));
   const page = currentData(list);
   const listed = page?.destinations.find((view) => view.destination_id === search.destination);
-  // A link may name a destination beyond the listed page; only then is that one read.
-  const isBeyond = Boolean(search.destination) && list.isSuccess && !listed;
+  const isListRefused = list.isError && shownProblem(list.error).status === 403;
+  // A link may name a destination the list does not show or was refused; only then is that one read.
+  const isBeyond = Boolean(search.destination) && (list.isSuccess || isListRefused) && !listed;
   const lookup = useQuery({ ...destinationQueryOptions(tenant, viewer, search.destination ?? ''), enabled: isBeyond });
   const selected = listed ?? (isBeyond ? currentData(lookup) : undefined);
 
@@ -452,8 +506,9 @@ export default function NotificationsPage() {
 
   const detail = editor ? (
     <DestinationEditor
-      key={editor.stored?.destination_id ?? ''}
+      key={editor.stored?.destination_id ?? editor.unread ?? ''}
       stored={editor.stored}
+      unread={editor.unread}
       onTest={setTarget}
       onClose={() => setEditor(null)}
       onSaved={(view) => {
@@ -478,7 +533,8 @@ export default function NotificationsPage() {
     />
   ) : (
     isBeyond &&
-    lookup.error && (
+    lookup.error &&
+    !(isListRefused && shownProblem(lookup.error).status === 403) && (
       <div className="p-[18px]">
         <ReadFailed read={lookup} title="This destination could not be read" />
       </div>
@@ -489,7 +545,7 @@ export default function NotificationsPage() {
     <div className="@container px-[22px] py-5">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="m-0 text-[18px] font-semibold tracking-[-0.025em]">Notifications</h1>
-        {page && (
+        {(page || isListRefused) && (
           <Button
             type="button"
             variant="primary"
@@ -507,10 +563,23 @@ export default function NotificationsPage() {
         Bindings send notifications to these workspace destinations. Select a destination to review its settings.
       </p>
       {said && <Notice tone="ok" title={said} className="mb-4" />}
-      {list.error ? (
-        <ReadFailed read={list} title="Destinations unavailable" />
-      ) : (
-        <div className={cn('grid items-start gap-[18px]', detail && '@min-[831px]:grid-cols-[minmax(0,1fr)_345px]')}>
+      <div className={cn('grid items-start gap-[18px]', detail && '@min-[831px]:grid-cols-[minmax(0,1fr)_345px]')}>
+        {list.error ? (
+          <div className="grid min-w-0 gap-[18px]">
+            <ReadFailed read={list} title="Destinations unavailable" />
+            {isListRefused && (
+              <TestById
+                key={search.destination ?? ''}
+                id={search.destination ?? ''}
+                onTest={setTarget}
+                onEdit={(unread) => {
+                  setSaid(null);
+                  setEditor({ unread });
+                }}
+              />
+            )}
+          </div>
+        ) : (
           <div className={cn(CARD, 'min-w-0 overflow-hidden')}>
             <table aria-label="Destinations" className="w-full table-fixed border-collapse text-[13px]">
               <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-left text-[12px] text-[var(--muted)]">
@@ -578,13 +647,13 @@ export default function NotificationsPage() {
               </div>
             )}
           </div>
-          {detail && (
-            <aside aria-label={editor ? 'Destination editor' : 'Destination details'} className={cn(CARD, 'min-w-0 @max-[830px]:row-start-1')}>
-              {detail}
-            </aside>
-          )}
-        </div>
-      )}
+        )}
+        {detail && (
+          <aside aria-label={editor ? 'Destination editor' : 'Destination details'} className={cn(CARD, 'min-w-0 @max-[830px]:row-start-1')}>
+            {detail}
+          </aside>
+        )}
+      </div>
       {target && <TestDialog target={target} onClose={() => setTarget(null)} />}
     </div>
   );

@@ -373,8 +373,8 @@ async fn create_destination(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-/// List the workspace's notification destinations in name order: every one,
-/// or one page when `limit` is given.
+/// List one page of the workspace's notification destinations in name order:
+/// 100 unless `limit` is given.
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the query is malformed or its limit is
@@ -385,7 +385,7 @@ async fn create_destination(
     path = "/destinations",
     params(DestinationQuery),
     responses(
-        (status = 200, description = "Destinations, or one page of them", body = DestinationPage),
+        (status = 200, description = "One page of destinations", body = DestinationPage),
         (status = 400, description = "The query is malformed or its limit is outside 1-200 \
           (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token \

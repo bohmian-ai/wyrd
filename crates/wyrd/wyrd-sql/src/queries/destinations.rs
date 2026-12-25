@@ -306,19 +306,19 @@ mod pg_tests {
     use sqlx::types::Json;
     use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes};
 
-    use super::{FIND_SQL, LIST_SQL};
+    use super::{FIND_SQL, GET_SQL, LIST_SQL};
     use crate::queries::operator_connections::pg_tests::assert_seeks_names;
 
     /// Under the tenant policy, with 20,000 analyzed destinations of another
     /// tenant and 300 of this one, reading one or fifty destinations by name
     /// seeks the tenant name key, and a page, first or continued, reads it in
-    /// order: no sequential scan and no sort.
+    /// order. Reading one by ID seeks the primary key. None scans or sorts.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
     /// plan scans or sorts the destinations.
     #[tokio::test]
-    async fn destination_reads_use_the_tenant_name_key() {
+    async fn destination_reads_seek_a_tenant_key() {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let neighbor = fixture
             .seed_additional_tenant("destination-plan-neighbor")
@@ -374,6 +374,18 @@ mod pg_tests {
                     .expect("named read explains");
             assert_seeks_names(&plan, "destinations_data_tenant_id_name_key");
         }
+        let (id,): (uuid::Uuid,) =
+            sqlx::query_as("SELECT destination_id FROM wyrd.destinations WHERE name = 'alerts-1'")
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("a seeded destination");
+        let (Json(plan),): (Json<Value>,) =
+            sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {GET_SQL}")))
+                .bind(id)
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("destination read explains");
+        assert_eq!(plan_indexes(&plan, true), ["destinations_pkey"], "{plan}");
         for after in [None, Some("alerts-200")] {
             let (Json(plan),): (Json<Value>,) =
                 sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {LIST_SQL}")))

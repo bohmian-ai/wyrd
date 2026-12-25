@@ -28,6 +28,8 @@ use wyrd_server_auth::Caller;
 use wyrd_server_foundation::registry_db_error;
 use wyrd_server_http::DirectoryLimit;
 
+/// Destinations on a page whose request names no `limit`.
+const DEFAULT_PAGE_SIZE: u32 = 100;
 /// Audit operation of a destination create.
 const CREATE: &str = "destination.create";
 /// Audit operation of a destination list.
@@ -95,8 +97,8 @@ impl OperatorConnectionControl<'_> {
             })
     }
 
-    /// List the workspace's destinations in name order: every one without a
-    /// `limit`, else one page after `after`.
+    /// List one page of the workspace's destinations in name order, after
+    /// `after`: 100 without a `limit`.
     ///
     /// # Errors
     /// Returns [`WyrdError::Validation`] for a page size outside 1–200,
@@ -107,7 +109,7 @@ impl OperatorConnectionControl<'_> {
         caller: &Caller,
         query: &DestinationQuery,
     ) -> Result<DestinationPage, WyrdError> {
-        let limit = DirectoryLimit::new(query.limit)?;
+        let limit = DirectoryLimit::new(Some(query.limit.unwrap_or(DEFAULT_PAGE_SIZE)))?;
         self.authorize(
             caller,
             &Permission::destinations_read(),
@@ -363,6 +365,10 @@ mod pg_tests {
         let one = one.expect("one-destination page");
         assert_eq!(reads(&log), 1, "{:?}", log.0);
         assert_eq!((one.destinations.len(), one.next), (1, None));
+        let id = one.destinations[0].destination_id;
+        let (read, log) = StatementLog::capture(control.get_destination(&reader, id)).await;
+        assert_eq!(read.expect("the destination").destination_id, id);
+        assert_eq!(reads(&log), 1, "{:?}", log.0);
 
         seed_destinations(&fixture, 1, 49).await;
         let (first, log) =
@@ -382,5 +388,29 @@ mod pg_tests {
             .collect();
         let expected: Vec<String> = (0..50).map(|index| format!("alerts-{index:03}")).collect();
         assert_eq!(names, expected);
+
+        // One known destination is one read beside fifty others.
+        let (read, log) = StatementLog::capture(
+            control.get_destination(&reader, rest.destinations[29].destination_id),
+        )
+        .await;
+        assert_eq!(read.expect("one destination").name.as_str(), "alerts-049");
+        assert_eq!(reads(&log), 1, "{:?}", log.0);
+
+        // A request without a limit is bounded too, and `next` alone continues it.
+        seed_destinations(&fixture, 50, 70).await;
+        let unlimited = |after| DestinationQuery { limit: None, after };
+        let first = control
+            .list_destinations(&reader, &unlimited(None))
+            .await
+            .expect("default page");
+        assert_eq!(first.destinations.len(), 100);
+        assert_eq!(first.next.as_ref().expect("more").as_str(), "alerts-099");
+        let rest = control
+            .list_destinations(&reader, &unlimited(first.next))
+            .await
+            .expect("rest of the default page");
+        assert_eq!((rest.destinations.len(), rest.next), (20, None));
+        assert_eq!(rest.destinations[0].name.as_str(), "alerts-100");
     }
 }

@@ -2415,9 +2415,6 @@ test('Notifications manages destinations and tests exactly the target it names',
   };
   await send('POST', '/operator-connections', { provider: 'slack', name: 'ops-slack', workspace_id: 'T0001', bot_token: tokens[0] });
   await send('POST', '/operator-connections', { provider: 'pager_duty', name: 'ops-pager', integration_key: tokens[1] });
-  await send('PUT', '/access/roles/notification_tester', {
-    operations: ['read', 'invoke'].map((action) => ({ resource: 'destinations', action })),
-  });
   await send('PUT', '/access/roles/connection_reader', { operations: [{ resource: 'connections', action: 'read' }] });
 
   const chrome = await chromium.launch();
@@ -2554,24 +2551,6 @@ test('Notifications manages destinations and tests exactly the target it names',
     await repliesHoldNoSecret();
     expect(errors).toEqual([]);
 
-    // Read and invoke test the saved target, and nothing the holder typed themselves.
-    const username = `notification-tester-${crypto.randomUUID().slice(0, 8)}`;
-    await createHumanUser(fixture.server, tenant.key, tenant.adminKey, username, fixture.humanPassword, [{ role: 'notification_tester', scope: 'all' }]);
-    const tester = await (await chrome.newContext(browserContext)).newPage();
-    await signInOnPage(tester, fixture.server, username, fixture.humanPassword, path);
-    await tester.getByRole('button', { name: /release-alerts/ }).click();
-    const confirm = async (outcome: string) => {
-      await tester.getByRole('complementary').getByRole('button', { name: 'Test', exact: true }).click();
-      await tester.getByRole('button', { name: 'Send test notification' }).click();
-      await tester.getByRole('dialog').getByText(outcome).waitFor();
-      await tester.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).last().click();
-    };
-    await confirm('Slack confirmed that the test message was posted.');
-    await tester.getByRole('button', { name: 'Edit', exact: true }).click();
-    await tester.getByText('Connections could not be listed.').waitFor();
-    await tester.getByLabel('Channel ID').fill('C-FORBIDDEN');
-    await confirm('Nothing was sent.');
-
     // Reading connections alone shows no destination, and never an empty list in its place.
     const outsider = `connection-reader-${crypto.randomUUID().slice(0, 8)}`;
     await createHumanUser(fixture.server, tenant.key, tenant.adminKey, outsider, fixture.humanPassword, [{ role: 'connection_reader', scope: 'all' }]);
@@ -2579,11 +2558,227 @@ test('Notifications manages destinations and tests exactly the target it names',
     await signInOnPage(refused, fixture.server, outsider, fixture.humanPassword, path);
     await refused.getByText('Destinations unavailable').waitFor();
     expect(await refused.getByText('No destinations').count()).toBe(0);
-    expect(await refused.getByRole('button', { name: 'New destination' }).count()).toBe(0);
   } finally {
     await chrome.close();
   }
 }, 120_000);
+
+test('Notifications tests need exactly their own grants, with or without reading destinations', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[0];
+  const path = `/t/${tenant.key}/settings/integrations/notifications`;
+  const headers = { 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(fixture.server, tenant.adminKey)}`, 'content-type': 'application/json' };
+  const send = async (method: string, route: string, body?: object) => {
+    const response = await fetch(`${fixture.server}/v1/tenants/${tenant.key}${route}`, { method, headers, body: body && JSON.stringify(body) });
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    return response.json();
+  };
+  const grants = { write: ['destinations', 'write'], invoke: ['destinations', 'invoke'], use: ['connections', 'use'] } as const;
+  for (const [name, [resource, action]] of Object.entries(grants)) {
+    await send('PUT', `/access/roles/notification_${name}`, { operations: [{ resource, action }] });
+  }
+  const slack = await send('POST', '/operator-connections', {
+    provider: 'slack', name: 'exact-slack', workspace_id: 'T0002', bot_token: `xoxb-${crypto.randomUUID()}`,
+  });
+  const other = await send('POST', '/operator-connections', { provider: 'pager_duty', name: 'exact-pager', integration_key: `pd-${crypto.randomUUID()}` });
+  const saved = await send('POST', '/destinations', {
+    name: 'exact-alerts',
+    channel: { kind: 'slack', connection: 'exact-slack', channel_id: 'C-EXACT', text: 'saved' },
+  });
+  const id: string = saved.destination_id;
+  const [here, there] = [{ connection: slack.connection_id }, { connection: other.connection_id }];
+  const only = { destination: id };
+
+  const chrome = await chromium.launch();
+  try {
+    /** Open Notifications as a new user holding exactly `held`, with every test request the page sends. */
+    const open = async (label: string, held: Partial<Record<keyof typeof grants, unknown>>) => {
+      const username = `exact-${label}-${crypto.randomUUID().slice(0, 8)}`;
+      const assignments = Object.entries(held).map(([name, scope]) => ({ role: `notification_${name}`, scope }));
+      await createHumanUser(fixture.server, tenant.key, tenant.adminKey, username, fixture.humanPassword, assignments);
+      const context = await chrome.newContext(browserContext);
+      const page = await context.newPage();
+      const tests: unknown[] = [];
+      page.on('request', (request) => {
+        if (request.url().endsWith('/destination-tests')) tests.push(request.postDataJSON());
+      });
+      await signInOnPage(page, fixture.server, username, fixture.humanPassword, path);
+      await page.getByText('Destinations unavailable').waitFor();
+      expect(await page.getByText('exact-alerts').count(), label).toBe(0);
+      return { page, tests, close: () => context.close() };
+    };
+    const confirm = async (page: Page, target: string, outcome: string) => {
+      const dialog = page.getByRole('dialog');
+      await dialog.getByText(target).waitFor();
+      await dialog.getByRole('button', { name: 'Send test notification' }).click();
+      await dialog.getByText(outcome).waitFor();
+      await dialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+      await dialog.waitFor({ state: 'detached' });
+    };
+    const testSaved = async (page: Page, outcome: string) => {
+      await page.getByLabel('Destination ID').fill(id);
+      await page.getByRole('main').getByRole('button', { name: 'Test', exact: true }).first().click();
+      await confirm(page, `Destination ID · ${id}`, outcome);
+    };
+    const editor = (page: Page) => page.getByRole('complementary', { name: 'Destination editor' });
+    /** Fill the open editor with an unsaved Slack target and test it. */
+    const testDraft = async (page: Page, channel: string, outcome: string) => {
+      await editor(page).getByText('Connections could not be listed.').waitFor();
+      await editor(page).getByLabel('Connection').fill('exact-slack');
+      await editor(page).getByLabel('Channel ID').fill(channel);
+      await editor(page).getByRole('button', { name: 'Test', exact: true }).click();
+      await confirm(page, `Channel ID · ${channel} · exact-slack`, outcome);
+    };
+    const testNew = async (page: Page, channel: string, outcome: string) => {
+      await page.getByRole('button', { name: 'New destination' }).click();
+      await testDraft(page, channel, outcome);
+    };
+    const testEdited = async (page: Page, channel: string, outcome: string) => {
+      await page.getByLabel('Destination ID').fill(id);
+      await page.getByRole('button', { name: 'Test edited settings' }).click();
+      await testDraft(page, channel, outcome);
+      expect(await editor(page).getByRole('button', { name: /Save|Create/ }).count()).toBe(0);
+    };
+    const posted = 'Slack confirmed that the test message was posted.';
+    const draft = (channel_id: string, destination_id?: string) => ({
+      target: 'draft',
+      ...(destination_id && { destination_id }),
+      channel: { kind: 'slack', connection: 'exact-slack', channel_id, text: '{{verifier_ref}} failed on {{subject_ref}}.' },
+    });
+
+    // Invoke on the one destination sends its saved target, and no edited one.
+    const invoker = await open('invoke', { invoke: only });
+    await testSaved(invoker.page, posted);
+    const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+    for (const [width, height] of [
+      [1440, 900],
+      [390, 844],
+    ] as const) {
+      await invoker.page.setViewportSize({ width, height });
+      expect(await invoker.page.evaluate(() => document.documentElement.scrollWidth), `by ID ${width}`).toBeLessThanOrEqual(width);
+      if (out) await invoker.page.screenshot({ path: join(out, `notifications-by-id-${width}.png`), animations: 'disabled' });
+    }
+    await invoker.page.setViewportSize({ width: 1440, height: 900 });
+    await testEdited(invoker.page, 'C-DENIED', 'Nothing was sent.');
+    expect(invoker.tests).toEqual([{ target: 'saved', destination_id: id }, draft('C-DENIED', id)]);
+    await invoker.close();
+
+    // Workspace write and invoke with use of the connection send a new draft and an edited one.
+    const drafter = await open('draft', { write: 'all', invoke: 'all', use: here });
+    await testNew(drafter.page, 'C-NEW', posted);
+    await testEdited(drafter.page, 'C-EDITED', posted);
+    expect(drafter.tests).toEqual([draft('C-NEW'), draft('C-EDITED', id)]);
+    await drafter.close();
+
+    // Each grant missing, narrowed to the saved destination, or on another connection refuses a new and an edited draft.
+    for (const [label, held] of [
+      ['no-write', { invoke: 'all', use: here }],
+      ['no-invoke', { write: 'all', use: here }],
+      ['no-use', { write: 'all', invoke: 'all' }],
+      ['one-write', { write: only, invoke: 'all', use: here }],
+      ['one-invoke', { write: 'all', invoke: only, use: here }],
+      ['other-use', { write: 'all', invoke: 'all', use: there }],
+    ] as const) {
+      const denied = await open(label, held);
+      await testNew(denied.page, 'C-DENIED', 'Nothing was sent.');
+      await testEdited(denied.page, 'C-DENIED', 'Nothing was sent.');
+      if (label === 'no-invoke') await testSaved(denied.page, 'Nothing was sent.');
+      expect(denied.tests, label).toEqual([draft('C-DENIED'), draft('C-DENIED', id), ...(label === 'no-invoke' ? [{ target: 'saved', destination_id: id }] : [])]);
+      await denied.close();
+    }
+    expect(await send('GET', `/destinations/${id}`)).toEqual(saved);
+  } finally {
+    await chrome.close();
+  }
+}, 180_000);
+
+test('Notifications reads one page however many destinations it holds', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[0];
+  const path = `/t/${tenant.key}/settings/integrations/notifications`;
+  const api = `/v1/tenants/${tenant.key}/destinations`;
+  const headers = { 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(fixture.server, tenant.adminKey)}`, 'content-type': 'application/json' };
+  const send = async (method: string, route: string, body?: object) => {
+    const response = await fetch(`${fixture.server}${route}`, { method, headers, body: body && JSON.stringify(body) });
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    return response.status === 204 ? undefined : response.json();
+  };
+  for (const { destination_id } of (await send('GET', api)).destinations) await send('DELETE', `${api}/${destination_id}`);
+  await send('POST', `/v1/tenants/${tenant.key}/operator-connections`, {
+    provider: 'slack', name: 'many-slack', workspace_id: 'T0003', bot_token: `xoxb-${crypto.randomUUID()}`,
+  });
+  const ids: string[] = [];
+  const nameOf = (index: number) => `many-${String(index).padStart(2, '0')}`;
+  const fillTo = async (count: number) => {
+    while (ids.length < count) {
+      const channel = { kind: 'slack', connection: 'many-slack', channel_id: `C-${ids.length}`, text: 'many' };
+      ids.push((await send('POST', api, { name: nameOf(ids.length), channel })).destination_id);
+    }
+  };
+
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    await signInAsAdmin(page, fixture, tenant, path);
+    await page.waitForLoadState('networkidle');
+    const sent = apiRequests(page);
+    const recorder = new SpaRequestRecorder(page, fixture.server);
+    const rows = page.getByRole('table', { name: 'Destinations' }).locator('tbody tr');
+    const names = () => rows.locator('button span.font-semibold').allInnerTexts();
+    const detail = page.getByRole('complementary', { name: 'Destination details' });
+    const enter = async (step: string, count: number, go: () => Promise<unknown>, useful: () => Promise<unknown>) => {
+      sent.length = 0;
+      recorder.reset();
+      await go();
+      await useful();
+      recorder.markFirstUsefulRender();
+      await recorder.waitForSettled();
+      const { firstUsefulRenderMs, settledMs, sessionCount, productCount, productWaves } = recorder.summary();
+      const cost = { step, count, firstUsefulRenderMs, settledMs, sessionCount, productCount, waves: productWaves.length };
+      console.info(`notifications read cost ${JSON.stringify(cost)}`);
+      return { destinations: sent.filter((request) => request.includes('/destinations')), sessionCount, productCount, waves: productWaves.length };
+    };
+
+    const measured = [];
+    for (const count of [1, 50]) {
+      await fillTo(count);
+      const expected = Array.from({ length: count }, (_, index) => nameOf(index));
+      const listed = () => expect.poll(names).toEqual(expected);
+      const cold = await enter('cold', count, () => page.goto(new URL(path, fixture.server).href), listed);
+      expect(cold.destinations, `cold ${count}`).toEqual([`GET ${api}?limit=50`]);
+      expect(await page.getByText('More destinations').count()).toBe(0);
+
+      // The row already carries its settings, so choosing it reads nothing.
+      const last = count - 1;
+      const chosen = await enter('select', count, () => rows.nth(last).click(), () => detail.getByText(`C-${last}`, { exact: true }).waitFor());
+      expect(chosen, `select ${count}`).toEqual({ destinations: [], sessionCount: 0, productCount: 0, waves: 0 });
+      expect(new URL(page.url()).searchParams.get('destination')).toBe(ids[last]);
+
+      // Leaving and returning while the page is fresh reads nothing again.
+      const link = (name: string) => page.getByRole('link', { name, exact: true }).first();
+      await link('Secrets').click();
+      await page.getByRole('heading', { name: 'Secrets', exact: true }).first().waitFor();
+      await recorder.waitForSettled();
+      const warm = await enter('warm', count, () => link('Integrations').click(), listed);
+      expect(warm.destinations, `warm ${count}`).toEqual([]);
+      measured.push([cold, warm].map(({ sessionCount, productCount, waves }) => ({ sessionCount, productCount, waves })));
+    }
+    expect(measured[1]).toEqual(measured[0]);
+
+    // A link to a destination beyond the page costs that one read more.
+    await fillTo(51);
+    const beyond = await enter(
+      'beyond', 51,
+      () => page.goto(new URL(`${path}?destination=${ids[50]}`, fixture.server).href),
+      () => detail.getByText('C-50', { exact: true }).waitFor(),
+    );
+    expect(beyond.destinations).toEqual([`GET ${api}?limit=50`, `GET ${api}/${ids[50]}`]);
+    await page.getByRole('link', { name: 'More destinations' }).click();
+    await expect.poll(names).toEqual([nameOf(50)]);
+  } finally {
+    await chrome.close();
+  }
+}, 180_000);
 
 test('Settings security reads fail, retry and recover one at a time', async () => {
   const fixture = loadFixture();

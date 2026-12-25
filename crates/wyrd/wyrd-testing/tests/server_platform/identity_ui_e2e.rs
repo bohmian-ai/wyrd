@@ -67,6 +67,9 @@ const SECRETS_CASE: &str =
 /// The Chromium case whose sends [`verify_notifications`] checks at the provider.
 const NOTIFICATIONS_CASE: &str =
     "Notifications manages destinations and tests exactly the target it names";
+/// The Chromium case whose exact-grant sends [`verify_notifications`] checks.
+const NOTIFICATION_GRANTS_CASE: &str =
+    "Notifications tests need exactly their own grants, with or without reading destinations";
 /// The password of each board/account tenant's local User, `<service>-human`.
 const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
 /// The client-address header trusted ingress supplies.
@@ -87,6 +90,8 @@ const ACCOUNT_CORE_CASES: &[&str] = &[
     "Data expiration sets and clears one table rule with one request each and rereads nothing",
     "Secrets adds, replaces, renews and revokes a provider key without ever showing its value",
     NOTIFICATIONS_CASE,
+    NOTIFICATION_GRANTS_CASE,
+    "Notifications reads one page however many destinations it holds",
     "Settings security studies hold at 1280, 1440, and 390 in both themes",
 ];
 
@@ -1864,13 +1869,13 @@ async fn notification_provider() -> wiremock::MockServer {
     provider
 }
 
-/// Require that `provider` received one request for each test
-/// [`NOTIFICATIONS_CASE`] confirmed, in order, and none for a cancelled,
-/// refused, or unanswered-and-repeated one.
+/// Require that `provider` received one request for each test the `selected`
+/// cases confirmed, in order, and none for a cancelled, refused, or
+/// unanswered-and-repeated one.
 ///
 /// # Panics
 /// Panics when the received targets differ or a request body is not JSON.
-async fn verify_notifications(provider: &wiremock::MockServer) {
+async fn verify_notifications(provider: &wiremock::MockServer, selected: &[&str]) {
     let targets: Vec<String> = provider
         .received_requests()
         .await
@@ -1885,17 +1890,28 @@ async fn verify_notifications(provider: &wiremock::MockServer) {
                 .to_owned()
         })
         .collect();
-    assert_eq!(
-        targets,
-        [
-            "C-DRAFT",
-            "C-SAVED",
-            "C-REFUSED",
-            "C-SLOW",
-            "payments-primary",
-            "C-SAVED"
-        ]
-    );
+    let mut expected = Vec::new();
+    for (case, sent) in [
+        (
+            NOTIFICATIONS_CASE,
+            &[
+                "C-DRAFT",
+                "C-SAVED",
+                "C-REFUSED",
+                "C-SLOW",
+                "payments-primary",
+            ][..],
+        ),
+        (
+            NOTIFICATION_GRANTS_CASE,
+            &["C-EXACT", "C-NEW", "C-EDITED"][..],
+        ),
+    ] {
+        if selected.contains(&case) {
+            expected.extend_from_slice(sent);
+        }
+    }
+    assert_eq!(targets, expected);
 }
 
 /// Direct Rust-served Account, shell, and 003B Board-transfer Chromium journey.
@@ -2439,8 +2455,8 @@ async fn board_ui_journey() {
             .verify(&srv)
             .await;
     }
-    if result.is_ok() && selected.contains(&NOTIFICATIONS_CASE) {
-        verify_notifications(&notification_mock).await;
+    if result.is_ok() {
+        verify_notifications(&notification_mock, &selected).await;
     }
     let board_result = if result.is_err() || selected_board.is_empty() {
         Ok(UiVitestOutcome {

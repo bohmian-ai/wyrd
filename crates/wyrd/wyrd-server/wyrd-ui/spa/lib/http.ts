@@ -244,17 +244,18 @@ async function sendSameOrigin(
   method: RequestMethod,
   path: string,
   expectedStatus: number,
-  options: { body?: unknown; signal?: AbortSignal; expectEmpty?: boolean } = {},
+  options: { body?: unknown; signal?: AbortSignal; expectEmpty?: boolean; createOnly?: boolean } = {},
 ): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(path, {
       method,
       credentials: 'same-origin',
-      headers:
-        options.body === undefined
-          ? { accept: 'application/json' }
-          : { accept: 'application/json', 'content-type': 'application/json' },
+      headers: {
+        accept: 'application/json',
+        ...(options.body !== undefined && { 'content-type': 'application/json' }),
+        ...(options.createOnly && { 'if-none-match': '*' }),
+      },
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       signal: options.signal,
     });
@@ -2206,9 +2207,9 @@ export async function listRoles(tenantKey: string, query: RoleQuery, signal?: Ab
   return raw as unknown as RoleList;
 }
 
-/** `PUT /v1/tenants/{tenantKey}/access/roles/{role}` (200): creates a custom role or replaces it whole. */
-export async function putRole(tenantKey: string, role: string, body: PutRoleRequest): Promise<RoleView> {
-  const raw = expectObject(await sendSameOrigin('PUT', tenantApi(tenantKey, `/access/roles/${encodeURIComponent(role)}`), 200, { body }), 200);
+/** `PUT /v1/tenants/{tenantKey}/access/roles/{role}` (200): replaces a custom role whole, or with `createOnly` creates it and answers 409 when the name is taken. */
+export async function putRole(tenantKey: string, role: string, body: PutRoleRequest, createOnly: boolean): Promise<RoleView> {
+  const raw = expectObject(await sendSameOrigin('PUT', tenantApi(tenantKey, `/access/roles/${encodeURIComponent(role)}`), 200, { body, createOnly }), 200);
   if (typeof raw.name !== 'string') malformed(200);
   return raw as unknown as RoleView;
 }

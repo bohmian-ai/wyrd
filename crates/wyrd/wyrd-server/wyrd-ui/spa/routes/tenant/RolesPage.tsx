@@ -28,9 +28,9 @@ import {
 import { useAccessRights } from '@spa/features/access/account';
 import type { PermissionCatalogEntry, RoleView } from '@spa/generated/contracts';
 import { operationCount, operationName, permissionGroups } from '@spa/lib/access';
-import { deleteRole, listRoles, putRole } from '@spa/lib/http';
+import { deleteRole, putRole } from '@spa/lib/http';
 import { useSearchText } from '@spa/lib/investigation';
-import { shownProblem } from '@spa/lib/problems';
+import { SpaHttpError, shownProblem } from '@spa/lib/problems';
 import { currentData } from '@spa/lib/query';
 import { invalidateAccess, invalidateAuthority, permissionCatalogQueryOptions, rolesQueryOptions } from '@spa/lib/queries';
 import { useTenantSession } from './TenantLayout';
@@ -38,6 +38,9 @@ import { useTenantSession } from './TenantLayout';
 type Search = { q?: string; after?: string; open?: string };
 
 const accounts = (count: number) => `${count} ${count === 1 ? 'account' : 'accounts'}`;
+
+/** Whether a new role was refused because someone else has its name. */
+const nameTaken = (error: Error) => error instanceof SpaHttpError && error.status === 409;
 
 /** Creates a custom role, or replaces the operations and description of `role`. */
 function RoleEditor({ role, onClose }: { role?: RoleView; onClose: () => void }) {
@@ -70,16 +73,13 @@ function RoleEditor({ role, onClose }: { role?: RoleView; onClose: () => void })
 
   const save = useMutation({
     mutationFn: async () => {
-      // Saving replaces a role by name, so a new one must not land on an existing name.
-      if (!role && (await listRoles(tenant, { name })).roles.length) return false;
-      await putRole(tenant, role?.name ?? name, {
-        description: description.trim() || null,
-        operations: selected.map(({ resource, action }) => ({ resource, action })),
-      });
-      return true;
+      const body = { description: description.trim() || null, operations: selected.map(({ resource, action }) => ({ resource, action })) };
+      await putRole(tenant, role?.name ?? name, body, !role);
     },
-    onSuccess: (saved) => {
-      if (!saved) return setTaken(name);
+    onError: (error) => {
+      if (nameTaken(error)) setTaken(name);
+    },
+    onSuccess: () => {
       // Anyone may hold an edited role, the viewer included; a new one is held by no one.
       void (role ? invalidateAuthority(queryClient, tenant, viewer) : invalidateAccess(queryClient, tenant, viewer, ['roles', 'counts']));
       onClose();
@@ -94,7 +94,7 @@ function RoleEditor({ role, onClose }: { role?: RoleView; onClose: () => void })
   return (
     <Modal open onOpenChange={(open) => !open && !save.isPending && onClose()} title={role ? `Edit ${role.name}` : 'New role'} className="w-[1000px]">
       <form onSubmit={submit} className="grid gap-4 text-[14px]">
-        {save.error && <Refused problem={shownProblem(save.error)} />}
+        {save.error && !nameTaken(save.error) && <Refused problem={shownProblem(save.error)} />}
         {role && role.member_count > 0 && (
           <p className="m-0 flex items-center gap-2 rounded-md bg-[var(--warn-soft)] px-3 py-2 text-[var(--warn-text)]">
             <TriangleAlert size={15} aria-hidden="true" />

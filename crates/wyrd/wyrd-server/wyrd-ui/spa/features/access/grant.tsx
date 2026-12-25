@@ -5,9 +5,9 @@
  * that would grant nothing cannot be submitted.
  */
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { CircleCheck, CircleX } from 'lucide-react';
-import { SearchInput } from '@spa/components/library';
+import { NextPageButton, SearchInput } from '@spa/components/library';
 import { ReadFailed } from '@spa/components/settings/controls';
 import { Field, Input, SelectMenu } from '@spa/components/ui/core';
 import type { RoleView } from '@spa/generated/contracts';
@@ -23,7 +23,7 @@ import {
 } from '@spa/lib/access';
 import { useSettled } from '@spa/lib/investigation';
 import { currentData } from '@spa/lib/query';
-import { permissionCatalogQueryOptions, rolesQueryOptions } from '@spa/lib/queries';
+import { permissionCatalogQueryOptions, roleChoicesQueryOptions } from '@spa/lib/queries';
 import { useTenantSession } from '@spa/routes/tenant/TenantLayout';
 
 const KIND_OPTIONS = CARD_KINDS.map((kind) => ({ value: kind, label: kind }));
@@ -40,13 +40,29 @@ export function useGrantChoice() {
   return { role, setRole, scope, setScope, catalog, preview, assignment: assignmentOf(role, scope, preview) };
 }
 
+/** The roles read so far whose names start with `q`, and the button for the next page of them. */
+export function useRoleChoices(q?: string) {
+  const { tenant, principal_id: viewer } = useTenantSession();
+  const read = useInfiniteQuery(roleChoicesQueryOptions(tenant, viewer, q));
+  // A next page that fails leaves the earlier ones standing, and its button retries.
+  const failed = read.isError && !read.isFetchNextPageError;
+  return {
+    read,
+    failed,
+    roles: failed ? [] : (read.data?.pages.flatMap((page) => page.roles) ?? []),
+    more: (
+      <div className="p-1 empty:hidden">
+        <NextPageButton query={read}>More roles</NextPageButton>
+      </div>
+    ),
+  };
+}
+
 export function GrantFields({ choice }: { choice: ReturnType<typeof useGrantChoice> }) {
   const { role, setRole, scope, setScope, catalog, preview } = choice;
-  const { tenant, principal_id: viewer } = useTenantSession();
   const [find, setFind] = useState('');
   const q = useSettled(find.trim());
-  const listed = useQuery(rolesQueryOptions(tenant, viewer, q ? { q } : {}));
-  const roles = currentData(listed)?.roles ?? [];
+  const { read: listed, failed, roles, more } = useRoleChoices(q || undefined);
   const pick = (name: string) => setRole(roles.find((one) => one.name === name) ?? role);
   const edit = (key: string, text: string) => setScope({ ...scope, text: { ...scope.text, [key]: text } });
 
@@ -54,11 +70,11 @@ export function GrantFields({ choice }: { choice: ReturnType<typeof useGrantChoi
     <div className="grid gap-4">
       <div className="grid gap-1.5">
         <span className="text-[13px] font-medium">Role</span>
-        {listed.error ? (
+        {failed ? (
           <ReadFailed read={listed} title="Roles could not be read" />
         ) : (
           <>
-            {(q || find || listed.data?.next_cursor) && <SearchInput label="Find a role" placeholder="Name starts with…" value={find} onChange={setFind} />}
+            {(q || find || listed.hasNextPage) && <SearchInput label="Find a role" placeholder="Name starts with…" value={find} onChange={setFind} />}
             <SelectMenu
               ariaLabel="Role"
               triggerClassName={CHOICE}
@@ -66,6 +82,7 @@ export function GrantFields({ choice }: { choice: ReturnType<typeof useGrantChoi
               options={roles.map(({ name }) => ({ value: name, label: name }))}
               value={role?.name ?? ''}
               onChange={pick}
+              more={more}
             />
           </>
         )}

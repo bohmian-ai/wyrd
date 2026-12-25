@@ -2727,6 +2727,8 @@ test('A viewer reads People on the next request after an administrator grants a 
     await create.click();
     await expect.poll(() => editor.innerText()).toContain(`A role named ${role} already exists.`);
     await editor.getByRole('button', { name: 'Cancel' }).click();
+    // One conditional write decided it: no earlier read says whether the name is free.
+    expect(sent.filter((request) => request.includes('/access/roles?name='))).toEqual([]);
 
     // Assigning it previews what each scope takes, without another read.
     await page.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'People', exact: true }).click();
@@ -2797,7 +2799,8 @@ test('A viewer reads People on the next request after an administrator grants a 
     await expect.poll(() => viewer.locator('main').innerText()).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
     expect(await viewer.getByRole('table').count()).toBe(0);
     expect(catalogReads()).toHaveLength(1);
-    expect(errors).toEqual([]);
+    // Chromium logs the one refused create.
+    expect(errors).toEqual(['console.error: Failed to load resource: the server responded with a status of 409 (Conflict)']);
   } finally {
     await chrome.close();
   }
@@ -2907,6 +2910,67 @@ test('Service accounts are created with or without one scoped role and refresh t
     await chrome.close();
   }
 }, 120_000);
+
+test('Role pickers reach roles past the first page of 50', async () => {
+  const fixture = loadFixture();
+  const tenant = fixture.tenants[0];
+  const base = `/v1/tenants/${tenant.key}`;
+  const token = await exchangeApiKey(fixture.server, tenant.adminKey);
+  const names = Array.from({ length: 51 }, (_, index) => `zz_role_${String(index).padStart(2, '0')}`);
+  for (const name of names) {
+    const stored = await fetch(`${fixture.server}${base}/access/roles/${name}`, {
+      method: 'PUT',
+      headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ operations: [{ resource: 'cards', action: 'read' }] }),
+    });
+    expect(stored.status, name).toBe(200);
+  }
+  const last = names[50];
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    const sent = apiRequests(page);
+    const roleReads = () => sent.filter((request) => request.includes('/access/roles'));
+    await signInAsAdmin(page, fixture, tenant, `/t/${tenant.key}/settings/people`);
+    await page.getByRole('table', { name: 'People' }).waitFor();
+    /** Open the Role menu inside `scope`, read its second page and choose the last role. */
+    const chooseLast = async (scope: Locator) => {
+      await scope.getByRole('button', { name: /^Role / }).click();
+      const options = scope.getByRole('option');
+      await scope.getByRole('button', { name: 'More roles' }).waitFor();
+      const first = await options.count();
+      expect(await options.filter({ hasText: last }).count()).toBe(0);
+      expect(roleReads()).toEqual([`GET ${base}/access/roles`]);
+      // The keyboard reaches the button after the last option.
+      await page.keyboard.press('End');
+      await page.keyboard.press('Enter');
+      await options.filter({ hasText: last }).waitFor();
+      expect(roleReads()).toHaveLength(2);
+      expect(roleReads()[1]).toContain(`GET ${base}/access/roles?after=`);
+      expect(await options.nth(first).evaluate((option) => option === document.activeElement)).toBe(true);
+      expect(await scope.getByRole('button', { name: 'More roles' }).count()).toBe(0);
+      await scope.getByRole('option', { name: last, exact: true }).click();
+    };
+
+    await chooseLast(page.locator('main'));
+    await page.waitForURL((url) => url.searchParams.get('role') === last);
+    await expect.poll(() => page.locator('main').innerText()).toContain('No one matches');
+
+    // The grant form pages the same way, and the role it finds can be assigned.
+    await page.goto(`${fixture.server}/t/${tenant.key}/settings/people`);
+    await page.getByRole('table', { name: 'People' }).waitFor();
+    sent.length = 0;
+    await page.reload();
+    await page.getByRole('button', { name: 'Invite people' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Invite people' });
+    await chooseLast(dialog);
+    await expect.poll(() => dialog.getByRole('region', { name: 'Granted by this assignment' }).locator('code').allInnerTexts()).toEqual(['cards:read']);
+    expect(errors).toEqual([]);
+  } finally {
+    await chrome.close();
+  }
+}, 90_000);
 
 test('Access studies hold at 1280, 1440, and 390 in both themes', async () => {
   const fixture = loadFixture();

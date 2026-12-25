@@ -85,6 +85,7 @@ const ACCOUNT_CORE_CASES: &[&str] = &[
     "Settings security studies hold at 1280, 1440, and 390 in both themes",
     "A viewer reads People on the next request after an administrator grants a scoped role",
     "Service accounts are created with or without one scoped role and refresh their counts once",
+    "Role pickers reach roles past the first page of 50",
     "Access studies hold at 1280, 1440, and 390 in both themes",
 ];
 

@@ -30,14 +30,14 @@ import {
   cn,
 } from '@spa/components/ui/core';
 import { AccountInspector, AccountStatus, RoleSummary, useAccessRights } from '@spa/features/access/account';
-import { GrantFields, useGrantChoice } from '@spa/features/access/grant';
+import { GrantFields, useGrantChoice, useRoleChoices } from '@spa/features/access/grant';
 import type { InvitationDelivery, IssuedUserInvitation, UserInvitationView } from '@spa/generated/contracts';
 import { accountLabel, scopeLabel, SIGN_IN_LABEL } from '@spa/lib/access';
 import { formatAccountTimestamp } from '@spa/lib/account';
 import { deleteInvitation, postInvitations, postResendInvitation } from '@spa/lib/http';
 import { useSearchText } from '@spa/lib/investigation';
 import { currentData } from '@spa/lib/query';
-import { invalidateAccess, invitationsQueryOptions, principalsQueryOptions, rolesQueryOptions } from '@spa/lib/queries';
+import { invalidateAccess, invitationsQueryOptions, principalsQueryOptions } from '@spa/lib/queries';
 import { useTenantSession } from './TenantLayout';
 
 type Search = { tab?: 'invitations'; q?: string; role?: string; after?: string; person?: string };
@@ -212,7 +212,7 @@ export default function PeoplePage() {
     principalsQueryOptions(tenant, viewer, { kind: 'user', [search.q?.includes('@') ? 'email' : 'name']: search.q, role: search.role, after: search.after }),
   );
   const invitationsRead = useQuery(invitationsQueryOptions(tenant, viewer));
-  const rolesRead = useQuery(rolesQueryOptions(tenant, viewer, {}));
+  const { roles, more: moreRoles } = useRoleChoices();
 
   const go = (next: Search, replace = true) => void navigate({ to: base, search: next as never, replace, resetScroll: false });
   const [find, setFind] = useSearchText(search.q, (q) => go({ ...search, q, after: undefined, person: undefined }));
@@ -222,8 +222,8 @@ export default function PeoplePage() {
   const invitations = currentData(invitationsRead)?.invitations;
   const undelivered = invitations?.filter(({ delivery }) => delivery === 'failed').length ?? 0;
   const filtered = Boolean(search.q || search.role);
-  const roleNames = currentData(rolesRead)?.roles.map(({ name }) => name) ?? [];
-  // A linked role beyond the first page still shows as chosen.
+  const roleNames = roles.map(({ name }) => name);
+  // A linked role on a page not read yet still shows as chosen.
   const roleOptions = [...new Set([...roleNames, ...(search.role ? [search.role] : [])])].map((name) => ({ value: name, label: name }));
 
   const close = () => setDialog(null);
@@ -298,6 +298,7 @@ export default function PeoplePage() {
               options={[{ value: '', label: 'All roles' }, ...roleOptions]}
               value={search.role ?? ''}
               onChange={(role) => go({ ...search, role: role || undefined, after: undefined, person: undefined })}
+              more={moreRoles}
             />
             {listed && (
               <span className="ml-auto text-[13px] text-[var(--muted)]">

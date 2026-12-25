@@ -654,6 +654,17 @@ export function rolesQueryOptions(tenantKey: string, viewerId: string, query: Ro
   });
 }
 
+/** Roles to choose from, by name prefix, one server page at a time. */
+export function roleChoicesQueryOptions(tenantKey: string, viewerId: string, q?: string) {
+  return infiniteQueryOptions({
+    queryKey: [...queryKeys.access(tenantKey, viewerId, 'roles'), 'choices', q ?? null] as const,
+    queryFn: ({ pageParam, signal }): Promise<RoleList> => listRoles(tenantKey, { q, after: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    ...CACHE_TIERS.settings,
+  });
+}
+
 /** People and Service accounts by status, and how many roles there are. */
 export function accessCountsQueryOptions(tenantKey: string, viewerId: string) {
   return queryOptions({

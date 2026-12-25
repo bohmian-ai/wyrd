@@ -9,6 +9,7 @@
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, header};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,15 +24,15 @@ use wyrd_spec::auth::{
     RoleBindingView, RoleList, RoleQuery, RoleSource, RoleView, ScopedRoleAssignment,
     permission_catalog,
 };
-use wyrd_spec::error::WyrdProblem;
+use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{AccessGroupId, RoleBindingId};
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::{
     RoleBindingRow, RoleRow, RoleSelection, SubjectColumns, access_counts, account_contributions,
-    account_grant_page, advance_authorization_revision, delete_group, delete_group_membership,
-    delete_role, delete_role_binding, insert_group, insert_group_membership, insert_role,
-    insert_role_binding, list_groups, list_role_bindings, role_by_id, role_by_name,
-    role_holder_counts, role_page, role_total, set_role_description,
+    account_grant_page, advance_authorization_revision, create_role, delete_group,
+    delete_group_membership, delete_role, delete_role_binding, insert_group,
+    insert_group_membership, insert_role, insert_role_binding, list_groups, list_role_bindings,
+    role_by_id, role_by_name, role_holder_counts, role_page, role_total, set_role_description,
 };
 
 use super::routes::{
@@ -378,33 +379,43 @@ fn role_view(row: RoleRow, member_count: i64) -> Result<RoleView, WyrdErrorRespo
 ///
 /// Built-in roles are read-only. Every binding of the role follows the new
 /// bundle at the next authority confirmation. An omitted description clears
-/// the stored one.
+/// the stored one. `If-None-Match: *` only creates: of concurrent creates of
+/// one name, one succeeds and the rest change nothing.
 ///
 /// # Errors
 /// Returns `WYRD_SPEC_400_VALIDATION` for a malformed name, a built-in name,
-/// an empty bundle, or a description over 200 characters, the RBAC denial
-/// without `*`, and an internal error.
+/// an empty bundle, a description over 200 characters, or any other
+/// `If-None-Match`; `WYRD_SPEC_409_CONFLICT` when a create-only role already
+/// exists; the RBAC denial without `*`; and an internal error.
 #[utoipa::path(
     put,
     path = "/access/roles/{role}",
-    params(("role" = String, Path, description = "Custom role name")),
+    params(
+        ("role" = String, Path, description = "Custom role name"),
+        ("If-None-Match" = Option<String>, Header, description = "`*` creates the role and \
+          never replaces an existing one; no other value is accepted")
+    ),
     request_body = PutRoleRequest,
     responses(
         (status = 200, description = "The stored role", body = RoleView),
-        (status = 400, description = "Malformed or built-in name, no operations, or a \
-          description over 200 characters (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 400, description = "Malformed or built-in name, no operations, a \
+          description over 200 characters, or an If-None-Match other than * \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 403, description = "Tenant administration required \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 409, description = "If-None-Match: * was sent and the role exists; it is \
+          unchanged (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
         (status = 500, description = "A tenant store write failed (WYRD_SPEC_500_INTERNAL)",
          body = WyrdProblem)
     ),
     tag = "Access"
 )]
-#[tracing::instrument(level = "info", skip(state, caller, request))]
+#[tracing::instrument(level = "info", skip(state, caller, headers, request))]
 pub async fn put_access_role(
     State(state): State<PlatformState>,
     wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
     role: Result<Path<(TenantKey, String)>, PathRejection>,
+    headers: HeaderMap,
     request: Result<Json<PutRoleRequest>, JsonRejection>,
 ) -> Result<Json<RoleView>, WyrdErrorResponse> {
     let Path((_, role)) = role.map_err(|rejection| path_rejection(&rejection))?;
@@ -440,19 +451,34 @@ pub async fn put_access_role(
     if description.is_some_and(|text| text.chars().count() > ROLE_DESCRIPTION_MAX_CHARS) {
         return Err(refused("a role description is at most 200 characters"));
     }
-    let id = role_by_name(&mut conn, &role)
-        .await
-        .map_err(internal)?
-        .map_or_else(Uuid::now_v7, |row| row.id);
-    insert_role(
-        &mut conn,
-        id,
-        &name,
-        &serde_json::to_value(&request.operations).map_err(internal)?,
-        false,
-    )
-    .await
-    .map_err(internal)?;
+    let create_only = match headers.get(header::IF_NONE_MATCH) {
+        None => false,
+        Some(value) if value == "*" => true,
+        Some(_) => return Err(refused("If-None-Match accepts only *")),
+    };
+    let operations = serde_json::to_value(&request.operations).map_err(internal)?;
+    let id = if create_only {
+        let id = Uuid::now_v7();
+        if !create_role(&mut conn, id, &name, &operations)
+            .await
+            .map_err(internal)?
+        {
+            return Err(WyrdErrorResponse::from(WyrdError::Conflict {
+                message: "a role with this name already exists".to_owned(),
+                details: json!({ "role": role }),
+            }));
+        }
+        id
+    } else {
+        let id = role_by_name(&mut conn, &role)
+            .await
+            .map_err(internal)?
+            .map_or_else(Uuid::now_v7, |row| row.id);
+        insert_role(&mut conn, id, &name, &operations, false)
+            .await
+            .map_err(internal)?;
+        id
+    };
     set_role_description(&mut conn, id, description)
         .await
         .map_err(internal)?;

@@ -1938,6 +1938,20 @@ def test_shell_function_expansion_respects_quoting_escaping_and_chaining() -> No
     quoted_semi = split('echo "value;" value\\; tail')
     assert quoted_semi == [["echo", "value;", "value;", "tail"]], quoted_semi
 
+    # Compact `&` background separator splits invocations while `2>&1` redirection stays intact.
+    bg_script = (
+        "sdk_phase() {\n"
+        '  echo "$1" 2>&1\n'
+        "}\n"
+        "sdk_phase write&sdk_phase verify\n"
+        "wait\n"
+    )
+    assert split(bg_script) == [
+        ["echo", "write", "2>&1"],
+        ["echo", "verify", "2>&1"],
+        ["wait"],
+    ], split(bg_script)
+
     # Single-quoted `'$1'` and escaped `\$1` must NOT expand to the call-site argument.
     single_quoted = (
         "sdk_phase() {\n"
@@ -1998,6 +2012,33 @@ def test_shell_function_expansion_respects_quoting_escaping_and_chaining() -> No
         compact_diff = make_full_plan()
     assert compact_same.plan_digest == base_plan.plan_digest
     assert compact_diff.plan_digest != base_plan.plan_digest
+
+    # gate:checks resolves `for features in '' cloud` cleanly and ignores diagnostic `echo` wording.
+    checks_job = next(job for job in base_plan.jobs if job.name == "ci (gate:checks)")
+    assert "cloud" in checks_job.features, checks_job.features
+    assert "$features" not in checks_job.features, checks_job.features
+    assert all("FAIL:" not in target for target in checks_job.targets), checks_job.targets
+
+    def without_cloud(path: Path, *args: Any, **kwargs: Any) -> str:
+        text = orig_read(path, *args, **kwargs)
+        if path.name == "deps.sh":
+            assert "for features in '' cloud; do" in text
+            text = text.replace("for features in '' cloud; do", "for features in ''; do")
+        return text
+
+    def reworded_diag(path: Path, *args: Any, **kwargs: Any) -> str:
+        text = orig_read(path, *args, **kwargs)
+        if path.name == "deps.sh":
+            assert "unknown extracted server crate" in text
+            text = text.replace("unknown extracted server crate", "unregistered server crate")
+        return text
+
+    with patch.object(Path, "read_text", without_cloud):
+        no_cloud_plan = make_full_plan()
+    with patch.object(Path, "read_text", reworded_diag):
+        reworded_plan = make_full_plan()
+    assert no_cloud_plan.plan_digest != base_plan.plan_digest
+    assert reworded_plan.plan_digest == base_plan.plan_digest
 
 
 if __name__ == "__main__":

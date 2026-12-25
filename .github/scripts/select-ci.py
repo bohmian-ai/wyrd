@@ -619,8 +619,12 @@ def _load_mise_tasks(root: str) -> dict[str, dict]:
         return tomllib.load(manifest).get("tasks", {})
 
 
-def _substitute_shell_positional(body: str, args: list[str]) -> str:
-    """Substitute unescaped `$N` / `${N}` in `body`, matching POSIX shell quoting and escapes."""
+def _substitute_shell_vars(
+    body: str, *, args: list[str] | None = None, variables: dict[str, str] | None = None
+) -> str:
+    """Substitute unescaped positional (`$1`, `${1}`, `$@`) and named vars matching POSIX quoting."""
+    pos_args = [] if args is None else args
+    named = {} if variables is None else variables
     out: list[str] = []
     in_single = False
     in_double = False
@@ -635,8 +639,6 @@ def _substitute_shell_positional(body: str, args: list[str]) -> str:
             i += 1
             continue
         if ch == "\\":
-            # Preserve escaped characters literally without expanding; `_tokenize_shell_commands`
-            # handles POSIX unescaping (`\$`, `\"`, `\\`, `` \` `` inside double quotes).
             out.append(ch)
             if i + 1 < length:
                 out.append(body[i + 1])
@@ -650,24 +652,128 @@ def _substitute_shell_positional(body: str, args: list[str]) -> str:
             i += 1
             continue
         if ch == '"':
+            if not in_double and body[i : i + 4] in ('"$@"', '"$*"'):
+                out.append(" ".join(shlex.quote(a) for a in pos_args))
+                i += 4
+                continue
             in_double = not in_double
             out.append(ch)
             i += 1
             continue
         if ch == "$":
-            match = re.match(r"\$(?:\{([1-9][0-9]*)\}|([1-9]))", body[i:])
-            if match:
-                idx = int(match.group(1) or match.group(2))
-                val = args[idx - 1] if idx <= len(args) else ""
-                if in_double:
-                    out.append(val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$"))
-                else:
-                    out.append(shlex.quote(val))
-                i += match.end()
+            if body[i : i + 2] in ("$@", "$*"):
+                out.append(" ".join(shlex.quote(a) for a in pos_args))
+                i += 2
                 continue
+            if body[i : i + 4] in ("${@}", "${*}"):
+                out.append(" ".join(shlex.quote(a) for a in pos_args))
+                i += 4
+                continue
+            if args is not None:
+                pos_match = re.match(r"\$(?:\{([1-9][0-9]*)\}|([1-9]))", body[i:])
+                if pos_match:
+                    idx = int(pos_match.group(1) or pos_match.group(2))
+                    val = pos_args[idx - 1] if idx <= len(pos_args) else ""
+                    if in_double:
+                        out.append(val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$"))
+                    else:
+                        out.append(shlex.quote(val))
+                    i += pos_match.end()
+                    continue
+            if named:
+                var_match = re.match(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", body[i:])
+                if var_match:
+                    var_name = var_match.group(1) or var_match.group(2)
+                    if var_name in named:
+                        val = named[var_name]
+                        if in_double:
+                            out.append(val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$"))
+                        else:
+                            out.append(shlex.quote(val))
+                        i += var_match.end()
+                        continue
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _expand_shell_for_loops(script: str) -> str:
+    """Expand simple `for var in items; do ... done` loops into concrete iterations."""
+    loop_pattern = re.compile(
+        r"^[ \t]*for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?)(?:;[ \t]*do|\n[ \t]*do)[ \t]*\n(.*?)\n[ \t]*done[ \t]*$",
+        re.MULTILINE | re.DOTALL,
+    )
+
+    def _expand(match: re.Match[str]) -> str:
+        var_name, items_raw, body = match.group(1), match.group(2), match.group(3)
+        parsed = _tokenize_shell_commands(items_raw)
+        items = parsed[0] if parsed else []
+        if not items:
+            return match.group(0)
+        return "\n".join(
+            _substitute_shell_vars(body, variables={var_name: item}) for item in items
+        )
+
+    return loop_pattern.sub(_expand, script)
+
+
+def _extract_command_substitutions(text: str) -> list[str]:
+    """Return balanced `$(...)` inner shell snippets from unquoted or double-quoted text."""
+    subs: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "$" and i + 1 < length and text[i + 1] == "(":
+            depth = 1
+            start = i + 2
+            j = start
+            sub_single = False
+            sub_double = False
+            while j < length and depth > 0:
+                c = text[j]
+                if sub_single:
+                    if c == "'":
+                        sub_single = False
+                    j += 1
+                    continue
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "'" and not sub_double:
+                    sub_single = True
+                elif c == '"':
+                    sub_double = not sub_double
+                elif not sub_double:
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                j += 1
+            if depth == 0:
+                subs.append(text[start : j - 1])
+                i = j
+                continue
+        i += 1
+    return subs
 
 
 def _tokenize_shell_commands(script: str) -> list[list[str]]:
@@ -750,20 +856,30 @@ def _tokenize_shell_commands(script: str) -> list[list[str]]:
             flush_cmd()
             i += 1
             continue
+        # Preserve `>&`, `<&`, `2>&1`, `&>`, `&>>` redirection operators without splitting on `&`.
+        if ch in (">", "<") and i + 1 < length and cleaned[i + 1] == "&":
+            buf.append(ch)
+            buf.append("&")
+            has_tok = True
+            i += 2
+            continue
+        if ch == "&" and i + 1 < length and cleaned[i + 1] == ">":
+            flush_tok()
+            if i + 2 < length and cleaned[i + 2] == ">":
+                cur_cmd.append("&>>")
+                i += 3
+            else:
+                cur_cmd.append("&>")
+                i += 2
+            continue
         if ch in ("&", "|"):
             if i + 1 < length and cleaned[i + 1] == ch:
                 flush_cmd()
                 i += 2
                 continue
-            if ch == "|":
-                flush_cmd()
-                i += 1
-                continue
-            # Single `&`: treat `>&` / `2>&1` redirection as part of token, standalone `&` as separator.
-            if not has_tok:
-                flush_cmd()
-                i += 1
-                continue
+            flush_cmd()
+            i += 1
+            continue
         buf.append(ch)
         has_tok = True
         i += 1
@@ -775,7 +891,7 @@ def _tokenize_shell_commands(script: str) -> list[list[str]]:
 def _split_shell_commands(
     script: str, *, _functions: dict[str, str] | None = None
 ) -> list[list[str]]:
-    """Split a shell snippet into tokenized commands, unwrapping `bash -lc` and functions."""
+    """Split a shell snippet into tokenized commands, unwrapping `bash -lc`, loops, and functions."""
     functions: dict[str, str] = {} if _functions is None else dict(_functions)
     if _functions is None:
         func_pattern = re.compile(
@@ -785,20 +901,27 @@ def _split_shell_commands(
 
         def _collect(match: re.Match[str]) -> str:
             name, body = match.group(1), match.group(2)
-            if re.search(r"\$[1-9]|\$\{[1-9][0-9]*\}", body):
+            if re.search(r"\$[1-9]|\$\{[1-9][0-9]*\}|\$[@*]|\$\{[@*]\}", body):
                 functions[name] = body
                 return ""
             return match.group(0)
 
         script = func_pattern.sub(_collect, script)
 
+    script = _expand_shell_for_loops(script)
+    sub_snippets = _extract_command_substitutions(script)
     commands = _tokenize_shell_commands(script)
 
     expanded: list[list[str]] = []
     for cmd in commands:
-        if cmd and cmd[0] in functions:
-            inlined = _substitute_shell_positional(functions[cmd[0]], cmd[1:])
-            remaining = {k: v for k, v in functions.items() if k != cmd[0]}
+        # Strip leading `if` / `then` / `elif` / `!` keywords before matching function calls.
+        head = 0
+        while head < len(cmd) and cmd[head] in ("if", "then", "elif", "else", "do", "!"):
+            head += 1
+        effective = cmd[head:]
+        if effective and effective[0] in functions:
+            inlined = _substitute_shell_vars(functions[effective[0]], args=effective[1:])
+            remaining = {k: v for k, v in functions.items() if k != effective[0]}
             expanded.extend(_split_shell_commands(inlined, _functions=remaining))
             continue
         expanded.append(cmd)
@@ -810,6 +933,8 @@ def _split_shell_commands(
                 and index + 1 < len(cmd)
             ):
                 expanded.extend(_split_shell_commands(cmd[index + 1], _functions=functions))
+    for sub in sub_snippets:
+        expanded.extend(_split_shell_commands(sub, _functions=functions))
     return expanded
 
 
@@ -897,6 +1022,9 @@ def _extract_python_pytest_args(script_path: Path) -> list[list[str]]:
     return invocations
 
 
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
 def _extract_command_metadata(
     tokens: list[str],
     targets: list[str],
@@ -907,65 +1035,30 @@ def _extract_command_metadata(
     task_dir: str = "",
     seen_scripts: set[Path] | None = None,
 ) -> None:
-    """Extract targets, features, and filters from one tokenized command."""
+    """Extract targets, features, and filters from the executable command head of `tokens`."""
     if seen_scripts is None:
         seen_scripts = set()
-    for tok in tokens:
-        if tok.startswith("WYRD_UI_BOARD_SUITE="):
-            _add_unique(filters, tok)
 
+    # Advance past shell control keywords, leading VAR=val assignments, and transparent wrappers.
     index = 0
     while index < len(tokens):
         tok = tokens[index]
-        if tok == "cargo" and index + 1 < len(tokens):
-            _extract_cargo_flags(tokens, index + 2, targets, features, filters)
-            return
-        if tok == "pytest" or (
-            tok in ("python", "python3")
-            and index + 2 < len(tokens)
-            and tokens[index + 1] == "-m"
-            and tokens[index + 2] == "pytest"
-        ):
-            pos = index + (3 if tok in ("python", "python3") else 1)
-            while pos < len(tokens):
-                arg = tokens[pos]
-                if arg in ("-m", "-k") and pos + 1 < len(tokens):
-                    _add_unique(filters, f"{arg} {tokens[pos + 1]}")
-                    pos += 1
-                elif not arg.startswith("-"):
-                    _add_unique(targets, arg)
-                pos += 1
-            return
-        if tok == "vitest" and index + 1 < len(tokens) and tokens[index + 1] == "run":
-            pos = index + 2
-            while pos < len(tokens):
-                arg = tokens[pos]
-                if arg in ("--exclude", "-t") and pos + 1 < len(tokens):
-                    _add_unique(filters, f"{arg} {tokens[pos + 1]}")
-                    pos += 1
-                elif not arg.startswith("-"):
-                    _add_unique(targets, arg)
-                pos += 1
-            return
-        if tok == "tsc":
-            proj = None
-            pos = index + 1
-            while pos < len(tokens):
-                if tokens[pos] == "-p" and pos + 1 < len(tokens):
-                    proj = tokens[pos + 1]
-                    pos += 1
-                pos += 1
-            _add_unique(targets, f"tsc:{proj}" if proj else "tsc")
-            return
-        if tok == "biome" and index + 1 < len(tokens):
-            _add_unique(targets, f"biome:{tokens[index + 1]}")
-            return
-        if tok == "ruff" and index + 1 < len(tokens):
-            _add_unique(targets, f"ruff:{tokens[index + 1]}")
-            return
-        if tok == "ty" and index + 1 < len(tokens):
-            _add_unique(targets, f"ty:{tokens[index + 1]}")
-            return
+        if tok in ("if", "then", "elif", "else", "do", "!", "exec", "time", "sudo", "env"):
+            index += 1
+            continue
+        if _ENV_ASSIGN.match(tok):
+            if tok.startswith("WYRD_UI_BOARD_SUITE="):
+                _add_unique(filters, tok)
+            index += 1
+            continue
+        if tok == "uv" and index + 1 < len(tokens) and tokens[index + 1] == "run":
+            index += 2
+            while index < len(tokens) and tokens[index].startswith("-"):
+                flag = tokens[index]
+                index += 1
+                if flag in ("--with", "--python", "--directory", "--project", "-p") and index < len(tokens):
+                    index += 1
+            continue
         if tok == "pnpm" and index + 1 < len(tokens):
             nxt = tokens[index + 1]
             if nxt == "exec":
@@ -974,84 +1067,140 @@ def _extract_command_metadata(
             if nxt == "--dir" and index + 3 < len(tokens):
                 index += 3
                 continue
-            if nxt == "run" and index + 2 < len(tokens):
-                _add_unique(targets, f"pnpm:{tokens[index + 2]}")
-                return
-            if nxt in ("test", "build", "check"):
-                _add_unique(targets, f"pnpm:{nxt}")
-                return
-        if tok == "node" and index + 1 < len(tokens):
-            pos = index + 1
-            node_flags: list[str] = []
-            while pos < len(tokens) and tokens[pos].startswith("-"):
-                node_flags.append(tokens[pos])
+        break
+
+    if index >= len(tokens):
+        return
+
+    tok = tokens[index]
+    if tok == "cargo" and index + 1 < len(tokens):
+        _extract_cargo_flags(tokens, index + 2, targets, features, filters)
+        return
+    if tok == "pytest" or (
+        tok in ("python", "python3")
+        and index + 2 < len(tokens)
+        and tokens[index + 1] == "-m"
+        and tokens[index + 2] == "pytest"
+    ):
+        pos = index + (3 if tok in ("python", "python3") else 1)
+        while pos < len(tokens):
+            arg = tokens[pos]
+            if arg in ("-m", "-k") and pos + 1 < len(tokens):
+                _add_unique(filters, f"{arg} {tokens[pos + 1]}")
                 pos += 1
-            if pos < len(tokens) and tokens[pos].endswith((".mjs", ".js", ".cjs")):
-                script_args = [tokens[pos], *tokens[pos + 1 :]]
-                prefix = " ".join(node_flags)
-                entry = " ".join(script_args)
-                _add_unique(targets, f"node {prefix} {entry}" if prefix else entry)
-                return
-        if tok in ("python", "python3") and index + 1 < len(tokens) and tokens[index + 1].endswith(".py"):
-            script_rel = tokens[index + 1]
-            script_path = _resolve_script_path(root, script_rel, task_dir)
-            pytest_calls = _extract_python_pytest_args(script_path) if script_path is not None else []
-            if pytest_calls:
-                for args in pytest_calls:
-                    _extract_command_metadata(
-                        ["pytest", *args],
-                        targets,
-                        features,
-                        filters,
-                        root=root,
-                        task_dir=task_dir,
-                        seen_scripts=seen_scripts,
-                    )
-            else:
-                _add_unique(targets, script_rel)
+            elif not arg.startswith("-"):
+                _add_unique(targets, arg)
+            pos += 1
+        return
+    if tok == "vitest" and index + 1 < len(tokens) and tokens[index + 1] == "run":
+        pos = index + 2
+        while pos < len(tokens):
+            arg = tokens[pos]
+            if arg in ("--exclude", "-t") and pos + 1 < len(tokens):
+                _add_unique(filters, f"{arg} {tokens[pos + 1]}")
+                pos += 1
+            elif not arg.startswith("-"):
+                _add_unique(targets, arg)
+            pos += 1
+        return
+    if tok == "tsc":
+        proj = None
+        pos = index + 1
+        while pos < len(tokens):
+            if tokens[pos] == "-p" and pos + 1 < len(tokens):
+                proj = tokens[pos + 1]
+                pos += 1
+            pos += 1
+        _add_unique(targets, f"tsc:{proj}" if proj else "tsc")
+        return
+    if tok == "biome" and index + 1 < len(tokens):
+        _add_unique(targets, f"biome:{tokens[index + 1]}")
+        return
+    if tok == "ruff" and index + 1 < len(tokens):
+        _add_unique(targets, f"ruff:{tokens[index + 1]}")
+        return
+    if tok == "ty" and index + 1 < len(tokens):
+        _add_unique(targets, f"ty:{tokens[index + 1]}")
+        return
+    if tok == "pnpm" and index + 1 < len(tokens):
+        nxt = tokens[index + 1]
+        if nxt == "run" and index + 2 < len(tokens):
+            _add_unique(targets, f"pnpm:{tokens[index + 2]}")
             return
-        if (tok == "bash" and index + 1 < len(tokens) and tokens[index + 1].endswith(".sh")) or (
-            tok.endswith(".sh") and not tok.startswith(".github/scripts/")
-        ):
-            is_bash = tok == "bash"
-            script_rel = tokens[index + 1] if is_bash else tok
-            after_script = index + (2 if is_bash else 1)
-            if "--" in tokens[after_script:]:
-                dash_pos = tokens.index("--", after_script)
-                if dash_pos + 1 < len(tokens):
-                    _extract_command_metadata(
-                        tokens[dash_pos + 1 :],
-                        targets,
-                        features,
-                        filters,
-                        root=root,
-                        task_dir=task_dir,
-                        seen_scripts=seen_scripts,
-                    )
-                    return
-            if script_rel.endswith(("run-family-tests.sh", "run-bifrost-tests.sh")):
-                return
-            if script_rel == "scripts/build.sh" and after_script < len(tokens) and not tokens[after_script].startswith("-"):
-                _add_unique(targets, f"{script_rel} {tokens[after_script]}")
-                return
-            script_path = _resolve_script_path(root, script_rel, task_dir)
-            before = (len(targets), len(features), len(filters))
-            if script_path is not None and script_path not in seen_scripts:
-                seen_scripts.add(script_path)
-                for inner_cmd in _split_shell_commands(script_path.read_text(encoding="utf-8")):
-                    _extract_command_metadata(
-                        inner_cmd,
-                        targets,
-                        features,
-                        filters,
-                        root=root,
-                        task_dir=task_dir,
-                        seen_scripts=seen_scripts,
-                    )
-            if (len(targets), len(features), len(filters)) == before:
-                _add_unique(targets, script_rel)
+        if nxt in ("test", "build", "check"):
+            _add_unique(targets, f"pnpm:{nxt}")
             return
-        index += 1
+    if tok == "node" and index + 1 < len(tokens):
+        pos = index + 1
+        node_flags: list[str] = []
+        while pos < len(tokens) and tokens[pos].startswith("-"):
+            node_flags.append(tokens[pos])
+            pos += 1
+        if pos < len(tokens) and tokens[pos].endswith((".mjs", ".js", ".cjs")):
+            script_args = [tokens[pos], *tokens[pos + 1 :]]
+            prefix = " ".join(node_flags)
+            entry = " ".join(script_args)
+            _add_unique(targets, f"node {prefix} {entry}" if prefix else entry)
+            return
+    if tok in ("python", "python3") and index + 1 < len(tokens) and tokens[index + 1].endswith(".py"):
+        script_rel = tokens[index + 1]
+        script_path = _resolve_script_path(root, script_rel, task_dir)
+        pytest_calls = _extract_python_pytest_args(script_path) if script_path is not None else []
+        if pytest_calls:
+            for args in pytest_calls:
+                _extract_command_metadata(
+                    ["pytest", *args],
+                    targets,
+                    features,
+                    filters,
+                    root=root,
+                    task_dir=task_dir,
+                    seen_scripts=seen_scripts,
+                )
+        else:
+            _add_unique(targets, script_rel)
+        return
+    if (tok == "bash" and index + 1 < len(tokens) and tokens[index + 1].endswith(".sh")) or (
+        tok.endswith(".sh") and not tok.startswith(".github/scripts/")
+    ):
+        is_bash = tok == "bash"
+        script_rel = tokens[index + 1] if is_bash else tok
+        after_script = index + (2 if is_bash else 1)
+        if "--" in tokens[after_script:]:
+            dash_pos = tokens.index("--", after_script)
+            if dash_pos + 1 < len(tokens):
+                _extract_command_metadata(
+                    tokens[dash_pos + 1 :],
+                    targets,
+                    features,
+                    filters,
+                    root=root,
+                    task_dir=task_dir,
+                    seen_scripts=seen_scripts,
+                )
+                return
+        if script_rel.endswith(("run-family-tests.sh", "run-bifrost-tests.sh")):
+            return
+        if script_rel == "scripts/build.sh" and after_script < len(tokens) and not tokens[after_script].startswith("-"):
+            _add_unique(targets, f"{script_rel} {tokens[after_script]}")
+            return
+        script_path = _resolve_script_path(root, script_rel, task_dir)
+        before = (len(targets), len(features), len(filters))
+        if script_path is not None and script_path not in seen_scripts:
+            seen_scripts.add(script_path)
+            for inner_cmd in _split_shell_commands(script_path.read_text(encoding="utf-8")):
+                _extract_command_metadata(
+                    inner_cmd,
+                    targets,
+                    features,
+                    filters,
+                    root=root,
+                    task_dir=task_dir,
+                    seen_scripts=seen_scripts,
+                )
+        if (len(targets), len(features), len(filters)) == before:
+            _add_unique(targets, script_rel)
+        return
 
 
 def _load_family_rules(root: str) -> dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]]:

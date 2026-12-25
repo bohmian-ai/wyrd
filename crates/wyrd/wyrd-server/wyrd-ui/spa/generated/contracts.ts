@@ -1424,6 +1424,12 @@ export interface BrowserSessionView {
    */
   readonly expires_at: string;
   /**
+   * Whether this principal can manage a hosted subscription here: the
+   * deployment has a billing authority and the principal administers the
+   * workspace. Informational only; every billing route checks again.
+   */
+  readonly hosted_billing: boolean;
+  /**
    * The principal's current operations as `resource:action` names,
    * resolved for this request; informational only, never authority.
    */
@@ -1502,6 +1508,23 @@ export type BudgetedResource = "bifrost_ingress" | "object_storage";
  * vocabulary, so a name is either a built-in everywhere or nowhere.
  */
 export type BuiltinTool = "cards.list" | "cards.get" | "bifrost.list_tables" | "bifrost.describe_table" | "bifrost.query" | "fs.list" | "fs.read" | "fs.search" | "fs.extract" | "fs.write" | "code.run" | "publish" | "artifacts.list_files" | "artifacts.download" | "artifacts.open" | "experiments.search_runs" | "experiments.list_artifacts";
+
+/**
+ * Exact amount per explicit byte quantity.
+ *
+ * Cost is `bytes * amount / per_bytes`, in the parent pricing currency;
+ * `per_bytes` of 1073741824 prices per GiB.
+ */
+export interface ByteRate {
+  /**
+   * Amount per `per_bytes`; zero is valid.
+   */
+  readonly amount: Decimal;
+  /**
+   * Byte denominator of `amount`.
+   */
+  readonly per_bytes: number;
+}
 
 /**
  * What executed one Agent, code, extract, or drift block.
@@ -6839,6 +6862,22 @@ export interface IngressBudgetInput {
 }
 
 /**
+ * Monthly Bifrost ingress pricing.
+ *
+ * Overage bytes are the month's accepted bytes above `included_bytes`.
+ */
+export interface IngressPricing {
+  /**
+   * Accepted bytes included each month; zero is valid.
+   */
+  readonly included_bytes: number;
+  /**
+   * Rate charged for overage bytes.
+   */
+  readonly overage: ByteRate;
+}
+
+/**
  * Accepted ingress measured over one period.
  */
 export interface IngressUsage {
@@ -10609,6 +10648,39 @@ export interface PasswordSignupRequest {
    * The chosen tenant-local username, canonicalized by the server.
    */
   readonly username: string;
+}
+
+/**
+ * One subscription change reserved but not yet confirmed.
+ *
+ * Any workspace administrator continues it by sending these values back as a
+ * [`StartSubscriptionRequest`].
+ */
+export interface PendingSubscription {
+  /**
+   * Catalog revision they were quoted at.
+   */
+  readonly catalog_revision: string;
+  /**
+   * When the operation was reserved.
+   */
+  readonly created_at: string;
+  /**
+   * Policy revision they were quoted at.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * The reserved operation.
+   */
+  readonly operation_id: SubscriptionOperationId;
+  /**
+   * The pinned terms.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * Request that reserved it.
+   */
+  readonly request_id: string;
 }
 
 /**
@@ -16071,6 +16143,46 @@ export interface Stage {
 }
 
 /**
+ * Start a workspace's first paid term.
+ *
+ * Every value but `request_id` is what the administrator was quoted; the
+ * start is refused when any of them has changed. Sending the same request
+ * again continues the same operation.
+ */
+export interface StartSubscriptionRequest {
+  /**
+   * Catalog revision the plan was read at.
+   */
+  readonly catalog_revision: string;
+  /**
+   * Policy revision the quote was read at.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * Name of the chosen plan.
+   */
+  readonly plan: string;
+  /**
+   * Client-minted identity of this request.
+   */
+  readonly request_id: string;
+}
+
+/**
+ * Where to confirm a started subscription.
+ */
+export interface StartSubscriptionResponse {
+  /**
+   * The billing authority's checkout page for it.
+   */
+  readonly checkout_url: string;
+  /**
+   * The reserved operation.
+   */
+  readonly operation_id: SubscriptionOperationId;
+}
+
+/**
  * Server-derived Card status.
  */
 export interface Status {
@@ -16235,6 +16347,23 @@ export interface StorageCapacityBudgetInput {
 }
 
 /**
+ * Monthly standalone-object storage-time pricing in GiB-months.
+ *
+ * Overage is measured GiB-months above `included_gib_month`, priced at
+ * `overage_per_gib_month` in the parent pricing currency.
+ */
+export interface StoragePricing {
+  /**
+   * GiB-months included each month; zero is valid.
+   */
+  readonly included_gib_month: Decimal;
+  /**
+   * Amount per overage GiB-month; zero is valid.
+   */
+  readonly overage_per_gib_month: Decimal;
+}
+
+/**
  * One stored artifact.
  */
 export interface StoredArtifactEntry {
@@ -16254,6 +16383,89 @@ export interface StoredArtifactEntry {
    * Stored byte length.
    */
   readonly size_bytes: number;
+}
+
+/**
+ * Server-minted identity of one subscription change.
+ *
+ * Reserved before the billing authority is asked to charge, and reused by
+ * every retry, so one change is charged and applied once.
+ */
+export type SubscriptionOperationId = string;
+
+/**
+ * One paid plan: what it costs and what it grants.
+ *
+ * `pricing.bifrost_ingress.included_bytes` is the full monthly allowance a
+ * first paid term grants.
+ */
+export interface SubscriptionPlan {
+  /**
+   * Name shown to people.
+   */
+  readonly label: string;
+  /**
+   * Stable plan name, unique in its catalog.
+   */
+  readonly name: string;
+  /**
+   * Monthly price, included ingress and excess rate.
+   */
+  readonly pricing: UsagePricing;
+  /**
+   * Plan default limits; operator overrides and the workspace's own limits
+   * still apply beside them.
+   */
+  readonly resources: TenantResourcePolicyV1;
+}
+
+/**
+ * The workspace's subscription, from locally confirmed terms.
+ */
+export interface SubscriptionStatus {
+  /**
+   * Current catalog revision, which a start request names.
+   */
+  readonly catalog_revision: string;
+  /**
+   * The change waiting for the billing authority.
+   */
+  readonly pending?: PendingSubscription | null;
+  /**
+   * Plans this workspace can start now; empty while a change is pending
+   * or a paid term exists.
+   */
+  readonly plans: readonly SubscriptionPlan[];
+  /**
+   * Effective policy revision, which a start request names.
+   */
+  readonly policy_revision: TenantPolicyRevisionId;
+  /**
+   * The latest confirmed paid term; absent on the free plan.
+   */
+  readonly term?: SubscriptionTerm | null;
+}
+
+/**
+ * One confirmed paid term at the price and allowance it was sold at.
+ */
+export interface SubscriptionTerm {
+  /**
+   * Exclusive end of the term, clamped to the last day of a short month.
+   */
+  readonly ends_at: string;
+  /**
+   * The operation that granted it.
+   */
+  readonly operation_id: SubscriptionOperationId;
+  /**
+   * The pinned terms, whatever the catalog offers now.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * When the term began; monthly renewals keep this UTC day and time.
+   */
+  readonly starts_at: string;
 }
 
 /**
@@ -17634,6 +17846,33 @@ export interface UsageFreshness {
  * Period a usage read groups its buckets by, in UTC.
  */
 export type UsageGranularity = "hour" | "day";
+
+/**
+ * Monthly resource pricing used for usage estimates.
+ *
+ * Separate from budgets: included amounts never refuse work. An absent
+ * category has no configured charge; zero amounts are valid. One revision
+ * applies to a whole UTC calendar month and a change takes effect the next
+ * month, without proration.
+ */
+export interface UsagePricing {
+  /**
+   * Recurring monthly amount.
+   */
+  readonly base_fee: Decimal;
+  /**
+   * Bifrost ingress pricing, which includes its storage.
+   */
+  readonly bifrost_ingress?: IngressPricing | null;
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Standalone-object storage-time pricing.
+   */
+  readonly object_storage?: StoragePricing | null;
+}
 
 /**
  * Server-minted identity of one immutable tenant resource-pricing

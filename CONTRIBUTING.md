@@ -65,9 +65,32 @@ The local dev stack starts:
 
 - Example API: <http://127.0.0.1:8000/docs>
 - Wyrd console and server: <http://localhost:8080> (health check: <http://localhost:8080/healthz>)
+- Simulated billing: <http://127.0.0.1:8091>
 
 All developer tasks live in `mise.toml`. There is no `Makefile` and no
 `justfile`. Run `mise tasks` to list available commands.
+
+### Simulated billing in `dev:full`
+
+`dev:full` always starts a local billing authority (`target/debug/dev-billing`,
+from `wyrd-testing`) on `127.0.0.1:8091` and configures the server to sell its
+fixture plans. It drops any inherited `WYRD_BILLING_*` setting, stops the stack
+when it cannot start, and never takes a payment. The plans and prices are
+examples, not product defaults.
+
+It also seeds three workspaces beside `dev`. Sign in to each at
+`/t/<name>/login` as `development` / `development-local`:
+
+| Workspace | Plan | Accepted this month |
+| --- | --- | --- |
+| `free` | None; limited to 5 GiB of ingress | 4.9 GiB |
+| `individual` | Individual, 25 GiB included | 30 GiB |
+| `team` | Team, 100 GiB included | 112.5 GiB |
+
+Each holds one uploaded File that nothing refers to and one Artifact Card with
+a file. To try a purchase, open **Settings → Usage** in `free` or `dev` and
+choose a plan. The simulated checkout can confirm, refuse, cancel, notify Wyrd
+twice, withhold its notice, or start an outage.
 
 ### Pull request review in `dev:full`
 

@@ -215,6 +215,7 @@ pub fn shell_owners(
         verification,
         mcp: Arc::new(Mcp::default()),
         platform_telemetry: Arc::new(wyrd_server_platform::PlatformTelemetry::default()),
+        subscriptions: None,
         github: None,
         health: Health::default(),
         shutdown_token: tokio_util::sync::CancellationToken::new(),

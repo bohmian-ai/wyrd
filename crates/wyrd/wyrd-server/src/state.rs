@@ -225,6 +225,9 @@ pub struct AppStateInner {
     pub external_mcp: Arc<wyrd_server_verification::ExternalMcp>,
     /// Platform fleet metrics and server diagnostic reads.
     pub platform_telemetry: Arc<wyrd_server_platform::PlatformTelemetry>,
+    /// The deployment's billing authority; `None` when not configured, which
+    /// mounts no subscription route.
+    pub subscriptions: Option<Arc<wyrd_server_platform::Subscriptions>>,
     /// The deployment's GitHub App; `None` when not configured, which makes
     /// only the GitHub integration unavailable.
     pub github: Option<Arc<GithubApp>>,
@@ -344,6 +347,7 @@ impl AppState {
                 tenant_policies: Arc::clone(&inner.tenant_policies),
                 gateway_state: gateway_state.clone(),
                 platform_telemetry: Arc::clone(&inner.platform_telemetry),
+                subscriptions: inner.subscriptions.clone(),
             });
         let mcp_state = wyrd_server_mcp::McpState::new(wyrd_server_mcp::McpStateInner {
             mcp: Arc::clone(&inner.mcp),

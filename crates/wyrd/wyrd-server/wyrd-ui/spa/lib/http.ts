@@ -208,6 +208,9 @@ import type {
   SignupCompleteRequest,
   SignupCompleteResponse,
   SignupProofResponse,
+  StartSubscriptionRequest,
+  StartSubscriptionResponse,
+  SubscriptionStatus,
   SignupVerifyRequest,
   SocialProvider,
   SocialProvidersResponse,
@@ -1411,6 +1414,20 @@ export async function getUsage(tenantKey: string, query: UsageQuery, signal?: Ab
   ]);
   const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/usage${qs}`), 200, { signal, exactIntegers: true }), 200);
   return raw as unknown as UsageReport;
+}
+
+/** `GET /v1/tenants/{tenantKey}/tenant/subscription` (200): only where the session says the deployment sells plans. */
+export async function getSubscription(tenantKey: string, signal?: AbortSignal): Promise<SubscriptionStatus> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/tenant/subscription'), 200, { signal }), 200);
+  if (!Array.isArray(raw.plans)) malformed(200);
+  return raw as unknown as SubscriptionStatus;
+}
+
+/** `POST /v1/tenants/{tenantKey}/tenant/subscription` (201): the same request again continues the same change. */
+export async function postSubscription(tenantKey: string, body: StartSubscriptionRequest): Promise<StartSubscriptionResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/tenant/subscription'), 201, { body }), 201);
+  if (typeof raw.checkout_url !== 'string') malformed(201);
+  return raw as unknown as StartSubscriptionResponse;
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */

@@ -39,4 +39,7 @@ pub use platform::telemetry::{PlatformTelemetry, platform_telemetry_router};
 pub use principals::access::permissions_catalog_router;
 pub use principals::routes::principals_router;
 pub use state::{PlatformState, PlatformStateInner};
-pub use tenant_policy::{platform_tenant_policy_router, tenant_policy_router};
+pub use tenant_policy::{
+    BillingSettings, Subscriptions, platform_tenant_policy_router, subscription_notice_router,
+    subscription_reconcile_worker, subscription_router, tenant_policy_router,
+};

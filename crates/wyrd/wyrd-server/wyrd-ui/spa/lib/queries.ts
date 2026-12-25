@@ -103,6 +103,7 @@ import type {
   TraceSpanDetailResponse,
   TraceSpansPageResponse,
   TrustedIssuerPage,
+  SubscriptionStatus,
   UsageQuery,
   UsageReport,
   UserInvitationList,
@@ -156,6 +157,7 @@ import {
   getRumExplorer,
   getShortLink,
   getTraceSpanDetail,
+  getSubscription,
   getUsage,
   listAnalyticsAssets,
   listBifrostTables,
@@ -406,6 +408,7 @@ export const queryKeys = {
   principalNames: (tenantKey: string, viewerId: string, ids: readonly string[]) =>
     ['tenant', tenantKey, viewerId, 'principals', 'names', ids] as const,
   // Home, Analytics, Dashboards, Bifrost, Cards, Short Links
+  subscription: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'subscription'] as const,
   usage: (tenantKey: string, viewerId: string, query: UsageQuery) => ['tenant', tenantKey, viewerId, 'usage', query] as const,
   homeSelection: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'home', 'selection'] as const,
@@ -1377,6 +1380,16 @@ export function usageQueryOptions(tenantKey: string, viewerId: string, query: Us
     queryKey: queryKeys.usage(tenantKey, viewerId, query),
     queryFn: ({ signal }): Promise<UsageReport> => getUsage(tenantKey, query, signal),
     ...CACHE_TIERS.analytical,
+  });
+}
+
+/** The workspace's subscription; read again every five seconds while a payment is waiting to be confirmed. */
+export function subscriptionQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.subscription(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<SubscriptionStatus> => getSubscription(tenantKey, signal),
+    refetchInterval: (query) => (query.state.data?.pending ? 5_000 : false),
+    ...CACHE_TIERS.settings,
   });
 }
 

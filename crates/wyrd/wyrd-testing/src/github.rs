@@ -99,7 +99,7 @@ impl HeldAnswer {
     }
 
     /// Signal arrival and wait for release; the route handler's side.
-    async fn hold(&self) {
+    pub(crate) async fn hold(&self) {
         self.arrived.notify_one();
         self.released.notified().await;
     }

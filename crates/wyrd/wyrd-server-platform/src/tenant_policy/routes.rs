@@ -460,7 +460,7 @@ fn platform(state: &PlatformState) -> Result<PlatformAuthorization, WyrdError> {
 ///
 /// # Errors
 /// Returns `ServiceUnavailable` when no platform control plane is configured.
-fn operator_pool(state: &PlatformState) -> Result<OperatorPool, WyrdError> {
+pub(super) fn operator_pool(state: &PlatformState) -> Result<OperatorPool, WyrdError> {
     state
         .postgres
         .operator_pool()
@@ -500,7 +500,7 @@ async fn decide<'a>(
 ///
 /// # Errors
 /// Returns `Validation` naming the body.
-fn decoded<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, WyrdError> {
+pub(super) fn decoded<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, WyrdError> {
     body.map(|Json(body)| body)
         .map_err(|rejection| WyrdError::Validation {
             message: "the body does not decode as the documented request".to_owned(),

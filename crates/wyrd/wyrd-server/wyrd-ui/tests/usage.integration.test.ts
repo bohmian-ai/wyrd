@@ -6,7 +6,9 @@
  * pricing in effect this month and human members holding `usage:read` and
  * not, then runs this file with the `WYRD_UI_USAGE` fixture: the `available`
  * cases first and, after it makes the deployment's accounting unreadable, the
- * `unavailable` case. Nothing here replaces a server response.
+ * `unavailable` case. The `hosted` case reads a second deployment that sells
+ * plans through a simulated billing authority with its own checkout page.
+ * Nothing here replaces a server response.
  */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -22,15 +24,16 @@ type Fixture = {
   otherTenant: string;
   reader: Member;
   viewer: Member;
+  admin: Member;
   largeTenant: string;
   largeReader: Member;
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture | null;
-if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.largeTenant || !fixture.largeReader) {
+if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader) {
   throw new Error('WYRD_UI_USAGE fixture is missing required fields');
 }
-const { origin, tenant, otherTenant, reader, viewer, largeTenant, largeReader } = fixture;
+const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader } = fixture;
 const usagePage = (workspace: string) => `${origin}/t/${workspace}/settings/usage`;
 const widths = [1440, 1280, 820, 390];
 const timeout = 90_000;
@@ -60,16 +63,18 @@ async function signedIn(member: Member, workspace = tenant): Promise<{ page: Pag
  * Once the page has settled, everything it sent since the last call was
  * `reports` usage reports of `workspace`, plus the shell's session and profile
  * reads and the one page load when it was a `cold` entry, beside modules and
- * assets: no other product read, and nothing to another origin. Returns the
- * reports.
+ * assets: no other product read, and nothing to another origin. A cold entry
+ * by an administrator where plans are `sold` also reads the subscription, in
+ * the same wave. Returns the reports.
  */
-async function settledReads(recorder: SpaRequestRecorder, reports: number, { cold = false, workspace = tenant } = {}): Promise<URL[]> {
+async function settledReads(recorder: SpaRequestRecorder, reports: number, { cold = false, sold = false, workspace = tenant } = {}): Promise<URL[]> {
   await recorder.waitForSettled();
   const sent = recorder.all().map(({ method, path, category }) => ({ method, path, category }));
   const product = sent.filter(({ category }) => category === 'product');
   const profile = cold ? [`GET /v1/tenants/${workspace}/principals/me`] : [];
   expect(product.map(({ method, path }) => `${method} ${path.split('?')[0]}`).sort()).toEqual([
     ...profile,
+    ...(sold ? [`GET /v1/tenants/${workspace}/tenant/subscription`] : []),
     ...Array(reports).fill(`GET /v1/tenants/${workspace}/usage`),
   ]);
   recorder.assertProductBudget({ maxWaves: Math.max(reports, cold ? 1 : 0) });
@@ -283,6 +288,53 @@ test('available: bytes past 2^53 stay exact in the totals, the table and the exp
   expect(lines).toContain(`"${date}","custom_data","9007199254740993"`);
   expect(lines).toContain(`"${date}","traces","2"`);
   await settledReads(recorder, 0);
+  await page.context().close();
+}, timeout);
+
+test('available: an administrator of a deployment that sells nothing is offered nothing', async () => {
+  const { page, recorder } = await signedIn(admin);
+  await page.goto(usagePage(tenant));
+  await region(page, 'Accepted ingress').waitFor();
+  await settledReads(recorder, 1, { cold: true });
+  expect(await region(page, 'Subscription').count()).toBe(0);
+  await page.context().close();
+}, timeout);
+
+test('hosted: an administrator buys a plan through the simulated checkout', async () => {
+  const { page, recorder } = await signedIn(admin);
+  await page.goto(usagePage(tenant));
+  const subscription = region(page, 'Subscription');
+  await subscription.getByText('No paid plan.').waitFor();
+  await settledReads(recorder, 1, { cold: true, sold: true });
+  await nothingIsClipped(page);
+  await capture(page, 'plans');
+  const checkout = page.getByRole('heading', { name: 'Simulated checkout' });
+  const choose = subscription.getByRole('button', { name: 'Choose Individual' });
+
+  // A refused payment comes back to the same offer.
+  await pressWithKeyboard(page, choose, 'Enter');
+  await checkout.waitFor();
+  await page.getByRole('button', { name: 'Refuse payment' }).click();
+  await subscription.getByText('No paid plan.').waitFor();
+
+  // Leaving the payment page neither pays nor loses the change, which is the only one there can be.
+  await choose.click();
+  await checkout.waitFor();
+  await page.goBack();
+  await subscription.getByText('Waiting for payment of Individual · $15.00 per month').waitFor();
+  expect(await subscription.getByRole('button', { name: /^Choose/ }).count()).toBe(0);
+  await capture(page, 'waiting');
+  await subscription.getByRole('button', { name: 'Continue to payment' }).click();
+  await page.getByRole('button', { name: 'Confirm and notify twice' }).click();
+
+  // The confirmed term is the quoted one, for a whole month.
+  await subscription.getByText('Individual · $15.00 per month', { exact: true }).waitFor();
+  await subscription.getByText('25 GiB ingress, then $1.00 per 1 GiB · 10 GiB standalone storage · 1 member', { exact: true }).waitFor();
+  const [starts, ends] = await subscription.locator('time').evaluateAll((times) => times.map((time) => new Date(time.getAttribute('datetime') ?? '')));
+  expect(ends.getTime() - starts.getTime()).toBeGreaterThanOrEqual(28 * 24 * 60 * 60_000);
+  expect(await subscription.getByRole('button').count()).toBe(0);
+  await nothingIsClipped(page);
+  await capture(page, 'subscribed');
   await page.context().close();
 }, timeout);
 

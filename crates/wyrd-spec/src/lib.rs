@@ -43,6 +43,7 @@ pub mod schema;
 pub mod security;
 pub mod short_link;
 pub mod storage;
+pub mod subscription;
 pub mod tenant_policy;
 pub mod trace;
 pub mod usage;

@@ -232,6 +232,13 @@ name = "dev-github"
 path = "src/bin/dev_github.rs"
 bench = false
 
+# The loopback billing authority `mise run dev:full` always runs, and the
+# seeder of the workspaces it sells to.
+[[bin]]
+name = "dev-billing"
+path = "src/bin/dev_billing.rs"
+bench = false
+
 # Development history seeder for multi-hour verification executions in `dev:full`.
 [[bin]]
 name = "dev-seed"

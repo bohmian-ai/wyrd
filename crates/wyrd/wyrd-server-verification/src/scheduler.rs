@@ -844,7 +844,8 @@ impl VerificationScheduler {
     /// budget, whose results every scheduled run writes.
     ///
     /// Returns `Some(None)` to admit, `Some(Some(refusal))` when an exhausted
-    /// explicit `reject` budget or the plan's seat limit refuses the tenant's new work this pass, and
+    /// explicit `reject` budget, the plan's seat limit or an unpaid subscription
+    /// refuses the tenant's new work this pass, and
     /// `None` when the policy cannot be read, which leaves the work due.
     async fn admit(&self, tenant: DataTenantId) -> Option<Option<WyrdError>> {
         match self
@@ -860,7 +861,8 @@ impl VerificationScheduler {
             Err(
                 error @ (WyrdError::ResourceBudgetExceeded { .. }
                 | WyrdError::MemberLimitReached { .. }
-                | WyrdError::WorkspaceDeleting { .. }),
+                | WyrdError::WorkspaceDeleting { .. }
+                | WyrdError::SubscriptionUnpaid { .. }),
             ) => Some(Some(error)),
             Err(error) => {
                 tracing::warn!(%tenant, %error, "tenant policy unavailable; scheduled work stays due");

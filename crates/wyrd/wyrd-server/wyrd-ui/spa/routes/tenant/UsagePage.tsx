@@ -201,7 +201,7 @@ export default function UsagePage({ search }: { readonly search: UsageSearch }) 
         }
       />
       <div className="@container grid grid-cols-1 gap-4 p-4 sm:px-6">
-        {session.hosted_billing && <SubscriptionSection session={session} />}
+        {session.hosted_billing && <SubscriptionSection session={session} returned={search.billing === 'returned'} />}
         {report ? (
           <Report
             report={report}
@@ -217,7 +217,7 @@ export default function UsagePage({ search }: { readonly search: UsageSearch }) 
               if (next.size < report.totals.length) setHidden(next);
             }}
           />
-        ) : query.isError ? (
+        ) : query.isError && session.hosted_billing && shownProblem(query.error).code === 'WYRD_AUTH_402_SUBSCRIPTION_UNPAID' ? null : query.isError ? (
           <Unavailable error={query.error} retrying={query.isFetching} onRetry={() => void query.refetch()} />
         ) : (
           <p role="status" className={NOTE}>

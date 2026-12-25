@@ -77,7 +77,7 @@ pub fn build_router(state: AppState) -> Router {
     // inside each group's authentication layer `require_tenant_route` refuses
     // a key that is not the verified caller's own tenant before any handler,
     // then `require_seats` refuses a normal write of a workspace over its
-    // plan's seats.
+    // plan's seats or unpaid, and a closed one's members.
     let auth = AuthHandles::from_ref(&state);
     let tenant_route = || middleware::from_fn_with_state(auth.clone(), require_tenant_route);
     let seats = || {
@@ -133,6 +133,7 @@ pub fn build_router(state: AppState) -> Router {
     // authenticate the tenant caller exactly as the product routes do, and the
     // caller's verified tenant, not a path key, selects the connection.
     let github_setup_group: OpenApiRouter<()> = github_setup_router(state.github_state().clone())
+        .layer(seats())
         .layer(middleware::from_fn_with_state(
             auth.clone(),
             require_tenant_authenticated,

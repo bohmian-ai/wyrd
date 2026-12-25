@@ -18,6 +18,8 @@ use super::*;
 
 /// Upgrades, renewals, invoices and scheduled changes.
 pub(crate) mod cycles;
+/// A failed renewal: its notices, restriction, closure and recovery.
+pub(crate) mod nonpayment;
 
 /// The fixture workspace's subscription route.
 const SUBSCRIPTION: &str = "/v1/tenants/test-tenant-1/tenant/subscription";
@@ -538,32 +540,12 @@ async fn export(srv: &WyrdTestServer, admin: &str) -> (StatusCode, Value) {
     tenant(srv, admin, Method::POST, "/v1/traces", Some(traces)).await
 }
 
-/// Drives one request through every live boundary of a workspace as its
-/// administrator, each answered with its ordinary success: an OTLP export, a
-/// query, a direct and a queued verification, an upload admitted against the
-/// storage budget, and a model call the Gateway's provider answers.
+/// Registers a Service and a Verifier, and returns the Service's Card UID with a
+/// request that judges it and passes.
 ///
 /// # Panics
-/// Panics when any of them is refused.
-async fn live_work(capture: &GatewayCapture, admin: &str) {
-    let srv = &capture.server;
-    let (code_, body) = export(srv, admin).await;
-    assert_eq!(code_, StatusCode::OK, "ingest: {body}");
-    let query = Request::post("/v1/tenants/test-tenant-1/query")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
-        ))
-        .expect("request builds");
-    let answer = srv
-        .oneshot_authenticated(admin, query)
-        .await
-        .expect("query responds");
-    assert_eq!(answer.status(), StatusCode::OK);
-    axum::body::to_bytes(answer.into_body(), 1 << 20)
-        .await
-        .expect("query answer drains");
-
+/// Panics when either is refused.
+async fn judgeable(srv: &WyrdTestServer) -> (String, Value) {
     let seed = srv
         .verification_fixture()
         .await
@@ -592,6 +574,36 @@ async fn live_work(capture: &GatewayCapture, admin: &str) {
         "card_uid": service,
         "inputs": { "answer": { "kind": "json", "value": 1 } }
     });
+    (service.to_string(), judged)
+}
+
+/// Drives one request through every live boundary of a workspace as its
+/// administrator, each answered with its ordinary success: an OTLP export, a
+/// query, a direct and a queued verification, an upload admitted against the
+/// storage budget, and a model call the Gateway's provider answers.
+///
+/// # Panics
+/// Panics when any of them is refused.
+async fn live_work(capture: &GatewayCapture, admin: &str) {
+    let srv = &capture.server;
+    let (code_, body) = export(srv, admin).await;
+    assert_eq!(code_, StatusCode::OK, "ingest: {body}");
+    let query = Request::post("/v1/tenants/test-tenant-1/query")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
+        ))
+        .expect("request builds");
+    let answer = srv
+        .oneshot_authenticated(admin, query)
+        .await
+        .expect("query responds");
+    assert_eq!(answer.status(), StatusCode::OK);
+    axum::body::to_bytes(answer.into_body(), 1 << 20)
+        .await
+        .expect("query answer drains");
+
+    let (service, judged) = judgeable(srv).await;
     let verification = "/v1/tenants/test-tenant-1/verification";
     let (code_, body) = tenant(
         srv,

@@ -1,14 +1,16 @@
 mod pg_tests {
     //! Who can settle a subscription operation and what settling it grants.
 
-    use chrono::{DateTime, TimeDelta, Utc};
+    use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
     use serde_json::json;
+    use tracing::Instrument as _;
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
-    use wyrd_spec::subscription::SubscriptionPlan;
+    use wyrd_dev_fixtures::statements::StatementCapture;
+    use wyrd_spec::subscription::{CycleDelinquency, DelinquencyStage, SubscriptionPlan};
     use wyrd_sql::queries::subscriptions::{
-        Decision, Payment, Quote, Reservation, Settlement, confirm, cycles, operation, reserve,
-        schedule, start_quote, status, undo,
+        Decision, Payment, Quote, Reservation, Settlement, close, confirm, cycles, delinquent,
+        invoiced, operation, reserve, schedule, start_quote, status, undo,
     };
     use wyrd_sql::queries::tenant_policies::tenant_policy;
 
@@ -333,5 +335,186 @@ mod pg_tests {
         assert_eq!(now_free.anchor_at, paid.ends_at, "its own anniversary");
         assert_eq!(now_free.latest().expect("terms").plan, free);
         assert_eq!(now_free.scheduled, None);
+    }
+
+    /// A closed workspace's new subscription ends its unpaid renewal when it was
+    /// paid for up to the last moment before operator review, though Wyrd learns
+    /// of it during the review. One paid for from then on is recorded as paid and
+    /// leaves the review in force.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails, a payment in time leaves the workspace
+    /// shut, or a late one reopens it or is lost.
+    #[tokio::test]
+    async fn only_a_payment_before_operator_review_ends_it() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let operator = fixture.operator_pool();
+        let plan = plan("individual", "15");
+        let due_at = Utc::now().trunc_subsecs(6) - TimeDelta::days(91);
+        let review_at = due_at + DelinquencyStage::Review.after();
+        for (slug, paid_at, stands) in [
+            ("in-time", review_at - TimeDelta::microseconds(1), false),
+            ("late", review_at, true),
+        ] {
+            let tenant = fixture
+                .seed_additional_tenant(slug)
+                .await
+                .expect("tenant seeds");
+            let mut conn = operator.begin_platform_audited().await.expect("operator");
+            let mut bought = Vec::new();
+            for at in [due_at - TimeDelta::days(32), paid_at] {
+                let revision = tenant_policy(&mut conn, tenant)
+                    .await
+                    .expect("policy reads")
+                    .expect("policy exists")
+                    .revision;
+                let quote = Quote {
+                    request_id: Uuid::now_v7(),
+                    principal: Uuid::now_v7(),
+                    expected_revision: revision,
+                    catalog_revision: "r1",
+                    plan_name: "individual",
+                    quoted_at: at,
+                };
+                let reserved = reserve(&mut conn, tenant, quote, |_| {
+                    Decision::Pay(&plan, start_quote(&plan, at))
+                });
+                let Reservation::Pending(reserved) = reserved.await.expect("reserves") else {
+                    panic!("the quote is reserved");
+                };
+                let settlement = Settlement {
+                    provider_reference: "p1",
+                    version: 1,
+                };
+                let id = reserved.operation_id;
+                let paid = confirm(&mut conn, tenant, id, settlement, &payment(at)).await;
+                assert!(paid.expect("confirms"), "{slug}");
+                bought.push(id);
+                if bought.len() == 1 {
+                    let unpaid = CycleDelinquency {
+                        due_at,
+                        stage: DelinquencyStage::Review,
+                        notices: Vec::new(),
+                        ended: None,
+                    };
+                    sqlx::query(
+                        "UPDATE wyrd.subscription_cycles SET delinquency = $2
+                          WHERE data_tenant_id = $1 AND starts_at = (
+                                SELECT min(starts_at) FROM wyrd.subscription_cycles
+                                 WHERE data_tenant_id = $1)",
+                    )
+                    .bind(tenant.as_uuid())
+                    .bind(sqlx::types::Json(unpaid))
+                    .execute(&mut **conn.transaction())
+                    .await
+                    .expect("the renewal failed");
+                    close(&mut conn, tenant).await.expect("closes");
+                }
+            }
+            let held = delinquent(&mut conn, tenant).await.expect("reads");
+            assert_eq!(held.is_some(), stands, "{slug}");
+            let seen = status(&mut conn, tenant)
+                .await
+                .expect("reads")
+                .expect("workspace");
+            let latest = seen.cycle().expect("a cycle").latest().expect("terms");
+            let recorded = latest.operation_id.map(|id| id.as_uuid());
+            assert_eq!(recorded, bought.last().copied(), "{slug} is recorded");
+        }
+    }
+
+    /// Finding the cycle of one invoice, as every signed invoice notice does,
+    /// is one statement at 1 and 50 cycles, and finds only that one. The status
+    /// names the oldest invoice still owed, however many later ones were paid,
+    /// and never one for nothing.
+    ///
+    /// # Panics
+    /// Panics when seeding fails, another cycle is found or owed, or the statement
+    /// count grows with history.
+    #[tokio::test]
+    async fn an_invoice_is_found_in_one_statement_however_long_the_history() {
+        let capture = StatementCapture::installed(&["invoiced"]);
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id();
+        for (first, last) in [(1, 1), (2, 50)] {
+            let operator = fixture.operator_pool();
+            let mut conn = operator.begin_platform_audited().await.expect("operator");
+            sqlx::query(
+                r#"INSERT INTO wyrd.subscription_cycles
+                        (data_tenant_id, starts_at, ends_at, anchor_at, segments, invoice)
+                 SELECT $1, 'epoch'::timestamptz + make_interval(months => g),
+                        'epoch'::timestamptz + make_interval(months => g + 1), 'epoch',
+                        jsonb_build_array(jsonb_build_object(
+                            'operation_id', NULL, 'base_amount', '15', 'added_bytes', 0,
+                            'effective_at', 'epoch'::timestamptz, 'receipt', NULL,
+                            'plan', '{"name": "p", "label": "P", "resources": {},
+                                      "pricing": {"currency": "USD", "base_fee": "15",
+                                                  "bifrost_ingress": null}}'::jsonb)),
+                        jsonb_build_object(
+                            'invoice_id', lpad(g::text, 32, '0')::uuid, 'currency', 'USD',
+                            'issued_at', 'epoch'::timestamptz, 'lines', '[]'::jsonb,
+                            'subtotal', '15', 'excess_withheld', false, 'receipt', NULL)
+                   FROM generate_series($2::int, $3::int) g"#,
+            )
+            .bind(tenant.as_uuid())
+            .bind(first)
+            .bind(last)
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("history seeds");
+            conn.commit().await.expect("commits");
+            let wanted: Uuid = format!("{last:032}").parse().expect("an invoice id");
+            let mut conn = fixture.tenant_conn().await.expect("connects");
+            capture.take();
+            let found = invoiced(&mut conn, tenant, wanted)
+                .instrument(tracing::info_span!("invoiced"))
+                .await
+                .expect("reads")
+                .expect("the invoice is known");
+            assert_eq!(found.invoice.map(|i| i.invoice_id), Some(wanted));
+            let ran = capture.take();
+            assert_eq!(ran.len(), 1, "{last} cycles: {ran:?}");
+        }
+
+        // The status finds the oldest one still owed behind all the later ones.
+        let owed = async || {
+            let mut conn = fixture.tenant_conn().await.expect("connects");
+            let seen = status(&mut conn, tenant).await.expect("reads");
+            let owed = seen.expect("workspace exists").owed;
+            owed.and_then(|cycle| cycle.0.invoice.map(|i| i.invoice_id.as_u128()))
+        };
+        // Digits read as hexadecimal, so month 40 is `0x40`.
+        for (settled, change, left) in [
+            ("< 40", "{receipt,paid_at}", Some(0x40)),
+            ("= 40", "{subtotal}", Some(0x41)),
+            ("> 40", "{receipt,paid_at}", None),
+        ] {
+            let value = if change == "{subtotal}" {
+                json!("0")
+            } else {
+                json!(Utc::now())
+            };
+            let operator = fixture.operator_pool();
+            let mut conn = operator.begin_platform_audited().await.expect("operator");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE wyrd.subscription_cycles
+                    SET invoice = jsonb_set(invoice || jsonb_build_object('receipt',
+                            jsonb_build_object('provider_reference', 'in', 'tax', NULL,
+                                'total', NULL, 'paid_at', NULL, 'failed_at', NULL)), $1, $2)
+                  WHERE ltrim(replace(invoice->>'invoice_id', '-', ''), '0')::int {settled}"
+            )))
+            .bind(
+                change
+                    .trim_matches(['{', '}'])
+                    .split(',')
+                    .collect::<Vec<_>>(),
+            )
+            .bind(value)
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("invoices settle");
+            conn.commit().await.expect("commits");
+            assert_eq!(owed().await, left, "{settled}");
+        }
     }
 }

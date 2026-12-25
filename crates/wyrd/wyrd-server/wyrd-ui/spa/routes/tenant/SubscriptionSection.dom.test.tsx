@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, test, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { BillingReceipt, BrowserSessionView, SubscriptionOffer, SubscriptionPlan, SubscriptionStatus, SubscriptionTerm } from '@spa/generated/contracts';
+import type { BillingReceipt, BrowserSessionView, SubscriptionDelinquency, SubscriptionOffer, SubscriptionPlan, SubscriptionStatus, SubscriptionTerm } from '@spa/generated/contracts';
 import { queryKeys } from '@spa/lib/queries';
 import { SubscriptionSection } from './SubscriptionSection';
 
@@ -51,6 +51,7 @@ const STATUS: SubscriptionStatus = {
   credits: [],
   undercharge: null,
   limits: { member_limit: null, object_storage_bytes: null },
+  delinquency: null,
   members: 8,
   standalone_bytes: 35 * GIB,
 };
@@ -62,7 +63,7 @@ afterEach(async () => {
 });
 
 /** The section showing `status`, and the text a reader sees. */
-async function shown(status: Partial<SubscriptionStatus>) {
+async function shown(status: Partial<SubscriptionStatus>, returned = false) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const session = { tenant: 'acme', principal_id: 'user-1' } as BrowserSessionView;
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
@@ -76,7 +77,7 @@ async function shown(status: Partial<SubscriptionStatus>) {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
-        <SubscriptionSection session={session} />
+        <SubscriptionSection session={session} returned={returned} />
       </QueryClientProvider>,
     ),
   );
@@ -125,7 +126,7 @@ test('a smaller plan names seats and storage apart and waits for its retention w
   expect(button('Schedule change')?.disabled).toBe(false);
 });
 
-const PAID: BillingReceipt = { provider_reference: 'sim', tax: '1.25', total: '16.84', paid_at: AT };
+const PAID: BillingReceipt = { provider_reference: 'sim', tax: '1.25', total: '16.84', paid_at: AT, failed_at: null };
 test.each<[string, BillingReceipt | null, BillingReceipt | null, string[]]>([
   ['paid and refunded', PAID, { ...PAID, tax: '0.02', total: '0.22' }, ['Tax$1.25', 'Total$16.84', 'PaymentPaid Jan 16, 2026', 'Refunded$0.22 with tax']],
   ['exempt and unpaid', { ...PAID, tax: '0', total: '15.59', paid_at: null }, { ...PAID, tax: '0', total: '0.2', paid_at: null }, ['Tax$0.00', 'Total$15.59', 'PaymentNot paid yet', 'Taken off this invoice$0.20 with tax']],
@@ -152,4 +153,88 @@ test.each<[string, BillingReceipt | null, BillingReceipt | null, string[]]>([
     undercharge: { amount: '1', noticed_at: AT },
   });
   for (const text of ['$15.00Metered', '$0.39retired and Metered · 1.5 GiB extra', '$0.20Metered · 0.5 GiB extra', '$15.59', '$1.00 will be added to the invoice after Feb 1, 2026', ...texts]) expect(host.textContent).toContain(text);
+});
+
+const FAILED: SubscriptionStatus['invoice'] = {
+  invoice_id: TERM.operation_id!,
+  issued_at: AT,
+  currency: 'USD',
+  lines: [],
+  subtotal: '15.59',
+  excess_withheld: false,
+  receipt: { ...PAID, paid_at: null, failed_at: AT },
+};
+const UNPAID: SubscriptionDelinquency = {
+  stage: 'grace',
+  due_at: '2026-12-16T14:00:00Z',
+  restricts_at: '2026-12-30T14:00:00Z',
+  closes_at: '2027-01-15T14:00:00Z',
+  review_at: '2027-03-16T14:00:00Z',
+  settled_at: null,
+};
+test.each<[SubscriptionDelinquency['stage'], string[], string | null]>([
+  ['grace', ['Payment failed · resolve before 2026-12-30 14:00 UTC', 'The $16.84 invoice remains unpaid. Normal access and metered billing continue'], 'Resolve payment'],
+  ['restricted', ['Workspace restricted · payment overdue', 'Gateway calls are paused. Reading, export and cleanup remain available. The subscription closes 2027-01-15 14:00 UTC'], 'Resolve payment'],
+  ['closed', ['Subscription closed', 'Administrators can export remaining data and resolve payment through 2027-03-16 14:00 UTC', 'requires a new subscription'], 'Review outstanding invoice'],
+  ['review', ['Recovery period ended', 'awaiting operator review', 'It has not been automatically erased'], null],
+])('an unpaid renewal at %s says what stopped, until when and what to do', async (stage, texts, action) => {
+  const { host, button } = await shown({ term: TERM, invoice: FAILED, delinquency: { ...UNPAID, stage } });
+  for (const text of texts) expect(host.textContent).toContain(text);
+  expect([...host.querySelectorAll('button')].map((each) => each.textContent)).toEqual(action ? [action] : []);
+  if (action) expect(button(action)?.disabled).toBe(false);
+  // A closed subscription is no current plan.
+  expect(host.textContent?.includes('Current plan')).toBe(stage === 'grace' || stage === 'restricted');
+});
+
+test('coming back from the portal confirms nothing, and settlement restores access', async () => {
+  const restricted = { ...UNPAID, stage: 'restricted' as const };
+  const back = await shown({ term: TERM, invoice: FAILED, delinquency: restricted }, true);
+  expect(back.host.textContent).toContain('Workspace restricted');
+  expect(back.host.textContent).toContain('Restrictions remain until the billing provider confirms payment.');
+  expect(back.button('Check status')).toBeDefined();
+  await unmount();
+  const { host, button } = await shown({ term: TERM, invoice: { ...FAILED!, receipt: PAID }, delinquency: { ...restricted, settled_at: AT } }, true);
+  expect(host.textContent).toContain('Payment confirmed · access restored');
+  expect(host.textContent).toContain('Usage and allowance are unchanged, and the plan still renews Feb 1, 2026.');
+  expect(host.textContent).not.toContain('Workspace restricted');
+  expect(button('Check status')).toBeUndefined();
+});
+
+test('a closed subscription offers payment and watches for it only while something is owed', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+  const read = vi.fn(() => new Promise<Response>(() => {}));
+  const closed = { ...UNPAID, stage: 'closed' as const };
+  try {
+    for (const [invoice, owed] of [
+      [FAILED, true],
+      [{ ...FAILED!, receipt: null }, true],
+      [{ ...FAILED!, receipt: PAID }, false],
+      [{ ...FAILED!, subtotal: '0', receipt: null }, false],
+      [null, false],
+    ] as const) {
+      vi.stubGlobal('fetch', read);
+      read.mockClear();
+      const { host, button } = await shown({ term: TERM, invoice, delinquency: closed }, true);
+      expect(host.textContent).toContain('Subscription closed');
+      expect(button('Review outstanding invoice') !== undefined).toBe(owed);
+      expect(button('Check status') !== undefined).toBe(owed);
+      expect(host.textContent?.includes('and resolve payment')).toBe(owed);
+      await act(async () => vi.advanceTimersByTimeAsync(11_000));
+      expect(read.mock.calls.length > 0).toBe(owed);
+      await unmount();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a portal that cannot be opened leaves the status as it was', async () => {
+  const refused = { type: 'about:blank', title: 'Service unavailable', status: 503, code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', detail: '', instance: '', request_id: '', remediation: '' };
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(refused), { status: 503, headers: { 'content-type': 'application/problem+json' } })));
+  const { host, button, press } = await shown({ term: TERM, invoice: FAILED, delinquency: UNPAID });
+  await press('Resolve payment');
+  await vi.waitFor(() => expect(host.textContent).toContain('Billing portal unavailable'));
+  expect(host.textContent).toContain('Payment failed · resolve before 2026-12-30 14:00 UTC');
+  expect(button('Resolve payment')?.disabled).toBe(true);
+  expect(button('Try again')?.disabled).toBe(false);
 });

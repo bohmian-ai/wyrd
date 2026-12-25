@@ -1,5 +1,6 @@
-//! Holds a workspace with more members than its plan allows to reading,
-//! cleanup and recovery.
+//! Holds a workspace with more members than its plan allows, or with an unpaid
+//! subscription, to reading, cleanup and recovery, and a closed one to its
+//! administrators.
 //!
 //! The rule fails closed: a route that writes is refused unless
 //! [`STILL_AVAILABLE`] names it, so a new write is restricted without anyone
@@ -17,8 +18,8 @@ use wyrd_server_auth::{AuthHandles, AuthenticatedPrincipal, TenantPolicies};
 use crate::error::WyrdErrorResponse;
 use crate::tenant_resource;
 
-/// Operations with a writing method that a workspace over its plan's seats
-/// keeps, by route template under the tenant mount.
+/// Operations with a writing method that a workspace over its plan's seats or
+/// restricted for nonpayment keeps, by route template under the tenant mount.
 ///
 /// `GET` and `DELETE` are always kept and are not listed.
 pub const STILL_AVAILABLE: &[(Method, &str)] = &[
@@ -85,10 +86,11 @@ pub const STILL_AVAILABLE: &[(Method, &str)] = &[
         Method::POST,
         "verification/executions/{execution_id}/cancel",
     ),
-    // Changing the plan and the workspace's own limits.
+    // Paying, deletion recovery, changing the plan and the workspace's own limits.
     (Method::POST, "tenant/deletion"),
     (Method::POST, "tenant/deletion/restore"),
     (Method::POST, "tenant/subscription"),
+    (Method::POST, "tenant/subscription/portal"),
     (Method::PUT, "tenant/policy/resources"),
     // Removing members, and keeping sign-in, access and secrets under control.
     (Method::POST, "access/bindings"),
@@ -136,12 +138,13 @@ pub const STILL_AVAILABLE: &[(Method, &str)] = &[
 /// The authenticated tenant routes' authorization handles and policy cache.
 pub type SeatLimit = (AuthHandles, Arc<TenantPolicies>);
 
-/// Refuse a normal write of a workspace over its plan's seats, before its
-/// handler runs.
+/// Refuse a normal write of a workspace over its plan's seats or restricted for
+/// nonpayment, before its handler runs, and any request a closed subscription
+/// no longer allows its caller.
 ///
 /// Reads, cleanup and everything in [`STILL_AVAILABLE`] pass without reading
-/// the policy. Other writes answer from the policy cache, so a cached tenant
-/// costs no SQL. Layered inside authentication and the tenant route check.
+/// the policy unless the deployment sells plans. Everything else answers from
+/// the policy cache, so a cached tenant costs no SQL. Layered inside authentication and the tenant route check.
 pub async fn require_seats(
     State((handles, policies)): State<SeatLimit>,
     request: Request<Body>,
@@ -157,17 +160,25 @@ pub async fn require_seats(
     ) || STILL_AVAILABLE
         .iter()
         .any(|(method, kept)| method == request.method() && Some(*kept) == route);
-    if !kept
-        && let Some(principal) = request.extensions().get::<AuthenticatedPrincipal>()
-        && let Err(error) = policies
-            .admit(
-                handles.postgres().operator_pool().as_ref(),
-                principal.principal().tenant_id,
-                &[],
-            )
-            .await
-    {
-        return WyrdErrorResponse(error).into_response();
+    if let Some(principal) = request.extensions().get::<AuthenticatedPrincipal>() {
+        let principal = principal.principal();
+        let operator = handles.postgres().operator_pool();
+        let reads_subscription =
+            request.method() == Method::GET && route == Some("tenant/subscription");
+        let admitted = async {
+            policies
+                .admit_caller(operator.as_ref(), principal, reads_subscription)
+                .await?;
+            if kept {
+                return Ok(());
+            }
+            policies
+                .admit(operator.as_ref(), principal.tenant_id, &[])
+                .await
+        };
+        if let Err(error) = admitted.await {
+            return WyrdErrorResponse(error).into_response();
+        }
     }
     next.run(request).await
 }

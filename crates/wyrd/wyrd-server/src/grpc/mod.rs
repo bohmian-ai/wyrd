@@ -341,12 +341,13 @@ where
 /// every HTTP bearer ingress uses: signature checks stay store-free, current
 /// grants come from the process authority cache, a bearer already signing
 /// `root` is returned without a store read, and a rootless bearer is narrowed
-/// under its signed Card access.
+/// under its signed Card access. A caller its workspace's closed subscription
+/// no longer admits is refused here, reads included, from the policy cache.
 ///
 /// # Errors
 /// Returns the canonical status of a missing or invalid bearer, of
-/// unavailable authority or an inactive account, and of a mismatched,
-/// unknown, foreign, or otherwise unusable root.
+/// unavailable authority or an inactive account, of a mismatched,
+/// unknown, foreign, or otherwise unusable root, and of a closed subscription.
 async fn authorize_bearer(
     state: &AppState,
     metadata: &MetadataMap,
@@ -354,7 +355,7 @@ async fn authorize_bearer(
 ) -> Result<VerifiedToken, Status> {
     let status = |error| wyrd_error_to_status(error, None);
     let token = extract_bearer(metadata).map_err(Status::from)?;
-    Ok(verify_access_token(
+    let verified = verify_access_token(
         state.auth.token_verifier.as_deref(),
         token,
         wyrd_auth_verify::TokenAudience::Bifrost,
@@ -366,7 +367,17 @@ async fn authorize_bearer(
     .select_root(&state.auth.authority, state.postgres.wyrd(), root)
     .await
     .map_err(status)?
-    .into_verified())
+    .into_verified();
+    state
+        .tenant_policies
+        .admit_caller(
+            state.postgres.operator_pool().as_ref(),
+            &verified.principal,
+            false,
+        )
+        .await
+        .map_err(status)?;
+    Ok(verified)
 }
 
 /// Refuse a native request whose explicitly selected tenant route key is not

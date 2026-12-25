@@ -8,9 +8,10 @@
  * cases, the `cleanup` cases over a workspace holding 10 GiB of Files, the
  * `measured` case once that storage is measured again, the `hosted` case on a
  * second deployment selling plans through a simulated billing authority, the
- * `deleting` and `ended` cases over a workspace of that deployment, and,
- * after it makes the deployment's accounting unreadable, the `unavailable`
- * case. Nothing here replaces a server response; one deletion's reply is
+ * `deleting` and `ended` cases over a workspace of that deployment, the
+ * `recovery` cases there as one renewal stays unpaid, the last of them as the
+ * platform operator, and, after it makes the deployment's accounting
+ * unreadable, the `unavailable` case. Nothing here replaces a server response; one deletion's reply is
  * dropped after the server has answered it.
  */
 import { readFile } from 'node:fs/promises';
@@ -34,13 +35,14 @@ type Fixture = {
   storageAdmin: Member;
   billedTenant: string;
   staleCookie: string | null;
+  operator: Member;
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture | null;
-if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader || !fixture.storageTenant || !fixture.storageAdmin || !fixture.billedTenant) {
+if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader || !fixture.storageTenant || !fixture.storageAdmin || !fixture.billedTenant || !fixture.operator) {
   throw new Error('WYRD_UI_USAGE fixture is missing required fields');
 }
-const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader, storageTenant, storageAdmin, billedTenant } = fixture;
+const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader, storageTenant, storageAdmin, billedTenant, operator } = fixture;
 const usagePage = (workspace: string) => `${origin}/t/${workspace}/settings/usage`;
 const widths = [1440, 1280, 820, 390];
 const timeout = 90_000;
@@ -649,6 +651,112 @@ test('ended: nobody restores a workspace whose recovery is over', async () => {
   expect(await page.getByRole('button').count()).toBe(0);
   await capture(page, 'deletion-ended');
   await page.context().close();
+}, timeout);
+
+/** The billed workspace's Usage page for its administrator, and the notice titled `title` on it. */
+async function recovering(title: RegExp): Promise<{ page: Page; subscription: Locator; notice: Locator }> {
+  const { page } = await signedIn(admin, billedTenant);
+  await page.goto(usagePage(billedTenant));
+  const subscription = region(page, 'Subscription');
+  const notice = subscription.getByRole('alert').filter({ hasText: title });
+  await notice.waitFor();
+  return { page, subscription, notice };
+}
+
+test('recovery due: a failed renewal says what is owed by when, and an unavailable portal changes nothing', async () => {
+  const due = /^Payment failed · resolve before \d{4}-\d\d-\d\d \d\d:\d\d UTC/;
+  const { page, subscription, notice } = await recovering(due);
+  await notice.getByText(/^The \$\d+\.\d\d invoice remains unpaid\. Normal access and metered billing continue until then\.$/).waitFor();
+  await region(page, 'Accepted ingress').waitFor();
+  await nothingIsClipped(page);
+  await capture(page, 'due');
+  await pressWithKeyboard(page, notice.getByRole('button', { name: 'Resolve payment' }), 'Enter');
+  await subscription.getByText('Billing portal unavailable').waitFor();
+  expect(new URL(page.url()).pathname).toBe(`/t/${billedTenant}/settings/usage`);
+  expect(await notice.textContent()).toMatch(due);
+  await nothingIsClipped(page);
+  await capture(page, 'portal-unavailable');
+  await page.context().close();
+}, timeout);
+
+test('recovery restricted: coming back from the portal proves nothing and a confirmed payment restores access', async () => {
+  const { page, subscription, notice } = await recovering(/^Workspace restricted · payment overdue/);
+  await region(page, 'Accepted ingress').waitFor();
+  await nothingIsClipped(page);
+  await capture(page, 'restricted');
+  const portal = page.getByRole('heading', { name: 'Simulated billing portal' });
+  await notice.getByRole('button', { name: 'Resolve payment' }).click();
+  await portal.waitFor();
+  await page.getByRole('link', { name: 'Return to Wyrd' }).click();
+  await subscription.getByText('Verifying payment').waitFor();
+  await subscription.getByRole('button', { name: 'Check status' }).click();
+  await notice.waitFor();
+  await nothingIsClipped(page);
+  await capture(page, 'verifying');
+
+  const renews = fact(subscription, 'Dates').locator('time').last();
+  const before = await renews.getAttribute('datetime');
+  await notice.getByRole('button', { name: 'Resolve payment' }).click();
+  await portal.waitFor();
+  await page.getByRole('button', { name: 'Pay outstanding invoices' }).click();
+  await subscription.getByText('Payment confirmed · access restored').waitFor();
+  expect(await notice.count()).toBe(0);
+  expect(await subscription.getByText('Verifying payment').count()).toBe(0);
+  expect(await renews.getAttribute('datetime')).toBe(before);
+  await nothingIsClipped(page);
+  await capture(page, 'recovered');
+  await page.context().close();
+}, timeout);
+
+test('recovery closed: an administrator still reads usage and can only start a new subscription', async () => {
+  const { page, subscription, notice } = await recovering(/^Subscription closed/);
+  await notice.getByText(/Resuming service requires a new subscription\.$/).waitFor();
+  await notice.getByRole('button', { name: 'Review outstanding invoice' }).waitFor();
+  await region(page, 'Accepted ingress').waitFor();
+  expect(await subscription.getByText('Current plan').count()).toBe(0);
+  await subscription.getByRole('button', { name: 'Choose Individual' }).click();
+  const preview = subscription.getByRole('region', { name: 'Change to Individual' });
+  await preview.getByRole('button', { name: 'Continue to payment' }).waitFor();
+  await preview.getByRole('button', { name: 'Close preview' }).click();
+  await nothingIsClipped(page);
+  await capture(page, 'closed');
+  await page.context().close();
+}, timeout);
+
+test('recovery review: an ended recovery offers nothing and says nothing was erased', async () => {
+  const { page, subscription, notice } = await recovering(/^Recovery period ended/);
+  await notice.getByText(/It has not been automatically erased\.$/).waitFor();
+  expect(await subscription.getByRole('button').count()).toBe(0);
+  expect(await subscription.getByRole('alert').count(), 'nothing else is asked of anyone').toBe(1);
+  expect(await page.getByText('Usage is unavailable').count(), 'the notice already says why').toBe(0);
+  await nothingIsClipped(page);
+  await capture(page, 'review');
+  await page.context().close();
+}, timeout);
+
+test('recovery referral: the operator sees which workspace awaits review and since when', async () => {
+  const context = await chrome.newContext(browserContext);
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  page.on('pageerror', (error) => uncaught.push(String(error)));
+  await page.goto(`${origin}/platform/ui/login`);
+  await submitPasswordLogin(page, operator.username, operator.password);
+  await page.getByRole('navigation', { name: 'Platform' }).getByRole('link', { name: 'Workspaces' }).click();
+  await page.getByLabel('Search workspaces').fill(billedTenant);
+  await page.getByText('1 shown').waitFor();
+  await page.getByRole('button', { name: /^Inspect / }).click();
+  await page.getByRole('link', { name: 'Resource limits' }).click();
+  const referral = region(page, 'Unpaid renewal');
+  await referral.getByRole('heading', { name: /^Unpaid renewal · / }).waitFor();
+  await referral.getByText('Self-service recovery ended. Nothing was erased.').waitFor();
+  const day = async (label: string) => Date.parse((await fact(referral, label).textContent())!.replace(' UTC', 'Z').replace(' ', 'T'));
+  const due = await day('Due');
+  for (const [label, days] of [['Restricted', 14], ['Closed', 30], ['Operator review', 90]] as const) {
+    expect(await day(label), label).toBe(due + days * 86_400_000);
+  }
+  await nothingIsClipped(page);
+  await capture(page, 'referral');
+  await context.close();
 }, timeout);
 
 test('unavailable: unreadable accounting is a problem, never zero', async () => {

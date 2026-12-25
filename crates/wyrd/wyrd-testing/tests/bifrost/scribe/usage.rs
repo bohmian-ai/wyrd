@@ -1916,6 +1916,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         snapshot: Some(stale_snapshot),
         cycle: None,
         over_seat_limit: false,
+        delinquency: None,
         loaded_at: std::time::Instant::now(),
     };
     assert_eq!(
@@ -1967,6 +1968,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         snapshot: Some(fresh_snapshot),
         cycle: None,
         over_seat_limit: false,
+        delinquency: None,
         loaded_at: std::time::Instant::now(),
     };
     assert_eq!(

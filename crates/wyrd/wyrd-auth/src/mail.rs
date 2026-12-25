@@ -25,6 +25,7 @@ use wyrd_spec::auth::{
     SmtpTls,
 };
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::subscription::{DelinquencyNotice, DelinquencyStage, SubscriptionDelinquency};
 use wyrd_sql::OperatorPool;
 use wyrd_sql::queries::platform::social::{MailRelayRow, mail_relay, put_mail_relay};
 
@@ -418,6 +419,85 @@ impl ApplicationMail {
             .await
             .map_err(store_error)?
             .is_some())
+    }
+
+    /// Mail `to`, an administrator of `workspace`, one dated notice about its
+    /// failed renewal payment. `link` opens the workspace's subscription, where
+    /// payment and export start.
+    ///
+    /// # Errors
+    /// As [`Self::send_signup_proof`].
+    pub async fn send_delinquency(
+        &self,
+        to: &EmailAddress,
+        workspace: &str,
+        link: &str,
+        notice: DelinquencyNotice,
+        unpaid: &SubscriptionDelinquency,
+    ) -> Result<(), WyrdError> {
+        let at = |time: DateTime<Utc>| time.format("%Y-%m-%d %H:%M UTC").to_string();
+        let (restricts, closes, review) = (
+            at(unpaid.restricts_at),
+            at(unpaid.closes_at),
+            at(unpaid.review_at),
+        );
+        let resolve_by = format!(
+            "Normal service continues until {restricts}, and metered charges continue. \
+             Resolve the payment before then to avoid a restriction."
+        );
+        let kept = "Nothing is erased because of the unpaid balance; your existing \
+                    retention policies continue.";
+        let (subject, body) = match notice {
+            DelinquencyNotice::Failed => (
+                format!("Payment failed for {workspace} on Wyrd"),
+                format!(
+                    "The renewal payment of the {workspace} workspace, due {}, failed. {}",
+                    at(unpaid.due_at),
+                    if unpaid.stage == DelinquencyStage::Grace {
+                        resolve_by
+                    } else {
+                        format!("Normal service ended {restricts}.")
+                    }
+                ),
+            ),
+            DelinquencyNotice::Week => (
+                format!("Reminder: payment overdue for {workspace} on Wyrd"),
+                format!("The {workspace} workspace is still unpaid. {resolve_by}"),
+            ),
+            DelinquencyNotice::LastDay => (
+                format!("Last day before {workspace} is restricted on Wyrd"),
+                format!("The {workspace} workspace is still unpaid. {resolve_by}"),
+            ),
+            DelinquencyNotice::Restricted => (
+                format!("{workspace} is restricted on Wyrd"),
+                format!(
+                    "The {workspace} workspace is unpaid, so ingestion, uploads, new \
+                     executions and Gateway calls stopped {restricts}. Reading, export and \
+                     cleanup still work, and paying restores access.\n\nIf it stays unpaid, \
+                     the subscription closes {closes}: only administrators can then export \
+                     data and resolve the payment, until {review}. {kept}"
+                ),
+            ),
+            DelinquencyNotice::Closed => (
+                format!("The {workspace} subscription is closed on Wyrd"),
+                format!(
+                    "The {workspace} subscription closed after {closes} because it stayed \
+                     unpaid. Administrators can export remaining data, clean up and resolve \
+                     the payment until {review}. Resuming service requires a new \
+                     subscription. {kept}"
+                ),
+            ),
+            DelinquencyNotice::LastWeek => (
+                format!("Seven days left to export data from {workspace} on Wyrd"),
+                format!(
+                    "Administrator access to the {workspace} workspace ends {review}. Export \
+                     what you need or start a new subscription before then; afterwards an \
+                     operator reviews the workspace. {kept}"
+                ),
+            ),
+        };
+        let body = format!("{body}\n\nOpen the subscription:\n\n{link}\n");
+        self.send_notice(to, &subject, body).await
     }
 
     /// Send one message through the configured relay.

@@ -60,7 +60,7 @@ fn http_status_to_grpc_code(status: u16) -> Code {
         403 => Code::PermissionDenied,
         404 => Code::NotFound,
         409 => Code::AlreadyExists,
-        412 => Code::FailedPrecondition,
+        402 | 412 => Code::FailedPrecondition,
         413 | 429 | 507 => Code::ResourceExhausted,
         499 => Code::Cancelled,
         500 => Code::Internal,

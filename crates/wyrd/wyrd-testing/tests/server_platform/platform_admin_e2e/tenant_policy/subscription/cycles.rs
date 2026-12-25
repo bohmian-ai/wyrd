@@ -19,7 +19,7 @@ use wyrd_testing::billing::{BillingDocument, BillingLedger};
 use super::*;
 
 /// One GiB in bytes.
-const GIB: u64 = 1 << 30;
+pub(super) const GIB: u64 = 1 << 30;
 /// The fixture workspace's scheduled change.
 const SCHEDULED: &str = "/v1/tenants/test-tenant-1/tenant/subscription/scheduled";
 
@@ -28,7 +28,7 @@ const SCHEDULED: &str = "/v1/tenants/test-tenant-1/tenant/subscription/scheduled
 ///
 /// # Panics
 /// Panics when the purchase is refused.
-async fn subscribe(
+pub(super) async fn subscribe(
     srv: &WyrdTestServer,
     simulator: &BillingSimulator,
     admin: &str,
@@ -53,7 +53,7 @@ async fn subscribe(
 ///
 /// # Panics
 /// Panics when the route does not respond.
-async fn change(
+pub(super) async fn change(
     srv: &WyrdTestServer,
     admin: &str,
     quoted: &SubscriptionStatus,
@@ -97,11 +97,12 @@ async fn operator_sql(
     tx.commit().await.expect("commits");
 }
 
-/// Moves every cycle of the workspace, and any notice on it, `by` into the past.
+/// Moves every cycle of the workspace, with any shortfall notice and unpaid
+/// renewal on it, `by` into the past.
 ///
 /// # Panics
 /// Panics when the cycles cannot be rewritten.
-async fn age(srv: &WyrdTestServer, by: TimeDelta) {
+pub(super) async fn age(srv: &WyrdTestServer, by: TimeDelta) {
     operator_sql(
         srv,
         sqlx::query(
@@ -110,6 +111,8 @@ async fn age(srv: &WyrdTestServer, by: TimeDelta) {
                     anchor_at = ends_at - d.by,
                     undercharge = undercharge || jsonb_build_object('noticed_at',
                         (undercharge->>'noticed_at')::timestamptz - d.by),
+                    delinquency = delinquency || jsonb_build_object('due_at',
+                        (delinquency->>'due_at')::timestamptz - d.by),
                     segments = (SELECT jsonb_agg(jsonb_set(s, '{effective_at}',
                                        to_jsonb((s->>'effective_at')::timestamptz - d.by)) ORDER BY n)
                                   FROM jsonb_array_elements(segments) WITH ORDINALITY AS t(s, n))
@@ -127,7 +130,7 @@ async fn age(srv: &WyrdTestServer, by: TimeDelta) {
 ///
 /// # Panics
 /// Panics when the meter refuses them.
-async fn accept(srv: &WyrdTestServer, at: DateTime<Utc>, deliveries: u32, bytes: u64) {
+pub(super) async fn accept(srv: &WyrdTestServer, at: DateTime<Utc>, deliveries: u32, bytes: u64) {
     let meter = ScribeUsageEmitter::new(std::sync::Arc::clone(srv.state().bifrost.scribe_outbox()));
     let summary = UsageSummary {
         meter_version: USAGE_METER_VERSION,
@@ -153,7 +156,7 @@ async fn accept(srv: &WyrdTestServer, at: DateTime<Utc>, deliveries: u32, bytes:
 ///
 /// # Panics
 /// Panics when it never does.
-async fn reconciled(
+pub(super) async fn reconciled(
     srv: &WyrdTestServer,
     admin: &str,
     done: impl Fn(&SubscriptionStatus) -> bool,
@@ -193,7 +196,7 @@ async fn reconciled(
 ///
 /// # Panics
 /// Panics when it is not offered.
-fn offer<'a>(seen: &'a SubscriptionStatus, plan: &str) -> &'a SubscriptionOffer {
+pub(super) fn offer<'a>(seen: &'a SubscriptionStatus, plan: &str) -> &'a SubscriptionOffer {
     seen.offers
         .iter()
         .find(|offer| offer.plan.name == plan)
@@ -221,7 +224,7 @@ fn billed(amount: &Decimal) -> String {
 }
 
 /// Whether the cycle's measurement has caught up with `expected` seeded bytes.
-fn accepted(seen: &SubscriptionStatus, expected: u64) -> bool {
+pub(super) fn accepted(seen: &SubscriptionStatus, expected: u64) -> bool {
     let usage = seen.term.as_ref().and_then(|term| term.usage.as_ref());
     usage.is_some_and(|usage| about(usage.accepted_bytes, expected))
 }
@@ -463,7 +466,7 @@ async fn a_closed_cycle_is_billed_once_in_its_own_period() {
 }
 
 /// What the authority said of the latest invoice.
-fn receipt(seen: &SubscriptionStatus) -> Option<&BillingReceipt> {
+pub(super) fn receipt(seen: &SubscriptionStatus) -> Option<&BillingReceipt> {
     seen.invoice.as_ref()?.receipt.as_ref()
 }
 
@@ -984,7 +987,7 @@ async fn a_lower_plan_waits_for_renewal_and_can_be_undone() {
 ///
 /// # Panics
 /// Panics when the route does not respond.
-async fn answered(
+pub(super) async fn answered(
     srv: &WyrdTestServer,
     jwt: &str,
     method: Method,
@@ -1009,7 +1012,7 @@ const SEAT_RELEASE: Duration = Duration::from_secs(90);
 ///
 /// # Panics
 /// Panics when the transport does not answer with JSON-RPC.
-async fn mcp(
+pub(super) async fn mcp(
     srv: &WyrdTestServer,
     jwt: &str,
     tool: &str,

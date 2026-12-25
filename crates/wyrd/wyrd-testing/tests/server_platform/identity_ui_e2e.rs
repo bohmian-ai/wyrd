@@ -21,6 +21,7 @@ use wyrd_kms::{SecretContext, SecretPurpose, SecretScope};
 use wyrd_server_verification::operators::ProviderEndpoints;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::AccountingPeriod;
+use wyrd_spec::subscription::DelinquencyStage;
 use wyrd_sql::queries::gateway::gateway_credential_secret;
 use wyrd_sql::queries::operator_connections::{get_connection, list_connections};
 use wyrd_testing::billing::BillingSimulator;
@@ -28,6 +29,7 @@ use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
 
 use crate::platform_admin_e2e::tenant_policy::subscription::cycles::billed_workspace;
+use crate::platform_admin_e2e::tenant_policy::subscription::nonpayment::unpaid_workspace;
 
 /// Keycloak realm issuer the lane's compose service serves.
 fn keycloak_issuer() -> String {
@@ -410,6 +412,18 @@ const DELETION_CASES: &[&str] =
 const DELETION_ENDED_CASES: &[&str] =
     &["ended: nobody restores a workspace whose recovery is over"];
 
+/// Active usage Chromium cases over one unpaid renewal, each at its own stage.
+const USAGE_RECOVERY_CASES: &[&str] = &[
+    "recovery due: a failed renewal says what is owed by when, and an unavailable portal changes nothing",
+    "recovery restricted: coming back from the portal proves nothing and a confirmed payment restores access",
+    "recovery closed: an administrator still reads usage and can only start a new subscription",
+    "recovery review: an ended recovery offers nothing and says nothing was erased",
+];
+
+/// The platform operator's view of that workspace once it awaits review.
+const USAGE_REFERRAL_CASES: &[&str] =
+    &["recovery referral: the operator sees which workspace awaits review and since when"];
+
 /// Active usage Chromium cases that read a deployment without accounting.
 const USAGE_UNAVAILABLE_CASES: &[&str] =
     &["unavailable: unreadable accounting is a problem, never zero"];
@@ -428,6 +442,8 @@ fn identity_family() -> Vec<&'static str> {
         USAGE_HOSTED_CASES,
         DELETION_CASES,
         DELETION_ENDED_CASES,
+        USAGE_RECOVERY_CASES,
+        USAGE_REFERRAL_CASES,
     ]
     .concat()
 }
@@ -1244,6 +1260,7 @@ async fn run_usage_cases_as(
             "storageAdmin": member("ui-usage-storage-human"),
             "billedTenant": "test-tenant-1",
             "staleCookie": cookie,
+            "operator": member("ui-usage-operator"),
         }),
         filter: Some(&exact),
         required_cases: &selected,
@@ -1682,6 +1699,25 @@ async fn hosted_usage_cases() {
     let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
     let charges = simulator.charges();
     let deletion = deletion_cases(&srv, &origin, &tokens[2], tenants[2]).await;
+    let mut recovery = Vec::new();
+    for (case, stage) in USAGE_RECOVERY_CASES.iter().zip(DelinquencyStage::ALL) {
+        unpaid_workspace(&srv, &simulator, &tokens[0], stage).await;
+        simulator.set_outage(stage == DelinquencyStage::Grace);
+        recovery.push(run_usage_cases(&origin, &[*case]).await);
+        simulator.set_outage(false);
+    }
+    // The page signs in as an operator, who the deployment has to have first.
+    let operator = operator_token(&srv, &origin).await;
+    call(
+        &origin,
+        &http_addr.to_string(),
+        &operator,
+        reqwest::Method::POST,
+        "/platform/admins",
+        json!({ "name": "ui-usage-operator", "password": USAGE_PASSWORD }),
+    )
+    .await;
+    recovery.push(run_usage_cases(&origin, USAGE_REFERRAL_CASES).await);
     srv.shutdown().await.expect("server shuts down");
     deletion.expect("deletion UI journey passes");
     if hosted.expect("hosted usage UI journey passes") {
@@ -1695,6 +1731,9 @@ async fn hosted_usage_cases() {
             [(tenants[1], "15"), (tenants[1], "34")],
             "a purchase and an upgrade are one charge each"
         );
+    }
+    for case in recovery {
+        case.expect("payment recovery UI journey passes");
     }
 }
 

@@ -3370,7 +3370,7 @@ async fn record_card_deletion(
     let mut acks = ObjectAcks::default();
     if let Some(pending) = state
         .storage
-        .reserve_fact(&path)
+        .reserve_fact(&path, ObjectState::Deleted)
         .map_err(map_storage_error)?
     {
         acks.push(pending.confirm(

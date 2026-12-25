@@ -50,6 +50,7 @@ use wyrd_server_foundation::{EngineWorker, ProductionValidationError, ServerSett
 use wyrd_server_gateway::Gateway;
 use wyrd_server_github::review_cache::{CodeReviewMetadata, CodeReviewObjects};
 use wyrd_server_mcp::Mcp;
+use wyrd_server_registry::storage::coverage::StorageProducer;
 use wyrd_server_verification::hosted::blocks::HostedBlocks;
 use wyrd_server_verification::{Verification, VerificationRuntime};
 /// External process dependencies prepared before the one Bifrost composition
@@ -767,6 +768,10 @@ impl AppState {
                 config.deployment_profile.screened_http(),
                 config.mcp.network.private_origins.clone(),
             )),
+            storage_producer: Arc::new(StorageProducer::new(
+                Arc::clone(&dependencies.storage),
+                Arc::clone(&dependencies.postgres),
+            )),
             postgres: dependencies.postgres,
             storage: dependencies.storage,
             bifrost,
@@ -784,11 +789,25 @@ impl AppState {
             #[cfg(any(test, feature = "test-support"))]
             test_hooks,
         });
+        // Registered before the first startup step that can write an object.
+        if let Err(error) = state.storage_producer.register().await {
+            rollback_roles(&state.bifrost).await;
+            return Err(error.into());
+        }
         if let Err(error) = state.validate_startup(config, kms).await {
+            // A startup that wrote an object whose fact is not yet durable
+            // keeps the registration, which then expires as a gap.
+            if let Err(error) = state.storage_producer.close().await {
+                tracing::warn!(%error, "storage producer could not be closed");
+            }
             rollback_roles(&state.bifrost).await;
             return Err(error);
         }
         let mut workers = state.engine_workers(config);
+        workers.push((
+            "storage_coverage",
+            Box::pin(Arc::clone(&state.storage_producer).run(state.shutdown_token.clone())),
+        ));
         let workloads = state.resources.workloads().clone();
         let stop = state.shutdown_token.clone();
         workers.push((

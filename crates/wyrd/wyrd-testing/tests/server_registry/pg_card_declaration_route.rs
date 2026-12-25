@@ -7389,18 +7389,13 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
         .expect("policy write builds");
     let (status, body) = send_json(server, &admin, request).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    {
-        let now = chrono::Utc::now();
-        let hour =
-            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
-        wyrd_server_registry::storage::reconciler::StorageReconciler::new(
-            server.state().registry().clone(),
-            server.operator_pool(),
-        )
-        .reconcile_tenant(tenant, hour, now)
-        .await
-        .expect("storage reconciler refreshes summary before admission check");
-    }
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(tenant)
+    .await
+    .expect("storage reconciler refreshes summary before admission check");
 
     let refused = plan_until(server, &prompt.jwt, b"next File", false).await;
     assert_eq!(
@@ -7426,18 +7421,13 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(!root.join(&stored).exists());
     wait_file_unserved(server, &file).await;
-    {
-        let now = chrono::Utc::now();
-        let hour =
-            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
-        wyrd_server_registry::storage::reconciler::StorageReconciler::new(
-            server.state().registry().clone(),
-            server.operator_pool(),
-        )
-        .reconcile_tenant(tenant, hour, now)
-        .await
-        .expect("storage reconciler refreshes summary after deletion");
-    }
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(tenant)
+    .await
+    .expect("storage reconciler refreshes summary after deletion");
     plan_until(server, &prompt.jwt, b"next File", true).await;
     assert!(
         root.join(&card_path).exists(),

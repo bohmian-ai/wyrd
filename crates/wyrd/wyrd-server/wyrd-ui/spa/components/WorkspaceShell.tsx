@@ -150,7 +150,10 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     suffix: '/settings/account',
     owns: ['/settings'],
     icon: Settings,
-    sections: [{ label: 'Account', suffix: '/settings/account', icon: User }],
+    sections: [
+      { label: 'Account', suffix: '/settings/account', icon: User },
+      { label: 'Usage', suffix: '/settings/usage', icon: Activity },
+    ],
   },
 ];
 
@@ -164,7 +167,9 @@ function productAt(path: string): RailProduct | undefined {
 
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
-  if (product?.id !== 'observe') return product?.sections[0];
+  if (product?.id !== 'observe') {
+    return product?.sections.find((section) => !section.search && under(path, section.suffix)) ?? product?.sections[0];
+  }
   if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');
   return product.sections.find((section) => section.tab === shown);

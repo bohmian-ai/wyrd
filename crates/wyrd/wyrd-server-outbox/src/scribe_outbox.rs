@@ -448,9 +448,10 @@ pub enum ScribeWrite {
     },
     /// One reconciled hourly storage batch for `bifrost.system.storage_hourly`.
     StorageHourly {
-        /// Deterministic batch identity derived from `(tenant, hour_start)`.
+        /// Deterministic batch identity derived from the tenant and the
+        /// publication's revision.
         delivery: Uuid,
-        /// Reconciled rows for the hour, one per origin.
+        /// The publication's rows, one per hour and origin.
         rows: RecordBatch,
         /// Fired once Scribe acknowledges the frame.
         acked: Mutex<Option<oneshot::Sender<()>>>,

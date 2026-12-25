@@ -5,14 +5,14 @@
 //! the tenant SYSTEM principal granted only the usage table. The SQL binds its
 //! range and is bounded by [`UsageQuery::normalized`]. Freshness reads the
 //! caller tenant's own custody rows on an RLS-bound connection, so a caller
-//! never sees another tenant's totals or queues. Storage is measured apart,
-//! from the object inventory: stored bytes now and standalone storage-time
-//! over the range. The accounting start, the tenant's state, and its SYSTEM
-//! principal with the pricing revision pinned to the range's month are read
-//! concurrently; one read authority granting the usage table and the
-//! inventory is then resolved, and the sums and both inventory aggregates
-//! start together under it. A range of exactly one UTC calendar month with
-//! pricing in effect at its start is estimated from those measures.
+//! never sees another tenant's totals or queues. Storage is measured apart:
+//! the latest listed capacity, and standalone storage time over the range from
+//! the hours `bifrost.system.storage_hourly` proves. A report costs four
+//! metadata reads, then two aggregates started together under one read
+//! authority; the overview summary costs one aggregate. A range of exactly
+//! one UTC calendar month with pricing in effect at its start is estimated
+//! from those measures, and a category that is not completely measured is
+//! withheld rather than reported as zero.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU128;
@@ -38,11 +38,10 @@ use wyrd_spec::tenant_policy::{UsagePricingDocument, UsagePricingRevision};
 use wyrd_spec::usage::{
     STORAGE_HOURLY_TABLE, USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageEstimate,
     UsageFreshness, UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal,
-    UsageStorage, UsageStoragePeriod,
+    UsageStorage, UsageStoragePeriod, UsageSummary,
 };
 use wyrd_spec::vala::BifrostError;
-use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
-#[cfg(any(test, feature = "test-support"))]
+use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam, QueryTerminalOutcome};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::tenant_policies::{
     TenantStorageSummaryRow, read_tenant_ingress_budget_totals, read_tenant_storage_summary,
@@ -107,8 +106,7 @@ impl<'s> UsageReports<'s> {
                 .ok_or_else(|| unavailable(&"no operator pool"))?,
         );
         let now = Utc::now();
-        let measured_through = query.to.min(now);
-        let (accounting_state, (retained_from, pricing, storage_summary, batches, storage_batches)) =
+        let (accounting_state, (retained_from, pricing, storage_summary, sums, storage_batches)) =
             tokio::try_join!(
                 async {
                     accounting
@@ -135,15 +133,19 @@ impl<'s> UsageReports<'s> {
                     .await
                     .map_err(|error| unavailable(&error))?;
                     let bounded_from = query.from.max(retained_from);
-                    let (batches, storage_batches) = Box::pin(async {
+                    let verified = storage_summary
+                        .as_ref()
+                        .and_then(|summary| summary.reconciled_through);
+                    let proven = proven_through(verified, &query);
+                    let (sums, storage_batches) = Box::pin(async {
                         tokio::try_join!(
                             self.rows(
                                 read.for_statement(),
-                                query.granularity,
+                                bucket_unit(query.granularity),
                                 bounded_from,
                                 query.to
                             ),
-                            self.storage_hourly_rows(read, bounded_from, measured_through),
+                            self.storage_hourly_rows(read, bounded_from, proven),
                         )
                     })
                     .await?;
@@ -151,82 +153,56 @@ impl<'s> UsageReports<'s> {
                         retained_from,
                         pricing,
                         storage_summary,
-                        batches,
+                        sums,
                         storage_batches,
                     ))
                 },
             )?;
         let accounting_start = accounting_state.accounting_start;
         let ingress_watermark = accounting_state.oldest_unemitted_usage_at;
-        let storage_reconciled_through =
-            storage_summary.as_ref().and_then(|s| s.reconciled_through);
-        let storage = summary_to_usage_storage(storage_summary.as_ref(), now);
-        let (standalone_time, reconciled_hours) = fold_storage_hourly(&storage_batches)?;
-        let expected_storage_hours = u64::try_from(
-            (measured_through - query.from.max(retained_from))
-                .num_hours()
-                .max(0),
-        )
-        .unwrap_or(u64::MAX);
-        let storage_provisional = measured_through < query.to
-            || storage_reconciled_through.is_none_or(|t| t < query.to)
-            || (expected_storage_hours > 0 && reconciled_hours < expected_storage_hours);
-        let storage_period = UsageStoragePeriod {
-            from: query.from,
-            to: query.to,
-            measured_through,
-            standalone_byte_microseconds: Decimal::new(&standalone_time.to_string())
-                .map_err(|error| unavailable(&error))?,
-            provisional: storage_provisional,
-        };
+        let verified = storage_summary
+            .as_ref()
+            .and_then(|summary| summary.reconciled_through);
+        let (storage_batches, storage_whole) = storage_batches;
+        let (standalone_time, proven_hours) = fold_storage_hourly(&storage_batches)?;
+        let storage_period = storage_period(
+            &query,
+            now,
+            verified,
+            storage_whole,
+            standalone_time,
+            proven_hours,
+        )?;
+        let (batches, ingress_whole) = sums;
         let sums = fold(&batches)?;
-        let mut totals: BTreeMap<UsageSource, Sums> = BTreeMap::new();
+        let totals = source_totals(&sums);
         let buckets = sums
             .into_iter()
-            .map(|((start, source), (bytes, rows, objects))| {
-                let total = totals.entry(source).or_default();
-                *total = (total.0 + bytes, total.1 + rows, total.2 + objects);
-                UsageBucket {
-                    start,
-                    source,
-                    bytes,
-                    rows,
-                    objects,
-                }
-            })
-            .collect();
-        let totals: Vec<UsageSourceTotal> = UsageSource::ALL
-            .into_iter()
-            .map(|source| {
-                let (bytes, rows, objects) = totals.get(&source).copied().unwrap_or_default();
-                UsageSourceTotal {
-                    source,
-                    bytes,
-                    rows,
-                    objects,
-                }
+            .map(|((start, source), (bytes, rows, objects))| UsageBucket {
+                start,
+                source,
+                bytes,
+                rows,
+                objects,
             })
             .collect();
         let pending_summaries = u64::from(ingress_watermark.is_some());
         let total_bytes = totals.iter().map(|total| total.bytes).sum();
-        let ingress_provisional =
-            query.to > now || ingress_watermark.is_some_and(|wm| wm < query.to);
-        let provisional = ingress_provisional || storage_provisional;
+        let provisional = query.to > now
+            || ingress_watermark.is_some_and(|wm| wm < query.to)
+            || !ingress_whole
+            || storage_period.provisional;
         let month = AccountingPeriod::CalendarMonthUtc
             .bounds(query.from)
             .filter(|month| *month == (query.from, query.to));
         let estimate = month.zip(pricing).map(|(month, pricing)| {
-            let ingress_complete = accounting_start <= month.0 && retained_from <= month.0;
-            let expected_hours =
-                u64::try_from((measured_through - month.0).num_hours().max(0)).unwrap_or(u64::MAX);
-            let storage_complete = accounting_start <= month.0
-                && retained_from <= month.0
-                && (expected_hours == 0 || reconciled_hours >= expected_hours);
+            let ingress_complete =
+                ingress_whole && accounting_start <= month.0 && retained_from <= month.0;
             estimate(
                 &pricing,
                 month,
                 ingress_complete.then_some(total_bytes),
-                storage_complete.then_some(standalone_time),
+                storage_period.complete.then_some(standalone_time),
                 provisional,
             )
         });
@@ -242,13 +218,82 @@ impl<'s> UsageReports<'s> {
             totals,
             provisional,
             freshness: UsageFreshness {
-                last_projected_at: storage_reconciled_through.or(Some(now)),
+                last_projected_at: verified.or(Some(now)),
                 pending_summaries,
                 oldest_pending_at: ingress_watermark,
             },
-            storage,
+            storage: storage_summary.as_ref().map(usage_storage),
             storage_period,
             estimate,
+        })
+    }
+
+    /// The caller tenant's accepted ingress this UTC month by source, with
+    /// its current storage: three metadata reads and one aggregate.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::PermissionDeniedRbac`] without `usage:read`,
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the accounting state
+    /// or the usage table cannot be read whole, and the query's own error when
+    /// Oracle fails it.
+    pub async fn summary(&self, caller: &Caller) -> Result<UsageSummary, WyrdError> {
+        self.state
+            .authorize(caller, &Permission::usage_read(), READ, "usage")?;
+        let tenant = caller.data_tenant_id;
+        let (from, to) = AccountingPeriod::CalendarMonthUtc
+            .bounds(Utc::now())
+            .ok_or_else(|| unavailable(&"the current period is out of range"))?;
+        let accounting = UsageAccounting::new(
+            self.state
+                .postgres
+                .operator_pool()
+                .ok_or_else(|| unavailable(&"no operator pool"))?,
+        );
+        let (accounting, (storage, (batches, whole))) = tokio::try_join!(
+            async {
+                accounting
+                    .state()
+                    .await
+                    .map_err(|error| unavailable(&error))
+            },
+            async {
+                let mut conn = self.state.registry_tenant_conn(tenant).await?;
+                let system = system_principal_id(&mut conn)
+                    .await
+                    .map_err(|error| unavailable(&error))?;
+                let storage = read_tenant_storage_summary(&mut conn, tenant)
+                    .await
+                    .map_err(|error| unavailable(&error))?;
+                conn.commit().await.map_err(|error| unavailable(&error))?;
+                let read = SystemReadAuthority::resolve(
+                    &self.state.bifrost,
+                    &self.state.postgres,
+                    tenant,
+                    system.map(PrincipalId::new),
+                    &[TableRef::new(
+                        BifrostNamespace::Audit,
+                        UsageHourlyTable::NAME,
+                    )],
+                )
+                .await
+                .map_err(|error| unavailable(&error))?;
+                let sums = Box::pin(self.rows(read, "month", from, to)).await?;
+                Ok::<_, WyrdError>((storage, sums))
+            },
+        )?;
+        if !whole {
+            return Err(unavailable(&"the usage read was degraded"));
+        }
+        let totals = source_totals(&fold(&batches)?);
+        Ok(UsageSummary {
+            meter_version: USAGE_METER_VERSION,
+            accounting_start: accounting.accounting_start,
+            from,
+            to,
+            total_bytes: totals.iter().map(|total| total.bytes).sum(),
+            totals,
+            provisional: true,
+            storage: storage.as_ref().map(usage_storage),
         })
     }
 
@@ -314,12 +359,7 @@ impl<'s> UsageReports<'s> {
             let summary = read_tenant_storage_summary_operator(&operator, tenant)
                 .await
                 .map_err(|error| unavailable(&error))?;
-            snapshot.storage = summary.map(|row| UsageStorage {
-                stored_bytes: u64::try_from(row.stored_bytes).unwrap_or(0),
-                standalone_bytes: u64::try_from(row.standalone_bytes).unwrap_or(0),
-                measured_at: row.measured_at,
-                provisional: true,
-            });
+            snapshot.storage = summary.as_ref().map(usage_storage);
         }
         Ok(snapshot)
     }
@@ -402,9 +442,18 @@ impl<'s> UsageReports<'s> {
         Ok(cutoff.map_or(DateTime::<Utc>::MIN_UTC, day_start))
     }
 
-    /// Reconciled hourly storage-time rows in `[from, to)` from
-    /// `bifrost.system.storage_hourly`, strictly partition-pruned by
-    /// `hour_start`.
+    /// The standalone byte time and number of proven hours in `[from, to)`,
+    /// one row aggregated from `bifrost.system.storage_hourly`, pruned to the
+    /// range's daily partitions.
+    ///
+    /// Each hour reads its highest revision as a unit, which counts only when
+    /// it holds every origin exactly once and all of them are proven. A
+    /// repeated delivery is collapsed; one revision holding two values for an
+    /// origin is a conflict, so its hour is not proven rather than charged.
+    ///
+    /// Also returns whether every selected source answered. When one did not,
+    /// a missing newer revision may leave an older one looking latest, which
+    /// no count can reveal, so nothing the read returned is proven.
     ///
     /// # Errors
     /// Returns the query's own error when it fails.
@@ -413,29 +462,14 @@ impl<'s> UsageReports<'s> {
         read: SystemReadAuthority,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> Result<Vec<RecordBatch>, WyrdError> {
+    ) -> Result<(Vec<RecordBatch>, bool), WyrdError> {
         if from >= to {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
-        let sql = format!(
-            "WITH latest AS ( \
-                 SELECT hour_start, origin, \
-                        last_value(byte_microseconds ORDER BY wyrd_ingested_at) AS byte_microseconds, \
-                        last_value(reconciled ORDER BY wyrd_ingested_at) AS reconciled \
-                   FROM {STORAGE_HOURLY_TABLE} \
-                  WHERE hour_start >= $1 AND hour_start < $2 \
-                  GROUP BY hour_start, origin \
-             ) \
-             SELECT origin, \
-                    sum(byte_microseconds) AS byte_microseconds, \
-                    count(DISTINCT hour_start) FILTER (WHERE reconciled) AS reconciled_hours \
-               FROM latest \
-              GROUP BY origin"
-        );
-        self.run(read, sql, from, to).await
+        self.run(read, storage_sql(), from, to).await
     }
 
-    /// The tenant's sums per `granularity` bucket and source over the hours
+    /// The tenant's sums per `unit` bucket and source over the hours
     /// in `[from, to)`, aggregated by one grouped query whose `hour_start`
     /// range prunes the table's daily partitions, under `read`, the tenant
     /// SYSTEM authority granted the usage table. A table the tenant never
@@ -447,43 +481,46 @@ impl<'s> UsageReports<'s> {
     /// delayed sender's after a takeover, appends exact duplicates that the
     /// `DISTINCT` keeps once.
     ///
+    /// Also returns whether every selected source answered; when one did not,
+    /// the sums may miss accepted data.
+    ///
     /// # Errors
     /// Returns the query's own error when it fails.
     async fn rows(
         &self,
         read: SystemReadAuthority,
-        granularity: UsageGranularity,
+        unit: &str,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> Result<Vec<RecordBatch>, WyrdError> {
+    ) -> Result<(Vec<RecordBatch>, bool), WyrdError> {
         if from >= to {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
-        self.run(read, ingress_sql(granularity), from, to).await
+        self.run(read, ingress_sql(unit), from, to).await
     }
 
-    /// The executed plan of [`Self::rows`]' daily sum of `tenant`'s hours in
-    /// `[from, to)`, analyzed under the same SYSTEM authority and query path:
-    /// `plan_type` and `plan` text rows whose `Plan with Metrics` row reports
-    /// what each scan read, so a caller can see which partition files the
-    /// time bounds left unopened.
+    /// The executed plans of a daily report's ingress sum and storage time
+    /// over `tenant`'s hours in `[from, to)`, each analyzed under the same
+    /// SYSTEM authority and query path: `plan_type` and `plan` text rows whose
+    /// `Plan with Metrics` row reports what each scan read, so a caller can
+    /// see which partition files the time bounds left unopened.
     ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
     /// principal or read authority is unavailable, and the query's own error
     /// when it fails.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn explain_ingress(
+    pub async fn explain_report(
         &self,
         tenant: DataTenantId,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> Result<Vec<RecordBatch>, WyrdError> {
+    ) -> Result<[Vec<RecordBatch>; 2], WyrdError> {
         let system = self.system_principal(tenant).await?;
-        let tables = [TableRef::new(
-            BifrostNamespace::Audit,
-            UsageHourlyTable::NAME,
-        )];
+        let tables = [
+            TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
+        ];
         let read = SystemReadAuthority::resolve(
             &self.state.bifrost,
             &self.state.postgres,
@@ -493,13 +530,23 @@ impl<'s> UsageReports<'s> {
         )
         .await
         .map_err(|error| unavailable(&error))?;
-        let sql = format!("EXPLAIN ANALYZE {}", ingress_sql(UsageGranularity::Day));
-        self.run(read, sql, from, to).await
+        let explain = |sql: String| {
+            let read = read.for_statement();
+            async move {
+                self.run(read, format!("EXPLAIN ANALYZE {sql}"), from, to)
+                    .await
+                    .map(|(batches, _)| batches)
+            }
+        };
+        Ok([
+            explain(ingress_sql("day")).await?,
+            explain(storage_sql()).await?,
+        ])
     }
 
     /// Run `sql`, binding `from` and `to` as `$1` and `$2`, under `read`
     /// within half the request timeout. A table the tenant never wrote reads
-    /// as no rows.
+    /// as no rows. Also returns whether every selected source answered.
     ///
     /// # Errors
     /// Returns the query's own error when it fails.
@@ -509,7 +556,7 @@ impl<'s> UsageReports<'s> {
         sql: String,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> Result<Vec<RecordBatch>, WyrdError> {
+    ) -> Result<(Vec<RecordBatch>, bool), WyrdError> {
         let mut batches = Vec::new();
         let query = AuthorizedQueryRunner::new(
             std::sync::Arc::clone(&self.state.bifrost),
@@ -533,22 +580,96 @@ impl<'s> UsageReports<'s> {
                 Ok(())
             },
         );
-        match run.await {
-            Err(error) if error.code() == TABLE_NOT_FOUND => {}
+        let whole = match run.await {
+            Err(error) if error.code() == TABLE_NOT_FOUND => true,
             Err(error) => return Err(error),
-            Ok(_) => {}
-        }
-        Ok(batches)
+            Ok(outcome) => outcome.terminal.outcome != QueryTerminalOutcome::Degraded,
+        };
+        Ok((batches, whole))
     }
 }
 
-/// The ingress sum of the delivered hours in `[$1, $2)` per `granularity`
-/// bucket and source, each delivered delta counted once.
-fn ingress_sql(granularity: UsageGranularity) -> String {
-    let unit = match granularity {
+/// The SQL date unit of `granularity`.
+const fn bucket_unit(granularity: UsageGranularity) -> &'static str {
+    match granularity {
         UsageGranularity::Hour => "hour",
         UsageGranularity::Day => "day",
-    };
+    }
+}
+
+/// `query`'s storage time from `standalone_time` over `proven_hours`, proven
+/// through `verified` and read `whole` or not.
+///
+/// It is complete only when every due hour is proven and the read answered
+/// whole, and final only when the range has also ended with every one of its
+/// hours proven.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the measure is
+/// not a representable decimal.
+fn storage_period(
+    query: &UsageQuery,
+    now: DateTime<Utc>,
+    verified: Option<DateTime<Utc>>,
+    whole: bool,
+    standalone_time: u128,
+    proven_hours: u64,
+) -> Result<UsageStoragePeriod, WyrdError> {
+    let measured_through = proven_through(verified, query);
+    let due_hours = u64::try_from((measured_through - query.from).num_hours()).unwrap_or(u64::MAX);
+    let due = query.to.min(last_due_hour(now));
+    Ok(UsageStoragePeriod {
+        from: query.from,
+        to: query.to,
+        measured_through,
+        standalone_byte_microseconds: Decimal::new(&standalone_time.to_string())
+            .map_err(|error| unavailable(&error))?,
+        // A range with no due hour yet has accrued a known zero.
+        complete: whole
+            && (due <= query.from || verified.is_some_and(|at| at >= due))
+            && proven_hours == due_hours,
+        provisional: !whole
+            || query.to > now
+            || verified.is_none_or(|at| at < query.to)
+            || proven_hours != due_hours,
+    })
+}
+
+/// The storage time and proven hours of `[$1, $2)` as one row.
+fn storage_sql() -> String {
+    let origins = ObjectOrigin::ALL.len();
+    let bifrost: Vec<String> = ObjectOrigin::ALL
+        .into_iter()
+        .filter(|origin| origin.is_bifrost())
+        .map(|origin| format!("'{}'", origin.as_str()))
+        .collect();
+    let bifrost = bifrost.join(", ");
+    format!(
+        "WITH measured AS ( \
+             SELECT DISTINCT hour_start, revision, origin, byte_microseconds, reconciled \
+               FROM {STORAGE_HOURLY_TABLE} \
+              WHERE hour_start >= $1 AND hour_start < $2), \
+         revisions AS ( \
+             SELECT hour_start, revision, \
+                    count(*) = {origins} AND count(DISTINCT origin) = {origins} \
+                        AND bool_and(reconciled) AS proven, \
+                    sum(byte_microseconds) FILTER (WHERE origin NOT IN ({bifrost})) \
+                        AS byte_microseconds \
+               FROM measured GROUP BY hour_start, revision), \
+         latest AS ( \
+             SELECT last_value(proven ORDER BY revision) AS proven, \
+                    last_value(byte_microseconds ORDER BY revision) AS byte_microseconds \
+               FROM revisions GROUP BY hour_start) \
+         SELECT CAST(coalesce(sum(byte_microseconds), 0) AS DECIMAL(38, 0)) \
+                    AS byte_microseconds, \
+                count(*) AS proven_hours \
+           FROM latest WHERE proven"
+    )
+}
+
+/// The ingress sum of the delivered hours in `[$1, $2)` per `unit` bucket and
+/// source, each delivered delta counted once.
+fn ingress_sql(unit: &str) -> String {
     format!(
         "SELECT date_trunc('{unit}', hour_start) AS bucket, source, \
          sum(bytes_delta) AS bytes, sum(rows_delta) AS row_count, \
@@ -567,72 +688,71 @@ fn unavailable(error: &dyn std::fmt::Display) -> WyrdError {
     WyrdError::from(BifrostError::QueryVisibilityUnavailable)
 }
 
-/// Maps `wyrd.tenant_storage_summary` into the public [`UsageStorage`] view.
-fn summary_to_usage_storage(
-    summary: Option<&TenantStorageSummaryRow>,
-    now: DateTime<Utc>,
-) -> UsageStorage {
-    match summary {
-        Some(row) => UsageStorage {
-            stored_bytes: u64::try_from(row.stored_bytes).unwrap_or(0),
-            standalone_bytes: u64::try_from(row.standalone_bytes).unwrap_or(0),
-            measured_at: row.measured_at,
-            provisional: true,
-        },
-        None => UsageStorage {
-            stored_bytes: 0,
-            standalone_bytes: 0,
-            measured_at: now,
-            provisional: true,
-        },
+/// The last instant `query`'s storage time is proven through: the reconciled
+/// frontier `verified` within the range, or its start when nothing is proven.
+fn proven_through(verified: Option<DateTime<Utc>>, query: &UsageQuery) -> DateTime<Utc> {
+    verified.map_or(query.from, |at| at.clamp(query.from, query.to))
+}
+
+/// The hour storage metering has reached at `now` when it is current: the
+/// hour that closed last may still be in its reduction.
+fn last_due_hour(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.duration_trunc(TimeDelta::hours(1)).unwrap_or(now) - TimeDelta::hours(1)
+}
+
+/// Maps a `wyrd.tenant_storage_summary` row into the public view.
+fn usage_storage(row: &TenantStorageSummaryRow) -> UsageStorage {
+    UsageStorage {
+        stored_bytes: u64::try_from(row.stored_bytes).unwrap_or(0),
+        standalone_bytes: u64::try_from(row.standalone_bytes).unwrap_or(0),
+        measured_at: row.measured_at,
+        provisional: true,
     }
 }
 
-/// Folds `bifrost.system.storage_hourly` aggregate batches into
-/// `(standalone_byte_microseconds, max_reconciled_hours)`.
-///
-/// Bifrost origins (`bifrost_data`, `bifrost_metadata`) are excluded from
-/// standalone byte-time charges.
+/// Every source's total of `sums`, in [`UsageSource::ALL`] order.
+fn source_totals(sums: &BTreeMap<(DateTime<Utc>, UsageSource), Sums>) -> Vec<UsageSourceTotal> {
+    UsageSource::ALL
+        .into_iter()
+        .map(|source| {
+            let (bytes, rows, objects) = sums
+                .iter()
+                .filter(|((_, of), _)| *of == source)
+                .fold((0, 0, 0), |total, (_, sum)| {
+                    (total.0 + sum.0, total.1 + sum.1, total.2 + sum.2)
+                });
+            UsageSourceTotal {
+                source,
+                bytes,
+                rows,
+                objects,
+            }
+        })
+        .collect()
+}
+
+/// Reads [`storage_sql`]'s row as `(standalone_byte_microseconds,
+/// proven_hours)`; no row is no proven hour.
 ///
 /// # Errors
-/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is malformed.
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the row is
+/// malformed.
 fn fold_storage_hourly(batches: &[RecordBatch]) -> Result<(u128, u64), WyrdError> {
     let invalid = |what: &str| unavailable(&format!("a storage_hourly row is malformed: {what}"));
-    let mut standalone_time = 0_u128;
-    let mut reconciled_hours = 0_u64;
-    for batch in batches {
-        let origins = batch
-            .column_by_name("origin")
-            .and_then(|column| column.as_string_opt::<i32>())
-            .ok_or_else(|| invalid("origin"))?;
-        let byte_micros = batch
-            .column_by_name("byte_microseconds")
-            .and_then(|column| column.as_primitive_opt::<Decimal128Type>())
-            .ok_or_else(|| invalid("byte_microseconds"))?;
-        let hours = batch
-            .column_by_name("reconciled_hours")
-            .and_then(|column| column.as_primitive_opt::<Int64Type>())
-            .ok_or_else(|| invalid("reconciled_hours"))?;
-        for row in 0..batch.num_rows() {
-            if origins.is_null(row) {
-                return Err(invalid("null origin"));
-            }
-            let origin =
-                ObjectOrigin::parse(origins.value(row)).ok_or_else(|| invalid("unknown origin"))?;
-            let h = if hours.is_null(row) {
-                0
-            } else {
-                u64::try_from(hours.value(row)).map_err(|_| invalid("negative reconciled_hours"))?
-            };
-            reconciled_hours = reconciled_hours.max(h);
-            if !origin.is_bifrost() && !byte_micros.is_null(row) {
-                let value = u128::try_from(byte_micros.value(row))
-                    .map_err(|_| invalid("negative byte_microseconds"))?;
-                standalone_time = standalone_time.saturating_add(value);
-            }
-        }
-    }
-    Ok((standalone_time, reconciled_hours))
+    let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
+        return Ok((0, 0));
+    };
+    let byte_micros = batch
+        .column_by_name("byte_microseconds")
+        .and_then(|column| column.as_primitive_opt::<Decimal128Type>())
+        .and_then(|column| u128::try_from(column.value(0)).ok())
+        .ok_or_else(|| invalid("byte_microseconds"))?;
+    let hours = batch
+        .column_by_name("proven_hours")
+        .and_then(|column| column.as_primitive_opt::<Int64Type>())
+        .and_then(|column| u64::try_from(column.value(0)).ok())
+        .ok_or_else(|| invalid("proven_hours"))?;
+    Ok((byte_micros, hours))
 }
 
 /// The estimate of `month` under `pricing`, from its accepted ingress bytes
@@ -775,6 +895,41 @@ mod tests {
             .with_timezone(&Utc)
     }
 
+    /// A day's storage time is charged only from a whole read of every due
+    /// hour; a degraded read is unknown even when its hour count is full,
+    /// because an older revision may stand in for a missing newer one.
+    ///
+    /// # Panics
+    /// Panics when a case is complete or provisional against its facts.
+    #[test]
+    fn storage_time_is_complete_only_when_every_due_hour_was_read_whole() {
+        let query = UsageQuery {
+            from: at("2026-11-01T00:00:00Z"),
+            to: at("2026-11-02T00:00:00Z"),
+            granularity: UsageGranularity::Day,
+        };
+        let now = at("2026-11-10T00:30:00Z");
+        let past = Some(now);
+        let midday = Some(at("2026-11-01T12:00:00Z"));
+        for (case, verified, whole, hours, expected) in [
+            ("every hour proven", past, true, 24, (true, false)),
+            (
+                "a full count from a degraded read",
+                past,
+                false,
+                24,
+                (false, true),
+            ),
+            ("a gap coverage has passed", past, true, 23, (false, true)),
+            ("hours still to measure", midday, true, 12, (false, true)),
+            ("never covered", None, true, 0, (false, true)),
+        ] {
+            let period =
+                storage_period(&query, now, verified, whole, 7, hours).expect("the period builds");
+            assert_eq!((period.complete, period.provisional), expected, "{case}");
+        }
+    }
+
     /// History is served from the start of the daily partition holding the
     /// expiry cutoff, which Forge never removes.
     ///
@@ -908,6 +1063,23 @@ mod tests {
             amounts(&estimate(&pricing, april, Some(0), None, true)),
             [Some("0"), Some("0"), None, None]
         );
+        for (month, amount) in [
+            ("2026-02-10T00:00:00Z", "0.010714285714"),
+            ("2028-02-10T00:00:00Z", "0.010344827586"),
+            ("2026-12-10T00:00:00Z", "0.009677419354"),
+        ] {
+            assert_eq!(
+                amounts(&estimate(
+                    &pricing,
+                    month_of(month),
+                    Some(0),
+                    Some(minute),
+                    true
+                ))[2],
+                Some(amount),
+                "the month holding {month} is rated over its own days"
+            );
+        }
     }
 
     /// Independent invoice examples cover included usage, unknown history and exact overages.

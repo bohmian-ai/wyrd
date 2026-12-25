@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use arrow::array::ArrayRef;
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
-use arrow::datatypes::{Decimal128Type, Int64Type};
+use arrow::datatypes::{ArrowPrimitiveType, Decimal128Type, Int64Type, TimestampMicrosecondType};
 use base64::Engine as _;
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
@@ -43,6 +43,7 @@ use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_storage::tenant_path::{self, ValidatedPath};
 
 use crate::state::RegistryState;
+use crate::storage::lifetimes::Effect;
 use std::sync::Arc;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND, sql_quote_text};
@@ -84,6 +85,20 @@ const STORAGE_TIME_SQL: &str = "WITH events AS ( \
      FROM intervals \
      WHERE state = 'completed' AND coalesce(next_at, arrow_cast($2, 'Timestamp(Microsecond, Some(\"UTC\"))')) > arrow_cast($1, 'Timestamp(Microsecond, Some(\"UTC\"))') \
      GROUP BY origin";
+
+/// Every distinct effect recorded in `[$1, $2)`, with its earliest arrival.
+const EFFECTS_SQL: &str = "SELECT storage_path, origin, state, size_bytes, recorded_at, \
+     min(wyrd_ingested_at) AS arrived_at \
+     FROM bifrost.storage.objects WHERE recorded_at >= $1 AND recorded_at < $2 \
+     GROUP BY storage_path, origin, state, size_bytes, recorded_at";
+
+/// The earliest effect recorded in `[$2, $3)` that arrived at or after `$1`.
+const LATE_EFFECT_SQL: &str = "SELECT min(recorded_at) AS recorded_at \
+     FROM bifrost.storage.objects \
+     WHERE wyrd_ingested_at >= $1 AND recorded_at >= $2 AND recorded_at < $3";
+
+/// Paths one [`ObjectInventory::latest_effects`] statement names.
+const PATH_CHUNK: usize = 500;
 
 /// One Card's recorded objects, as readers serve them.
 #[derive(Debug, Default)]
@@ -305,6 +320,88 @@ impl<'s> ObjectInventory<'s> {
         })
     }
 
+    /// Every effect recorded on `tenant`'s objects in `[from, to)`, replays
+    /// collapsed, in no particular order.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::query`], and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is malformed.
+    pub(super) async fn effects(
+        &self,
+        tenant: DataTenantId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<Effect>, WyrdError> {
+        let params = vec![instant(from), instant(to)];
+        effects(&self.query(tenant, EFFECTS_SQL.to_owned(), params).await?)
+    }
+
+    /// The latest effect recorded before `cutoff` on each of `paths`, or on
+    /// every object `tenant` ever recorded when `paths` is `None`. A
+    /// deletion wins a completion recorded at the same instant.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::effects`].
+    pub(super) async fn latest_effects(
+        &self,
+        tenant: DataTenantId,
+        cutoff: DateTime<Utc>,
+        paths: Option<&[String]>,
+    ) -> Result<Vec<Effect>, WyrdError> {
+        let named = |chunk: &[String]| {
+            let quoted: Vec<_> = chunk.iter().map(|path| sql_quote_text(path)).collect();
+            format!(" AND storage_path IN ({})", quoted.join(", "))
+        };
+        let filters = match paths {
+            Some(paths) => paths.chunks(PATH_CHUNK).map(named).collect(),
+            None => vec![String::new()],
+        };
+        let mut latest = Vec::new();
+        for filter in filters {
+            let sql = format!(
+                "SELECT storage_path, \
+                 last_value(origin ORDER BY recorded_at, state) AS origin, \
+                 last_value(state ORDER BY recorded_at, state) AS state, \
+                 last_value(size_bytes ORDER BY recorded_at, state) AS size_bytes, \
+                 max(recorded_at) AS recorded_at, max(wyrd_ingested_at) AS arrived_at \
+                 FROM {OBJECTS} WHERE recorded_at < $1{filter} GROUP BY storage_path"
+            );
+            let batches = self.query(tenant, sql, vec![instant(cutoff)]).await?;
+            latest.extend(effects(&batches)?);
+        }
+        Ok(latest)
+    }
+
+    /// The instant of the earliest effect in `[from, to)` that arrived at or
+    /// after `arrived_from`; `None` when nothing arrived.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::effects`].
+    pub(super) async fn earliest_late_effect(
+        &self,
+        tenant: DataTenantId,
+        arrived_from: DateTime<Utc>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, WyrdError> {
+        let params = vec![instant(arrived_from), instant(from), instant(to)];
+        let batches = self
+            .query(tenant, LATE_EFFECT_SQL.to_owned(), params)
+            .await?;
+        batches
+            .iter()
+            .filter(|batch| batch.num_rows() > 0)
+            .find(|batch| {
+                batch
+                    .column_by_name("recorded_at")
+                    .is_none_or(|column| !column.is_null(0))
+            })
+            .map(|batch| cell::<TimestampMicrosecondType>(batch, "recorded_at", 0))
+            .transpose()?
+            .map(at_micros)
+            .transpose()
+    }
+
     /// The plans Oracle selects for [`Self::stored_bytes`] and
     /// [`Self::storage_time`] over `tenant`'s inventory, explained through
     /// the same SYSTEM authority and query path as the aggregates: per
@@ -366,7 +463,7 @@ impl<'s> ObjectInventory<'s> {
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the SYSTEM
     /// principal or read authority is unavailable, and the query's own error
     /// when it fails.
-    async fn query(
+    pub(super) async fn query(
         &self,
         tenant: DataTenantId,
         sql: String,
@@ -554,8 +651,89 @@ impl<'s> ObjectInventory<'s> {
     }
 }
 
+/// The value of `column` in `row`, a non-null primitive of type `T`.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the column is
+/// missing, null, or of another type.
+pub(super) fn cell<T: ArrowPrimitiveType>(
+    batch: &RecordBatch,
+    column: &str,
+    row: usize,
+) -> Result<T::Native, WyrdError> {
+    batch
+        .column_by_name(column)
+        .and_then(|values| values.as_primitive_opt::<T>())
+        .filter(|values| !values.is_null(row))
+        .map(|values| values.value(row))
+        .ok_or_else(|| malformed(column))
+}
+
+/// The text of `column` in `row`.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the column is
+/// missing, null, or not text.
+pub(super) fn text<'b>(
+    batch: &'b RecordBatch,
+    column: &str,
+    row: usize,
+) -> Result<&'b str, WyrdError> {
+    batch
+        .column_by_name(column)
+        .and_then(|values| values.as_string_opt::<i32>())
+        .filter(|values| !values.is_null(row))
+        .map(|values| values.value(row))
+        .ok_or_else(|| malformed(column))
+}
+
+/// The instant `micros` after the epoch.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when it is out of
+/// range.
+pub(super) fn at_micros(micros: i64) -> Result<DateTime<Utc>, WyrdError> {
+    DateTime::from_timestamp_micros(micros).ok_or_else(|| malformed("timestamp"))
+}
+
+/// Reports a stored row this server cannot read, naming `what` in the log.
+pub(super) fn malformed(what: &str) -> WyrdError {
+    tracing::warn!(what, "a stored inventory row is malformed");
+    BifrostError::QueryVisibilityUnavailable.into()
+}
+
+/// Decodes effect rows, leaving out Bifrost files, whose lifetimes are not
+/// measured.
+///
+/// # Errors
+/// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is
+/// malformed.
+fn effects(batches: &[RecordBatch]) -> Result<Vec<Effect>, WyrdError> {
+    let mut effects = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let instant =
+                |column| cell::<TimestampMicrosecondType>(batch, column, row).and_then(at_micros);
+            let effect = Effect {
+                path: text(batch, "storage_path", row)?.to_owned(),
+                origin: ObjectOrigin::parse(text(batch, "origin", row)?)
+                    .ok_or_else(|| malformed("origin"))?,
+                state: ObjectState::parse(text(batch, "state", row)?)
+                    .ok_or_else(|| malformed("state"))?,
+                size_bytes: cell::<Int64Type>(batch, "size_bytes", row)?,
+                recorded_at: instant("recorded_at")?,
+                arrived_at: instant("arrived_at")?,
+            };
+            if !effect.origin.is_bifrost() {
+                effects.push(effect);
+            }
+        }
+    }
+    Ok(effects)
+}
+
 /// `at` bound as a microsecond UTC instant.
-fn instant(at: DateTime<Utc>) -> QueryParam {
+pub(super) fn instant(at: DateTime<Utc>) -> QueryParam {
     QueryParam::String(at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
 }
 
@@ -571,10 +749,6 @@ fn by_origin<T>(
     value: &str,
     read: impl Fn(&ArrayRef, usize) -> Option<T>,
 ) -> Result<BTreeMap<ObjectOrigin, T>, WyrdError> {
-    let malformed = |what: &str| {
-        tracing::warn!(what, "an object inventory aggregate is malformed");
-        WyrdError::from(BifrostError::QueryVisibilityUnavailable)
-    };
     let mut totals = BTreeMap::new();
     for batch in batches {
         let origins = batch

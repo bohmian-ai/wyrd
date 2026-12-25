@@ -148,7 +148,7 @@ use wyrd_spec::tenant_policy::{
     PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision, TenantResourcesRevision,
     UsagePricingDocument, UsagePricingRevision,
 };
-use wyrd_spec::usage::{UsageQuery, UsageReport};
+use wyrd_spec::usage::{UsageQuery, UsageReport, UsageSummary};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{
     AlterTableRequest, AuditEvent, AuditOutcome, AuthMethod, BifrostQueryRequest,
@@ -628,8 +628,9 @@ fn contracts() -> Value {
         (GithubPullRequestReviewRequest, Sdk, Output),
         (GithubPullRequestReviewResponse, Sdk, Output),
         // Usage and tenant policy.
-        (UsageQuery, Sdk, Input),
-        (UsageReport, Sdk, Output),
+        (UsageQuery, Both, Input),
+        (UsageReport, Both, Output),
+        (UsageSummary, Spa, Output),
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
         (PutTenantResourcesRequest, Sdk, SplitInput),

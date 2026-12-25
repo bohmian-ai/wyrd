@@ -79,6 +79,8 @@ import type {
   SignupProofResponse,
   TraceSpanDetailResponse,
   TraceSpansPageResponse,
+  UsageQuery,
+  UsageReport,
   VerificationDetails,
   VerificationExecutionState,
   VerifyFacetField,
@@ -113,6 +115,7 @@ import {
   getRumExplorer,
   getShortLink,
   getTraceSpanDetail,
+  getUsage,
   listAnalyticsAssets,
   listBifrostTables,
   listPrincipalCredentials,
@@ -309,6 +312,7 @@ export const queryKeys = {
   rumExplorer: (tenantKey: string, viewerId: string, query: RumExplorerQuery) =>
     ['tenant', tenantKey, viewerId, 'rum', 'explorer', query] as const,
   // Home, Analytics, Dashboards, Bifrost, Cards, Short Links
+  usage: (tenantKey: string, viewerId: string, query: UsageQuery) => ['tenant', tenantKey, viewerId, 'usage', query] as const,
   homeSelection: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'home', 'selection'] as const,
   homeServices: (tenantKey: string, viewerId: string, req: HomeServicesRequest) =>
@@ -1077,6 +1081,14 @@ export function homeSelectionQueryOptions(tenantKey: string, viewerId: string) {
     queryKey: queryKeys.homeSelection(tenantKey, viewerId),
     queryFn: ({ signal }): Promise<AnalyticsHome> => getAnalyticsHome(tenantKey, signal),
     ...CACHE_TIERS.settings,
+  });
+}
+
+export function usageQueryOptions(tenantKey: string, viewerId: string, query: UsageQuery) {
+  return queryOptions({
+    queryKey: queryKeys.usage(tenantKey, viewerId, query),
+    queryFn: ({ signal }): Promise<UsageReport> => getUsage(tenantKey, query, signal),
+    ...CACHE_TIERS.analytical,
   });
 }
 

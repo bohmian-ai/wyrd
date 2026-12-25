@@ -476,9 +476,9 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 
 | Original line and case | Server | First task | Required observations | Completed browser proof |
 | --- | --- | --- | --- | --- |
-| 75 · `available: a usage-only member reads, switches and exports exact usage for each month` | Usage | 009 | Usage-only viewer sees retained units and exact daily custom_data 6 CSV. Toggle legend without reads, switch two earlier months with one period read each, preserve selections and isolate other tenant. | Open |
-| 124 · `available: a viewer without usage:read sees a refusal, never zero` | Usage | 009 | Denied viewer sees permission problem without unavailable message, total or export. | Open |
-| 139 · `unavailable: unreadable accounting is a problem, never zero` | Usage | 009 | Unreadable accounting shows unavailable problem without denial, total or export. | Open |
+| 75 · `available: a usage-only member reads, switches and exports exact usage for each month` | Usage | 009 | Usage-only viewer sees retained units and exact daily custom_data 6 CSV. Toggle legend without reads, switch two earlier months with one period read each, preserve selections and isolate other tenant. | PASS (TASK-026) — `tests/usage.integration.test.ts` · `available: a usage-only member reads, switches and exports exact usage for each month` via `mise run test:identity:ui` |
+| 124 · `available: a viewer without usage:read sees a refusal, never zero` | Usage | 009 | Denied viewer sees permission problem without unavailable message, total or export. | PASS (TASK-026) — `tests/usage.integration.test.ts` · `available: a viewer without usage:read sees a refusal, never zero` via `mise run test:identity:ui` |
+| 139 · `unavailable: unreadable accounting is a problem, never zero` | Usage | 009 | Unreadable accounting shows unavailable problem without denial, total or export. | PASS (TASK-026) — `tests/usage.integration.test.ts` · `unavailable: unreadable accounting is a problem, never zero` via `mise run test:identity:ui` |
 
 ### `app/lib/platform-performance.integration.test.ts`
 

@@ -29,7 +29,7 @@ use wyrd_sql::{TenantConn, WyrdPostgres};
 use crate::StorageHandle;
 use crate::error::StorageError;
 use crate::plan::{MAX_OBJECT_SIZE_BYTES, PlannedUpload, plan_upload};
-use crate::recorded::ObjectAcks;
+use crate::recorded::{ObjectAcks, PendingObject};
 use crate::signer::{CompletePayload, HeadInfo, MultipartInit, UploadPlanReplayInput};
 use crate::tenant_path::{self, TenantPathError, ValidatedPath};
 
@@ -704,8 +704,9 @@ async fn finish_upload(
 ) -> Result<(UploadCompleteResponse, ObjectAcks), WyrdError> {
     let pending = state
         .storage
-        .reserve_fact(&validated)
-        .map_err(map_storage_error)?;
+        .reserve_fact(&validated, ObjectState::Completed)
+        .map_err(map_storage_error)?
+        .map(PendingObject::held);
     if !completion.replay {
         complete_backend_upload(
             state,
@@ -720,6 +721,8 @@ async fn finish_upload(
     let head = verified_object_head(state, caller, upload_uuid, &validated, &row).await?;
     verify_object_head(state, caller, upload_uuid, &validated, &row, &head).await?;
 
+    // An upload is no managed object until its completion commits.
+    let pending = pending.map(|pending| pending.begin(ObjectState::Completed));
     let mut conn = state.storage_tenant_conn(caller.data_tenant_id).await?;
     let completed_at = persist_completed_upload(&mut conn, upload_uuid, &row).await?;
     conn.commit().await.map_err(|error| map_sql_error(&error))?;

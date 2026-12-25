@@ -106,6 +106,7 @@ def test_both_audiences_and_sdk_export_parity() -> None:
         "DiscoveryPage",
         "PermissionCatalog",
         "CreateUserCredentialRequest",
+        "UsageSummary",
     ):
         assert spa_only in spa_nodes
         assert spa_only not in sdk_nodes
@@ -132,6 +133,7 @@ def test_both_audiences_and_sdk_export_parity() -> None:
         "RegisteredUntypedCard",
         "TypedCardKind",
         "BifrostTableDescription",
+        "UsageReport",
     ):
         assert shared in spa_nodes
         assert shared in sdk_nodes
@@ -140,7 +142,6 @@ def test_both_audiences_and_sdk_export_parity() -> None:
         "AlterTableRequest",
         "RunningQuerySummary",
         "GatewayOverviewView",
-        "UsageReport",
     ):
         assert sdk_only in sdk_nodes
         assert sdk_only not in spa_nodes

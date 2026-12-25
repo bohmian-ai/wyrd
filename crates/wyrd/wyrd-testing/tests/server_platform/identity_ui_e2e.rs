@@ -4,7 +4,7 @@
 //! shared across browser journey tests, together with real-server fixtures for
 //! Account (`board_ui_journey`), onboarding (`onboarding_ui_journey`),
 //! multi-replica SSO (`production_ui_journey`), direct container identity
-//! (`production_ui_container_journey`), and direct Rust usage verification
+//! (`production_ui_container_journey`), and the Settings usage report
 //! (`usage_ui_journey`). Zero Node BFF or bundled NGINX is started.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +52,8 @@ const SWITCH_SECOND_TENANT: &str = "ui-switch-second";
 const SWITCH_PEER_TENANT: &str = "ui-switch-peer";
 /// The password of each board/account tenant's local User, `<service>-human`.
 const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
+/// The password of the usage workspace's local Users.
+const USAGE_PASSWORD: &str = "usage journey human password 2026";
 /// The client-address header trusted ingress supplies.
 const CLIENT_ADDRESS_HEADER: &str = "x-real-ip";
 
@@ -124,6 +126,8 @@ pub(crate) enum ActiveUiSuite {
     Onboarding,
     /// Multi-replica Rust SSO and credential journeys (`tests/production-auth.integration.test.ts`).
     ProductionAuth,
+    /// Settings usage report journeys (`tests/usage.integration.test.ts`).
+    Usage,
 }
 
 impl ActiveUiSuite {
@@ -134,6 +138,7 @@ impl ActiveUiSuite {
             Self::Board => "tests/board.integration.test.ts",
             Self::Onboarding => "tests/onboarding.integration.test.ts",
             Self::ProductionAuth => "tests/production-auth.integration.test.ts",
+            Self::Usage => "tests/usage.integration.test.ts",
         }
     }
 
@@ -143,6 +148,7 @@ impl ActiveUiSuite {
             Self::Account | Self::Board => "WYRD_UI_BOARD",
             Self::Onboarding => "WYRD_UI_ONBOARDING",
             Self::ProductionAuth => "WYRD_UI_JOURNEY",
+            Self::Usage => "WYRD_UI_USAGE",
         }
     }
 }
@@ -271,6 +277,28 @@ const ONBOARDING_CASES: &[&str] = &[
     "a Google proof without a verified email confirms one by mail and creates the same attempt",
     "a configured challenge refuses a failed token, and the fresh token creates one workspace",
 ];
+
+/// Active usage Chromium cases that read a working deployment.
+const USAGE_AVAILABLE_CASES: &[&str] = &[
+    "available: a usage-only member reads, switches and exports exact usage for each month",
+    "available: a viewer without usage:read sees a refusal, never zero",
+];
+
+/// Active usage Chromium cases that read a deployment without accounting.
+const USAGE_UNAVAILABLE_CASES: &[&str] =
+    &["unavailable: unreadable accounting is a problem, never zero"];
+
+/// Every case of the Identity family, which one `WYRD_UI_FILTER` selects from.
+fn identity_family() -> Vec<&'static str> {
+    [
+        PRODUCTION_AUTH_CASES,
+        ONBOARDING_CASES,
+        ACCOUNT_PROVIDER_CASES,
+        USAGE_AVAILABLE_CASES,
+        USAGE_UNAVAILABLE_CASES,
+    ]
+    .concat()
+}
 
 /// Resolve a family-scoped regex `filter` against the full `family_cases`
 /// inventory and return the exact subset of `suite_cases` that must pass in
@@ -959,10 +987,7 @@ async fn production_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let mut identity_family = Vec::new();
-    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
-    identity_family.extend_from_slice(ONBOARDING_CASES);
-    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let identity_family = identity_family();
     let selected =
         resolve_family_selection(&identity_family, PRODUCTION_AUTH_CASES, filter.as_deref())
             .expect("production UI case selection is valid");
@@ -1023,11 +1048,49 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
         .to_owned()
 }
 
-/// Direct Rust Usage report journey preserving exact accounting, RBAC refusal,
-/// tenant isolation, and outage semantics until TASK-009 restores Chromium.
+/// Runs the `cases` of the usage suite that `WYRD_UI_FILTER` selects against
+/// `origin`, or none when it selects only another suite's.
+///
+/// # Errors
+/// Returns the launcher's diagnostic when a selected case does not pass.
 ///
 /// # Panics
-/// Panics when seeding, accounting projection, or usage read assertions fail.
+/// Panics when the filter is invalid or matches no Identity case.
+async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
+    let filter = std::env::var("WYRD_UI_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let selected = resolve_family_selection(&identity_family(), cases, filter.as_deref())
+        .expect("usage UI case selection is valid");
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let member = |username: &str| json!({ "username": username, "password": USAGE_PASSWORD });
+    let exact = exact_case_filter(&selected);
+    run_ui_vitest(UiVitestRequest {
+        suite: ActiveUiSuite::Usage,
+        verify_origins: &[origin],
+        fixture: json!({
+            "origin": origin,
+            "tenant": "ui-usage",
+            "otherTenant": "ui-usage-other",
+            "reader": member("ui-usage-reader-human"),
+            "viewer": member("ui-usage-viewer-human"),
+        }),
+        filter: Some(&exact),
+        required_cases: &selected,
+    })
+    .await
+    .map(|_| ())
+}
+
+/// The usage report over HTTP and in Chromium: exact accounting of rows the
+/// SDK wrote, refusal without `usage:read`, tenant isolation, and an outage
+/// that never reads as zero.
+///
+/// # Panics
+/// Panics when seeding, accounting projection, a usage read, or a browser case
+/// fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "exercises real Bifrost usage accounting against Postgres"]
 async fn usage_ui_journey() {
@@ -1069,7 +1132,6 @@ async fn usage_ui_journey() {
         json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
     )
     .await;
-    let usage_password = "usage journey human password 2026";
     for (username, role) in [
         ("ui-usage-viewer-human", "viewer"),
         ("ui-usage-reader-human", "usage_reader"),
@@ -1082,7 +1144,7 @@ async fn usage_ui_journey() {
             "/v1/tenants/ui-usage/principals/users",
             json!({
                 "username": username,
-                "password": usage_password,
+                "password": USAGE_PASSWORD,
                 "assignments": [{ "role": role, "scope": "all" }],
             }),
         )
@@ -1131,6 +1193,31 @@ async fn usage_ui_journey() {
             .expect("row inserts");
     }
     labels.shutdown().await.expect("writer drains");
+    let pricing = serde_json::from_value(json!({
+        "schema_version": "1",
+        "spec": {
+            "currency": "USD",
+            "base_fee": "12.5",
+            "bifrost_ingress": {
+                "included_bytes": 0,
+                "overage": { "amount": "0.25", "per_bytes": 1_073_741_824_u64 },
+            },
+            "object_storage": { "included_gib_month": "0", "overage_per_gib_month": "0.023" },
+        },
+    }))
+    .expect("the pricing decodes");
+    let operator = srv.operator_pool();
+    let mut conn = operator
+        .begin_platform_audited()
+        .await
+        .expect("an operator connection opens");
+    wyrd_sql::queries::tenant_policies::put_usage_pricing(&mut conn, tenant, &pricing)
+        .await
+        .expect("the operator schedules pricing");
+    conn.commit().await.expect("the pricing commits");
+    srv.backdate_usage_pricing_for_test(tenant, 1)
+        .await
+        .expect("the pricing takes effect");
     srv.project_usage().await.expect("usage is recorded");
 
     let http = reqwest::Client::new();
@@ -1140,7 +1227,7 @@ async fn usage_ui_journey() {
         &origin,
         "ui-usage",
         "ui-usage-reader-human",
-        usage_password,
+        USAGE_PASSWORD,
     )
     .await
     .expect("usage_reader signs in");
@@ -1153,7 +1240,7 @@ async fn usage_ui_journey() {
         &origin,
         "ui-usage",
         "ui-usage-viewer-human",
-        usage_password,
+        USAGE_PASSWORD,
     )
     .await
     .expect("viewer signs in");
@@ -1214,6 +1301,8 @@ async fn usage_ui_journey() {
         .expect("cross-tenant usage reads");
     assert_eq!(cross.status(), reqwest::StatusCode::UNAUTHORIZED);
 
+    let available = run_usage_cases(&origin, USAGE_AVAILABLE_CASES).await;
+
     // 4. Unreadable accounting surfaces unavailable problem (5xx), never zero.
     sqlx::query("DELETE FROM vala.usage_accounting")
         .execute(srv.operator_pool().pool())
@@ -1232,7 +1321,11 @@ async fn usage_ui_journey() {
         unavailable.status()
     );
 
+    let unavailable = run_usage_cases(&origin, USAGE_UNAVAILABLE_CASES).await;
+
     srv.shutdown().await.expect("server shuts down");
+    available.expect("usage UI journey passes");
+    unavailable.expect("unavailable usage UI journey passes");
 }
 
 /// Seed a lightweight workspace, human user, and known personal credentials
@@ -1910,8 +2003,7 @@ async fn board_ui_journey() {
     let mut family_cases = suite_cases.clone();
     family_cases.extend_from_slice(&board_cases);
     if matches!(selection, BoardSuiteSelection::Providers) {
-        family_cases.extend_from_slice(PRODUCTION_AUTH_CASES);
-        family_cases.extend_from_slice(ONBOARDING_CASES);
+        family_cases = identity_family();
     }
     let selected = resolve_family_selection(&family_cases, &suite_cases, user_filter.as_deref())
         .expect("Account UI case selection is valid");
@@ -2079,10 +2171,7 @@ async fn onboarding_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let mut identity_family = Vec::new();
-    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
-    identity_family.extend_from_slice(ONBOARDING_CASES);
-    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let identity_family = identity_family();
     let selected = resolve_family_selection(&identity_family, ONBOARDING_CASES, filter.as_deref())
         .expect("onboarding UI case selection is valid");
     let result = if selected.is_empty() {
@@ -2621,10 +2710,7 @@ mod launcher_tests {
 
     #[test]
     fn launcher_resolves_single_file_family_filters_and_rejects_unmatched_or_invalid() {
-        let mut family = Vec::new();
-        family.extend_from_slice(PRODUCTION_AUTH_CASES);
-        family.extend_from_slice(ONBOARDING_CASES);
-        family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+        let family = identity_family();
 
         // Unfiltered onboarding requires all 11 active cases.
         let all_onboarding =

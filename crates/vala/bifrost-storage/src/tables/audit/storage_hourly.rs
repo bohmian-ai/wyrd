@@ -16,23 +16,28 @@ const RETENTION: ExpirationHorizon = ExpirationHorizon::months(DEFAULT_USAGE_RET
 pub const HOUR_START: &str = "hour_start";
 /// Closed [`wyrd_spec::storage::ObjectOrigin`] spelling.
 pub const ORIGIN: &str = "origin";
-/// Reconciled physical bytes retained at the end of the hour.
+/// Physical bytes stored when the hour ended.
 pub const END_OF_HOUR_BYTES: &str = "end_of_hour_bytes";
-/// Accrued byte-microseconds for the hour (`end_of_hour_bytes * 3_600_000_000`).
+/// Byte-microseconds of confirmed object lifetimes that overlap the hour:
+/// each stored size times the part of the hour it was stored for. Zero for a
+/// Bifrost origin, whose lifetimes are not measured.
 pub const BYTE_MICROSECONDS: &str = "byte_microseconds";
-/// Physical object count retained at the end of the hour.
+/// Physical objects stored when the hour ended.
 pub const OBJECT_COUNT: &str = "object_count";
-/// Whether the hour's measurement completed physical reconciliation.
+/// Whether every effect of the hour is proven recorded and ordered.
 pub const RECONCILED: &str = "reconciled";
+/// The publication that wrote the row. Each publication replaces its hours
+/// whole, so only an hour's highest revision, with every origin, counts.
+pub const REVISION: &str = "revision";
 
-/// `bifrost.system.storage_hourly` — one reconciled row per tenant, UTC hour,
-/// and object origin.
+/// `bifrost.system.storage_hourly` — one row per tenant, UTC hour, object
+/// origin, and publication revision.
 ///
-/// Written by the server's hourly storage metering and reconciliation pass
-/// under a deterministic batch id per `(tenant, hour_start)`. Standalone
+/// Written by the server's hourly storage reducer, one batch per revision
+/// holding every origin of each of its hours, zeros included. Standalone
 /// origins feed monthly storage-time pricing (`storage_period`); Bifrost
-/// origins (`bifrost_data`, `bifrost_metadata`) are recorded for operational
-/// visibility only and excluded from standalone charges.
+/// origins (`bifrost_data`, `bifrost_metadata`) carry the size sampled when
+/// the hour was published and are excluded from standalone charges.
 pub struct StorageHourlyTable;
 
 impl DomainTable for StorageHourlyTable {
@@ -55,6 +60,7 @@ impl DomainTable for StorageHourlyTable {
             Field::new(BYTE_MICROSECONDS, DataType::Decimal128(38, 0), false),
             int64(OBJECT_COUNT, false),
             Field::new(RECONCILED, DataType::Boolean, false),
+            int64(REVISION, false),
         ]
     }
 

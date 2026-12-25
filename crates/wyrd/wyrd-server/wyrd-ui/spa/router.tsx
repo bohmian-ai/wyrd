@@ -32,10 +32,12 @@ import {
   parseSearchValue,
   parseShortLinkRoute,
   parseTraceSearch,
+  parseUsageSearch,
   parseVerifySearch,
   type ObserveSearch,
   type RawSearch,
   type SearchResult,
+  type UsageSearch,
   type VerifySearch,
 } from './lib/investigation';
 import { selectedSessionQueryOptions } from './lib/queries';
@@ -168,6 +170,7 @@ function ValidatedSearch<T>({
 const verifySearch: SearchParser<VerifySearch> = (_params, search) => parseVerifySearch(search);
 const observeSearch: SearchParser<ObserveSearch> = (_params, search) => parseObserveSearch(search);
 const homeSearch: SearchParser<RawSearch> = (_params, search) => parseHomeSearch(search);
+const usageSearch: SearchParser<UsageSearch> = (_params, search) => parseUsageSearch(search);
 const querySearch: SearchParser<RawSearch> = (_params, search) => parseQuerySearch(search);
 
 export type RouterContext = {
@@ -428,6 +431,19 @@ export function createSpaRouter(controller: SessionController) {
     component: () => accountEntry.render({ controller }),
   });
 
+  const usageEntry = createGuardedLoader(() => import('./routes/tenant/UsagePage'), getRouter);
+  const tenantUsageRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/usage',
+    validateSearch: suppliedSearch,
+    beforeLoad: usageEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Usage" parse={usageSearch}>
+        {(search) => usageEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
   // Honest destination routes for the remaining 6 rail links (no fabricated data).
   const placeholderEntry = createGuardedLoader(() => import('./routes/tenant/PlaceholderPage'), getRouter);
   const placeholder = (path: string, title: string) =>
@@ -453,6 +469,7 @@ export function createSpaRouter(controller: SessionController) {
       tenantHomeRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
+      tenantUsageRoute,
       tenantVerifyRoute,
       tenantExecutionRoute,
       tenantObserveRoute,

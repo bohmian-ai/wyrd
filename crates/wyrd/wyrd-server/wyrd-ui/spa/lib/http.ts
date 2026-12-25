@@ -121,6 +121,8 @@ import type {
   TraceSpansPageRequest,
   TraceSpansPageResponse,
   UpdateAnalyticsAssetRequest,
+  UsageQuery,
+  UsageReport,
   VerificationDetails,
   VerificationExecutionState,
   VerifierSpec,
@@ -1260,6 +1262,17 @@ export async function deleteAnalyticsHome(
   signal?: AbortSignal,
 ): Promise<void> {
   await sendSameOrigin('DELETE', tenantApi(tenantKey, '/analytics/home'), 204, { signal, expectEmpty: true });
+}
+
+/** `GET /v1/tenants/{tenantKey}/usage` (200). */
+export async function getUsage(tenantKey: string, query: UsageQuery, signal?: AbortSignal): Promise<UsageReport> {
+  const qs = encodeQuery([
+    ['from', query.from],
+    ['to', query.to],
+    ['granularity', query.granularity],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/usage${qs}`), 200, { signal }), 200);
+  return raw as unknown as UsageReport;
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */

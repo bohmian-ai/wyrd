@@ -2,7 +2,7 @@
  * Session-owned TanStack Query configuration owning freshness, inactive
  * retention, retry, and resource-refusal policy.
  */
-import { QueryCache, QueryClient, type Query } from '@tanstack/react-query';
+import { MutationCache, QueryCache, QueryClient, type Query } from '@tanstack/react-query';
 import { isAbortError, isWithdrawn, SpaHttpError } from './problems';
 
 /** Exact freshness (`staleTime`) and inactive retention (`gcTime`) tiers. */
@@ -34,6 +34,14 @@ export function shouldRetryRead(failureCount: number, error: unknown): boolean {
   return true;
 }
 
+/**
+ * A read's answer while it still stands. A failed reread keeps the earlier data
+ * in the cache, but what it says may no longer be true, so it counts as unknown.
+ */
+export function currentData<T>(read: { readonly data: T | undefined; readonly isError: boolean }): T | undefined {
+  return read.isError ? undefined : read.data;
+}
+
 /** Exponential backoff with cap for transient read retries. */
 export function retryDelay(attemptIndex: number): number {
   return Math.min(250 * 2 ** attemptIndex, 2_000);
@@ -55,7 +63,7 @@ function suppressRefusedResource(error: unknown, query: Query<unknown, unknown, 
 
 /** Options for [`createSessionQueryClient`]. */
 export interface SessionQueryClientOptions {
-  /** Invoked when a protected query fails with confirmed authentication expiry (`401`). */
+  /** Invoked when a protected query or mutation fails with confirmed authentication expiry (`401`). */
   readonly onUnauthenticated?: () => void;
 }
 
@@ -71,6 +79,11 @@ export function createSessionQueryClient(options: SessionQueryClientOptions = {}
         if (error instanceof SpaHttpError && error.kind === 'unauthenticated') {
           options.onUnauthenticated?.();
         }
+      },
+    }),
+    mutationCache: new MutationCache({
+      onError(error) {
+        if (error instanceof SpaHttpError && error.kind === 'unauthenticated') options.onUnauthenticated?.();
       },
     }),
     defaultOptions: {

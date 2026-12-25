@@ -311,20 +311,25 @@ test('pending provider login marker requires fixed return, clears on abandonment
   });
 
   // Non-fixed return (e.g. Account deep link) does not consume or broadcast.
-  markPendingProviderLogin('board-a', 1_000);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: false, now: 2_000 })).toBe(false);
-  expect(consumePendingProviderLogin('board-b', { isFixedReturn: true, now: 2_000 })).toBe(false);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(true);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(false);
+  markPendingProviderLogin('board-a', null, 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: false, now: 2_000 })).toBeNull();
+  expect(consumePendingProviderLogin('board-b', { isFixedReturn: true, now: 2_000 })).toBeNull();
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toEqual({ next: null });
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
 
   // Abandoned attempt cleared on login/invitation mount.
-  markPendingProviderLogin('board-a', 1_000);
+  markPendingProviderLogin('board-a', null, 1_000);
   clearPendingProviderLogin('board-a');
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(false);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
 
   // Stale marker (>10 min) never emits a false login notification.
-  markPendingProviderLogin('board-a', 1_000);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 1_000 + 11 * 60 * 1000 })).toBe(false);
+  markPendingProviderLogin('board-a', null, 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 1_000 + 11 * 60 * 1000 })).toBeNull();
+
+  // The login continues once to the page that asked for it.
+  markPendingProviderLogin('board-a', '/t/board-a/settings/sign-in', 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toEqual({ next: '/t/board-a/settings/sign-in' });
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
 });
 
 test('Browser RUM keeps the last answer up within one application, never across tenant, viewer or application', async () => {
@@ -858,6 +863,28 @@ test('protected analytical 401 notifies active SessionController while 403 refus
       retry: false,
     }),
   ).rejects.toThrow();
+  expect(expirySignals).toBe(1);
+
+  unsub();
+  controller.dispose();
+});
+
+test('a 401 on any change ends the session once, while a refused change does not', async () => {
+  const controller = new SessionController();
+  controller.bindIdentity('board-a', 'user-1');
+  let expirySignals = 0;
+  const unsub = controller.onUnauthenticated(() => {
+    expirySignals += 1;
+  });
+  const change = (status: number, code: string, kind: 'refused' | 'unauthenticated') =>
+    controller.queryClient
+      .getMutationCache()
+      .build(controller.queryClient, { mutationFn: () => Promise.reject(new SpaHttpError(status, { code, title: 'Refused' }, kind)) })
+      .execute(undefined);
+
+  await expect(change(403, 'WYRD_AUTH_403_RECENT_LOGIN_REQUIRED', 'refused')).rejects.toThrow();
+  expect(expirySignals).toBe(0);
+  await expect(change(401, 'WYRD_AUTH_401_UNAUTHENTICATED', 'unauthenticated')).rejects.toThrow();
   expect(expirySignals).toBe(1);
 
   unsub();

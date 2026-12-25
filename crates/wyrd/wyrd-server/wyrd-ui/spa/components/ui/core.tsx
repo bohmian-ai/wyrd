@@ -842,12 +842,21 @@ export type OverlayProps = {
 
 /** Shared Radix Dialog frame: backdrop, fixed header with close, scrolling body, optional footer. */
 function Overlay({ open, onOpenChange, title, subtitle, footer, className, children }: OverlayProps) {
+  // Radix returns focus only to a `Dialog.Trigger`; these overlays open from their caller's state.
+  const opener = useRef<Element | null>(null);
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-[var(--evidence-ink)]/30 transition-opacity duration-150 starting:opacity-0 motion-reduce:transition-none" />
         <Dialog.Content
           {...(subtitle ? {} : { 'aria-describedby': undefined })}
+          onOpenAutoFocus={() => {
+            opener.current = document.activeElement;
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (opener.current instanceof HTMLElement) opener.current.focus({ preventScroll: true });
+          }}
           className={cn(
             'fixed z-50 flex flex-col bg-[var(--bg)] text-[var(--text)] shadow-[var(--overlay-shadow)] duration-200 focus:outline-none motion-reduce:transition-none',
             className,

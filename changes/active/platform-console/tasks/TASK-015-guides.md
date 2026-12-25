@@ -42,8 +42,25 @@ No migration, new dependency or Cargo feature.
 | `/t/{tenant}/getting-started` returned 404 from the Rust host on direct load. | Route added in `http/spa.rs`, with its unit case. |
 | Starter files extracted over edited ones kept the old Rust result: the ZIP dated every file 1980, so Cargo saw no change and reran the stale binary. | The ZIP carries the download time, asserted in `starter.test.ts`; the clean-run copy gets fresh times too. |
 
-**Differs from the mock** — setup exports `WYRD_SERVER_URL` and `WYRD_TENANT` before login, because a saved login supplies credentials but not the server the SDKs call. Programs also print the execution ID, and ticket IDs are new on every run.
+**Review round 1**
 
-**Open for release** — `wyrd-ai` 0.4.2 on crates.io needs `bohmian-parquet-variant` 60.2.0; the registry holds 60.0.0. The Rust run applies the workspace's `[patch.crates-io]`. Until that crate is published, the Rust starter cannot build from crates.io.
+| Finding | Correction and proof |
+|---|---|
+| 1 · A console origin containing `northstar` was rewritten to the workspace name | One substitution pass. `starter.test.ts` checks `https://northstar.example.org` for workspace `acme` in the commands and in the ZIP bytes, for every language. |
+| 2 · Rust starter not proven from crates.io | Boundary confirmed below and left to the maintainer. |
+| 3 · Saved settings outrank the guide's exports | The published setup exports `WYRD_CONFIG_HOME="$HOME/.wyrd-starter"` first. Every `test_starter` home now holds saved settings for another server, gRPC endpoint and workspace. Without that export, login succeeds and the next program looks for credentials for the other server and fails. |
+| 4 · VIS-1 evidence | Board `Getting started holds the approved study and works by keyboard`, on the embedded server: four studied states in both themes at 1440, 1280 and 390 px with nothing clipped, then one keyboard pass over the language menu, guide tabs, setup, copy, YAML switch and full file, checking the order and focus rings. The 24 captures (`WYRD_UI_VISUAL_OUT_DIR`) were compared by eye with `design/new_style/quickstarts` at the same sizes. |
 
-**Checks** — `mise run test:quickstarts`; `test:board:ui` filtered to the case above, `Home independent sections and selection recovery`, `Workspace shell keeps navigation` and `Rust deep link, ambiguous cookies`; `ui:check`; `fmt:check`; `py:lints`; `ty check`; `test_observe_surface.py`; `test-detect-changes.sh`; the `http::spa` route test; Clippy with `-D warnings` on `wyrd-rust-examples`, `wyrd-server` and `wyrd-testing --test server_platform`. Clippy on every `wyrd-testing` target reports two `needless_borrow` errors in `tests/server_registry/pg_card_declaration_route.rs`, inherited from the base and unchanged here.
+The keyboard pass found that closing any `Modal` or `Drawer` dropped focus, because Radix returns it only to a `Dialog.Trigger`. The shared `Overlay` now returns it to the control that opened it. Switching to YAML also dropped focus, because the step was replaced; both forms now share it. The case reaches every control with Tab alone.
+
+**Differs from the mock** — setup exports `WYRD_CONFIG_HOME`, `WYRD_SERVER_URL` and `WYRD_TENANT` before login, because a saved login supplies credentials but not the server the SDKs call. Programs also print the execution ID, and ticket IDs are new on every run. On a phone, code scrolls sideways where the mock wraps it, as in every console code block.
+
+**Open for release** — the maintainer owns this boundary; nothing was published.
+
+- The starters pin 0.4.2, this workspace's version. crates.io, PyPI and npm all stop at 0.4.1, the last tag, so no language's downloaded starter installs from a registry until 0.4.2 is released. `starter.test.ts` keeps the pins equal to the workspace version.
+- Python and TypeScript need only that release. Rust also needs `bohmian-parquet-variant`, `-compute` and `-json` 60.2.0, which `wyrd-ai` reaches through `wyrd-queue` and `wyrd-types`. crates.io holds 60.0.0. The workspace resolves them from its `[patch.crates-io]` fork, and patches do not travel with a published crate. `cargo install wyrd-cli --locked` waits on the same release.
+- The release job would not catch this: it packages with `--no-verify`, and `release-plz.toml` sets `publish_no_verify`.
+- `examples/quickstarts/rust` matches the existing examples: `examples/Cargo.toml` compiles the same four programs against the SDK by path, as it does every other Rust example. Its own manifest is the one place that names a registry version, because a reader's project has no workspace. `get-started/setup` in the docs publishes the same unproven registry installs (`cargo add wyrd-ai`, `cargo install wyrd-cli --locked`).
+- `test_starter[rust]` therefore proves the programs, commands and results against this commit's crate, not a registry install.
+
+**Checks** — `mise run test:quickstarts`; `test:board:ui` filtered to the case above, `Home independent sections and selection recovery`, `Workspace shell keeps navigation` and `Rust deep link, ambiguous cookies`; after round 1, both `Getting started` cases, `Workbench definition and chart round trip` and `Workbench obsolete completion and conflict` (the shared dialogs); `ui:check`; `fmt:check`; `py:lints`; `ty check`; `test_observe_surface.py`; `test-detect-changes.sh`; the `http::spa` route test; Clippy with `-D warnings` on `wyrd-rust-examples`, `wyrd-server` and `wyrd-testing --test server_platform`. Clippy on every `wyrd-testing` target reports two `needless_borrow` errors in `tests/server_registry/pg_card_declaration_route.rs`, inherited from the base and unchanged here.

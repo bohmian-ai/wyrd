@@ -130,6 +130,7 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Investigation transport retries and cancellation",
     "Verify budgets independent support and probe sensitivity",
     "Getting started published files and return",
+    "Getting started holds the approved study and works by keyboard",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.

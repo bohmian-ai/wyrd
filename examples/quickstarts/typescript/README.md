@@ -8,18 +8,18 @@ You need Node 22.18 or later and pnpm.
 ## Install and sign in
 
 Run every command from this directory, in the same terminal. `wyrd auth login`
-opens your browser and saves the login; the programs read that login and the
-server from `WYRD_SERVER_URL`.
+opens your browser and saves the login for the programs to use.
+
+`WYRD_CONFIG_HOME` gives these guides their own settings directory. A server or
+workspace saved in your usual Wyrd settings would override the two below it.
 
 ```sh
+export WYRD_CONFIG_HOME="$HOME/.wyrd-starter"
 export WYRD_SERVER_URL=https://wyrd.example.com
 export WYRD_TENANT=northstar
 pnpm install
 pnpm wyrd auth login
 ```
-
-If you have run `wyrd init`, the server saved in its `config.toml` takes
-precedence over `WYRD_SERVER_URL`.
 
 ## YAML verification
 

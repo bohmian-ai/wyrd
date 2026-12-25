@@ -1,8 +1,8 @@
 """A new developer runs the downloaded starter in a clean directory, as its README says.
 
 Each language gets the files the console's Getting started page downloads, a
-fresh Wyrd configuration, and a person who signs in through ``wyrd auth
-login``. Every command comes from the README. Nothing is imported from this
+home directory whose saved Wyrd settings name another server, and a person who
+signs in through ``wyrd auth login``. Every command comes from the README. Nothing is imported from this
 checkout: ``test:quickstarts`` builds this commit's release artifacts, and each
 language's own package manager resolves them where a published release would be.
 """
@@ -36,8 +36,15 @@ ROOT = Path(__file__).resolve().parents[4]
 WHEELS = ROOT / "target/quickstarts/wheels"
 """Where ``test:quickstarts`` leaves the production wheel."""
 
-TOOLCHAIN = ("PATH", "HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN")
-"""All a reader's terminal inherits: where the language tools live."""
+TOOLCHAIN = ("PATH", "TMPDIR", "RUSTUP_TOOLCHAIN")
+"""All a reader's terminal inherits, beside where the Rust tools live."""
+
+SAVED_ELSEWHERE = """[client]
+http_url = "http://127.0.0.1:1"
+grpc_url = "http://127.0.0.1:1"
+tenant = "elsewhere"
+"""
+"""Settings an earlier ``wyrd init`` saved. They outrank the guide's exports wherever they are read."""
 
 FAILING = "You have a guaranteed refund."
 PASSING = "I'll check your request."
@@ -160,7 +167,7 @@ def server() -> Iterator[WyrdTestServer]:
 
 
 def extracted(language: str, work: Path, server: WyrdTestServer) -> Starter:
-    """The starter as the console downloads it, in a terminal with no Wyrd settings."""
+    """The starter as the console downloads it, for a reader already set up for another server."""
     directory = work / language
     ignored = shutil.ignore_patterns(".venv", "node_modules", "target", "*.lock", "__pycache__")
     # Extracted files are new, so Cargo's shared target directory never reuses an edited build.
@@ -177,8 +184,14 @@ def extracted(language: str, work: Path, server: WyrdTestServer) -> Starter:
     readme.write_text(text.replace("northstar", server.tenant_slug))
     settings = {name: os.environ[name] for name in TOOLCHAIN if name in os.environ}
     settings |= ARTIFACTS[language](work)
+    saved = work / "home/.config/wyrd/config.toml"
+    saved.parent.mkdir(parents=True, mode=0o700)
+    saved.write_text(SAVED_ELSEWHERE)
     settings |= {
-        "WYRD_CONFIG_HOME": str(work / "config"),
+        "HOME": str(work / "home"),
+        # Rust's tools default to the real home directory.
+        "CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
+        "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
         # A cleartext test server answers gRPC on its own port.
         "WYRD_GRPC_URL": server.grpc_url,
         # The login still prints its page; this opens nothing.

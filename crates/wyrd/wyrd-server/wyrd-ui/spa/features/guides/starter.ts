@@ -7,7 +7,7 @@ import type { GuideLanguage } from './guide-search';
 
 /** The server and workspace the READMEs name until this console fills in its own. */
 const EXAMPLE_SERVER = 'https://wyrd.example.com';
-const EXAMPLE_WORKSPACE = 'northstar';
+const EXAMPLE = /https:\/\/wyrd\.example\.com|northstar/g;
 
 const QUICKSTARTS = import.meta.glob<string>(
   [
@@ -36,7 +36,8 @@ export function starterFiles({ origin, tenant }: Target): Record<string, string>
   for (const [source, text] of Object.entries(QUICKSTARTS)) {
     const path = source.split('/quickstarts/')[1]!;
     files[path] = path.endsWith('README.md')
-      ? text.replaceAll(EXAMPLE_SERVER, () => origin).replaceAll(EXAMPLE_WORKSPACE, () => tenant)
+      ? // One pass, so an origin that contains the example workspace's name stays intact.
+        text.replace(EXAMPLE, (example) => (example === EXAMPLE_SERVER ? origin : tenant))
       : text;
   }
   for (const [source, text] of Object.entries(CARDS)) {

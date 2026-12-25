@@ -139,33 +139,36 @@ export default function GuidesPage() {
               <Code shell code={settings} />
             </StepSection>
           )}
-          {yaml && (
-            <StepSection number={1} title="Create a Verifier" aside={<Authoring lang={lang} yaml onChange={show} />}>
-              <VerifierIntro />
-              <Code language="yaml" code={files[`${lang}/no-refund-promise.yaml`]!.trimEnd()} />
-              <details>
-                <summary className={SUMMARY}>See how support-reply.yaml attaches this Verifier</summary>
-                <div className="mt-2.5">
-                  <Code language="yaml" code={files[`${lang}/support-reply.yaml`]!.trimEnd()} />
-                </div>
-              </details>
-            </StepSection>
-          )}
-          {parts.map((step, index) => {
-            const number = index + (yaml || settings ? 2 : 1);
-            return (
-              <StepSection
-                key={step.title}
-                number={number}
-                title={step.title}
-                aside={program === 'native' && index === 0 && <Authoring lang={lang} yaml={false} onChange={show} />}
-              >
-                {program === 'native' && index === 0 && <VerifierIntro />}
-                <Code language={lang} code={step.code} />
-                {index === parts.length - 1 && <Code shell code={run} />}
+          {/* One keyed list: both authoring forms share the `Create a Verifier` step, so its switch keeps focus. */}
+          {[
+            yaml && (
+              <StepSection key="Create a Verifier" number={1} title="Create a Verifier" aside={<Authoring lang={lang} yaml onChange={show} />}>
+                <VerifierIntro />
+                <Code language="yaml" code={files[`${lang}/no-refund-promise.yaml`]!.trimEnd()} />
+                <details>
+                  <summary className={SUMMARY}>See how support-reply.yaml attaches this Verifier</summary>
+                  <div className="mt-2.5">
+                    <Code language="yaml" code={files[`${lang}/support-reply.yaml`]!.trimEnd()} />
+                  </div>
+                </details>
               </StepSection>
-            );
-          })}
+            ),
+            ...parts.map((step, index) => {
+              const number = index + (yaml || settings ? 2 : 1);
+              return (
+                <StepSection
+                  key={step.title}
+                  number={number}
+                  title={step.title}
+                  aside={program === 'native' && index === 0 && <Authoring lang={lang} yaml={false} onChange={show} />}
+                >
+                  {program === 'native' && index === 0 && <VerifierIntro />}
+                  <Code language={lang} code={step.code} />
+                  {index === parts.length - 1 && <Code shell code={run} />}
+                </StepSection>
+              );
+            }),
+          ]}
 
           <div className="grid gap-1.5 text-[13.5px]">
             {guide === 'verification' && (

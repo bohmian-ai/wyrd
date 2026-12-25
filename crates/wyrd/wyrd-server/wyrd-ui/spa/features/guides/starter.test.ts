@@ -36,12 +36,26 @@ test('every guide has its steps and commands in every language', () => {
 
 test('setup names this server and workspace and carries no credential', () => {
   for (const lang of languages) {
-    expect(commands(files[`${lang}/README.md`]!, 'Install and sign in').slice(0, 2)).toEqual([
+    expect(commands(files[`${lang}/README.md`]!, 'Install and sign in').slice(0, 3)).toEqual([
+      'export WYRD_CONFIG_HOME="$HOME/.wyrd-starter"',
       'export WYRD_SERVER_URL=https://wyrd.acme.test',
       'export WYRD_TENANT=acme',
     ]);
   }
   expect(Object.values(files).join('\n')).not.toMatch(/wyrd\.example\.com|northstar|API_KEY|password|Bearer/i);
+});
+
+test('an origin that contains an example name reaches the commands and the ZIP unchanged', () => {
+  const origin = 'https://northstar.example.org';
+  const named = starterFiles({ origin, tenant: 'acme' });
+  const archive = new TextDecoder().decode(zip(named));
+  for (const lang of languages) {
+    const readme = named[`${lang}/README.md`]!;
+    expect(commands(readme, 'Install and sign in')).toEqual(
+      expect.arrayContaining([`export WYRD_SERVER_URL=${origin}`, 'export WYRD_TENANT=acme']),
+    );
+    expect(archive).toContain(readme);
+  }
 });
 
 test('the starter pins the SDK version this server ships with', () => {

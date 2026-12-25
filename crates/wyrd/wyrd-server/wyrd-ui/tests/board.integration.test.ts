@@ -5,7 +5,7 @@
  * wire; every successful answer comes from the server.
  */
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Locator } from 'playwright';
 import { expect, test } from 'vitest';
@@ -3105,7 +3105,7 @@ test(
         await j.page.getByText('Install and sign in', { exact: true }).click();
         const setup = await copied(j.page.locator('details').getByRole('button', { name: 'Copy code' }).first());
         expect(setup).toBe(
-          `export WYRD_SERVER_URL=${new URL(fixture.server).origin}\nexport WYRD_TENANT=${tenant}\ncargo install wyrd-cli --locked\nwyrd auth login`,
+          `export WYRD_CONFIG_HOME="$HOME/.wyrd-starter"\nexport WYRD_SERVER_URL=${new URL(fixture.server).origin}\nexport WYRD_TENANT=${tenant}\ncargo install wyrd-cli --locked\nwyrd auth login`,
         );
 
         // The download holds exactly those files and nothing of this session.
@@ -3155,6 +3155,119 @@ test(
         await waitVisible(j.page.getByText(`execution · ${executed[0]}`));
       },
       { permissions: ['clipboard-read', 'clipboard-write'], acceptDownloads: true },
+    );
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Getting started holds the approved study and works by keyboard',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const user = await api.user('guides-study');
+    const out = process.env.WYRD_UI_VISUAL_OUT_DIR;
+    if (out) mkdirSync(out, { recursive: true });
+    const at = (query: string) => consolePath(tenant, `/getting-started?${query}`);
+
+    await journey(
+      fixture,
+      async (j) => {
+        const main = j.page.locator('main');
+        const heading = j.page.getByRole('heading', { name: 'Get started with Wyrd' });
+        await j.signIn(user.username, at('guide=verification&lang=python'));
+
+        // Every studied state fits both desktop widths and a phone, in both themes.
+        for (const [study, query, title] of [
+          ['verify', 'guide=verification&lang=python', 'Create a Verifier'],
+          ['yaml', 'guide=verification&lang=python&authoring=yaml', 'Create a Verifier'],
+          ['table', 'guide=bifrost&lang=typescript', 'Create a table'],
+          ['telemetry', 'guide=opentelemetry&lang=rust', 'Set the environment'],
+        ] as const) {
+          await j.open(at(query));
+          await waitVisible(j.page.getByRole('heading', { name: title }));
+          for (const theme of ['light', 'dark'] as const) {
+            await j.page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+            for (const [width, height] of [
+              [1440, 900],
+              [1280, 800],
+              [390, 844],
+            ] as const) {
+              await j.page.setViewportSize({ width, height });
+              // The phone layout replaces the sidebar with a drawer button once it has rendered.
+              await waitVisible(width < 1280 ? button(j, 'Navigation') : j.page.locator('aside[aria-label="Workspace sidebar"]'));
+              const fit = await main.evaluate((each) => each.scrollWidth - each.clientWidth);
+              expect(fit, `${study} ${theme} ${width}`).toBe(0);
+              for (const control of [heading, button(j, 'Download starter'), j.page.getByRole('button', { name: /^Language / })]) {
+                const box = (await control.boundingBox())!;
+                expect(box.x >= 0 && box.x + box.width <= width, `${study} ${theme} ${width} header`).toBe(true);
+              }
+              if (out) await j.page.screenshot({ path: join(out, `guides-${study}-${theme}-${width}.png`), animations: 'disabled' });
+            }
+          }
+        }
+
+        // One pass with the keyboard alone: pick a language, switch guide, copy setup, author in YAML, read the file.
+        await j.page.setViewportSize({ width: 1280, height: 800 });
+        await j.open(at('guide=verification&lang=python'));
+        await waitVisible(heading);
+        const press = (key: string) => j.page.keyboard.press(key);
+        /** Tab to the control named `name`, which must be next and show its focus ring. */
+        const tabTo = async (name: RegExp) => {
+          await press('Tab');
+          const focused = main.locator(':focus-visible');
+          await expect.poll(async () => (await focused.count()) && (await focused.evaluate((each) => each.getAttribute('aria-label') ?? each.textContent))).toMatch(name);
+          expect(await focused.evaluate((each) => getComputedStyle(each).outlineStyle), `${name} ring`).not.toBe('none');
+        };
+        /** Tab past other controls until `control` has focus, as a reader without a pointer reaches it. */
+        const tabUntil = async (control: Locator) => {
+          for (let presses = 0; presses < 40; presses++) {
+            await press('Tab');
+            if (await control.evaluate((each) => each === document.activeElement)) return;
+          }
+          throw new Error('40 presses of Tab never reached the control');
+        };
+        const language = j.page.getByRole('button', { name: /^Language / });
+        await tabUntil(language);
+        await press('Enter');
+        await waitVisible(j.page.getByRole('option', { name: 'TypeScript', exact: true }));
+        await press('ArrowDown');
+        await press('Enter');
+        await expect.poll(() => j.param('lang')).toBe('typescript');
+        await expect.poll(() => language.evaluate((each) => each === document.activeElement)).toBe(true);
+        await tabTo(/^Download starter$/);
+        await tabTo(/^Verification$/);
+        await tabTo(/^Bifrost$/);
+        await press('Enter');
+        await expect.poll(() => j.param('guide')).toBe('bifrost');
+        await press('Shift+Tab');
+        await press('Enter');
+        await expect.poll(() => j.param('guide')).toBe('verification');
+        await tabTo(/^Bifrost$/);
+        await tabTo(/^OpenTelemetry$/);
+        await tabTo(/^Install and sign in$/);
+        await press('Enter');
+        await tabTo(/^Copy code$/);
+        await press('Enter');
+        await expect.poll(() => j.page.evaluate(() => navigator.clipboard.readText())).toContain('pnpm wyrd auth login');
+        await tabTo(/^TypeScript$/);
+        await tabTo(/^YAML$/);
+        await press('Space');
+        await expect.poll(() => j.param('authoring')).toBe('yaml');
+        await waitVisible(j.page.getByText('kind: Verifier').first());
+        expect(await button(j, 'YAML').evaluate((each) => each === document.activeElement), 'the switch keeps focus').toBe(true);
+        const view = button(j, 'View full file');
+        await tabUntil(view);
+        await press('Enter');
+        const dialog = j.page.getByRole('dialog', { name: 'verify.ts' });
+        await waitVisible(dialog);
+        expect(await dialog.evaluate((each) => each.contains(document.activeElement))).toBe(true);
+        await press('Escape');
+        await expect.poll(() => dialog.count()).toBe(0);
+        await expect.poll(() => view.evaluate((each) => each === document.activeElement)).toBe(true);
+      },
+      { permissions: ['clipboard-read', 'clipboard-write'] },
     );
   },
   CASE_TIMEOUT,

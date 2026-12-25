@@ -17,7 +17,7 @@ use wyrd_spec::operator_connection::{
 };
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::destinations::{
-    find_destination, get_destination, insert_destination, update_destination,
+    find_destinations, get_destination, insert_destination, update_destination,
 };
 use wyrd_sql::queries::operator_connections::{
     ConnectionChange, NewConnection, SealedSecret, StoredConnection, find_connection,
@@ -309,8 +309,10 @@ async fn destinations_fence_edits_and_isolate_tenants() {
     .expect("stale edit answers");
     assert_eq!(stale, None, "a stale edit changes nothing");
     assert_eq!(
-        find_destination(&mut conn, &alerts).await.expect("reads"),
-        Some(edited.clone())
+        find_destinations(&mut conn, &[alerts.as_str(), "absent"])
+            .await
+            .expect("reads"),
+        std::slice::from_ref(&edited)
     );
     conn.commit().await.expect("destination commits");
 
@@ -319,10 +321,10 @@ async fn destinations_fence_edits_and_isolate_tenants() {
         .await
         .expect("other tenant connection");
     assert_eq!(
-        find_destination(&mut foreign, &alerts)
+        find_destinations(&mut foreign, &[alerts.as_str()])
             .await
             .expect("reads"),
-        None
+        []
     );
     assert_eq!(
         get_destination(&mut foreign, edited.destination_id)

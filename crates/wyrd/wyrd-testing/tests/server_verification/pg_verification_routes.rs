@@ -14,26 +14,37 @@
 //! local publication download plan is redeemed under `verifier:read` alone.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
 use serde_json::{Value, json};
 use sha2::Digest as _;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_runtime::Permission;
 use wyrd_server_bifrost::config::ScribeRuntimeConfig;
-use wyrd_spec::auth::{Attribution, PermissionScope, PrincipalId, Sha256Hex, TokenAudience};
-use wyrd_spec::ids::{BindingId, CardUid, DataTenantId, ExecutionId};
+use wyrd_server_verification::authority::BackgroundAuthority;
+use wyrd_server_verification::drift::DriftEngine;
+use wyrd_server_verification::scheduler::VerificationScheduler;
+use wyrd_spec::auth::{
+    Attribution, CardPermissionScope, PermissionScope, PrincipalId, Sha256Hex, TokenAudience,
+};
+use wyrd_spec::envelope::CardKind;
+use wyrd_spec::ids::{BindingId, CardName, CardUid, DataTenantId, ExecutionId};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::storage::{ObjectDetail, ObjectState};
 use wyrd_sql::queries::cards::card_scopes;
+use wyrd_sql::queries::verifier_executions::{
+    ScheduleOutcome, ScheduleTick, VerifierExecutionQueue,
+};
 use wyrd_storage::tenant_path;
 use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
-use wrong_target::{assert_wrong_target_http, assert_wrong_target_mcp, mcp_call};
+use wrong_target::{assert_wrong_target_http, assert_wrong_target_mcp, mcp_call, mcp_tool};
 
 mod wrong_target;
 
@@ -1825,13 +1836,215 @@ async fn status_reads_audit_their_decisions() {
     server.shutdown().await.expect("test server shuts down");
 }
 
+/// A binding's definition is readable through `cards:read` on its owner Card
+/// alone, at family or exact-version scope, and the execution it last created
+/// is named only with `executions:read` on the Card that execution judged.
+/// HTTP and MCP answer every caller alike; a caller whose Card scope misses
+/// the owner cannot tell the binding from an absent one.
+///
+/// # Panics
+/// Panics when the server or fixture fails, no execution is scheduled, or a
+/// caller's answer differs on either surface.
+#[tokio::test(flavor = "current_thread")]
+async fn binding_status_follows_owner_and_execution_scopes() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let fixture = Fixture::seed(&server).await;
+    let seed = &fixture.seed;
+    let (owner, account) = seed.service("vr-owner").await.expect("owner registers");
+    let (sibling, _) = seed
+        .release("vr-owner", "2.0.0")
+        .await
+        .expect("sibling version registers");
+    let (judged, _) = seed.service("vr-judged").await.expect("subject registers");
+    let binding = seed
+        .bind_schedule(&owner, &judged, &fixture.drift, "0 2 * * *", Vec::new())
+        .await
+        .expect("binding projects");
+    seed.activate(account, &owner)
+        .await
+        .expect("owner activates");
+    let execution = scheduled_run(&server, binding).await;
+
+    for (role, resource) in [("vr_defs", "cards"), ("vr_runs", "executions")] {
+        server
+            .seed_role(role, &[json!({ "resource": resource, "action": "read" })])
+            .await
+            .expect("role seeds");
+    }
+    let family = |name: &str| {
+        PermissionScope::Card(CardPermissionScope::family(
+            CardKind::Service,
+            CardName::new(name).expect("a Card name"),
+        ))
+    };
+    let exact = async |card: &CardUid| {
+        let mut conn = server
+            .tenant_conn_for(server.data_tenant_id())
+            .await
+            .expect("tenant connection opens");
+        PermissionScope::Card(
+            card_scopes(&mut conn, std::slice::from_ref(card))
+                .await
+                .expect("the Card scope reads")
+                .remove(card)
+                .expect("the Card is registered"),
+        )
+    };
+    let named = Ok(json!(execution));
+    let unnamed = Ok(Value::Null);
+    let hidden = Err((
+        StatusCode::NOT_FOUND,
+        "WYRD_VERIFICATION_404_BINDING_NOT_FOUND",
+    ));
+    let refused = Err((StatusCode::FORBIDDEN, "WYRD_PERMISSION_403_DENIED_RBAC"));
+    let cases = [
+        (
+            "family",
+            vec![
+                ("vr_defs", family("vr-owner")),
+                ("vr_runs", family("vr-judged")),
+            ],
+            named.clone(),
+        ),
+        (
+            "exact",
+            vec![
+                ("vr_defs", exact(&owner).await),
+                ("vr_runs", exact(&judged).await),
+            ],
+            named,
+        ),
+        (
+            "definition",
+            vec![("vr_defs", exact(&owner).await)],
+            unnamed.clone(),
+        ),
+        (
+            "owner-runs",
+            vec![
+                ("vr_defs", exact(&owner).await),
+                ("vr_runs", exact(&owner).await),
+            ],
+            unnamed,
+        ),
+        (
+            "sibling",
+            vec![
+                ("vr_defs", exact(&sibling).await),
+                ("vr_runs", exact(&judged).await),
+            ],
+            hidden.clone(),
+        ),
+        (
+            "unrelated",
+            vec![
+                ("vr_defs", family("vr-judged")),
+                ("vr_runs", family("vr-judged")),
+            ],
+            hidden,
+        ),
+        ("runs", vec![("vr_runs", exact(&judged).await)], refused),
+    ];
+    let uri = format!("/v1/tenants/test-tenant-1/verification/bindings/{binding}");
+    for (name, grants, expected) in cases {
+        let (id, jwt) = user(&server, &format!("vr-scope-{name}"), &[]).await;
+        for (role, scope) in &grants {
+            server
+                .grant_role_at(&as_user(id, &jwt), role, scope)
+                .await
+                .expect("the role binds");
+        }
+        let (status, body) = get(&server, &jwt, &uri).await;
+        let answer = mcp_tool(
+            &server,
+            &jwt,
+            "wyrd.read",
+            "verification.get_binding",
+            &json!({ "binding_id": binding }),
+        )
+        .await;
+        match expected {
+            Ok(last) => {
+                assert_eq!(status, StatusCode::OK, "{name}: {body}");
+                assert_eq!(body["owner_card_uid"], json!(owner), "{name}: {body}");
+                assert_eq!(body["last_execution_id"], last, "{name}: {body}");
+                assert_eq!(
+                    answer["result"]["structuredContent"], body,
+                    "{name}: {answer}"
+                );
+            }
+            Err((refusal, code)) => {
+                assert_eq!(
+                    (status, &body["code"]),
+                    (refusal, &json!(code)),
+                    "{name}: {body}"
+                );
+                assert_eq!(answer["error"]["data"]["code"], code, "{name}: {answer}");
+            }
+        }
+    }
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// Bring the active `binding` due and run one real scheduler pass; returns
+/// the execution it created once the queue accepted it.
+///
+/// # Panics
+/// Panics when the pass fails, creates anything but one execution, or the
+/// queue refuses it.
+async fn scheduled_run(server: &WyrdTestServer, binding: BindingId) -> ExecutionId {
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    sqlx::query(
+        "UPDATE wyrd.verification_bindings \
+            SET next_run_at = statement_timestamp() - INTERVAL '1 minute' WHERE binding_id = $1",
+    )
+    .bind(binding.as_uuid())
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("the binding comes due");
+    conn.commit().await.expect("the due time commits");
+    let state = server.state();
+    let ticks = VerificationScheduler::new(
+        state.postgres.wyrd().clone(),
+        server.operator_pool(),
+        VerifierExecutionQueue::default(),
+        BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
+        DriftEngine::new(state.verification_state().clone(), Duration::from_secs(30)),
+        Arc::clone(&state.tenant_policies),
+        Duration::from_secs(1),
+    )
+    .pass(&CancellationToken::new())
+    .await
+    .expect("the scheduler pass runs");
+    let [
+        ScheduleTick {
+            outcome: ScheduleOutcome::Enqueued(execution),
+            ..
+        },
+    ] = ticks[..]
+    else {
+        panic!("one due binding creates one execution: {ticks:?}");
+    };
+    server
+        .settle_bifrost_outbox()
+        .await
+        .expect("the queue accepts the execution");
+    execution
+}
+
 /// One binding read, authentication included, issues the same statements
 /// whether the tenant holds the fixture's bindings or 50 more on the same
-/// owner, and serves its own cadence either way.
+/// owner, and serves its own cadence either way: its activity gate, its
+/// status and the commit, three in all.
 ///
 /// # Panics
 /// Panics when the server or fixture fails, a read is refused or serves
-/// another cadence, no statement is observed, or the count grows.
+/// another cadence, or the count is not three at either size.
 #[tokio::test(flavor = "current_thread")]
 async fn binding_read_costs_the_same_however_many_bindings_exist() {
     use tracing::Instrument as _;
@@ -1883,6 +2096,11 @@ async fn binding_read_costs_the_same_however_many_bindings_exist() {
             .await
             .expect("binding projects");
     }
+    assert_eq!(
+        small.len(),
+        3,
+        "one activity read, one status read and the commit: {small:#?}"
+    );
     assert_eq!(read().await, small, "the read does not grow with bindings");
     server.shutdown().await.expect("test server shuts down");
 }

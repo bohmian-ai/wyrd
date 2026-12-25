@@ -28,6 +28,7 @@ use wyrd_server_auth::Caller;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeWrite};
+use wyrd_server_registry::cards::resolve::ReactionResources;
 use wyrd_server_registry::cards::service::declare_card;
 use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::hosted::publications::{Publications, PublishCall};
@@ -50,11 +51,11 @@ use wyrd_sql::queries::cards::{
     NewCardRow, NewDeclarationOperation, get_card_by_uid, insert_card_row,
     insert_declaration_operation,
 };
-use wyrd_sql::queries::destinations::{StoredDestination, find_destination, insert_destination};
+use wyrd_sql::queries::destinations::{StoredDestination, find_destinations, insert_destination};
 use wyrd_sql::queries::drift_baselines::DriftBaselineQueue;
 use wyrd_sql::queries::verification::{
-    BindingActivation, NewBinding, NewDestinationReference, NewReaction, project_bindings,
-    record_machine_authentication,
+    BindingActivation, NewBinding, NewDestinationReference, project_bindings,
+    record_machine_authentication, reference_destinations,
 };
 use wyrd_sql::queries::verifier_executions::{
     ClaimedExecution, Submission, SubmissionOutcome, VerifierExecutionQueue,
@@ -349,6 +350,7 @@ impl VerificationFixture {
             &caller,
             &Uuid::now_v7().to_string(),
             request,
+            ReactionResources::default(),
         )
         .await
         .map_err(|error| failed(error.to_string()))?;
@@ -528,31 +530,32 @@ impl VerificationFixture {
                 }] }),
             )
             .await?;
-        let mut projected = Vec::new();
+        let mut digests = Vec::new();
+        let mut references = Vec::new();
         let mut conn = self.postgres.tenant_conn(self.tenant).await?;
         for reaction in reactions {
             let reaction: Reaction = serde_json::from_value(reaction.clone())
                 .map_err(|error| failed(error.to_string()))?;
-            let destination = match &reaction {
-                Reaction::Destination(named) => Some(NewDestinationReference {
-                    destination_id: find_destination(&mut conn, &named.destination)
-                        .await?
+            let digest = SpecHash::of(&reaction)
+                .map_err(|error| failed(error.to_string()))?
+                .to_string();
+            if let Reaction::Destination(named) = &reaction {
+                let stored = find_destinations(&mut conn, &[named.destination.as_str()]).await?;
+                references.push(NewDestinationReference {
+                    reaction_digest: digest.clone(),
+                    destination_id: stored
+                        .first()
                         .ok_or_else(|| failed(format!("no destination {}", named.destination)))?
                         .destination_id,
                     message: named.message.clone(),
-                }),
-                Reaction::Http(_) => None,
-            };
-            projected.push(NewReaction {
-                digest: SpecHash::of(&reaction)
-                    .map_err(|error| failed(error.to_string()))?
-                    .to_string(),
-                destination,
-            });
+                });
+            }
+            digests.push(digest);
         }
+        reference_destinations(&mut conn, &owner, &references).await?;
         conn.commit().await?;
         let binding = self
-            .bind_schedule(&owner, &owner, verifier, "0 2 * * *", projected)
+            .bind_schedule(&owner, &owner, verifier, "0 2 * * *", digests)
             .await?;
         self.activate(self.runtime_account(name).await?, &owner)
             .await?;
@@ -561,7 +564,8 @@ impl VerificationFixture {
     }
 
     /// Project one scheduled binding of `verifier` owned by the Service
-    /// `owner` and verifying `subject`, sending `reactions` on failure.
+    /// `owner` and verifying `subject`, sending the reactions of these digests
+    /// on failure.
     ///
     /// A `subject` equal to `owner` is an owner-level binding keyed by
     /// [`OWNER_OCCURRENCE_KEY`]; any other subject is a component binding keyed
@@ -577,7 +581,7 @@ impl VerificationFixture {
         subject: &CardUid,
         verifier: &CardUid,
         cron: &str,
-        reactions: Vec<NewReaction>,
+        reactions: Vec<String>,
     ) -> Result<BindingId, VerificationFixtureError> {
         let occurrence = if subject == owner {
             OWNER_OCCURRENCE_KEY

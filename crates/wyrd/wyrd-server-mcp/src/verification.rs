@@ -337,8 +337,9 @@ impl WyrdMcpHandler {
     /// Read one verification binding's status.
     ///
     /// # Errors
-    /// Returns a Wyrd error when the arguments are invalid, the caller lacks
-    /// `cards:read`, the binding is absent, or the read fails.
+    /// Returns a Wyrd error when the arguments are invalid, the caller holds no
+    /// `cards:read` grant, the binding is absent or its owner Card is not
+    /// readable, or the read fails.
     pub(super) async fn mcp_get_binding(
         &self,
         caller: Caller,

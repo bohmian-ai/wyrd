@@ -11,6 +11,7 @@ mod pg_tests {
     use sqlx::types::Uuid;
     use std::time::Duration;
     use wyrd_dev_fixtures::pg::UnmigratedDatabase;
+    use wyrd_runtime::AcceptedAuthority;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::{Attribution, PrincipalId};
     use wyrd_spec::storage::{StorageBackendKind, UploadId, WireProtocol};
@@ -102,6 +103,13 @@ mod pg_tests {
             "DELETE FROM wyrd.auth_role_bindings WHERE id = '00000000-0000-7000-8000-000000000099'",
         ),
         (
+            "API key 00000000-0000-7000-8000-000000000052 is limited to a retired grant",
+            r#"UPDATE wyrd.auth_api_keys SET permission_ceiling = permission_ceiling || '["operators:read"]'
+                WHERE id = '00000000-0000-7000-8000-000000000052'"#,
+            "UPDATE wyrd.auth_api_keys SET permission_ceiling = permission_ceiling - 'operators:read'
+              WHERE id = '00000000-0000-7000-8000-000000000052'",
+        ),
+        (
             "unfinished dispatch 00000000-0000-7000-8000-000000000099 targets an Operator Card",
             "INSERT INTO wyrd.operator_dispatches (dispatch_id, data_tenant_id, execution_id,
                    operator_uid, status, attempts, next_attempt_at, failure_context, created_at, updated_at)
@@ -122,10 +130,95 @@ mod pg_tests {
         (
             "unfinished execution 00000000-0000-7000-8000-000000000021 holds a retired grant",
             r#"UPDATE wyrd.verifier_executions
-                  SET authority = '{"permissions":[{"resource":"operators","action":"invoke","scope":"all"}]}'
+                  SET authority = jsonb_insert(authority, '{principal,effective_permissions,grants,0}', '{"resource":"operators","action":"invoke","scope":"all"}')
                 WHERE execution_id = '00000000-0000-7000-8000-000000000021'"#,
-            "UPDATE wyrd.verifier_executions SET authority = '{}'
+            "UPDATE wyrd.verifier_executions
+                SET authority = authority #- '{principal,effective_permissions,grants,0}'
               WHERE execution_id = '00000000-0000-7000-8000-000000000021'",
+        ),
+        (
+            "unfinished execution 00000000-0000-7000-8000-000000000021 holds a retired grant",
+            r#"UPDATE wyrd.verifier_executions
+                  SET authority = jsonb_insert(authority, '{principal,effective_permissions,grants,0}', '{"resource":"cards","action":"read","scope":{"card":{"version":{"kind":"Operator","name":"pager","uid":"00000000-0000-7000-8000-000000000004"}}}}')
+                WHERE execution_id = '00000000-0000-7000-8000-000000000021'"#,
+            "UPDATE wyrd.verifier_executions
+                SET authority = authority #- '{principal,effective_permissions,grants,0}'
+              WHERE execution_id = '00000000-0000-7000-8000-000000000021'",
+        ),
+        (
+            "unfinished execution 00000000-0000-7000-8000-000000000021 holds a retired grant",
+            r#"UPDATE wyrd.verifier_executions
+                  SET authority = jsonb_insert(authority, '{principal,effective_permissions,ceilings}', '[[{"resource":"cards","action":"read","scope":{"card":{"family":{"kind":"Trigger","name":"nightly"}}}}]]')
+                WHERE execution_id = '00000000-0000-7000-8000-000000000021'"#,
+            "UPDATE wyrd.verifier_executions
+                SET authority = authority #- '{principal,effective_permissions,ceilings}'
+              WHERE execution_id = '00000000-0000-7000-8000-000000000021'",
+        ),
+        (
+            "unfinished execution 00000000-0000-7000-8000-000000000022 holds a retired grant",
+            r#"UPDATE wyrd.verifier_executions
+                  SET authority = jsonb_insert(authority, '{principal,effective_permissions,grants,0}', '{"resource":"operators","action":"invoke","scope":"all"}')
+                WHERE execution_id = '00000000-0000-7000-8000-000000000022';
+               INSERT INTO wyrd.operator_dispatches (dispatch_id, data_tenant_id, execution_id,
+                   operator_digest, status, attempts, next_attempt_at, failure_context, created_at, updated_at)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant,
+                   '00000000-0000-7000-8000-000000000022', 'sha256:hook', 'retrying', 1, now(), '{}',
+                   now(), now())"#,
+            "DELETE FROM wyrd.operator_dispatches
+              WHERE dispatch_id = '00000000-0000-7000-8000-000000000099';
+             UPDATE wyrd.verifier_executions
+                SET authority = authority #- '{principal,effective_permissions,grants,0}'
+              WHERE execution_id = '00000000-0000-7000-8000-000000000022'",
+        ),
+        (
+            "Card Agent/prompted@1.0.0 uses a retired kind, activation or reaction",
+            r#"INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                   status, sub_principal_id, act_principal_id)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'Agent', 'prompted', '1.0.0',
+                   '{"prompt":{"kind":"Audit","name":"event","version":"1.0.0"}}',
+                   'h', 'active', '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000099')"#,
+            "DELETE FROM wyrd.cards WHERE card_uid = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "Card Service/composed@1.0.0 uses a retired kind, activation or reaction",
+            r#"INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                   status, sub_principal_id, act_principal_id)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'Service', 'composed', '1.0.0',
+                   '{"components":[{"alias":"a","ref":{"kind":"Policy","name":"event","version":"1.0.0"}}]}',
+                   'h', 'active', '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000099')"#,
+            "DELETE FROM wyrd.cards WHERE card_uid = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "Card Data/split@1.0.0 uses a retired kind, activation or reaction",
+            r#"INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                   status, sub_principal_id, act_principal_id)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'Data', 'split', '1.0.0',
+                   '{"splits":{"train":{"strategy":{"kind":"Materialized","value":{"kind":"Source","name":"event","version":"1.0.0"}}}}}',
+                   'h', 'active', '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000099')"#,
+            "DELETE FROM wyrd.cards WHERE card_uid = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "Card Verifier/mounted@1.0.0 uses a retired kind, activation or reaction",
+            r#"INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                   status, sub_principal_id, act_principal_id)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'Verifier', 'mounted', '1.0.0',
+                   '{"steps":[{"id":"s","action":{"kind":"agent","agent":{},"workspace":{"/inputs/a":{"artifact":{"card":{"kind":"Source","name":"event","version":"1.0.0"}}}}}}]}',
+                   'h', 'active', '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000099')"#,
+            "DELETE FROM wyrd.cards WHERE card_uid = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "Card Verifier/coded@1.0.0 uses a retired kind, activation or reaction",
+            r#"INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                   status, sub_principal_id, act_principal_id)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'Verifier', 'coded', '1.0.0',
+                   '{"requirements":[{"id":"r","check":{"kind":"code","source":{"artifact":{"card":{"kind":"Audit","name":"event","version":"1.0.0"}}}}}]}',
+                   'h', 'active', '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000099')"#,
+            "DELETE FROM wyrd.cards WHERE card_uid = '00000000-0000-7000-8000-000000000099'",
         ),
     ];
 
@@ -1026,7 +1119,7 @@ mod pg_tests {
     }
 
     /// Every tenant-owned object the versioned-binding upgrade must keep, as
-    /// JSON in a stable order: Cards, bindings, tenant roles, grants, keys,
+    /// JSON in a stable order: Cards, bindings, roles, grants, keys,
     /// executions and dispatches, without the columns the upgrade adds.
     ///
     /// # Panics
@@ -1036,7 +1129,7 @@ mod pg_tests {
             "SELECT r.body
                FROM (SELECT 1 AS n, card_uid AS id, to_jsonb(c) AS body FROM wyrd.cards c
                      UNION ALL SELECT 2, binding_id, to_jsonb(b) FROM wyrd.verification_bindings b
-                     UNION ALL SELECT 3, id, to_jsonb(o) FROM wyrd.auth_roles o WHERE NOT builtin
+                     UNION ALL SELECT 3, id, to_jsonb(o) FROM wyrd.auth_roles o
                      UNION ALL SELECT 4, id, to_jsonb(g) FROM wyrd.auth_role_bindings g
                      UNION ALL SELECT 5, id, to_jsonb(k) FROM wyrd.auth_api_keys k
                      UNION ALL SELECT 6, execution_id, to_jsonb(e) FROM wyrd.verifier_executions e
@@ -1057,8 +1150,9 @@ mod pg_tests {
     ///
     /// One earlier-release tenant holds two versions of an Agent with inline
     /// schedules, their bindings, an unfinished execution, a tenant role with
-    /// its scoped grant and key, a deleted Operator Card, and the delivered
-    /// dispatch that Card sent. Each refusal adds one retired object to that
+    /// its scoped grant and a live key, a deleted Operator Card, the delivered
+    /// dispatch that Card sent, and an HTTP body carrying data shaped like a
+    /// retired reference, which is no reference. Each refusal adds one retired object to that
     /// state and removes it again; the final run upgrades.
     ///
     /// # Panics
@@ -1076,6 +1170,21 @@ mod pg_tests {
             .execute(pool)
             .await
             .expect("earlier-release state seeds");
+        let accepted: Vec<Value> =
+            sqlx::query_scalar("SELECT authority FROM wyrd.verifier_executions")
+                .fetch_all(pool)
+                .await
+                .expect("accepted authority reads");
+        assert_eq!(accepted.len(), 2);
+        for stored in accepted {
+            let decoded: AcceptedAuthority =
+                serde_json::from_value(stored.clone()).expect("the seed is accepted authority");
+            assert_eq!(
+                serde_json::to_value(decoded).expect("authority serializes"),
+                stored,
+                "the seed is stored as a server stores it"
+            );
+        }
         let before = versioned_binding_snapshot(pool).await;
 
         for (cause, seed, undo) in RETIRED_STATE {
@@ -1110,9 +1219,14 @@ mod pg_tests {
         migrate_under_lease(pool)
             .await
             .expect("supported state upgrades");
+        let tenant_owned = |rows: Vec<Value>| -> Vec<Value> {
+            rows.into_iter()
+                .filter(|row| row["builtin"] != Value::Bool(true))
+                .collect()
+        };
         assert_eq!(
-            versioned_binding_snapshot(pool).await,
-            before,
+            tenant_owned(versioned_binding_snapshot(pool).await),
+            tenant_owned(before),
             "versions, jobs, grants and history survive unchanged"
         );
         let viewer: Value = sqlx::query_scalar(

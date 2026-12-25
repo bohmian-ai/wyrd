@@ -42,8 +42,7 @@ use wyrd_sql::queries::cards::{
 };
 use wyrd_sql::queries::operator_dispatches::OperatorDispatchQueue;
 use wyrd_sql::queries::verification::{
-    BindingActivation, FrozenTarget, NewBinding, NewReaction, project_bindings,
-    record_machine_authentication,
+    BindingActivation, FrozenTarget, NewBinding, project_bindings, record_machine_authentication,
 };
 use wyrd_sql::queries::verification_target::VerificationTargets;
 use wyrd_sql::queries::verifier_executions::{
@@ -264,7 +263,7 @@ async fn bind(
             card_uid: owner.clone(),
             verifier_card_uid: verifier.clone(),
             trigger_digest: "sha256:trigger".to_owned(),
-            reactions: reactions.into_iter().map(http_reaction).collect(),
+            reactions: reactions.into_iter().map(str::to_owned).collect(),
             activation: BindingActivation::Schedule {
                 cron: "0 2 * * *".to_owned(),
                 tz: None,
@@ -273,14 +272,6 @@ async fn bind(
     )
     .await
     .expect("binding projects")[0]
-}
-
-/// An inline HTTP reaction identified by `digest`.
-fn http_reaction(digest: &str) -> NewReaction {
-    NewReaction {
-        digest: digest.to_owned(),
-        destination: None,
-    }
 }
 
 /// Overwrite one binding's schedule cursor.
@@ -2458,7 +2449,8 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
         .binding_status(&mut conn, ready)
         .await
         .expect("status reads")
-        .expect("binding exists");
+        .expect("binding exists")
+        .status;
     assert!(!dormant.active);
     assert_eq!(dormant.next_run_at, None);
     assert_eq!(dormant.last_activated_at, None);
@@ -2468,15 +2460,18 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
     record_machine_authentication(&mut conn, principal, &owner)
         .await
         .expect("owner activates");
-    let mut latest = None;
-    for _ in 0..2 {
-        latest = Some(scheduled(&queue, &mut conn, ready).await);
-    }
+    let earlier = scheduled(&queue, &mut conn, ready).await;
+    let later = scheduled(&queue, &mut conn, ready).await;
+    assert!(
+        earlier.as_uuid() < later.as_uuid(),
+        "identities are minted in order"
+    );
     let status = queue
         .binding_status(&mut conn, ready)
         .await
         .expect("status reads")
-        .expect("binding exists");
+        .expect("binding exists")
+        .status;
     assert_eq!(status.binding_id, ready);
     assert_eq!(status.owner_card_uid, owner);
     assert_eq!(status.card_uid, owner);
@@ -2490,20 +2485,43 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
             .is_some_and(|at| at >= activated_after),
         "the exchange is stamped by the database clock"
     );
-    assert_eq!(status.last_execution_id, latest);
+    assert_eq!(status.last_execution_id, Some(later));
+    // A server whose clock lags mints a lower identity for a later admission,
+    // so admission time decides and identity only breaks a tie.
+    for (admitted_later, latest) in [("1 minute", earlier), ("0", later)] {
+        sqlx::query(
+            "UPDATE wyrd.verifier_executions e SET created_at = l.created_at + $3::text::interval
+               FROM wyrd.verifier_executions l WHERE e.execution_id = $1 AND l.execution_id = $2",
+        )
+        .bind(earlier.as_uuid())
+        .bind(later.as_uuid())
+        .bind(admitted_later)
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("admission time is arranged");
+        let reread = queue
+            .binding_status(&mut conn, ready)
+            .await
+            .expect("status reads")
+            .expect("binding exists")
+            .status;
+        assert_eq!(reread.last_execution_id, Some(latest), "{admitted_later}");
+    }
 
     let psi_status = queue
         .binding_status(&mut conn, unready)
         .await
         .expect("status reads")
-        .expect("binding exists");
+        .expect("binding exists")
+        .status;
     assert_eq!(psi_status.readiness, VerifierReadiness::BaselineNotReady);
     age_activity(&mut conn, principal, Duration::days(2)).await;
     let lapsed = queue
         .binding_status(&mut conn, ready)
         .await
         .expect("status reads")
-        .expect("binding exists");
+        .expect("binding exists")
+        .status;
     assert!(
         !lapsed.active,
         "activity lapses after the inactivity window"
@@ -3078,7 +3096,7 @@ async fn group_snapshots_are_idempotent_and_react_in_settlement_order() {
                 card_uid: owner.clone(),
                 verifier_card_uid: verifier.clone(),
                 trigger_digest: "sha256:trigger".to_owned(),
-                reactions: vec![http_reaction("sha256:operator")],
+                reactions: vec!["sha256:operator".to_owned()],
                 activation: BindingActivation::GroupEnd(settings.clone()),
             },
             lasting(&yearly, "365d"),

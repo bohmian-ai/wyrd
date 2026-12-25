@@ -2,7 +2,7 @@
 //!
 //! `wyrd.destinations` stores one row per tenant and name: the non-secret
 //! [`NotifyChannel`] delivery sends, its status, and a revision that advances
-//! on every change. Bindings reference a destination by identity, so a
+//! on every change. Card versions reference a destination by identity, so a
 //! referenced one cannot be removed, and settlement copies the channel onto
 //! each dispatch, so an edit reaches only dispatches created after it. Every
 //! function runs on the caller's [`TenantConn`] under forced RLS and never
@@ -38,11 +38,11 @@ const INSERT_SQL: &str = concat!(
     columns!()
 );
 
-/// Read one destination by name.
+/// Read the named destinations, holding each against change and removal.
 const FIND_SQL: &str = concat!(
     "SELECT ",
     columns!(),
-    " FROM wyrd.destinations WHERE name = $1"
+    " FROM wyrd.destinations WHERE name = ANY($1) FOR SHARE"
 );
 
 /// Read one destination by identity.
@@ -104,21 +104,24 @@ pub async fn insert_destination(
     row.map(DestinationRow::into_stored).transpose()
 }
 
-/// Read one destination by its tenant-unique name.
+/// Read the destinations of these tenant-unique names, in no order, in one
+/// statement however many are named.
 ///
-/// Missing and other-tenant destinations are both `Ok(None)`.
+/// Missing and other-tenant destinations are both absent from the answer.
+/// Each row stays share-locked until the caller's transaction ends, so what
+/// was read cannot be edited, disabled or removed before that commit.
 ///
 /// # Errors
 /// Returns the database error when the read fails, or a decode error.
-pub async fn find_destination(
+pub async fn find_destinations(
     conn: &mut TenantConn<'_>,
-    name: &DestinationName,
-) -> Result<Option<StoredDestination>, SqlxError> {
-    let row: Option<DestinationRow> = sqlx::query_as(FIND_SQL)
-        .bind(name.as_str())
-        .fetch_optional(&mut **conn.transaction())
+    names: &[&str],
+) -> Result<Vec<StoredDestination>, SqlxError> {
+    let rows: Vec<DestinationRow> = sqlx::query_as(FIND_SQL)
+        .bind(names)
+        .fetch_all(&mut **conn.transaction())
         .await?;
-    row.map(DestinationRow::into_stored).transpose()
+    rows.into_iter().map(DestinationRow::into_stored).collect()
 }
 
 /// Read one destination by identity.

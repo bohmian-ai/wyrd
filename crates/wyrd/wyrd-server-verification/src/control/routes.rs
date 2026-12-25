@@ -101,9 +101,13 @@ async fn decode_body<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Wy
 
 /// Read one verification binding's identities, activity, readiness, and cursor.
 ///
+/// The definition needs `cards:read` on the owner Card. `last_execution_id` is
+/// null without `executions:read` on the Card that execution verified.
+///
 /// # Errors
-/// Returns a stable Wyrd error when the path is malformed, the caller lacks
-/// `cards:read`, the binding is not in the caller's tenant, or a read fails.
+/// Returns a stable Wyrd error when the path is malformed, the caller holds no
+/// `cards:read` grant, the binding is not in the caller's tenant or its owner
+/// Card is not readable, or a read fails.
 #[utoipa::path(
     get,
     path = "/verification/bindings/{binding_id}",
@@ -118,7 +122,7 @@ async fn decode_body<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Wy
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal may not read Cards \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
-        (status = 404, description = "No such binding in the caller's tenant \
+        (status = 404, description = "No such binding is visible to the caller \
           (WYRD_VERIFICATION_404_BINDING_NOT_FOUND)", body = WyrdProblem),
         (status = 503, description = "The registry is unavailable, or no verifier is \
           configured for the access token (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \

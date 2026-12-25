@@ -22,8 +22,8 @@ use wyrd_sql::queries::cards::{
     NewCardRow, NewDeclarationOperation, insert_card_row, insert_declaration_operation,
 };
 use wyrd_sql::queries::verification::{
-    BindingActivation, BindingActivity, InactivityTimeout, NewBinding, NewReaction,
-    binding_activity, owner_binding_ids, project_bindings, record_machine_authentication,
+    BindingActivation, BindingActivity, InactivityTimeout, NewBinding, binding_activity,
+    owner_binding_ids, project_bindings, record_machine_authentication,
 };
 use wyrd_sql::row_types::cards::CardStatus;
 
@@ -73,10 +73,7 @@ fn schedule_binding(occurrence: &str, verifier: &CardUid) -> NewBinding {
         card_uid: uid(),
         verifier_card_uid: verifier.clone(),
         trigger_digest: "sha256:trigger".to_owned(),
-        reactions: vec![NewReaction {
-            digest: "sha256:pager".to_owned(),
-            destination: None,
-        }],
+        reactions: vec!["sha256:pager".to_owned()],
         activation: BindingActivation::Schedule {
             cron: "0 2 * * *".to_owned(),
             tz: None,

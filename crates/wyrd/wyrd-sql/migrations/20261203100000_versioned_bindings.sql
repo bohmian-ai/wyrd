@@ -23,30 +23,71 @@ CREATE FUNCTION wyrd.scopes_retired_kind(scope JSONB) RETURNS BOOLEAN
         scope,
         '$.card.*.kind ? (@ == "Trigger" || @ == "Operator" || @ == "Audit" || @ == "Policy" || @ == "Source")');
 
--- Whether one Card spec references a retired Card kind, activates a binding
--- through anything but an inline schedule, group end or pull request, or
--- reacts through anything but an inline HTTP request or a destination.
-CREATE FUNCTION wyrd.spec_uses_retired_contract(spec JSONB) RETURNS BOOLEAN
-    LANGUAGE sql IMMUTABLE PARALLEL SAFE
-    RETURN jsonb_path_exists(
-            spec,
-            '$.** ? (exists(@.name) && exists(@.version)).kind ? (@ == "Trigger" || @ == "Operator" || @ == "Audit" || @ == "Policy" || @ == "Source")')
-        OR jsonb_path_exists(
-            spec,
-            '$.**.verified_by[*].runs_on ? (!(@.kind == "schedule" || @.kind == "group_end" || @.kind == "pull_request"))')
-        OR jsonb_path_exists(
-            spec,
-            '$.**.verified_by[*].on_failure[*] ? (!(@.kind == "http" || @.kind == "destination"))')
-        OR jsonb_path_exists(
-            spec,
-            '$.**.verified_by[*].on_verdict_change[*] ? (!(@.kind == "http" || @.kind == "destination"))');
-
 DO $$
 DECLARE
     found_total  BIGINT;
     found_sample TEXT;
 BEGIN
-    WITH retired(tenant, item) AS (
+    -- Where a Verifier spec calls an Agent, runs code or measures drift.
+    WITH verifier_call(path) AS (
+        VALUES ('$.steps[*].action'), ('$.steps[*].requirements[*].check'),
+               ('$.requirements[*].check')
+    ),
+    -- Every position a Card spec of each kind binds a Verifier at.
+    binding_position(kind, path) AS (
+        VALUES ('Agent', '$.verified_by[*]'),
+               ('Repository', '$.verified_by[*]'),
+               ('Service', '$.verified_by[*]'),
+               ('Service', '$.components[*].verified_by[*]')
+        UNION ALL
+        SELECT 'Verifier', path || '.agent.verified_by[*]' FROM verifier_call
+    ),
+    -- Every position a Card spec of each kind references another Card at. A
+    -- `kind`, `name` and `version` anywhere else, such as in an HTTP body, is
+    -- the author's own data and is never inspected.
+    reference_position(kind, path) AS (
+        VALUES ('Data', '$.card_refs[*]'),
+               ('Data', '$.splits.*.strategy ? (@.kind == "Materialized").value'),
+               ('Data', '$.interface.meta.manifest_ref'),
+               ('Model', '$.card_refs[*]'),
+               ('Experiment', '$.target_refs[*]'),
+               ('Experiment', '$.card_refs[*]'),
+               ('Artifact', '$.schema_ref'),
+               ('Agent', '$.prompt'),
+               ('Service', '$.components[*].ref')
+        UNION ALL
+        SELECT 'Verifier', path || slot
+          FROM verifier_call,
+               (VALUES ('.agent'), ('.agent.prompt'), ('.workspace.*.artifact.card'),
+                       ('.source.artifact.card'), ('.signal.baseline_ref')) AS slots(slot)
+        UNION ALL
+        SELECT kind, path || '.verifier' FROM binding_position
+    ),
+    retired_position(kind, path) AS (
+        SELECT kind, (path || ' ? (@.kind == "Trigger" || @.kind == "Operator" || @.kind == "Audit" || @.kind == "Policy" || @.kind == "Source")')::jsonpath
+          FROM reference_position
+        UNION ALL
+        SELECT kind, (path || '.runs_on ? (!(@.kind == "schedule" || @.kind == "group_end" || @.kind == "pull_request"))')::jsonpath
+          FROM binding_position
+        UNION ALL
+        SELECT kind, (path || reactions || '[*] ? (!(@.kind == "http" || @.kind == "destination"))')::jsonpath
+          FROM binding_position, (VALUES ('.on_failure'), ('.on_verdict_change')) AS lists(reactions)
+    ),
+    -- Executions whose accepted authority is still used: by the execution
+    -- itself, or by a reaction it has yet to deliver.
+    unfinished(tenant, execution_id, grants) AS (
+        SELECT e.data_tenant_id, e.execution_id,
+               jsonb_path_query_array(e.authority, '$.principal.effective_permissions.grants[*]')
+               || jsonb_path_query_array(e.authority, '$.principal.effective_permissions.ceilings[*][*]')
+          FROM wyrd.verifier_executions e
+         WHERE e.status IN ('pending', 'retrying', 'running')
+            OR EXISTS (
+                   SELECT 1 FROM wyrd.operator_dispatches d
+                    WHERE d.data_tenant_id = e.data_tenant_id
+                      AND d.execution_id = e.execution_id
+                      AND d.status IN ('pending', 'retrying', 'running'))
+    ),
+    retired(tenant, item) AS (
         SELECT data_tenant_id, format('Card %s/%s@%s is a retired kind', kind, name, version)
           FROM wyrd.cards
          WHERE kind IN ('Trigger', 'Operator', 'Audit', 'Policy', 'Source')
@@ -54,10 +95,10 @@ BEGIN
         UNION ALL
         SELECT data_tenant_id,
                format('Card %s/%s@%s uses a retired kind, activation or reaction', kind, name, version)
-          FROM wyrd.cards
-         WHERE kind NOT IN ('Trigger', 'Operator', 'Audit', 'Policy', 'Source')
-           AND status IN ('active', 'deprecated', 'pending')
-           AND wyrd.spec_uses_retired_contract(spec)
+          FROM wyrd.cards c
+         WHERE status IN ('active', 'deprecated', 'pending')
+           AND EXISTS (SELECT 1 FROM retired_position p
+                        WHERE p.kind = c.kind AND jsonb_path_exists(c.spec, p.path))
         UNION ALL
         SELECT b.data_tenant_id, format('binding %s has a retired activation or reaction', b.binding_id)
           FROM wyrd.verification_bindings b
@@ -84,15 +125,15 @@ BEGIN
           FROM wyrd.auth_api_keys
          WHERE revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > statement_timestamp())
-           AND (wyrd.names_retired_resource(permission_ceiling)
-                OR wyrd.scopes_retired_kind(
-                       jsonb_path_query_array(permission_ceiling, '$[*].scope')))
-        UNION ALL
-        SELECT data_tenant_id, format('unfinished execution %s holds a retired grant', execution_id)
-          FROM wyrd.verifier_executions
-         WHERE status IN ('pending', 'retrying', 'running')
+           -- A ceiling is stored as `resource:action` strings, which name no scope.
            AND jsonb_path_exists(
-                   authority, '$.**.resource.** ? (@ == "operators" || @ == "triggers")')
+                   permission_ceiling,
+                   '$[*] ? (@ starts with "operators:" || @ starts with "triggers:")')
+        UNION ALL
+        SELECT tenant, format('unfinished execution %s holds a retired grant', execution_id)
+          FROM unfinished
+         WHERE wyrd.names_retired_resource(grants)
+            OR wyrd.scopes_retired_kind(jsonb_path_query_array(grants, '$[*].scope'))
         UNION ALL
         SELECT data_tenant_id, format('unfinished execution %s reacts through an Operator Card', execution_id)
           FROM wyrd.verifier_executions
@@ -201,32 +242,46 @@ CREATE POLICY tenant_isolation ON wyrd.destinations
 CREATE POLICY operator_access ON wyrd.destinations TO CURRENT_USER
     USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
 
--- The destinations one projected binding reacts through, by the digest of the
--- authored reaction, with its message override. The restricting foreign key
--- is what refuses removal of a referenced destination.
-CREATE TABLE wyrd.verification_binding_destinations (
+-- The destinations one Card version's bindings react through, by the digest of
+-- the authored reaction, with its message override. The Card owns the rows, so
+-- a binding only a caller activates protects its destinations like a scheduled
+-- one. The restricting foreign key is what refuses removal of a referenced
+-- destination.
+CREATE TABLE wyrd.card_destination_references (
     data_tenant_id   UUID NOT NULL REFERENCES platform.tenants(data_tenant_id),
-    binding_id       UUID NOT NULL,
+    owner_card_uid   UUID NOT NULL,
     reaction_digest  TEXT NOT NULL,
     destination_id   UUID NOT NULL,
     message          TEXT,
-    PRIMARY KEY (data_tenant_id, binding_id, reaction_digest),
-    FOREIGN KEY (data_tenant_id, binding_id)
-        REFERENCES wyrd.verification_bindings(data_tenant_id, binding_id) ON DELETE CASCADE,
+    PRIMARY KEY (data_tenant_id, owner_card_uid, reaction_digest),
+    FOREIGN KEY (data_tenant_id, owner_card_uid)
+        REFERENCES wyrd.cards(data_tenant_id, card_uid) ON DELETE CASCADE,
     FOREIGN KEY (data_tenant_id, destination_id)
         REFERENCES wyrd.destinations(data_tenant_id, destination_id) ON DELETE RESTRICT
 );
 
-CREATE INDEX verification_binding_destinations_by_destination
-    ON wyrd.verification_binding_destinations (data_tenant_id, destination_id);
+CREATE INDEX card_destination_references_by_destination
+    ON wyrd.card_destination_references (data_tenant_id, destination_id);
 
-ALTER TABLE wyrd.verification_binding_destinations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE wyrd.verification_binding_destinations FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON wyrd.verification_binding_destinations
+ALTER TABLE wyrd.card_destination_references ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wyrd.card_destination_references FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON wyrd.card_destination_references
     USING (data_tenant_id = wyrd.current_tenant())
     WITH CHECK (data_tenant_id = wyrd.current_tenant());
-CREATE POLICY operator_access ON wyrd.verification_binding_destinations TO CURRENT_USER
+CREATE POLICY operator_access ON wyrd.card_destination_references TO CURRENT_USER
     USING (wyrd.operator_session()) WITH CHECK (wyrd.operator_session());
+
+-- ---------------------------------------------------------------------------
+-- Newest execution per binding
+-- ---------------------------------------------------------------------------
+-- A binding read names the last execution admitted, by the database clock.
+-- Execution identities are minted by several servers and do not order
+-- admissions, so the index carries the admission time and replaces the one
+-- that ordered by identity.
+DROP INDEX wyrd.verifier_runs_by_binding;
+CREATE INDEX verifier_executions_by_binding
+    ON wyrd.verifier_executions (data_tenant_id, binding_id, created_at DESC, execution_id DESC)
+    WHERE binding_id IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
 -- Frozen destination dispatches

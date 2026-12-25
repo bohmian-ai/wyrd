@@ -21,6 +21,8 @@ const READY: Duration = Duration::from_secs(60);
 struct Deployment {
     /// The database both releases use.
     database: UnmigratedDatabase,
+    /// The tenant whose state the earlier release stored.
+    tenant: DataTenantId,
     /// Working directory, store and Bifrost data of the serving process.
     home: tempfile::TempDir,
     /// The HTTP, gRPC and Bifrost peer sockets the serving process binds.
@@ -62,17 +64,17 @@ impl Deployment {
             .expect("the earlier release's schema applies");
         conn.close().await.expect("bootstrap connection closes");
 
-        let tenant = DataTenantId::new_v7().as_uuid();
+        let tenant = DataTenantId::new_v7();
         sqlx::query(
             "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status) \
              VALUES ($1, 'promoted', 'Promoted', 'active')",
         )
-        .bind(tenant)
+        .bind(tenant.as_uuid())
         .execute(pool)
         .await
         .expect("tenant seeds");
         let state = include_str!("../../../../wyrd-sql/tests/fixtures/pre_versioned_bindings.sql")
-            .replace(":tenant", &format!("'{tenant}'"));
+            .replace(":tenant", &format!("'{}'", tenant.as_uuid()));
         sqlx::raw_sql(sqlx::AssertSqlSafe(state))
             .execute(pool)
             .await
@@ -81,6 +83,7 @@ impl Deployment {
         std::fs::create_dir(home.path().join("store")).expect("object store directory");
         Self {
             database,
+            tenant,
             home,
             listeners: std::array::from_fn(|_| reserve_loopback_addr().expect("a free socket")),
         }
@@ -147,19 +150,78 @@ impl Deployment {
                       FROM wyrd.operator_dispatches d
                  UNION ALL SELECT 5, id, to_jsonb(o) FROM wyrd.auth_roles o WHERE NOT builtin
                  UNION ALL SELECT 6, id, to_jsonb(g) FROM wyrd.auth_role_bindings g
+                 UNION ALL SELECT 7, id, to_jsonb(k) FROM wyrd.auth_api_keys k
              ) r ORDER BY n, id",
         )
         .fetch_all(self.pool())
         .await
         .expect("retained state reads")
     }
+
+    /// What the serving binary has logged, for a failure message.
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.home.path().join("server.log")).unwrap_or_default()
+    }
+
+    /// Read `path` under the tenant's API as `token`.
+    ///
+    /// # Panics
+    /// Panics when the request fails, is refused, or answers no JSON.
+    async fn read(&self, token: &str, path: &str) -> Value {
+        let response = reqwest::Client::new()
+            .get(format!(
+                "http://{}/v1/tenants/promoted/{path}",
+                self.listeners[0]
+            ))
+            .header("X-Wyrd-Access-Token", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("the server answers");
+        let status = response.status();
+        let body = response.text().await.expect("the answer reads");
+        assert!(
+            status.is_success(),
+            "{path}: {status} {body}\n{}",
+            self.log()
+        );
+        serde_json::from_str(&body).expect("the answer is JSON")
+    }
+
+    /// Exchange the API key the earlier release issued for an access token.
+    ///
+    /// # Panics
+    /// Panics when the exchange fails or is refused.
+    async fn exchange_earlier_key(&self) -> String {
+        let key = format!("wyrd_sk_{}_history_auditor", self.tenant.as_uuid().simple());
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/auth/token", self.listeners[0]))
+            .form(&[
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:token-exchange",
+                ),
+                ("subject_token", key.as_str()),
+                ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+            ])
+            .send()
+            .await
+            .expect("the server answers");
+        let status = response.status();
+        let body: Value = response.json().await.expect("the answer is JSON");
+        assert!(status.is_success(), "{status}: {body}\n{}", self.log());
+        body["access_token"]
+            .as_str()
+            .expect("an access token")
+            .to_owned()
+    }
 }
 
 /// Promoting an earlier release refuses a tenant that still depends on a
 /// retired Card kind: `migrate` names the object, the serving binary will not
 /// boot on the database, and no job, grant or selected version moves. Once the
-/// retired Card is gone the same binary upgrades, serves, and still holds
-/// every one of them.
+/// retired Card is gone the same binary upgrades, serves, still holds every one
+/// of them, and lets the key that release issued list both Card versions and read the
+/// finished execution with the dispatch its Operator sent.
 ///
 /// # Panics
 /// Panics when a retired object is upgraded or served, a refusal changes
@@ -223,13 +285,44 @@ async fn an_upgrade_refuses_retired_state_before_serving_and_keeps_the_rest() {
         assert!(
             exited.is_none() && tokio::time::Instant::now() < deadline,
             "never ready ({exited:?}): {}",
-            std::fs::read_to_string(&log).unwrap_or_default()
+            deployment.log()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
         deployment.retained().await,
         supported,
-        "jobs, grants and selected versions survive the upgrade and a boot"
+        "jobs, grants, keys and selected versions survive the upgrade and a boot"
+    );
+
+    let token = deployment.exchange_earlier_key().await;
+    let versions = deployment
+        .read(&token, "cards/Agent/support/versions")
+        .await;
+    assert_eq!(
+        versions["versions"],
+        serde_json::json!(["2.0.0", "1.0.0"]),
+        "both Card versions stay listed: {versions}"
+    );
+    let binding = deployment
+        .read(
+            &token,
+            "verification/bindings/00000000-0000-7000-8000-000000000011",
+        )
+        .await;
+    assert_eq!(
+        binding["last_execution_id"], "00000000-0000-7000-8000-000000000022",
+        "the earlier release's history stays readable under its key: {binding}"
+    );
+    let execution = deployment
+        .read(
+            &token,
+            "verification/executions/00000000-0000-7000-8000-000000000022",
+        )
+        .await;
+    assert_eq!(execution["status"], "completed", "{execution}");
+    assert_eq!(
+        execution["dispatches"][0]["status"], "delivered",
+        "what a retired Operator sent stays in history: {execution}"
     );
 }

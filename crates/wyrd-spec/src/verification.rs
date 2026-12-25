@@ -240,7 +240,8 @@ pub struct VerificationBindingStatus {
     pub last_activated_at: Option<DateTime<Utc>>,
     /// Latest execution admitted for this binding by queue admission order;
     /// retries do not create a new admission. Read its status, result, and
-    /// dispatches through execution status.
+    /// dispatches through execution status. Null before any admission, and to a
+    /// caller without `executions:read` on the Card that execution verified.
     pub last_execution_id: Option<ExecutionId>,
     /// Pinned end timing and source bindings of a `group_end` binding; null
     /// for any other binding.

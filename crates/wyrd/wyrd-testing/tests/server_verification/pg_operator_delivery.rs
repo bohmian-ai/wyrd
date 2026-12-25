@@ -23,6 +23,7 @@ use uuid::Uuid;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 use wyrd_kms::{KmsConfig, WyrdKms};
+use wyrd_runtime::builtin_roles::BUILTIN_ROLES;
 use wyrd_server::state::AppState;
 use wyrd_server_auth::operators::OperatorSecrets;
 use wyrd_server_verification::engines::EngineOutcome;
@@ -31,7 +32,7 @@ use wyrd_server_verification::operators::ProviderEndpoints;
 use wyrd_server_verification::runner::EngineScript;
 use wyrd_server_verification::{CapabilityCrash, RuntimeLimits, VerificationRuntime};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::PrincipalId;
+use wyrd_spec::auth::{Action, PrincipalId, Resource};
 use wyrd_spec::card::drift::DriftMethod;
 use wyrd_spec::card::operator::Reaction;
 use wyrd_spec::card::verifier::Check;
@@ -44,7 +45,7 @@ use wyrd_spec::verification::execution::{
 };
 use wyrd_spec::verification::{DriftReport, DriftVerdict, FeatureDriftReport, VerificationVerdict};
 use wyrd_sql::queries::auth::advance_authorization_revision;
-use wyrd_sql::queries::destinations::{find_destination, update_destination};
+use wyrd_sql::queries::destinations::{find_destinations, update_destination};
 use wyrd_testing::kms::{TransitFixture, transit_config};
 use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::VerificationFixture;
@@ -530,6 +531,50 @@ impl Delivery {
         .execute(&self.assertion)
         .await
         .expect("retries come due");
+    }
+
+    /// What each dispatch of `run` froze of its destination, keyed by reaction
+    /// digest: the effective channel, destination name and revision, and whose
+    /// message it carries.
+    ///
+    /// # Panics
+    /// Panics when the read fails or a dispatch froze no destination.
+    async fn provenance(&self, run: ExecutionId) -> BTreeMap<String, (Value, String, i64, String)> {
+        let rows: Vec<(String, Value, String, i64, String)> = sqlx::query_as(
+            "SELECT operator_digest, channel, destination_name, destination_revision, \
+                    message_source \
+               FROM wyrd.operator_dispatches WHERE execution_id = $1",
+        )
+        .bind(run.as_uuid())
+        .fetch_all(&self.assertion)
+        .await
+        .expect("dispatch provenance reads");
+        rows.into_iter()
+            .map(|(digest, channel, name, revision, source)| {
+                (digest, (channel, name, revision, source))
+            })
+            .collect()
+    }
+
+    /// Every request the mock ever received, on any route, in arrival order:
+    /// method, URL and body.
+    ///
+    /// # Panics
+    /// Panics when request recording is disabled.
+    async fn ledger(&self) -> Vec<(String, String, Vec<u8>)> {
+        self.mock
+            .received_requests()
+            .await
+            .expect("requests are recorded")
+            .into_iter()
+            .map(|request| {
+                (
+                    request.method.to_string(),
+                    request.url.to_string(),
+                    request.body,
+                )
+            })
+            .collect()
     }
 
     /// Bodies of every request the mock received at `route`.
@@ -1626,21 +1671,25 @@ async fn ambiguous_pagerduty_retry_reuses_the_dedup_key() {
     );
 }
 
-/// A retry sends what its dispatch froze: after the provider fails, the
-/// destination is edited to another channel and message, and the second
-/// attempt still posts the original channel and rendered message under the
-/// same dispatch ID. A run that fails after the edit uses the new target.
+/// A retry sends what its dispatch froze: after the provider fails, both
+/// destinations are edited to another channel and message, and the second
+/// attempts still post the original channel and rendered message under the
+/// same dispatch IDs, with the stored destination identity, revision and
+/// message source unchanged. A run that fails after the edit uses the new
+/// target and revision. A binding's own message is recorded as the binding's
+/// and outlives the edit of the destination's.
 ///
 /// # Panics
-/// Panics when the retry follows the edited destination, the dispatch is
-/// replaced, or a later run keeps the old target.
+/// Panics when a retry follows the edited destination, a dispatch is
+/// replaced or its frozen provenance changes, or a later run keeps the old
+/// target.
 #[tokio::test]
 async fn retry_delivers_the_frozen_destination_after_an_edit() {
     let delivery = Delivery::start().await;
     Mock::given(method("POST"))
         .and(path("/slack"))
         .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(1)
+        .up_to_n_times(2)
         .with_priority(1)
         .mount(&delivery.mock)
         .await;
@@ -1649,14 +1698,27 @@ async fn retry_delivers_the_frozen_destination_after_an_edit() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
         .mount(&delivery.mock)
         .await;
+    let channel = |id: &str, text: &str| {
+        json!({ "kind": "slack", "connection": "ops-slack", "channel_id": id,
+                "text": format!("{text} {{{{execution_id}}}}") })
+    };
     let posted = delivery
         .reaction(
             "alerts",
-            json!({ "kind": "notify", "channel": { "kind": "slack", "connection": "ops-slack",
-                    "channel_id": "CBEFORE", "text": "before {{execution_id}}" } }),
+            json!({ "kind": "notify", "channel": channel("CBEFORE", "before") }),
         )
         .await;
-    delivery.fail_binding("owner", &[&posted]).await;
+    delivery
+        .reaction(
+            "pages",
+            json!({ "kind": "notify", "channel": channel("PBEFORE", "before") }),
+        )
+        .await;
+    let overridden = Attached::new(json!({ "kind": "destination", "destination": "pages",
+        "message": "bound {{execution_id}}" }));
+    delivery
+        .fail_binding("owner", &[&posted, &overridden])
+        .await;
     let running = delivery.spawn(
         delivery.server.state(),
         &Delivery::limits(),
@@ -1665,9 +1727,30 @@ async fn retry_delivers_the_frozen_destination_after_an_edit() {
     );
     let run = delivery.new_run(&[]).await;
     let first = delivery
-        .wait_dispatches(run, 1, |row| row.status == "retrying")
-        .await[&posted.digest]
-        .clone();
+        .wait_dispatches(run, 2, |row| row.status == "retrying")
+        .await;
+    let frozen = delivery.provenance(run).await;
+    let from = |id: &str, text: &str, name: &str, revision: i64, source: &str| {
+        (
+            channel(id, text),
+            name.to_owned(),
+            revision,
+            source.to_owned(),
+        )
+    };
+    assert_eq!(
+        frozen,
+        BTreeMap::from([
+            (
+                posted.digest.clone(),
+                from("CBEFORE", "before", "alerts", 1, "destination")
+            ),
+            (
+                overridden.digest.clone(),
+                from("PBEFORE", "bound", "pages", 1, "binding")
+            ),
+        ])
+    );
 
     let tenant = delivery.server.data_tenant_id();
     let mut conn = delivery
@@ -1675,67 +1758,98 @@ async fn retry_delivers_the_frozen_destination_after_an_edit() {
         .tenant_conn_for(tenant)
         .await
         .expect("tenant connection opens");
-    let stored = find_destination(&mut conn, &"alerts".parse().expect("destination name"))
+    for (name, id) in [("alerts", "CAFTER"), ("pages", "PAFTER")] {
+        let stored = find_destinations(&mut conn, &[name])
+            .await
+            .expect("destination reads")
+            .pop()
+            .expect("destination exists");
+        update_destination(
+            &mut conn,
+            &stored,
+            &serde_json::from_value(channel(id, "after")).expect("channel parses"),
+            OperatorConnectionStatus::Active,
+            PrincipalId::new(Uuid::now_v7()),
+        )
         .await
-        .expect("destination reads")
-        .expect("destination exists");
-    update_destination(
-        &mut conn,
-        &stored,
-        &serde_json::from_value(json!({ "kind": "slack", "connection": "ops-slack",
-            "channel_id": "CAFTER", "text": "after {{execution_id}}" }))
-        .expect("channel parses"),
-        OperatorConnectionStatus::Active,
-        PrincipalId::new(Uuid::now_v7()),
-    )
-    .await
-    .expect("destination updates")
-    .expect("the observed revision is current");
+        .expect("destination updates")
+        .expect("the observed revision is current");
+    }
     conn.commit().await.expect("edit commits");
 
     delivery.make_retries_due(run).await;
     let retried = delivery
-        .wait_dispatches(run, 1, |row| row.status == "delivered")
-        .await[&posted.digest]
-        .clone();
+        .wait_dispatches(run, 2, |row| row.status == "delivered")
+        .await;
+    for reaction in [&posted, &overridden] {
+        assert_eq!(
+            (
+                retried[&reaction.digest].dispatch_id,
+                retried[&reaction.digest].attempts
+            ),
+            (first[&reaction.digest].dispatch_id, 2)
+        );
+    }
     assert_eq!(
-        (retried.dispatch_id, retried.attempts),
-        (first.dispatch_id, 2)
+        delivery.provenance(run).await,
+        frozen,
+        "neither the edit nor the retry rewrites what the dispatch froze"
     );
-    delivery.fail_binding("later", &[&posted]).await;
+    delivery
+        .fail_binding("later", &[&posted, &overridden])
+        .await;
     let later = delivery.new_run(&[run]).await;
     delivery
-        .wait_dispatches(later, 1, |row| row.status == "delivered")
+        .wait_dispatches(later, 2, |row| row.status == "delivered")
         .await;
+    assert_eq!(
+        delivery.provenance(later).await,
+        BTreeMap::from([
+            (
+                posted.digest.clone(),
+                from("CAFTER", "after", "alerts", 2, "destination")
+            ),
+            (
+                overridden.digest.clone(),
+                from("PAFTER", "bound", "pages", 2, "binding")
+            ),
+        ])
+    );
     running.stop().await;
 
-    let posts: Vec<(Value, Value)> = delivery
+    let mut posts: Vec<(String, String)> = delivery
         .requests("/slack")
         .await
         .iter()
         .map(|post| {
             let body = post.body_json::<Value>().expect("slack JSON");
-            (body["channel"].clone(), body["text"].clone())
+            let text = |field: &str| body[field].as_str().expect("slack text").to_owned();
+            (text("channel"), text("text"))
         })
         .collect();
-    let before = (json!("CBEFORE"), json!(format!("before {run}")));
+    posts.sort();
+    let post = |id: &str, text: String| (id.to_owned(), text);
     assert_eq!(
         posts,
         vec![
-            before.clone(),
-            before,
-            (json!("CAFTER"), json!(format!("after {later}")))
+            post("CAFTER", format!("after {later}")),
+            post("CBEFORE", format!("before {run}")),
+            post("CBEFORE", format!("before {run}")),
+            post("PAFTER", format!("bound {later}")),
+            post("PBEFORE", format!("bound {run}")),
+            post("PBEFORE", format!("bound {run}")),
         ]
     );
 }
 
-/// Authority is resolved again for every attempt: once the owner's
-/// `destinations:invoke` is revoked, both the notification and the HTTP
-/// request that were waiting to retry fail `authority_refused`, and neither
-/// provider is called again.
+/// Authority is resolved again for every attempt: once the owner loses
+/// `destinations:invoke` alone, keeping every other operation its Role
+/// carried, both the notification and the HTTP request that were waiting to
+/// retry fail `authority_refused`, and no provider request of any kind is
+/// sent.
 ///
 /// # Panics
-/// Panics when a revoked owner's retry calls a provider or settles
+/// Panics when a revoked owner's retry sends any provider request or settles
 /// differently.
 #[tokio::test]
 async fn revoked_owner_stops_the_retry_before_the_provider() {
@@ -1759,21 +1873,41 @@ async fn revoked_owner_stops_the_retry_before_the_provider() {
         .wait_dispatches(run, 2, |row| row.status == "retrying")
         .await;
 
+    let sent = delivery.ledger().await;
+    assert_eq!(sent.len(), 2, "each provider was tried once: {sent:?}");
     let account = delivery
         .seed
         .runtime_account("owner")
         .await
         .expect("runtime account reads");
+    let kept: Vec<_> = BUILTIN_ROLES
+        .iter()
+        .find(|role| role.name == "workload")
+        .expect("the workload Role is built in")
+        .operations
+        .iter()
+        .filter(|held| (&held.resource, &held.action) != (&Resource::Destinations, &Action::Invoke))
+        .collect();
+    delivery
+        .server
+        .seed_role("workload_silent", &kept)
+        .await
+        .expect("the narrowed Role seeds");
     let mut conn = delivery
         .server
         .tenant_conn_for(delivery.server.data_tenant_id())
         .await
         .expect("tenant connection opens");
-    sqlx::query("DELETE FROM wyrd.auth_role_bindings WHERE service_account_id = $1")
-        .bind(account.as_uuid())
-        .execute(&mut **conn.transaction())
-        .await
-        .expect("grants are revoked");
+    let narrowed = sqlx::query(
+        "UPDATE wyrd.auth_role_bindings \
+            SET role_id = (SELECT id FROM wyrd.auth_roles WHERE name = 'workload_silent') \
+          WHERE service_account_id = $1",
+    )
+    .bind(account.as_uuid())
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("the invoke grant is revoked");
+    assert_eq!(narrowed.rows_affected(), 1, "one Role carried it");
     advance_authorization_revision(&mut conn)
         .await
         .expect("the revocation is announced");
@@ -1790,9 +1924,11 @@ async fn revoked_owner_stops_the_retry_before_the_provider() {
             Some("authority_refused")
         );
     }
-    for route in ["/slack", "/hook/down"] {
-        assert_eq!(delivery.requests(route).await.len(), 1, "{route}");
-    }
+    assert_eq!(
+        delivery.ledger().await,
+        sent,
+        "the refused retry sends nothing anywhere"
+    );
 }
 
 /// Connection authority is resolved per attempt inside the dispatch's tenant:

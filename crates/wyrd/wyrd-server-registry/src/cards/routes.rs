@@ -470,10 +470,11 @@ pub async fn declare_card_http(
         // This check is intentionally route-local: authentication answers "who is
         // calling?" while this capability check answers "may they declare cards?".
         service::authorize_declared_families(&state, &caller, &body)?;
-        service::authorize_reactions(&state, &caller, &body).await?;
+        let reactions = service::authorize_reactions(&state, &caller, &body).await?;
         let idempotency_key = extract_required_idempotency_key(&headers)?;
         let response =
-            service::declare_card(&state, &caller, idempotency_key.as_str(), body).await?;
+            service::declare_card(&state, &caller, idempotency_key.as_str(), body, reactions)
+                .await?;
         Ok((StatusCode::CREATED, Json(response)))
     }
     .await;

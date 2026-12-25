@@ -575,8 +575,8 @@ const INSERT_DISPATCH_SQL: &str = r"
       FROM wyrd.verifier_executions e
       JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
       JOIN wyrd.cards s ON s.card_uid = e.card_uid
-      LEFT JOIN wyrd.verification_binding_destinations r
-        ON r.binding_id = e.binding_id AND r.reaction_digest = $4
+      LEFT JOIN wyrd.card_destination_references r
+        ON r.owner_card_uid = e.owner_card_uid AND r.reaction_digest = $4
       LEFT JOIN wyrd.destinations d ON d.destination_id = r.destination_id
      WHERE e.execution_id = $2
     ON CONFLICT DO NOTHING
@@ -695,20 +695,31 @@ const DISPATCHES_SQL: &str = r"
      ORDER BY dispatch_id
 ";
 
-/// Read a binding's frozen targets, readiness, and latest admitted execution.
+/// Read a binding's frozen targets, readiness, and latest admitted execution,
+/// with the permission scope of its owner Card and of that execution's Card.
 ///
-/// Every bound execution's identity is minted time-ordered at admission, so
-/// identity order is admission order and `verifier_runs_by_binding` yields the
-/// newest without a sort; a retry keeps its row, so it never becomes a newer
-/// admission.
+/// Latest means last admitted by the database clock, which several servers
+/// share; execution identities carry each server's own clock and only break a
+/// tie. `verifier_executions_by_binding` yields it without a sort. A retry
+/// keeps its row, so it never becomes a newer admission.
 const BINDING_TARGETS_SQL: &str = r"
     SELECT b.card_uid, b.verifier_card_uid,
            wyrd.verifier_readiness(b.verifier_card_uid) AS readiness,
-           (SELECT e.execution_id FROM wyrd.verifier_executions e
-             WHERE e.binding_id = b.binding_id
-             ORDER BY e.execution_id DESC LIMIT 1) AS last_execution_id,
+           last.execution_id AS last_execution_id,
+           jsonb_build_object('version',
+                jsonb_build_object('kind', o.kind, 'name', o.name, 'uid', o.card_uid))
+           AS owner_scope,
+           CASE WHEN s.card_uid IS NOT NULL THEN jsonb_build_object('version',
+                jsonb_build_object('kind', s.kind, 'name', s.name, 'uid', s.card_uid))
+           END AS last_execution_scope,
            b.group_end, b.schedule_cron, b.schedule_tz
       FROM wyrd.verification_bindings b
+      JOIN wyrd.cards o ON o.card_uid = b.owner_card_uid
+      LEFT JOIN LATERAL (
+           SELECT e.execution_id, e.card_uid FROM wyrd.verifier_executions e
+            WHERE e.binding_id = b.binding_id
+            ORDER BY e.created_at DESC, e.execution_id DESC LIMIT 1) last ON TRUE
+      LEFT JOIN wyrd.cards s ON s.card_uid = last.card_uid
      WHERE b.binding_id = $1
 ";
 
@@ -723,6 +734,10 @@ struct BindingTargetsRow {
     readiness: String,
     /// Newest execution the binding admitted.
     last_execution_id: Option<Uuid>,
+    /// Exact-version scope of the owner Card.
+    owner_scope: Json<CardPermissionScope>,
+    /// Exact-version scope of the Card that execution verified.
+    last_execution_scope: Option<Json<CardPermissionScope>>,
     /// Pinned `group_end` settings.
     group_end: Option<Json<GroupEndSettings>>,
     /// Authored five-field cron of a `schedule` binding.
@@ -1823,6 +1838,19 @@ impl TerminalStatus {
             Self::Errored => "errored",
         }
     }
+}
+
+/// One binding's status read, with the scopes the caller authorizes on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BindingStatus {
+    /// The binding's projection, naming its latest execution whoever reads it.
+    pub status: VerificationBindingStatus,
+    /// The owner Card's exact scope, which authorizes reading the definition.
+    pub owner_scope: CardPermissionScope,
+    /// The exact scope of the Card the latest execution verified, the trusted
+    /// parent that authorizes naming that execution; `None` when the binding
+    /// never admitted one or its Card is gone.
+    pub last_execution_scope: Option<CardPermissionScope>,
 }
 
 /// One execution's status read, with the identities the caller authorizes on.
@@ -3495,7 +3523,8 @@ impl VerifierExecutionQueue {
     /// applies), generic Verifier readiness, the declared cadence and zone,
     /// the schedule cursor, the owner's
     /// last qualifying exchange, and the latest admitted execution. An
-    /// unknown or other-tenant binding is `Ok(None)`.
+    /// unknown or other-tenant binding is `Ok(None)`. The scopes beside the
+    /// projection are what the caller authorizes before serving it.
     ///
     /// # Errors
     /// Returns the database error when a read fails, or a decode error when a
@@ -3504,7 +3533,7 @@ impl VerifierExecutionQueue {
         &self,
         conn: &mut TenantConn<'_>,
         binding_id: BindingId,
-    ) -> Result<Option<VerificationBindingStatus>, SqlxError> {
+    ) -> Result<Option<BindingStatus>, SqlxError> {
         timed("binding_status", async {
             let Some(activity) = binding_activity(conn, binding_id, self.inactivity).await? else {
                 return Ok(None);
@@ -3513,7 +3542,7 @@ impl VerifierExecutionQueue {
                 .bind(binding_id.as_uuid())
                 .fetch_one(&mut **conn.transaction())
                 .await?;
-            Ok(Some(VerificationBindingStatus {
+            let status = VerificationBindingStatus {
                 binding_id,
                 owner_card_uid: activity.owner_card_uid,
                 card_uid: stored(CardUid::from_uuid(targets.card_uid))?,
@@ -3531,6 +3560,11 @@ impl VerifierExecutionQueue {
                     .map(|id| stored(ExecutionId::new(id)))
                     .transpose()?,
                 group_end: targets.group_end.map(|Json(settings)| settings),
+            };
+            Ok(Some(BindingStatus {
+                status,
+                owner_scope: targets.owner_scope.0,
+                last_execution_scope: targets.last_execution_scope.map(|Json(scope)| scope),
             }))
         })
         .await
@@ -4468,7 +4502,7 @@ mod pg_tests {
         assert!(!plan.to_string().contains("Sort"), "no sort: {plan}");
         for (node, index) in execution_reads(&plan) {
             assert!(
-                index == "verifier_runs_by_binding",
+                index == "verifier_executions_by_binding",
                 "{node} via {index} in {plan}"
             );
         }

@@ -49,17 +49,18 @@ const PROJECT_BINDING_SQL: &str = r"
     RETURNING binding_id
 ";
 
-/// Reference the destinations one binding reacts through.
+/// Reference the destinations one Card version's bindings react through.
 ///
 /// The restricting foreign key then refuses removal of each destination, and
-/// refuses this insert when the destination was removed meanwhile.
+/// refuses this insert when the destination was removed meanwhile. Bindings
+/// that share one authored reaction share its row.
 const REFERENCE_DESTINATIONS_SQL: &str = r"
-    INSERT INTO wyrd.verification_binding_destinations
-        (data_tenant_id, binding_id, reaction_digest, destination_id, message)
+    INSERT INTO wyrd.card_destination_references
+        (data_tenant_id, owner_card_uid, reaction_digest, destination_id, message)
     SELECT wyrd.current_tenant(), $1, r.reaction_digest, r.destination_id, r.message
       FROM UNNEST($2::text[], $3::uuid[], $4::text[])
            AS r(reaction_digest, destination_id, message)
-    ON CONFLICT (data_tenant_id, binding_id, reaction_digest) DO NOTHING
+    ON CONFLICT (data_tenant_id, owner_card_uid, reaction_digest) DO NOTHING
 ";
 
 /// List one owner Card version's binding identities in identity order.
@@ -320,27 +321,22 @@ pub struct NewBinding {
     pub verifier_card_uid: CardUid,
     /// Canonical digest of the authored activation.
     pub trigger_digest: String,
-    /// Effective reactions in authored order: `on_failure` for a
-    /// schedule binding, `on_verdict_change` for a group_end binding.
-    pub reactions: Vec<NewReaction>,
+    /// Canonical digests of the effective reactions, their frozen identities,
+    /// in authored order: `on_failure` for a schedule binding,
+    /// `on_verdict_change` for a group_end binding.
+    pub reactions: Vec<String>,
     /// How the binding activates; its cursor stays null until the owner
     /// activates.
     pub activation: BindingActivation,
 }
 
-/// One reaction of a projected binding.
-#[derive(Debug, Clone)]
-pub struct NewReaction {
-    /// Canonical digest of the authored reaction; its frozen identity.
-    pub digest: String,
-    /// The workspace destination it sends through; absent for an HTTP
-    /// request, which the owner Card carries whole.
-    pub destination: Option<NewDestinationReference>,
-}
-
 /// The destination one reaction resolved to when it was declared.
+///
+/// An HTTP reaction has none; the owner Card carries its request whole.
 #[derive(Debug, Clone)]
 pub struct NewDestinationReference {
+    /// Canonical digest of the authored reaction.
+    pub reaction_digest: String,
     /// The destination.
     pub destination_id: DestinationId,
     /// Message template replacing the destination's default.
@@ -388,13 +384,11 @@ impl BindingActivation {
 /// that already exists keeps its stored identity and frozen targets — the
 /// owner Card is immutable, so a re-projection is always of the same content
 /// — which is what makes re-apply and reordering identity-preserving. Returns
-/// the identities in input order. Each destination reaction also records a
-/// reference to its destination, at most one statement per binding.
+/// the identities in input order.
 ///
 /// # Errors
 /// Returns the database error when an insert fails, including a foreign-key
-/// violation when `owner_card_uid` names no Card, or a reaction no
-/// destination, in the caller's tenant. The
+/// violation when `owner_card_uid` names no Card in the caller's tenant. The
 /// caller's transaction then rolls back with the Card it was projecting.
 #[tracing::instrument(skip(conn, bindings), fields(operation = "verification.bindings.project", owner = %owner_card_uid))]
 pub async fn project_bindings(
@@ -408,7 +402,8 @@ pub async fn project_bindings(
         let operators: Vec<FrozenTarget> = binding
             .reactions
             .iter()
-            .map(|reaction| FrozenTarget::Digest(reaction.digest.clone()))
+            .cloned()
+            .map(FrozenTarget::Digest)
             .collect();
         let (activation, cron, tz, group_end) = binding.activation.columns();
         let id: Uuid = sqlx::query_scalar(PROJECT_BINDING_SQL)
@@ -426,38 +421,39 @@ pub async fn project_bindings(
             .bind(group_end)
             .fetch_one(&mut **conn.transaction())
             .await?;
-        reference_destinations(conn, id, &binding.reactions).await?;
         ids.push(stored_binding_id(id)?);
     }
     Ok(ids)
 }
 
-/// Record which destinations `binding_id` reacts through; writes nothing when
-/// it reacts through none.
+/// Record the destinations an owner Card version's bindings react through, in
+/// one statement; writes nothing when they react through none.
+///
+/// Every accepted binding counts, whether or not anything activates it, so a
+/// declared destination cannot be removed while a Card version names it.
 ///
 /// # Errors
 /// Returns the database error when the insert fails, including a foreign-key
-/// violation for a destination the tenant no longer has.
-async fn reference_destinations(
+/// violation for a Card or a destination the tenant does not have.
+#[tracing::instrument(skip(conn, references), fields(operation = "verification.destinations.reference", owner = %owner_card_uid))]
+pub async fn reference_destinations(
     conn: &mut TenantConn<'_>,
-    binding_id: Uuid,
-    reactions: &[NewReaction],
+    owner_card_uid: &CardUid,
+    references: &[NewDestinationReference],
 ) -> Result<(), sqlx::Error> {
-    let mut digests = Vec::new();
-    let mut destinations = Vec::new();
-    let mut messages = Vec::new();
-    for reaction in reactions {
-        if let Some(reference) = &reaction.destination {
-            digests.push(reaction.digest.as_str());
-            destinations.push(reference.destination_id.as_uuid());
-            messages.push(reference.message.as_deref());
-        }
-    }
-    if digests.is_empty() {
+    if references.is_empty() {
         return Ok(());
     }
+    let mut digests = Vec::with_capacity(references.len());
+    let mut destinations = Vec::with_capacity(references.len());
+    let mut messages = Vec::with_capacity(references.len());
+    for reference in references {
+        digests.push(reference.reaction_digest.as_str());
+        destinations.push(reference.destination_id.as_uuid());
+        messages.push(reference.message.as_deref());
+    }
     sqlx::query(REFERENCE_DESTINATIONS_SQL)
-        .bind(binding_id)
+        .bind(owner_card_uid.as_uuid())
         .bind(digests)
         .bind(destinations)
         .bind(messages)

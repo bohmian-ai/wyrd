@@ -81,6 +81,16 @@ const FIND_SQL: &str = concat!(
     " FROM wyrd.operator_connections WHERE provider = $1 AND name = $2"
 );
 
+/// Read the named connections' redacted views, holding each against change.
+/// `$1` and `$2` are aligned provider and name columns.
+const FIND_VIEWS_SQL: &str = concat!(
+    "SELECT ",
+    view_columns!(),
+    " FROM wyrd.operator_connections
+      WHERE (provider, name) IN (SELECT * FROM UNNEST($1::text[], $2::text[]))
+        FOR SHARE"
+);
+
 /// Apply one update to the exact row it was prepared from; `NULL` secret
 /// parameters keep the stored secret. No row is returned when the stored
 /// authority, status, secret version, or envelope changed since that read.
@@ -216,8 +226,8 @@ pub async fn get_connection(
 
 /// Read one connection by its tenant-unique (provider, name).
 ///
-/// Registration uses only the view; delivery also opens the sealed secret.
-/// Missing and other-tenant connections are both `Ok(None)`.
+/// Delivery uses it to open the sealed secret; registration reads only views,
+/// through [`find_connection_views`]. Missing and other-tenant connections are both `Ok(None)`.
 ///
 /// # Errors
 /// Returns the database error when the read fails, or a decode error.
@@ -232,6 +242,31 @@ pub async fn find_connection(
         .fetch_optional(&mut **conn.transaction())
         .await?;
     row.map(ConnectionRow::into_stored).transpose()
+}
+
+/// Read the redacted views of these (provider, name) connections, in no
+/// order, in one statement however many are named.
+///
+/// The sealed secret is never read. Missing and other-tenant connections are
+/// both absent from the answer. Each row stays share-locked until the caller's
+/// transaction ends, so what was read cannot change before that commit.
+///
+/// # Errors
+/// Returns the database error when the read fails, or a decode error.
+pub async fn find_connection_views<'n>(
+    conn: &mut TenantConn<'_>,
+    named: impl IntoIterator<Item = (OperatorProvider, &'n ConnectionName)>,
+) -> Result<Vec<OperatorConnectionView>, SqlxError> {
+    let (providers, names): (Vec<&'static str>, Vec<&str>) = named
+        .into_iter()
+        .map(|(provider, name)| (<&'static str>::from(provider), name.as_str()))
+        .unzip();
+    let rows: Vec<ViewRow> = sqlx::query_as(FIND_VIEWS_SQL)
+        .bind(providers)
+        .bind(names)
+        .fetch_all(&mut **conn.transaction())
+        .await?;
+    rows.into_iter().map(ViewRow::into_view).collect()
 }
 
 /// Apply one update to the connection exactly as `observed` was read.

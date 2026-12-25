@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use super::{GraphError, GraphSubmission, RootPick, identity_key, submission_card_ref};
 use crate::card::agent::AgentSpec;
 use crate::card::operator::Reaction;
+use crate::card::service::ServiceComponent;
 use crate::card::verifier::{OWNER_OCCURRENCE_KEY, VerificationBinding};
 use crate::envelope::{CardKind, Spec};
 use crate::error::WyrdError;
@@ -186,6 +187,9 @@ pub struct BindingSite<'a> {
     pub field: String,
     /// The bindings authored at this location.
     pub bindings: &'a [VerificationBinding],
+    /// The Service component occurrence the bindings verify; `None` when they
+    /// verify the owning Card itself.
+    pub component: Option<&'a ServiceComponent>,
     /// Whether the list was reached through an inline Agent body.
     ///
     /// Only a Service, a Service component occurrence, and a standalone Agent
@@ -211,6 +215,7 @@ impl Spec {
                 sites.push(BindingSite {
                     field: "spec.verified_by".to_owned(),
                     bindings: &agent.verified_by,
+                    component: None,
                     nested: false,
                 });
             }
@@ -218,6 +223,7 @@ impl Spec {
                 sites.push(BindingSite {
                     field: "spec.verified_by".to_owned(),
                     bindings: &repository.verified_by,
+                    component: None,
                     nested: false,
                 });
             }
@@ -225,12 +231,14 @@ impl Spec {
                 sites.push(BindingSite {
                     field: "spec.verified_by".to_owned(),
                     bindings: &service.verified_by,
+                    component: None,
                     nested: false,
                 });
                 for (index, component) in service.components.iter().enumerate() {
                     sites.push(BindingSite {
                         field: format!("spec.components[{index}].verified_by"),
                         bindings: &component.verified_by,
+                        component: Some(component),
                         nested: false,
                     });
                 }
@@ -258,6 +266,7 @@ fn push_nested_agent<'a>(agent: &'a AgentSpec, prefix: &str, sites: &mut Vec<Bin
     sites.push(BindingSite {
         field: format!("{prefix}.verified_by"),
         bindings: &agent.verified_by,
+        component: None,
         nested: true,
     });
 }

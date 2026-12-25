@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use vala_verify::blocks::{DriftChecks, EngineError};
 use wyrd_runtime::outbox::{OutboxFull, Reservation};
-use wyrd_runtime::permission::Action;
+use wyrd_runtime::permission::{Action, PermissionScope, Resource};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_runtime::{AcceptedAuthority, Permission};
 use wyrd_spec::DataTenantId;
@@ -44,7 +44,8 @@ use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::cards::get_card_for_reconciliation;
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Cause, EnqueueRefusal, Submission, SubmissionOutcome, VerifierExecutionQueue,
+    Admission, BindingStatus, Cause, EnqueueRefusal, Submission, SubmissionOutcome,
+    VerifierExecutionQueue,
 };
 
 use crate::cache::{Db, Target};
@@ -224,24 +225,42 @@ impl<'a> VerificationControl<'a> {
 
     /// Read one binding's identities, activity gate, readiness, and cursor.
     ///
-    /// Authorizes and audits `cards:read` standalone, then reads under the
-    /// caller's tenant.
+    /// The definition needs `cards:read` on the exact owner Card version, and
+    /// naming the latest execution separately needs `executions:read` on the
+    /// Card that execution verified: without it `last_execution_id` is absent,
+    /// as if the binding had never run. Both scopes come from the registered
+    /// rows, never from the caller, and each decision is audited.
     ///
     /// # Errors
-    /// Returns [`WyrdError::PermissionDeniedRbac`] without `cards:read`,
+    /// Returns [`WyrdError::PermissionDeniedRbac`] without any `cards:read`
+    /// grant, before anything is read;
     /// [`WyrdError::VerificationBindingNotFound`] when the tenant has no such
-    /// binding, and a registry unavailability error when the read fails.
+    /// binding or the caller may not read its owner Card, which look the same;
+    /// and a registry unavailability error when the read fails.
     pub async fn get_binding(
         &self,
         caller: &Caller,
         binding_id: BindingId,
     ) -> Result<VerificationBindingStatus, WyrdError> {
         let resource = format!("verification.binding:{binding_id}");
-        audit::authorize(
-            &self.state.auth,
-            self.state.bifrost.scribe_outbox(),
+        let not_found = || WyrdError::VerificationBindingNotFound {
+            message: "no verification binding with this ID in the caller's tenant".to_owned(),
+            details: serde_json::json!({ "binding_id": binding_id }),
+        };
+        let authorize = |required: &Permission| {
+            audit::authorize(
+                &self.state.auth,
+                self.state.bifrost.scribe_outbox(),
+                caller,
+                required,
+                GET_BINDING,
+                &resource,
+            )
+        };
+        self.require_operation(
             caller,
-            &Permission::card_read(),
+            Resource::Cards,
+            Action::Read,
             GET_BINDING,
             &resource,
         )?;
@@ -249,16 +268,25 @@ impl<'a> VerificationControl<'a> {
             .state
             .registry_tenant_conn(caller.data_tenant_id)
             .await?;
-        let status = self
+        let found = self
             .queue
             .binding_status(&mut conn, binding_id)
             .await
             .map_err(registry_db_error)?;
         conn.commit().await.map_err(registry_db_error)?;
-        status.ok_or_else(|| WyrdError::VerificationBindingNotFound {
-            message: "no verification binding with this ID in the caller's tenant".to_owned(),
-            details: serde_json::json!({ "binding_id": binding_id }),
-        })
+        let BindingStatus {
+            mut status,
+            owner_scope,
+            last_execution_scope,
+        } = found.ok_or_else(not_found)?;
+        authorize(&Permission::card_read().at(PermissionScope::Card(owner_scope)))
+            .map_err(|_| not_found())?;
+        let named = last_execution_scope
+            .is_some_and(|parent| authorize(&Permission::executions_read(parent)).is_ok());
+        if !named {
+            status.last_execution_id = None;
+        }
+        Ok(status)
     }
 
     /// Read one execution's status, dispatches, and compact result once

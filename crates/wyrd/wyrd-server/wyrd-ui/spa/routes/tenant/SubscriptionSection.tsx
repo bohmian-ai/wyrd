@@ -479,10 +479,12 @@ function Invoice({ invoice, status }: { readonly invoice: CycleInvoice; readonly
             value: (
               <>
                 {fmtExact(line.amount, currency)}
-                <span className={`${NOTE} block`}>
-                  {sold.find((plan) => plan?.name === line.plan)?.label ?? line.plan}
-                  {line.bytes != null && ` · ${fmtCapacity(line.bytes)} extra`}
-                </span>
+                {line.plans.length > 0 && (
+                  <span className={`${NOTE} block`}>
+                    {line.plans.map((name) => sold.find((plan) => plan?.name === name)?.label ?? name).join(' and ')}
+                    {line.bytes != null && ` · ${fmtCapacity(line.bytes)} extra`}
+                  </span>
+                )}
                 <span className={`${NOTE} block`}>
                   <Day at={line.from} /> to <Day at={line.to} />
                 </span>

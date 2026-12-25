@@ -7759,7 +7759,7 @@ export interface InvoiceLine {
    */
   readonly amount: Decimal;
   /**
-   * Excess bytes charged; absent on other lines.
+   * Excess bytes charged, of all its plans together; absent on other lines.
    */
   readonly bytes?: number | null;
   /**
@@ -7771,9 +7771,11 @@ export interface InvoiceLine {
    */
   readonly kind: InvoiceLineKind;
   /**
-   * Name of the plan whose price or rate applies.
+   * Names of the plans it charges for, in the order they applied: several on
+   * an excess line when they share its rate, and none on a prior-period line,
+   * which is a difference in the whole period's total.
    */
-  readonly plan: string;
+  readonly plans: readonly string[];
   /**
    * Exclusive end of that period.
    */

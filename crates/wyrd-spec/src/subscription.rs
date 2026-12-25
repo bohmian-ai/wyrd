@@ -451,9 +451,11 @@ pub struct InvoiceLine {
     pub from: DateTime<Utc>,
     /// Exclusive end of that period.
     pub to: DateTime<Utc>,
-    /// Name of the plan whose price or rate applies.
-    pub plan: String,
-    /// Excess bytes charged; absent on other lines.
+    /// Names of the plans it charges for, in the order they applied: several on
+    /// an excess line when they share its rate, and none on a prior-period line,
+    /// which is a difference in the whole period's total.
+    pub plans: Vec<String>,
+    /// Excess bytes charged, of all its plans together; absent on other lines.
     pub bytes: Option<u64>,
     /// Amount before tax.
     pub amount: Decimal,

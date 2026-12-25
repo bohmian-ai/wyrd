@@ -304,7 +304,7 @@ fn owed(
             kind: InvoiceLineKind::Renewal,
             from: next.starts_at,
             to: next.ends_at,
-            plan: renewal.plan.name.clone(),
+            plans: vec![renewal.plan.name.clone()],
             bytes: None,
             amount: renewal.base_amount.clone(),
         });
@@ -385,7 +385,7 @@ pub(super) fn settle(
                 kind: InvoiceLineKind::PriorPeriod,
                 from: previous.starts_at,
                 to: previous.ends_at,
-                plan: latest(previous)?.plan.name.clone(),
+                plans: Vec::new(),
                 bytes: None,
                 amount: undercharge.amount.clone(),
             });

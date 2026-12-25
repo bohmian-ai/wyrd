@@ -58,7 +58,7 @@ An administrator of a hosted workspace opens Usage and sees the current billing 
 | 3. Undercharge | same journey: noticed once, more than 24 hours before the next invoice adds it, absent from the third invoice |
 | 3. Overcharge, paid and unpaid | `an_overcharge_is_credited_once_whether_or_not_the_invoice_was_paid`: an upgrade confirmed after invoicing turns $51 into $49; one $2 credit is refunded, or reduces what a later collection takes |
 | 3. Reversed undercharge, invoices in different payment states | `a_reversed_shortfall_is_credited_to_the_invoice_that_added_it`: the first invoice ($51) is paid and the next carries its $1 shortfall unpaid; $49 owed then refunds $2 on the first and takes $1 off the second, leaving $51 collected, $2 refunded and $15 outstanding at the simulator |
-| 3. Billed quantities | DOM test (two excess lines, each with its plan and bytes) and the hosted browser case (`Individual · 0.586 GiB extra`) |
+| 3. Billed quantities | `charges::upgrades_add_prospectively_and_keep_what_accrued` (Individual's 5 GiB and Team's 1 GiB at one rate are one rounded 6 GiB line naming both, Growth's cheaper 2 GiB another); DOM test (`retired and Metered · 1.5 GiB extra` beside a single-plan line); hosted browser case (`Individual · 0.586 GiB extra`) |
 | 3. Invoice preserved, corrections once | `cycles::an_invoice_is_issued_once_and_an_overcharge_credited_once`; `cycles::a_shortfall_is_noticed_and_billed_on_the_next_invoice_only` |
 | 3. Actual tax and total | the billing journey (8% gives $1.25 and $16.84, exempt gives $0 and $16, not calculated leaves both absent), the credit journey ($0.20 and $2.20), the DOM test and both hosted browser cases |
 
@@ -131,5 +131,16 @@ After the second review's three fixes (credit on the charging invoice, `schedule
 | `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_CAPTURE_DIR=/tmp/t030/shots WYRD_UI_VISUAL_OUT_DIR=/tmp/t030/shots WYRD_UI_FILTER='^hosted: ' mise run test:identity:ui` | 2 browser cases, 56 captures refreshed |
 | `WYRD_REQUIRE_SPA=1 cargo clippy --locked -p wyrd-spec -p wyrd-sql -p wyrd-server-platform -p wyrd-server -p wyrd-testing --all-targets -- -D warnings` | no warnings |
 | `mise run codegen:check`, `mise run fmt:check`, `scripts/check_tenant_isolation.py` | pass |
+
+After the third review's fix (an invoice line names every plan whose excess it includes; a prior-period line, a difference in the period's total, names none), what it affects was rerun, all pass:
+
+| Command | Outcome |
+|---|---|
+| `cargo nextest run --locked -p wyrd-gateway -p wyrd-server-platform --lib -E 'test(charges::) \| test(tenant_policy::cycles)'` | 6 of 6 |
+| `mise run dev:journey -- server_platform 'test(platform_admin_e2e::tenant_policy::subscription::cycles)'` | 5 of 5 |
+| `mise run ui:check` | 175 tests |
+| the hosted browser command above | 2 browser cases; a first run filtered to one of them failed the driver's own charge check, which needs both |
+| `WYRD_REQUIRE_SPA=1 cargo clippy --locked -p wyrd-spec -p wyrd-gateway -p wyrd-server-platform -p wyrd-testing --all-targets -- -D warnings` | no warnings |
+| `mise run codegen:check`, `mise run fmt:check` | pass |
 
 `mise run dev:journey -- scribe 'test(ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_outage)'` passed 1 of 1 on `1ed5d4e862` and was not rerun; nothing it covers changed since.

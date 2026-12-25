@@ -56,8 +56,10 @@ pub fn prorate(
 /// Excess bytes accepted at one rate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RatedExcess<'a> {
-    /// Plan whose rate applies.
+    /// First plan at the rate, which prices the excess.
     plan: &'a SubscriptionPlan,
+    /// Names of every plan whose excess is included, in the order they applied.
+    plans: Vec<&'a str>,
     /// Bytes beyond the allowance.
     bytes: u64,
 }
@@ -119,9 +121,15 @@ impl<'a> CycleCharges<'a> {
                 .iter_mut()
                 .find(|line| rate(line.plan) == rate(&segment.plan))
             {
-                Some(line) => line.bytes += bytes,
+                Some(line) => {
+                    line.bytes += bytes;
+                    if !line.plans.contains(&segment.plan.name.as_str()) {
+                        line.plans.push(&segment.plan.name);
+                    }
+                }
                 None => charges.excess.push(RatedExcess {
                     plan: &segment.plan,
+                    plans: vec![&segment.plan.name],
                     bytes,
                 }),
             }
@@ -151,7 +159,7 @@ impl<'a> CycleCharges<'a> {
                 kind: InvoiceLineKind::Excess,
                 from,
                 to,
-                plan: line.plan.name.clone(),
+                plans: line.plans.iter().map(ToString::to_string).collect(),
                 bytes: Some(line.bytes),
                 amount: line.cost().to_invoice_decimal(&line.plan.pricing.currency),
             })
@@ -263,6 +271,7 @@ mod tests {
     /// $5 already accrued stays and the addition never pays for it. Two more
     /// GiB leave 35.5 GiB and the listed $37. With a quarter left, Team to
     /// Growth costs $50 and adds 100 GiB, and only later excess is cheaper.
+    /// Individual's and Team's excess share a rate, so one line names both.
     ///
     /// # Panics
     /// Panics when a price, allowance or total differs.
@@ -299,11 +308,14 @@ mod tests {
             .invoice_lines(day(0), day(30));
         let amounts: Vec<_> = lines
             .iter()
-            .map(|line| (line.bytes, line.amount.as_str()))
+            .map(|line| (line.plans.join("+"), line.bytes, line.amount.as_str()))
             .collect();
         assert_eq!(
             amounts,
-            [(Some(6 * GIB), "6"), (Some(2 * GIB), "1.5")],
+            [
+                ("Individual+Team".to_owned(), Some(6 * GIB), "6"),
+                ("Growth".to_owned(), Some(2 * GIB), "1.5")
+            ],
             "one line per rate"
         );
     }

@@ -132,7 +132,7 @@ test.each<[string, BillingReceipt | null, BillingReceipt | null, string[]]>([
   ['without a tax calculation', { ...PAID, tax: null, total: null }, { ...PAID, tax: null, total: null }, ['TaxNot available yet', 'TotalNot available yet', 'Refunded$0.20 before tax']],
   ['during an outage', null, null, ['TaxNot available yet', 'TotalNot available yet', 'PaymentWaiting for the billing service', 'Credit waiting$0.20 before tax']],
 ])('an invoice %s says only what the provider confirmed', async (_, receipt, returned, texts) => {
-  const line = { from: TERM.starts_at, to: TERM.ends_at, plan: 'metered', bytes: null };
+  const line = { from: TERM.starts_at, to: TERM.ends_at, plans: ['metered'], bytes: null };
   const { host } = await shown({
     term: TERM,
     invoice: {
@@ -141,7 +141,7 @@ test.each<[string, BillingReceipt | null, BillingReceipt | null, string[]]>([
       currency: 'USD',
       lines: [
         { ...line, kind: 'renewal', amount: '15' },
-        { ...line, kind: 'excess', plan: 'retired', bytes: 1.5 * GIB, amount: '0.39' },
+        { ...line, kind: 'excess', plans: ['retired', 'metered'], bytes: 1.5 * GIB, amount: '0.39' },
         { ...line, kind: 'excess', bytes: 0.5 * GIB, amount: '0.2' },
       ],
       subtotal: '15.59',
@@ -151,5 +151,5 @@ test.each<[string, BillingReceipt | null, BillingReceipt | null, string[]]>([
     credits: [{ credit_id: TERM.operation_id!, created_at: AT, prior_period: false, amount: '0.2', receipt: returned }],
     undercharge: { amount: '1', noticed_at: AT },
   });
-  for (const text of ['$15.00Metered', '$0.39retired · 1.5 GiB extra', '$0.20Metered · 0.5 GiB extra', '$15.59', '$1.00 will be added to the invoice after Feb 1, 2026', ...texts]) expect(host.textContent).toContain(text);
+  for (const text of ['$15.00Metered', '$0.39retired and Metered · 1.5 GiB extra', '$0.20Metered · 0.5 GiB extra', '$15.59', '$1.00 will be added to the invoice after Feb 1, 2026', ...texts]) expect(host.textContent).toContain(text);
 });

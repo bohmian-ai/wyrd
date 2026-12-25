@@ -1114,13 +1114,16 @@ mod tests {
     /// One completed storage object write at `path`, and the receiver its
     /// acknowledgement fires.
     fn object(path: &str) -> (ScribeWrite, tokio::sync::oneshot::Receiver<()>) {
+        let recorded_at = chrono::Utc::now();
         let fact = ObjectFact {
             storage_path: path.to_owned(),
             backend: StorageBackendKind::Local,
             size_bytes: 1,
             origin: ObjectOrigin::CardFile,
             state: ObjectState::Completed,
-            recorded_at: chrono::Utc::now(),
+            recorded_at,
+            recorder_id: uuid::Uuid::now_v7(),
+            began_at: recorded_at,
             card_uid: Some(uid()),
             relative_path: Some("a.txt".to_owned()),
             detail: ObjectDetail {

@@ -33,7 +33,10 @@ use wyrd_spec::vala::api::PhysicalLayoutWire;
 /// logical intake, set only by the writer that accepted its bytes; object
 /// content is never ingress, and storage accounting reads each physical
 /// object's latest recorded state. `recorded_at`
-/// is the confirmed-effect instant, preserved by a replayed intake. Only the
+/// is the confirmed-effect instant, preserved by a replayed intake.
+/// `began_at` is when the server issued the mutation and `recorder_id` the
+/// server incarnation that did, which together tell whether two effects on one
+/// object have a provable order. Only the
 /// server writes the table; Gate refuses public appends.
 pub struct ObjectsTable;
 
@@ -64,6 +67,8 @@ impl DomainTable for ObjectsTable {
             utf8("state", false),
             utf8(INTAKE_ID, true),
             ts_us_utc("recorded_at", false),
+            utf8("recorder_id", false),
+            ts_us_utc("began_at", false),
         ])
     }
 

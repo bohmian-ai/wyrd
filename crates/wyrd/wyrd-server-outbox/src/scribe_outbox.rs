@@ -497,6 +497,7 @@ fn object_row(fact: &wyrd_spec::storage::ObjectFact) -> StagedRow {
     });
     let card_uid = fact.card_uid.as_ref().map(ToString::to_string);
     let backend = fact.backend.to_string();
+    let recorder = fact.recorder_id.to_string();
     let cells = STORAGE_OBJECT_SCHEMA
         .fields()
         .iter()
@@ -514,6 +515,8 @@ fn object_row(fact: &wyrd_spec::storage::ObjectFact) -> StagedRow {
             "state" => Cell::text(Some(fact.state.as_str())),
             INTAKE_ID => Cell::text(fact.detail.intake_id.as_deref()),
             "recorded_at" => Cell::Micros(Some(fact.recorded_at.timestamp_micros())),
+            "recorder_id" => Cell::text(Some(recorder.as_str())),
+            "began_at" => Cell::Micros(Some(fact.began_at.timestamp_micros())),
             _ => Cell::text(None::<&str>),
         })
         .collect();

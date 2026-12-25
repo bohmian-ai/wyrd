@@ -224,10 +224,16 @@ test('available: a usage-only member reads, switches and exports exact usage for
   await settledReads(recorder, 0);
   expect(await source('Traces').getAttribute('aria-pressed'), 'the hidden source stays hidden').toBe('false');
 
-  // The session is this workspace's alone.
+  // The session is this workspace's alone: another's page asks who is signed in there and how to sign in, and nothing else.
   await page.goto(usagePage(otherTenant));
   await page.waitForURL((url) => url.pathname === `/t/${otherTenant}/login`);
+  await recorder.waitForSettled();
   expect(await region(page, 'Accepted ingress').count()).toBe(0);
+  const asked = recorder.all().filter(({ category, resourceType }) => !['module', 'asset'].includes(category) && resourceType !== 'document');
+  expect(asked.map(({ method, path }) => `${method} ${path}`)).toEqual([
+    `GET /auth/browser/session?tenant=${otherTenant}`,
+    `GET /auth/browser/methods?tenant=${otherTenant}`,
+  ]);
   await page.context().close();
 }, timeout);
 
@@ -277,9 +283,11 @@ test('available: bytes past 2^53 stay exact in the totals, the table and the exp
 }, timeout);
 
 test('unavailable: unreadable accounting is a problem, never zero', async () => {
-  const { page } = await signedIn(reader);
+  const { page, recorder } = await signedIn(reader);
   await page.goto(usagePage(tenant));
   await showsOnly(page, 'Usage is unavailable', 'You can’t read usage');
+  // The first attempt and its two retries, then nothing more.
+  await settledReads(recorder, 3, { cold: true });
   await capture(page, 'unavailable');
   await page.context().close();
 }, timeout);

@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use uuid::Uuid;
 use wyrd_spec::storage::{ObjectOrigin, ObjectState, StorageBackendKind};
 
 use crate::storage::coverage::CLOCK_BOUND;
@@ -17,9 +18,7 @@ use crate::storage::coverage::CLOCK_BOUND;
 /// One UTC hour.
 pub(crate) const HOUR: TimeDelta = TimeDelta::hours(1);
 
-/// The most two servers' clocks can differ by: effects further apart are
-/// ordered by when they were recorded, closer ones only when they also
-/// arrived in that order.
+/// The most two servers' clocks can differ by.
 pub(crate) const ORDER_BOUND: TimeDelta =
     TimeDelta::seconds((CLOCK_BOUND.as_secs() * 2).cast_signed());
 
@@ -56,8 +55,11 @@ pub(crate) struct Effect {
     pub(crate) size_bytes: i64,
     /// When it was confirmed.
     pub(crate) recorded_at: DateTime<Utc>,
-    /// When its record first arrived.
-    pub(crate) arrived_at: DateTime<Utc>,
+    /// The recorder that saw it.
+    pub(crate) recorder: Uuid,
+    /// When it was issued; the backend applied it between this and
+    /// [`Self::recorded_at`].
+    pub(crate) began_at: DateTime<Utc>,
 }
 
 impl Effect {
@@ -73,15 +75,21 @@ impl Effect {
     }
 
     /// When the first of one object's `effects`, sorted by [`Self::sort`],
-    /// that has no provable order with a later one was recorded.
-    pub(crate) fn first_unordered(effects: &[Self]) -> Option<DateTime<Utc>> {
-        effects.iter().enumerate().find_map(|(index, effect)| {
-            effects[index + 1..]
-                .iter()
-                .take_while(|next| next.recorded_at - effect.recorded_at <= ORDER_BOUND)
-                .any(|next| effect.unordered(next))
-                .then_some(effect.recorded_at)
-        })
+    /// that has no provable order with a later one was recorded. Only later
+    /// ones at or past index `from` count, since a provably later effect
+    /// settles whatever came before it.
+    pub(crate) fn first_unordered(effects: &[Self], from: usize) -> Option<DateTime<Utc>> {
+        (from..effects.len())
+            .flat_map(|index| {
+                let (earlier, next) = (&effects[..index], &effects[index]);
+                earlier
+                    .iter()
+                    .rev()
+                    .take_while(|effect| effect.recorded_at + ORDER_BOUND >= next.began_at)
+                    .filter(|effect| effect.unordered(next))
+                    .map(|effect| effect.recorded_at)
+            })
+            .min()
     }
 
     /// What the object occupies after this effect.
@@ -95,12 +103,21 @@ impl Effect {
         }
     }
 
-    /// Whether this effect and `next`, one on the same object recorded within
-    /// [`ORDER_BOUND`] after it, have no provable order: they disagree and
-    /// either share an instant or arrived in the opposite order.
+    /// Whether this effect and `next`, one on the same object recorded no
+    /// earlier, have no provable order: they disagree and `next` may have
+    /// been issued before this one was confirmed.
+    ///
+    /// The backend applies an effect at an unknown instant between the two, so
+    /// neither when effects were confirmed nor when their records arrived says
+    /// which came first. Between two recorders their clocks may also differ by
+    /// [`ORDER_BOUND`].
     fn unordered(&self, next: &Self) -> bool {
-        self.occupies() != next.occupies()
-            && (self.recorded_at == next.recorded_at || self.arrived_at > next.arrived_at)
+        let overlaps = if self.recorder == next.recorder {
+            next.began_at < self.recorded_at
+        } else {
+            next.began_at <= self.recorded_at + ORDER_BOUND
+        };
+        self.occupies() != next.occupies() && (overlaps || self.recorded_at == next.recorded_at)
     }
 }
 
@@ -121,9 +138,8 @@ impl StorageHours {
     /// Integrates `effects` over the `count` hours from `start`.
     ///
     /// `effects` holds every effect recorded in those hours and, for each
-    /// object they change, the earlier ones that could be its state at
-    /// `start`: the last before it and any recorded within [`ORDER_BOUND`] of
-    /// that one. `opening` is the balance at `start`; `None` takes it from the
+    /// object they change, the last before `start` and any other whose order
+    /// with that one or with a later effect is not proven. `opening` is the balance at `start`; `None` takes it from the
     /// earlier effects, which must then cover every object. An effect exactly
     /// on an hour boundary belongs to the hour it starts. A repeated effect
     /// changes nothing, so a replay is not charged twice.
@@ -144,12 +160,12 @@ impl StorageHours {
         let mut held = BTreeMap::<ObjectOrigin, Balance>::new();
         let mut deltas = vec![BTreeMap::<ObjectOrigin, OriginHour>::new(); count];
         for object in effects.chunk_by(|a, b| a.object() == b.object()) {
+            let opens = object.partition_point(|effect| effect.recorded_at < start);
+            let (before, during) = object.split_at(opens);
             ambiguous_from = ambiguous_from
                 .into_iter()
-                .chain(Effect::first_unordered(object))
+                .chain(Effect::first_unordered(object, opens.saturating_sub(1)))
                 .min();
-            let (before, during) =
-                object.split_at(object.partition_point(|effect| effect.recorded_at < start));
             let mut occupied = before.last().map(Effect::occupies).unwrap_or_default();
             if let Some(last) = before.last() {
                 let balance = held.entry(last.origin).or_default();
@@ -245,7 +261,7 @@ mod tests {
     }
 
     /// A File effect on `path` that leaves `size` bytes, `None` deleting it,
-    /// recorded and arrived at `recorded_at`.
+    /// issued and confirmed at `recorded_at` by one recorder.
     fn effect(path: &str, size: Option<i64>, recorded_at: DateTime<Utc>) -> Effect {
         Effect {
             backend: StorageBackendKind::S3,
@@ -254,8 +270,17 @@ mod tests {
             state: size.map_or(ObjectState::Deleted, |_| ObjectState::Completed),
             size_bytes: size.unwrap_or(0),
             recorded_at,
-            arrived_at: recorded_at,
+            recorder: Uuid::nil(),
+            began_at: recorded_at,
         }
+    }
+
+    /// `effect` as another replica's recorder saw it, issued `seconds` before
+    /// it was confirmed.
+    fn elsewhere(mut effect: Effect, seconds: i64) -> Effect {
+        effect.recorder = Uuid::max();
+        effect.began_at -= TimeDelta::seconds(seconds);
+        effect
     }
 
     /// Integrates `effects` over two hours that open holding `opening` bytes of
@@ -327,26 +352,37 @@ mod tests {
         assert_eq!(idle[1].byte_microseconds, 100 * 60 * MINUTE);
     }
 
-    /// Two disagreeing effects at one instant, or whose arrival contradicts
-    /// their clocks within the bound, are ambiguous from the first of them;
-    /// ordered or agreeing ones are not.
+    /// Two disagreeing effects are ambiguous from the first confirmed unless
+    /// the second was provably issued after it: by the same recorder, or by
+    /// another one further apart than their clocks can differ. A write the
+    /// backend applied before a deletion but answered long after it is
+    /// confirmed second, and is not taken for the later one.
     ///
     /// # Panics
     /// Panics when an unprovable order is charged or a provable one refused.
     #[test]
     fn effects_without_a_provable_order_are_ambiguous() {
-        let late = |mut effect: Effect| {
-            effect.arrived_at += TimeDelta::minutes(1);
+        let written = || effect("a", Some(5), at(10, 0));
+        let deleted = |minutes, seconds| effect("a", None, at(minutes, seconds));
+        let slow = |mut effect: Effect| {
+            effect.began_at -= TimeDelta::seconds(3);
             effect
         };
-        let written = || effect("a", Some(5), at(10, 0));
         for (effects, expected) in [
-            (vec![written(), effect("a", None, at(10, 0))], true),
-            (vec![late(written()), effect("a", None, at(10, 2))], true),
-            (vec![late(written()), effect("a", None, at(10, 5))], false),
-            (vec![written(), effect("a", None, at(10, 2))], false),
+            (vec![written(), deleted(10, 0)], true),
+            (vec![written(), deleted(10, 2)], false),
+            (vec![written(), slow(deleted(10, 2))], true),
+            (vec![written(), elsewhere(deleted(10, 2), 0)], true),
+            (vec![written(), elsewhere(deleted(10, 5), 0)], false),
             (
-                vec![late(written()), effect("a", Some(5), at(10, 2))],
+                vec![
+                    effect("a", None, at(10, 0)),
+                    elsewhere(effect("a", Some(5), at(10, 40)), 41),
+                ],
+                true,
+            ),
+            (
+                vec![written(), elsewhere(effect("a", Some(5), at(10, 2)), 2)],
                 false,
             ),
         ] {
@@ -357,22 +393,30 @@ mod tests {
 
     /// Unordered effects on either side of the first integrated hour are
     /// ambiguous from the earlier one, before the hours begin, even when an
-    /// agreeing replay lies between them.
+    /// agreeing replay lies between them. Two that both precede the state the
+    /// hours open with are not, once a later effect settled it.
     ///
     /// # Panics
-    /// Panics when a conflict across the boundary is missed.
+    /// Panics when a conflict across the boundary is missed, or a settled one
+    /// is reported.
     #[test]
     fn a_conflict_across_the_opening_boundary_is_ambiguous() {
-        let mut written = effect("a", Some(5), at(0, -2));
-        written.arrived_at = at(1, 0);
+        let written = effect("a", Some(5), at(0, -2));
         let replayed = effect("a", Some(5), at(0, -1));
+        let deleted = elsewhere(effect("a", None, at(0, 1)), 0);
         for effects in [
-            vec![written.clone(), effect("a", None, at(0, 1))],
-            vec![written, replayed, effect("a", None, at(0, 1))],
+            vec![written.clone(), deleted.clone()],
+            vec![written.clone(), replayed, deleted],
         ] {
             let (_, ambiguous) = hours(0, effects);
             assert_eq!(ambiguous, Some(at(0, -2)));
         }
+        let settled = vec![
+            effect("a", Some(5), at(-20, 0)),
+            elsewhere(effect("a", None, at(-20, 1)), 0),
+            effect("a", Some(7), at(-10, 0)),
+        ];
+        assert_eq!(hours(0, settled).1, None);
     }
 
     /// One path on two backends is two objects: deleting one leaves the other
@@ -382,7 +426,7 @@ mod tests {
     /// Panics when either object's time or state is taken for the other's.
     #[test]
     fn one_path_on_two_backends_is_two_objects() {
-        let elsewhere = |mut effect: Effect| {
+        let on_gcs = |mut effect: Effect| {
             effect.backend = StorageBackendKind::Gcs;
             effect
         };
@@ -390,9 +434,9 @@ mod tests {
             0,
             vec![
                 effect("a", Some(5), at(-30, 0)),
-                elsewhere(effect("a", Some(7), at(-30, 0))),
+                on_gcs(effect("a", Some(7), at(-30, 0))),
                 effect("a", None, at(30, 0)),
-                elsewhere(effect("a", Some(7), at(30, 0))),
+                on_gcs(effect("a", Some(7), at(30, 0))),
             ],
         );
         assert_eq!(files[0].byte_microseconds, (5 * 30 + 7 * 60) * MINUTE);

@@ -86,29 +86,29 @@ const STORAGE_TIME_SQL: &str = "WITH events AS ( \
      WHERE state = 'completed' AND coalesce(next_at, arrow_cast($2, 'Timestamp(Microsecond, Some(\"UTC\"))')) > arrow_cast($1, 'Timestamp(Microsecond, Some(\"UTC\"))') \
      GROUP BY origin";
 
-/// Every distinct effect recorded in `[$1, $2)`, with its earliest arrival.
-const EFFECTS_SQL: &str = "SELECT backend, storage_path, origin, state, size_bytes, recorded_at, \
-     min(wyrd_ingested_at) AS arrived_at \
-     FROM bifrost.storage.objects WHERE recorded_at >= $1 AND recorded_at < $2 \
-     GROUP BY backend, storage_path, origin, state, size_bytes, recorded_at";
+/// Every distinct effect recorded in `[$1, $2)`.
+const EFFECTS_SQL: &str = "SELECT DISTINCT backend, storage_path, origin, state, size_bytes, \
+     recorded_at, recorder_id, began_at \
+     FROM bifrost.storage.objects WHERE recorded_at >= $1 AND recorded_at < $2";
 
 /// The earliest effect recorded in `[$2, $3)` that arrived at or after `$1`.
 const LATE_EFFECT_SQL: &str = "SELECT min(recorded_at) AS recorded_at \
      FROM bifrost.storage.objects \
      WHERE wyrd_ingested_at >= $1 AND recorded_at >= $2 AND recorded_at < $3";
 
-/// Every distinct effect recorded before `$1`, narrowed by `filter`, that
-/// could be its object's state then: the object's latest, and any other within
-/// [`ORDER_BOUND`] of it, which a second server's clock may have misplaced.
+/// Every distinct effect recorded before `$1`, narrowed by `filter`, whose
+/// order still matters then: each object's latest, any other confirmed less
+/// than [`ORDER_BOUND`] before that one was issued, and any recorded from `$2`
+/// on.
 fn latest_effects_sql(filter: &str) -> String {
     format!(
-        "SELECT backend, storage_path, origin, state, size_bytes, recorded_at, \
-         min(wyrd_ingested_at) AS arrived_at \
-         FROM (SELECT *, max(recorded_at) OVER ( \
-         PARTITION BY backend, storage_path) AS latest_at \
+        "SELECT DISTINCT backend, storage_path, origin, state, size_bytes, recorded_at, \
+         recorder_id, began_at \
+         FROM (SELECT *, first_value(began_at) OVER ( \
+         PARTITION BY backend, storage_path \
+         ORDER BY recorded_at DESC, began_at) AS latest_began \
          FROM {OBJECTS} WHERE recorded_at < $1{filter}) AS recorded \
-         WHERE recorded_at >= latest_at - INTERVAL '{} seconds' \
-         GROUP BY backend, storage_path, origin, state, size_bytes, recorded_at",
+         WHERE recorded_at >= latest_began - INTERVAL '{} seconds' OR recorded_at >= $2",
         ORDER_BOUND.num_seconds()
     )
 }
@@ -354,8 +354,9 @@ impl<'s> ObjectInventory<'s> {
 
     /// Every effect that could be an object's state at `cutoff`, for the
     /// objects at `paths` on any backend, or for every object `tenant` ever
-    /// recorded when `paths` is `None`: its latest before `cutoff`, and any
-    /// other close enough that their order must still be proven.
+    /// recorded when `paths` is `None`: its latest before `cutoff`, any other
+    /// whose order with that one must still be proven, and any recorded from
+    /// `since` on, which an effect past `cutoff` may have overlapped.
     ///
     /// # Errors
     /// Returns the errors of [`Self::effects`].
@@ -363,6 +364,7 @@ impl<'s> ObjectInventory<'s> {
         &self,
         tenant: DataTenantId,
         cutoff: DateTime<Utc>,
+        since: DateTime<Utc>,
         paths: Option<&[String]>,
     ) -> Result<Vec<Effect>, WyrdError> {
         let named = |chunk: &[String]| {
@@ -376,7 +378,9 @@ impl<'s> ObjectInventory<'s> {
         let mut latest = Vec::new();
         for filter in filters {
             let sql = latest_effects_sql(&filter);
-            let batches = self.query(tenant, sql, vec![instant(cutoff)]).await?;
+            let batches = self
+                .query(tenant, sql, vec![instant(cutoff), instant(since)])
+                .await?;
             latest.extend(effects(&batches)?);
         }
         Ok(latest)
@@ -735,7 +739,10 @@ fn effects(batches: &[RecordBatch]) -> Result<Vec<Effect>, WyrdError> {
                     .ok_or_else(|| malformed("state"))?,
                 size_bytes: cell::<Int64Type>(batch, "size_bytes", row)?,
                 recorded_at: instant("recorded_at")?,
-                arrived_at: instant("arrived_at")?,
+                recorder: text(batch, "recorder_id", row)?
+                    .parse()
+                    .map_err(|_| malformed("recorder_id"))?,
+                began_at: instant("began_at")?,
             };
             if !effect.origin.is_bifrost() {
                 effects.push(effect);
@@ -795,6 +802,7 @@ mod tests {
     use datafusion::common::ScalarValue;
     use datafusion::datasource::MemTable;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use uuid::Uuid;
 
     use super::*;
 
@@ -812,7 +820,7 @@ mod tests {
     type Fact<'a> = (&'a str, &'a str, &'a str, i64, &'a str);
 
     /// Runs `sql` bound to `params` over `facts` with each one's backend and
-    /// arrival, planned then bound as Oracle does, and returns its rows.
+    /// start, planned then bound as Oracle does, and returns its rows.
     ///
     /// # Panics
     /// Panics when the fixture cannot be built, or the query does not plan,
@@ -841,8 +849,9 @@ mod tests {
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 false,
             ),
+            Field::new("recorder_id", DataType::Utf8, false),
             Field::new(
-                "wyrd_ingested_at",
+                "began_at",
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 false,
             ),
@@ -866,7 +875,11 @@ mod tests {
                     facts.iter().map(|(_, fact, _)| fact.3),
                 )),
                 instants(|(_, fact, _)| at(fact.4)),
-                instants(|(_, _, arrived)| at(arrived)),
+                Arc::new(StringArray::from(vec![
+                    Uuid::nil().to_string();
+                    facts.len()
+                ])),
+                instants(|(_, _, began)| at(began)),
             ],
         )
         .expect("fixture batch");
@@ -1103,87 +1116,66 @@ mod tests {
     }
 
     /// Effects keep their backend, so one path on two backends stays two
-    /// objects, and an object's state at a cutoff keeps every effect close
-    /// enough to its latest that their order must still be proven, with the
-    /// earliest arrival of each. Nothing older, and nothing at or past the
-    /// cutoff, is returned.
+    /// objects, and an object's state at a cutoff keeps every effect whose
+    /// order still matters: any that its latest may have overlapped, however
+    /// long that one took, and any from the given instant on. A replay
+    /// collapses, and nothing else, and nothing at or past the cutoff, is
+    /// returned.
     ///
     /// # Panics
-    /// Panics when a backend, an effect or an arrival is lost or added.
+    /// Panics when a backend, an effect or its start is lost or added.
     #[tokio::test]
     async fn effects_keep_their_backend_and_every_unsettled_state() {
-        let file = |path, state, size, recorded| (path, "file_upload", state, size, recorded);
+        let fact = |backend, state, size, recorded, began| {
+            (
+                backend,
+                ("t/a", "file_upload", state, size, recorded),
+                began,
+            )
+        };
+        let (seven, eight) = ("2026-11-01T07:00:00Z", "2026-11-01T08:00:00Z");
+        let (nine, ten) = ("2026-11-01T09:00:00Z", "2026-11-01T10:00:00Z");
         let facts = [
-            (
+            fact("s3", "completed", 3, eight, eight),
+            fact("s3", "completed", 5, nine, nine),
+            fact("s3", "completed", 5, nine, nine),
+            // Issued just after the write was confirmed, answered much later.
+            fact(
                 "s3",
-                file("t/a", "completed", 3, "2026-11-01T08:00:00Z"),
-                "2026-11-01T08:00:01Z",
+                "deleted",
+                0,
+                "2026-11-01T09:59:59Z",
+                "2026-11-01T09:00:02Z",
             ),
-            (
-                "s3",
-                file("t/a", "completed", 5, "2026-11-01T09:59:57Z"),
-                "2026-11-01T10:05:00Z",
-            ),
-            (
-                "s3",
-                file("t/a", "completed", 5, "2026-11-01T09:59:57Z"),
-                "2026-11-01T10:01:00Z",
-            ),
-            (
-                "s3",
-                file("t/a", "deleted", 0, "2026-11-01T09:59:59Z"),
-                "2026-11-01T10:00:00Z",
-            ),
-            (
-                "s3",
-                file("t/a", "completed", 9, "2026-11-01T10:00:00Z"),
-                "2026-11-01T10:00:01Z",
-            ),
-            (
-                "gcs",
-                file("t/a", "completed", 7, "2026-11-01T07:00:00Z"),
-                "2026-11-01T07:00:01Z",
-            ),
+            fact("s3", "completed", 9, ten, ten),
+            fact("gcs", "completed", 7, seven, seven),
         ];
-        let cutoff = at("2026-11-01T10:00:00Z");
-        let read = async |sql: String, params: Vec<DateTime<Utc>>| {
-            let mut found = effects(&select(&sql, &params, &facts).await).expect("rows decode");
-            Effect::sort(&mut found);
-            found
+        let read = async |sql: String, params: [&str; 2]| {
+            let mut found = effects(&select(&sql, &params.map(at), &facts).await)
+                .expect("rows decode")
                 .into_iter()
                 .map(|effect| {
-                    (
-                        effect.backend.to_string(),
-                        effect.size_bytes,
-                        effect.recorded_at,
-                        effect.arrived_at,
-                    )
+                    let backend = effect.backend.to_string();
+                    (backend, effect.size_bytes, effect.began_at)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            found.sort();
+            found
         };
-        let row = |backend: &str, size, recorded, arrived| {
-            (backend.to_owned(), size, at(recorded), at(arrived))
-        };
-        let other = row("gcs", 7, "2026-11-01T07:00:00Z", "2026-11-01T07:00:01Z");
+        let row = |backend: &str, size, began| (backend.to_owned(), size, at(began));
+        let latest = latest_effects_sql(" AND storage_path IN ('t/a')");
         let unsettled = [
-            row("s3", 5, "2026-11-01T09:59:57Z", "2026-11-01T10:01:00Z"),
-            row("s3", 0, "2026-11-01T09:59:59Z", "2026-11-01T10:00:00Z"),
+            row("gcs", 7, seven),
+            row("s3", 0, "2026-11-01T09:00:02Z"),
+            row("s3", 5, nine),
         ];
-        let latest = read(
-            latest_effects_sql(" AND storage_path IN ('t/a')"),
-            vec![cutoff],
-        )
-        .await;
-        for expected in unsettled.iter().chain([&other]) {
-            assert!(latest.contains(expected), "{expected:?} in {latest:?}");
-        }
-        assert_eq!(latest.len(), 3, "{latest:?}");
-        let inside = read(
-            EFFECTS_SQL.to_owned(),
-            vec![at("2026-11-01T07:00:00Z"), at("2026-11-01T08:00:01Z")],
-        )
-        .await;
-        assert!(inside.contains(&other), "{inside:?}");
-        assert_eq!(inside.len(), 2, "one per backend: {inside:?}");
+        assert_eq!(read(latest.clone(), [ten, ten]).await, unsettled);
+        let mut since = unsettled.to_vec();
+        since.insert(2, row("s3", 3, eight));
+        assert_eq!(read(latest, [ten, eight]).await, since);
+        assert_eq!(
+            read(EFFECTS_SQL.to_owned(), [seven, "2026-11-01T08:00:01Z"]).await,
+            [row("gcs", 7, seven), row("s3", 3, eight)]
+        );
     }
 }

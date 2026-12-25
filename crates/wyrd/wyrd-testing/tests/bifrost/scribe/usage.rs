@@ -18,6 +18,7 @@ use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::tables::{DomainTable, StorageHourlyTable};
 use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
 use chrono::{DurationRound as _, Utc};
+use object_store::{ObjectStore, ObjectStoreExt as _};
 use uuid::Uuid;
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
 use wyrd_server_analytics::usage::service::UsageReports;
@@ -32,6 +33,7 @@ use wyrd_spec::usage::{USAGE_HOURLY_TABLE, USAGE_METER_VERSION};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_sql::queries::storage::admin::coverage;
 use wyrd_sql::queries::tenant_policies;
+use wyrd_storage::recorded::{ObjectRecorder, ObjectScope, RecordedObjectStore};
 use wyrd_storage::tenant_path;
 use wyrd_testing::StatementCapture;
 use wyrd_testing::WyrdTestServer;
@@ -572,21 +574,7 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
         );
 
         // The overview's narrower summary is cheaper still, at either size.
-        let url = format!(
-            "{}/v1/tenants/test-tenant-1/usage/summary",
-            server.base_url().expect("a bound server has a URL")
-        );
-        let summary: wyrd_spec::usage::UsageSummary = reqwest::Client::new()
-            .get(url)
-            .header("x-wyrd-access-token", format!("Bearer {token}"))
-            .send()
-            .await
-            .expect("the summary answers")
-            .error_for_status()
-            .expect("the summary is served")
-            .json()
-            .await
-            .expect("the summary decodes");
+        let summary = summarize(&server, &token).await;
         let read = statements.take();
         let (cuts, metadata): (Vec<_>, Vec<_>) = read
             .iter()
@@ -623,12 +611,42 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
     server.shutdown().await.expect("the pod stops");
 }
 
+/// The first tenant's overview summary, read over HTTP with `token`.
+///
+/// # Panics
+/// Panics when the summary is not served.
+async fn summarize(server: &WyrdTestServer, token: &str) -> wyrd_spec::usage::UsageSummary {
+    let url = format!(
+        "{}/v1/tenants/test-tenant-1/usage/summary",
+        server.base_url().expect("a bound server has a URL")
+    );
+    reqwest::Client::new()
+        .get(url)
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("the summary answers")
+        .error_for_status()
+        .expect("the summary is served")
+        .json()
+        .await
+        .expect("the summary decodes")
+}
+
 /// Tables whose lock makes each metadata read of a report wait at its own
 /// statement: accounting, retention, pricing and storage coverage.
 const REPORT_METADATA: [&str; 4] = [
     "vala.usage_accounting",
     "vala.table_expiration_policies",
     "wyrd.usage_pricing_revisions",
+    "wyrd.storage_coverage",
+];
+
+/// Tables whose lock makes each metadata read of a summary wait at its own
+/// statement: accounting, the SYSTEM principal and storage coverage.
+const SUMMARY_METADATA: [&str; 3] = [
+    "vala.usage_accounting",
+    "wyrd.auth_service_accounts",
     "wyrd.storage_coverage",
 ];
 
@@ -680,19 +698,23 @@ async fn await_waiting_readers(pool: &sqlx::PgPool, tables: &[&str], readers: i6
 
 /// A report's four metadata reads wait together, and only once all four
 /// answered do its two aggregates start, which then also wait together. A
-/// caller that leaves during the metadata wave causes no aggregate.
+/// summary's three wait together too, before its one aggregate. A caller that
+/// leaves during the metadata wave causes no aggregate, and one that leaves
+/// while the aggregates collect ends them and frees what they held.
 ///
 /// Each wave is held at a lock its reads need, so a read that waited for a
 /// sibling would leave fewer waiting than the wave has.
 ///
 /// # Panics
 /// Panics when a wave is serial, an aggregate starts before the metadata
-/// answered or after its caller left, or the released report fails.
+/// answered or after its caller left, an abandoned aggregate runs on, or the
+/// released report fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reports_metadata_and_aggregates_each_run_as_one_wave() {
-    let statements = StatementCapture::installed(&["read_usage"]);
+    let statements = StatementCapture::installed(&["read_usage", "read_usage_summary"]);
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
+    let token = gateway_harness::token(&server, "usage-waves", &["admin"]).await;
     let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
     let usage = Usage::connect_with(&client).await.expect("usage connects");
     let table = register(&server, tenant).await;
@@ -763,7 +785,79 @@ async fn a_reports_metadata_and_aggregates_each_run_as_one_wave() {
         (BYTES, 3)
     );
 
+    let _ = statements.take_submissions();
+    let metadata = hold(&pool, &SUMMARY_METADATA).await;
+    let (summary, ()) = tokio::join!(summarize(&server, &token), async {
+        await_waiting_readers(&pool, &SUMMARY_METADATA, 3).await;
+        assert_eq!(statements.take_submissions(), 0);
+        metadata.rollback().await.expect("the metadata unlocks");
+    });
+    assert_eq!(statements.take_submissions(), 1);
+    let total = summary
+        .totals
+        .iter()
+        .find(|total| total.source == UsageSource::CustomData);
+    assert_eq!(
+        total.map(|total| (total.bytes, total.rows)),
+        Some((BYTES, 3))
+    );
+
+    abandon_collecting(&server, &usage).await;
+    assert_eq!(custom(&read(&usage).await), (BYTES, 3));
+
     server.shutdown().await.expect("the pod stops");
+}
+
+/// Leaves a report while an aggregate is held inside an object read, and waits
+/// until Oracle runs nothing and holds no memory. The read stays held
+/// throughout, so only the cancellation can have ended the query.
+///
+/// # Panics
+/// Panics when no aggregate is collecting, or one outlives its caller.
+async fn abandon_collecting(server: &WyrdTestServer, usage: &Usage) {
+    // Both aggregates then scan published files, planned from warm footers
+    // and read anew.
+    server.flush_bifrost().await.expect("the rows publish");
+    read(usage).await;
+    server
+        .state()
+        .bifrost_storage()
+        .expect("the pod stores tables")
+        .clear_data_cache_for_test();
+    let engine = server
+        .state()
+        .bifrost_query()
+        .expect("the pod queries")
+        .engine();
+    let held = server.object_reads_for_test().arm_stall();
+    let collecting = tokio::spawn({
+        let usage = usage.clone();
+        async move { read(&usage).await }
+    });
+    tokio::time::timeout(Duration::from_secs(20), held.wait_until_reached())
+        .await
+        .expect("an aggregate reads its table's files");
+    let running = engine.runtime_inspection();
+    assert!(running.active_queries >= 1, "{running:?}");
+    assert!(!collecting.is_finished(), "the report waits for it");
+
+    collecting.abort();
+    assert!(collecting.await.expect_err("aborted").is_cancelled());
+    let mut left = engine.runtime_inspection();
+    for _ in 0..100 {
+        if (
+            left.active_queries,
+            left.queued_queries,
+            left.reserved_memory_bytes,
+        ) == (0, 0, 0)
+        {
+            held.release();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        left = engine.runtime_inspection();
+    }
+    panic!("the abandoned aggregates still hold {left:?}");
 }
 
 /// A delivery whose sender stopped is taken over identical once its lease
@@ -2718,8 +2812,8 @@ async fn late_effects_replace_whole_hours_and_partial_revisions_are_unproven() {
 /// Effects either side of an hour whose order is unproven withdraw the hour
 /// already charged before the second one was read.
 ///
-/// The deletion just after the hour arrives before the completion just before
-/// it, so the first pass publishes the hour from the completion alone and the
+/// Both effects were issued before either was confirmed. The deletion just
+/// after the hour is recorded before the completion just before it, so the first pass publishes the hour from the completion alone and the
 /// next one finds the conflict.
 ///
 /// # Panics
@@ -2768,6 +2862,171 @@ async fn an_unproven_order_across_two_passes_withdraws_the_earlier_hour() {
         (from, true),
         "an hour whose last effect may have come second is not proven"
     );
+    server.shutdown().await.expect("the pod stops");
+}
+
+/// A write the backend applied before another replica's deletion, but answered
+/// only after it, is confirmed and recorded last although the object is gone.
+/// Neither order of confirmation nor of arrival is taken for the backend's, so
+/// the hour is withheld rather than charged for an object nobody stores.
+///
+/// # Panics
+/// Panics when a replica's mutation fails or the hour is charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_answered_after_another_replicas_deletion_is_never_charged() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let from = floor_hour(Utc::now());
+    let to = from + chrono::TimeDelta::hours(1);
+    let backend: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let replica = || {
+        let recorder = ObjectRecorder::default();
+        recorder.bind(Arc::new(Arc::clone(server.state().bifrost.scribe_outbox())));
+        RecordedObjectStore::new(
+            Arc::clone(&backend),
+            recorder,
+            ObjectScope::Standalone,
+            server.state().storage.backend(),
+        )
+    };
+    let (writer, deleter) = (replica(), replica());
+    let path = file_path(tenant).location();
+
+    let answering = writer
+        .reserve(&path, ObjectState::Completed)
+        .expect("the inventory has room")
+        .expect("a File is recorded");
+    backend
+        .put(&path, "bytes".into())
+        .await
+        .expect("the backend applies the write");
+    deleter.delete(&path).await.expect("the deletion succeeds");
+    answering.confirm(ObjectState::Completed, 5, ObjectDetail::default());
+    backend.head(&path).await.expect_err("the object is gone");
+    for replica in [&writer, &deleter] {
+        while !replica.recorder().coverage().idle {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    server
+        .backdate_storage_coverage_for_test(tenant, from)
+        .await
+        .expect("the hour is covered from its start");
+    server
+        .close_storage_hour_for_test(to)
+        .await
+        .expect("the hour closes");
+    meter(&server).await;
+    let period = over(&usage, from, to).await.storage_period;
+    assert_eq!(
+        (
+            period.measured_through,
+            period.standalone_byte_microseconds.as_str()
+        ),
+        (from, "0"),
+        "no hour is measured from an object that is gone"
+    );
+    server.shutdown().await.expect("the pod stops");
+}
+
+/// A gap a producer widens while a pass withdraws the hours past it is not
+/// cleared by that pass's new baseline: the hours it newly reaches are still
+/// published as proven, so the next pass withdraws them first.
+///
+/// A trigger widens the gap in the statement that commits the withdrawal,
+/// which is where another server's report can land unseen.
+///
+/// # Panics
+/// Panics when the wider gap is cleared, or one of its hours is still charged
+/// once a baseline replaced it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gap_widened_during_a_withdrawal_withdraws_its_own_hours_first() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let hour = chrono::TimeDelta::hours;
+    let to = floor_hour(Utc::now());
+    let from = to - hour(4);
+    let (wider, gap) = (from + hour(1), from + hour(3));
+    let written = from - hour(9);
+    effect(
+        &server,
+        &file_path(tenant),
+        ObjectState::Completed,
+        10,
+        written,
+    )
+    .await;
+    server
+        .backdate_storage_coverage_for_test(tenant, from)
+        .await
+        .expect("four hours are covered");
+    meter(&server).await;
+    let whole = over(&usage, from, to).await;
+    assert_eq!(storage_time(&whole), Some(40 * HOUR_MICROS));
+
+    let operator = server.operator_pool();
+    let coverage = async || {
+        coverage::storage_coverage(&operator, tenant.as_uuid())
+            .await
+            .expect("coverage reads")
+    };
+    coverage::advance_storage_producer(
+        &operator,
+        Uuid::now_v7(),
+        to,
+        Utc::now(),
+        Duration::ZERO,
+        &[(tenant.as_uuid(), gap)],
+    )
+    .await
+    .expect("the gap is reported");
+    let superuser = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION public.widen_gap() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             NEW.uncertain_from := '{}'; NEW.uncertain_at := clock_timestamp(); RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER widen_gap BEFORE UPDATE ON wyrd.storage_coverage FOR EACH ROW \
+         WHEN (NEW.data_tenant_id = '{tenant}' AND NEW.revision = OLD.revision \
+               AND NEW.facts_seen_through > OLD.facts_seen_through) \
+         EXECUTE FUNCTION public.widen_gap()",
+        wider.to_rfc3339()
+    )))
+    .execute(&superuser)
+    .await
+    .expect("the trigger installs");
+    meter(&server).await;
+    let widened = coverage().await;
+    assert_eq!(
+        (widened.covered_from, widened.uncertain_from),
+        (Some(from), Some(wider)),
+        "the wider gap outlives the pass that never saw it"
+    );
+    let withheld = over(&usage, from, to).await.storage_period;
+    assert_eq!(
+        (withheld.measured_through, withheld.complete),
+        (wider, false)
+    );
+
+    sqlx::raw_sql("DROP FUNCTION public.widen_gap() CASCADE")
+        .execute(&superuser)
+        .await
+        .expect("the trigger drops");
+    meter(&server).await;
+    let replaced = coverage().await;
+    assert_eq!(replaced.uncertain_from, None, "a new baseline begins");
+    assert!(replaced.covered_from > Some(to));
+    for start in [wider, wider + hour(1), gap] {
+        let read = over(&usage, start, start + hour(1)).await;
+        assert_eq!(storage_time(&read), None, "{start} was withdrawn");
+    }
     server.shutdown().await.expect("the pod stops");
 }
 

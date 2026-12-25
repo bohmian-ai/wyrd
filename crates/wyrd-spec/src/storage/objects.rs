@@ -7,6 +7,7 @@
 //! only and never grant anything.
 
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 use crate::auth::Attribution;
 use crate::ids::CardUid;
@@ -150,6 +151,12 @@ pub struct ObjectFact {
     /// The confirmed-effect instant, preserved when the same effect is
     /// recorded again.
     pub recorded_at: DateTime<Utc>,
+    /// The recorder that saw the effect, whose clock ordered it: only its own
+    /// effects are ordered by their instants alone.
+    pub recorder_id: Uuid,
+    /// When the mutation was issued, never after `recorded_at`: the backend
+    /// applied it somewhere between the two.
+    pub began_at: DateTime<Utc>,
     /// The owning Card, for a Card file or envelope.
     pub card_uid: Option<CardUid>,
     /// The Card-relative path of a Card file.

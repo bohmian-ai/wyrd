@@ -30,6 +30,7 @@ use object_store::{
     RenameOptions, UploadPart,
 };
 use tokio::sync::oneshot;
+use uuid::Uuid;
 use wyrd_runtime::objects::{ObjectSlots, ObjectStage};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
@@ -62,12 +63,25 @@ pub type ObjectAck = Shared<oneshot::Receiver<()>>;
 /// reassembles its owners around another outbox. A never-bound recorder
 /// records nothing, which is how fixtures and tools without an outbox run; a
 /// released one refuses every mutation. Clones share one binding.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ObjectRecorder {
+    /// Names this recorder in every fact it stages.
+    id: Uuid,
     /// The binding composition set last.
     stage: Arc<RwLock<Binding>>,
     /// Effects whose record is not yet durable.
     effects: Arc<Mutex<Effects>>,
+}
+
+impl Default for ObjectRecorder {
+    /// An unbound recorder with an identity of its own.
+    fn default() -> Self {
+        Self {
+            id: Uuid::now_v7(),
+            stage: Arc::default(),
+            effects: Arc::default(),
+        }
+    }
 }
 
 /// How long an effect of unknown outcome holds coverage back before it becomes
@@ -456,6 +470,8 @@ pub struct PendingObject {
     slots: Slots,
     /// The recorder that tracks the effect.
     recorder: ObjectRecorder,
+    /// When the mutation was last begun, before it could change anything.
+    began_at: DateTime<Utc>,
     /// The tracked effect, `None` when no stage is bound or while
     /// [`Self::held`].
     tracked: Option<Tracked>,
@@ -476,7 +492,8 @@ impl PendingObject {
     /// bound.
     ///
     /// The fact is stamped `detail.recorded_at`, else now, and stamped
-    /// unresolved when `detail` names no attribution.
+    /// unresolved when `detail` names no attribution. It began when the
+    /// mutation did, or at that stamp when the stamp is earlier.
     pub fn confirm(
         self,
         state: ObjectState,
@@ -484,13 +501,16 @@ impl PendingObject {
         detail: ObjectDetail,
     ) -> Option<ObjectAck> {
         let slots = self.slots.0?;
+        let recorded_at = detail.recorded_at.unwrap_or_else(Utc::now);
         let fact = ObjectFact {
             storage_path: self.path.to_string(),
             backend: self.backend,
             size_bytes,
             origin: self.located.origin,
             state,
-            recorded_at: detail.recorded_at.unwrap_or_else(Utc::now),
+            recorded_at,
+            recorder_id: self.recorder.id,
+            began_at: self.began_at.min(recorded_at),
             card_uid: self.located.card_uid,
             relative_path: self.located.relative_path,
             detail: ObjectDetail {
@@ -525,6 +545,7 @@ impl PendingObject {
     /// that leaves the object in `state`.
     #[must_use]
     pub fn begin(mut self, state: ObjectState) -> Self {
+        self.began_at = Utc::now();
         if self.slots.0.is_some() {
             self.tracked = Some(self.recorder.track(self.located.tenant, &self.path, state));
         }
@@ -655,6 +676,7 @@ impl RecordedObjectStore {
             backend: self.backend,
             slots: self.recorder.reserve(1)?,
             recorder: self.recorder.clone(),
+            began_at: Utc::now(),
             tracked: None,
         };
         Ok(Some(pending.begin(state)))

@@ -50,7 +50,7 @@ use wyrd_storage::ObjectAcks;
 
 use crate::state::RegistryState;
 use crate::storage::inventory::{ObjectInventory, at_micros, cell, instant, malformed};
-use crate::storage::lifetimes::{Balance, Effect, HOUR, OriginHour, StorageHours};
+use crate::storage::lifetimes::{Balance, Effect, HOUR, ORDER_BOUND, OriginHour, StorageHours};
 use wyrd_server_outbox::ScribeWrite;
 
 /// How long after each UTC hour closes its storage is metered, so every
@@ -275,7 +275,10 @@ impl StorageReconciler {
             return Err("no storage producer is registered".to_owned());
         };
         let reads = StorageReads::resolve(&self.state, tenant).await?;
-        let mut revision = row.revision;
+        let mut standing = Standing {
+            revision: row.revision,
+            gap: row.uncertain_from,
+        };
         let limit = floor_hour(row.uncertain_from.map_or(frontier, |gap| gap.min(frontier)));
         if let (Some(covered_from), Some(verified), Some(seen)) = (
             row.covered_from,
@@ -312,18 +315,18 @@ impl StorageReconciler {
                 let Some(committed) = self.publish_hours(tenant, &reads, &row, due).await? else {
                     return Ok(());
                 };
-                revision = committed;
+                standing = committed;
             }
             if limit > until || !gap {
                 return Ok(());
             }
         }
-        self.begin_baseline(tenant, &reads, revision).await
+        self.begin_baseline(tenant, &reads, standing).await
     }
 
     /// Integrates `tenant`'s `due` hours and publishes them as one revision,
-    /// starting at the first that differs from what is published. Returns the
-    /// revision its result stands at, or `None` when a newer one took over.
+    /// starting at the first that differs from what is published. Returns what
+    /// its result stands at, or `None` when a newer revision took over.
     ///
     /// The revision is claimed before the rows are sent and committed after
     /// Scribe accepts them, so a stale reducer moves nothing forward and an
@@ -340,7 +343,7 @@ impl StorageReconciler {
         reads: &StorageReads<'_>,
         row: &StorageCoverageRow,
         mut due: DueHours,
-    ) -> Result<Option<i64>, String> {
+    ) -> Result<Option<Standing>, String> {
         let hours = loop {
             let hours = reads
                 .integrate(tenant, &due)
@@ -412,7 +415,11 @@ impl StorageReconciler {
         )
         .await
         .map_err(|error| error.to_string())?;
-        Ok(committed.then_some(revision))
+        let gap = row.uncertain_from.into_iter().chain(hours.ambiguous_from);
+        Ok(committed.then_some(Standing {
+            revision,
+            gap: gap.min(),
+        }))
     }
 
     /// Starts a new proven interval for `tenant` at the next hour.
@@ -426,8 +433,10 @@ impl StorageReconciler {
     /// Nothing before the new interval is ever charged, so an observation's
     /// true start is irrelevant.
     ///
-    /// Only the coverage row at `revision`, the one the caller's hours stand
-    /// at, may start the interval; another reducer's leaves the gap to it.
+    /// Only the coverage row the caller's hours are `standing` at may start the
+    /// interval. Another reducer's leaves the gap to it, and one a producer has
+    /// widened since still holds hours no revision withdrew, so the next pass
+    /// withdraws them first.
     ///
     /// # Errors
     /// Returns a diagnostic string when the listing, the inventory, or SQL
@@ -437,10 +446,14 @@ impl StorageReconciler {
         &self,
         tenant: DataTenantId,
         reads: &StorageReads<'_>,
-        revision: i64,
+        standing: Standing,
     ) -> Result<(), String> {
         let row = self.coverage(tenant).await?;
-        if row.revision != revision {
+        let found = Standing {
+            revision: row.revision,
+            gap: row.uncertain_from,
+        };
+        if found != standing {
             return Ok(());
         }
         let observed_at = row.read_at;
@@ -454,7 +467,7 @@ impl StorageReconciler {
             .map_err(|error| error.to_string())?;
         let mut known = reads
             .inventory()
-            .latest_effects(tenant, observed_at + HOUR, None)
+            .latest_effects(tenant, observed_at + HOUR, observed_at + HOUR, None)
             .await
             .map_err(|error| error.to_string())?;
         let mut corrections = Vec::new();
@@ -463,7 +476,7 @@ impl StorageReconciler {
             let Some(last) = object.last() else {
                 continue;
             };
-            let unordered = Effect::first_unordered(object).is_some();
+            let unordered = Effect::first_unordered(object, object.len() - 1).is_some();
             if last.backend != self.state.storage.backend() {
                 if unordered || last.state == ObjectState::Completed {
                     return Err(format!("objects remain on the {} backend", last.backend));
@@ -596,6 +609,16 @@ impl StorageReconciler {
     }
 }
 
+/// The coverage one pass settled: the revision its hours stand at, and the gap
+/// they are withdrawn from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Standing {
+    /// The latest revision claimed.
+    revision: i64,
+    /// First instant that cannot be proven.
+    gap: Option<DateTime<Utc>>,
+}
+
 /// The hours one publication covers: integrated up to `until`, then stated as
 /// unproven up to `end`.
 struct DueHours {
@@ -678,8 +701,13 @@ impl<'s> StorageReads<'s> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        // An effect confirmed before these hours may have been applied after
+        // one of theirs that was already issued.
+        let issued = effects.iter().map(|effect| effect.began_at).min();
+        let since = issued.map_or(due.from, |issued| issued - ORDER_BOUND);
+        let paths = (!opens).then_some(changed.as_slice());
         let held = inventory
-            .latest_effects(tenant, due.from, (!opens).then_some(changed.as_slice()))
+            .latest_effects(tenant, due.from, since, paths)
             .await
             .map_err(|error| error.to_string())?;
         effects.extend(held);

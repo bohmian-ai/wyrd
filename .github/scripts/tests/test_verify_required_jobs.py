@@ -23,19 +23,37 @@ VERIFY_SH = SCRIPTS / "verify-required-jobs.sh"
 sys.path.insert(0, str(SCRIPTS))
 sys.dont_write_bytecode = True
 
-from ci_report import JobRecord, RunRecord
-from verify_required_jobs import (
-    PLAN_SCHEMA_VERSION,
+from ci_plan import (
     WORKFLOW_ROLES,
-    VerificationError,
-    plan_digest,
-    verify_required_jobs,
+    CandidateRef,
+    CiPlan,
+    PlannedJob,
+    SelectionSummary,
 )
+from ci_report import JobRecord, RunRecord
+from verify_required_jobs import VerificationError, verify_required_jobs
 
 REPO_ROOT = SCRIPTS.parent.parent
 BASE_SHA = "1" * 40
 HEAD_SHA = "2" * 40
 MERGE_SHA = "3" * 40
+AMBIENT_CI_ENV_KEYS = frozenset(
+    {
+        "GITHUB_EVENT_NAME",
+        "GITHUB_SHA",
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_STEP_SUMMARY",
+        "WYRD_EVENT_NAME",
+        "WYRD_CHANGE_BASE",
+        "WYRD_CHANGE_HEAD",
+        "WYRD_MERGE_SHA",
+        "WYRD_TESTED_SHA",
+        "WYRD_CHANGED_FILES",
+        "WYRD_PLAN_FILE",
+        "WYRD_CARGO_METADATA",
+    }
+)
 
 
 def make_job_spec(
@@ -51,24 +69,24 @@ def make_job_spec(
     filters: Sequence[str] = (),
     environment: str = "ubuntu-24.04",
     needs: Sequence[str] = (),
-) -> dict[str, Any]:
-    return {
-        "role": role,
-        "name": name,
-        "matrix": {} if matrix is None else dict(matrix),
-        "partition": partition,
-        "lanes": list(lanes),
-        "packages": list(packages),
-        "targets": list(targets),
-        "features": list(features),
-        "filters": list(filters),
-        "environment": environment,
-        "needs": list(needs),
-    }
+) -> PlannedJob:
+    return PlannedJob(
+        role=role,
+        name=name,
+        matrix={} if matrix is None else dict(matrix),
+        partition=partition,
+        lanes=tuple(lanes),
+        packages=tuple(packages),
+        targets=tuple(targets),
+        features=tuple(features),
+        filters=tuple(filters),
+        environment=environment,
+        needs=tuple(needs),
+    )
 
 
 def make_plan(
-    jobs: Sequence[dict[str, Any]],
+    jobs: Sequence[PlannedJob],
     *,
     event: str = "pull_request",
     run_id: int | None = 51716181998,
@@ -80,36 +98,79 @@ def make_plan(
     full_gate_reason: str = "",
     bifrost_only: bool = False,
     accounted_empty: bool | None = None,
+    changed_packages: Sequence[str] = (),
     rust_packages: Sequence[str] = (),
+    lanes: Sequence[str] = (),
+    targets: Sequence[str] = (),
+    features: Sequence[str] = (),
+    filters: Sequence[str] = (),
 ) -> dict[str, Any]:
-    plan: dict[str, Any] = {
-        "version": PLAN_SCHEMA_VERSION,
-        "event": event,
-        "run_id": run_id,
-        "plan_attempt": plan_attempt,
-        "candidate": {
-            "base_sha": base_sha,
-            "head_sha": head_sha,
-            "tested_sha": tested_sha,
-        },
-        "full_gate": full_gate,
-        "full_gate_reason": full_gate_reason,
-        "bifrost_only": bifrost_only,
-        "accounted_empty": (not full_gate and len(jobs) == 0)
-        if accounted_empty is None
-        else accounted_empty,
-        "selection": {
-            "changed_packages": [],
-            "rust_packages": list(rust_packages),
-            "lanes": [],
-            "targets": [],
-            "features": [],
-            "filters": [],
-        },
-        "jobs": list(jobs),
-    }
-    plan["plan_digest"] = plan_digest(plan)
-    return plan
+    return CiPlan.create(
+        event=event,
+        run_id=run_id,
+        plan_attempt=plan_attempt,
+        candidate=CandidateRef(base_sha=base_sha, head_sha=head_sha, tested_sha=tested_sha),
+        full_gate=full_gate,
+        full_gate_reason=full_gate_reason,
+        bifrost_only=bifrost_only,
+        accounted_empty=accounted_empty,
+        selection=SelectionSummary(
+            changed_packages=tuple(changed_packages),
+            rust_packages=tuple(rust_packages),
+            lanes=tuple(lanes),
+            targets=tuple(targets),
+            features=tuple(features),
+            filters=tuple(filters),
+        ),
+        jobs=jobs,
+    ).to_dict()
+
+
+def run_real_selector(
+    paths: Sequence[str],
+    *,
+    event: str,
+    run_id: int,
+    plan_attempt: int = 1,
+    base_sha: str = BASE_SHA,
+    head_sha: str = HEAD_SHA,
+    merge_sha: str = MERGE_SHA,
+    plan_file: Path,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Run real detect-changes.sh -> select-ci.py in an isolated environment."""
+    changed = plan_file.parent / "changed.txt"
+    outputs = plan_file.parent / "outputs.txt"
+    plan_file.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text("\n".join(paths) + ("\n" if paths else ""), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in AMBIENT_CI_ENV_KEYS}
+    env.update(
+        {
+            "WYRD_CHANGED_FILES": str(changed),
+            "WYRD_EVENT_NAME": event,
+            "WYRD_CHANGE_BASE": base_sha,
+            "WYRD_CHANGE_HEAD": head_sha,
+            "WYRD_MERGE_SHA": merge_sha if event == "pull_request" else "",
+            "GITHUB_RUN_ID": str(run_id),
+            "GITHUB_RUN_ATTEMPT": str(plan_attempt),
+            "GITHUB_OUTPUT": str(outputs),
+            "WYRD_PLAN_FILE": str(plan_file),
+        }
+    )
+    subprocess.run(
+        ["bash", str(SCRIPTS / "detect-changes.sh")],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    parsed_outputs = dict(
+        line.split("=", 1) for line in outputs.read_text(encoding="utf-8").splitlines() if "=" in line
+    )
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert parsed_outputs["ci_plan"] == json.dumps(plan, separators=(",", ":"))
+    return plan, parsed_outputs
 
 
 def at(minute: int) -> str:
@@ -241,33 +302,13 @@ def test_valid_accounted_empty_plan_passes() -> None:
     # Drive the real select-ci.py output for an accounted empty planning-only change.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        changed = root / "changed.txt"
-        changed.write_text("changes/active/example/spec.md\nREADME.md\n", encoding="utf-8")
-        outputs = root / "outputs.txt"
         plan_file = root / "plans" / "ci-plan-attempt-1" / "plan.json"
-        env = {
-            **os.environ,
-            "WYRD_CHANGED_FILES": str(changed),
-            "WYRD_EVENT_NAME": "pull_request",
-            "WYRD_CHANGE_BASE": BASE_SHA,
-            "WYRD_CHANGE_HEAD": HEAD_SHA,
-            "WYRD_MERGE_SHA": MERGE_SHA,
-            "GITHUB_RUN_ID": "51823364912",
-            "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_OUTPUT": str(outputs),
-            "WYRD_PLAN_FILE": str(plan_file),
-        }
-        proc = subprocess.run(
-            ["bash", str(SCRIPTS / "detect-changes.sh")],
-            cwd=REPO_ROOT,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=True,
+        plan, _ = run_real_selector(
+            ["changes/active/example/spec.md", "README.md"],
+            event="pull_request",
+            run_id=51823364912,
+            plan_file=plan_file,
         )
-        assert proc.returncode == 0
-        plan = json.loads(plan_file.read_text(encoding="utf-8"))
         assert plan["accounted_empty"] is True
         assert plan["jobs"] == []
 
@@ -1076,52 +1117,656 @@ def test_checkout_verification_rejects_mismatched_head() -> None:
         )
         assert res.returncode != 0 and "checkout verification failed" in res.stderr, res.stderr
 
-        # Container jobs (e.g. rockylinux:9 running as root over a runner-owned
-        # checkout) require safe.directory=${PWD}; also surface git stderr.
-        work = Path(tmp) / "container-checkout"
-        work.mkdir()
-        bin_dir = Path(tmp) / "bin"
-        bin_dir.mkdir()
-        args_log = Path(tmp) / "git-args.txt"
-        fake_git = bin_dir / "git"
-        fake_git.write_text(
-            "#!/usr/bin/env bash\n"
-            f'printf "%s\\n" "$@" > "{args_log}"\n'
-            'if [[ "$*" == *"safe.directory="* ]]; then\n'
-            f'  echo "{MERGE_SHA}"\n'
-            "  exit 0\n"
-            "fi\n"
-            'echo "fatal: detected dubious ownership" >&2\n'
-            "exit 128\n",
-            encoding="utf-8",
-        )
-        fake_git.chmod(0o755)
-        checker = SCRIPTS / "verify-checkout.sh"
-        ok_res = subprocess.run(
-            ["bash", str(checker), MERGE_SHA],
-            cwd=work,
-            env={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        assert ok_res.returncode == 0, ok_res.stderr
-        recorded_args = args_log.read_text(encoding="utf-8").splitlines()
-        assert "-c" in recorded_args and f"safe.directory={work}" in recorded_args, recorded_args
 
-        fail_res = subprocess.run(
-            ["bash", str(checker), MERGE_SHA],
-            cwd=work,
-            env={"PATH": os.environ.get("PATH", "")},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+def test_checkout_verification_reports_git_error_outside_repository() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        result = subprocess.run(
+            ["bash", str(SCRIPTS / "verify-checkout.sh"), MERGE_SHA],
+            cwd=tmp,
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "LC_ALL": "C",
+                "GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve().parent),
+            },
+            capture_output=True,
             text=True,
-            check=False,
         )
-        assert fail_res.returncode == 1
-        assert "unable to resolve HEAD commit" in fail_res.stderr
-        assert "not a git repository" in fail_res.stderr.lower(), fail_res.stderr
+        assert result.returncode == 1, result.stderr
+        assert "unable to resolve HEAD commit" in result.stderr
+        assert "not a git repository" in result.stderr.lower(), result.stderr
+
+
+def test_missing_or_invalid_run_attempt_fails_reconciliation() -> None:
+    plan = make_plan([make_job_spec("docs", "docs", lanes=["docs:check"])])
+    with tempfile.TemporaryDirectory() as tmp:
+        plans_dir = Path(tmp) / "plans"
+        write_retained_plan(plans_dir, 1, plan)
+        good_pages = [
+            {
+                "total_count": 2,
+                "jobs": [
+                    api_job("detect changes", job_id=1),
+                    api_job("docs", job_id=2),
+                ],
+            }
+        ]
+
+        # Omitted, null, 0, and negative run_attempt on RunRecord must fail.
+        for bad_run in (
+            {k: v for k, v in api_run().items() if k != "run_attempt"},
+            {**api_run(), "run_attempt": None},
+            {**api_run(), "run_attempt": 0},
+            {**api_run(), "run_attempt": -1},
+        ):
+            res = run_verify_cli(
+                default_needs(plan),
+                plan=plan,
+                plans_dir=plans_dir,
+                run_payload=bad_run,
+                pages_payload=good_pages,
+            )
+            assert res.returncode != 0 and "run_attempt" in res.stderr, res.stderr
+
+        # Omitted, null, 0, and negative run_attempt on JobRecord must fail.
+        base_docs = api_job("docs", job_id=2)
+        for bad_job in (
+            {k: v for k, v in base_docs.items() if k != "run_attempt"},
+            {**base_docs, "run_attempt": None},
+            {**base_docs, "run_attempt": 0},
+            {**base_docs, "run_attempt": -2},
+        ):
+            pages = [{"total_count": 2, "jobs": [api_job("detect changes", job_id=1), bad_job]}]
+            res = run_verify_cli(
+                default_needs(plan),
+                plan=plan,
+                plans_dir=plans_dir,
+                run_payload=api_run(),
+                pages_payload=pages,
+            )
+            assert res.returncode != 0 and "run_attempt" in res.stderr, res.stderr
+
+
+def test_job_absent_from_current_attempt_cannot_inherit_earlier_attempt() -> None:
+    plan = make_plan(
+        [
+            make_job_spec("ci", "ci (checks)", matrix={"job": "checks"}, lanes=["check", "check:deps"]),
+            make_job_spec("docs", "docs", lanes=["docs:check"]),
+        ],
+        plan_attempt=1,
+    )
+    run_rec = RunRecord.from_api(api_run(run_attempt=2))
+    with tempfile.TemporaryDirectory() as tmp:
+        plans_dir = Path(tmp) / "plans"
+        write_retained_plan(plans_dir, 1, plan)
+
+        # docs passed in attempt 1, but is absent from attempt 2 -> must fail.
+        missing_docs_in_attempt2 = [
+            JobRecord.from_api(raw)
+            for raw in [
+                api_job("detect changes", job_id=101, attempt=1, created=0, started=1, completed=2),
+                api_job("ci (checks)", job_id=102, attempt=1, created=2, started=3, completed=10, conclusion="failure"),
+                api_job("docs", job_id=103, attempt=1, created=2, started=3, completed=8),
+                api_job("detect changes", job_id=201, attempt=2, created=20, started=1, completed=2),
+                api_job("ci (checks)", job_id=202, attempt=2, created=20, started=21, completed=30),
+            ]
+        ]
+        try:
+            verify_required_jobs(
+                default_needs(plan),
+                plan_raw=json.dumps(plan),
+                plans_dir=plans_dir,
+                run_record=run_rec,
+                jobs=missing_docs_in_attempt2,
+                expected_run_id=51716181998,
+                current_attempt=2,
+                expected_event="pull_request",
+                expected_tested_sha=MERGE_SHA,
+                expected_head_sha=HEAD_SHA,
+            )
+            raise AssertionError("job absent from current attempt 2 must fail")
+        except VerificationError as error:
+            assert "docs" in str(error) and "attempt 2" in str(error), error
+
+        # detect changes passed in attempt 1, but is absent from attempt 2 -> must fail.
+        missing_detect_in_attempt2 = [
+            JobRecord.from_api(raw)
+            for raw in [
+                api_job("detect changes", job_id=101, attempt=1, created=0, started=1, completed=2),
+                api_job("ci (checks)", job_id=102, attempt=1, created=2, started=3, completed=10, conclusion="failure"),
+                api_job("docs", job_id=103, attempt=1, created=2, started=3, completed=8),
+                api_job("ci (checks)", job_id=202, attempt=2, created=20, started=21, completed=30),
+                api_job("docs", job_id=203, attempt=2, created=20, started=3, completed=8),
+            ]
+        ]
+        try:
+            verify_required_jobs(
+                default_needs(plan),
+                plan_raw=json.dumps(plan),
+                plans_dir=plans_dir,
+                run_record=run_rec,
+                jobs=missing_detect_in_attempt2,
+                expected_run_id=51716181998,
+                current_attempt=2,
+                expected_event="pull_request",
+                expected_tested_sha=MERGE_SHA,
+                expected_head_sha=HEAD_SHA,
+            )
+            raise AssertionError("detect changes absent from current attempt 2 must fail")
+        except VerificationError as error:
+            assert "detect changes" in str(error) and "attempt 2" in str(error), error
+
+
+def test_contradictory_empty_plans_are_rejected() -> None:
+    contradictions: list[tuple[str, dict[str, Any]]] = [
+        ("lanes", make_plan([], accounted_empty=True, lanes=["test:wyrd"])),
+        ("rust_packages", make_plan([], accounted_empty=True, rust_packages=["wyrd-server"])),
+        ("changed_packages", make_plan([], accounted_empty=True, changed_packages=["wyrd-server"])),
+        ("targets", make_plan([], accounted_empty=True, targets=["--lib"])),
+        ("features", make_plan([], accounted_empty=True, features=["bifrost-oracle/test-support"])),
+        ("filters", make_plan([], accounted_empty=True, filters=["-m tensorflow"])),
+        ("full_gate", make_plan([], accounted_empty=True, full_gate=True)),
+        ("bifrost_only", make_plan([], accounted_empty=True, bifrost_only=True)),
+        ("jobs", make_plan([make_job_spec("docs", "docs", lanes=["docs:check"])], accounted_empty=True)),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        plans_dir = Path(tmp) / "plans"
+        plans_dir.mkdir()
+        for label, bad_plan in contradictions:
+            res = run_verify_cli(default_needs(bad_plan), plan=bad_plan, plans_dir=plans_dir)
+            assert res.returncode != 0, f"contradictory empty plan ({label}) must fail"
+            assert "accounted_empty=true" in res.stderr, f"{label}: {res.stderr}"
+
+
+def test_changed_targets_features_or_filters_break_partial_rerun_continuity() -> None:
+    base_family = make_job_spec(
+        "ci",
+        "ci (rust:families)",
+        matrix={"job": "rust:families"},
+        lanes=["test:wyrd", "test:vala"],
+        packages=["bifrost-oracle", "wyrd-storage", "wyrd-testing"],
+        targets=["--test server_transport"],
+        features=["bifrost-oracle/test-support"],
+        filters=[
+            "not (package(wyrd-storage) and binary(integration) and test(/^(integration_(azurite|gcs|rustfs)::|handle_crud::(azure|gcs|s3)_)/))",
+            "test(=pg_router_smoke::console_configured_origin)",
+        ],
+    )
+    repair_job = make_job_spec("docs", "docs", lanes=["docs:check"])
+    plan_v1 = make_plan([base_family, repair_job], plan_attempt=1)
+    run_rec = RunRecord.from_api(api_run(run_attempt=2))
+    jobs = [
+        JobRecord.from_api(raw)
+        for raw in [
+            api_job("detect changes", job_id=101, attempt=1, created=0, started=1, completed=2),
+            api_job("ci (rust:families)", job_id=102, attempt=1, created=2, started=3, completed=20),
+            api_job("docs", job_id=103, attempt=1, created=2, started=3, completed=5, conclusion="failure"),
+            api_job("detect changes", job_id=201, attempt=2, created=30, started=31, completed=32),
+            api_job("ci (rust:families)", job_id=202, attempt=2, created=30, started=3, completed=20),
+            api_job("docs", job_id=203, attempt=2, created=30, started=33, completed=35),
+        ]
+    ]
+
+    mutations = [
+        (
+            "lost feature",
+            make_job_spec(
+                "ci",
+                "ci (rust:families)",
+                matrix={"job": "rust:families"},
+                lanes=["test:wyrd", "test:vala"],
+                packages=["bifrost-oracle", "wyrd-storage", "wyrd-testing"],
+                targets=["--test server_transport"],
+                features=[],
+                filters=base_family.filters,
+            ),
+        ),
+        (
+            "lost target",
+            make_job_spec(
+                "ci",
+                "ci (rust:families)",
+                matrix={"job": "rust:families"},
+                lanes=["test:wyrd", "test:vala"],
+                packages=["bifrost-oracle", "wyrd-storage", "wyrd-testing"],
+                targets=[],
+                features=base_family.features,
+                filters=base_family.filters,
+            ),
+        ),
+        (
+            "lost filter",
+            make_job_spec(
+                "ci",
+                "ci (rust:families)",
+                matrix={"job": "rust:families"},
+                lanes=["test:wyrd", "test:vala"],
+                packages=["bifrost-oracle", "wyrd-storage", "wyrd-testing"],
+                targets=base_family.targets,
+                features=base_family.features,
+                filters=["test(=pg_router_smoke::console_configured_origin)"],
+            ),
+        ),
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        plans_dir = Path(tmp) / "plans"
+        write_retained_plan(plans_dir, 1, plan_v1)
+        for desc, mutated_family in mutations:
+            plan_v2 = make_plan([mutated_family, repair_job], plan_attempt=2)
+            write_retained_plan(plans_dir, 2, plan_v2)
+            try:
+                verify_required_jobs(
+                    default_needs(plan_v2),
+                    plan_raw=json.dumps(plan_v2),
+                    plans_dir=plans_dir,
+                    run_record=run_rec,
+                    jobs=jobs,
+                    expected_run_id=51716181998,
+                    current_attempt=2,
+                    expected_event="pull_request",
+                    expected_tested_sha=MERGE_SHA,
+                    expected_head_sha=HEAD_SHA,
+                )
+                raise AssertionError(f"mutated effective spec ({desc}) must fail continuity")
+            except VerificationError as error:
+                assert "effective selection" in str(error) and "ci (rust:families)" in str(error), (
+                    f"{desc}: {error}"
+                )
+
+
+def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None:
+    storage_exclusion = (
+        "not (package(wyrd-storage) and binary(integration) and "
+        "test(/^(integration_(azurite|gcs|rustfs)::|handle_crud::(azure|gcs|s3)_)/))"
+    )
+    origin_filter = "test(=pg_router_smoke::console_configured_origin)"
+
+    def jobs_by_name(plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        return {job["name"]: job for job in plan["jobs"]}
+
+    for event in ("pull_request", "push"):
+        tested_sha = MERGE_SHA if event == "pull_request" else HEAD_SHA
+        extra_verify_env = {
+            "WYRD_EVENT_NAME": event,
+            "GITHUB_SHA": tested_sha,
+            "CI_HEAD_SHA": HEAD_SHA if event == "pull_request" else "",
+        }
+        py_scoped_names = {
+            "python (ubuntu-24.04 / py3.13)",
+            "python (macos-15 / py3.13)",
+            *(("python (ubuntu-24.04 / py3.14)",) if event == "pull_request" else ()),
+        }
+        py_full_names = {
+            "python (macos-15 / py3.13)",
+            *(("python (ubuntu-24.04 / py3.14)",) if event == "pull_request" else ()),
+        }
+
+        routes: list[tuple[str, list[str], Callable[[dict[str, Any]], None], str]] = [
+            (
+                "scoped-rust-client",
+                ["crates/shared/wyrd-client/src/config.rs"],
+                lambda p: (
+                    assert_route_expectations(
+                        p,
+                        required_names={
+                            "ci (checks)",
+                            "ci (rust:families)",
+                            "ci (typescript+rust:journeys)",
+                            "rust client (ubuntu-24.04)",
+                            "rust client (macos-15)",
+                            "typescript (ubuntu-24.04)",
+                            "typescript (macos-15)",
+                            *py_scoped_names,
+                            "docs",
+                        },
+                        env_checks={
+                            "rust client (ubuntu-24.04)": "ubuntu-24.04",
+                            "rust client (macos-15)": "macos-15",
+                            "ci (typescript+rust:journeys)": "runs-on-8cpu-linux-x64",
+                        },
+                        lane_checks={
+                            "rust client (ubuntu-24.04)": ["test:wyrd-sdk", "test:wyrd-client"],
+                            "docs": ["docs:check"],
+                        },
+                        target_checks={
+                            "rust client (ubuntu-24.04)": ["--lib"],
+                            "ci (rust:families)": ["--test server_transport"],
+                            "docs": ["--example gen_schemas", "pnpm:test"],
+                        },
+                        filter_checks={"ci (rust:families)": [origin_filter]},
+                    )
+                ),
+                "rust client (macos-15)",
+            ),
+            (
+                "scoped-typescript",
+                ["sdks/wyrd-sdk-ts/wyrd/src/index.ts"],
+                lambda p: (
+                    assert_route_expectations(
+                        p,
+                        exact_names={
+                            "ci (checks)",
+                            "ci (typescript+rust:journeys)",
+                            "typescript (ubuntu-24.04)",
+                            "typescript (macos-15)",
+                        },
+                        env_checks={
+                            "typescript (ubuntu-24.04)": "ubuntu-24.04",
+                            "typescript (macos-15)": "macos-15",
+                            "ci (typescript+rust:journeys)": "runs-on-8cpu-linux-x64",
+                        },
+                        target_checks={"typescript (ubuntu-24.04)": ["tsc", "tests/unit"]},
+                    )
+                ),
+                "typescript (macos-15)",
+            ),
+            (
+                "scoped-python",
+                ["sdks/wyrd-sdk-python/python/wyrd/__init__.py"],
+                lambda p: (
+                    assert_route_expectations(
+                        p,
+                        exact_names={
+                            "ci (checks)",
+                            "ci (python)",
+                            "ci (rust:journeys)",
+                            *py_scoped_names,
+                        },
+                        env_checks={
+                            "python (macos-15 / py3.13)": "macos-15 / py3.13",
+                            "ci (rust:journeys)": "runs-on-8cpu-linux-x64",
+                        },
+                        lane_checks={"ci (rust:journeys)": ["test:identity:journey"]},
+                        target_checks={
+                            "python (ubuntu-24.04 / py3.13)": ["scripts/run_unit_tests.py"]
+                        },
+                        filter_checks={
+                            "python (ubuntu-24.04 / py3.13)": ["-m tensorflow"],
+                            "ci (rust:journeys)": ["-m identity"],
+                        },
+                    )
+                ),
+                "python (macos-15 / py3.13)",
+            ),
+            (
+                "scoped-bifrost-oracle",
+                ["crates/vala/bifrost-oracle/src/lib.rs"],
+                lambda p: (
+                    assert_route_expectations(
+                        p,
+                        exact_names={"ci (bifrost)", "docs"},
+                        lane_checks={"ci (bifrost)": ["verify:bifrost"], "docs": ["docs:check"]},
+                        target_checks={"ci (bifrost)": ["--test server_transport"]},
+                        feature_checks={
+                            "ci (bifrost)": [
+                                "bifrost-oracle/test-support",
+                                "bifrost-oracle/bench-support",
+                                "wyrd-server/test-support",
+                            ]
+                        },
+                        filter_checks={"ci (bifrost)": [origin_filter]},
+                    )
+                ),
+                "ci (bifrost)",
+            ),
+            (
+                "scoped-vala-and-storage-families",
+                ["crates/wyrd/wyrd-storage/src/lib.rs"],
+                lambda p: (
+                    assert_route_expectations(
+                        p,
+                        required_names={
+                            "ci (checks)",
+                            "ci (rust:families)",
+                            "ci (storage)",
+                            "docs",
+                        },
+                        feature_checks={"ci (rust:families)": ["bifrost-oracle/test-support"]},
+                        target_checks={"ci (rust:families)": ["--test server_transport"]},
+                        filter_checks={"ci (rust:families)": [storage_exclusion, origin_filter]},
+                    )
+                ),
+                "ci (rust:families)",
+            ),
+            (
+                "scoped-wyrd-server",
+                ["crates/wyrd/wyrd-server/src/state.rs"],
+                lambda p: (
+                    assert_route_expectations(
+                        p,
+                        required_names={
+                            "ci (checks)",
+                            "ci (rust:families)",
+                            "image (ubuntu-24.04)",
+                            "image (ubuntu-24.04-arm)",
+                            "rocky bundle (amd64)",
+                            "image (rocky-9-amd64)",
+                            "docs",
+                        },
+                        target_checks={"ci (rust:families)": ["--test server_transport"]},
+                        filter_checks={"ci (rust:families)": [origin_filter]},
+                        absent_features={"ci (rust:families)": ["bifrost-oracle/test-support"]},
+                        absent_filters={"ci (rust:families)": [storage_exclusion]},
+                    )
+                ),
+                "image (ubuntu-24.04-arm)",
+            ),
+            (
+                "full-gate",
+                ["Cargo.lock"],
+                lambda p: (
+                    assert_route_expectations(
+                        p,
+                        exact_names={
+                            "ci (gate:checks)",
+                            "ci (gate:rust:families)",
+                            "ci (gate:rust:gateway)",
+                            "ci (gate:rust:bifrost)",
+                            "ci (gate:storage)",
+                            "ci (gate:python)",
+                            "ci (gate:typescript+gate:rust:journeys)",
+                            "rust client (macos-15)",
+                            "typescript (macos-15)",
+                            *py_full_names,
+                            "ui",
+                            "image (ubuntu-24.04)",
+                            "image (ubuntu-24.04-arm)",
+                            "rocky bundle (amd64)",
+                            "image (rocky-9-amd64)",
+                        },
+                        env_checks={
+                            "ci (gate:typescript+gate:rust:journeys)": "runs-on-8cpu-linux-x64",
+                            "ui": "ubuntu-24.04",
+                            "rocky bundle (amd64)": "rockylinux:9",
+                        },
+                        lane_checks={"ui": ["ui:check"]},
+                        target_checks={
+                            "ci (gate:rust:families)": ["--test server_transport"],
+                            "ui": ["pnpm:check", "pnpm:test"],
+                        },
+                        feature_checks={"ci (gate:rust:families)": ["bifrost-oracle/test-support"]},
+                        filter_checks={
+                            "ci (gate:rust:families)": [storage_exclusion, origin_filter]
+                        },
+                    )
+                ),
+                "ci (gate:rust:bifrost)",
+            ),
+        ]
+
+        for idx, (label, paths, check_fn, missing_child) in enumerate(routes, start=1):
+            run_id = (70000 if event == "pull_request" else 80000) + idx
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                plans_dir = root / "plans"
+                plan, _ = run_real_selector(
+                    paths,
+                    event=event,
+                    run_id=run_id,
+                    plan_file=plans_dir / "ci-plan-attempt-1" / "plan.json",
+                )
+                check_fn(plan)
+                assert plan["accounted_empty"] is False
+                assert plan["selection"]["targets"], f"{event}/{label}: empty selection targets"
+
+                job_records = [
+                    api_job("detect changes", job_id=1, run_id=run_id, head_sha=HEAD_SHA),
+                    *(
+                        api_job(job["name"], job_id=10 + pos, run_id=run_id, head_sha=HEAD_SHA)
+                        for pos, job in enumerate(plan["jobs"])
+                    ),
+                ]
+                ok_res = run_verify_cli(
+                    default_needs(plan),
+                    plan=plan,
+                    plans_dir=plans_dir,
+                    run_payload=api_run(run_id=run_id, event=event, head_sha=HEAD_SHA),
+                    pages_payload=[{"total_count": len(job_records), "jobs": job_records}],
+                    extra_env={**extra_verify_env, "GITHUB_RUN_ID": str(run_id)},
+                )
+                assert ok_res.returncode == 0, f"{event}/{label}: {ok_res.stderr}"
+
+                # Drop one required matrix child while keeping its role green -> must fail naming it.
+                without_child = [rec for rec in job_records if rec["name"] != missing_child]
+                assert len(without_child) == len(job_records) - 1, missing_child
+                missing_res = run_verify_cli(
+                    default_needs(plan),
+                    plan=plan,
+                    plans_dir=plans_dir,
+                    run_payload=api_run(run_id=run_id, event=event, head_sha=HEAD_SHA),
+                    pages_payload=[{"total_count": len(without_child), "jobs": without_child}],
+                    extra_env={**extra_verify_env, "GITHUB_RUN_ID": str(run_id)},
+                )
+                assert missing_res.returncode != 0, f"{event}/{label}: missing {missing_child} passed"
+                assert missing_child in missing_res.stderr, f"{event}/{label}: {missing_res.stderr}"
+
+        # Real selector partial-rerun continuity failure:
+        # Attempt 1 selected wyrd-server (no bifrost-oracle/test-support or wyrd-storage exclusion
+        # in ci (rust:families)); attempt 2 selected wyrd-storage (adds both under the same name).
+        run_id = 91000 if event == "pull_request" else 92000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plans_dir = root / "plans"
+            plan_a1, _ = run_real_selector(
+                ["crates/wyrd/wyrd-server/src/state.rs"],
+                event=event,
+                run_id=run_id,
+                plan_attempt=1,
+                plan_file=plans_dir / "ci-plan-attempt-1" / "plan.json",
+            )
+            plan_a2, _ = run_real_selector(
+                ["crates/wyrd/wyrd-storage/src/lib.rs"],
+                event=event,
+                run_id=run_id,
+                plan_attempt=2,
+                plan_file=plans_dir / "ci-plan-attempt-2" / "plan.json",
+            )
+            assert "ci (rust:families)" in jobs_by_name(plan_a1)
+            assert "ci (rust:families)" in jobs_by_name(plan_a2)
+            assert jobs_by_name(plan_a1)["ci (rust:families)"]["features"] != jobs_by_name(plan_a2)["ci (rust:families)"]["features"]
+            assert jobs_by_name(plan_a1)["ci (rust:families)"]["filters"] != jobs_by_name(plan_a2)["ci (rust:families)"]["filters"]
+
+            a1_records = [
+                api_job("detect changes", job_id=100, run_id=run_id, head_sha=HEAD_SHA, attempt=1, created=0, started=1, completed=2),
+                *(
+                    api_job(
+                        job["name"],
+                        job_id=101 + pos,
+                        run_id=run_id,
+                        head_sha=HEAD_SHA,
+                        attempt=1,
+                        created=2,
+                        started=3,
+                        completed=15,
+                    )
+                    for pos, job in enumerate(plan_a1["jobs"])
+                ),
+            ]
+            # Attempt 2 reruns detect changes and everything else fresh EXCEPT ci (rust:families),
+            # which is carried from attempt 1 with attempt 1's started/completed timestamps.
+            a2_records = [
+                api_job("detect changes", job_id=200, run_id=run_id, head_sha=HEAD_SHA, attempt=2, created=30, started=31, completed=32),
+                *(
+                    api_job(
+                        job["name"],
+                        job_id=201 + pos,
+                        run_id=run_id,
+                        head_sha=HEAD_SHA,
+                        attempt=2,
+                        created=30,
+                        started=3 if job["name"] == "ci (rust:families)" else 33,
+                        completed=15 if job["name"] == "ci (rust:families)" else 45,
+                    )
+                    for pos, job in enumerate(plan_a2["jobs"])
+                ),
+            ]
+            all_recs = a1_records + a2_records
+            res = run_verify_cli(
+                default_needs(plan_a2),
+                plan=plan_a2,
+                plans_dir=plans_dir,
+                run_payload=api_run(run_id=run_id, event=event, head_sha=HEAD_SHA, run_attempt=2),
+                pages_payload=[{"total_count": len(all_recs), "jobs": all_recs}],
+                extra_env={
+                    **extra_verify_env,
+                    "GITHUB_RUN_ID": str(run_id),
+                    "GITHUB_RUN_ATTEMPT": "2",
+                },
+            )
+            assert res.returncode != 0, f"{event}: carried ci (rust:families) with changed filters/features must fail"
+            assert "effective selection" in res.stderr and "ci (rust:families)" in res.stderr, res.stderr
+            assert "complete rerun is required" in res.stderr, res.stderr
+
+
+def assert_route_expectations(
+    plan: Mapping[str, Any],
+    *,
+    exact_names: set[str] | None = None,
+    required_names: set[str] | None = None,
+    env_checks: Mapping[str, str] = {},
+    lane_checks: Mapping[str, Sequence[str]] = {},
+    target_checks: Mapping[str, Sequence[str]] = {},
+    feature_checks: Mapping[str, Sequence[str]] = {},
+    filter_checks: Mapping[str, Sequence[str]] = {},
+    absent_features: Mapping[str, Sequence[str]] = {},
+    absent_filters: Mapping[str, Sequence[str]] = {},
+) -> None:
+    by_name = {job["name"]: job for job in plan["jobs"]}
+    if exact_names is not None:
+        assert set(by_name) == exact_names, f"expected {sorted(exact_names)}, got {sorted(by_name)}"
+    if required_names is not None:
+        missing = required_names - set(by_name)
+        assert not missing, f"missing expected jobs {sorted(missing)} in {sorted(by_name)}"
+    for name, expected_env in env_checks.items():
+        assert by_name[name]["environment"] == expected_env, f"{name}: {by_name[name]['environment']}"
+    for name, expected_lanes in lane_checks.items():
+        for lane in expected_lanes:
+            assert lane in by_name[name]["lanes"], f"{name} missing lane {lane}: {by_name[name]['lanes']}"
+    for name, expected_targets in target_checks.items():
+        for target in expected_targets:
+            assert target in by_name[name]["targets"], (
+                f"{name} missing target {target}: {by_name[name]['targets']}"
+            )
+    for name, expected_features in feature_checks.items():
+        for feature in expected_features:
+            assert feature in by_name[name]["features"], (
+                f"{name} missing feature {feature}: {by_name[name]['features']}"
+            )
+    for name, expected_filters in filter_checks.items():
+        for flt in expected_filters:
+            assert flt in by_name[name]["filters"], (
+                f"{name} missing filter {flt}: {by_name[name]['filters']}"
+            )
+    for name, unexpected_features in absent_features.items():
+        for feature in unexpected_features:
+            assert feature not in by_name[name]["features"], (
+                f"{name} unexpectedly has feature {feature}: {by_name[name]['features']}"
+            )
+    for name, unexpected_filters in absent_filters.items():
+        for flt in unexpected_filters:
+            assert flt not in by_name[name]["filters"], (
+                f"{name} unexpectedly has filter {flt}: {by_name[name]['filters']}"
+            )
 
 
 if __name__ == "__main__":

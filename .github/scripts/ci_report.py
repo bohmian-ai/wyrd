@@ -56,6 +56,7 @@ PHASES: list[str] = [
     "checkout", "tools", "services", "compile+link", "tests", "undivided",
     "cleanup", "reporting", "other", "unattributed",
 ]  # fmt: skip
+CARRIED_CLOCK_SKEW_SECONDS = 5.0
 
 
 def text_field(raw: Mapping[str, object], key: str) -> str | None:
@@ -123,7 +124,7 @@ class JobRecord:
 
     name: str
     html_url: str
-    run_attempt: int
+    run_attempt: int | None
     status: str | None
     conclusion: str | None
     runner_name: str | None
@@ -146,7 +147,7 @@ class JobRecord:
         return cls(
             name=text_field(raw, "name") or "",
             html_url=text_field(raw, "html_url") or "",
-            run_attempt=int_field(raw, "run_attempt") or 1,
+            run_attempt=int_field(raw, "run_attempt"),
             status=text_field(raw, "status"),
             conclusion=text_field(raw, "conclusion"),
             runner_name=text_field(raw, "runner_name"),
@@ -208,7 +209,7 @@ class RunRecord:
     event: str
     html_url: str
     head_sha: str
-    run_attempt: int
+    run_attempt: int | None
     status: str | None
     conclusion: str | None
     created_at: str | None
@@ -226,7 +227,7 @@ class RunRecord:
             event=text_field(raw, "event") or "unknown",
             html_url=text_field(raw, "html_url") or "",
             head_sha=text_field(raw, "head_sha") or "unknown",
-            run_attempt=int_field(raw, "run_attempt") or 1,
+            run_attempt=int_field(raw, "run_attempt"),
             status=text_field(raw, "status"),
             conclusion=text_field(raw, "conclusion"),
             created_at=text_field(raw, "created_at"),
@@ -367,6 +368,79 @@ def run_lanes(names: Sequence[str]) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class ResolvedExecution:
+    """One job attempt linked to the earliest recorded attempt of its execution."""
+
+    job: JobRecord
+    origin: JobRecord
+
+    @property
+    def is_carried(self) -> bool:
+        """Whether this record is a carried copy of an earlier attempt's execution."""
+        return self.origin is not self.job
+
+
+def execution_identity(job: JobRecord) -> tuple[str, str, str] | None:
+    """Return the cross-attempt execution key `(name, started_at, completed_at)`.
+
+    GitHub lists an untouched carried job again in a later attempt with a new
+    id and `run_attempt` but identical `name`, `started_at`, and `completed_at`.
+    Returns None when any component is absent so unmatched records stay distinct.
+    """
+    if job.name and job.started_at and job.completed_at:
+        return (job.name, job.started_at, job.completed_at)
+    return None
+
+
+def resolve_execution_origins(jobs: Sequence[JobRecord]) -> list[ResolvedExecution]:
+    """Map every job attempt to the earliest recorded attempt of its execution.
+
+    Two records with the same non-empty `(name, started_at, completed_at)` belong
+    to one execution; the earliest attempt is the origin and later duplicates are
+    marked `is_carried=True`. Records missing any identity component cannot be
+    matched and remain their own origin.
+    """
+    origins: dict[tuple[str, str, str], JobRecord] = {}
+    resolved: list[ResolvedExecution] = []
+    for job in sorted(jobs, key=lambda item: item.run_attempt or 1):
+        key = execution_identity(job)
+        if key is None:
+            resolved.append(ResolvedExecution(job=job, origin=job))
+            continue
+        origin = origins.get(key)
+        if origin is None:
+            origins[key] = job
+            resolved.append(ResolvedExecution(job=job, origin=job))
+        else:
+            resolved.append(ResolvedExecution(job=job, origin=origin))
+    return resolved
+
+
+def is_orphaned_carried_copy(
+    entry: ResolvedExecution,
+    *,
+    skew_seconds: float = CARRIED_CLOCK_SKEW_SECONDS,
+) -> bool:
+    """Return True if an unmatched attempt>1 record appears to be a carried copy.
+
+    When a rerun lists an untouched job whose original attempt record was omitted,
+    GitHub retains the original `started_at` while assigning the rerun's later
+    `created_at`.
+    """
+    job = entry.job
+    if entry.is_carried or (job.run_attempt or 0) <= 1:
+        return False
+    if not job.started_at or not job.created_at:
+        return False
+    try:
+        started_dt = datetime.fromisoformat(job.started_at)
+        created_dt = datetime.fromisoformat(job.created_at)
+    except ValueError:
+        return False
+    return (created_dt - started_dt).total_seconds() > skew_seconds
+
+
 def executions(jobs: Sequence[JobRecord]) -> list[JobRecord]:
     """Drop the copies of untouched jobs that a partial rerun lists again.
 
@@ -374,16 +448,7 @@ def executions(jobs: Sequence[JobRecord]) -> list[JobRecord]:
     finish, so counting it would bill the same minutes twice. A job without a
     name, start, or finish cannot be matched to another, so it is always kept.
     """
-    seen: set[tuple[str | None, ...]] = set()
-    kept: list[JobRecord] = []
-    for job in sorted(jobs, key=lambda job: job.run_attempt):
-        key = (job.name, job.started_at, job.completed_at)
-        if all(key):
-            if key in seen:
-                continue
-            seen.add(key)
-        kept.append(job)
-    return kept
+    return [entry.job for entry in resolve_execution_origins(jobs) if not entry.is_carried]
 
 
 def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
@@ -391,6 +456,7 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
     jobs = executions(all_jobs)
     partial = run.status != "completed" or any(job.status != "completed" for job in jobs)
     kind = classify(run.name, run.event, {job.name: job.conclusion for job in jobs})
+    run_attempt = run.run_attempt or 1
 
     # ci complete needs every lints-test job and nightly requires all of its
     # own, so the last required finish is the last finish of any job that ran.
@@ -401,7 +467,7 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
         elapsed = f"unknown; {duration(latest)} to the latest finish so far"
     else:
         elapsed = duration(None if None in spans else latest)
-    if run.run_attempt > 1:
+    if run_attempt > 1:
         elapsed += " (includes the wait between attempts)"
 
     held = [job.occupied() for job in jobs]
@@ -419,7 +485,7 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
         f"## Run timing: {kind} ({'partial' if partial else 'complete'})",
         "",
         f"- Run [{run.id}]({run.html_url}) `{run.name}`, event `{run.event}`, "
-        f"attempts: {run.run_attempt}, result: {run.conclusion or 'pending'}",
+        f"attempts: {run_attempt}, result: {run.conclusion or 'pending'}",
         f"- Head SHA `{run.head_sha}`{merge_note}",
         f"- Elapsed, creation to last required finish: {elapsed}",
         f"- Occupied runner-minutes, all attempts, queue excluded: {minutes}",
@@ -446,7 +512,11 @@ def report(run: RunRecord, all_jobs: Sequence[JobRecord]) -> str:
     columns = ["job", "attempt", "result", "occupied", "queue", *PHASES]
     lines += ["", "| " + " | ".join(columns) + " |", "| --- " * len(columns) + "|"]
     for job, span, split in zip(jobs, held, splits):
-        cells = [f"[{job.name or 'unknown'}]({job.html_url})", str(job.run_attempt), job.conclusion or job.status or "unknown"]
+        cells = [
+            f"[{job.name or 'unknown'}]({job.html_url})",
+            str(job.run_attempt or 1),
+            job.conclusion or job.status or "unknown",
+        ]
         cells.append("-" if job.never_ran() else duration(span))
         cells += [duration(split[phase]) if phase in split else "-" for phase in ["queue", *PHASES]]
         lines.append("| " + " | ".join(cells) + " |")

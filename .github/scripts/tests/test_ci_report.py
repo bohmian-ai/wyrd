@@ -16,7 +16,16 @@ SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 sys.dont_write_bytecode = True
 
-from ci_report import ActionsLookupError, JobRecord, RunRecord, classify, parse_jobs_pages, report
+from ci_report import (
+    ActionsLookupError,
+    JobRecord,
+    RunRecord,
+    classify,
+    execution_identity,
+    parse_jobs_pages,
+    report,
+    resolve_execution_origins,
+)
 
 # An object as the Actions API returns it, before ci_report validates it.
 Payload = dict[str, Any]
@@ -429,6 +438,31 @@ def test_lanes_reject_mismatched_tested_sha() -> None:
         )
         assert done.returncode == 0, done.stderr
         assert (root / "ran").read_text().split() == ["passes"]
+
+
+def test_raw_run_attempt_and_execution_origin_resolution() -> None:
+    omitted_job = {k: v for k, v in job("a", 5, 10).items() if k != "run_attempt"}
+    assert JobRecord.from_api(omitted_job).run_attempt is None
+    assert JobRecord.from_api({**job("a", 5, 10), "run_attempt": None}).run_attempt is None
+    assert JobRecord.from_api({**job("a", 5, 10), "run_attempt": 0}).run_attempt == 0
+
+    omitted_run = {k: v for k, v in run().items() if k != "run_attempt"}
+    assert RunRecord.from_api(omitted_run).run_attempt is None
+    assert RunRecord.from_api({**run(), "run_attempt": None}).run_attempt is None
+    assert RunRecord.from_api({**run(), "run_attempt": 0}).run_attempt == 0
+
+    attempt1 = JobRecord.from_api(job("ci (checks)", 5, 15, attempt=1, created=4))
+    carried = JobRecord.from_api(job("ci (checks)", 5, 15, attempt=2, created=40))
+    fresh = JobRecord.from_api(job("ci (checks)", 42, 50, attempt=3, created=41))
+    assert execution_identity(attempt1) == ("ci (checks)", at(5), at(15))
+    assert execution_identity(JobRecord.from_api(job("ci (checks)", 5, None, attempt=1))) is None
+
+    resolved = resolve_execution_origins([carried, attempt1, fresh])
+    assert [(e.job.run_attempt, e.origin.run_attempt, e.is_carried) for e in resolved] == [
+        (1, 1, False),
+        (2, 1, True),
+        (3, 3, False),
+    ]
 
 
 if __name__ == "__main__":

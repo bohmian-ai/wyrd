@@ -29,6 +29,7 @@ marks the first job of each cache, which refreshes it from main.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -39,7 +40,7 @@ _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from verify_required_jobs import PLAN_SCHEMA_VERSION, plan_digest
+from ci_plan import CandidateRef, CiPlan, PlannedJob, SelectionSummary
 
 # Global paths configure every lane at once.
 GLOBAL = re.compile(
@@ -351,6 +352,7 @@ class Selection:
         self.flags = {}
         self.notes = []
         self.full_gate_reason = ""
+        self.family_packages = {}
 
     def lane(self, name, reason):
         if name not in self.lanes:
@@ -386,6 +388,10 @@ def select(paths: list[str], root: str) -> tuple[Selection, dict[str, str]]:
     try:
         workspace = Workspace(read_metadata(root))
         families = read_families(workspace)
+        by_family = {}
+        for pkg, family in sorted(families.items()):
+            by_family.setdefault(family, []).append(pkg)
+        sel.family_packages = {family: tuple(pkgs) for family, pkgs in by_family.items()}
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         sel.full_gate(f"cannot read the workspace graph: {error}")
         return sel, outputs
@@ -594,18 +600,462 @@ def _parse_optional_int(raw: str | None) -> int | None:
     return value if value >= 1 else None
 
 
+def _resolve_repo_file(root: str, relative: str) -> Path | None:
+    """Locate a repository file under `root`, falling back to this script's repo root."""
+    candidate = Path(root) / relative
+    if candidate.is_file():
+        return candidate
+    fallback = Path(__file__).resolve().parents[2] / relative
+    return fallback if fallback.is_file() else None
+
+
+def _load_mise_tasks(root: str) -> dict[str, dict]:
+    """Load `[tasks]` from `mise.toml` under `root`."""
+    manifest_path = _resolve_repo_file(root, "mise.toml")
+    if manifest_path is None:
+        return {}
+    with manifest_path.open("rb") as manifest:
+        return tomllib.load(manifest).get("tasks", {})
+
+
+def _split_shell_commands(script: str) -> list[list[str]]:
+    """Split a shell snippet into tokenized commands, unwrapping `bash -lc` strings."""
+    cleaned = script.replace("\\\n", " ")
+    lines: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    in_comment = False
+    escape = False
+    for ch in cleaned:
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                lines.append("".join(buf))
+                buf = []
+            continue
+        if escape:
+            buf.append(ch)
+            escape = False
+            continue
+        if (
+            ch == "#"
+            and not in_single
+            and not in_double
+            and (not buf or buf[-1] in (" ", "\t", ";", "(", "|", "&"))
+        ):
+            in_comment = True
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escape = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            continue
+        if ch == "\n" and not in_single and not in_double:
+            lines.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    if buf:
+        lines.append("".join(buf))
+
+    commands: list[list[str]] = []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        lexer = shlex.shlex(line, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        cur: list[str] = []
+        for tok in tokens:
+            while tok.startswith("(") and len(tok) > 1:
+                if cur:
+                    commands.append(cur)
+                    cur = []
+                tok = tok[1:]
+            trailing_parens = 0
+            while tok.endswith(")") and len(tok) > 1 and "(" not in tok:
+                tok = tok[:-1]
+                trailing_parens += 1
+            if tok in ("&&", "||", ";", "|", "(", ")"):
+                if cur:
+                    commands.append(cur)
+                    cur = []
+            else:
+                cur.append(tok)
+            if trailing_parens:
+                if cur:
+                    commands.append(cur)
+                    cur = []
+        if cur:
+            commands.append(cur)
+
+    expanded: list[list[str]] = []
+    for cmd in commands:
+        expanded.append(cmd)
+        for index, tok in enumerate(cmd):
+            if (
+                tok in ("-lc", "-c")
+                and index > 0
+                and cmd[index - 1] in ("bash", "sh")
+                and index + 1 < len(cmd)
+            ):
+                expanded.extend(_split_shell_commands(cmd[index + 1]))
+    return expanded
+
+
+def _add_unique(items: list[str], value: str) -> None:
+    if value and value not in items:
+        items.append(value)
+
+
+def _extract_cargo_flags(
+    tokens: list[str],
+    start: int,
+    targets: list[str],
+    features: list[str],
+    filters: list[str],
+) -> None:
+    """Extract target, feature, and test-filter flags from a Cargo argument vector."""
+    index = start
+    while index < len(tokens):
+        arg = tokens[index]
+        if arg == "--":
+            break
+        if arg in ("--lib", "--bins", "--tests", "--all-targets"):
+            _add_unique(targets, arg)
+        elif arg in ("--test", "--bin", "--example") and index + 1 < len(tokens):
+            _add_unique(targets, f"{arg} {tokens[index + 1]}")
+            index += 1
+        elif arg.startswith(("--test=", "--bin=", "--example=")):
+            flag, val = arg.split("=", 1)
+            _add_unique(targets, f"{flag} {val}")
+        elif arg in ("--all-features", "--no-default-features"):
+            _add_unique(features, arg)
+        elif arg in ("--features", "-F") and index + 1 < len(tokens):
+            for feat in tokens[index + 1].split(","):
+                _add_unique(features, feat.strip())
+            index += 1
+        elif arg.startswith("--features="):
+            for feat in arg.split("=", 1)[1].split(","):
+                _add_unique(features, feat.strip())
+        elif arg in ("-E", "--filter-expr") and index + 1 < len(tokens):
+            _add_unique(filters, tokens[index + 1])
+            index += 1
+        elif arg.startswith("--filter-expr="):
+            _add_unique(filters, arg.split("=", 1)[1])
+        elif arg.startswith("--run-ignored="):
+            _add_unique(filters, arg)
+        elif arg == "--run-ignored" and index + 1 < len(tokens):
+            _add_unique(filters, f"--run-ignored={tokens[index + 1]}")
+            index += 1
+        index += 1
+
+
+def _extract_command_metadata(
+    tokens: list[str],
+    targets: list[str],
+    features: list[str],
+    filters: list[str],
+    *,
+    root: str,
+) -> None:
+    """Extract targets, features, and filters from one tokenized command."""
+    for tok in tokens:
+        if tok.startswith("WYRD_UI_BOARD_SUITE="):
+            _add_unique(filters, tok)
+
+    index = 0
+    while index < len(tokens):
+        tok = tokens[index]
+        if tok == "cargo" and index + 1 < len(tokens):
+            _extract_cargo_flags(tokens, index + 2, targets, features, filters)
+            return
+        if tok == "pytest" or (
+            tok == "python"
+            and index + 2 < len(tokens)
+            and tokens[index + 1] == "-m"
+            and tokens[index + 2] == "pytest"
+        ):
+            pos = index + (3 if tok == "python" else 1)
+            while pos < len(tokens):
+                arg = tokens[pos]
+                if arg in ("-m", "-k") and pos + 1 < len(tokens):
+                    _add_unique(filters, f"{arg} {tokens[pos + 1]}")
+                    pos += 1
+                elif not arg.startswith("-"):
+                    _add_unique(targets, arg)
+                pos += 1
+            return
+        if tok == "vitest" and index + 1 < len(tokens) and tokens[index + 1] == "run":
+            pos = index + 2
+            while pos < len(tokens):
+                arg = tokens[pos]
+                if arg in ("--exclude", "-t") and pos + 1 < len(tokens):
+                    _add_unique(filters, f"{arg} {tokens[pos + 1]}")
+                    pos += 1
+                elif not arg.startswith("-"):
+                    _add_unique(targets, arg)
+                pos += 1
+            return
+        if tok == "tsc":
+            proj = None
+            pos = index + 1
+            while pos < len(tokens):
+                if tokens[pos] == "-p" and pos + 1 < len(tokens):
+                    proj = tokens[pos + 1]
+                    pos += 1
+                pos += 1
+            _add_unique(targets, f"tsc:{proj}" if proj else "tsc")
+            return
+        if tok == "biome" and index + 1 < len(tokens):
+            _add_unique(targets, f"biome:{tokens[index + 1]}")
+            return
+        if tok == "ruff" and index + 1 < len(tokens):
+            _add_unique(targets, f"ruff:{tokens[index + 1]}")
+            return
+        if tok == "ty" and index + 1 < len(tokens):
+            _add_unique(targets, f"ty:{tokens[index + 1]}")
+            return
+        if tok == "pnpm" and index + 1 < len(tokens):
+            nxt = tokens[index + 1]
+            if nxt == "exec":
+                index += 2
+                continue
+            if nxt == "--dir" and index + 3 < len(tokens):
+                index += 3
+                continue
+            if nxt == "run" and index + 2 < len(tokens):
+                _add_unique(targets, f"pnpm:{tokens[index + 2]}")
+                return
+            if nxt in ("test", "build", "check"):
+                _add_unique(targets, f"pnpm:{nxt}")
+                return
+        if tok == "node" and index + 1 < len(tokens):
+            pos = index + 1
+            node_flags: list[str] = []
+            while pos < len(tokens) and tokens[pos].startswith("-"):
+                node_flags.append(tokens[pos])
+                pos += 1
+            if pos < len(tokens) and tokens[pos].endswith((".mjs", ".js", ".cjs")):
+                script_args = [tokens[pos], *tokens[pos + 1 :]]
+                prefix = " ".join(node_flags)
+                entry = " ".join(script_args)
+                _add_unique(targets, f"node {prefix} {entry}" if prefix else entry)
+                return
+        if tok in ("python", "python3") and index + 1 < len(tokens) and tokens[index + 1].endswith(".py"):
+            _add_unique(targets, tokens[index + 1])
+            return
+        if tok == "bash" and index + 1 < len(tokens) and tokens[index + 1].endswith(".sh"):
+            script_rel = tokens[index + 1]
+            if script_rel.endswith("run-bifrost-journeys.sh"):
+                script_path = _resolve_repo_file(root, script_rel)
+                if script_path is not None:
+                    for inner_cmd in _split_shell_commands(script_path.read_text(encoding="utf-8")):
+                        _extract_command_metadata(inner_cmd, targets, features, filters, root=root)
+            elif not script_rel.endswith(("run-family-tests.sh", "run-bifrost-tests.sh")):
+                _add_unique(targets, script_rel)
+            return
+        if tok.endswith(".sh") and not tok.startswith(".github/scripts/"):
+            if tok == "scripts/build.sh" and index + 1 < len(tokens) and not tokens[index + 1].startswith("-"):
+                _add_unique(targets, f"{tok} {tokens[index + 1]}")
+            elif not tok.endswith(("run-family-tests.sh", "run-bifrost-tests.sh")):
+                _add_unique(targets, tok)
+            return
+        index += 1
+
+
+def _load_family_rules(root: str) -> dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]]:
+    """Read package-conditional target/feature/filter rules from scripts/run-family-tests.sh."""
+    script_path = _resolve_repo_file(root, "scripts/run-family-tests.sh")
+    if script_path is None:
+        return {}
+    text = script_path.read_text(encoding="utf-8")
+    rules: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {}
+    pattern = re.compile(
+        r'if\s+\[\[\s*" \$\{cargo_args\[\*\]\} "\s*==\s*\*" ([\w-]+) "\*\s*\]\];\s*then\n(.*?)\nfi',
+        re.DOTALL,
+    )
+    for match in pattern.finditer(text):
+        pkg = match.group(1)
+        body = match.group(2)
+        targets: list[str] = []
+        features: list[str] = []
+        filters: list[str] = []
+        for array_match in re.finditer(r"cargo_args\+=\((.+)\)\s*$", body, re.MULTILINE):
+            try:
+                array_tokens = shlex.split(array_match.group(1).replace("\\\n", " "))
+            except ValueError:
+                continue
+            _extract_cargo_flags(array_tokens, 0, targets, features, filters)
+        for cmd in _split_shell_commands(body):
+            _extract_command_metadata(cmd, targets, features, filters, root=root)
+        rules[pkg] = (tuple(targets), tuple(features), tuple(filters))
+    return rules
+
+
+def _load_bifrost_inner_lanes(root: str) -> list[str]:
+    """Read the default Bifrost test lanes executed by scripts/run-bifrost-tests.sh."""
+    script_path = _resolve_repo_file(root, "scripts/run-bifrost-tests.sh")
+    if script_path is None:
+        return []
+    text = script_path.read_text(encoding="utf-8")
+    else_idx = text.find("\nelse\n")
+    segment = text[else_idx:] if else_idx != -1 else text
+    match = re.search(r"lanes=\((.*?)\)", segment, re.DOTALL)
+    if not match:
+        return []
+    return [f"test:bifrost:{lane}:inner" for lane in match.group(1).split() if lane.strip()]
+
+
+def _load_workflow_job_commands(root: str) -> dict[str, list[str]]:
+    """Read direct step `run:` commands per job from `.github/workflows/lints-test.yml`."""
+    workflow_path = _resolve_repo_file(root, ".github/workflows/lints-test.yml")
+    if workflow_path is None:
+        return {}
+    lines = workflow_path.read_text(encoding="utf-8").splitlines()
+    commands: dict[str, list[str]] = {}
+    in_jobs = False
+    current_job: str | None = None
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line == "jobs:":
+            in_jobs = True
+            index += 1
+            continue
+        if in_jobs and line and not line[0].isspace():
+            break
+        if in_jobs:
+            job_match = re.match(r"^  ([a-z0-9-]+):\s*$", line)
+            if job_match:
+                current_job = job_match.group(1)
+                commands.setdefault(current_job, [])
+                index += 1
+                continue
+            run_match = re.match(r"^(\s+)(?:-\s+)?run:\s*(.*)$", line)
+            if current_job and run_match:
+                base_indent = len(run_match.group(1))
+                inline = run_match.group(2).strip()
+                if inline in ("|", "|-", ">", ">-"):
+                    block: list[str] = []
+                    index += 1
+                    while index < len(lines):
+                        sub = lines[index]
+                        if not sub.strip():
+                            block.append("")
+                            index += 1
+                            continue
+                        sub_indent = len(sub) - len(sub.lstrip(" "))
+                        if sub_indent <= base_indent:
+                            break
+                        block.append(sub[sub_indent:])
+                        index += 1
+                    commands[current_job].append("\n".join(block))
+                    continue
+                if inline:
+                    commands[current_job].append(inline)
+        index += 1
+    return commands
+
+
+def extract_lane_selection(
+    lanes: list[str],
+    *,
+    tasks: dict[str, dict],
+    family_rules: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]],
+    bifrost_inner_lanes: list[str],
+    family_packages: dict[str, tuple[str, ...]],
+    effective_rust_packages: set[str],
+    full_gate: bool,
+    root: str,
+    workflow_commands: list[str] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Collect effective targets, features, and filters for `lanes` from owners."""
+    visited: set[str] = set()
+    pending = deque(lanes)
+    targets: list[str] = []
+    features: list[str] = []
+    filters: list[str] = []
+
+    while pending:
+        name = pending.popleft()
+        if name in visited or name not in tasks:
+            continue
+        visited.add(name)
+        task = tasks[name]
+        for dep in task.get("depends", []):
+            if dep not in visited:
+                pending.append(dep)
+        run = task.get("run", "")
+        run_entries = run if isinstance(run, list) else ([run] if run else [])
+        for entry in run_entries:
+            entry_str = str(entry)
+            for invoked in re.findall(r"\bmise\s+run\s+(?:--skip-deps\s+)?([\w:-]+)", entry_str):
+                if invoked not in visited:
+                    pending.append(invoked)
+            for family_match in re.finditer(
+                r"scripts/run-family-tests\.sh\s+(wyrd|skald|vala|shared)\b", entry_str
+            ):
+                family = family_match.group(1)
+                members = family_packages.get(family, ())
+                if full_gate or not effective_rust_packages:
+                    active_pkgs = members if members else tuple(family_rules.keys())
+                else:
+                    active_pkgs = tuple(pkg for pkg in members if pkg in effective_rust_packages)
+                for pkg in active_pkgs:
+                    pkg_rule = family_rules.get(pkg)
+                    if pkg_rule is None:
+                        continue
+                    for item in pkg_rule[0]:
+                        _add_unique(targets, item)
+                    for item in pkg_rule[1]:
+                        _add_unique(features, item)
+                    for item in pkg_rule[2]:
+                        _add_unique(filters, item)
+            if (
+                "scripts/run-bifrost-tests.sh" in entry_str
+                and "--prepare-only" not in entry_str
+                and "--rust-only" not in entry_str
+            ):
+                for inner_lane in bifrost_inner_lanes:
+                    if inner_lane not in visited:
+                        pending.append(inner_lane)
+            for cmd in _split_shell_commands(entry_str):
+                _extract_command_metadata(cmd, targets, features, filters, root=root)
+
+    for entry_str in workflow_commands:
+        for cmd in _split_shell_commands(entry_str):
+            _extract_command_metadata(cmd, targets, features, filters, root=root)
+
+    return tuple(targets), tuple(features), tuple(filters)
+
+
 def build_plan(
     sel: Selection,
     outputs: dict[str, str],
     planned_ci_jobs: list[dict],
     *,
+    root: str,
     event: str,
     full_gate: bool,
     bifrost_only: bool,
     candidate: dict[str, str],
     run_id: int | None,
     plan_attempt: int,
-) -> tuple[dict, dict[str, list]]:
+) -> tuple[CiPlan, dict[str, list]]:
     """Build the single effective CI plan and direct workflow matrices."""
     sdks = sdk_matrices(
         event,
@@ -623,57 +1073,88 @@ def build_plan(
     docs_selected = (not full_gate) and bool(sel.flags.get("docs"))
     ui_selected = full_gate or bool(sel.flags.get("ui"))
 
-    changed_packages = outputs["changed_packages"].split() if outputs["changed_packages"] else []
-    rust_packages = [] if full_gate else (outputs["rust_packages"].split() if outputs["rust_packages"] else [])
+    changed_packages = tuple(outputs["changed_packages"].split()) if outputs["changed_packages"] else ()
+    rust_packages = (
+        ()
+        if full_gate
+        else (tuple(outputs["rust_packages"].split()) if outputs["rust_packages"] else ())
+    )
+    effective_rust_set = set(rust_packages)
 
-    jobs: list[dict] = []
+    tasks = _load_mise_tasks(root)
+    family_rules = _load_family_rules(root)
+    bifrost_inner_lanes = _load_bifrost_inner_lanes(root)
+    workflow_commands = _load_workflow_job_commands(root)
+
+    def _lane_meta(
+        lanes: list[str], *, role: str | None = None
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        return extract_lane_selection(
+            lanes,
+            tasks=tasks,
+            family_rules=family_rules,
+            bifrost_inner_lanes=bifrost_inner_lanes,
+            family_packages=sel.family_packages,
+            effective_rust_packages=effective_rust_set,
+            full_gate=full_gate,
+            root=root,
+            workflow_commands=workflow_commands.get(role, ()) if role else (),
+        )
+
+    jobs: list[PlannedJob] = []
     for job in planned_ci_jobs:
+        job_lanes = job["lanes"].split()
+        targets, features, filters = _lane_meta(job_lanes)
         jobs.append(
-            {
-                "role": "ci",
-                "name": f"ci ({job['name']})",
-                "matrix": {"job": job["name"]},
-                "partition": None,
-                "lanes": job["lanes"].split(),
-                "packages": list(rust_packages),
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": "runs-on-8cpu-linux-x64" if job.get("runs_on") else "ubuntu-24.04",
-                "needs": [],
-            }
+            PlannedJob(
+                role="ci",
+                name=f"ci ({job['name']})",
+                matrix={"job": job["name"]},
+                partition=None,
+                lanes=tuple(job_lanes),
+                packages=rust_packages,
+                targets=targets,
+                features=features,
+                filters=filters,
+                environment="runs-on-8cpu-linux-x64" if job.get("runs_on") else "ubuntu-24.04",
+                needs=(),
+            )
         )
     for os_name in sdks["rust_client"]:
+        rc_lanes = ["test:wyrd-sdk", "test:wyrd-client"]
+        targets, features, filters = _lane_meta(rc_lanes)
         jobs.append(
-            {
-                "role": "rust-client",
-                "name": f"rust client ({os_name})",
-                "matrix": {"os": os_name},
-                "partition": None,
-                "lanes": ["test:wyrd-sdk", "test:wyrd-client"],
-                "packages": ["wyrd-ai", "wyrd-client"],
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": os_name,
-                "needs": [],
-            }
+            PlannedJob(
+                role="rust-client",
+                name=f"rust client ({os_name})",
+                matrix={"os": os_name},
+                partition=None,
+                lanes=tuple(rc_lanes),
+                packages=("wyrd-ai", "wyrd-client"),
+                targets=targets,
+                features=features,
+                filters=filters,
+                environment=os_name,
+                needs=(),
+            )
         )
     for os_name in sdks["typescript"]:
+        ts_lanes = ["ts:typecheck", "ts:test:unit"]
+        targets, features, filters = _lane_meta(ts_lanes)
         jobs.append(
-            {
-                "role": "typescript",
-                "name": f"typescript ({os_name})",
-                "matrix": {"os": os_name},
-                "partition": None,
-                "lanes": ["ts:typecheck", "ts:test:unit"],
-                "packages": ["wyrd-sdk-ts"],
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": os_name,
-                "needs": [],
-            }
+            PlannedJob(
+                role="typescript",
+                name=f"typescript ({os_name})",
+                matrix={"os": os_name},
+                partition=None,
+                lanes=tuple(ts_lanes),
+                packages=("wyrd-sdk-ts",),
+                targets=targets,
+                features=features,
+                filters=filters,
+                environment=os_name,
+                needs=(),
+            )
         )
     for entry in sdks["python"]:
         os_name = entry["os"]
@@ -683,122 +1164,140 @@ def build_plan(
             py_lanes.append("py:test:tensorflow")
         if os_name == "ubuntu-24.04" and py_ver == "3.13":
             py_lanes.append("examples:python:datacard")
+        targets, features, filters = _lane_meta(py_lanes)
         jobs.append(
-            {
-                "role": "python",
-                "name": f"python ({os_name} / py{py_ver})",
-                "matrix": {"os": os_name, "python-version": py_ver},
-                "partition": None,
-                "lanes": py_lanes,
-                "packages": ["wyrd-sdk-python"],
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": f"{os_name} / py{py_ver}",
-                "needs": [],
-            }
+            PlannedJob(
+                role="python",
+                name=f"python ({os_name} / py{py_ver})",
+                matrix={"os": os_name, "python-version": py_ver},
+                partition=None,
+                lanes=tuple(py_lanes),
+                packages=("wyrd-sdk-python",),
+                targets=targets,
+                features=features,
+                filters=filters,
+                environment=f"{os_name} / py{py_ver}",
+                needs=(),
+            )
         )
     if docs_selected:
+        docs_lanes = ["docs:check"]
+        targets, features, filters = _lane_meta(docs_lanes)
         jobs.append(
-            {
-                "role": "docs",
-                "name": "docs",
-                "matrix": {},
-                "partition": None,
-                "lanes": ["docs:check"],
-                "packages": [],
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": "ubuntu-24.04",
-                "needs": [],
-            }
+            PlannedJob(
+                role="docs",
+                name="docs",
+                matrix={},
+                partition=None,
+                lanes=tuple(docs_lanes),
+                packages=(),
+                targets=targets,
+                features=features,
+                filters=filters,
+                environment="ubuntu-24.04",
+                needs=(),
+            )
         )
     if ui_selected:
+        ui_lanes = ["ui:check"]
+        targets, features, filters = _lane_meta(ui_lanes, role="ui")
         jobs.append(
-            {
-                "role": "ui",
-                "name": "ui",
-                "matrix": {},
-                "partition": None,
-                "lanes": ["ui:check"],
-                "packages": [],
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": "ubuntu-24.04",
-                "needs": [],
-            }
+            PlannedJob(
+                role="ui",
+                name="ui",
+                matrix={},
+                partition=None,
+                lanes=tuple(ui_lanes),
+                packages=(),
+                targets=targets,
+                features=features,
+                filters=filters,
+                environment="ubuntu-24.04",
+                needs=(),
+            )
         )
     for os_name in debian_matrix:
+        img_lanes = ["test:server:startup", "test:identity:ui:container"]
+        targets, features, filters = _lane_meta(img_lanes)
         jobs.append(
-            {
-                "role": "image",
-                "name": f"image ({os_name})",
-                "matrix": {"os": os_name},
-                "partition": None,
-                "lanes": ["test:server:startup", "test:identity:ui:container"],
-                "packages": ["wyrd-server"],
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": f"image ({os_name})",
-                "needs": [],
-            }
+            PlannedJob(
+                role="image",
+                name=f"image ({os_name})",
+                matrix={"os": os_name},
+                partition=None,
+                lanes=tuple(img_lanes),
+                packages=("wyrd-server",),
+                targets=targets,
+                features=features,
+                filters=filters,
+                environment=f"image ({os_name})",
+                needs=(),
+            )
         )
     if rocky_selected:
-        jobs.append(
-            {
-                "role": "build-rocky-bundle",
-                "name": "rocky bundle (amd64)",
-                "matrix": {},
-                "partition": None,
-                "lanes": ["build:rocky-bundle"],
-                "packages": ["wyrd-server"],
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": "rockylinux:9",
-                "needs": [],
-            }
+        rocky_bundle_lanes = ["build:rocky-bundle"]
+        bundle_targets, bundle_features, bundle_filters = _lane_meta(
+            rocky_bundle_lanes, role="build-rocky-bundle"
         )
         jobs.append(
-            {
-                "role": "image-rocky",
-                "name": "image (rocky-9-amd64)",
-                "matrix": {},
-                "partition": None,
-                "lanes": ["test:server:startup", "test:identity:ui:container"],
-                "packages": ["wyrd-server"],
-                "targets": [],
-                "features": [],
-                "filters": [],
-                "environment": "image (rocky-9-amd64)",
-                "needs": ["build-rocky-bundle"],
-            }
+            PlannedJob(
+                role="build-rocky-bundle",
+                name="rocky bundle (amd64)",
+                matrix={},
+                partition=None,
+                lanes=tuple(rocky_bundle_lanes),
+                packages=("wyrd-server",),
+                targets=bundle_targets,
+                features=bundle_features,
+                filters=bundle_filters,
+                environment="rockylinux:9",
+                needs=(),
+            )
+        )
+        rocky_lanes = ["test:server:startup", "test:identity:ui:container"]
+        targets, features, filters = _lane_meta(rocky_lanes)
+        jobs.append(
+            PlannedJob(
+                role="image-rocky",
+                name="image (rocky-9-amd64)",
+                matrix={},
+                partition=None,
+                lanes=tuple(rocky_lanes),
+                packages=("wyrd-server",),
+                targets=targets,
+                features=features,
+                filters=filters,
+                environment="image (rocky-9-amd64)",
+                needs=("build-rocky-bundle",),
+            )
         )
 
-    plan = {
-        "version": PLAN_SCHEMA_VERSION,
-        "event": event,
-        "run_id": run_id,
-        "plan_attempt": plan_attempt,
-        "candidate": candidate,
-        "full_gate": full_gate,
-        "full_gate_reason": sel.full_gate_reason,
-        "bifrost_only": bifrost_only,
-        "accounted_empty": (not full_gate) and (len(jobs) == 0),
-        "selection": {
-            "changed_packages": changed_packages,
-            "rust_packages": rust_packages,
-            "lanes": [] if full_gate else list(sel.lanes),
-            "targets": [],
-            "features": [],
-            "filters": [],
-        },
-        "jobs": jobs,
-    }
-    plan["plan_digest"] = plan_digest(plan)
+    all_targets = tuple(dict.fromkeys(item for job in jobs for item in job.targets))
+    all_features = tuple(dict.fromkeys(item for job in jobs for item in job.features))
+    all_filters = tuple(dict.fromkeys(item for job in jobs for item in job.filters))
+
+    plan = CiPlan.create(
+        event=event,
+        run_id=run_id,
+        plan_attempt=plan_attempt,
+        candidate=CandidateRef(
+            base_sha=candidate["base_sha"],
+            head_sha=candidate["head_sha"],
+            tested_sha=candidate["tested_sha"],
+        ),
+        full_gate=full_gate,
+        full_gate_reason=sel.full_gate_reason,
+        bifrost_only=bifrost_only,
+        selection=SelectionSummary(
+            changed_packages=changed_packages,
+            rust_packages=rust_packages,
+            lanes=() if full_gate else tuple(sel.lanes),
+            targets=all_targets,
+            features=all_features,
+            filters=all_filters,
+        ),
+        jobs=jobs,
+    )
     matrices = {**sdks, "image_debian": debian_matrix}
     return plan, matrices
 
@@ -839,6 +1338,7 @@ def main():
         sel,
         outputs,
         planned_ci_jobs,
+        root=root,
         event=event,
         full_gate=full_gate,
         bifrost_only=bifrost_only,
@@ -846,7 +1346,7 @@ def main():
         run_id=run_id,
         plan_attempt=plan_attempt,
     )
-    plan_json = json.dumps(plan, separators=(",", ":"))
+    plan_json = plan.to_json()
 
     if plan_file := os.environ.get("WYRD_PLAN_FILE"):
         plan_path = Path(plan_file)
@@ -897,9 +1397,9 @@ def main():
     write_outputs(result)
 
     plan_lines = [
-        f"- {job['role']}: {job['name']} "
-        f"(env={job['environment']}, lanes={' '.join(job['lanes']) or '-'})"
-        for job in plan["jobs"]
+        f"- {job.role}: {job.name} "
+        f"(env={job.environment}, lanes={' '.join(job.lanes) or '-'})"
+        for job in plan.jobs
     ] or ["- (none; accounted empty plan)"]
     report = [
         "Candidate:",
@@ -916,8 +1416,8 @@ def main():
         "Selection:",
         *(f"- {note}" for note in sel.notes),
         "",
-        f"Planned jobs ({len(plan['jobs'])}, accounted_empty={str(plan['accounted_empty']).lower()}, "
-        f"digest={plan['plan_digest'][:12]}):",
+        f"Planned jobs ({len(plan.jobs)}, accounted_empty={str(plan.accounted_empty).lower()}, "
+        f"digest={plan.plan_digest[:12]}):",
         *plan_lines,
         "",
         "Outputs:",

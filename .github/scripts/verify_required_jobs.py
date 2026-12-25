@@ -8,15 +8,15 @@ plans from CI_PLANS_DIR, and the workflow run's paginated job attempts from
 GitHub Actions via ci_report.fetch_run_and_jobs (or fixture files via
 CI_ACTIONS_RUN_FILE / CI_ACTIONS_JOBS_PAGES_FILE for self-tests).
 
-Fails closed on failed detection, missing/malformed/tampered plans, unselected
-or missing/skipped/failed/cancelled/unfinished required jobs, incomplete or
-unavailable Actions listings, duplicate/ambiguous records in the same attempt,
-or missing continuity evidence on partial reruns.
+Fails closed on failed detection, missing/malformed/tampered/contradictory
+plans, unselected or missing/skipped/failed/cancelled/unfinished required jobs,
+incomplete or unavailable Actions listings, missing/invalid attempt metadata,
+duplicate/ambiguous records in the same attempt, or missing continuity evidence
+on partial reruns.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -24,111 +24,37 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
-from typing import Any
 
+from ci_plan import (
+    PLAN_SCHEMA_VERSION,
+    WORKFLOW_ROLES,
+    CandidateRef,
+    CiPlan,
+    PlannedJob,
+    PlanValidationError,
+    SelectionSummary,
+    compute_plan_digest,
+)
 from ci_report import (
     ActionsLookupError,
     JobRecord,
+    ResolvedExecution,
     RunRecord,
+    execution_identity,
     fetch_run_and_jobs,
+    is_orphaned_carried_copy,
     parse_jobs_pages,
+    resolve_execution_origins,
 )
 
-PLAN_SCHEMA_VERSION = 1
 DETECT_CHANGES_JOB_NAME = "detect changes"
-WORKFLOW_ROLES: tuple[str, ...] = (
-    "ci",
-    "rust-client",
-    "typescript",
-    "python",
-    "docs",
-    "ui",
-    "image",
-    "build-rocky-bundle",
-    "image-rocky",
-)
-CARRIED_CLOCK_SKEW_SECONDS = 5.0
 PLAN_ARTIFACT_DIR_RE = re.compile(r"^ci-plan-attempt-(\d+)$")
+plan_digest = compute_plan_digest
 
 
 class VerificationError(RuntimeError):
     """Raised when required CI job reconciliation fails."""
-
-
-@dataclass(frozen=True)
-class CandidateRef:
-    """Verified Git candidate coordinates for a workflow run."""
-
-    base_sha: str
-    head_sha: str
-    tested_sha: str
-
-    def to_dict(self) -> dict[str, str]:
-        return {
-            "base_sha": self.base_sha,
-            "head_sha": self.head_sha,
-            "tested_sha": self.tested_sha,
-        }
-
-
-@dataclass(frozen=True)
-class PlannedJob:
-    """One required workflow job (or matrix child / partition) in the CI plan."""
-
-    role: str
-    name: str
-    matrix: dict[str, Any]
-    partition: str | None
-    lanes: tuple[str, ...]
-    packages: tuple[str, ...]
-    targets: tuple[str, ...]
-    features: tuple[str, ...]
-    filters: tuple[str, ...]
-    environment: str
-    needs: tuple[str, ...]
-
-    @property
-    def label(self) -> str:
-        """Human-readable identity including partition when present."""
-        if self.partition is not None:
-            return f"{self.name} (partition={self.partition})"
-        return self.name
-
-    def effective_spec(self) -> dict[str, Any]:
-        """Canonical representation of everything that defines this job's work."""
-        return {
-            "role": self.role,
-            "name": self.name,
-            "matrix": self.matrix,
-            "partition": self.partition,
-            "lanes": list(self.lanes),
-            "packages": list(self.packages),
-            "targets": list(self.targets),
-            "features": list(self.features),
-            "filters": list(self.filters),
-            "environment": self.environment,
-            "needs": list(self.needs),
-        }
-
-
-@dataclass(frozen=True)
-class CiPlan:
-    """Validated effective CI plan produced by select-ci.py."""
-
-    version: int
-    event: str
-    run_id: int | None
-    plan_attempt: int
-    candidate: CandidateRef
-    full_gate: bool
-    full_gate_reason: str
-    bifrost_only: bool
-    accounted_empty: bool
-    selection: dict[str, tuple[str, ...]]
-    jobs: tuple[PlannedJob, ...]
-    plan_digest: str
 
 
 @dataclass(frozen=True)
@@ -152,169 +78,12 @@ class VerificationSummary:
     verified_jobs: tuple[VerifiedJobOutcome, ...]
 
 
-def plan_digest(plan: Mapping[str, Any]) -> str:
-    """Compute the canonical SHA-256 hex digest of a plan's effective content."""
-    payload = {
-        "version": plan["version"],
-        "event": plan["event"],
-        "candidate": plan["candidate"],
-        "full_gate": plan["full_gate"],
-        "bifrost_only": plan["bifrost_only"],
-        "accounted_empty": plan["accounted_empty"],
-        "selection": plan["selection"],
-        "jobs": plan["jobs"],
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _require_str(raw: Mapping[str, Any], key: str, *, allow_empty: bool = False, context: str) -> str:
-    value = raw.get(key)
-    if not isinstance(value, str):
-        raise VerificationError(f"{context}: field '{key}' must be a string")
-    if not allow_empty and not value:
-        raise VerificationError(f"{context}: field '{key}' must not be empty")
-    return value
-
-
-def _require_bool(raw: Mapping[str, Any], key: str, *, context: str) -> bool:
-    value = raw.get(key)
-    if not isinstance(value, bool):
-        raise VerificationError(f"{context}: field '{key}' must be a boolean")
-    return value
-
-
-def _require_pos_int(
-    raw: Mapping[str, Any], key: str, *, allow_none: bool = False, context: str
-) -> int | None:
-    value = raw.get(key)
-    if value is None and allow_none:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise VerificationError(f"{context}: field '{key}' must be a positive integer")
-    return value
-
-
-def _require_str_list(raw: Mapping[str, Any], key: str, *, context: str) -> tuple[str, ...]:
-    value = raw.get(key)
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise VerificationError(f"{context}: field '{key}' must be a list of strings")
-    return tuple(value)
-
-
 def parse_plan(raw: object, *, context: str = "CI plan") -> CiPlan:
     """Validate a decoded JSON plan object and verify its digest and invariants."""
-    if not isinstance(raw, Mapping):
-        raise VerificationError(f"{context} must be a JSON object")
-
-    version = raw.get("version")
-    if isinstance(version, bool) or version != PLAN_SCHEMA_VERSION:
-        raise VerificationError(
-            f"{context}: unsupported schema version {version!r} (expected {PLAN_SCHEMA_VERSION})"
-        )
-
-    event = _require_str(raw, "event", context=context)
-    run_id = _require_pos_int(raw, "run_id", allow_none=True, context=context)
-    plan_attempt = _require_pos_int(raw, "plan_attempt", context=context)
-    assert plan_attempt is not None
-
-    raw_candidate = raw.get("candidate")
-    if not isinstance(raw_candidate, Mapping):
-        raise VerificationError(f"{context}: field 'candidate' must be an object")
-    candidate = CandidateRef(
-        base_sha=_require_str(raw_candidate, "base_sha", allow_empty=True, context=f"{context}.candidate"),
-        head_sha=_require_str(raw_candidate, "head_sha", allow_empty=True, context=f"{context}.candidate"),
-        tested_sha=_require_str(raw_candidate, "tested_sha", allow_empty=True, context=f"{context}.candidate"),
-    )
-
-    full_gate = _require_bool(raw, "full_gate", context=context)
-    full_gate_reason = _require_str(raw, "full_gate_reason", allow_empty=True, context=context)
-    bifrost_only = _require_bool(raw, "bifrost_only", context=context)
-    accounted_empty = _require_bool(raw, "accounted_empty", context=context)
-
-    raw_selection = raw.get("selection")
-    if not isinstance(raw_selection, Mapping):
-        raise VerificationError(f"{context}: field 'selection' must be an object")
-    selection_keys = ("changed_packages", "rust_packages", "lanes", "targets", "features", "filters")
-    selection = {
-        key: _require_str_list(raw_selection, key, context=f"{context}.selection")
-        for key in selection_keys
-    }
-
-    raw_jobs = raw.get("jobs")
-    if not isinstance(raw_jobs, list):
-        raise VerificationError(f"{context}: field 'jobs' must be a list")
-
-    jobs: list[PlannedJob] = []
-    seen_names: set[str] = set()
-    seen_identities: set[tuple[str, str, str | None]] = set()
-    for index, item in enumerate(raw_jobs):
-        job_ctx = f"{context}.jobs[{index}]"
-        if not isinstance(item, Mapping):
-            raise VerificationError(f"{job_ctx} must be an object")
-        role = _require_str(item, "role", context=job_ctx)
-        if role not in WORKFLOW_ROLES:
-            raise VerificationError(f"{job_ctx}: unknown workflow role '{role}'")
-        name = _require_str(item, "name", context=job_ctx)
-        matrix = item.get("matrix")
-        if not isinstance(matrix, Mapping):
-            raise VerificationError(f"{job_ctx}: field 'matrix' must be an object")
-        partition_val = item.get("partition")
-        if partition_val is not None and (not isinstance(partition_val, str) or not partition_val):
-            raise VerificationError(f"{job_ctx}: field 'partition' must be null or a non-empty string")
-        environment = _require_str(item, "environment", context=job_ctx)
-
-        planned = PlannedJob(
-            role=role,
-            name=name,
-            matrix=dict(matrix),
-            partition=partition_val,
-            lanes=_require_str_list(item, "lanes", context=job_ctx),
-            packages=_require_str_list(item, "packages", context=job_ctx),
-            targets=_require_str_list(item, "targets", context=job_ctx),
-            features=_require_str_list(item, "features", context=job_ctx),
-            filters=_require_str_list(item, "filters", context=job_ctx),
-            environment=environment,
-            needs=_require_str_list(item, "needs", context=job_ctx),
-        )
-        if name in seen_names:
-            raise VerificationError(f"{context}: duplicate planned job name '{name}'")
-        seen_names.add(name)
-        identity_key = (role, json.dumps(planned.matrix, sort_keys=True, separators=(",", ":")), planned.partition)
-        if identity_key in seen_identities:
-            raise VerificationError(f"{context}: duplicate planned job identity for '{planned.label}'")
-        seen_identities.add(identity_key)
-        jobs.append(planned)
-
-    recorded_digest = _require_str(raw, "plan_digest", context=context)
-    expected_digest = plan_digest(raw)
-    if recorded_digest != expected_digest:
-        raise VerificationError(
-            f"{context}: plan_digest mismatch (recorded {recorded_digest}, expected {expected_digest})"
-        )
-
-    if not jobs:
-        if full_gate:
-            raise VerificationError(f"{context}: full_gate plan cannot contain zero jobs")
-        if not accounted_empty:
-            raise VerificationError(f"{context}: empty job list requires accounted_empty=true")
-    elif accounted_empty:
-        raise VerificationError(f"{context}: accounted_empty=true is invalid when jobs are planned")
-
-    return CiPlan(
-        version=version,
-        event=event,
-        run_id=run_id,
-        plan_attempt=plan_attempt,
-        candidate=candidate,
-        full_gate=full_gate,
-        full_gate_reason=full_gate_reason,
-        bifrost_only=bifrost_only,
-        accounted_empty=accounted_empty,
-        selection=selection,
-        jobs=tuple(jobs),
-        plan_digest=recorded_digest,
-    )
+    try:
+        return CiPlan.from_dict(raw, context=context)
+    except PlanValidationError as error:
+        raise VerificationError(str(error)) from error
 
 
 def load_retained_plans(
@@ -371,129 +140,106 @@ def load_retained_plans(
     return retained
 
 
-def _parse_iso(ts: str) -> datetime | None:
-    try:
-        return datetime.fromisoformat(ts)
-    except ValueError:
-        return None
-
-
-def _group_attempts(jobs: Sequence[JobRecord], name: str, label: str) -> dict[int, JobRecord]:
-    """Return {run_attempt: JobRecord} for `name`, failing on duplicates in an attempt."""
-    by_attempt: dict[int, JobRecord] = {}
-    for job in jobs:
-        if job.name != name:
+def _group_resolved_attempts(
+    resolved_entries: Sequence[ResolvedExecution],
+    name: str,
+    label: str,
+) -> dict[int, ResolvedExecution]:
+    """Return {run_attempt: ResolvedExecution} for `name`, failing on same-attempt duplicates."""
+    by_attempt: dict[int, ResolvedExecution] = {}
+    for entry in resolved_entries:
+        if entry.job.name != name:
             continue
-        if job.run_attempt in by_attempt:
+        attempt = entry.job.run_attempt
+        assert attempt is not None
+        if attempt in by_attempt:
             raise VerificationError(
-                f"ambiguous/duplicate job records for '{label}' in attempt {job.run_attempt}"
+                f"ambiguous/duplicate job records for '{label}' in attempt {attempt}"
             )
-        by_attempt[job.run_attempt] = job
+        by_attempt[attempt] = entry
     return dict(sorted(by_attempt.items()))
 
 
-def _origin_attempt(
-    by_attempt: Mapping[int, JobRecord],
-    newest: JobRecord,
+def _verify_resolved_entry(
+    entry: ResolvedExecution,
     *,
     label: str,
-    current_attempt: int | None,
+    effective_attempt: int,
 ) -> int:
-    """Resolve the authoritative attempt where `newest` actually executed.
-
-    GitHub lists untouched carried jobs again in later attempts with a new id
-    and run_attempt but identical started_at and completed_at timestamps.
-    """
-    multi_attempt = (current_attempt is not None and current_attempt > 1) or newest.run_attempt > 1
-    if multi_attempt and (not newest.started_at or not newest.completed_at):
+    """Validate execution status and carried-copy continuity for a resolved entry."""
+    job = entry.job
+    attempt = job.run_attempt
+    assert attempt is not None
+    if job.status != "completed":
         raise VerificationError(
-            f"cannot establish execution continuity for '{label}' in attempt {newest.run_attempt}: "
+            f"required job '{label}' is unfinished in attempt {attempt} "
+            f"(status={job.status or '<missing>'})"
+        )
+    if job.conclusion != "success":
+        raise VerificationError(
+            f"required job '{label}' did not succeed in attempt {attempt} "
+            f"(conclusion={job.conclusion or '<missing>'})"
+        )
+
+    if effective_attempt > 1 and execution_identity(job) is None:
+        raise VerificationError(
+            f"cannot establish execution continuity for '{label}' in attempt {attempt}: "
             f"missing started_at/completed_at timestamps; a complete rerun is required"
         )
-    if newest.started_at and newest.completed_at:
-        matching = [
-            attempt
-            for attempt, record in by_attempt.items()
-            if record.started_at == newest.started_at and record.completed_at == newest.completed_at
-        ]
-        origin = min(matching)
-    else:
-        origin = newest.run_attempt
-
-    origin_record = by_attempt[origin]
-    if origin_record.status != "completed" or origin_record.conclusion != "success":
+    if is_orphaned_carried_copy(entry):
         raise VerificationError(
-            f"required job '{label}' origin attempt {origin} did not succeed "
-            f"(status={origin_record.status or '<missing>'}, "
-            f"conclusion={origin_record.conclusion or '<missing>'})"
+            f"job '{label}' in attempt {attempt} started at {job.started_at} "
+            f"before its attempt created_at {job.created_at}, indicating a carried copy "
+            f"whose original attempt evidence is missing; a complete rerun is required"
         )
 
-    # A carried copy whose original attempt record was omitted from the listing
-    # retains its original started_at while receiving the rerun's later created_at.
-    if origin == newest.run_attempt and newest.run_attempt > 1 and newest.started_at and newest.created_at:
-        started_dt = _parse_iso(newest.started_at)
-        created_dt = _parse_iso(newest.created_at)
-        if started_dt is not None and created_dt is not None:
-            if (created_dt - started_dt).total_seconds() > CARRIED_CLOCK_SKEW_SECONDS:
-                raise VerificationError(
-                    f"job '{label}' in attempt {newest.run_attempt} started at {newest.started_at} "
-                    f"before its attempt created_at {newest.created_at}, indicating a carried copy "
-                    f"whose original attempt evidence is missing; a complete rerun is required"
-                )
-    return origin
+    origin = entry.origin
+    origin_attempt = origin.run_attempt
+    assert origin_attempt is not None
+    if origin.status != "completed" or origin.conclusion != "success":
+        raise VerificationError(
+            f"required job '{label}' origin attempt {origin_attempt} did not succeed "
+            f"(status={origin.status or '<missing>'}, "
+            f"conclusion={origin.conclusion or '<missing>'})"
+        )
+    return origin_attempt
 
 
 def _detect_execution_attempts(
-    jobs: Sequence[JobRecord], *, current_attempt: int | None
+    resolved_entries: Sequence[ResolvedExecution],
+    *,
+    effective_attempt: int,
 ) -> list[int]:
-    """Return sorted unique origin attempts where `detect changes` actually ran."""
-    by_attempt = _group_attempts(jobs, DETECT_CHANGES_JOB_NAME, DETECT_CHANGES_JOB_NAME)
+    """Return sorted unique origin attempts where `detect changes` succeeded."""
+    by_attempt = _group_resolved_attempts(
+        resolved_entries, DETECT_CHANGES_JOB_NAME, DETECT_CHANGES_JOB_NAME
+    )
     if not by_attempt:
         raise VerificationError(
             f"required job '{DETECT_CHANGES_JOB_NAME}' is missing from Actions job listing"
         )
-    newest_attempt = max(by_attempt)
-    newest = by_attempt[newest_attempt]
-    if newest.status != "completed":
+    if effective_attempt not in by_attempt:
         raise VerificationError(
-            f"required job '{DETECT_CHANGES_JOB_NAME}' is unfinished in attempt {newest_attempt} "
-            f"(status={newest.status or '<missing>'})"
-        )
-    if newest.conclusion != "success":
-        raise VerificationError(
-            f"required job '{DETECT_CHANGES_JOB_NAME}' did not succeed in attempt {newest_attempt} "
-            f"(conclusion={newest.conclusion or '<missing>'})"
+            f"required job '{DETECT_CHANGES_JOB_NAME}' is missing from current attempt "
+            f"{effective_attempt}; older attempt records cannot satisfy attempt {effective_attempt}"
         )
 
-    origins: list[int] = []
-    seen_spans: set[tuple[str, str]] = set()
-    for attempt, record in by_attempt.items():
-        if record.status != "completed" or record.conclusion != "success":
+    _verify_resolved_entry(
+        by_attempt[effective_attempt],
+        label=DETECT_CHANGES_JOB_NAME,
+        effective_attempt=effective_attempt,
+    )
+
+    origins: set[int] = set()
+    for entry in by_attempt.values():
+        if entry.job.status != "completed" or entry.job.conclusion != "success":
             continue
-        multi_attempt = (current_attempt is not None and current_attempt > 1) or attempt > 1
-        if multi_attempt and (not record.started_at or not record.completed_at):
-            raise VerificationError(
-                f"cannot establish continuity for '{DETECT_CHANGES_JOB_NAME}' in attempt {attempt}: "
-                f"missing started_at/completed_at timestamps; a complete rerun is required"
-            )
-        if record.started_at and record.completed_at:
-            span = (record.started_at, record.completed_at)
-            if span in seen_spans:
-                continue
-            seen_spans.add(span)
-            if attempt > 1 and record.created_at:
-                started_dt = _parse_iso(record.started_at)
-                created_dt = _parse_iso(record.created_at)
-                if (
-                    started_dt is not None
-                    and created_dt is not None
-                    and (created_dt - started_dt).total_seconds() > CARRIED_CLOCK_SKEW_SECONDS
-                ):
-                    raise VerificationError(
-                        f"'{DETECT_CHANGES_JOB_NAME}' in attempt {attempt} appears to be a carried copy "
-                        f"whose original attempt evidence is missing; a complete rerun is required"
-                    )
-        origins.append(attempt)
+        origin_attempt = _verify_resolved_entry(
+            entry,
+            label=DETECT_CHANGES_JOB_NAME,
+            effective_attempt=effective_attempt,
+        )
+        origins.add(origin_attempt)
     return sorted(origins)
 
 
@@ -554,18 +300,18 @@ def _validate_pre_lookup(
     if verify_checkout:
         if not plan.candidate.tested_sha:
             raise VerificationError("checkout verification failed: CI plan has no tested_sha")
-        head_proc = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+        checker = Path(__file__).resolve().parent / "verify-checkout.sh"
+        check = subprocess.run(
+            ["bash", str(checker), plan.candidate.tested_sha],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        actual_head = head_proc.stdout.strip()
-        if head_proc.returncode != 0 or actual_head != plan.candidate.tested_sha:
+        if check.returncode != 0:
+            detail = (check.stderr or check.stdout or "").strip()
             raise VerificationError(
-                f"checkout verification failed: HEAD ({actual_head or 'unavailable'}) "
-                f"does not match verified candidate SHA ({plan.candidate.tested_sha})"
+                detail or f"checkout verification failed for {plan.candidate.tested_sha}"
             )
 
     planned_by_role: dict[str, list[PlannedJob]] = {role: [] for role in WORKFLOW_ROLES}
@@ -604,6 +350,20 @@ def _reconcile_actions(
         raise VerificationError(
             f"Actions run record id {run_record.id} does not match current run_id {expected_run_id}"
         )
+    if run_record.run_attempt is None or run_record.run_attempt < 1:
+        raise VerificationError(
+            f"Actions run {run_record.id} has missing or invalid run_attempt {run_record.run_attempt!r}"
+        )
+    effective_attempt = current_attempt if current_attempt is not None else run_record.run_attempt
+    if current_attempt is not None and run_record.run_attempt < current_attempt:
+        raise VerificationError(
+            f"Actions run {run_record.id} reports run_attempt {run_record.run_attempt}, "
+            f"older than current attempt {current_attempt}"
+        )
+    if plan.plan_attempt > effective_attempt:
+        raise VerificationError(
+            f"CI plan plan_attempt {plan.plan_attempt} exceeds effective attempt {effective_attempt}"
+        )
     if run_record.conclusion == "cancelled":
         raise VerificationError(
             f"workflow run {run_record.id} is cancelled and cannot supply CI proof"
@@ -627,15 +387,15 @@ def _reconcile_actions(
             raise VerificationError(
                 f"foreign job record '{record.name}' belongs to run {record.run_id}, expected {expected_run_id}"
             )
+        if record.run_attempt is None or record.run_attempt < 1 or record.run_attempt > effective_attempt:
+            raise VerificationError(
+                f"job '{record.name}' has missing or invalid run_attempt {record.run_attempt!r} "
+                f"for current attempt {effective_attempt}"
+            )
         if record.head_sha is not None and plan.candidate.head_sha and record.head_sha != plan.candidate.head_sha:
             raise VerificationError(
                 f"job '{record.name}' (attempt {record.run_attempt}) tested head_sha "
                 f"'{record.head_sha}', expected '{plan.candidate.head_sha}'"
-            )
-        if record.run_attempt < 1 or (current_attempt is not None and record.run_attempt > current_attempt):
-            raise VerificationError(
-                f"job '{record.name}' has invalid run_attempt {record.run_attempt} "
-                f"for current attempt {current_attempt}"
             )
 
     retained_plans = load_retained_plans(
@@ -656,7 +416,10 @@ def _reconcile_actions(
             f"(digest {current_retained.plan_digest} != {plan.plan_digest}); a complete rerun is required"
         )
 
-    detect_exec_attempts = _detect_execution_attempts(jobs, current_attempt=current_attempt)
+    resolved_entries = resolve_execution_origins(jobs)
+    detect_exec_attempts = _detect_execution_attempts(
+        resolved_entries, effective_attempt=effective_attempt
+    )
     if not detect_exec_attempts or max(detect_exec_attempts) != plan.plan_attempt:
         raise VerificationError(
             f"current CI plan attempt {plan.plan_attempt} does not match latest '{DETECT_CHANGES_JOB_NAME}' "
@@ -665,30 +428,24 @@ def _reconcile_actions(
 
     verified: list[VerifiedJobOutcome] = []
     for planned_job in plan.jobs:
-        by_attempt = _group_attempts(jobs, planned_job.name, planned_job.label)
+        by_attempt = _group_resolved_attempts(resolved_entries, planned_job.name, planned_job.label)
         if not by_attempt:
             raise VerificationError(
                 f"required job '{planned_job.label}' (role={planned_job.role}) is missing from "
                 f"Actions run {run_record.id}"
             )
-        newest_attempt = max(by_attempt)
-        newest = by_attempt[newest_attempt]
-        if newest.status != "completed":
+        if effective_attempt not in by_attempt:
             raise VerificationError(
-                f"required job '{planned_job.label}' is unfinished in attempt {newest_attempt} "
-                f"(status={newest.status or '<missing>'})"
-            )
-        if newest.conclusion != "success":
-            raise VerificationError(
-                f"required job '{planned_job.label}' did not succeed in attempt {newest_attempt} "
-                f"(conclusion={newest.conclusion or '<missing>'})"
+                f"required job '{planned_job.label}' (role={planned_job.role}) is missing from "
+                f"current attempt {effective_attempt}; older attempt records cannot satisfy "
+                f"attempt {effective_attempt}"
             )
 
-        origin = _origin_attempt(
-            by_attempt,
-            newest,
+        current_entry = by_attempt[effective_attempt]
+        origin = _verify_resolved_entry(
+            current_entry,
             label=planned_job.label,
-            current_attempt=current_attempt,
+            effective_attempt=effective_attempt,
         )
         governing_attempt = max((a for a in detect_exec_attempts if a <= origin), default=None)
         if governing_attempt is None:
@@ -720,9 +477,9 @@ def _reconcile_actions(
                 name=planned_job.name,
                 role=planned_job.role,
                 partition=planned_job.partition,
-                newest_attempt=newest_attempt,
+                newest_attempt=effective_attempt,
                 origin_attempt=origin,
-                carried=origin < newest_attempt,
+                carried=origin < effective_attempt,
             )
         )
 

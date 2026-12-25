@@ -81,17 +81,21 @@ fail explicitly. Keep the independent case comparison in review. Restore the las
    wrong checkout or wrong parent count, order or value stops detection with
    a diagnostic. Check summary SHAs, candidate metadata and job checkouts.
    Preserve the offline lock check and existing push and nightly entry points.
-   - *Evidence (`3cc1b11a9c` + working tree):* Verified via `mise run check:ci-selection`
-     (`test-detect-changes.sh`: 101 passed, 0 failed). Real Git sandbox tests in
-     Scenario 5 verify valid PR 2-parent merge `[base, head]`, candidate outputs
-     (`change_base`, `change_head`, `tested_sha`, `event_name`), `$GITHUB_STEP_SUMMARY`
-     SHAs/paths/reasons/planned jobs, `verify-checkout.sh`, non-zero push
-     `before..head`, zero-base `ls-tree`, nightly `--gate`, offline `setup-mise`
-     + `mise lock --check`, and rejection with diagnostics for missing base/head/merge
-     commits, wrong checkout `HEAD`, 1-parent non-merge, 3-parent octopus merge,
-     swapped parent order `[head, base]`, and wrong parent value. Parsed YAML
-     workflow checks confirm every job checkout uses the default verified
-     candidate (no `ref:` override) and checks `WYRD_TESTED_SHA` / `WYRD_VERIFY_CHECKOUT`.
+   - *Evidence (`f0bc307c28` + working tree):* Verified via `mise run check:ci-selection`
+     (both normal shell and with `GITHUB_EVENT_NAME=pull_request`, `GITHUB_SHA`,
+     `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT` exported: `test-detect-changes.sh`:
+     102 passed, 0 failed). Real Git sandbox tests in Scenario 5 verify valid PR
+     2-parent merge `[base, head]`, candidate outputs (`change_base`, `change_head`,
+     `tested_sha`, `event_name`), `$GITHUB_STEP_SUMMARY` SHAs/paths/reasons/planned
+     jobs, `verify-checkout.sh` (including `GIT_TEST_ASSUME_DIFFERENT_OWNER=1`
+     dubious-ownership safe-directory handling), non-zero push `before..head`,
+     zero-base `ls-tree` isolated from ambient `GITHUB_EVENT_NAME=pull_request`,
+     nightly `--gate`, offline `setup-mise` + `mise lock --check`, and rejection
+     with diagnostics for missing base/head/merge commits, wrong checkout `HEAD`,
+     1-parent non-merge, 3-parent octopus merge, swapped parent order `[head, base]`,
+     and wrong parent value. Parsed YAML workflow checks confirm every job checkout
+     uses the default verified candidate (no `ref:` override) and checks
+     `WYRD_TESTED_SHA` / `WYRD_VERIFY_CHECKOUT`.
 3. **REQ-002, REQ-004.** Drive [selection](../../../../.github/scripts/select-ci.py)
    for scoped SDKs individually and together, full and empty routes on PR
    and push. Compare [workflow](../../../../.github/workflows/lints-test.yml)
@@ -101,16 +105,19 @@ fail explicitly. Keep the independent case comparison in review. Restore the las
    Check Linux groups, docs standalone versus shard, UI, both Debian workers
    and Rocky bundle → image against effective selections. Keep nightly
    `--gate` equivalent to full PR Linux groups plus its separate Postgres work.
-   - *Evidence (`3cc1b11a9c` + working tree):* Verified via `mise run check:ci-selection`
-     (`test-detect-changes.sh` Scenario 4 + YAML checks). `matrix-plan` and all
-     references are removed from `.github/workflows/lints-test.yml`; `rust-client`,
-     `typescript`, `python`, and `image` consume direct `needs.changes.outputs.*_matrix`
-     from `select-ci.py`. Tested scoped Rust client, TypeScript, Python, all
-     three SDKs together, full gate, empty route, standalone `docs` vs full
-     `gate:checks`, `ui`, both Debian workers, and Rocky bundle → `image-rocky`
-     on both `pull_request` and `push`, matching the four-row REQ-004 inventory
-     and valid `ci_plan` schema/digest. Nightly `--gate` matches full PR Linux
-     shards plus `isolated Postgres checks`.
+   - *Evidence (`f0bc307c28` + working tree):* Verified via `mise run check:ci-selection`
+     (`test-detect-changes.sh` Scenario 4 + YAML checks + `test_verify_required_jobs.py`
+     real selector round-trips). `matrix-plan` and all references are removed from
+     `.github/workflows/lints-test.yml`; `rust-client`, `typescript`, `python`,
+     and `image` consume direct `needs.changes.outputs.*_matrix` from `select-ci.py`,
+     which builds the canonical `ci_plan.py` model with owner-derived targets,
+     features, and filters from `mise.toml` and `scripts/run-family-tests.sh` /
+     `scripts/run-bifrost-tests.sh`. Tested scoped Rust client, TypeScript, Python,
+     Bifrost/Vala, Wyrd storage/server, all three SDKs together, full gate, empty
+     route, standalone `docs` vs full `gate:checks`, `ui`, both Debian workers,
+     and Rocky bundle → `image-rocky` on both `pull_request` and `push`, matching
+     the four-row REQ-004 inventory and valid `ci_plan` schema/digest. Nightly
+     `--gate` matches full PR Linux shards plus `isolated Postgres checks`.
 4. **REQ-002.** Extend [required job checks](../../../../.github/scripts/tests/test-verify-required-jobs.sh)
    and the workflow assertions that currently accept undifferentiated skips.
    Successful detection with an explicit accounted empty plan passes.
@@ -119,30 +126,33 @@ fail explicitly. Keep the independent case comparison in review. Restore the las
    or cause. Exercise a failed bundle with skipped image and the unselected
    pair. Verify `ci complete` still evaluates after dependency failure and a
    superseded run cannot pass or hold up its replacement.
-   - *Evidence (`3cc1b11a9c` + working tree):* Verified via `mise run check:ci-selection`
-     (`test-verify-required-jobs.sh` → `test_verify_required_jobs.py`: 10 passed
+   - *Evidence (`f0bc307c28` + working tree):* Verified via `mise run check:ci-selection`
+     (`test-verify-required-jobs.sh` → `test_verify_required_jobs.py`: 16 passed
      plus CLI usage check; `test-detect-changes.sh` YAML checks). Passing
-     accounted empty plan from real `select-ci.py` output succeeds; failed
-     detection, missing/malformed/tampered/unaccounted plans, missing/failed/skipped/
-     cancelled/unfinished required roles and children, failed Rocky bundle with
-     skipped image, and cancelled runs all fail naming the offending identity
-     or cause; unselected Rocky pair passes. Parsed YAML confirms `ci-complete`
-     retains `if: ${{ !cancelled() }}` and PR `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`.
+     accounted empty plan and real nonempty plans from `select-ci.py` succeed
+     through `verify-required-jobs.sh`; failed detection, missing/malformed/tampered/
+     unaccounted/contradictory empty plans, missing/invalid `run_attempt`,
+     missing/failed/skipped/cancelled/unfinished required roles and children,
+     failed Rocky bundle with skipped image, and cancelled runs all fail naming
+     the offending identity or cause; unselected Rocky pair passes. Checkout
+     verification delegates directly to `.github/scripts/verify-checkout.sh`.
+     Parsed YAML confirms `ci-complete` retains `if: ${{ !cancelled() }}` and PR
+     `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`.
 5. **REQ-002.** Use paginated job records including a required child on a
    later page. Despite green group status, missing, duplicate or ambiguous
    children and a missing or unsuccessful future partition block success.
    Distinguish incomplete or unavailable listings from optional timing
    failures. Verify only the final job has Actions read access.
-   - *Evidence (`3cc1b11a9c` + working tree):* Verified via `mise run check:ci-selection`
-     (`test_verify_required_jobs.py` + `test_ci_report.py`: 17 passed +
+   - *Evidence (`f0bc307c28` + working tree):* Verified via `mise run check:ci-selection`
+     (`test_verify_required_jobs.py`: 16 passed + `test_ci_report.py`: 18 passed +
      `test-detect-changes.sh` parsed YAML check). Exercised 2-page `gh api
      --paginate --slurp` responses via `ci_report.fetch_run_and_jobs` with a
      required child on page 2; truncated pages, duplicate-id-truncated pages,
      and API failures fail explicitly as Actions lookup infrastructure failures
      while `Report run timing` stays separate and best-effort. Green matrix
-     status fails closed on missing children, duplicate same-attempt records,
-     and missing/failed future `partition` identities. Parsed YAML confirms
-     `actions: read` is granted only to `ci-complete`.
+     status fails closed on missing children (including across real selector
+     plans), duplicate same-attempt records, and missing/failed future `partition`
+     identities. Parsed YAML confirms `actions: read` is granted only to `ci-complete`.
 6. **REQ-002, REQ-005.** Exercise a partial retry through the actual verifier.
    Accept the latest successful repair plus proven untouched successes once.
    A newer failure beats an older pass. Cross-run, changed SHA, same-name
@@ -152,16 +162,18 @@ fail explicitly. Keep the independent case comparison in review. Restore the las
    [case](../../../../.github/scripts/tests/test_ci_cases.py) accounting.
    On real CI compare required identities and final verdict to jobs and
    candidate evidence before permitting narrower routes.
-   - *Evidence (`3cc1b11a9c` + working tree):* Verified via `mise run check:ci-selection`
-     (`test_verify_required_jobs.py` 10/10 passed, `test_ci_report.py` 17/17 passed,
-     `test_ci_cases.py` 15/15 passed). Partial-rerun tests modeled on real run
-     `51716181998` verify carried successes count once with retained
-     `ci-plan-attempt-1` evidence, latest repair succeeds, complete reruns
-     after untimed failed/cancelled attempt-1 detection succeed, and newer failures,
-     foreign `run_id`, changed `head_sha`/`tested_sha`, changed effective
-     selection (packages/filters) under the same job name, missing attempt-1
-     records, missing timestamps, and missing retained plans are rejected
-     requiring a complete rerun. **Open pre-merge gate:** live PR CI run
-     comparing real required identities and final `ci complete` verdict to
-     Actions jobs and candidate evidence on the TASK-001 PR before permitting
-     TASK-002's narrower routes.
+   - *Evidence (`f0bc307c28` + working tree):* Verified via `mise run check:ci-selection`
+     (`test_verify_required_jobs.py` 16/16 passed, `test_ci_report.py` 18/18 passed,
+     `test_ci_cases.py` 15/15 passed). Both `ci_report.executions()` and
+     `verify_required_jobs.py` share `ci_report.resolve_execution_origins()`.
+     Partial-rerun tests modeled on real run `51716181998` and real selector
+     plans verify carried successes count once with retained `ci-plan-attempt-1`
+     evidence, latest repair succeeds, complete reruns after untimed failed/cancelled
+     attempt-1 detection succeed, and newer failures, foreign `run_id`, missing/null/
+     non-positive `run_attempt`, jobs or `detect changes` absent from `current_attempt`,
+     changed `head_sha`/`tested_sha`, changed effective selection (packages/targets/
+     features/filters) under the same job name, missing attempt-1 records, missing
+     timestamps, and missing retained plans are rejected requiring a complete
+     rerun. **Open pre-merge gate:** live PR CI run comparing real required
+     identities and final `ci complete` verdict to Actions jobs and candidate
+     evidence on the TASK-001 PR before permitting TASK-002's narrower routes.

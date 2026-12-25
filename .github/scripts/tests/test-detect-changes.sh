@@ -18,6 +18,35 @@ FAIL=0
 ok() { echo "OK  $1"; PASS=$((PASS+1)); }
 fail() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
 
+# run_detect_clean [VAR=VAL ...] [-- detect-arg ...]: invoke detect-changes.sh
+# with ambient GitHub Actions and WYRD_ selector env vars cleared so fixture
+# tests never inherit PR runner state.
+run_detect_clean() {
+  local env_args=(
+    -u GITHUB_EVENT_NAME
+    -u GITHUB_SHA
+    -u GITHUB_RUN_ID
+    -u GITHUB_RUN_ATTEMPT
+    -u GITHUB_STEP_SUMMARY
+    -u WYRD_EVENT_NAME
+    -u WYRD_CHANGE_BASE
+    -u WYRD_CHANGE_HEAD
+    -u WYRD_MERGE_SHA
+    -u WYRD_TESTED_SHA
+    -u WYRD_CHANGED_FILES
+    -u WYRD_PLAN_FILE
+    -u WYRD_CARGO_METADATA
+  )
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    env_args+=("$1")
+    shift
+  done
+  if [[ "${1:-}" == "--" ]]; then
+    shift
+  fi
+  env "${env_args[@]}" bash "$DETECT" "$@"
+}
+
 # expect <outputs-file> <token>...: `name=value` requires that exact output,
 # `name~word` requires the word in that space-separated output, and `name!word`
 # requires its absence.
@@ -49,7 +78,7 @@ check_selection() {
   files="$(mktemp)"
   outputs="$(mktemp)"
   printf '%s\n' "$@" > "$files"
-  WYRD_CHANGED_FILES="$files" GITHUB_OUTPUT="$outputs" bash "$DETECT" > /dev/null
+  run_detect_clean "WYRD_CHANGED_FILES=$files" "GITHUB_OUTPUT=$outputs" > /dev/null
   # shellcheck disable=SC2086
   result="$(expect "$outputs" $want)"
   rm -f "$files" "$outputs"
@@ -79,8 +108,10 @@ check_selection "deleted crate path takes the full gate" \
 
 metadata_failure="$(mktemp)"
 printf '%s\n' "crates/vala/vala-drift/src/lib.rs" > "$metadata_failure.files"
-WYRD_CARGO_METADATA=/nonexistent WYRD_CHANGED_FILES="$metadata_failure.files" \
-  GITHUB_OUTPUT="$metadata_failure" bash "$DETECT" > /dev/null
+run_detect_clean \
+  "WYRD_CARGO_METADATA=/nonexistent" \
+  "WYRD_CHANGED_FILES=$metadata_failure.files" \
+  "GITHUB_OUTPUT=$metadata_failure" > /dev/null
 if grep -qx 'full_gate=true' "$metadata_failure"; then
   ok "classifier failure takes the full gate"
 else
@@ -98,8 +129,10 @@ cat > "$orphan/metadata.json" <<JSON
    "dependencies": []}]}
 JSON
 printf '%s\n' "crates/orphan/src/lib.rs" > "$orphan/files"
-WYRD_CARGO_METADATA="$orphan/metadata.json" WYRD_CHANGED_FILES="$orphan/files" \
-  GITHUB_OUTPUT="$orphan/outputs" bash "$DETECT" > /dev/null
+run_detect_clean \
+  "WYRD_CARGO_METADATA=$orphan/metadata.json" \
+  "WYRD_CHANGED_FILES=$orphan/files" \
+  "GITHUB_OUTPUT=$orphan/outputs" > /dev/null
 if grep -qx 'full_gate=true' "$orphan/outputs"; then
   ok "package without a test lane takes the full gate"
 else
@@ -266,7 +299,7 @@ jobs_for() {
   files="$(mktemp)"
   outputs="$(mktemp)"
   printf '%s\n' "$@" > "$files"
-  WYRD_CHANGED_FILES="$files" GITHUB_OUTPUT="$outputs" bash "$DETECT" > /dev/null
+  run_detect_clean "WYRD_CHANGED_FILES=$files" "GITHUB_OUTPUT=$outputs" > /dev/null
   grep -m1 '^ci_jobs=' "$outputs" | cut -d= -f2- | describe_jobs
   rm -f "$files" "$outputs"
 }
@@ -344,13 +377,32 @@ expect_jobs "TypeScript-only selection runs as the RunsOn job" \
   "$typescript_only"
 
 zero_outputs="$(mktemp)"
-GITHUB_OUTPUT="$zero_outputs" bash "$DETECT" "$(printf '%040d' 0)" "$(git rev-parse HEAD)" > /dev/null
+run_detect_clean "WYRD_EVENT_NAME=push" "GITHUB_OUTPUT=$zero_outputs" -- "$(printf '%040d' 0)" "$(git rev-parse HEAD)" > /dev/null
 if grep -qx 'full_gate=true' "$zero_outputs" && grep -qx 'any=true' "$zero_outputs"; then
   ok "first push selects the full gate"
 else
   fail "first push must select the full gate"
 fi
 rm -f "$zero_outputs"
+
+zero_pr_env_outputs="$(mktemp)"
+(
+  export GITHUB_EVENT_NAME=pull_request
+  export GITHUB_SHA="0123456789abcdef0123456789abcdef01234567"
+  export GITHUB_RUN_ID=99999
+  export GITHUB_RUN_ATTEMPT=1
+  env -u WYRD_CHANGED_FILES -u WYRD_CHANGE_BASE -u WYRD_CHANGE_HEAD -u WYRD_MERGE_SHA -u WYRD_TESTED_SHA -u WYRD_PLAN_FILE \
+    WYRD_EVENT_NAME=push GITHUB_OUTPUT="$zero_pr_env_outputs" \
+    bash "$DETECT" "$(printf '%040d' 0)" "$(git rev-parse HEAD)" > /dev/null
+)
+if grep -qx 'full_gate=true' "$zero_pr_env_outputs" \
+  && grep -qx 'any=true' "$zero_pr_env_outputs" \
+  && grep -qx 'event_name=push' "$zero_pr_env_outputs"; then
+  ok "first push selects the full gate even when ambient GITHUB_EVENT_NAME=pull_request is exported"
+else
+  fail "first push must stay isolated from ambient GITHUB_EVENT_NAME=pull_request"
+fi
+rm -f "$zero_pr_env_outputs"
 
 # job <workflow> <job>: prints one job block of a workflow.
 job() {
@@ -445,7 +497,7 @@ fi
 mixed_files="$(mktemp)"
 mixed_outputs="$(mktemp)"
 printf '%s\n' "scripts/build.sh" "sdks/wyrd-sdk-ts/native/src/lib.rs" > "$mixed_files"
-WYRD_CHANGED_FILES="$mixed_files" GITHUB_OUTPUT="$mixed_outputs" bash "$DETECT" > /dev/null
+run_detect_clean "WYRD_CHANGED_FILES=$mixed_files" "GITHUB_OUTPUT=$mixed_outputs" > /dev/null
 mixed_pkgs="$(grep -m1 '^rust_packages=' "$mixed_outputs" | cut -d= -f2-)"
 if python3 - "$mixed_pkgs" <<'PY'
 import json, subprocess, sys
@@ -651,17 +703,38 @@ def run_detect(event: str, *paths: str) -> dict[str, str]:
         out = root / "out.txt"
         plan_file = root / "plan.json"
         env = {
-            **os.environ,
-            "WYRD_CHANGED_FILES": str(changed),
-            "WYRD_EVENT_NAME": event,
-            "WYRD_CHANGE_BASE": "1" * 40,
-            "WYRD_CHANGE_HEAD": "2" * 40,
-            "WYRD_MERGE_SHA": "3" * 40 if event == "pull_request" else "",
-            "GITHUB_RUN_ID": "42",
-            "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_OUTPUT": str(out),
-            "WYRD_PLAN_FILE": str(plan_file),
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "GITHUB_EVENT_NAME",
+                "GITHUB_SHA",
+                "GITHUB_RUN_ID",
+                "GITHUB_RUN_ATTEMPT",
+                "GITHUB_STEP_SUMMARY",
+                "WYRD_EVENT_NAME",
+                "WYRD_CHANGE_BASE",
+                "WYRD_CHANGE_HEAD",
+                "WYRD_MERGE_SHA",
+                "WYRD_TESTED_SHA",
+                "WYRD_CHANGED_FILES",
+                "WYRD_PLAN_FILE",
+                "WYRD_CARGO_METADATA",
+            }
         }
+        env.update(
+            {
+                "WYRD_CHANGED_FILES": str(changed),
+                "WYRD_EVENT_NAME": event,
+                "WYRD_CHANGE_BASE": "1" * 40,
+                "WYRD_CHANGE_HEAD": "2" * 40,
+                "WYRD_MERGE_SHA": "3" * 40 if event == "pull_request" else "",
+                "GITHUB_RUN_ID": "42",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_OUTPUT": str(out),
+                "WYRD_PLAN_FILE": str(plan_file),
+            }
+        )
         subprocess.run(["bash", detect], env=env, check=True, stdout=subprocess.DEVNULL)
         parsed = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines() if "=" in line)
         assert parsed["ci_plan"] == plan_file.read_text(encoding="utf-8").strip()
@@ -746,11 +819,14 @@ fi
 
 # --- Scenario 5: REQ-001 real Git candidate verification ---------------------
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-git_meta="$(mktemp)"
-cargo metadata --no-deps --format-version 1 --locked > "$git_meta"
-git_sandbox="$(mktemp -d)"
+# Keep the subshell outside conditionals so errexit covers every assertion.
 (
+  REPO_ROOT="$(git rev-parse --show-toplevel)"
+  git_sandbox="$(mktemp -d)"
+  trap 'rm -rf "$git_sandbox"' EXIT
+  trap 'echo "FAIL real Git candidate verification at line $LINENO" >&2' ERR
+  git_meta="$git_sandbox/metadata.json"
+  cargo metadata --no-deps --format-version 1 --locked > "$git_meta"
   cd "$git_sandbox"
   git init -q -b main
   cp "$REPO_ROOT/mise.toml" mise.toml
@@ -797,15 +873,15 @@ git_sandbox="$(mktemp -d)"
   out_ok="$git_sandbox/out_ok.txt"
   sum_ok="$git_sandbox/sum_ok.md"
   plan_ok="$git_sandbox/plan_ok.json"
-  WYRD_CARGO_METADATA="$git_meta" \
-    WYRD_EVENT_NAME=pull_request \
-    WYRD_CHANGE_BASE="$base2_sha" \
-    WYRD_CHANGE_HEAD="$head_sha" \
-    WYRD_MERGE_SHA="$merge_sha" \
-    WYRD_PLAN_FILE="$plan_ok" \
-    GITHUB_OUTPUT="$out_ok" \
-    GITHUB_STEP_SUMMARY="$sum_ok" \
-    bash "$DETECT" > /dev/null
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=pull_request" \
+    "WYRD_CHANGE_BASE=$base2_sha" \
+    "WYRD_CHANGE_HEAD=$head_sha" \
+    "WYRD_MERGE_SHA=$merge_sha" \
+    "WYRD_PLAN_FILE=$plan_ok" \
+    "GITHUB_OUTPUT=$out_ok" \
+    "GITHUB_STEP_SUMMARY=$sum_ok" > /dev/null
 
   grep -qx "change_base=$base2_sha" "$out_ok"
   grep -qx "change_head=$head_sha" "$out_ok"
@@ -818,21 +894,34 @@ git_sandbox="$(mktemp -d)"
   grep -q "docs/src/index.mdx" "$sum_ok"
   grep -q "Planned jobs" "$sum_ok"
 
-  # verify-checkout.sh accepts matching HEAD and rejects mismatched HEAD.
-  bash "$SCRIPT_DIR/../verify-checkout.sh" "$merge_sha"
-  if bash "$SCRIPT_DIR/../verify-checkout.sh" "$head_sha" 2>/dev/null; then
-    echo "verify-checkout.sh accepted wrong HEAD" >&2
-    exit 1
-  fi
+  # A container may run as a different owner from the runner's checkout.
+  (
+    unset GIT_CONFIG_PARAMETERS
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=0
+    export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 LC_ALL=C
+    if git rev-parse --verify 'HEAD^{commit}' 2>ownership.err; then
+      echo "expected Git to refuse the differently owned checkout" >&2
+      exit 1
+    fi
+    grep -q "dubious ownership" ownership.err
+
+    bash "$SCRIPT_DIR/../verify-checkout.sh" "$merge_sha"
+    if bash "$SCRIPT_DIR/../verify-checkout.sh" "$head_sha" 2>mismatch.err; then
+      echo "verify-checkout.sh accepted wrong HEAD" >&2
+      exit 1
+    fi
+    grep -Fq "$merge_sha" mismatch.err
+    grep -Fq "$head_sha" mismatch.err
+  )
 
   # Push non-zero base..head works cleanly.
   out_push="$git_sandbox/out_push.txt"
-  WYRD_CARGO_METADATA="$git_meta" \
-    WYRD_EVENT_NAME=push \
-    WYRD_CHANGE_BASE="$base_sha" \
-    WYRD_CHANGE_HEAD="$head_sha" \
-    GITHUB_OUTPUT="$out_push" \
-    bash "$DETECT" > /dev/null
+  run_detect_clean \
+    "WYRD_CARGO_METADATA=$git_meta" \
+    "WYRD_EVENT_NAME=push" \
+    "WYRD_CHANGE_BASE=$base_sha" \
+    "WYRD_CHANGE_HEAD=$head_sha" \
+    "GITHUB_OUTPUT=$out_push" > /dev/null
   grep -qx "event_name=push" "$out_push"
   grep -qx "tested_sha=$head_sha" "$out_push"
   grep -qx "docs=true" "$out_push"
@@ -842,9 +931,13 @@ git_sandbox="$(mktemp -d)"
     local desc="$1" b="$2" h="$3" m="$4" co="$5"
     git checkout -q "$co"
     local err
-    if err="$(WYRD_CARGO_METADATA="$git_meta" WYRD_EVENT_NAME=pull_request \
-      WYRD_CHANGE_BASE="$b" WYRD_CHANGE_HEAD="$h" WYRD_MERGE_SHA="$m" \
-      GITHUB_OUTPUT=/dev/null bash "$DETECT" 2>&1 >/dev/null)"; then
+    if err="$(run_detect_clean \
+      "WYRD_CARGO_METADATA=$git_meta" \
+      "WYRD_EVENT_NAME=pull_request" \
+      "WYRD_CHANGE_BASE=$b" \
+      "WYRD_CHANGE_HEAD=$h" \
+      "WYRD_MERGE_SHA=$m" \
+      "GITHUB_OUTPUT=/dev/null" 2>&1 >/dev/null)"; then
       echo "expected candidate verification failure for $desc" >&2
       exit 1
     fi
@@ -862,9 +955,8 @@ git_sandbox="$(mktemp -d)"
   expect_candidate_fail "3-parent octopus merge" "$base2_sha" "$head_sha" "$octopus_sha" "$octopus_sha"
   expect_candidate_fail "swapped parent order" "$base2_sha" "$head_sha" "$swapped_sha" "$swapped_sha"
   expect_candidate_fail "wrong parent value" "$base_sha" "$head_sha" "$merge_sha" "$merge_sha"
-) && ok "real Git PR candidate verification, summary metadata, push range, and negative mismatches pass" \
-  || fail "real Git PR candidate verification failed"
-rm -rf "$git_sandbox" "$git_meta"
+)
+ok "real Git PR candidate verification, summary metadata, push range, and negative mismatches pass"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

@@ -36,8 +36,11 @@ const ShellSlotsContext = createContext<{
   sidebar: HTMLElement | null;
 }>({ title: null, topBar: null, sidebar: null });
 
-/** Name the record a page shows, and its version, in the shell's last breadcrumb. The name is the page's heading. */
-export function TopBarTitle({ title, version }: { title: string; version: string }) {
+/**
+ * Name the record a page shows, and its version, in the shell's last breadcrumb. The name is the page's heading.
+ * `version` is text, or the control that chooses another one.
+ */
+export function TopBarTitle({ title, version }: { title: string; version: ReactNode }) {
   const { title: slot } = use(ShellSlotsContext);
   return (
     slot &&
@@ -47,9 +50,13 @@ export function TopBarTitle({ title, version }: { title: string; version: string
         <h1 title={title} className="m-0 truncate text-[14px] font-semibold text-[var(--text)]">
           {title}
         </h1>
-        <span className="shrink-0 rounded-sm bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[12px] font-normal text-[var(--muted)]">
-          {version}
-        </span>
+        {typeof version === 'string' ? (
+          <span className="shrink-0 rounded-sm bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[12px] font-normal text-[var(--muted)]">
+            {version}
+          </span>
+        ) : (
+          version
+        )}
       </>,
       slot,
     )

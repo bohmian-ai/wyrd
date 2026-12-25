@@ -8,11 +8,14 @@
  * replies are surfaced distinctly without fabricating server problems.
  */
 import type {
+  AgentSpec,
   AnalyticsAsset,
   AnalyticsAssetList,
   AnalyticsExecution,
   AnalyticsHome,
   ApprovalReceipt,
+  ArtifactInventoryResponse,
+  ArtifactSpec,
   BifrostTableDescription,
   BifrostTableEntry,
   BrowserLoginRequest,
@@ -22,7 +25,10 @@ import type {
   BrowserSessionsResponse,
   BrowserSessionView,
   CancelExecutionResponse,
+  CardFilePreview,
+  CardFilePreviewRequest,
   CardInventoryResponse,
+  CardKind,
   CodeReviewReport,
   Confidence,
   ConfigureMailRelayRequest,
@@ -42,6 +48,7 @@ import type {
   CredentialListResponse,
   CurrentUserProfile,
   DashboardExecution,
+  DataSpec,
   DecideApprovalRequest,
   DiscoveryPage,
   DiscoveryQuery,
@@ -61,6 +68,7 @@ import type {
   ExecutionPageQuery,
   ExecutionPublicationTextResponse,
   ExecutionReviewAssociationResponse,
+  ExperimentSpec,
   Finding,
   FindingFeedbackPage,
   FindingFeedbackQuery,
@@ -86,6 +94,8 @@ import type {
   IssuedCredential,
   JsonValue,
   ListAnalyticsAssetsQuery,
+  ListCardsRequest,
+  ListCardsResponse,
   LoginInitResponse,
   LoginMethodsQuery,
   LoginMethodsResponse,
@@ -96,6 +106,8 @@ import type {
   MailSettings,
   MailTestRequest,
   MailTestResponse,
+  McpSpec,
+  ModelSpec,
   ObserveAttributeKeysRequest,
   ObserveAttributeKeysResponse,
   ObserveFacetValuesRequest,
@@ -145,6 +157,7 @@ import type {
   PlatformSignInMethods,
   PrincipalChoicePage,
   PrincipalChoiceQuery,
+  PromptSpec,
   ProofStatusResponse,
   ProviderCredentialInventory,
   ProviderCredentialView,
@@ -155,9 +168,12 @@ import type {
   PutTableExpirationRequest,
   RegisterPlatformAdminRequest,
   RegisterPlatformAdminResponse,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
   Remediation,
   ReplaceOwnerInvitationRequest,
   ReplaceTrustedIssuerSecretRequest,
+  RepositorySpec,
   ReservedTenant,
   ReserveTenantRequest,
   ResolvedShortLink,
@@ -166,6 +182,7 @@ import type {
   RumExplorer,
   RumExplorerQuery,
   SelectAnalyticsHomeRequest,
+  ServiceSpec,
   SetPlatformPasswordRequest,
   SetPlatformPrincipalStatusRequest,
   SetTenantStatusRequest,
@@ -182,6 +199,7 @@ import type {
   SocialProviderTestResponse,
   SocialProviderView,
   SourceAnchor,
+  Spec,
   SuggestedEdit,
   TableExpirationList,
   TableExpirationListQuery,
@@ -1536,10 +1554,19 @@ export async function describeBifrostTable(
   return raw as unknown as BifrostTableDescription;
 }
 
-/** Narrow a fetched `Card` envelope to `VerifierSpec` inside the single HTTP decode boundary. */
-export function narrowVerifierSpec(card: GetCardResponse['card']): VerifierSpec | null {
-  if (card.kind !== 'Verifier' || !isRecord(card.spec)) return null;
-  return card.spec as unknown as VerifierSpec;
+/** The spec of a fetched `Card` when it is of `kind`, narrowed inside the single HTTP decode boundary. */
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Agent'): AgentSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Artifact'): ArtifactSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Data'): DataSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Experiment'): ExperimentSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Mcp'): McpSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Model'): ModelSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Prompt'): PromptSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Repository'): RepositorySpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Service'): ServiceSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Verifier'): VerifierSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: CardKind): Spec | null {
+  return card.kind === kind ? card.spec : null;
 }
 
 const SEVERITIES: readonly unknown[] = ['critical', 'high', 'medium', 'low'] satisfies Severity[];
@@ -1677,6 +1704,108 @@ export async function getCardInventory(
   );
   if (!Array.isArray(raw.counts) || !Array.isArray(raw.recent)) malformed(200);
   return raw as unknown as CardInventoryResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/cards/by-ref` (200): the version named exactly, prereleases included. */
+export async function getCardByRef(
+  tenantKey: string,
+  kind: CardKind,
+  name: string,
+  version: string,
+  signal?: AbortSignal,
+): Promise<GetCardResponse> {
+  const qs = encodeQuery([
+    ['kind', kind],
+    ['name', name],
+    ['version', version],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/cards/by-ref${qs}`), 200, { signal }),
+    200,
+  );
+  if (!isRecord(raw.card)) malformed(200);
+  return raw as unknown as GetCardResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/cards` (200). */
+export async function listCards(
+  tenantKey: string,
+  query: ListCardsRequest,
+  signal?: AbortSignal,
+): Promise<ListCardsResponse> {
+  const qs = encodeQuery([
+    ['kind', query.kind],
+    ['name', query.name],
+    ['status', query.status],
+    ['filter', query.filter],
+    ['include_prerelease', query.include_prerelease],
+    ['order', query.order],
+    ['limit', query.limit],
+    ['cursor', query.cursor],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/cards${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as ListCardsResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/cards/related` (200): one page of at most 50 related Cards. */
+export async function postRelatedCards(
+  tenantKey: string,
+  body: RelatedCardsRequest,
+  signal?: AbortSignal,
+): Promise<RelatedCardsResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/cards/related'), 200, { body, signal }),
+    200,
+  );
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as RelatedCardsResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/cards/{cardUid}/artifacts` (200): the stored files of one Card version. */
+export async function listCardFiles(
+  tenantKey: string,
+  cardUid: string,
+  signal?: AbortSignal,
+): Promise<ArtifactInventoryResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/cards/${encodeURIComponent(cardUid)}/artifacts`), 200, {
+      signal,
+    }),
+    200,
+  );
+  if (!Array.isArray(raw.artifacts)) malformed(200);
+  return raw as unknown as ArtifactInventoryResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/cards/preview` (200). Content is null, with limitations, for a file it cannot show. */
+export async function postCardFilePreview(
+  tenantKey: string,
+  body: CardFilePreviewRequest,
+  signal?: AbortSignal,
+): Promise<CardFilePreview> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/cards/preview'), 200, { body, signal }),
+    200,
+  );
+  if (typeof raw.sha256 !== 'string' || !Array.isArray(raw.limitations)) malformed(200);
+  return raw as unknown as CardFilePreview;
+}
+
+/** `POST /v1/tenants/{tenantKey}/cards/download/init` (200): a short-lived URL for one stored file. */
+export async function postCardFileDownload(
+  tenantKey: string,
+  cardUid: string,
+  relativePath: string,
+): Promise<DownloadInitResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/cards/download/init'), 200, {
+      body: { card_uid: cardUid, relative_path: relativePath },
+    }),
+    200,
+  );
+  if (!isRecord(raw.plan) || typeof raw.plan.get_url !== 'string') malformed(200);
+  return raw as unknown as DownloadInitResponse;
 }
 
 /** `POST /v1/tenants/{tenantKey}/short-links` (201). */

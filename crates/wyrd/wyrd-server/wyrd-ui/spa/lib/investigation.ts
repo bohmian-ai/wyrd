@@ -19,6 +19,8 @@ import {
   type QueryKey,
 } from '@tanstack/react-query';
 import type {
+  CardKind,
+  CardLifecycleStatus,
   ExecutionDetailTab,
   ObserveFilter,
   ObserveLogDetailRequest,
@@ -936,6 +938,96 @@ export function parseDashboardSearch(params: RawSearch, raw: RawSearch): SearchR
     uuid(params, 'dashboardId');
     range(raw);
     integer(raw, 'revision', 1);
+  });
+}
+
+export const CARD_KINDS = [
+  'Data',
+  'Model',
+  'Artifact',
+  'Experiment',
+  'Prompt',
+  'Agent',
+  'Mcp',
+  'Service',
+  'Verifier',
+  'Repository',
+] as const satisfies readonly CardKind[];
+export const CARD_STATUSES = [
+  'active',
+  'pending',
+  'deprecated',
+  'failed',
+  'expired',
+] as const satisfies readonly CardLifecycleStatus[];
+
+export interface CardsSearch {
+  readonly q?: string;
+  readonly kind?: CardKind;
+  readonly status?: (typeof CARD_STATUSES)[number];
+  readonly prerelease?: 1;
+}
+
+export function parseCardsSearch(raw: RawSearch): SearchResult<CardsSearch> {
+  return attempt(() =>
+    closed<CardsSearch>(raw, {
+      q: rawText(raw, 'q')?.trim() || undefined,
+      kind: oneOf(raw, 'kind', CARD_KINDS),
+      status: oneOf(raw, 'status', CARD_STATUSES),
+      prerelease: setFlag(raw, 'prerelease'),
+    }),
+  );
+}
+
+/** The metadata query for search text: one plain word finds names containing it, anything else is a query as written. */
+export function cardFilter(q: string | undefined): string | undefined {
+  if (!q || !/^[\w.-]+$/.test(q)) return q;
+  return `name =~ "(?i)${q.replaceAll('.', '[.]')}"`;
+}
+
+export const CARD_TABS = ['overview', 'charts', 'versions', 'files', 'yaml'] as const;
+export type CardTab = (typeof CARD_TABS)[number];
+
+/** One Card version as a link names it: by UID, or by name and version. */
+export interface ExactCard {
+  readonly kind: CardKind;
+  readonly name?: string;
+  readonly version?: string;
+  readonly uid?: string;
+}
+
+export interface CardSearch extends ExactCard, Partial<UtcRange> {
+  readonly tab?: CardTab;
+  /** What a Service's Overview lists; its components when absent. An open binding implies `verification`. */
+  readonly list?: 'verification';
+  /** The binding opened in the version's declaration, by its place there. */
+  readonly binding?: string;
+  readonly file?: string;
+  /** The version compared with this one. */
+  readonly compare?: string;
+}
+
+export function parseCardSearch(raw: RawSearch): SearchResult<CardSearch> {
+  return attempt(() => {
+    const search = closed<CardSearch>(raw, {
+      kind: required('kind', oneOf(raw, 'kind', CARD_KINDS)),
+      name: text(raw, 'name'),
+      version: text(raw, 'version'),
+      uid: uuid(raw, 'uid'),
+      tab: oneOf(raw, 'tab', CARD_TABS),
+      list: oneOf(raw, 'list', ['verification'] as const),
+      binding: text(raw, 'binding'),
+      file: text(raw, 'file'),
+      compare: text(raw, 'compare'),
+      from: undefined,
+      to: undefined,
+      ...range(raw),
+    });
+    if (!search.uid) {
+      required('name', search.name);
+      required('version', search.version);
+    }
+    return search;
   });
 }
 

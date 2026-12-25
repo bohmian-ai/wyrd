@@ -116,3 +116,18 @@ Merged cleanly with `5d612893f3` and reverified `codegen:check`, `ui:check`,
 `ui:build:spa`, `fmt:check`, clippy on touched crates, and
 `pg_openapi_contract`. Evidence is recorded in
 [TASK-023-gateway.md](tasks/TASK-023-gateway.md).
+
+## TASK-013 · Registry
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `8de9043314b92e2bdf2c503026b751dee598a1e1` (base
+`deb0346c38`, Round-1 `ea4a0324d7`) after closing all three Round-1 findings
+(Service Verification list URL/Back restoration, ServiceCharts Open in Query
+handoff with broader-scope disclosure, real Chromium download byte/header
+checks) and updating `acceptance.md` row 114 to match the current
+`CardFilePreview` 200 `content: null` contract. Verified with `ui:check`,
+`codegen:check`, `fmt:check`, filtered `test:board:ui` (3/3 Registry cases),
+and `git diff --check`. Merged cleanly with `6e290899e5` and reverified
+`codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`, and clippy on
+touched crates. Evidence is recorded in
+[TASK-013-registry.md](tasks/TASK-013-registry.md).

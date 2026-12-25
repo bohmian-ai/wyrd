@@ -27,7 +27,7 @@ import {
 } from '@spa/components/ui/core';
 import type { ExpirationHorizon, ExpirationUnit, TableExpirationList, TableExpirationView } from '@spa/generated/contracts';
 import { formatAccountTimestamp, holdsPermission } from '@spa/lib/account';
-import { fmtHorizon, retentionSource } from '@spa/lib/expiration';
+import { fmtHorizon, inForce, retentionSource } from '@spa/lib/expiration';
 import { deleteTableExpiration, putDefaultRetention, putTableExpiration } from '@spa/lib/http';
 import { shownProblem } from '@spa/lib/problems';
 import { currentData } from '@spa/lib/query';
@@ -46,7 +46,6 @@ const UNITS = [
 const LATER = 'Saving changes the rule. Background maintenance removes eligible whole partitions later. Older rows can stay longer.';
 
 const tableId = (table: TableExpirationView) => `${table.namespace}.${table.name}`;
-const inForce = (table: TableExpirationView) => (table.effective ? fmtHorizon(table.effective) : 'Indefinite');
 
 function ruleLabel(table: TableExpirationView): string {
   if (table.owner === 'deployment') return 'Deployment';

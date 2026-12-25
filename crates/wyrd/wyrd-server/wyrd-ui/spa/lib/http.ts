@@ -278,6 +278,7 @@ import type {
   StoredObjectQuery,
   UsageQuery,
   UsageReport,
+  UsageSummary,
   UserInvitationList,
   VerificationDetails,
   VerificationExecutionState,
@@ -1545,6 +1546,12 @@ export async function getUsage(tenantKey: string, query: UsageQuery, signal?: Ab
   ]);
   const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/usage${qs}`), 200, { signal, exactIntegers: true }), 200);
   return raw as unknown as UsageReport;
+}
+
+/** `GET /v1/tenants/{tenantKey}/usage/summary` (200). */
+export async function getUsageSummary(tenantKey: string, signal?: AbortSignal): Promise<UsageSummary> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/usage/summary'), 200, { signal, exactIntegers: true }), 200);
+  return raw as unknown as UsageSummary;
 }
 
 /** `GET /v1/tenants/{tenantKey}/storage/objects` (200). */

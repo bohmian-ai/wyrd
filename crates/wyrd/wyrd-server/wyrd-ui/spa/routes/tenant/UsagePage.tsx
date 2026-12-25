@@ -33,23 +33,13 @@ import { fmtBytes, fmtInstant, fmtNumber } from '@spa/lib/format';
 import type { UsageSearch } from '@spa/lib/investigation';
 import { problemGuidance, shownProblem } from '@spa/lib/problems';
 import { usageQueryOptions } from '@spa/lib/queries';
+import { SOURCES } from '@spa/lib/usage';
 import { ManageStorage } from './ManageStorage';
 import { SubscriptionSection } from './SubscriptionSection';
 import { useTenantSession } from './TenantLayout';
 
 const DAY_MS = 24 * 60 * 60_000;
 const GIB = 1024 ** 3;
-
-/** Every source's name, what the server counts in it, and its colour. */
-const SOURCES: Record<UsageSource, { readonly label: string; readonly counts: string; readonly color: string }> = {
-  traces: { label: 'Traces', counts: 'Accepted spans', color: 'var(--declare)' },
-  logs: { label: 'Logs', counts: 'Log records', color: 'var(--service-1)' },
-  metrics: { label: 'Metrics', counts: 'Metric points', color: 'var(--service-2)' },
-  verification: { label: 'Verification evidence', counts: 'Retained run evidence', color: 'var(--service-3)' },
-  gateway: { label: 'Gateway', counts: 'Gateway records', color: 'var(--series-3)' },
-  custom_data: { label: 'Custom data', counts: 'Rows in custom Bifrost tables', color: 'var(--series-5)' },
-  other_managed: { label: 'Other managed data', counts: 'Other managed rows', color: 'var(--muted)' },
-};
 
 /** Chart units, by the largest day drawn. */
 const SCALES = [

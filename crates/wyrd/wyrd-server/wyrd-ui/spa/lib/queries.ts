@@ -126,6 +126,7 @@ import type {
   SubscriptionStatus,
   UsageQuery,
   UsageReport,
+  UsageSummary,
   UserInvitationList,
   VerificationDetails,
   VerificationExecutionState,
@@ -188,7 +189,7 @@ import {
   getTraceSpanDetail,
   getSubscription,
   getUsage,
-  listStoredObjects,
+  getUsageSummary,
   listAnalyticsAssets,
   listBifrostTables,
   listDestinations,
@@ -197,6 +198,7 @@ import {
   listPrincipalCredentials,
   listPrincipals,
   listProviderCredentials,
+  listStoredObjects,
   listRepositories,
   listRoles,
   listTableExpirations,
@@ -466,6 +468,7 @@ export const queryKeys = {
   storedObjects: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'storage', 'objects'] as const,
   subscription: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'subscription'] as const,
   usage: (tenantKey: string, viewerId: string, query: UsageQuery) => ['tenant', tenantKey, viewerId, 'usage', query] as const,
+  usageSummary: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'usage', 'summary'] as const,
   homeSelection: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'home', 'selection'] as const,
   homeServices: (tenantKey: string, viewerId: string, req: HomeServicesRequest) =>
@@ -1524,6 +1527,15 @@ export function usageQueryOptions(tenantKey: string, viewerId: string, query: Us
   return queryOptions({
     queryKey: queryKeys.usage(tenantKey, viewerId, query),
     queryFn: ({ signal }): Promise<UsageReport> => getUsage(tenantKey, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** Accepted ingress this UTC month and storage now, without the full report. */
+export function usageSummaryQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.usageSummary(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<UsageSummary> => getUsageSummary(tenantKey, signal),
     ...CACHE_TIERS.analytical,
   });
 }

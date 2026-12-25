@@ -8,3 +8,10 @@ export const READINESS: Readonly<Record<RepositoryReadiness, { readonly tone: 'o
   unselected: { tone: 'neutral', label: 'Not selected', why: 'No version is selected' },
   undeclared: { tone: 'neutral', label: 'Not declared', why: 'No Repository Card' },
 };
+
+/** What the workspace's GitHub installation allows now. */
+export const GITHUB_STATES = {
+  active: { tone: 'ok', label: 'Connected' },
+  suspended: { tone: 'warn', label: 'Suspended on GitHub' },
+  not_connected: { tone: 'neutral', label: 'Not connected' },
+} as const;

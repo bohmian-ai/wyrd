@@ -13,6 +13,7 @@ import {
   fallbackPolicy,
   hasOtherRates,
   isBudgetAmount,
+  isExhausted,
   namedPrincipals,
   parseModelAddress,
   perMillion,
@@ -54,6 +55,20 @@ test('a budget reads only the quota of its own subject, target and period', () =
   const quotas = [quota({ period: 'calendar_day_utc' }, '1'), quota({}, '7')];
   expect(budgetQuota(quotas, budget())?.consumed).toBe('7');
   expect(budgetQuota(quotas, budget({ subject: 'tenant' }))).toBeUndefined();
+});
+
+test('a budget is exhausted once its known cost reaches it, to the last digit', () => {
+  const exhausted = (amount: string, consumed: string | null) =>
+    isExhausted(budget({ amount }), { scope: { budget: budget({ amount }) }, approximate: true, limit: amount, measure: 'spend', consumed });
+  expect(exhausted('100000.000000000001', '100000')).toBe(false);
+  expect(exhausted('100000.000000000001', '100000.000000000001')).toBe(true);
+  expect(exhausted('100000', '100000.000000000001')).toBe(true);
+  expect(exhausted('9007199254740993', '9007199254740992')).toBe(false);
+  // Longer text is not a larger amount.
+  expect(exhausted('10', '9.75')).toBe(false);
+  expect(exhausted('0.5', '0.49')).toBe(false);
+  expect(exhausted('10', null)).toBe(false);
+  expect(isExhausted(budget(), undefined)).toBe(false);
 });
 
 test('a budget amount is a positive plain decimal of any precision', () => {

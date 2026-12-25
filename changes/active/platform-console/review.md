@@ -262,3 +262,17 @@ with `runs/{runId}/hardware` authorized in maintainer-approved PR `#274`
 `ui:check`, `ui:build:spa`, `fmt:check`, clippy on touched crates, and
 `pg_openapi_contract`. Evidence is recorded in
 [TASK-014-runs.md](tasks/TASK-014-runs.md).
+
+## TASK-025 · Overview
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `f444476deb` (base `1a87910faa`, Round-1 `770aada230`) after
+closing all three Round-1 findings (shared exact decimal `isExhausted`
+comparison across Overview and Controls, independent source–amount pair
+reconciliation for all seven ingress sources, and complete surviving-figure
+assertions for all ten independent section refusals), while keeping a cold
+Settings Overview load at 11 requests (1 session + 10 overlapping product reads)
+with zero added or moved production hot-path waits. Merged cleanly with
+`818dedbe5f` and reverified `ui:check`, `ui:build:spa`, `fmt:check`, and clippy
+on `wyrd-testing`. Evidence is recorded in
+[TASK-025-overview.md](tasks/TASK-025-overview.md).

@@ -88,6 +88,8 @@ export type BoardFixture = {
     readonly subjectUid: string;
   };
   readonly runnerEvidence?: Partial<RunnerEvidence>;
+  /** Bytes of accepted ingress recorded for the first tenant by source; seeded only when a Settings Overview journey is selected. */
+  readonly ingress?: Readonly<Record<string, number>>;
   /** Seeded only when a review journey is selected. */
   readonly reviews?: ReviewsFixture;
 };

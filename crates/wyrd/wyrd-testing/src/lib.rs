@@ -11,6 +11,7 @@ pub mod human_login;
 pub mod interleaving;
 pub mod keys;
 pub mod listener_stall;
+pub mod lock_waits;
 pub mod oidc_fixture;
 pub mod principal;
 pub mod request_gate;

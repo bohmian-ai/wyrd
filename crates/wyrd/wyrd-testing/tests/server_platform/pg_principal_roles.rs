@@ -3115,23 +3115,166 @@ async fn custom_role_rejects_uncatalogued_and_ineligible_operations() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// Measure the eight existing reads before composing the workspace overview.
+/// The Gateway totals read, the one overview read that is a `POST`.
+const GATEWAY_TOTALS: &str = "admin/gateway/usage/summary";
+
+/// The month's accepted ingress and current storage.
+const USAGE_SUMMARY: &str = "usage/summary";
+
+/// Every read the workspace overview issues: its route, its PostgreSQL
+/// statements, the tenant transactions they run in, and its Bifrost
+/// statements.
+///
+/// Statements of one transaction run one after another on its connection, so
+/// a read in one transaction is as many statements deep as it has statements.
+/// The Usage summary issues its three together, before its aggregate.
+const OVERVIEW_READS: [(&str, usize, usize, usize); 10] = [
+    ("access/counts", 2, 1, 0),
+    ("principals/users/invitations", 2, 1, 0),
+    ("identity/oidc/connections", 1, 1, 0),
+    ("identity/login-policy", 3, 1, 0),
+    ("admin/gateway/views/deployments", 2, 1, 0),
+    ("admin/gateway/views/controls", 3, 1, 0),
+    ("bifrost/expiration", 1, 1, 0),
+    ("integrations/github", 1, 1, 0),
+    (GATEWAY_TOTALS, 0, 0, 1),
+    (USAGE_SUMMARY, 3, 2, 1),
+];
+
+/// Read one overview route as `jwt`; `week` is the window of the Gateway
+/// totals.
 ///
 /// # Panics
-/// Panics if a route refuses the administrator, loses its response, or the
-/// capture misses a known read or detects additional product statements.
-#[tokio::test]
+/// Panics when the route refuses the caller or answers nothing.
+async fn overview_read(server: &WyrdTestServer, jwt: &str, path: &str, week: &Value) -> Value {
+    let uri = format!("http://localhost/v1/tenants/test-tenant-1/{path}");
+    let (status, body) = if path == GATEWAY_TOTALS {
+        send(server, jwt, Method::POST, &uri, Some(week.clone())).await
+    } else {
+        call(server, jwt, Method::GET, &uri).await
+    };
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    assert!(
+        body.as_object().is_some_and(|fields| !fields.is_empty()),
+        "{path}: {body}"
+    );
+    body
+}
+
+/// Drain the captured product statements. Transaction control and the read
+/// cut Oracle refreshes inside its own statement are not product reads.
+fn overview_statements(capture: &wyrd_testing::StatementCapture) -> Vec<(String, String)> {
+    let mut statements = capture.take();
+    statements.retain(|(_, sql)| {
+        let verb = sql
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        !matches!(
+            verb.trim_end_matches(';'),
+            "BEGIN" | "COMMIT" | "ROLLBACK" | "SET"
+        ) && !sql.contains("vala.oracle_read_table_cut(")
+    });
+    statements
+}
+
+/// Record one priced, one unpriced and one refused Gateway call, two accepted
+/// ingress sources and one standalone object, as the server's own recorders do.
+///
+/// # Panics
+/// Panics when a fixture value is invalid or a record is not accepted.
+async fn record_overview_traffic(server: &WyrdTestServer) {
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+    use wyrd_server_gateway::capture::call_capture_from_facts;
+    use wyrd_server_gateway::capture::capture_fixtures::refused_facts;
+    use wyrd_spec::accounting::Decimal;
+    use wyrd_spec::gateway::{CurrencyCode, GatewayCallOutcome, ModelRef};
+    use wyrd_spec::usage::UsageSource;
+
+    let tenant = server.data_tenant_id();
+    let outbox = &server.state().bifrost.scribe_outbox();
+    for (refused, priced) in [(true, false), (false, false), (false, true)] {
+        let model = ModelRef::from_projection("overview-00/m").expect("model address");
+        let mut row = call_capture_from_facts(refused_facts(tenant, model, chrono::Utc::now()))
+            .expect("the call row projects");
+        let recorded = &mut row.payload;
+        if !refused {
+            (recorded.refused, recorded.outcome, recorded.error_code) =
+                (false, GatewayCallOutcome::Succeeded, None);
+            recorded.usage = serde_json::from_value(wyrd_testing::gateway_harness::tokens(11, 4))
+                .expect("usage amounts");
+        }
+        if priced {
+            recorded.cost = Some(Decimal::new("0.5").expect("cost"));
+            recorded.currency = Some(CurrencyCode::new("USD").expect("currency"));
+            recorded.pricing_versions = ["v1".to_owned()].into();
+        }
+        assert!(outbox.stage(tenant, row), "the outbox takes the call");
+    }
+    let entry = |source, bytes| UsageEntry {
+        accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+        source,
+        bytes,
+        rows: 1,
+        objects: 0,
+    };
+    wyrd_server_outbox::usage::ScribeUsageEmitter::new(std::sync::Arc::clone(outbox))
+        .emit(
+            tenant,
+            Uuid::now_v7(),
+            &UsageSummary {
+                meter_version: wyrd_spec::usage::USAGE_METER_VERSION,
+                entries: vec![
+                    entry(UsageSource::Traces, 2),
+                    entry(UsageSource::CustomData, 3),
+                ],
+            },
+        )
+        .await
+        .expect("ingress is recorded");
+    let path = wyrd_storage::tenant_path::evidence(
+        tenant,
+        &wyrd_spec::auth::Sha256Hex::new(&"ab".repeat(32)).expect("a canonical digest"),
+        &wyrd_spec::storage::UploadId::from_uuid(Uuid::now_v7()),
+    );
+    let wyrd_storage::settings::BackendConfig::Local { root } =
+        server.state().storage.backend_config()
+    else {
+        panic!("the test server stores objects locally");
+    };
+    // Storage is measured by listing it, so the object must exist.
+    let stored = root.join(path.full.as_str());
+    std::fs::create_dir_all(stored.parent().expect("a parent directory"))
+        .expect("the directory exists");
+    std::fs::write(&stored, [b'x'; 100]).expect("the object is stored");
+    server
+        .record_object_for_test(
+            &path,
+            wyrd_spec::storage::ObjectState::Completed,
+            100,
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
+        .await
+        .expect("the object records");
+}
+
+/// The workspace overview is ten independent reads. Each keeps its own
+/// statement count and depth at one and at fifty rows, the ten together cost
+/// their sum, and the two analytical statements are in flight at one instant
+/// while the eight metadata reads answer without them.
+///
+/// # Panics
+/// Panics if a route refuses the administrator, reports other figures than
+/// were recorded, issues another number of statements, or waits for a sibling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn console_overview_owner_costs() {
-    let operations = [
-        ("access/counts", 2),
-        ("principals/users/invitations", 2),
-        ("identity/oidc/connections", 1),
-        ("identity/login-policy", 3),
-        ("admin/gateway/views/deployments", 2),
-        ("admin/gateway/views/controls", 3),
-        ("bifrost/expiration", 1),
-        ("integrations/github", 1),
-    ];
+    use chrono::{DurationRound as _, TimeDelta, Utc};
+    use futures_util::future::join_all;
+    use wyrd_testing::lock_waits::{
+        READ_CUT, await_waiting_readers, forget_read_cuts, hold, lock_pool,
+    };
+
     let capture = wyrd_testing::StatementCapture::installed(&[
         "read_access_counts",
         "list_user_invitations",
@@ -3141,6 +3284,8 @@ async fn console_overview_owner_costs() {
         "controls_view",
         "bifrost.expiration.list",
         "get_connection",
+        "usage_summary",
+        "read_usage_summary",
     ]);
     let github = wyrd_testing::github::GithubAppMock::start().expect("GitHub starts");
     let server = WyrdTestServer::builder()
@@ -3149,6 +3294,9 @@ async fn console_overview_owner_costs() {
         .await
         .expect("server starts");
     let (_, jwt) = user(&server, "overview-admin", &["admin"]).await;
+    let bucket = TimeDelta::hours(6);
+    let to = Utc::now().duration_trunc(bucket).expect("a UTC bucket") + bucket;
+    let week = json!({"section": "totals", "from": to - TimeDelta::days(7), "to": to});
     let mut names = Vec::new();
     let mut recipients = Vec::new();
     for count in [1, 50] {
@@ -3162,7 +3310,9 @@ async fn console_overview_owner_costs() {
                 Some(json!({"name": name,"adapter":"openai","auth":"none","capabilities":["chat_completions"]}))).await;
             assert_eq!(status, StatusCode::OK, "{deployment}");
             names.push(name);
+            record_overview_traffic(&server).await;
         }
+        server.project_usage().await.expect("usage is recorded");
         let next: Vec<_> = (recipients.len()..count)
             .map(|i| format!("person{i:02}@example.test"))
             .collect();
@@ -3178,15 +3328,19 @@ async fn console_overview_owner_costs() {
             assert_eq!(status, StatusCode::CREATED);
         }
         recipients.extend(next);
-        for (path, expected) in operations {
-            capture.take();
-            let uri = format!("http://localhost/v1/tenants/test-tenant-1/{path}");
-            let (status, body) = call(&server, &jwt, Method::GET, &uri).await;
-            assert_eq!(status, StatusCode::OK, "{path}: {body}");
-            assert!(
-                body.as_object().is_some_and(|fields| !fields.is_empty()),
-                "{path}: {body}"
+        // The first summary may also look up the usage table's definition,
+        // which Oracle then keeps.
+        capture.take();
+        overview_read(&server, &jwt, USAGE_SUMMARY, &week).await;
+        let first = overview_statements(capture);
+        assert!(first.len() <= 4, "{first:#?}");
+        for (path, statements, transactions, queries) in OVERVIEW_READS {
+            let _ = (
+                capture.take(),
+                capture.take_tenant_bindings(),
+                capture.take_submissions(),
             );
+            let body = overview_read(&server, &jwt, path, &week).await;
             if path == "access/counts" {
                 assert_eq!(body["people"]["active"], count, "{body}");
             }
@@ -3200,7 +3354,7 @@ async fn console_overview_owner_costs() {
                 returned.sort_unstable();
                 assert_eq!(returned, recipients);
             }
-            if path.starts_with("admin/gateway/") {
+            if path.starts_with("admin/gateway/views/") {
                 let returned: Vec<_> = body["deployments"]
                     .as_array()
                     .expect("deployments")
@@ -3216,24 +3370,69 @@ async fn console_overview_owner_costs() {
                     .collect();
                 assert_eq!(returned, names, "{path}");
             }
-            let statements = capture.take();
-            let reads = statements
-                .iter()
-                .filter(|(_, sql)| {
-                    let verb = sql
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or_default()
-                        .to_ascii_uppercase();
-                    !matches!(
-                        verb.trim_end_matches(';'),
-                        "BEGIN" | "COMMIT" | "ROLLBACK" | "SET"
-                    )
-                })
-                .count();
-            assert_eq!(reads, expected, "{path}: {statements:#?}");
+            if path == GATEWAY_TOTALS {
+                assert_eq!(
+                    body["counts"],
+                    json!({"requests": 3 * count, "failed": 0, "refused": count, "unpriced": count}),
+                );
+                let cost: f64 = body["costs"][0]["amount"]
+                    .as_str()
+                    .and_then(|amount| amount.parse().ok())
+                    .expect("a known cost");
+                let calls = u32::try_from(count).expect("a small count");
+                assert!((cost - f64::from(calls) / 2.0).abs() < 1e-9, "{body}");
+            }
+            if path == USAGE_SUMMARY {
+                let bytes = |source: &str| {
+                    body["totals"]
+                        .as_array()
+                        .expect("totals")
+                        .iter()
+                        .find(|total| total["source"] == source)
+                        .map(|total| &total["bytes"])
+                };
+                assert_eq!(bytes("traces"), Some(&json!(2 * count)), "{body}");
+                assert_eq!(bytes("custom_data"), Some(&json!(3 * count)), "{body}");
+                assert_eq!(body["storage"]["standalone_bytes"], 100 * count, "{body}");
+            }
+            let issued = overview_statements(capture);
+            assert_eq!(
+                (
+                    issued.len(),
+                    capture.take_tenant_bindings(),
+                    capture.take_submissions()
+                ),
+                (statements, transactions, queries),
+                "{path}: {issued:#?}"
+            );
         }
+
+        let composed = OVERVIEW_READS.map(|(path, ..)| overview_read(&server, &jwt, path, &week));
+        assert_eq!(join_all(composed).await.len(), 10);
+        let issued = overview_statements(capture);
+        assert_eq!(issued.len(), 15 + 3, "{issued:#?}");
+        assert_eq!(capture.take_submissions(), 2);
     }
+
+    let pool = lock_pool(&server).await;
+    forget_read_cuts(&pool).await;
+    let cuts = hold(&pool, &[READ_CUT]).await;
+    let (metadata, analytical): (Vec<_>, Vec<_>) = OVERVIEW_READS
+        .into_iter()
+        .partition(|(.., queries)| *queries == 0);
+    let reads = |paths: Vec<(&'static str, usize, usize, usize)>| {
+        join_all(
+            paths
+                .into_iter()
+                .map(|(path, ..)| overview_read(&server, &jwt, path, &week)),
+        )
+    };
+    tokio::join!(reads(analytical), async {
+        assert_eq!(reads(metadata).await.len(), 8);
+        await_waiting_readers(&pool, &[READ_CUT], 2).await;
+        assert_eq!(capture.take_submissions(), 2, "both are in flight");
+        cuts.rollback().await.expect("the cuts unlock");
+    });
     server.shutdown().await.expect("server shuts down");
 }
 

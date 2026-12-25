@@ -15,6 +15,7 @@ import { browserContext, mailCount, newestMail } from './support/browser';
 import { startFakeGoogle, type GoogleAccount } from './support/fake-google';
 import { readSamples } from './support/charts';
 import { holdRequest, holdResponse, requestTo } from './support/holds';
+import { SpaRequestRecorder, computeWaves } from './support/recorder';
 
 type Fixture = {
   origin: string;
@@ -749,13 +750,29 @@ test("a platform operator raises a workspace's limit without resetting its use",
   expect((await fetch(`${fixture.clock}/quota/${made.tenant.id}`, { method: 'POST' })).status).toBe(204);
   await operatorPut({ member_limit: 50, default_retention: { amount: 30, unit: 'days' } });
 
-  const { context, page, requests } = await visitor();
+  const { context, page } = await visitor();
+  const recorder = new SpaRequestRecorder(page, fixture.origin);
   const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
   if (shots) mkdirSync(shots, { recursive: true });
   const ingress = page.getByRole('button', { name: 'Edit monthly ingress limit' });
   const editor = page.getByRole('region', { name: 'Monthly ingress limit' });
   const limit = editor.getByLabel('New platform limit (GiB)');
   const applyButton = editor.getByRole('button', { name: 'Apply override' });
+  /**
+   * Once the page has settled, everything it sent since the last call, whatever
+   * its path or outcome, was `expected`, one after another in `waves`, beside
+   * modules and assets, and nothing left this origin.
+   */
+  const sentOnly = async (step: string, expected: readonly string[], waves = expected.length) => {
+    await recorder.waitForSettled();
+    const sent = recorder.all().filter(({ category }) => category !== 'module' && category !== 'asset');
+    expect(sent.map(({ method, path, status }) => `${method} ${path} ${status}`), step).toEqual(expected);
+    expect(computeWaves(sent).length, `${step}: waves`).toBe(waves);
+    const { firstUsefulRenderMs, settledMs } = recorder.summary();
+    console.info(`resources ${step}: ${sent.length} requests, first render ${firstUsefulRenderMs ?? '-'} ms, settled ${settledMs} ms`);
+    recorder.reset();
+  };
+  const read = `GET ${policy} 200`;
   /** The view fits every width in both themes with its editor reachable. */
   const capture = async (study: string) => {
     for (const theme of ['dark', 'light'] as const) {
@@ -778,19 +795,26 @@ test("a platform operator raises a workspace's limit without resetting its use",
     await signIn(page);
     await workspacesPage(page);
     await page.getByLabel('Search workspaces').fill(slug);
+    // The narrowed directory replaces the rows, and with them an open inspector.
+    await page.getByText('1 shown').waitFor();
     await openRow(page, name);
-    requests.length = 0;
+    await recorder.waitForSettled();
+    recorder.reset();
     await page.getByRole('link', { name: 'Resource limits' }).click();
     await heading(page, name);
     await ingress.getByText('5 GiB of 5 GiB').waitFor();
+    recorder.markFirstUsefulRender();
     await ingress.getByText('At limit').waitFor();
     await ingress.getByText('Plan allowance').waitFor();
     await ingress.getByText(/^Measured .* UTC$/).waitFor();
     // Storage nobody measured is unknown, never an unused allowance.
     const storage = page.getByRole('button', { name: 'Edit standalone storage limit' });
     await storage.getByText('Unknown').waitFor();
-    await page.waitForLoadState('networkidle');
-    expect(platformCalls(requests), 'the page is one read').toEqual([`GET ${policy}`]);
+    await sentOnly('warm entry', [read]);
+    await page.reload();
+    await ingress.getByText('5 GiB of 5 GiB').waitFor();
+    recorder.markFirstUsefulRender();
+    await sentOnly('cold entry', [`GET ${new URL(page.url()).pathname} 200`, 'GET /platform/browser/session 200', read]);
 
     // The preview is worked out without asking the server, and a limit under the plan cannot be sent.
     await ingress.click();
@@ -798,20 +822,20 @@ test("a platform operator raises a workspace's limit without resetting its use",
     expect(await applyButton.isDisabled()).toBe(true);
     await limit.fill('8');
     await editor.getByText('3 GiB available after refresh at current usage.').waitFor();
-    expect(platformCalls(requests)).toEqual([`GET ${policy}`]);
+    await sentOnly('editing', []);
     await capture('quota-edit');
 
     // Another operator saves first: nothing is saved here, and the entry needs a second look.
     await operatorPut({ bifrost_ingress: monthly(6) });
     await applyButton.click();
     await editor.getByText('Policy changed · Nothing saved').waitFor();
+    await sentOnly('conflict', [`PUT ${policy} 409`]);
     expect((await stored()).resources.bifrost_ingress).toEqual(monthly(6));
     await capture('quota-conflict');
-    requests.length = 0;
     await editor.getByRole('button', { name: 'Reload policy' }).click();
     await editor.getByText('Platform override').locator('..').getByText('6 GiB').waitFor();
     expect(await limit.inputValue(), 'the entry is kept').toBe('8');
-    expect(platformCalls(requests), 'reloading sends nothing').toEqual([`GET ${policy}`]);
+    await sentOnly('reload after conflict', [read]);
 
     // Applying again asks for fresh proof when the server wants it, then changes only this limit.
     const before = await stored();
@@ -825,6 +849,7 @@ test("a platform operator raises a workspace's limit without resetting its use",
     await ingress.getByText('5 GiB of 8 GiB').waitFor();
     await ingress.getByText('Within limit').waitFor();
     await ingress.getByText('Platform override').waitFor();
+    await sentOnly('confirmed change', [`PUT ${policy} 403`, 'POST /platform/browser/password/reauth 200', `PUT ${policy} 200`, read]);
     const after = await stored();
     expect(after.resources).toEqual({ ...before.resources, bifrost_ingress: monthly(8) });
     expect(await storedText(), 'an unrelated limit keeps every digit').toContain(`"bytes":${EXACT}`);

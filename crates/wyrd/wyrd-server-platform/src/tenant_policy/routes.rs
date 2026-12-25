@@ -33,11 +33,11 @@ use wyrd_spec::tenant_policy::{
     TenantResourcesRevision, UsagePricingDocument, UsagePricingRevision, UsagePricingSchedule,
 };
 use wyrd_spec::vala::expiration::ExpirationHorizon;
-use wyrd_sql::TenantConn;
 use wyrd_sql::queries::tenant_policies::{
     OperatorPolicyRow, ResourceWrite, TenantPolicyRow, operator_policy, put_usage_pricing,
     tenant_policy, usage_pricing_schedule, write_resources,
 };
+use wyrd_sql::{OperatorPool, TenantConn};
 
 use crate::state::PlatformState;
 use wyrd_server_auth::PlatformCaller;
@@ -216,9 +216,14 @@ async fn read_operator_resources(
 ) -> Result<Json<OperatorResourcesView>, WyrdErrorResponse> {
     let Path(tenant) = tenant_id.map_err(|rejection| path_rejection(&rejection))?;
     let authz = platform(&state)?;
-    let mut decision = decide(&authz, &caller, &Permission::tenant_read(), tenant).await?;
-    let (row, (default_retention, rules)) = operator_sections(&mut decision, tenant).await?;
-    decision.commit().await.map_err(unavailable)?;
+    // The decision ends before the reads begin, so no request holds one
+    // connection while it waits for another.
+    decide(&authz, &caller, &Permission::tenant_read(), tenant)
+        .await?
+        .commit()
+        .await
+        .map_err(unavailable)?;
+    let (row, (default_retention, rules)) = operator_sections(&state, tenant).await?;
     let OperatorPolicyRow {
         entry,
         effective_from,
@@ -445,14 +450,21 @@ async fn put_pricing(
 /// # Errors
 /// Returns `ServiceUnavailable` when the deployment has no operator pool.
 fn platform(state: &PlatformState) -> Result<PlatformAuthorization, WyrdError> {
-    let operator = state
-        .postgres
-        .operator_pool()
-        .ok_or_else(|| unavailable("platform control plane is not configured"))?;
     Ok(PlatformAuthorization::new(
-        operator,
+        operator_pool(state)?,
         Arc::clone(state.bifrost.scribe_outbox()) as _,
     ))
+}
+
+/// The deployment's operator pool.
+///
+/// # Errors
+/// Returns `ServiceUnavailable` when no platform control plane is configured.
+fn operator_pool(state: &PlatformState) -> Result<OperatorPool, WyrdError> {
+    state
+        .postgres
+        .operator_pool()
+        .ok_or_else(|| unavailable("platform control plane is not configured"))
 }
 
 /// Authorizes `required` on `tenant` and returns the operator transaction
@@ -568,24 +580,45 @@ async fn tenant_sections(
 }
 
 /// The tenant's rules and measurements and the operator's retention
-/// ceilings, as of one committed revision, as [`tenant_sections`] proves it.
+/// ceilings, as of one committed revision.
+///
+/// The two statements run together, each on its own operator transaction,
+/// and each names the revision its snapshot saw. Every section writer
+/// advances the revision in the transaction that changes its section, so
+/// equal revisions prove one policy; unequal ones mean a write landed
+/// between them, and both are read again.
 ///
 /// # Errors
 /// Returns `NotFound` for no such tenant and `ServiceUnavailable` when the
 /// store fails or writes keep landing for [`SECTION_READ_ATTEMPTS`] reads.
 async fn operator_sections(
-    conn: &mut TenantConn<'_>,
+    state: &PlatformState,
     tenant: DataTenantId,
 ) -> Result<(OperatorPolicyRow, table_expiration::OperatorRetention), WyrdError> {
+    let operator = operator_pool(state)?;
     for _ in 0..SECTION_READ_ATTEMPTS {
-        let row = operator_policy(conn, tenant)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(no_tenant)?;
-        let retention = table_expiration::operator_retention(conn, tenant)
-            .await
-            .map_err(unavailable)?;
-        if still_effective(conn, tenant, row.entry.revision).await? {
+        let (row, (revision, retention)) = tokio::try_join!(
+            async {
+                let mut conn = operator
+                    .begin_platform_audited()
+                    .await
+                    .map_err(unavailable)?;
+                operator_policy(&mut conn, tenant)
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(no_tenant)
+            },
+            async {
+                let mut conn = operator
+                    .begin_platform_audited()
+                    .await
+                    .map_err(unavailable)?;
+                table_expiration::operator_retention(&mut conn, tenant)
+                    .await
+                    .map_err(unavailable)
+            },
+        )?;
+        if revision == Some(row.entry.revision) {
             return Ok((row, retention));
         }
     }

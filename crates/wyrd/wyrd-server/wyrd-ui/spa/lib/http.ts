@@ -1877,7 +1877,7 @@ export async function getTenantResources(tenantId: string, signal?: AbortSignal)
 
 /** `PUT /platform/tenants/{id}/policy` (200): refused when the policy moved past `expected_revision`. */
 export async function putTenantResources(tenantId: string, body: PutTenantResourcesRequest): Promise<void> {
-  await sendSameOrigin('PUT', tenantPolicyPath(tenantId), 200, { body, expectEmpty: true });
+  await sendSameOrigin('PUT', tenantPolicyPath(tenantId), 200, { body });
 }
 
 /** `POST /platform/tenants/reservations` (201). */

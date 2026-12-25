@@ -13,6 +13,7 @@
 // raw-query grep allowlist: the expiration policy tables post-date the sqlx offline cache.
 
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::expiration::{
     ExpirationBounds, ExpirationHorizon, ExpirationUnit, TableExpirationPolicy, TenantRetention,
@@ -268,11 +269,15 @@ const TENANT_RULES_SQL: &str = r"
          ORDER BY p.fqn
         ";
 
-/// The operator default beside each operator rule, unordered; one row with
-/// no rule when there are none.
+/// The operator default beside each operator rule, unordered, with the
+/// tenant's policy revision in the same snapshot; one row with no rule when
+/// there are none.
 const OPERATOR_RETENTION_SQL: &str = r"
-        SELECT o.fqn, o.horizon_amount, o.horizon_unit, d.horizon_amount, d.horizon_unit
+        SELECT o.fqn, o.horizon_amount, o.horizon_unit, d.horizon_amount, d.horizon_unit,
+               p.revision
           FROM (VALUES ($1::uuid)) AS one (data_tenant_id)
+          LEFT JOIN wyrd.tenant_policies p
+            ON p.data_tenant_id = one.data_tenant_id
           LEFT JOIN vala.operator_expiration_defaults d
             ON d.data_tenant_id = one.data_tenant_id
           LEFT JOIN vala.operator_expiration_rules o
@@ -461,7 +466,12 @@ pub type OperatorRetention = (
     Vec<(String, Option<ExpirationHorizon>)>,
 );
 
-/// Reads the operator's retention ceilings for `tenant` in one statement.
+/// Reads the operator's retention ceilings for `tenant` in one statement,
+/// with the policy revision they belong to.
+///
+/// Every ceiling write advances that revision in its own transaction, so a
+/// concurrent read that saw the same revision saw the same policy. `None`
+/// means the session sees no policy for `tenant`.
 ///
 /// Runs on a tenant transaction of `tenant` or on an operator transaction.
 ///
@@ -473,29 +483,32 @@ pub type OperatorRetention = (
 pub async fn operator_retention(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
-) -> Result<OperatorRetention, SqlError> {
+) -> Result<(Option<Uuid>, OperatorRetention), SqlError> {
     type Row = (
         Option<String>,
         Option<i32>,
         Option<String>,
         Option<i32>,
         Option<String>,
+        Option<Uuid>,
     );
     let rows: Vec<Row> = sqlx::query_as(OPERATOR_RETENTION_SQL)
         .bind(tenant.as_uuid())
         .fetch_all(&mut **conn.transaction())
         .await
         .map_err(SqlError::from)?;
+    let mut revision = None;
     let mut default = None;
     let mut rules = Vec::with_capacity(rows.len());
-    for (fqn, amount, unit, default_amount, default_unit) in rows {
+    for (fqn, amount, unit, default_amount, default_unit, policy) in rows {
+        revision = policy;
         default = decode_optional(default_amount, default_unit.as_deref())?;
         if let Some(fqn) = fqn {
             rules.push((fqn, decode_optional(amount, unit.as_deref())?));
         }
     }
     rules.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    Ok((default, rules))
+    Ok((revision, (default, rules)))
 }
 
 /// Replaces the operator's retention ceilings for `tenant` with `default`

@@ -311,20 +311,25 @@ test('pending provider login marker requires fixed return, clears on abandonment
   });
 
   // Non-fixed return (e.g. Account deep link) does not consume or broadcast.
-  markPendingProviderLogin('board-a', 1_000);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: false, now: 2_000 })).toBe(false);
-  expect(consumePendingProviderLogin('board-b', { isFixedReturn: true, now: 2_000 })).toBe(false);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(true);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(false);
+  markPendingProviderLogin('board-a', null, 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: false, now: 2_000 })).toBeNull();
+  expect(consumePendingProviderLogin('board-b', { isFixedReturn: true, now: 2_000 })).toBeNull();
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toEqual({ next: null });
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
 
   // Abandoned attempt cleared on login/invitation mount.
-  markPendingProviderLogin('board-a', 1_000);
+  markPendingProviderLogin('board-a', null, 1_000);
   clearPendingProviderLogin('board-a');
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBe(false);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
 
   // Stale marker (>10 min) never emits a false login notification.
-  markPendingProviderLogin('board-a', 1_000);
-  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 1_000 + 11 * 60 * 1000 })).toBe(false);
+  markPendingProviderLogin('board-a', null, 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 1_000 + 11 * 60 * 1000 })).toBeNull();
+
+  // The login continues once to the page that asked for it.
+  markPendingProviderLogin('board-a', '/t/board-a/settings/sign-in', 1_000);
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toEqual({ next: '/t/board-a/settings/sign-in' });
+  expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 2_000 })).toBeNull();
 });
 
 test('Browser RUM keeps the last answer up within one application, never across tenant, viewer or application', async () => {

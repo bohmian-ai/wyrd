@@ -9,7 +9,7 @@
  */
 import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal, flushSync } from 'react-dom';
-import { Outlet, useLocation, useParams } from '@tanstack/react-router';
+import { Outlet, useLocation, useParams, useRouter } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronRight } from 'lucide-react';
 import { Entry } from '@spa/components/onboarding';
@@ -20,6 +20,7 @@ import { SpaHttpError, shownProblem, type ShownProblem } from '@spa/lib/problems
 import { profileQueryOptions, queryKeys, selectedSessionQueryOptions } from '@spa/lib/queries';
 import { consumePendingProviderLogin, type RecentEntry, type SessionController } from '@spa/lib/session';
 import { isValidTenantKey } from '@spa/lib/tenant';
+import { safeNextPath } from '@spa/lib/tenant-navigation';
 
 type LogoutHandler = () => Promise<{ ok: true } | { ok: false; problem: ShownProblem }>;
 type RecordRecentHandler = (entry: RecentEntry) => void;
@@ -112,6 +113,7 @@ export function useForgetRecent(): ForgetRecentHandler {
 export default function TenantLayout({ controller }: { controller: SessionController }) {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
   const { pathname, searchStr } = useLocation();
+  const { history } = useRouter();
   const validTenant = isValidTenantKey(tenantKey);
   const version = useSyncExternalStore(
     (listener) => controller.subscribe(listener),
@@ -221,17 +223,20 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   );
 
   // Bind active identity once session resolves; consume any pending provider-login
-  // marker ONLY on the confirmed fixed-return tenant Home route (`/t/{tenant}`).
+  // marker ONLY on the confirmed fixed-return tenant Home route (`/t/{tenant}`),
+  // then continue to the page that asked for the sign-in.
   useEffect(() => {
     if (!session) return;
     hadActiveSessionRef.current = true;
     controller.bindIdentity(session.tenant, session.principal_id);
     const tenantRoot = `/t/${encodeURIComponent(session.tenant)}`;
     const isFixedReturn = pathname === tenantRoot || pathname === `${tenantRoot}/`;
-    if (consumePendingProviderLogin(session.tenant, { isFixedReturn })) {
-      controller.broadcast(session.tenant, 'login');
-    }
-  }, [controller, pathname, session?.tenant, session?.principal_id]);
+    const completed = consumePendingProviderLogin(session.tenant, { isFixedReturn });
+    if (!completed) return;
+    controller.broadcast(session.tenant, 'login');
+    const next = safeNextPath(completed.next, session.tenant, window.location.origin);
+    if (next) history.replace(next);
+  }, [controller, history, pathname, session?.tenant, session?.principal_id]);
 
   // Confirmed 401 expiry: hide, cancel, clear/discard QueryClient + Recent, redirect to login.
   // Broadcasts only when a previously active session is lost (never on anonymous entry).

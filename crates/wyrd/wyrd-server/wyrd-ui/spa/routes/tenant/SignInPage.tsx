@@ -2,15 +2,16 @@
  * Settings › Sign-in (`/t/$tenantKey/settings/sign-in`), matching
  * `design/new_style/sign-in`: the methods people use, the workspace policy, and
  * the guided company SSO setup over the server's candidate lifecycle. Three
- * reads start in one wave: the redacted connections, the login policy with its
- * lockout count, and the methods the login page offers. Every change is
+ * reads start in one wave and fail on their own: the redacted connections, the
+ * login policy with its lockout count, and the methods the login page offers.
+ * Only an action that needs a missing answer is held back. Every change is
  * confirmed against the revisions on screen; a refused one rereads them.
  */
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck } from 'lucide-react';
-import { HINT, Mark, PasswordInput, ROWS, Refused, type Method } from '@spa/components/settings/controls';
+import { HINT, Mark, PasswordInput, ROWS, ReadFailed, Refused, type Method } from '@spa/components/settings/controls';
 import {
   Button,
   CONTROL,
@@ -22,7 +23,6 @@ import {
   LINK,
   Modal,
   Notice,
-  ProblemNotice,
   Section,
   SelectMenu,
   StatusBadge,
@@ -49,10 +49,9 @@ import {
 } from '@spa/lib/http';
 import { SpaHttpError, shownProblem } from '@spa/lib/problems';
 import { humanConnectionsQueryOptions, invalidateSignIn, loginPolicyQueryOptions, methodsQueryOptions, queryKeys } from '@spa/lib/queries';
+import { changeStep, type Setup } from '@spa/lib/sign-in';
 import { useTenantSession } from './TenantLayout';
 
-/** The open setup step. `candidate` shows the staged connection's test or activation, whichever it needs next. */
-type Setup = 'register' | 'connection' | 'candidate';
 type Ending = 'deactivate' | 'remove';
 
 const STEPS = ['Register', 'Connection', 'Test sign-in', 'Activate'];
@@ -61,6 +60,7 @@ const CLIENT_AUTH: readonly { value: HumanClientAuth; label: string }[] = [
   { value: 'SecretPost', label: 'Secret in request body' },
   { value: 'Public', label: 'Public client, no secret' },
 ];
+const POLICY_UNKNOWN = 'Needs the workspace policy, which has not been read.';
 const HEADED = '[&>header]:bg-[var(--surface-2)]';
 
 const people = (count: number) => `${count} ${count === 1 ? 'person' : 'people'}`;
@@ -104,14 +104,15 @@ function ChangeRefused({ error }: { error: unknown }) {
   const { tenant } = useTenantSession();
   if (error == null) return null;
   const problem = shownProblem(error);
+  const base = `/t/${encodeURIComponent(tenant)}`;
   return (
     <Refused problem={problem}>
       {problem.code === 'WYRD_AUTH_403_RECENT_LOGIN_REQUIRED' ? (
         <>
-          <a className={LINK} href={`/t/${encodeURIComponent(tenant)}/login`}>
+          <a className={LINK} href={`${base}/login?next=${encodeURIComponent(`${base}/settings/sign-in`)}`}>
             Sign in through company SSO
           </a>
-          , then return here and confirm again. Nothing was changed.
+          , then confirm again. Nothing was changed.
         </>
       ) : problem.code === 'WYRD_AUTH_409_CONNECTION_CONFLICT' ? (
         `${problem.detail || problem.title}. The page now shows the current settings; review them and try again. Nothing was changed.`
@@ -130,6 +131,22 @@ function SettingRow({ mark, title, detail, children }: { mark: ReactNode; title:
       </div>
       {children && <div className="flex flex-wrap items-center gap-3.5 text-[13px]">{children}</div>}
     </div>
+  );
+}
+
+/** What stands in for one read's answer: its failure with its own Retry, or that it is still being read. */
+function ReadState({ read, title, className }: { read: { data?: unknown; error: unknown; refetch: () => unknown }; title: string; className?: string }) {
+  if (read.error) {
+    return (
+      <div className={className}>
+        <ReadFailed read={read} title={title} />
+      </div>
+    );
+  }
+  return read.data ? null : (
+    <p role="status" aria-busy="true" className={cn(HINT, className)}>
+      Reading…
+    </p>
   );
 }
 
@@ -531,7 +548,7 @@ function EndingDialog({ ending, active, required, onClose }: { ending: Ending; a
   );
 }
 
-function DetailsDialog({ active, onReplace, onClose }: { active: HumanConnectionView; onReplace?: () => void; onClose: () => void }) {
+function DetailsDialog({ active, onReplace, onClose }: { active: HumanConnectionView; onReplace: (() => void) | null; onClose: () => void }) {
   const roles = formatRoles(active.group_role_map);
   return (
     <Modal
@@ -581,9 +598,10 @@ export default function SignInPage() {
   const policy = policyRead.data;
   const active = connections.data?.active ?? null;
   const candidate = connections.data?.candidate ?? null;
+  const replace = active && connections.data ? changeStep(connections.data, active) : null;
   const required = policy?.require_company_sso ?? false;
   const locked = policy?.users_without_company_identity ?? 0;
-  const error = connections.error ?? policyRead.error;
+  const [tone, status] = policy ? (policy.ready ? (['ok', 'Active'] as const) : (['warn', 'Unavailable'] as const)) : (['neutral', policyRead.error ? 'Unknown' : 'Reading…'] as const);
 
   return (
     <div className="mx-auto grid max-w-[1008px] gap-4 px-6 pt-7 pb-10">
@@ -591,51 +609,38 @@ export default function SignInPage() {
         <h1 className="m-0 text-[21px] font-semibold tracking-[-0.03em] text-[var(--text)]">Sign-in</h1>
         <p className="m-0 mt-1.5 text-[13px] text-[var(--muted)]">{required ? `${name} requires company SSO.` : `Manage how people sign in to ${name}.`}</p>
       </header>
-      {error ? (
-        <div className="grid justify-items-start gap-3">
-          <ProblemNotice problem={shownProblem(error)} />
-          {shownProblem(error).status !== 403 && (
-            <Button
-              type="button"
-              onClick={() => {
-                void connections.refetch();
-                void policyRead.refetch();
-              }}
-            >
-              Retry
-            </Button>
-          )}
-        </div>
-      ) : !connections.data || !policy ? (
-        <p role="status" aria-busy="true" className={HINT}>
-          Reading sign-in settings…
-        </p>
-      ) : setup ? (
-        <SetupWizard connections={connections.data} setup={setup} go={go} />
+      {setup ? (
+        <>
+          <ReadState read={connections} title="The company connection could not be read" />
+          {connections.data && <SetupWizard connections={connections.data} setup={setup} go={go} />}
+        </>
       ) : (
         <>
           <Section title="Sign-in methods" padded={false} aria-label="Sign-in methods" className={HEADED} actions={<span className={HINT}>{name}</span>}>
             <div className={ROWS}>
-              <SettingRow
-                mark={<Mark method="sso" />}
-                title="Company SSO"
-                detail={active ? `${issuerHost(active.issuer)} · OpenID Connect` : candidate ? 'Setup in progress' : 'Connect your identity provider'}
-              >
-                {active ? (
-                  <>
-                    <StatusBadge tone={policy.ready ? 'ok' : 'warn'}>{policy.ready ? 'Active' : 'Unavailable'}</StatusBadge>
-                    <Button type="button" onClick={() => setDialog('details')}>
-                      Details
-                    </Button>
-                  </>
-                ) : (
-                  !candidate && (
-                    <Button type="button" variant="primary" onClick={() => go('register')}>
-                      Set up
-                    </Button>
-                  )
-                )}
-              </SettingRow>
+              <ReadState read={connections} title="The company connection could not be read" className="px-[17px] py-3" />
+              {connections.data && (
+                <SettingRow
+                  mark={<Mark method="sso" />}
+                  title="Company SSO"
+                  detail={active ? `${issuerHost(active.issuer)} · OpenID Connect` : candidate ? 'Setup in progress' : 'Connect your identity provider'}
+                >
+                  {active ? (
+                    <>
+                      <StatusBadge tone={tone}>{status}</StatusBadge>
+                      <Button type="button" onClick={() => setDialog('details')}>
+                        Details
+                      </Button>
+                    </>
+                  ) : (
+                    !candidate && (
+                      <Button type="button" variant="primary" onClick={() => go('register')}>
+                        Set up
+                      </Button>
+                    )
+                  )}
+                </SettingRow>
+              )}
               {candidate && (
                 <SettingRow mark={null} title={active ? 'Replacement connection' : 'Staged connection'} detail={`${issuerHost(candidate.issuer)} · Client ID ${candidate.client_id}`}>
                   <StatusBadge tone={isTested(candidate) ? 'ok' : 'warn'}>{isTested(candidate) ? 'Test passed' : 'Not tested'}</StatusBadge>
@@ -644,27 +649,39 @@ export default function SignInPage() {
                   </Button>
                 </SettingRow>
               )}
+              {methods.error && (
+                <div className="px-[17px] py-3">
+                  <ReadFailed read={methods} title="The other sign-in methods could not be read" />
+                </div>
+              )}
               <MethodRows methods={methods.data} required={required} failed={methods.isError} />
             </div>
           </Section>
 
           <Section title="Workspace policy" padded={false} aria-label="Workspace policy" className={HEADED}>
-            <SettingRow
-              mark={<ShieldCheck size={16} aria-hidden="true" />}
-              title="Require company SSO"
-              detail={
-                required ? 'Members must sign in through your company.' : active ? 'Optional · Members can use any available method.' : 'Set up and test a company connection first.'
-              }
-            >
-              {policy.connection && (required || policy.ready) ? (
-                <Button type="button" onClick={() => setDialog('policy')}>
-                  {required ? 'Allow other methods' : 'Require SSO'}
-                </Button>
-              ) : (
-                <span className="text-[var(--muted)]">Requires active SSO</span>
-              )}
-            </SettingRow>
-            {active && !required && locked > 0 && (
+            <ReadState read={policyRead} title="The workspace policy could not be read" className="px-[17px] py-3" />
+            {policy && (
+              <SettingRow
+                mark={<ShieldCheck size={16} aria-hidden="true" />}
+                title="Require company SSO"
+                detail={
+                  required
+                    ? 'Members must sign in through your company.'
+                    : policy.connection
+                      ? 'Optional · Members can use any available method.'
+                      : 'Set up and test a company connection first.'
+                }
+              >
+                {policy.connection && (required || policy.ready) ? (
+                  <Button type="button" onClick={() => setDialog('policy')}>
+                    {required ? 'Allow other methods' : 'Require SSO'}
+                  </Button>
+                ) : (
+                  <span className="text-[var(--muted)]">Requires active SSO</span>
+                )}
+              </SettingRow>
+            )}
+            {policy?.connection && !required && locked > 0 && (
               <Notice
                 tone="warn"
                 title={`${people(locked)} could lose access`}
@@ -678,13 +695,14 @@ export default function SignInPage() {
             <details>
               <summary className={cn(LINK, 'w-fit text-[var(--muted)]')}>Connection management</summary>
               <div className={cn(ROWS, 'mt-3 rounded-md border border-[var(--border)]')}>
-                <SettingRow mark={null} title="Deactivate company SSO" detail={required ? 'Turn off the requirement first.' : 'Ends existing company sessions.'}>
-                  <Button type="button" variant="danger" disabled={required} onClick={() => setDialog('deactivate')}>
+                {/* Both consequences depend on whether company SSO is required, so neither is offered until that is known. */}
+                <SettingRow mark={null} title="Deactivate company SSO" detail={!policy ? POLICY_UNKNOWN : required ? 'Turn off the requirement first.' : 'Ends existing company sessions.'}>
+                  <Button type="button" variant="danger" disabled={!policy || required} onClick={() => setDialog('deactivate')}>
                     Deactivate
                   </Button>
                 </SettingRow>
-                <SettingRow mark={null} title="Remove connection" detail="Deletes the connection and its client secret.">
-                  <Button type="button" variant="danger" onClick={() => setDialog('remove')}>
+                <SettingRow mark={null} title="Remove connection" detail={policy ? 'Deletes the connection and its client secret.' : POLICY_UNKNOWN}>
+                  <Button type="button" variant="danger" disabled={!policy} onClick={() => setDialog('remove')}>
                     Remove
                   </Button>
                 </SettingRow>
@@ -694,8 +712,8 @@ export default function SignInPage() {
         </>
       )}
       {policy && dialog === 'policy' && <PolicyDialog policy={policy} onClose={close} />}
-      {active && dialog === 'details' && <DetailsDialog active={active} onReplace={candidate ? undefined : () => go('connection')} onClose={close} />}
-      {active && (dialog === 'deactivate' || dialog === 'remove') && <EndingDialog ending={dialog} active={active} required={required} onClose={close} />}
+      {active && dialog === 'details' && <DetailsDialog active={active} onReplace={replace && (() => go(replace))} onClose={close} />}
+      {active && policy && (dialog === 'deactivate' || dialog === 'remove') && <EndingDialog ending={dialog} active={active} required={required} onClose={close} />}
     </div>
   );
 }

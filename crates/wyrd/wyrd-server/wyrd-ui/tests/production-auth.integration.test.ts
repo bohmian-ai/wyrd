@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { chromium, type Browser as Chromium, type Page } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import type { HumanConnectionView, HumanConnectionsResponse, LoginPolicyChange, LoginPolicyView } from '../spa/generated/contracts';
 import { createHumanUser } from './support/browser';
 
 type Journey = {
@@ -365,11 +366,12 @@ async function exchangeKey(apiKey: string): Promise<{ access_token: string; tena
   return (await token.json()) as { access_token: string; tenant: string };
 }
 
-async function asKey(apiKey: string, method: string, path: string): Promise<Response> {
+async function asKey(apiKey: string, method: string, path: string, json?: unknown): Promise<Response> {
   const { access_token, tenant } = await exchangeKey(apiKey);
   return fetch(`${journey!.servers[1]}/v1/tenants/${encodeURIComponent(tenant)}${path}`, {
     method,
-    headers: { 'x-wyrd-access-token': `Bearer ${access_token}` },
+    headers: { 'x-wyrd-access-token': `Bearer ${access_token}`, ...(json === undefined ? {} : { 'content-type': 'application/json' }) },
+    body: json === undefined ? undefined : JSON.stringify(json),
   });
 }
 
@@ -412,10 +414,6 @@ async function expectNoSecrets(browser: DirectBrowser, tenant: string, session: 
 const signInSettings = (tenant: string) => `/t/${tenant}/settings/sign-in`;
 const identity = (tenant: string, path: string) => `/v1/tenants/${encodeURIComponent(tenant)}/identity${path}`;
 const oidc = (tenant: string, path: string) => identity(tenant, `/oidc${path}`);
-
-type Connection = { id: string; issuer: string; revision: string };
-type Connections = { active?: Connection | null; candidate?: Connection | null };
-type Policy = { require_company_sso: boolean; revision: number; connection?: { id: string; revision: string } | null; users_without_company_identity: number };
 
 async function readJson<T>(browser: DirectBrowser, replica: 0 | 1, path: string): Promise<T> {
   const response = await browser.go(replica, path);
@@ -646,7 +644,7 @@ test('production SSO crosses replicas', async () => {
       await expect.poll(() => settings.getByRole('dialog').count()).toBe(0);
     }
     expect(writes).toEqual([]);
-    expect((await readJson<Connections>(alice, 0, oidc(sso, '/connections'))).active).toBeTruthy();
+    expect((await readJson<HumanConnectionsResponse>(alice, 0, oidc(sso, '/connections'))).active).toBeTruthy();
     expect((await bob.go(0, `/auth/browser/session?tenant=${sso}`)).status).toBe(200);
 
     const dialog = await askToEnd(settings, 'Deactivate');
@@ -661,7 +659,7 @@ test('production SSO crosses replicas', async () => {
   // The headless key still works and sees no active connection.
   const after = await asKey(journey.ssoAdminKey, 'GET', '/identity/oidc/connections');
   expect(after.status).toBe(200);
-  expect(((await after.json()) as Connections).active ?? null).toBeNull();
+  expect(((await after.json()) as HumanConnectionsResponse).active ?? null).toBeNull();
 }, journeyTimeout + 60_000);
 
 test('OIDC-off credential UI', async () => {
@@ -739,7 +737,7 @@ test('OIDC-off credential UI', async () => {
   } finally {
     await closeSettings();
   }
-  const staged = (await readJson<Connections>(admin.browser, 1, oidc(tenant, '/connections'))).candidate;
+  const staged = (await readJson<HumanConnectionsResponse>(admin.browser, 1, oidc(tenant, '/connections'))).candidate;
   expect(staged?.issuer.replace(/\/$/, '')).toBe(keycloakIssuer.replace(/\/$/, ''));
 
   // Another tenant's administrator cannot sign in here, and the staged connection is untouched.
@@ -751,7 +749,7 @@ test('OIDC-off credential UI', async () => {
   crossed.cookies.set(sessionCookie(tenant), foreign.session);
   // The server hides a workspace from another workspace's session rather than confirming it exists.
   expect((await crossed.go(0, oidc(tenant, '/connections'))).status).toBe(404);
-  expect((await readJson<Connections>(admin.browser, 0, oidc(tenant, '/connections'))).candidate).toEqual(staged);
+  expect((await readJson<HumanConnectionsResponse>(admin.browser, 0, oidc(tenant, '/connections'))).candidate).toEqual(staged);
 }, journeyTimeout);
 
 test('production multi-provider tenant switch', async () => {
@@ -922,12 +920,13 @@ test('production provider replacement settings', async () => {
   const tenant = journey.replacementTenant;
   const alice = new DirectBrowser();
   const oldSession = await ssoLogin(alice, journey.users.admin, 0, 1, tenant);
-  const connections = (replica: 0 | 1) => readJson<Connections>(alice, replica, oidc(tenant, '/connections'));
+  const connections = (replica: 0 | 1) => readJson<HumanConnectionsResponse>(alice, replica, oidc(tenant, '/connections'));
   const old = (await connections(1)).active!;
 
   // The provider's return to the public origin reaches the other replica through the forwarder.
   activeReplica = 1;
   const { page, close } = await alice.render(0, signInSettings(tenant));
+  let tested: HumanConnectionView;
   try {
     // Stage a replacement from the active connection, then discard it: the active one never changes.
     await page.getByRole('button', { name: 'Details', exact: true }).click();
@@ -957,6 +956,9 @@ test('production provider replacement settings', async () => {
     expect(await cookies()).toEqual(held);
     await page.getByRole('button', { name: 'Check result' }).click();
     await page.getByText(/^Test passed/).waitFor();
+    tested = (await connections(1)).candidate!;
+    expect(tested.tested_revision).toBe(tested.revision);
+    expect(tested.id).not.toBe(old.id);
 
     // Activation needs a live recovery key of this workspace; any other changes nothing.
     const recovery = page.getByLabel('Recovery API key');
@@ -987,8 +989,10 @@ test('production provider replacement settings', async () => {
   expect((await replaced.go(0, oidc(tenant, `/connections/${old.id}`), { method: 'DELETE' })).status).toBe(403);
 
   // The headless key is unaffected; it removes the retired connection exactly once.
-  const listed = (await (await asKey(journey.replacementOwnerKey, 'GET', '/identity/oidc/connections')).json()) as Connections;
-  expect(listed.active?.issuer.replace(/\/$/, '')).toBe(secondIssuer);
+  const listed = (await (await asKey(journey.replacementOwnerKey, 'GET', '/identity/oidc/connections')).json()) as HumanConnectionsResponse;
+  expect(listed.candidate ?? null).toBeNull();
+  expect(listed.active).toMatchObject({ id: tested.id, revision: tested.revision, issuer: tested.issuer, client_id: tested.client_id, state: 'Active' });
+  expect(tested.issuer.replace(/\/$/, '')).toBe(secondIssuer);
   expect((await asKey(journey.replacementOwnerKey, 'DELETE', `/identity/oidc/connections/${old.id}`)).status).toBe(204);
   expect((await asKey(journey.replacementOwnerKey, 'DELETE', `/identity/oidc/connections/${old.id}`)).status).toBe(404);
   expect((await replaced.go(0, `/auth/browser/session?tenant=${tenant}`)).status).toBe(200);
@@ -1009,7 +1013,7 @@ test('production provider replacement settings', async () => {
   } finally {
     await removal.close();
   }
-  const gone = await readJson<Connections>(owner.browser, 0, oidc(tenant, '/connections'));
+  const gone = await readJson<HumanConnectionsResponse>(owner.browser, 0, oidc(tenant, '/connections'));
   expect([gone.active ?? null, gone.candidate ?? null]).toEqual([null, null]);
   await expectSessionDead(tenant, replacedSession);
   expect((await owner.browser.go(1, `/auth/browser/session?tenant=${tenant}`)).status).toBe(200);
@@ -1022,28 +1026,60 @@ test('production required company SSO settings', async () => {
   const bob = new DirectBrowser();
   await ssoLogin(bob, journey.users.reader, 1, 0, tenant);
   const local = await localLogin(tenant, journey.peerOwnerKey, 'admin', 'admin', 0);
-  const policy = (replica: 0 | 1) => readJson<Policy>(alice, replica, identity(tenant, '/login-policy'));
+  const policy = (replica: 0 | 1) => readJson<LoginPolicyView>(alice, replica, identity(tenant, '/login-policy'));
   const before = await policy(1);
   expect(before.require_company_sso).toBe(false);
   expect(before.users_without_company_identity).toBeGreaterThan(0);
   const people = `${before.users_without_company_identity} ${before.users_without_company_identity === 1 ? 'person' : 'people'}`;
-  const stale = { require_company_sso: false, expected_revision: before.revision, expected_connection: before.connection };
+  const stale: LoginPolicyChange = { require_company_sso: false, expected_revision: before.revision, expected_connection: before.connection };
+  const enable: LoginPolicyChange = { ...stale, require_company_sso: true };
 
-  // A reader and a key are refused, and a password session cannot prove a company sign-in.
-  expect((await bob.go(0, identity(tenant, '/login-policy'), { method: 'PUT', json: { ...stale, require_company_sso: true } })).status).toBe(403);
-  await expectBrowserKeyLoginRefused(tenant, journey.peerOwnerKey);
-  const unproven = await local.browser.render(1, signInSettings(tenant));
+  // A reader is refused, and neither an administrator's key nor a password session proves a company sign-in.
+  expect((await bob.go(0, identity(tenant, '/login-policy'), { method: 'PUT', json: enable })).status).toBe(403);
+  const byKey = await asKey(journey.peerOwnerKey, 'PUT', '/identity/login-policy', enable);
+  expect(byKey.status).toBe(403);
+  expect(((await byKey.json()) as { code: string }).code).toBe('WYRD_AUTH_403_RECENT_LOGIN_REQUIRED');
+  expect(await policy(1)).toEqual(before);
+  // This browser reaches the server through the public origin alone, as the provider's return needs.
+  activeReplica = 1;
+  const unproven = await chrome.newContext();
   try {
-    await unproven.page.getByRole('button', { name: 'Require SSO', exact: true }).click();
-    const dialog = unproven.page.getByRole('dialog');
-    await dialog.getByRole('checkbox').check();
-    await dialog.getByRole('button', { name: 'Require company SSO', exact: true }).click();
-    await expect.poll(() => dialog.textContent()).toContain('WYRD_AUTH_403_RECENT_LOGIN_REQUIRED');
-    expect(await dialog.getByRole('link', { name: 'Sign in through company SSO' }).getAttribute('href')).toBe(`/t/${tenant}/login`);
+    await unproven.addCookies([{ name: sessionCookie(tenant), value: local.session, url: journey.origin, httpOnly: true, sameSite: 'Lax' }]);
+    const page = await unproven.newPage();
+    page.setDefaultTimeout(15_000);
+    await page.goto(journey.origin + signInSettings(tenant));
+    const refused = page.getByRole('dialog');
+    const confirm = async (action: string, submit: string) => {
+      await page.getByRole('button', { name: action, exact: true }).click();
+      await refused.getByRole('checkbox').check();
+      await refused.getByRole('button', { name: submit, exact: true }).click();
+    };
+    await confirm('Require SSO', 'Require company SSO');
+    await expect.poll(() => refused.textContent()).toContain('WYRD_AUTH_403_RECENT_LOGIN_REQUIRED');
+    expect(await policy(0)).toEqual(before);
+
+    // The offered link signs in through the company although a session is live, returns here, and changes nothing by itself.
+    await refused.getByRole('link', { name: 'Sign in through company SSO' }).click();
+    await page.getByRole('button', { name: 'Sign in with SSO', exact: true }).click();
+    await submitProviderFormInBrowser(page, journey.users.admin);
+    await page.waitForURL(journey.origin + signInSettings(tenant));
+    await page.getByRole('button', { name: 'Require SSO', exact: true }).waitFor();
+    expect(await policy(0)).toEqual(before);
+
+    // Confirmed again with that proof, the change is made, and lifted the same way.
+    await confirm('Require SSO', 'Require company SSO');
+    await page.getByRole('button', { name: 'Allow other methods', exact: true }).waitFor();
+    expect(await policy(0)).toMatchObject({ require_company_sso: true, revision: before.revision + 1 });
+    await confirm('Allow other methods', 'Allow other methods');
+    await page.getByRole('button', { name: 'Require SSO', exact: true }).waitFor();
   } finally {
     await unproven.close();
   }
-  expect(await policy(0)).toEqual(before);
+  await expectSessionDead(tenant, local.session);
+  const ready = await policy(1);
+  expect(ready).toEqual({ ...before, revision: before.revision + 2 });
+  const again = new DirectBrowser();
+  expect((await again.go(0, '/auth/browser/password/login', { json: { tenant, username: local.username, password: LOCAL_PASSWORD } })).status).toBe(200);
 
   const { page, close } = await alice.render(0, signInSettings(tenant));
   try {
@@ -1066,8 +1102,8 @@ test('production required company SSO settings', async () => {
     // The other replica holds the change, and the password session ended on both.
     const required = await policy(1);
     expect(required.require_company_sso).toBe(true);
-    expect(required.revision).toBe(before.revision + 1);
-    await expectSessionDead(tenant, local.session);
+    expect(required.revision).toBe(ready.revision + 1);
+    await expectSessionDead(tenant, again.cookies.get(sessionCookie(tenant))!);
     for (const replica of [0, 1] as const) {
       const refused = await new DirectBrowser().go(replica, '/auth/browser/password/login', {
         json: { tenant, username: local.username, password: LOCAL_PASSWORD },
@@ -1087,7 +1123,7 @@ test('production required company SSO settings', async () => {
     }
 
     // A change read before this one is refused and changes nothing.
-    const conflict = await alice.go(1, identity(tenant, '/login-policy'), { method: 'PUT', json: stale });
+    const conflict = await alice.go(1, identity(tenant, '/login-policy'), { method: 'PUT', json: { ...stale, expected_revision: ready.revision } });
     expect(conflict.status).toBe(409);
     expect(await policy(0)).toEqual(required);
 

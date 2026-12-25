@@ -4,8 +4,8 @@
 import { useState, type ComponentProps, type ReactNode } from 'react';
 import { Building2, KeyRound } from 'lucide-react';
 import type { AccountAuthentication } from '@spa/generated/contracts';
-import { problemGuidance, type ShownProblem } from '@spa/lib/problems';
-import { Badge, Button, CONTROL, CopyButton, Input, Notice, cn } from '@spa/components/ui/core';
+import { problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
+import { Badge, Button, CONTROL, CopyButton, Input, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
 
 /** A link drawn as the primary `Button`. */
 export const PRIMARY = cn(
@@ -116,6 +116,21 @@ export function PasswordInput(props: Omit<ComponentProps<'input'>, 'type'>) {
         <span className="sr-only"> password</span>
       </Button>
     </span>
+  );
+}
+
+/** One failed read and a Retry of that read alone; a refusal has none, as asking again changes nothing. */
+export function ReadFailed({ read, title }: { read: { readonly error: unknown; readonly refetch: () => unknown }; title: string }) {
+  const problem = shownProblem(read.error);
+  return (
+    <div className="grid justify-items-start gap-2">
+      <ProblemNotice problem={problem} title={title} />
+      {problem.status !== 403 && (
+        <Button type="button" size="xs" aria-label={`Retry: ${title}`} onClick={() => void read.refetch()}>
+          Retry
+        </Button>
+      )}
+    </div>
   );
 }
 

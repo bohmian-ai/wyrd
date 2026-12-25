@@ -9,7 +9,7 @@ import { useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CircleAlert, Clock, Lock, Table2 } from 'lucide-react';
-import { Refused } from '@spa/components/settings/controls';
+import { ReadFailed, Refused } from '@spa/components/settings/controls';
 import { Facts, InspectorHeading, InspectorLayout, InspectorNote, InspectorSection, PageBand } from '@spa/components/settings/inspector';
 import {
   Button,
@@ -18,7 +18,6 @@ import {
   LINK,
   Modal,
   Notice,
-  ProblemNotice,
   SelectMenu,
   Table,
   TableCell,
@@ -290,17 +289,15 @@ export default function ExpirationPage() {
           </Button>
         )}
       </PageBand>
-      {fallback.error && page.data && (
-        <div className="p-4">
-          <ProblemNotice problem={shownProblem(fallback.error)} title="The workspace default could not be read" />
+      {(fallback.error || profile.error) && (
+        <div className="grid gap-3 p-4">
+          {fallback.error && <ReadFailed read={fallback} title="The workspace default could not be read" />}
+          {profile.error && <ReadFailed read={profile} title="Your permissions could not be read, so rules cannot be changed" />}
         </div>
       )}
       {page.error ? (
-        <div className="grid max-w-[640px] justify-items-start gap-3 p-6">
-          <ProblemNotice problem={shownProblem(page.error)} />
-          <Button type="button" onClick={() => void page.refetch()}>
-            Retry
-          </Button>
+        <div className="p-4">
+          <ReadFailed read={page} title="Table rules could not be read" />
         </div>
       ) : !tables ? (
         <EmptyState title="Reading tables…" />

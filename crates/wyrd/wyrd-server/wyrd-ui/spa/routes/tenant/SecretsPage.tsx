@@ -10,7 +10,7 @@ import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { KeyRound, Plus } from 'lucide-react';
-import { PasswordInput, Refused } from '@spa/components/settings/controls';
+import { PasswordInput, ReadFailed, Refused } from '@spa/components/settings/controls';
 import { Facts, InspectorHeading, InspectorLayout, InspectorSection, PageBand } from '@spa/components/settings/inspector';
 import {
   Button,
@@ -20,7 +20,6 @@ import {
   LINK,
   Modal,
   Notice,
-  ProblemNotice,
   SelectMenu,
   StatusBadge,
   Table,
@@ -32,6 +31,7 @@ import {
 } from '@spa/components/ui/core';
 import type {
   HumanConnectionView,
+  HumanConnectionsResponse,
   OperatorConnectionView,
   ProviderCredentialUse,
   TrustedIssuerView,
@@ -57,6 +57,7 @@ import {
   queryKeys,
   trustedIssuersQueryOptions,
 } from '@spa/lib/queries';
+import { changeStep, type Setup } from '@spa/lib/sign-in';
 import { useTenantSession } from './TenantLayout';
 
 type Owner = 'provider' | 'operator' | 'sso' | 'issuer';
@@ -85,6 +86,8 @@ type Secret = {
   readonly replace?: (tenant: string, value: string, username: string) => Promise<unknown>;
   /** Whether a replacement also needs a username. */
   readonly basic?: boolean;
+  /** Where Sign-in changes this connection; `null` while another one is staged. */
+  readonly setup?: Setup | null;
   readonly renew: (tenant: string) => Promise<unknown>;
 };
 
@@ -157,7 +160,7 @@ function operatorSecret(view: OperatorConnectionView): Secret {
   };
 }
 
-function ssoSecret(view: HumanConnectionView): Secret {
+function ssoSecret(connections: HumanConnectionsResponse, view: HumanConnectionView): Secret {
   return {
     owner: 'sso',
     key: view.id,
@@ -168,6 +171,7 @@ function ssoSecret(view: HumanConnectionView): Secret {
     clientId: view.client_id,
     field: 'Client secret',
     managed: true,
+    setup: changeStep(connections, view),
     renew: (tenant) => postRenewHumanConnection(tenant, view.id),
   };
 }
@@ -383,12 +387,17 @@ function SecretInspector({ secret, onChange, onClose }: { secret: Secret; onChan
                   </Button>
                 </Action>
               )}
-              {secret.owner === 'sso' && (
-                <Action hint="Stage and test the replacement before it takes over.">
-                  <Link to={`/t/${encodeURIComponent(tenant)}/settings/sign-in`} search={{ setup: 'connection' } as never} className={CONTROL}>
-                    Replace in Sign-in
+              {secret.setup && (
+                <Action
+                  hint={secret.setup === 'candidate' ? 'Edit, test or activate the staged connection.' : 'Stage and test the replacement before it takes over.'}
+                >
+                  <Link to={`/t/${encodeURIComponent(tenant)}/settings/sign-in`} search={{ setup: secret.setup } as never} className={CONTROL}>
+                    {secret.setup === 'candidate' ? 'Continue in Sign-in' : 'Replace in Sign-in'}
                   </Link>
                 </Action>
+              )}
+              {secret.setup === null && (
+                <p className="m-0 text-[13px] text-[var(--muted)]">A replacement is already staged. Activate or discard it before replacing this connection.</p>
               )}
               {secret.managed && (
                 <Action hint="Change the encryption key. Keep the same value.">
@@ -439,7 +448,7 @@ export default function SecretsPage() {
       owner: 'sso',
       read: connections,
       // A public client stores no secret.
-      rows: connections.data && [connections.data.active, connections.data.candidate].flatMap((view) => (view && view.client_auth !== 'Public' ? [ssoSecret(view)] : [])),
+      rows: connections.data && [connections.data.active, connections.data.candidate].flatMap((view) => (view && view.client_auth !== 'Public' ? [ssoSecret(connections.data, view)] : [])),
     },
     { owner: 'issuer', read: issuers, rows: issuers.data?.issuers.map(issuerSecret), page: 'issuers', next: issuers.data?.next },
   ] as const;
@@ -457,6 +466,21 @@ export default function SecretsPage() {
     close();
   };
 
+  const inspector = selected ? (
+    <SecretInspector secret={selected} onChange={setDialog} onClose={() => select()} />
+  ) : (
+    beyond.error && (
+      <>
+        <InspectorHeading title={linked} icon={KeyRound} onClose={() => select()}>
+          {GROUPS.provider}
+        </InspectorHeading>
+        <div className="p-4">
+          <ReadFailed read={beyond} title="This key could not be read" />
+        </div>
+      </>
+    )
+  );
+
   return (
     <div className="flex min-h-full flex-col">
       <PageBand title="Secrets" detail="Stored values are never shown.">
@@ -472,7 +496,7 @@ export default function SecretsPage() {
           <Notice tone="ok" title={said} />
         </div>
       )}
-      <InspectorLayout label="Secret details" inspector={selected && <SecretInspector secret={selected} onChange={setDialog} onClose={() => select()} />}>
+      <InspectorLayout label="Secret details" inspector={inspector}>
         <Table aria-label="Secrets" className="min-w-[640px]">
           <TableHead>
             <tr>
@@ -494,12 +518,7 @@ export default function SecretsPage() {
                 {read.error && (
                   <tr>
                     <td colSpan={4} className="p-3">
-                      <ProblemNotice problem={shownProblem(read.error)} title={`${GROUPS[owner]} unavailable`} />
-                      {shownProblem(read.error).status !== 403 && (
-                        <Button type="button" size="xs" className="mt-2" onClick={() => void read.refetch()}>
-                          Retry
-                        </Button>
-                      )}
+                      <ReadFailed read={read} title={`${GROUPS[owner]} unavailable`} />
                     </td>
                   </tr>
                 )}

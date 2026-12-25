@@ -12,6 +12,7 @@ import {
   newestMail,
   submitPasswordLogin,
 } from './support/browser';
+import type { HumanConnectionsResponse, OperatorConnectionPage } from '../spa/generated/contracts';
 import { assertIntervalsOverlap, assertRequestBudget, SpaRequestRecorder } from './support/recorder';
 
 type GateStatus = {
@@ -67,7 +68,17 @@ type Fixture = {
     keycloak?: { issuer: string; clientId: string; username: string; password: string };
     dex?: { issuer: string; clientId: string; username: string; password: string };
   };
+  secretsTenant?: SecretsFixture;
   tenants: [TenantFixture, TenantFixture, ...TenantFixture[]];
+};
+
+/** A workspace storing a secret with every owner, and the value to submit for each one the browser replaces. */
+type SecretsFixture = TenantFixture & {
+  seededSecrets: string[];
+  replacements: { 'gw-replaced': string; 'ops-slack': string; 'ops-header': string; 'ops-basic': { username: string; password: string }; issuer: string };
+  active: { issuer: string; clientId: string };
+  staged: { issuer: string; clientId: string };
+  issuers: { replaced: string; renewed: string };
 };
 
 function loadFixture(): Fixture {
@@ -2152,6 +2163,47 @@ function apiRequests(page: Page): string[] {
   return sent;
 }
 
+/**
+ * Read every API reply in full, headers included, before the page receives it.
+ * A reply that cannot be read never reaches the page and fails the returned
+ * check, which also waits for the replies still in flight.
+ */
+async function inspectReplies(page: Page, secrets: readonly string[]): Promise<() => Promise<void>> {
+  const problems: string[] = [];
+  let inspected = 0;
+  await page.route(/\/(v1|auth)\//, async (route) => {
+    const request = `${route.request().method()} ${route.request().url()}`;
+    try {
+      const response = await route.fetch();
+      const body = await response.text();
+      const reply = JSON.stringify(response.headersArray()) + body;
+      if (secrets.some((secret) => reply.includes(secret))) problems.push(`${request} disclosed a stored secret`);
+      inspected += 1;
+      await route.fulfill({ response, body });
+    } catch (cause) {
+      problems.push(`${request} was not inspected: ${String(cause)}`);
+      await route.abort().catch(() => undefined);
+    }
+  });
+  return async () => {
+    await page.waitForLoadState('networkidle');
+    await page.unrouteAll({ behavior: 'wait' });
+    expect(problems).toEqual([]);
+    expect(inspected).toBeGreaterThan(0);
+  };
+}
+
+/** Assert the page keeps none of `secrets` in its storage, address or document. */
+async function expectNotKept(page: Page, secrets: readonly string[]) {
+  const kept = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, location.href, document.documentElement.outerHTML]));
+  for (const secret of secrets) expect(kept).not.toContain(secret);
+}
+
+function secretsTenant(fixture: Fixture): SecretsFixture {
+  if (!fixture.secretsTenant) throw new Error('WYRD_UI_BOARD fixture has no stored-secret workspace');
+  return fixture.secretsTenant;
+}
+
 test('Data expiration sets and clears one table rule with one request each and rereads nothing', async () => {
   const fixture = loadFixture();
   const tenant = fixture.tenants[1];
@@ -2253,12 +2305,6 @@ test('Secrets adds, replaces, renews and revokes a provider key without ever sho
     const page = await (await chrome.newContext(browserContext)).newPage();
     const errors = trackErrors(page);
     const values = [`first-${crypto.randomUUID()}`, `second-${crypto.randomUUID()}`];
-    const echoed: string[] = [];
-    page.on('response', async (response) => {
-      if (!response.url().includes('/v1/')) return;
-      const body = await response.text().catch(() => '');
-      if (values.some((value) => body.includes(value))) echoed.push(response.url());
-    });
     const sent = apiRequests(page);
     await signInAsAdmin(page, fixture, tenant, path);
     const table = page.getByRole('table', { name: 'Secrets' });
@@ -2272,6 +2318,7 @@ test('Secrets adds, replaces, renews and revokes a provider key without ever sho
     expect(settings.map((request) => request.split(' ')[0]), settings.join('\n')).toEqual(['GET', 'GET', 'GET', 'GET']);
     expect(sent.filter((request) => request === 'GET /auth/browser/session')).toEqual([]);
 
+    const repliesHoldNoSecret = await inspectReplies(page, values);
     const name = `openai-${crypto.randomUUID().slice(0, 8)}`;
     await page.getByRole('button', { name: 'Add provider key' }).click();
     const dialog = page.getByRole('dialog');
@@ -2304,9 +2351,8 @@ test('Secrets adds, replaces, renews and revokes a provider key without ever sho
     // Each change rereads only the gateway keys.
     await page.waitForLoadState('networkidle');
     expect(sent.filter((request) => request.startsWith('GET')).every((request) => /gateway/.test(request)), sent.join('\n')).toBe(true);
-    const kept = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, location.href, document.documentElement.outerHTML]));
-    for (const secret of values) expect(kept).not.toContain(secret);
-    expect(echoed).toEqual([]);
+    await expectNotKept(page, values);
+    await repliesHoldNoSecret();
     expect(errors).toEqual([]);
 
     // A viewer is refused by each owner on its own, and no refused owner looks empty.
@@ -2319,6 +2365,221 @@ test('Secrets adds, replaces, renews and revokes a provider key without ever sho
     await chrome.close();
   }
 }, 90_000);
+
+test('Settings security reads fail, retry and recover one at a time', async () => {
+  const fixture = loadFixture();
+  const tenant = secretsTenant(fixture);
+  const settings = `/t/${tenant.key}/settings`;
+  const chrome = await chromium.launch();
+  try {
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    await signInAsAdmin(page, fixture, tenant, `${settings}/account`);
+    await page.waitForLoadState('networkidle');
+    const sent = apiRequests(page);
+
+    /** Cut one read's connection, check the page around the failure, then retry that read alone. */
+    const recovers = async (path: string, read: RegExp, title: string, meanwhile: () => Promise<void>) => {
+      const failure = page.getByText(title, { exact: true });
+      const retry = page.getByRole('button', { name: `Retry: ${title}` });
+      await page.route(read, (route) => route.abort('connectionrefused'));
+      sent.length = 0;
+      await page.goto(new URL(settings + path, fixture.server).href);
+      await failure.waitFor();
+      await page.waitForLoadState('networkidle');
+      expect(sent.filter((request) => read.test(request)), `${title}: one read and two automatic retries`).toHaveLength(3);
+      await meanwhile();
+
+      await page.unroute(read);
+      await page.waitForLoadState('networkidle');
+      sent.length = 0;
+      await retry.click();
+      await failure.waitFor({ state: 'detached' });
+      await page.waitForLoadState('networkidle');
+      expect(sent, `${title}: Retry sends the failed read alone`).toHaveLength(1);
+      expect(sent[0]).toMatch(read);
+    };
+
+    const methods = page.getByRole('region', { name: 'Sign-in methods' });
+    const policy = page.getByRole('region', { name: 'Workspace policy' });
+    const require = policy.getByRole('button', { name: 'Require SSO', exact: true });
+    const ending = (action: string) => page.getByRole('button', { name: action, exact: true });
+
+    // Without the policy, only what depends on it is held back.
+    await recovers('/sign-in', /\/identity\/login-policy$/, 'The workspace policy could not be read', async () => {
+      expect(await methods.innerText()).toMatch(/Company SSO[\s\S]*Unknown[\s\S]*Available/);
+      expect(await require.count()).toBe(0);
+      await methods.getByRole('button', { name: 'Details', exact: true }).click();
+      expect(await page.getByRole('dialog').innerText()).toContain(tenant.active.clientId);
+      await page.getByRole('button', { name: 'Done', exact: true }).click();
+      await page.getByText('Connection management', { exact: true }).click();
+      expect([await ending('Deactivate').isDisabled(), await ending('Remove').isDisabled()]).toEqual([true, true]);
+    });
+    await require.waitFor();
+    expect([await ending('Deactivate').isDisabled(), await ending('Remove').isDisabled()]).toEqual([false, false]);
+
+    // Without the connections, the policy names the active one itself and can still change.
+    await recovers('/sign-in', /\/identity\/oidc\/connections$/, 'The company connection could not be read', async () => {
+      expect(await require.isEnabled()).toBe(true);
+      expect(await methods.innerText()).toContain('Username and password');
+      expect(await methods.getByRole('button', { name: /^(Set up|Details)$/ }).count()).toBe(0);
+    });
+    await methods.getByRole('button', { name: 'Details', exact: true }).waitFor();
+
+    // Without the login page's methods, company sign-in is unaffected.
+    await recovers('/sign-in', /\/auth\/browser\/methods\?/, 'The other sign-in methods could not be read', async () => {
+      expect(await methods.innerText()).toContain('Unknown');
+      expect(await methods.getByRole('button', { name: 'Details', exact: true }).isEnabled()).toBe(true);
+      expect(await require.isEnabled()).toBe(true);
+    });
+    await expect.poll(() => methods.innerText()).toContain('Username and password');
+
+    // The rules and the default they fall back to fail apart.
+    const tables = page.getByRole('table', { name: 'Data expiration' });
+    const fallback = page.getByTestId('workspace-default');
+    const editDefault = page.getByRole('button', { name: 'Edit default' });
+    await recovers('/expiration', /\/bifrost\/expiration\/default$/, 'The workspace default could not be read', async () => {
+      await tables.waitFor();
+      expect(await fallback.innerText()).toBe('Unavailable');
+      expect(await editDefault.count()).toBe(0);
+    });
+    await editDefault.waitFor();
+    await recovers('/expiration', /\/bifrost\/expiration(\?|$)/, 'Table rules could not be read', async () => {
+      expect(await editDefault.isEnabled()).toBe(true);
+      expect(await tables.count()).toBe(0);
+    });
+    await tables.waitFor();
+
+    // A linked key beyond the listed page is one read of its own; the inventory stays whole without it.
+    await recovers('/secrets?keys=gw-replaced&secret=provider:gw-renewed', /\/views\/credentials\?name=/, 'This key could not be read', async () => {
+      expect(await page.getByRole('rowgroup', { name: 'Notification connections' }).innerText()).toContain('ops-slack');
+      expect(await page.getByRole('button', { name: /^Retry/ }).count()).toBe(1);
+    });
+    await expect.poll(() => page.getByRole('complementary', { name: 'Secret details' }).innerText()).toContain('Managed by Wyrd');
+  } finally {
+    await chrome.close();
+  }
+}, 120_000);
+
+test('Each owner replaces or renews its own stored secret and keeps its settings', async () => {
+  const fixture = loadFixture();
+  const tenant = secretsTenant(fixture);
+  const { replacements, active, staged, issuers } = tenant;
+  const path = `/t/${tenant.key}/settings/secrets`;
+  const api = `/v1/tenants/${tenant.key}`;
+  const submitted = Object.values(replacements).flatMap((value) => (typeof value === 'string' ? [value] : Object.values(value)));
+  const bare = (url: string) => url.replace(/\/$/, '');
+  const token = await exchangeApiKey(fixture.server, tenant.adminKey);
+  const operators = await fetch(`${fixture.server}${api}/operator-connections`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+  expect(operators.status).toBe(200);
+  const { connections } = (await operators.json()) as OperatorConnectionPage;
+  const operator = (name: string) => `${api}/operator-connections/${connections.find((each) => each.name === name)!.connection_id}`;
+
+  const chrome = await chromium.launch();
+  try {
+    // A viewer may not replace any owner's secret; `SecretsWorkspace::verify` finds none of these values stored.
+    const viewer = await (await chrome.newContext(browserContext)).newPage();
+    await signInOnPage(viewer, fixture.server, tenant.username, fixture.humanPassword, path);
+    const refusals: [string, string, unknown][] = [
+      ['PUT', `${api}/admin/gateway/provider-credentials/gw-renewed`, { name: 'gw-renewed', provider: 'openai', source: { managed_secret: { secret: 'refused' } } }],
+      ['PATCH', operator('ops-pager'), { provider: 'pager_duty', integration_key: 'refused' }],
+      ['PUT', `${api}/admin/trusted-issuers/client-secret?issuer=${encodeURIComponent(issuers.renewed)}`, { client_secret: 'refused' }],
+      ['PUT', `${api}/identity/oidc/candidate`, { issuer: staged.issuer, client_id: 'refused', client_auth: 'SecretPost', client_secret: 'refused', claim_mapping: { subject: 'sub' }, group_role_map: {} }],
+    ];
+    for (const [method, url, body] of refusals) {
+      const answer = await viewer.evaluate(
+        async ([method, url, body]) => {
+          const response = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body });
+          return [response.status, ((await response.json()) as { code: string }).code];
+        },
+        [method, url, JSON.stringify(body)] as const,
+      );
+      expect(answer, `${method} ${url}`).toEqual([403, 'WYRD_PERMISSION_403_DENIED_RBAC']);
+    }
+
+    const page = await (await chrome.newContext(browserContext)).newPage();
+    const errors = trackErrors(page);
+    await signInAsAdmin(page, fixture, tenant, path);
+    await page.waitForLoadState('networkidle');
+    const secrets = [...tenant.seededSecrets, ...submitted];
+    const repliesHoldNoSecret = await inspectReplies(page, secrets);
+    await page.reload({ waitUntil: 'networkidle' });
+    const sent = apiRequests(page);
+    const inspector = page.getByRole('complementary', { name: 'Secret details' });
+    const dialog = page.getByRole('dialog');
+    const open = (owner: string, text: string) =>
+      page.getByRole('rowgroup', { name: owner }).getByRole('row').filter({ hasText: text }).getByRole('button').click();
+
+    /** Change one secret, and check it took one write to its owner and one reread of that owner. */
+    const change = async (owner: string, name: string, fields: Record<string, string> | null, write: string, reread: string) => {
+      await open(owner, name);
+      sent.length = 0;
+      const action = fields ? 'Replace' : 'Renew encryption';
+      await inspector.getByRole('button', { name: action, exact: true }).click();
+      for (const [label, value] of Object.entries(fields ?? {})) await dialog.getByLabel(label, { exact: true }).fill(value);
+      await dialog.getByRole('button', { name: action, exact: true }).click();
+      await dialog.waitFor({ state: 'detached' });
+      await page.waitForLoadState('networkidle');
+      expect(sent.map((request) => decodeURIComponent(request.split(' ')[0] === 'GET' ? request.split('?')[0] : request))).toEqual([write, `GET ${api}${reread}`]);
+    };
+    const keys = '/admin/gateway/provider-credentials';
+    const inventory = '/admin/gateway/views/credentials';
+    await change('Gateway provider keys', 'gw-replaced', { 'New API key': replacements['gw-replaced'] }, `PUT ${api}${keys}/gw-replaced`, inventory);
+    await change('Gateway provider keys', 'gw-renewed', null, `POST ${api}${keys}/gw-renewed/renew-encryption`, inventory);
+    const notifications = 'Notification connections';
+    await change(notifications, 'ops-slack', { 'New bot token': replacements['ops-slack'] }, `PATCH ${operator('ops-slack')}`, '/operator-connections');
+    await change(notifications, 'ops-header', { 'New header value': replacements['ops-header'] }, `PATCH ${operator('ops-header')}`, '/operator-connections');
+    const { username, password } = replacements['ops-basic'];
+    await change(notifications, 'ops-basic', { Username: username, 'New password': password }, `PATCH ${operator('ops-basic')}`, '/operator-connections');
+    await change(notifications, 'ops-pager', null, `POST ${operator('ops-pager')}/renew-encryption`, '/operator-connections');
+    const trusted = '/admin/trusted-issuers';
+    const host = (url: string) => new URL(url).host;
+    await change('Trusted issuers', host(issuers.replaced), { 'New client secret': replacements.issuer }, `PUT ${api}${trusted}/client-secret?issuer=${issuers.replaced}`, trusted);
+    await change('Trusted issuers', host(issuers.renewed), null, `POST ${api}${trusted}/renew-encryption?issuer=${issuers.renewed}`, trusted);
+    const company = '/identity/oidc/connections';
+    const read = await fetch(`${fixture.server}${api}${company}`, { headers: { 'x-wyrd-access-token': `Bearer ${token}` } });
+    expect(read.status).toBe(200);
+    const activeId = ((await read.json()) as HumanConnectionsResponse).active!.id;
+    await change('Company SSO', 'Active', null, `POST ${api}${company}/${activeId}/renew-encryption`, company);
+
+    // While a replacement is staged, the active connection offers no second one from either page.
+    expect(await inspector.innerText()).toContain(active.clientId);
+    expect(await inspector.innerText()).toContain('A replacement is already staged.');
+    expect(await inspector.getByRole('link').count()).toBe(0);
+
+    // The staged row continues that connection, not the active one.
+    await open('Company SSO', 'Staged');
+    await expect.poll(() => inspector.innerText()).toContain(staged.clientId);
+    await inspector.getByRole('link', { name: 'Continue in Sign-in' }).click();
+    const wizard = page.getByRole('region', { name: 'Set up company SSO' });
+    await wizard.getByText(staged.clientId, { exact: true }).waitFor();
+    expect(await wizard.innerText()).toContain(staged.issuer);
+    expect(await wizard.innerText()).not.toContain(active.clientId);
+    await wizard.getByRole('button', { name: 'Edit details' }).click();
+    const form = async () => [bare(await wizard.getByLabel('Issuer URL').inputValue()), await wizard.getByLabel('Client ID').inputValue()];
+    expect(await form()).toEqual([bare(staged.issuer), staged.clientId]);
+    await wizard.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
+    expect(await dialog.innerText()).toContain(active.clientId);
+    expect(await dialog.getByRole('button', { name: 'Replace connection' }).count()).toBe(0);
+    await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+
+    // Discarding it makes the active connection replaceable again, starting from its own details.
+    await page.getByRole('button', { name: 'Continue', exact: true }).click();
+    await wizard.getByRole('button', { name: 'Discard candidate' }).click();
+    await page.getByRole('region', { name: 'Sign-in methods' }).waitFor();
+    await page.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Secrets', exact: true }).click();
+    await open('Company SSO', 'Active');
+    await inspector.getByRole('link', { name: 'Replace in Sign-in' }).click();
+    await wizard.getByLabel('Issuer URL').waitFor();
+    expect(await form()).toEqual([bare(active.issuer), active.clientId]);
+
+    await expectNotKept(page, secrets);
+    await repliesHoldNoSecret();
+    expect(errors).toEqual([]);
+  } finally {
+    await chrome.close();
+  }
+}, 120_000);
 
 test('Settings security studies hold at 1280, 1440, and 390 in both themes', async () => {
   const fixture = loadFixture();

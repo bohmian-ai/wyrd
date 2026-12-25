@@ -426,12 +426,16 @@ mod pg_tests {
     /// Under the tenant policy, with 20,000 analyzed Users and as many
     /// Service accounts beside another workspace's, the first page of
     /// choices, a later page and a full batch of 200 referenced ids each read
-    /// both tables through their workspace-and-id index, and no more rows of
-    /// either than one page holds.
+    /// both tables only through their workspace-and-id index, visiting no more
+    /// rows of either than one page holds, whether kept or filtered out.
+    ///
+    /// Pages come in index order without a sort. A batch may sort what it
+    /// looked up, which is at most the 200 ids a caller may name.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
-    /// a plan reads a table sequentially or past its page.
+    /// a plan reads a table another way or past its page, sorts a page, or
+    /// returns another number of rows.
     #[tokio::test]
     async fn principal_choices_read_only_their_page() {
         let fixture = PgFixture::start().await.expect("fixture starts");
@@ -478,10 +482,10 @@ mod pg_tests {
             .expect("users list");
         let referenced: Vec<Uuid> = users.iter().copied().step_by(100).take(200).collect();
         let middle = referenced.get(100);
-        for (ids, after, limit) in [
-            (None, None, 101_i64),
-            (None, middle, 101),
-            (Some(&referenced), None, 201),
+        for (ids, after, limit, returned) in [
+            (None, None, 101_i64, 101.0),
+            (None, middle, 101, 101.0),
+            (Some(&referenced), None, 201, 200.0),
         ] {
             let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
                 "EXPLAIN (ANALYZE, FORMAT JSON) {PRINCIPAL_CHOICES_SQL}"
@@ -492,18 +496,35 @@ mod pg_tests {
             .fetch_one(&mut **conn.transaction())
             .await
             .expect("choices explain");
-            for index in [
-                "auth_users_data_tenant_id_id_key",
-                "auth_service_accounts_data_tenant_id_id_key",
-            ] {
-                let read = nodes(&plan)
-                    .into_iter()
-                    .find(|node| node["Index Name"] == index)
-                    .and_then(|node| node["Actual Rows"].as_f64())
-                    .unwrap_or_else(|| panic!("{index}: {plan:#}"));
-                assert!(read <= 201.0, "{index} read {read}: {plan:#}");
+            let number = |node: &Value, field: &str| node[field].as_f64().unwrap_or_default();
+            assert_eq!(
+                number(&plan[0]["Plan"], "Actual Rows"),
+                returned,
+                "{plan:#}"
+            );
+            let (mut indexes, mut sorted) = (Vec::new(), false);
+            for node in nodes(&plan) {
+                let kind = node["Node Type"].as_str().expect("node type");
+                sorted |= kind.contains("Sort");
+                if node["Relation Name"].is_null() {
+                    continue;
+                }
+                indexes.push(node["Index Name"].as_str());
+                let visited = number(node, "Actual Loops")
+                    * (number(node, "Actual Rows")
+                        + number(node, "Rows Removed by Filter")
+                        + number(node, "Rows Removed by Index Recheck"));
+                assert!(visited <= 201.0, "{kind} visited {visited}: {plan:#}");
             }
-            assert_eq!(seq_scans(&plan), Vec::<Value>::new(), "{plan:#}");
+            assert_eq!(
+                indexes,
+                [
+                    Some("auth_users_data_tenant_id_id_key"),
+                    Some("auth_service_accounts_data_tenant_id_id_key"),
+                ],
+                "{plan:#}"
+            );
+            assert!(ids.is_some() || !sorted, "a page is sorted: {plan:#}");
         }
     }
 

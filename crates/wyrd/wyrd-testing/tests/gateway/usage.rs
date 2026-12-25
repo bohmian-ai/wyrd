@@ -454,26 +454,73 @@ async fn answer_post(journey: &Journey, route: &str, body: Value) -> Value {
     answered
 }
 
-/// Stages one priced, answered call for each of `models` at `started_at` on the
-/// server's own recording outbox.
+/// Stages one priced and one unpriced answered call for each of `models` at
+/// `started_at` on the server's own recording outbox.
 ///
 /// # Panics
 /// Panics when a model address or a row is invalid.
 fn stage(journey: &Journey, tenant: DataTenantId, started_at: DateTime<Utc>, models: &[String]) {
-    for model in models {
+    for (model, priced) in models
+        .iter()
+        .flat_map(|model| [(model, true), (model, false)])
+    {
         let requested = ModelRef::from_projection(model).expect("model address");
         let mut row = call_capture_from_facts(refused_facts(tenant, requested, started_at))
             .expect("the call row projects");
-        // The one fixture dated in the past is a refusal; make it a priced answer.
+        // The one fixture dated in the past is a refusal; make it an answer.
         let call = &mut row.payload;
         (call.refused, call.outcome, call.error_code) =
             (false, GatewayCallOutcome::Succeeded, None);
         call.usage = serde_json::from_value(tokens(11, 4)).expect("usage amounts");
-        call.cost = Some(Decimal::new("0.5").expect("cost"));
-        call.currency = Some(CurrencyCode::new("USD").expect("currency"));
-        call.pricing_versions = ["v1".to_owned()].into();
+        if priced {
+            call.cost = Some(Decimal::new("0.5").expect("cost"));
+            call.currency = Some(CurrencyCode::new("USD").expect("currency"));
+            call.pricing_versions = ["v1".to_owned()].into();
+        }
         let outbox = journey.server.state().bifrost.scribe_outbox();
         assert!(outbox.stage(tenant, row), "the outbox takes the row");
+    }
+}
+
+/// Asserts `section` reports one priced and one unpriced answered call for
+/// each of `models` models in its window, or of `month` models in its month.
+///
+/// # Panics
+/// Panics when a figure differs.
+fn populated(section: &Value, models: u32, month: u32) {
+    let counts = json!({"requests": 2 * models, "failed": 0, "refused": 0, "unpriced": models});
+    let costs = || {
+        let [cost] = section["costs"].as_array().expect("costs").as_slice() else {
+            panic!("one currency: {section}");
+        };
+        let amount: f64 = cost["amount"]
+            .as_str()
+            .and_then(|amount| amount.parse().ok())
+            .expect("amount");
+        assert_eq!(cost["currency"], "USD");
+        assert!((amount - f64::from(models) / 2.0).abs() < 1e-9, "{section}");
+    };
+    let buckets = || section["buckets"].as_array().expect("buckets").iter();
+    match section["section"].as_str().expect("section") {
+        "counts" => assert_eq!(section["counts"], counts),
+        "costs" => costs(),
+        "totals" => {
+            assert_eq!(section["counts"], counts);
+            costs();
+        }
+        "outcomes" => assert_eq!(
+            buckets()
+                .filter_map(|bucket| bucket["succeeded"].as_u64())
+                .sum::<u64>(),
+            u64::from(2 * models),
+            "{section}"
+        ),
+        "latency" => assert!(
+            buckets().any(|bucket| bucket["p50_seconds"].is_number()),
+            "{section}"
+        ),
+        "unpriced" => assert_eq!(section["calls"], month),
+        other => panic!("unexpected section {other}"),
     }
 }
 
@@ -497,15 +544,17 @@ async fn landed(journey: &Journey, inspector: &secrecy::SecretString, expected: 
 /// The model page costs one statement when empty and three otherwise, the
 /// same for one model as for fifty, and pages 51 models in both directions
 /// without repeating or losing one. A cursor from another window or
-/// deployment is refused. Every summary section costs one statement at
-/// either size. No usage read issues a configuration statement, which the
-/// same capture does see from the controls view. Each statement's scan opens
-/// only the hourly files its window covers, a following page skips the file
-/// that holds only earlier models, and a page keeps no more than its groups.
+/// deployment is refused. Every summary section costs one statement and
+/// reports every call at either size. No usage read issues a configuration
+/// statement, which the same capture does see from the controls view. Each
+/// statement's scan opens only the hourly files its window covers, a
+/// following page skips the file that holds only earlier models, a selected
+/// deployment skips the file that holds only another one's calls, and a page
+/// keeps no more than its groups.
 ///
 /// # Panics
-/// Panics when a page, a statement count, a cursor refusal, or an opened
-/// file differs.
+/// Panics when a page, a figure, a statement count, a cursor refusal, or an
+/// opened file differs.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn gateway_usage_pages_models_within_its_budget() {
@@ -513,10 +562,20 @@ async fn gateway_usage_pages_models_within_its_budget() {
     let journey = Journey::start().await;
     let tenant = journey.server.data_tenant_id();
     let inspector = api_key(&journey.server, "usage-inspector", &["admin"]).await;
-    let to = Utc::now()
+    // A day within one UTC month, so the month's section holds all its calls.
+    let now = Utc::now()
         .duration_trunc(TimeDelta::hours(1))
         .expect("hour truncates");
-    let from = to - TimeDelta::hours(24);
+    let day = TimeDelta::hours(24);
+    let (this_month, _) = AccountingPeriod::CalendarMonthUtc
+        .bounds(now)
+        .expect("month");
+    let to = if now - day < this_month {
+        this_month
+    } else {
+        now
+    };
+    let from = to - day;
     let window = json!({"from": wire(from), "to": wire(to)});
     let mut totals = window.clone();
     totals["section"] = json!("totals");
@@ -533,11 +592,11 @@ async fn gateway_usage_pages_models_within_its_budget() {
     let before = from - TimeDelta::hours(30);
     stage(&journey, tenant, before, &models[..1]);
     stage(&journey, tenant, from + TimeDelta::hours(3), &models[..1]);
-    landed(&journey, &inspector, 2).await;
+    landed(&journey, &inspector, 4).await;
     let month = AccountingPeriod::CalendarMonthUtc
         .bounds(from)
         .expect("month");
-    let requests: Vec<GatewayUsageSummaryRequest> = [
+    let mut requests: Vec<GatewayUsageSummaryRequest> = [
         "counts", "costs", "totals", "outcomes", "latency", "unpriced",
     ]
     .into_iter()
@@ -551,10 +610,13 @@ async fn gateway_usage_pages_models_within_its_budget() {
             .expect("summary request")
     })
     .collect();
-    let sections = async || {
-        for request in &requests {
+    // The call before the day may still be in its month.
+    let earlier = u32::from(month.0 <= before);
+    let sections = async |requests: &[GatewayUsageSummaryRequest], models: u32| {
+        for request in requests {
             let _ = (capture.take_submissions(), capture.take());
-            answer(&journey, "usage/summary", json!(request)).await;
+            let answered = answer(&journey, "usage/summary", json!(request)).await;
+            populated(&answered, models, models + earlier);
             assert_eq!(
                 (capture.take_submissions(), lookups(capture)),
                 (1, Vec::new()),
@@ -563,7 +625,7 @@ async fn gateway_usage_pages_models_within_its_budget() {
             );
         }
     };
-    sections().await;
+    sections(&requests, 1).await;
     let _ = capture.take();
     controls(&journey).await;
     assert!(
@@ -611,8 +673,8 @@ async fn gateway_usage_pages_models_within_its_budget() {
     assert_eq!(capture.take_submissions(), 1, "an empty page enriches none");
 
     stage(&journey, tenant, from + TimeDelta::hours(9), &models[1..]);
-    landed(&journey, &inspector, 52).await;
-    sections().await;
+    landed(&journey, &inspector, 104).await;
+    sections(&requests, 51).await;
     let (statements, first, answered) = page(None).await;
     assert_eq!((statements, first), (3, models[..50].to_vec()));
     assert_eq!(answered["previous"], Value::Null);
@@ -647,19 +709,30 @@ async fn gateway_usage_pages_models_within_its_budget() {
         );
     }
 
-    let counts = answer(&journey, "usage/summary", json!(requests[0])).await;
-    assert_eq!(
-        counts["counts"]["requests"], 51,
-        "the earlier call is outside"
-    );
-    opened_files(&journey, tenant, &requests, &window, next).await;
+    opened_files(&journey, tenant, &requests, &window, Some(next), 0).await;
+
+    // An hour of the day that holds only another deployment's calls.
+    let unrelated = ["other/m00".to_owned()];
+    stage(&journey, tenant, from + TimeDelta::hours(15), &unrelated);
+    landed(&journey, &inspector, 106).await;
+    let board = ModelRef::from_projection(&models[0])
+        .expect("model address")
+        .deployment;
+    let mut selected = window.clone();
+    selected["deployment"] = json!(board);
+    for request in &mut requests {
+        request.deployment = Some(board.clone());
+    }
+    sections(&requests, 51).await;
+    opened_files(&journey, tenant, &requests, &selected, None, 1).await;
     journey.server.shutdown().await.expect("server shuts down");
 }
 
 /// Asserts every usage statement opens exactly the published hourly files of
-/// its window, which for the day's window are some but not all of them: each
-/// of `requests`, and the page, token and cost statements of the first model
-/// page of `window` and of the one after `next`.
+/// its window except the `unrelated` ones, which hold no call of the selected
+/// deployment. The day's window covers some but not all published files. The
+/// statements are each of `requests`, and the page, token and cost statements
+/// of the first model page of `window` and of the one after `next`, if given.
 ///
 /// # Panics
 /// Panics when a plan cannot be read or a scan opens another file.
@@ -668,7 +741,8 @@ async fn opened_files(
     tenant: DataTenantId,
     requests: &[GatewayUsageSummaryRequest],
     window: &Value,
-    next: &str,
+    next: Option<&str>,
+    unrelated: usize,
 ) {
     let files = journey
         .server
@@ -693,22 +767,23 @@ async fn opened_files(
             .expect("the section explains");
         assert_eq!(
             files_opened(&executed(&plan)),
-            in_range(request.from, request.to),
+            in_range(request.from, request.to) - unrelated,
             "{:?}",
             request.section
         );
     }
-    for cursor in [Value::Null, json!(next)] {
+    for cursor in std::iter::once(None).chain(next.map(Some)) {
         let mut body = window.clone();
-        body["cursor"] = cursor;
+        body["cursor"] = json!(cursor);
         let shown = answer(journey, "usage/models", body.clone()).await;
         let shown: Vec<GatewayModelUsage> =
             serde_json::from_value(shown["models"].clone()).expect("model rows");
         let request: GatewayUsageModelsRequest =
             serde_json::from_value(body).expect("models request");
-        let expected = in_range(request.from, request.to);
+        let covered = in_range(request.from, request.to);
+        let expected = covered - unrelated;
         assert!(
-            0 < expected && expected < files.len(),
+            0 < expected && covered < files.len(),
             "{} files",
             files.len()
         );
@@ -820,7 +895,7 @@ async fn gateway_usage_refuses_a_caller_revoked_mid_read() {
         from + TimeDelta::hours(3),
         &["board/m00".to_owned()],
     );
-    landed(&journey, &inspector, 1).await;
+    landed(&journey, &inspector, 2).await;
     server
         .seed_role(
             "usage_reader",

@@ -3449,6 +3449,55 @@ test(
         await waitVisible(j.page.getByRole('region', { name: 'Budgets', exact: true }).getByText('Saved', { exact: true }));
         expect(await stored()).toMatchObject({ unknown_cost: 'reject', budgets: [rejecting] });
 
+        // A save not yet sent stays under way across sections and pages: nothing else is sent before it.
+        const section = (name: string) => j.page.getByRole('region', { name, exact: true });
+        const save = button(j, 'Save budgets');
+        const link = (name: string) => j.page.getByRole('link', { name, exact: true }).first().click();
+        const allow = j.page.getByRole('radio', { name: /^Allow unless/ });
+        const older = await holdRequest(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'));
+        await allow.check();
+        await save.click();
+        await older.arrived;
+        await section('Limits').getByRole('button', { name: /^Limits/ }).click();
+        await expect.poll(() => save.count()).toBe(0);
+        await link('Deployments');
+        await expect.poll(() => section('Budgets').count()).toBe(0);
+        await link('Controls');
+        await waitVisible(save);
+        await refuse.check();
+        await waitVisible(section('Budgets').getByText('Saving…', { exact: true }));
+        expect(await save.isDisabled()).toBe(true);
+        const sent = patches.length;
+        older.release();
+        await waitVisible(j.page.getByText('Unsaved changes'));
+        expect(await refuse.isChecked()).toBe(true);
+        expect(await stored()).toMatchObject({ unknown_cost: 'allow_unpriced' });
+        await save.click();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(await stored()).toMatchObject({ unknown_cost: 'reject' });
+        expect(patches).toHaveLength(sent + 1);
+
+        // Leaving Gateway drops the drafts, but a save made after returning still waits for the older one.
+        const oldest = await holdRequest(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'));
+        await allow.check();
+        await save.click();
+        await oldest.arrived;
+        await link('Registry');
+        await expect.poll(() => save.count()).toBe(0);
+        await link('Gateway');
+        await link('Controls');
+        await budget.getByRole('button', { name: /^Edit/ }).click();
+        await dialog.getByLabel('Amount · USD').fill('2');
+        await dialog.getByRole('button', { name: 'Apply to draft' }).click();
+        await save.click();
+        await waitVisible(section('Budgets').getByText('Saving…', { exact: true }));
+        await j.page.waitForTimeout(500);
+        expect(patches).toHaveLength(sent + 2);
+        oldest.release();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(await stored()).toMatchObject({ unknown_cost: 'reject', budgets: [{ ...rejecting, amount: '2' }] });
+        expect(patches).toHaveLength(sent + 3);
+
         // Every stored limit has its account's name.
         await j.page.getByRole('button', { name: /^Limits/ }).click();
         await expect.poll(() => j.page.getByRole('row', { name: new RegExp(`^${fill}-later-`) }).count()).toBe(101);

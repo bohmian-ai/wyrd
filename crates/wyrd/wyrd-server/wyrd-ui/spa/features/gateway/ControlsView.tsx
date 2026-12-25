@@ -54,10 +54,25 @@ export interface ControlDrafts {
   readonly fallback?: readonly FallbackDraft[];
 }
 
-type ControlsProps = GatewayPageProps & {
-  readonly drafts: ControlDrafts;
-  readonly onDrafts: (update: (drafts: ControlDrafts) => ControlDrafts) => void;
-};
+type UpdateDrafts = (update: (drafts: ControlDrafts) => ControlDrafts) => void;
+
+/** Unsaved edits and the saves under way. Whoever keeps the drafts keeps their saves, so neither depends on which section is open. */
+export function useControls(tenant: string, viewer: string) {
+  const [drafts, onDrafts] = useState<ControlDrafts>({});
+  const target = { tenant, viewer, onDrafts };
+  return {
+    drafts,
+    onDrafts,
+    saves: {
+      limits: useSectionSave(target, 'limits', (patch: Pick<GatewayControlsView, 'limits'>) => patchGatewayGovernance(tenant, patch)),
+      budgets: useSectionSave(target, 'budgets', (patch: BudgetsDraft) => patchGatewayGovernance(tenant, patch)),
+      fallback: useSectionSave(target, 'fallback', ({ fallback }: Pick<GatewayControlsView, 'fallback'>) => putGatewayFallback(tenant, fallback)),
+    },
+  };
+}
+
+type Controls = ReturnType<typeof useControls>;
+type ControlsProps = GatewayPageProps & Controls;
 
 export function ControlsView(props: ControlsProps) {
   const { tenant, viewer, search } = props;
@@ -114,12 +129,11 @@ const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.str
 const count = (n: number, noun: string): string => `${n} ${noun}${n === 1 ? '' : 's'}`;
 
 function Sections({
-  tenant,
-  viewer,
   base,
   search,
   drafts,
   onDrafts,
+  saves,
   view,
   unpriced,
   choices,
@@ -141,10 +155,7 @@ function Sections({
   };
   const unsaved = (section: keyof ControlDrafts) => drafts[section] !== undefined && !same(drafts[section], stored[section]);
   const edit = <K extends keyof ControlDrafts>(section: K, draft: ControlDrafts[K]) => onDrafts((all) => ({ ...all, [section]: draft }));
-  // Edits made while a save was on its way are not what it stored, so they stay.
-  const saved = <K extends keyof ControlDrafts>(section: K, draft: ControlDrafts[K]) =>
-    onDrafts((all) => (same(all[section], draft) ? { ...all, [section]: undefined } : all));
-  const shared = { tenant, viewer, view, who, choices };
+  const shared = { view, who, choices };
   const spend = (drafts.budgets ?? stored.budgets).unknown_cost === 'reject' ? 'Refuse unpriced' : 'Allow unpriced unless budget blocks';
 
   const section = (id: GatewaySection, icon: LucideIcon, title: string, summary: string, body: ReactNode) => (
@@ -171,7 +182,7 @@ function Sections({
           limits={drafts.limits ?? stored.limits}
           dirty={unsaved('limits')}
           onDraft={(draft) => edit('limits', draft)}
-          onSaved={(draft) => saved('limits', draft)}
+          save={saves.limits}
         />,
       )}
       {section(
@@ -185,7 +196,7 @@ function Sections({
           draft={drafts.budgets ?? stored.budgets}
           dirty={unsaved('budgets')}
           onDraft={(draft) => edit('budgets', draft)}
-          onSaved={(draft) => saved('budgets', draft)}
+          save={saves.budgets}
         />,
       )}
       {section(
@@ -198,7 +209,7 @@ function Sections({
           rules={drafts.fallback ?? stored.fallback}
           dirty={unsaved('fallback')}
           onDraft={(draft) => edit('fallback', draft)}
-          onSaved={(draft) => saved('fallback', draft)}
+          save={saves.fallback}
         />,
       )}
       {section('capture', Database, 'Capture', CAPTURE[view.capture.mode].label, <Capture view={view} />)}
@@ -254,32 +265,40 @@ function Accordion({
 
 /* ── Saving ────────────────────────────────────────────────────────────── */
 
-interface SectionProps<D> {
-  readonly tenant: string;
-  readonly viewer: string;
+interface SectionProps<K extends keyof ControlDrafts> {
   readonly view: GatewayControlsView;
   readonly who: (subject: GatewayPolicySubject) => string;
   readonly choices: PolicyChoices;
   readonly dirty: boolean;
   /** Replace this section's draft; undefined returns to what is stored. */
-  readonly onDraft: (draft: D | undefined) => void;
-  /** `draft` is now what is stored. */
-  readonly onSaved: (draft: D) => void;
+  readonly onDraft: (draft: ControlDrafts[K]) => void;
+  readonly save: Controls['saves'][K];
 }
 
-/** Store one section's draft, then show it as stored. A refusal changes neither, and newer edits stay unsaved. */
-function useSectionSave<D, P extends Partial<GatewayControlsView>>({ tenant, viewer, onSaved }: SectionProps<D>, write: (patch: P) => Promise<void>) {
+/**
+ * Store one section's draft, then show it as stored. A refusal changes neither, and newer edits stay unsaved.
+ *
+ * Saves of one section run one after another, even when the page was left and opened again in between, so an older
+ * one never lands last.
+ */
+function useSectionSave<K extends keyof ControlDrafts, P extends Partial<GatewayControlsView>>(
+  { tenant, viewer, onDrafts }: { readonly tenant: string; readonly viewer: string; readonly onDrafts: UpdateDrafts },
+  section: K,
+  write: (patch: P) => Promise<void>,
+) {
   const queryClient = useQueryClient();
   const { queryKey } = gatewayControlsViewQueryOptions(tenant, viewer);
   return useMutation({
-    mutationFn: ({ patch }: { readonly draft: D; readonly patch: P }) => write(patch),
+    scope: { id: JSON.stringify([...queryKey, section]) },
+    mutationFn: ({ patch }: { readonly draft: NonNullable<ControlDrafts[K]>; readonly patch: P }) => write(patch),
     onSuccess: async (_, { draft, patch }) => {
       // A read that began before the save would answer with the policy it replaced.
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, (data) =>
         data && { ...data, pages: data.pages.map((page) => ({ ...page, ...patch })) },
       );
-      onSaved(draft);
+      // Edits made while the save was on its way are not what it stored, so they stay.
+      onDrafts((all) => (same(all[section], draft) ? { ...all, [section]: undefined } : all));
       void queryClient.invalidateQueries({ queryKey });
       // Saving budgets also moves them to current prices.
       void queryClient.invalidateQueries({ queryKey: queryKeys.gatewayPricingPrefix(tenant, viewer) });
@@ -362,10 +381,8 @@ function RowEnd({ onEdit, label }: { readonly onEdit: () => void; readonly label
 
 /* ── Limits ────────────────────────────────────────────────────────────── */
 
-function Limits(props: SectionProps<readonly GatewayLimit[]> & { readonly limits: readonly GatewayLimit[] }) {
-  const { tenant, who, choices, limits, dirty, onDraft } = props;
+function Limits({ who, choices, limits, dirty, onDraft, save }: SectionProps<'limits'> & { readonly limits: readonly GatewayLimit[] }) {
   const [editing, setEditing] = useState<Editing>(null);
-  const save = useSectionSave(props, (patch: Pick<GatewayControlsView, 'limits'>) => patchGatewayGovernance(tenant, patch));
   const value = (limit: number | null | undefined) => (typeof limit === 'number' ? fmtNumber(limit) : '—');
   const number = 'text-right tabular-nums';
   return (
@@ -447,11 +464,18 @@ function WhoAndScope({ who, scope }: { readonly who: string; readonly scope: str
 
 type BudgetsDraft = NonNullable<ControlDrafts['budgets']>;
 
-function Budgets(props: SectionProps<BudgetsDraft> & { readonly draft: BudgetsDraft; readonly unpriced: UnpricedCount }) {
-  const { tenant, view, unpriced, who, choices, draft, dirty, onDraft } = props;
+function Budgets({
+  view,
+  unpriced,
+  who,
+  choices,
+  draft,
+  dirty,
+  onDraft,
+  save,
+}: SectionProps<'budgets'> & { readonly draft: BudgetsDraft; readonly unpriced: UnpricedCount }) {
   const { budgets, unknown_cost } = draft;
   const [editing, setEditing] = useState<Editing>(null);
-  const save = useSectionSave(props, (patch: BudgetsDraft) => patchGatewayGovernance(tenant, patch));
   const refreshed = view.quotas.flatMap(({ scope, refreshed_at }) => ('budget' in scope ? [refreshed_at ?? null] : []));
   const oldest = refreshed.includes(null) ? null : (refreshed as string[]).toSorted()[0];
   return (
@@ -636,12 +660,10 @@ const SCOPES = [
   { value: 'global', label: 'All other calls' },
 ] as const satisfies readonly { readonly value: FallbackDraft['scope']; readonly label: string }[];
 
-function Fallback(props: SectionProps<readonly FallbackDraft[]> & { readonly rules: readonly FallbackDraft[] }) {
-  const { tenant, rules, choices, dirty, onDraft } = props;
+function Fallback({ rules, choices, dirty, onDraft, save }: SectionProps<'fallback'> & { readonly rules: readonly FallbackDraft[] }) {
   const addresses = useId();
   // Said once a save is tried, and then kept current as the rules change.
   const [checked, setChecked] = useState(false);
-  const save = useSectionSave(props, ({ fallback }: Pick<GatewayControlsView, 'fallback'>) => putGatewayFallback(tenant, fallback));
   const result = fallbackPolicy(rules);
   const problem = checked && dirty && 'reason' in result ? result : null;
   const change = (index: number, rule: Partial<FallbackDraft>) => onDraft(rules.with(index, { ...rules[index], ...rule }));

@@ -257,18 +257,20 @@ run = [
   set -e
   empty_spa="$(mktemp -d)"
   trap 'rm -rf "$empty_spa"' EXIT
-  env -u WYRD_REQUIRE_SPA WYRD_SPA_DIST_DIR="$empty_spa" cargo build --locked -p wyrd-server --bin wyrd-server --tests
+  env -u WYRD_REQUIRE_SPA WYRD_SPA_DIST_DIR="$empty_spa" cargo build --locked -p wyrd-server --bin wyrd-server -p workspace-hack -p wyrd-testing
   mkdir -p target/test-fixtures
   mv "${CARGO_TARGET_DIR:-target}/debug/wyrd-server" target/test-fixtures/wyrd-server-unembedded
   """,
-  # --tests puts the dev-only workspace-hack in the graph, so these binaries
-  # share the test builds' third-party artifacts instead of rebuilding them.
-  "WYRD_REQUIRE_SPA=1 cargo build --locked -p wyrd-cli -p wyrd-server --bins --tests",
+  # Selecting the dev-only workspace-hack and wyrd-testing resolves these binaries with the
+  # test builds' features, so they share its artifacts without linking unused test binaries.
+  # wyrd-server recompiles whenever WYRD_REQUIRE_SPA changes, so the Cargo commands below keep it set.
+  "WYRD_REQUIRE_SPA=1 cargo build --locked -p wyrd-cli -p wyrd-server --bins -p workspace-hack -p wyrd-testing",
   "pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec playwright install --only-shell chromium",
   # The Failures guide's Rust program runs inside a timed window, so it is built here.
-  "cargo build --locked -p wyrd-rust-examples --bin failed_verification_dispatches -p workspace-hack -p wyrd-testing",
-  "WYRD_TEST_UNEMBEDDED_SERVER_BIN=\"$PWD/target/test-fixtures/wyrd-server-unembedded\" cargo nextest run --locked -p wyrd-cli --test cli --run-ignored=all -E 'test(=server_install::install_real_embedded_and_unembedded_server_binaries)'",
-  "WYRD_TEST_UNEMBEDDED_SERVER_BIN=\"$PWD/target/test-fixtures/wyrd-server-unembedded\" scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-cli --test cli --run-ignored=all -E 'test(=pg_tests::init_first_run_is_client_ready) | test(=pg_tests::init_repeat_and_partial_failure_preserve_state) | test(=pg_tests::init_selected_mcp_host_reads) | test(=pg_tests::init_keeps_one_stored_secret_key_for_every_owner) | test(=pg_tests::init_saved_settings_survive_working_directory_change) | test(=pg_tests::guided_init_lifecycle_and_prompt) | test(=pg_tests::init_first_use_discloses_admin_password_once)'",
+  "WYRD_REQUIRE_SPA=1 cargo build --locked -p wyrd-rust-examples --bin failed_verification_dispatches -p workspace-hack -p wyrd-testing",
+  "WYRD_REQUIRE_SPA=1 WYRD_TEST_UNEMBEDDED_SERVER_BIN=\"$PWD/target/test-fixtures/wyrd-server-unembedded\" cargo nextest run --locked -p wyrd-cli --test cli --run-ignored=all -E 'test(=server_install::install_real_embedded_and_unembedded_server_binaries)'",
+  # Each test packs and extracts its own copy of the server binary, so two at a time bounds temporary disk.
+  "WYRD_REQUIRE_SPA=1 WYRD_TEST_UNEMBEDDED_SERVER_BIN=\"$PWD/target/test-fixtures/wyrd-server-unembedded\" scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-cli --test cli --run-ignored=all --test-threads=2 -E 'test(=pg_tests::init_first_run_is_client_ready) | test(=pg_tests::init_repeat_and_partial_failure_preserve_state) | test(=pg_tests::init_selected_mcp_host_reads) | test(=pg_tests::init_keeps_one_stored_secret_key_for_every_owner) | test(=pg_tests::init_saved_settings_survive_working_directory_change) | test(=pg_tests::guided_init_lifecycle_and_prompt) | test(=pg_tests::init_first_use_discloses_admin_password_once)'",
   "scripts/postgres/with-test-postgres.sh -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_installed_cli_guided_setup",
   "scripts/postgres/with-test-postgres.sh -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_standalone_examples_use_saved_local_setup",
   "scripts/postgres/with-test-postgres.sh -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_failed_verification_pages_on_call_across_restart",

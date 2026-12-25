@@ -148,6 +148,7 @@ import type {
   OperatorConnectionPage,
   OperatorConnectionQuery,
   OperatorConnectionView,
+  OperatorResourcesView,
   PasswordChangeRequest,
   PasswordLoginRequest,
   PasswordResetCodeRequest,
@@ -178,6 +179,7 @@ import type {
   PublicationSelector,
   PutRoleRequest,
   PutTableExpirationRequest,
+  PutTenantResourcesRequest,
   RegisterPlatformAdminRequest,
   RegisterPlatformAdminResponse,
   RelatedCardsRequest,
@@ -290,6 +292,12 @@ function parseExactIntegers(text: string): unknown {
   return JSON.parse(text, exact as (key: string, value: unknown) => unknown);
 }
 
+/** `JSON.stringify` writing each exact `bigint` as the integer literal it was read from. */
+function stringifyExact(body: unknown): string {
+  const { rawJSON } = JSON as unknown as { rawJSON: (text: string) => unknown };
+  return JSON.stringify(body, (_key, value: unknown) => (typeof value === 'bigint' ? rawJSON(String(value)) : value));
+}
+
 /**
  * Execute one same-origin fetch, surfacing abort, network failure, server
  * problems, unexpected 2xx status codes, and malformed JSON bodies distinctly.
@@ -312,7 +320,7 @@ async function sendSameOrigin(
         ...(options.body !== undefined && { 'content-type': 'application/json' }),
         ...(options.createOnly && { 'if-none-match': '*' }),
       },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      body: options.body === undefined ? undefined : stringifyExact(options.body),
       signal: options.signal,
     });
   } catch (cause) {
@@ -2125,6 +2133,20 @@ export async function getPlatformTenants(query: TenantListQuery, signal?: AbortS
 /** `PUT /platform/tenants/{id}/status` (200). */
 export async function putTenantStatus(tenantId: string, body: SetTenantStatusRequest): Promise<void> {
   await sendSameOrigin('PUT', `/platform/tenants/${encodeURIComponent(tenantId)}/status`, 200, { body, expectEmpty: true });
+}
+
+const tenantPolicyPath = (tenantId: string) => `/platform/tenants/${encodeURIComponent(tenantId)}/policy`;
+
+/** `GET /platform/tenants/{id}/policy` (200). */
+export async function getTenantResources(tenantId: string, signal?: AbortSignal): Promise<OperatorResourcesView> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantPolicyPath(tenantId), 200, { signal, exactIntegers: true }), 200);
+  if (typeof raw.revision !== 'string' || !isRecord(raw.resources) || !Array.isArray(raw.budgets) || !isRecord(raw.usage)) malformed(200);
+  return raw as unknown as OperatorResourcesView;
+}
+
+/** `PUT /platform/tenants/{id}/policy` (200): refused when the policy moved past `expected_revision`. */
+export async function putTenantResources(tenantId: string, body: PutTenantResourcesRequest): Promise<void> {
+  await sendSameOrigin('PUT', tenantPolicyPath(tenantId), 200, { body });
 }
 
 /** `POST /platform/tenants/reservations` (201). */

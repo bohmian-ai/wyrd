@@ -146,3 +146,18 @@ filtered Identity UI. Merged cleanly with `e08e54fa16` and ran the combined
 `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`, and clippy on
 touched crates. Evidence is recorded in
 [TASK-019-access.md](tasks/TASK-019-access.md).
+
+## TASK-027 · Quotas
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `08c3da6b482b94566f15d63cc784e50a5f4455d8` (base
+`5d612893f3`, Round-1 `d2e0b9ce8f`, Round-2 `1324cda733`) after closing all
+Round-1 and Round-2 findings (single-wave concurrent operator read with
+lock-held concurrency test, metered Free-overshoot proof, unfiltered browser
+request + Oracle submission probe, and seeded 2,000-tenant / 20,000-rule
+`EXPLAIN` plan test in `vala-sql`). `STORE-1` migration
+`20261207100000_tenant_plan_resources.sql` passed review. Merged cleanly with
+`6b6b6212c3` and reverified `codegen:check`, `ui:check`, `ui:build:spa`,
+`fmt:check`, `check:tenant-isolation`, clippy on touched crates, and
+`migrations_apply_and_are_idempotent`. Evidence is recorded in
+[TASK-027-quotas.md](tasks/TASK-027-quotas.md).

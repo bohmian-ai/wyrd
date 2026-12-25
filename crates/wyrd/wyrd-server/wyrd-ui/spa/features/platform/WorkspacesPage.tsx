@@ -4,6 +4,7 @@
  * workspace gives the operator neither a credential nor membership.
  */
 import { useState, type FormEvent } from 'react';
+import { Link } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Building2, Clock, Plus, ShieldCheck } from 'lucide-react';
 import type { ProvisionedTenant, ReservedTenant, TenantListQuery } from '@spa/generated/contracts';
@@ -12,7 +13,7 @@ import { PRIMARY } from '@spa/components/settings/controls';
 import { fmtTimestamp, readTimeZoneMode } from '@spa/lib/time';
 import { deleteOwnerInvitation, postOwnerInvitation, postTenantReservation, putTenantStatus } from '@spa/lib/http';
 import { emailError, slugError, slugify } from '@spa/lib/onboarding';
-import { DIRECTORY_PAGE, platformKeys, platformTenantsOptions } from '@spa/lib/platform';
+import { DIRECTORY_PAGE, PLATFORM_TENANTS, platformKeys, platformTenantsOptions } from '@spa/lib/platform';
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { useSend } from './confirm';
 import { Access, DecisionDialog, Directory, Emblem, Facts, Lifecycle, useDirectorySearch, type Decision } from './directory';
@@ -240,6 +241,11 @@ function Inspector({
               Revoke invitation
             </Button>
           </>
+        )}
+        {!tenant.protected && (tenant.status === 'active' || tenant.status === 'suspended') && (
+          <Link to={`${PLATFORM_TENANTS}/${tenant.id}/resources`} className={CONTROL}>
+            Resource limits
+          </Link>
         )}
         {!tenant.protected && tenant.status === 'active' && (
           <Button type="button" variant="danger" onClick={() => onStatus('suspended')}>

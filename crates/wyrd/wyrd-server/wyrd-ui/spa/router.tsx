@@ -640,6 +640,7 @@ export function createSpaRouter(controller: SessionController) {
       ...platformPage('/tenants', () => import('./features/platform/WorkspacesPage')),
       validateSearch: parseDirectorySearch,
     }),
+    createRoute(platformPage('/tenants/$tenantId/resources', () => import('./features/platform/ResourcesPage'))),
     createRoute({
       ...platformPage('/admins', () => import('./features/platform/AdminsPage')),
       validateSearch: parseDirectorySearch,

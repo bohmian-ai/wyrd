@@ -87,7 +87,7 @@ async function shown(status: Partial<SubscriptionStatus>) {
 
 test.each<[string, Partial<SubscriptionStatus>]>([
   ['on offer', { offers: [{ ...OFFER, plan: PLAN }] }],
-  ['scheduled', { term: { ...TERM, scheduled: { request_id: TERM.operation_id!, created_by: TERM.operation_id!, plan: PLAN, created_at: AT } } }],
+  ['scheduled', { term: { ...TERM, scheduled: { schedule_id: TERM.operation_id!, request_id: TERM.operation_id!, created_by: TERM.operation_id!, plan: PLAN, created_at: AT } } }],
   ['bought', { term: TERM }],
 ])('a plan %s shows every digit it charges', async (_, status) => {
   const { host } = await shown(status);
@@ -141,14 +141,15 @@ test.each<[string, BillingReceipt | null, BillingReceipt | null, string[]]>([
       currency: 'USD',
       lines: [
         { ...line, kind: 'renewal', amount: '15' },
-        { ...line, kind: 'excess', amount: '0.59' },
+        { ...line, kind: 'excess', plan: 'retired', bytes: 1.5 * GIB, amount: '0.39' },
+        { ...line, kind: 'excess', bytes: 0.5 * GIB, amount: '0.2' },
       ],
       subtotal: '15.59',
       excess_withheld: false,
       receipt,
     },
-    credits: [{ credit_id: TERM.operation_id!, created_at: AT, amount: '0.2', receipt: returned }],
+    credits: [{ credit_id: TERM.operation_id!, created_at: AT, prior_period: false, amount: '0.2', receipt: returned }],
     undercharge: { amount: '1', noticed_at: AT },
   });
-  for (const text of ['$0.59', '$15.59', '$1.00 will be added to the invoice after Feb 1, 2026', ...texts]) expect(host.textContent).toContain(text);
+  for (const text of ['$15.00Metered', '$0.39retired · 1.5 GiB extra', '$0.20Metered · 0.5 GiB extra', '$15.59', '$1.00 will be added to the invoice after Feb 1, 2026', ...texts]) expect(host.textContent).toContain(text);
 });

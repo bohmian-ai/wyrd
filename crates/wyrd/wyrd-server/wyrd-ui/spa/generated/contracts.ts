@@ -3212,6 +3212,11 @@ export interface CycleCredit {
    */
   readonly credit_id: string;
   /**
+   * Whether it returns the invoice's prior-period line, not what the invoice
+   * charged for the cycle it closed.
+   */
+  readonly prior_period: boolean;
+  /**
    * The billing authority's receipt; absent until it accepted the credit.
    */
   readonly receipt?: BillingReceipt | null;
@@ -16573,6 +16578,11 @@ export interface ScheduledChange {
    * Request that scheduled it.
    */
   readonly request_id: string;
+  /**
+   * This schedule's own identity, minted by the server and never used again;
+   * undoing the change names it.
+   */
+  readonly schedule_id: string;
 }
 
 /**

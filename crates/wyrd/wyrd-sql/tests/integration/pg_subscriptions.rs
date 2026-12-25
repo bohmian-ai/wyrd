@@ -277,12 +277,18 @@ mod pg_tests {
                 .expect("answers"),
             "the quote is outdated once used"
         );
-        for (request, undone) in [
-            (Uuid::now_v7(), false),
-            (cancel.request_id, true),
+        let waiting = status(&mut conn, tenant)
+            .await
+            .expect("reads")
+            .expect("workspace");
+        let scheduled = waiting.cycle().and_then(|cycle| cycle.scheduled.clone());
+        let scheduled = scheduled.expect("scheduled").schedule_id;
+        for (schedule_id, undone) in [
             (cancel.request_id, false),
+            (scheduled, true),
+            (scheduled, false),
         ] {
-            let answer = undo(&mut conn, tenant, request).await.expect("answers");
+            let answer = undo(&mut conn, tenant, schedule_id).await.expect("answers");
             assert_eq!(answer, undone, "only the scheduled change is undone");
         }
         let after = status(&mut conn, tenant)

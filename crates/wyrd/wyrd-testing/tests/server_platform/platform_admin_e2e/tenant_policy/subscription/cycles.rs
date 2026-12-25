@@ -14,7 +14,7 @@ use wyrd_spec::gateway::CurrencyCode;
 use wyrd_spec::subscription::{
     BillingReceipt, InvoiceLineKind, SubscriptionChange, SubscriptionOffer,
 };
-use wyrd_testing::billing::BillingLedger;
+use wyrd_testing::billing::{BillingDocument, BillingLedger};
 
 use super::*;
 
@@ -641,6 +641,101 @@ async fn late_upgrade(
     (srv, admin, simulator, seen)
 }
 
+/// An upgrade paid inside a cycle is confirmed only after that cycle's $51
+/// invoice was paid and its $1 shortfall went onto the next, unpaid one. The
+/// $49 then owed returns $2 as a refund of the first invoice and takes the $1
+/// off the second, which is where it was charged.
+///
+/// # Panics
+/// Panics when a credit reaches the other invoice, differs or is repeated.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reversed_shortfall_is_credited_to_the_invoice_that_added_it() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let admin = user(&srv, "reversal-admin", &["admin"]).await;
+    let bought = subscribe(&srv, &simulator, &admin, "individual").await;
+    let term = bought.term.expect("the paid term");
+    let now = Utc::now().trunc_subsecs(6);
+    let middle = term.starts_at + (term.ends_at - term.starts_at) / 2;
+    age(&srv, middle - now).await;
+    let quoted = status(&srv, &admin).await;
+    let left = quoted.term.as_ref().expect("the term").ends_at - now;
+    let upgrade = started(change(&srv, &admin, &quoted, "team").await);
+
+    let shift = left + TimeDelta::hours(25);
+    let paid_at = now - shift;
+    accept(&srv, paid_at - TimeDelta::days(1), 1, 25 * GIB).await;
+    accept(&srv, paid_at + TimeDelta::days(1), 1, 36 * GIB).await;
+    age(&srv, shift).await;
+    let first = reconciled(&srv, &admin, |seen| {
+        receipt(seen).is_some_and(|receipt| receipt.paid_at.is_some())
+    })
+    .await;
+    assert_eq!(
+        lines(&first),
+        [
+            (InvoiceLineKind::Renewal, "15".to_owned()),
+            (InvoiceLineKind::Excess, "36".to_owned())
+        ]
+    );
+    accept(&srv, paid_at + TimeDelta::days(2), 1, GIB).await;
+    reconciled(&srv, &admin, |seen| seen.undercharge.is_some()).await;
+
+    let first = first.invoice.expect("issued").invoice_id;
+    simulator.collect_later();
+    end_period(&srv).await;
+    let second = reconciled(&srv, &admin, |seen| {
+        receipt(seen).is_some() && seen.invoice.as_ref().is_some_and(|i| i.invoice_id != first)
+    })
+    .await;
+    assert_eq!(
+        lines(&second),
+        [
+            (InvoiceLineKind::Renewal, "15".to_owned()),
+            (InvoiceLineKind::PriorPeriod, "1".to_owned())
+        ]
+    );
+    let second = second.invoice.expect("issued").invoice_id;
+
+    simulator.set_now(paid_at);
+    simulator.confirm(upgrade);
+    simulator.set_now(Utc::now().trunc_subsecs(6));
+    let credited =
+        |seen: &SubscriptionStatus| seen.credits.iter().any(|credit| credit.receipt.is_some());
+    reconciled(&srv, &admin, credited).await;
+    let seen = reconciled(&srv, &admin, credited).await;
+    let shown: Vec<_> = seen
+        .credits
+        .iter()
+        .map(|credit| (credit.amount.as_str(), credit.prior_period))
+        .collect();
+    assert_eq!(shown, [("1", true)], "shown with the invoice it reduces");
+    let mut credits: Vec<_> = simulator
+        .documents()
+        .into_iter()
+        .filter_map(|document| match document {
+            BillingDocument::Credit(credit) => {
+                Some((credit.invoice_id, credit.amount.as_str().to_owned()))
+            }
+            BillingDocument::Invoice(_) => None,
+        })
+        .collect();
+    credits.sort();
+    assert_eq!(
+        credits,
+        [(first, "2".to_owned()), (second, "1".to_owned())],
+        "each invoice returns only what it charged"
+    );
+    assert_eq!(
+        simulator.ledger(),
+        BillingLedger {
+            collected: "51".to_owned(),
+            refunded: "2".to_owned(),
+            outstanding: "15".to_owned(),
+        }
+    );
+}
+
 /// A cheaper plan waits for renewal, asks the authority nothing, blocks another
 /// change and can be undone by any administrator who saw it, never once another
 /// replaced it. Cancelling warns about shorter retention, keeps
@@ -696,28 +791,26 @@ async fn a_lower_plan_waits_for_renewal_and_can_be_undone() {
         let uri = format!("{SCHEDULED}/{}", change.as_str().expect("an id"));
         answered(&srv, jwt, Method::DELETE, &uri, None).await
     };
-    // Both saw the first change. One undoes it and the other replaces it, so
-    // what the first still shows is no longer theirs to undo.
-    let seen = request["request_id"].clone();
+    // Both saw the first change. One undoes it and replaces it under the same
+    // request id, so what the first still shows is no longer theirs to undo.
+    let shown = |seen: SubscriptionStatus| {
+        let change = seen.term.and_then(|term| term.scheduled);
+        json!(change.expect("a scheduled change").schedule_id)
+    };
+    let seen = shown(waiting);
     assert_eq!(
         undo(&admin, &json!("latest")).await,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(undo(&second, &seen).await, StatusCode::NO_CONTENT);
-    let replacement = quote(&status(&srv, &second).await, "individual");
+    let mut replacement = quote(&status(&srv, &second).await, "individual");
+    replacement["request_id"] = request["request_id"].clone();
     let (code_, body) = start(&srv, &second, &replacement).await;
     assert_eq!(code_, StatusCode::CREATED, "{body}");
     assert_eq!(undo(&admin, &seen).await, StatusCode::CONFLICT);
-    let kept = status(&srv, &admin).await.term.and_then(|t| t.scheduled);
-    assert_eq!(
-        kept.map(|change| json!(change.request_id)),
-        Some(replacement["request_id"].clone()),
-        "the replacement stays"
-    );
-    assert_eq!(
-        undo(&admin, &replacement["request_id"]).await,
-        StatusCode::NO_CONTENT
-    );
+    let kept = shown(status(&srv, &admin).await);
+    assert_ne!(kept, seen, "the replacement stays, under its own identity");
+    assert_eq!(undo(&admin, &kept).await, StatusCode::NO_CONTENT);
     let undone = status(&srv, &admin).await;
     assert_eq!(
         settled_terms(&undone)[1],

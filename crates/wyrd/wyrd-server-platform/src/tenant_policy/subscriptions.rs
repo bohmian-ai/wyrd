@@ -856,8 +856,7 @@ async fn change_subscription(
     ))
 }
 
-/// Drop the change one request scheduled for the end of the caller workspace's
-/// cycle. The cycle keeps its plan, dates, use and allowance; nothing is
+/// Drop one scheduled change for the end of the caller workspace's cycle. The cycle keeps its plan, dates, use and allowance; nothing is
 /// charged. A change another administrator scheduled since is never dropped.
 ///
 /// # Errors
@@ -865,12 +864,12 @@ async fn change_subscription(
 /// applied, was dropped or was replaced, or when the store is unavailable.
 #[utoipa::path(
     delete,
-    path = "/tenant/subscription/scheduled/{request_id}",
-    params(("request_id" = Uuid, Path, description = "The scheduled change's request_id, as the \
+    path = "/tenant/subscription/scheduled/{schedule_id}",
+    params(("schedule_id" = Uuid, Path, description = "The scheduled change's schedule_id, as the \
         subscription read shows it")),
     responses(
         (status = 204, description = "That change is no longer scheduled"),
-        (status = 400, description = "The request id is not a UUID (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 400, description = "The schedule id is not a UUID (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
@@ -897,23 +896,23 @@ async fn undo_scheduled_change(
         "tenant.subscription.undo",
         "tenant_policy",
     )?;
-    let Path((_, request_id)) = path.map_err(|_| WyrdError::Validation {
-        message: "request_id is not a UUID".to_owned(),
-        details: json!({ "field": "request_id" }),
+    let Path((_, schedule_id)) = path.map_err(|_| WyrdError::Validation {
+        message: "schedule_id is not a UUID".to_owned(),
+        details: json!({ "field": "schedule_id" }),
     })?;
     let operator = operator_pool(&state)?;
     let mut conn = operator
         .begin_platform_audited()
         .await
         .map_err(unavailable)?;
-    let undone = subscriptions::undo(&mut conn, caller.data_tenant_id, request_id)
+    let undone = subscriptions::undo(&mut conn, caller.data_tenant_id, schedule_id)
         .await
         .map_err(unavailable)?;
     conn.commit().await.map_err(unavailable)?;
     if undone {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(conflict("request_id", "this change is not scheduled any more").into())
+        Err(conflict("schedule_id", "this change is not scheduled any more").into())
     }
 }
 

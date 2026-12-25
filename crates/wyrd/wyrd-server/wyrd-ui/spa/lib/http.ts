@@ -1594,9 +1594,9 @@ export async function postSubscription(tenantKey: string, body: ChangeSubscripti
   return raw as unknown as ChangeSubscriptionResponse;
 }
 
-/** `DELETE /v1/tenants/{tenantKey}/tenant/subscription/scheduled/{request_id}` (204): keeps the current plan past the end of its cycle, unless the scheduled change is no longer that one. */
-export async function deleteScheduledSubscription(tenantKey: string, requestId: string): Promise<void> {
-  await sendSameOrigin('DELETE', tenantApi(tenantKey, `/tenant/subscription/scheduled/${encodeURIComponent(requestId)}`), 204, { expectEmpty: true });
+/** `DELETE /v1/tenants/{tenantKey}/tenant/subscription/scheduled/{schedule_id}` (204): keeps the current plan past the end of its cycle, unless the scheduled change is no longer that one. */
+export async function deleteScheduledSubscription(tenantKey: string, scheduleId: string): Promise<void> {
+  await sendSameOrigin('DELETE', tenantApi(tenantKey, `/tenant/subscription/scheduled/${encodeURIComponent(scheduleId)}`), 204, { expectEmpty: true });
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */

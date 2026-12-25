@@ -758,6 +758,7 @@ pub async fn schedule(
     .bind(tenant.as_uuid())
     .bind(cycle.starts_at)
     .bind(Json(ScheduledChange {
+        schedule_id: Uuid::now_v7(),
         request_id: quote.request_id,
         created_by: quote.principal,
         plan: plan.clone(),
@@ -769,10 +770,11 @@ pub async fn schedule(
     Ok(true)
 }
 
-/// Drops the change `request_id` scheduled for the end of `tenant`'s current
-/// cycle, in the caller's operator transaction; the cycle, its use and its
-/// grants stay as they are. Returns `false`, changing nothing, when that change
-/// is no longer the scheduled one, so nobody undoes a change they never saw.
+/// Drops the change scheduled as `schedule_id` for the end of `tenant`'s
+/// current cycle, in the caller's operator transaction; the cycle, its use and
+/// its grants stay as they are. Returns `false`, changing nothing, when that is
+/// no longer the scheduled one, so nobody undoes a change they never saw, even
+/// one whose client sent the same request id again.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement, including outside an
@@ -780,16 +782,16 @@ pub async fn schedule(
 pub async fn undo(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
-    request_id: Uuid,
+    schedule_id: Uuid,
 ) -> Result<bool, Error> {
     lock_policy(conn, tenant).await?;
     let undone = sqlx::query(
         "UPDATE wyrd.subscription_cycles SET scheduled = NULL
-          WHERE data_tenant_id = $1 AND scheduled->>'request_id' = $2::text
+          WHERE data_tenant_id = $1 AND scheduled->>'schedule_id' = $2::text
             AND ends_at > statement_timestamp()",
     )
     .bind(tenant.as_uuid())
-    .bind(request_id.to_string())
+    .bind(schedule_id.to_string())
     .execute(&mut **conn.transaction())
     .await?
     .rows_affected()

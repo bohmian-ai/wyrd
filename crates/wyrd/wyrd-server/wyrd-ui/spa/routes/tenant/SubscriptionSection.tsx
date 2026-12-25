@@ -99,7 +99,7 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
     // The change may have been reserved before it failed, and a refused quote needs a new one.
     onError: reread,
   });
-  const undo = useMutation({ mutationFn: (requestId: string) => deleteScheduledSubscription(session.tenant, requestId), onSettled: reread });
+  const undo = useMutation({ mutationFn: (scheduleId: string) => deleteScheduledSubscription(session.tenant, scheduleId), onSettled: reread });
   const busy = change.isPending || undo.isPending;
   const failed = change.error ?? undo.error;
   const status = query.data;
@@ -179,7 +179,7 @@ export function SubscriptionSection({ session }: { readonly session: BrowserSess
               title={`${term.scheduled.plan.label} starts ${DATE.format(Date.parse(term.ends_at))}`}
               detail={`${term.plan.label} stays until then. ${terms(term.scheduled.plan)}.`}
             >
-              <Button type="button" size="xs" disabled={busy} onClick={() => undo.mutate(term.scheduled!.request_id)}>
+              <Button type="button" size="xs" disabled={busy} onClick={() => undo.mutate(term.scheduled!.schedule_id)}>
                 {undo.isPending ? 'Undoing…' : `Keep ${term.plan.label}`}
               </Button>
             </Notice>
@@ -469,6 +469,7 @@ function Preview({
 function Invoice({ invoice, status }: { readonly invoice: CycleInvoice; readonly status: SubscriptionStatus }) {
   const { currency, receipt } = invoice;
   const owed = Number(invoice.subtotal) > 0;
+  const sold = [status.term?.plan, status.pending?.plan, ...status.offers.map(({ plan }) => plan)];
   return (
     <Panel title="Latest invoice">
       <KeyValueList
@@ -478,6 +479,10 @@ function Invoice({ invoice, status }: { readonly invoice: CycleInvoice; readonly
             value: (
               <>
                 {fmtExact(line.amount, currency)}
+                <span className={`${NOTE} block`}>
+                  {sold.find((plan) => plan?.name === line.plan)?.label ?? line.plan}
+                  {line.bytes != null && ` · ${fmtCapacity(line.bytes)} extra`}
+                </span>
                 <span className={`${NOTE} block`}>
                   <Day at={line.from} /> to <Day at={line.to} />
                 </span>

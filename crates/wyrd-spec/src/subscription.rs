@@ -379,6 +379,9 @@ pub struct SubscriptionUsage {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ScheduledChange {
+    /// This schedule's own identity, minted by the server and never used again;
+    /// undoing the change names it.
+    pub schedule_id: Uuid,
     /// Request that scheduled it.
     pub request_id: Uuid,
     /// Administrator who scheduled it.
@@ -488,6 +491,9 @@ pub struct CycleCredit {
     pub credit_id: Uuid,
     /// When the overcharge was found.
     pub created_at: DateTime<Utc>,
+    /// Whether it returns the invoice's prior-period line, not what the invoice
+    /// charged for the cycle it closed.
+    pub prior_period: bool,
     /// Amount returned, before tax.
     pub amount: Decimal,
     /// The billing authority's receipt; absent until it accepted the credit.

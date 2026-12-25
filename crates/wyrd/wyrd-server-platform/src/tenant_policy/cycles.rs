@@ -288,6 +288,51 @@ pub(super) fn term(row: &SubscriptionStatusRow) -> Result<Option<SubscriptionTer
     }))
 }
 
+/// What `cycle` owes now that `next` renewed it, and whether its excess is left
+/// out because its usage is not verified.
+///
+/// # Errors
+/// Returns `Internal` when a stored cycle has no terms.
+fn owed(
+    cycle: &SubscriptionCycleRow,
+    next: &SubscriptionCycleRow,
+) -> Result<(Vec<InvoiceLine>, bool), WyrdError> {
+    let renewal = next.segments.first().ok_or_else(corrupt)?;
+    let mut lines = Vec::new();
+    if renewal.plan.is_paid() {
+        lines.push(InvoiceLine {
+            kind: InvoiceLineKind::Renewal,
+            from: next.starts_at,
+            to: next.ends_at,
+            plan: renewal.plan.name.clone(),
+            bytes: None,
+            amount: renewal.base_amount.clone(),
+        });
+    }
+    let excess = cycle
+        .usage
+        .as_ref()
+        .filter(|usage| usage.complete)
+        .and_then(|usage| CycleCharges::new(&cycle.segments, &usage.accepted_bytes))
+        .map(|charges| charges.invoice_lines(cycle.starts_at, cycle.ends_at));
+    let withheld = excess.is_none();
+    lines.extend(excess.into_iter().flatten());
+    Ok((lines, withheld))
+}
+
+/// What `cycle`'s invoice charges less what was credited since: its
+/// prior-period line, or everything else on it.
+fn billed(cycle: &SubscriptionCycleRow, prior_period: bool) -> GatewayCost {
+    let lines = cycle.invoice.iter().flat_map(|invoice| &invoice.lines);
+    let credits = cycle.credits.iter();
+    sum(lines
+        .filter(|line| (line.kind == InvoiceLineKind::PriorPeriod) == prior_period)
+        .map(|line| &line.amount))
+    .saturating_sub(&sum(credits
+        .filter(|credit| credit.prior_period == prior_period)
+        .map(|credit| &credit.amount)))
+}
+
 /// Bills an ended `cycle` as far as `now` allows, and says when to look again;
 /// `None` once nothing about it can change.
 ///
@@ -295,7 +340,10 @@ pub(super) fn term(row: &SubscriptionStatusRow) -> Result<Option<SubscriptionTer
 /// next cycle's price, the closed cycle's excess, and a shortfall `previous`
 /// was noticed to have. Excess that could not be verified by then is left out.
 /// Later measurements never change it. An overcharge becomes a credit for
-/// exactly the difference, so a full reversal nets to zero. A shortfall is
+/// exactly the difference, so a full reversal nets to zero. It credits the
+/// invoice that charged it: a shortfall of `previous` that this invoice added
+/// and that is owed no more is returned here, before anything on the invoice of
+/// `previous` is. A shortfall is
 /// noticed for the next invoice only while that invoice's cycle still runs, and
 /// waived otherwise. An unpaid invoice is followed until it is paid, however
 /// long ago corrections ended.
@@ -322,29 +370,11 @@ pub(super) fn settle(
     let Some(next) = next else {
         return Ok(Some(RETRY_INTERVAL));
     };
-    let renewal = next.segments.first().ok_or_else(corrupt)?;
+    let renewal = &next.segments.first().ok_or_else(corrupt)?.plan;
     let currency = plan.pricing.currency.clone();
-    let excess = cycle
-        .usage
-        .as_ref()
-        .filter(|usage| usage.complete)
-        .and_then(|usage| CycleCharges::new(&cycle.segments, &usage.accepted_bytes))
-        .map(|charges| charges.invoice_lines(cycle.starts_at, cycle.ends_at));
-    let mut lines = Vec::new();
-    if renewal.plan.is_paid() {
-        lines.push(InvoiceLine {
-            kind: InvoiceLineKind::Renewal,
-            from: next.starts_at,
-            to: next.ends_at,
-            plan: renewal.plan.name.clone(),
-            bytes: None,
-            amount: renewal.base_amount.clone(),
-        });
-    }
-    let excess_withheld = excess.is_none();
-    lines.extend(excess.into_iter().flatten());
+    let (mut lines, excess_withheld) = owed(cycle, next)?;
 
-    let Some(invoice) = &cycle.invoice else {
+    if cycle.invoice.is_none() {
         if now < cycle.ends_at + RECONCILIATION_WINDOW {
             return Ok(Some(CLOSING_INTERVAL));
         }
@@ -370,29 +400,14 @@ pub(super) fn settle(
             receipt: None,
         }));
         return Ok(Some(RETRY_INTERVAL));
-    };
+    }
 
-    let prior = |line: &&InvoiceLine| line.kind == InvoiceLineKind::PriorPeriod;
+    let mut credits = Vec::new();
     if !excess_withheld && now < next.ends_at + CORRECTION_LIMIT {
         let owed = sum(lines.iter().map(|line| &line.amount));
-        let carried = next.invoice.iter().flat_map(|invoice| &invoice.lines);
-        let billed = sum(invoice
-            .lines
-            .iter()
-            .filter(|line| !prior(line))
-            .chain(carried.filter(prior))
-            .map(|line| &line.amount))
-        .saturating_sub(&sum(cycle.credits.iter().map(|credit| &credit.amount)));
-        let over = billed.saturating_sub(&owed);
-        if !over.is_zero() {
-            cycle.credits.push(CycleCredit {
-                credit_id: Uuid::now_v7(),
-                created_at: now,
-                amount: over.to_decimal(),
-                receipt: None,
-            });
-        }
-        if next.invoice.is_none() && now < next.ends_at && renewal.plan.is_paid() {
+        let billed = billed(cycle, false);
+        credits.push((false, billed.saturating_sub(&owed)));
+        if next.invoice.is_none() && now < next.ends_at && renewal.is_paid() {
             let short = owed.saturating_sub(&billed).to_decimal();
             let noticed = cycle.undercharge.take();
             cycle.undercharge = noticed
@@ -405,8 +420,28 @@ pub(super) fn settle(
                 });
         }
     }
-    let correctable = now < next.ends_at + RECONCILIATION_WINDOW
-        || (renewal.plan.is_paid() && next.invoice.is_none());
+    if let Some(previous) = previous.filter(|_| now < cycle.ends_at + CORRECTION_LIMIT) {
+        let (lines, withheld) = owed(previous, cycle)?;
+        if !withheld {
+            // What the previous cycle's own invoice does not already cover.
+            let still =
+                sum(lines.iter().map(|line| &line.amount)).saturating_sub(&billed(previous, false));
+            credits.push((true, billed(cycle, true).saturating_sub(&still)));
+        }
+    }
+    for (prior_period, over) in credits {
+        if !over.is_zero() {
+            cycle.credits.push(CycleCredit {
+                credit_id: Uuid::now_v7(),
+                created_at: now,
+                prior_period,
+                amount: over.to_decimal(),
+                receipt: None,
+            });
+        }
+    }
+    let correctable =
+        now < next.ends_at + RECONCILIATION_WINDOW || (renewal.is_paid() && next.invoice.is_none());
     Ok(if unsent(cycle).next().is_some() {
         Some(RETRY_INTERVAL)
     } else if !correctable && !unpaid(cycle) {
@@ -604,8 +639,16 @@ mod tests {
         // A reversal now returns what the next invoice added, and no more.
         measure(&mut closed, 0, true);
         settle(&mut closed, None, Some(&next), hour(1600)).expect("settles");
-        let credits: Vec<_> = closed.credits.iter().map(|c| c.amount.as_str()).collect();
-        assert_eq!(credits, ["2"]);
+        assert!(closed.credits.is_empty(), "its own invoice never had it");
+        for _ in 0..2 {
+            settle(&mut next, Some(&closed), Some(&last), hour(1600)).expect("settles");
+        }
+        let credits: Vec<_> = next
+            .credits
+            .iter()
+            .map(|credit| (credit.amount.as_str(), credit.prior_period))
+            .collect();
+        assert_eq!(credits, [("2", true)], "credited where it was charged");
     }
 
     /// An accepted invoice is asked about until it is paid, long after

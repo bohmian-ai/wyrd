@@ -540,8 +540,8 @@ test('hosted: a renewed workspace over its seats sees what it paid, what it owes
   await subscription.getByText(/^\$1\.00 will be added to the invoice after /).waitFor();
   const invoice = subscription.getByRole('region', { name: 'Latest invoice' });
   for (const [label, value] of [
-    ['Renewal', /^\$15\.00/],
-    ['Ingress past the allowance', /^\$0\.59/],
+    ['Renewal', /^\$15\.00Individual/],
+    ['Ingress past the allowance', /^\$0\.59Individual · 0\.586 GiB extra/],
     ['Before tax', /^\$15\.59$/],
     ['Tax', /^\$1\.25$/],
     ['Total', /^\$16\.84$/],

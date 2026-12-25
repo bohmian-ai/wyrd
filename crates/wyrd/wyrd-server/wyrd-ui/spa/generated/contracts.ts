@@ -13195,16 +13195,16 @@ export interface UsageBucket {
   /**
    * Exact logical bytes accepted.
    */
-  readonly bytes: number;
+  readonly bytes: number | bigint;
   /**
    * Opaque objects accepted; meter version 1 counts none, since object
    * content is retained storage, not ingress.
    */
-  readonly objects: number;
+  readonly objects: number | bigint;
   /**
    * Rows accepted.
    */
-  readonly rows: number;
+  readonly rows: number | bigint;
   /**
    * Category the data was accepted under.
    */
@@ -13389,7 +13389,7 @@ export interface UsageReport {
   /**
    * Exact logical bytes accepted in the range across every source.
    */
-  readonly total_bytes: number;
+  readonly total_bytes: number | bigint;
   /**
    * Every source's range total, in [`UsageSource::ALL`] order.
    */
@@ -13411,15 +13411,15 @@ export interface UsageSourceTotal {
   /**
    * Exact logical bytes accepted in the range.
    */
-  readonly bytes: number;
+  readonly bytes: number | bigint;
   /**
    * Opaque objects accepted in the range; meter version 1 counts none.
    */
-  readonly objects: number;
+  readonly objects: number | bigint;
   /**
    * Rows accepted in the range.
    */
-  readonly rows: number;
+  readonly rows: number | bigint;
   /**
    * The category.
    */
@@ -13449,12 +13449,12 @@ export interface UsageStorage {
    * Gateway capture content, the measure object capacity limits. Bifrost
    * files are excluded; their storage is included in ingress.
    */
-  readonly standalone_bytes: number;
+  readonly standalone_bytes: number | bigint;
   /**
    * Bytes of every stored object: Bifrost data and metadata files and
    * standalone objects alike.
    */
-  readonly stored_bytes: number;
+  readonly stored_bytes: number | bigint;
 }
 
 /**
@@ -13538,7 +13538,7 @@ export interface UsageSummary {
   /**
    * Exact logical bytes accepted this month across every source.
    */
-  readonly total_bytes: number;
+  readonly total_bytes: number | bigint;
   /**
    * Every source's total this month, in [`UsageSource::ALL`] order.
    */

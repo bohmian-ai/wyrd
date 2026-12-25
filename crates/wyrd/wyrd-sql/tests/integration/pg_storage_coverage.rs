@@ -16,6 +16,10 @@ mod pg_tests {
         claim_storage_revision, close_storage_producer, commit_storage_hours,
         expire_storage_producers, register_storage_producer, storage_coverage,
     };
+    use wyrd_sql::queries::tenant_policies::{
+        ReportedStorageRow, TenantStorageSummaryRow, read_tenant_storage_summary,
+        upsert_tenant_storage_summary,
+    };
 
     /// The largest clock difference these cases accept.
     const BOUND: Duration = Duration::from_secs(5);
@@ -254,6 +258,99 @@ mod pg_tests {
                 .expect("commit runs")
         );
         assert_eq!(coverage(&fixture, tenant).await.uncertain_from, Some(first));
+    }
+
+    /// A report's one statement sees proof withdrawn as soon as a correction
+    /// claims it or a server reports a gap, whatever the last capacity
+    /// measurement was stored beside, and a slower measurement never replaces
+    /// a newer one.
+    #[tokio::test]
+    async fn a_report_reads_the_proof_as_it_stands_and_the_newest_capacity() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let operator = fixture.operator_pool();
+        let tenant = DataTenantId::new(seed(&fixture, "reported").await).expect("tenant id");
+        let report = async || -> ReportedStorageRow {
+            let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+            read_tenant_storage_summary(&mut conn, tenant)
+                .await
+                .expect("report reads")
+                .expect("capacity is measured")
+        };
+        let measure = async |bytes, measured_at| {
+            let summary = TenantStorageSummaryRow {
+                data_tenant_id: tenant.as_uuid(),
+                standalone_bytes: bytes,
+                bifrost_bytes: 0,
+                stored_bytes: bytes,
+                measured_at,
+            };
+            upsert_tenant_storage_summary(operator, &summary)
+                .await
+                .expect("capacity upserts");
+        };
+        let now = micros(Utc::now());
+        measure(10, now).await;
+        assert_eq!(report().await.reconciled_through, None, "nothing is proven");
+
+        let hour = |hours| {
+            DateTime::from_timestamp(now.timestamp().div_euclid(3600) * 3600, 0).expect("in range")
+                - TimeDelta::hours(hours)
+        };
+        let row = covered(&fixture, tenant.as_uuid(), hour(5)).await;
+        let first = claim_storage_revision(operator, tenant.as_uuid(), row.revision, hour(5))
+            .await
+            .expect("claim runs")
+            .expect("the claim wins");
+        commit_storage_hours(operator, tenant.as_uuid(), first, hour(1), now, None)
+            .await
+            .expect("commit runs");
+        measure(20, now + TimeDelta::seconds(1)).await;
+        assert_eq!(report().await.reconciled_through, Some(hour(1)));
+
+        // The correction is claimed and never committed; capacity is untouched.
+        let second = claim_storage_revision(operator, tenant.as_uuid(), first, hour(3))
+            .await
+            .expect("claim runs")
+            .expect("the claim wins");
+        assert_eq!(report().await.reconciled_through, Some(hour(3)));
+
+        // A slower measurement restores neither its bytes nor any proof.
+        measure(10, now).await;
+        let reported = report().await;
+        assert_eq!(reported.summary.standalone_bytes, 20);
+        assert_eq!(reported.reconciled_through, Some(hour(3)));
+
+        // A gap inside an hour cuts the proof back to that hour's start.
+        commit_storage_hours(operator, tenant.as_uuid(), second, hour(1), now, None)
+            .await
+            .expect("commit runs");
+        let producer = Uuid::now_v7();
+        register_storage_producer(operator, producer)
+            .await
+            .expect("producer registers");
+        advance_storage_producer(
+            operator,
+            producer,
+            now,
+            now,
+            BOUND,
+            &[(tenant.as_uuid(), hour(4) + TimeDelta::minutes(30))],
+        )
+        .await
+        .expect("report runs");
+        assert_eq!(report().await.reconciled_through, Some(hour(4)));
+        let gapped = coverage(&fixture, tenant.as_uuid()).await;
+        assert!(
+            begin_storage_coverage(operator, tenant.as_uuid(), &gapped, hour(0))
+                .await
+                .expect("baseline runs")
+        );
+        assert!(
+            !commit_storage_hours(operator, tenant.as_uuid(), second, hour(1), now, None)
+                .await
+                .expect("commit runs"),
+            "a publication from before the baseline cannot commit over it"
+        );
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@
 //! `vala.file_list` for operational visibility only, never counted toward
 //! standalone charges or `object_storage` budgets.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,7 +39,6 @@ use wyrd_server_auth::SystemReadAuthority;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::storage::{ObjectOrigin, ObjectState};
-use wyrd_spec::usage::STORAGE_HOURLY_TABLE;
 use wyrd_sql::OperatorPool;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::storage::admin::coverage::{self, StorageCoverageRow};
@@ -50,8 +49,7 @@ use wyrd_sql::queries::tenant_policies::{
 use wyrd_storage::ObjectAcks;
 
 use crate::state::RegistryState;
-use crate::storage::coverage::CLOCK_BOUND;
-use crate::storage::inventory::{ObjectInventory, at_micros, cell, instant, malformed, text};
+use crate::storage::inventory::{ObjectInventory, at_micros, cell, instant, malformed};
 use crate::storage::lifetimes::{Balance, Effect, HOUR, OriginHour, StorageHours};
 use wyrd_server_outbox::ScribeWrite;
 
@@ -94,9 +92,6 @@ fn floor_hour(at: DateTime<Utc>) -> DateTime<Utc> {
 
 /// One published hour: each origin's measure, and whether it is proven.
 type PublishedHour = (BTreeMap<ObjectOrigin, OriginHour>, bool);
-
-/// One origin's measure in one published hour, and whether it is proven.
-type PublishedRow = (ObjectOrigin, OriginHour, bool);
 
 /// Scheduled hourly storage metering and reconciliation worker.
 pub struct StorageReconciler {
@@ -167,16 +162,7 @@ impl StorageReconciler {
     /// # Errors
     /// Returns a diagnostic string when storage listing or SQL fails.
     async fn measure_capacity(&self, tenant: DataTenantId) -> Result<(), String> {
-        let now = Utc::now();
-        let by_origin = self
-            .state
-            .storage
-            .list_tenant_standalone_usage(tenant)
-            .await
-            .map_err(|error| error.to_string())?;
-        let standalone_bytes = by_origin.values().map(|(bytes, _)| *bytes).sum();
-        let (bifrost_bytes, _) = self.bifrost_file_bytes(tenant).await?;
-        let summary = summary_row(tenant, standalone_bytes, bifrost_bytes, now, None);
+        let summary = self.measure(tenant).await?;
         insert_tenant_storage_summary(&self.operator, &summary)
             .await
             .map_err(|error| error.to_string())
@@ -221,28 +207,44 @@ impl StorageReconciler {
     /// upserts `wyrd.tenant_storage_summary` with both.
     ///
     /// Capacity is refreshed even when metering fails, since budgets depend
-    /// only on it; the summary then keeps the hours already proven.
+    /// only on it. A pass that loses to a newer one changes neither.
     ///
     /// # Errors
     /// Returns a diagnostic string when metering, storage listing, or SQL
     /// fails.
     pub async fn reconcile_tenant(&self, tenant: DataTenantId) -> Result<(), String> {
         let metered = self.meter(tenant).await;
-        let now = Utc::now();
+        let summary = self.measure(tenant).await?;
+        upsert_tenant_storage_summary(&self.operator, &summary)
+            .await
+            .map_err(|error| error.to_string())?;
+        metered
+    }
+
+    /// `tenant`'s stored bytes as listed now, stamped with PostgreSQL's clock
+    /// from before the listing, so a summary is never newer than what it
+    /// counted and two servers' summaries compare on one clock.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when storage listing or SQL fails.
+    async fn measure(&self, tenant: DataTenantId) -> Result<TenantStorageSummaryRow, String> {
+        let measured_at = self.coverage(tenant).await?.read_at;
         let by_origin = self
             .state
             .storage
             .list_tenant_standalone_usage(tenant)
             .await
             .map_err(|error| error.to_string())?;
-        let standalone_bytes: u64 = by_origin.values().map(|(bytes, _)| *bytes).sum();
-        let (bifrost_bytes, _) = self.bifrost_file_bytes(tenant).await?;
-        let proven = self.coverage(tenant).await?.verified_through;
-        let summary = summary_row(tenant, standalone_bytes, bifrost_bytes, now, proven);
-        upsert_tenant_storage_summary(&self.operator, &summary)
-            .await
-            .map_err(|error| error.to_string())?;
-        metered
+        let standalone: u64 = by_origin.values().map(|(bytes, _)| *bytes).sum();
+        let (bifrost, _) = self.bifrost_file_bytes(tenant).await?;
+        let column = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        Ok(TenantStorageSummaryRow {
+            data_tenant_id: tenant.as_uuid(),
+            standalone_bytes: column(standalone),
+            bifrost_bytes: column(bifrost),
+            stored_bytes: column(standalone.saturating_add(bifrost)),
+            measured_at,
+        })
     }
 
     /// `tenant`'s coverage row.
@@ -261,6 +263,8 @@ impl StorageReconciler {
     /// Hours advance to the last whole hour every producer covers and no gap
     /// cuts short. A fact that arrived late reopens the hours from its own
     /// on; they are integrated again and republished only when they differ.
+    /// Once a gap ends the interval, the closed hours past it are published
+    /// as unproven, so a slower reducer's older revision cannot fill them.
     ///
     /// # Errors
     /// Returns a diagnostic string when a read, the publication, or SQL
@@ -271,6 +275,7 @@ impl StorageReconciler {
             return Err("no storage producer is registered".to_owned());
         };
         let reads = StorageReads::resolve(&self.state, tenant).await?;
+        let mut revision = row.revision;
         let limit = floor_hour(row.uncertain_from.map_or(frontier, |gap| gap.min(frontier)));
         if let (Some(covered_from), Some(verified), Some(seen)) = (
             row.covered_from,
@@ -288,29 +293,43 @@ impl StorageReconciler {
                 .map_or(verified, |late| floor_hour(late).min(verified))
                 .min(limit)
                 .max(covered_from);
-            let until = limit.max(verified).min(from + HOUR * MAX_HOURS);
-            if until > from {
+            let until = limit.max(from).min(from + HOUR * MAX_HOURS);
+            let gap = row.uncertain_from.is_some_and(|gap| gap <= frontier);
+            let end = if limit > until {
+                until
+            } else if gap {
+                floor_hour(frontier).max(verified)
+            } else {
+                until.max(verified)
+            };
+            if end > from {
                 let due = DueHours {
-                    opens: from == covered_from,
+                    covered_from,
                     from,
                     until,
-                    limit,
+                    end,
                 };
-                self.publish_hours(tenant, &reads, &row, due).await?;
+                let Some(committed) = self.publish_hours(tenant, &reads, &row, due).await? else {
+                    return Ok(());
+                };
+                revision = committed;
             }
-            if limit > until || row.uncertain_from.is_none_or(|gap| gap > frontier) {
+            if limit > until || !gap {
                 return Ok(());
             }
         }
-        self.begin_baseline(tenant, &reads).await
+        self.begin_baseline(tenant, &reads, revision).await
     }
 
     /// Integrates `tenant`'s `due` hours and publishes them as one revision,
-    /// starting at the first that differs from what is published.
+    /// starting at the first that differs from what is published. Returns the
+    /// revision its result stands at, or `None` when a newer one took over.
     ///
     /// The revision is claimed before the rows are sent and committed after
     /// Scribe accepts them, so a stale reducer moves nothing forward and an
-    /// interrupted one is replaced whole by the next revision.
+    /// interrupted one is replaced whole by the next revision. An hour that
+    /// was withdrawn is therefore sent again even when it reads the same,
+    /// because the revision that withdrew it may still be on its way.
     ///
     /// # Errors
     /// Returns a diagnostic string when a read, the publication, or SQL
@@ -320,33 +339,47 @@ impl StorageReconciler {
         tenant: DataTenantId,
         reads: &StorageReads<'_>,
         row: &StorageCoverageRow,
-        due: DueHours,
-    ) -> Result<(), String> {
-        let hours = reads
-            .integrate(tenant, &due)
-            .await
-            .map_err(|error| format!("integrate storage hours: {error}"))?;
+        mut due: DueHours,
+    ) -> Result<Option<i64>, String> {
+        let hours = loop {
+            let hours = reads
+                .integrate(tenant, &due)
+                .await
+                .map_err(|error| format!("integrate storage hours: {error}"))?;
+            match hours.ambiguous_from {
+                // The conflict reaches into hours published before its second
+                // effect was recorded, so those are withdrawn too.
+                Some(at) if at < due.from && due.from > due.covered_from => {
+                    due.from = floor_hour(at).max(due.covered_from);
+                }
+                _ => break hours,
+            }
+        };
         let proven_until = hours
             .ambiguous_from
-            .map_or(due.limit, |at| floor_hour(at).min(due.limit));
+            .map_or(due.until, |at| floor_hour(at).min(due.until))
+            .max(due.from);
         if let Some(at) = hours.ambiguous_from {
             tracing::warn!(%tenant, %at, "storage effects have no provable order");
         }
         let published = reads
-            .published(tenant, due.from, due.until)
+            .published(tenant, due.from, due.end)
             .await
             .map_err(|error| error.to_string())?;
+        let mut integrated = hours.hours.into_iter();
         let mut start = due.from;
-        let mut measured = Vec::with_capacity(hours.hours.len());
-        for hour in hours.hours {
-            let proven = start + HOUR <= proven_until;
-            // An unproven hour is sent only to withdraw a published one, which
-            // an interrupted pass may have sent without committing.
-            if proven || published.contains_key(&start) {
-                let hour = (hour, proven);
-                if !measured.is_empty() || published.get(&start) != Some(&hour) {
-                    measured.push((start, hour));
-                }
+        let mut measured = Vec::new();
+        while start < due.end {
+            let hour = match integrated.next() {
+                Some(hour) if start < proven_until => (hour, true),
+                _ => (BTreeMap::new(), false),
+            };
+            let settled = row
+                .verified_through
+                .is_some_and(|verified| start < verified)
+                || !hour.1;
+            if !(measured.is_empty() && settled && published.get(&start) == Some(&hour)) {
+                measured.push((start, hour));
             }
             start += HOUR;
         }
@@ -361,7 +394,7 @@ impl StorageReconciler {
             .await
             .map_err(|error| error.to_string())?;
             let Some(claimed) = claimed else {
-                return Ok(());
+                return Ok(None);
             };
             revision = claimed;
             let bifrost = self.bifrost_file_bytes(tenant).await?;
@@ -369,37 +402,47 @@ impl StorageReconciler {
             self.emit_storage_hourly(tenant, publication_id(tenant, revision), rows)
                 .await?;
         }
-        coverage::commit_storage_hours(
+        let committed = coverage::commit_storage_hours(
             &self.operator,
             tenant.as_uuid(),
             revision,
-            proven_until.clamp(due.from, due.until),
+            proven_until,
             row.read_at,
             hours.ambiguous_from,
         )
         .await
         .map_err(|error| error.to_string())?;
-        Ok(())
+        Ok(committed.then_some(revision))
     }
 
     /// Starts a new proven interval for `tenant` at the next hour.
     ///
     /// A complete listing taken now corrects the inventory: a listed object
     /// it lacks, or lists at another size, is recorded as observed now, and
-    /// one it still holds is recorded deleted now. Objects with an effect
-    /// since the listing began are left to that effect, and a file whose
-    /// upload never completed is not storage. Nothing before the new
-    /// interval is ever charged, so an observation's true start is irrelevant.
+    /// one it still holds is recorded deleted now. An object whose last
+    /// effects have no provable order is recorded as listed either way, which
+    /// settles it. Objects with an effect since the listing began are left to
+    /// that effect, and a file whose upload never completed is not storage.
+    /// Nothing before the new interval is ever charged, so an observation's
+    /// true start is irrelevant.
+    ///
+    /// Only the coverage row at `revision`, the one the caller's hours stand
+    /// at, may start the interval; another reducer's leaves the gap to it.
     ///
     /// # Errors
     /// Returns a diagnostic string when the listing, the inventory, or SQL
-    /// fails, or a correction is not acknowledged; the gap stays open.
+    /// fails, an object may still be stored on a backend this server cannot
+    /// list, or a correction is not acknowledged; the gap stays open.
     async fn begin_baseline(
         &self,
         tenant: DataTenantId,
         reads: &StorageReads<'_>,
+        revision: i64,
     ) -> Result<(), String> {
         let row = self.coverage(tenant).await?;
+        if row.revision != revision {
+            return Ok(());
+        }
         let observed_at = row.read_at;
         // ponytail: holds every object of the tenant in memory; merge two
         // ordered streams once a tenant's object count makes that matter.
@@ -409,22 +452,33 @@ impl StorageReconciler {
             .list_tenant_standalone_objects(tenant)
             .await
             .map_err(|error| error.to_string())?;
-        let known = reads
+        let mut known = reads
             .inventory()
             .latest_effects(tenant, observed_at + HOUR, None)
             .await
             .map_err(|error| error.to_string())?;
         let mut corrections = Vec::new();
-        for effect in known {
-            let found = listed.remove(&effect.path).map(|(_, size)| size);
-            // Another server's clock may trail the listing's start.
-            if effect.recorded_at >= observed_at - TimeDelta::seconds(5) {
+        Effect::sort(&mut known);
+        for object in known.chunk_by(|a, b| a.object() == b.object()) {
+            let Some(last) = object.last() else {
+                continue;
+            };
+            let unordered = Effect::first_unordered(object).is_some();
+            if last.backend != self.state.storage.backend() {
+                if unordered || last.state == ObjectState::Completed {
+                    return Err(format!("objects remain on the {} backend", last.backend));
+                }
                 continue;
             }
-            let recorded = (effect.state == ObjectState::Completed)
-                .then(|| u64::try_from(effect.size_bytes).unwrap_or(0));
-            if found != recorded {
-                corrections.push((effect.path, found));
+            let found = listed.remove(&last.path).map(|(_, size)| size);
+            // Another server's clock may trail the listing's start.
+            if last.recorded_at >= observed_at - TimeDelta::seconds(5) {
+                continue;
+            }
+            let recorded = (last.state == ObjectState::Completed)
+                .then(|| u64::try_from(last.size_bytes).unwrap_or(0));
+            if unordered || found != recorded {
+                corrections.push((last.path.clone(), found));
             }
         }
         let unrecorded: Vec<String> = listed.keys().cloned().collect();
@@ -542,17 +596,18 @@ impl StorageReconciler {
     }
 }
 
-/// The hours one publication integrates.
+/// The hours one publication covers: integrated up to `until`, then stated as
+/// unproven up to `end`.
 struct DueHours {
-    /// Whether `from` starts the proven interval, so its opening balance
-    /// comes from the inventory rather than the hour before.
-    opens: bool,
+    /// Start of the proven interval, whose opening balance comes from the
+    /// inventory rather than an hour before.
+    covered_from: DateTime<Utc>,
     /// Start of the first hour.
     from: DateTime<Utc>,
-    /// Exclusive end of the last hour.
+    /// Exclusive end of the hours that can be proven, at least `from`.
     until: DateTime<Utc>,
-    /// Exclusive end of the hours that can be proven.
-    limit: DateTime<Utc>,
+    /// Exclusive end of the last hour, at least `until`.
+    end: DateTime<Utc>,
 }
 
 /// One tenant's reads of its inventory and published hours, under one SYSTEM
@@ -596,8 +651,8 @@ impl<'s> StorageReads<'s> {
         ObjectInventory::new(self.state).reading_with(self.authority.for_statement())
     }
 
-    /// Integrates `due` from its opening balance: the inventory's at a
-    /// baseline, else the closing balance of the hour before.
+    /// Integrates `due`'s provable hours from their opening balance: the
+    /// inventory's at a baseline, else the closing balance of the hour before.
     ///
     /// # Errors
     /// Returns a diagnostic string when a read fails, the hour before is not
@@ -607,29 +662,29 @@ impl<'s> StorageReads<'s> {
         tenant: DataTenantId,
         due: &DueHours,
     ) -> Result<StorageHours, String> {
+        let count = usize::try_from((due.until - due.from).num_hours()).unwrap_or(0);
+        if count == 0 {
+            return StorageHours::integrate(due.from, 0, None, Vec::new());
+        }
+        let opens = due.from == due.covered_from;
         let inventory = self.inventory();
-        let effects = inventory
+        let mut effects = inventory
             .effects(tenant, due.from, due.until)
             .await
             .map_err(|error| error.to_string())?;
         let changed: Vec<String> = effects
             .iter()
             .map(|effect| effect.path.clone())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let held = inventory
-            .latest_effects(tenant, due.from, (!due.opens).then_some(changed.as_slice()))
+            .latest_effects(tenant, due.from, (!opens).then_some(changed.as_slice()))
             .await
             .map_err(|error| error.to_string())?;
-        let opening = if due.opens {
-            let mut opening = BTreeMap::<ObjectOrigin, Balance>::new();
-            for effect in &held {
-                let balance = opening.entry(effect.origin).or_default();
-                balance.bytes = balance.bytes.saturating_add(effect.occupies().bytes);
-                balance.objects += effect.occupies().objects;
-            }
-            opening
+        effects.extend(held);
+        let opening = if opens {
+            None
         } else {
             let before = due.from - HOUR;
             let (hour, proven) = self
@@ -641,26 +696,19 @@ impl<'s> StorageReads<'s> {
             if !proven {
                 return Err("the hour before is not proven".to_owned());
             }
-            hour.into_iter()
-                .map(|(origin, hour)| (origin, hour.closing))
-                .collect()
+            let closing = hour.into_iter();
+            Some(
+                closing
+                    .map(|(origin, hour)| (origin, hour.closing))
+                    .collect(),
+            )
         };
-        let prior: HashMap<String, Balance> = held
-            .into_iter()
-            .map(|effect: Effect| {
-                let balance = effect.occupies();
-                (effect.path, balance)
-            })
-            .collect();
-        let count = usize::try_from((due.until - due.from).num_hours()).unwrap_or(0);
-        let clocks = TimeDelta::from_std(CLOCK_BOUND * 2).unwrap_or_default();
-        StorageHours::integrate(due.from, count, &opening, &prior, effects, clocks)
+        StorageHours::integrate(due.from, count, opening, effects)
     }
 
     /// The standalone measures of `tenant`'s hours in `[from, to)` as last
-    /// published: each hour's highest revision, when it holds every origin
-    /// exactly once and agrees on whether it is proven. Any other hour is
-    /// absent, so it is published again.
+    /// published. An hour [`StorageHourlyTable::latest_hours_sql`] does not
+    /// call whole is absent, so it is published again.
     ///
     /// # Errors
     /// Returns the query's own error, and
@@ -675,82 +723,65 @@ impl<'s> StorageReads<'s> {
             return Ok(BTreeMap::new());
         }
         let sql = format!(
-            "SELECT DISTINCT hour_start, revision, origin, end_of_hour_bytes, object_count, \
-             byte_microseconds, reconciled FROM {STORAGE_HOURLY_TABLE} \
-             WHERE hour_start >= $1 AND hour_start < $2"
+            "{} SELECT hour_start, reconciled, origins, end_of_hour_bytes, object_counts, \
+             byte_microseconds FROM hours",
+            StorageHourlyTable::latest_hours_sql()
         );
         let batches = self
             .inventory()
             .query(tenant, sql, vec![instant(from), instant(to)])
             .await?;
-        // The rows of each hour's highest revision so far.
-        let mut latest: BTreeMap<_, (i64, Vec<PublishedRow>)> = BTreeMap::new();
+        let mut hours = BTreeMap::new();
         for batch in &batches {
+            let list = |name: &'static str| {
+                batch
+                    .column_by_name(name)
+                    .and_then(|column| column.as_list_opt::<i32>())
+                    .ok_or_else(|| malformed(name))
+            };
+            let (origins, bytes) = (list("origins")?, list("end_of_hour_bytes")?);
+            let (objects, time) = (list("object_counts")?, list("byte_microseconds")?);
+            let reconciled = batch
+                .column_by_name("reconciled")
+                .and_then(|column| column.as_boolean_opt())
+                .ok_or_else(|| malformed("reconciled"))?;
             for row in 0..batch.num_rows() {
                 let start = at_micros(cell::<TimestampMicrosecondType>(batch, "hour_start", row)?)?;
-                let revision = cell::<Int64Type>(batch, "revision", row)?;
-                let hour = latest.entry(start).or_insert((revision, Vec::new()));
-                if revision > hour.0 {
-                    *hour = (revision, Vec::new());
-                }
-                if revision == hour.0 {
-                    let origin = ObjectOrigin::parse(text(batch, "origin", row)?)
-                        .ok_or_else(|| malformed("origin"))?;
-                    let measure = OriginHour {
-                        closing: Balance {
-                            bytes: cell::<Int64Type>(batch, "end_of_hour_bytes", row)?,
-                            objects: cell::<Int64Type>(batch, "object_count", row)?,
-                        },
-                        byte_microseconds: cell::<Decimal128Type>(batch, "byte_microseconds", row)?,
-                    };
-                    let proven = batch
-                        .column_by_name("reconciled")
-                        .and_then(|column| column.as_boolean_opt())
-                        .map(|column| column.value(row))
-                        .ok_or_else(|| malformed("reconciled"))?;
-                    hour.1.push((origin, measure, proven));
-                }
+                let (origins, time) = (origins.value(row), time.value(row));
+                let (bytes, objects) = (bytes.value(row), objects.value(row));
+                let count = |list: &'static str, values: &ArrayRef| {
+                    values
+                        .as_primitive_opt::<Int64Type>()
+                        .map(|values| values.values().clone())
+                        .ok_or_else(|| malformed(list))
+                };
+                let time = time
+                    .as_primitive_opt::<Decimal128Type>()
+                    .ok_or_else(|| malformed("byte_microseconds"))?;
+                let mut measures = origins
+                    .as_string_opt::<i32>()
+                    .ok_or_else(|| malformed("origins"))?
+                    .iter()
+                    .zip(count("end_of_hour_bytes", &bytes)?.iter())
+                    .zip(count("object_counts", &objects)?.iter())
+                    .zip(time.values())
+                    .map(|(((origin, &bytes), &objects), &byte_microseconds)| {
+                        let origin = origin
+                            .and_then(ObjectOrigin::parse)
+                            .ok_or_else(|| malformed("origin"))?;
+                        let measure = OriginHour {
+                            closing: Balance { bytes, objects },
+                            byte_microseconds,
+                        };
+                        Ok((origin, measure))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, WyrdError>>()?;
+                measures
+                    .retain(|origin, hour| !origin.is_bifrost() && *hour != OriginHour::default());
+                hours.insert(start, (measures, reconciled.value(row)));
             }
         }
-        Ok(latest
-            .into_iter()
-            .filter_map(|(start, (_, rows))| {
-                let proven = rows.first()?.2;
-                let whole = rows.len() == ObjectOrigin::ALL.len()
-                    && rows.iter().all(|row| row.2 == proven)
-                    && ObjectOrigin::ALL
-                        .iter()
-                        .all(|origin| rows.iter().any(|row| row.0 == *origin));
-                let measures = rows
-                    .into_iter()
-                    .filter(|(origin, hour, _)| {
-                        !origin.is_bifrost() && *hour != OriginHour::default()
-                    })
-                    .map(|(origin, hour, _)| (origin, hour))
-                    .collect();
-                whole.then_some((start, (measures, proven)))
-            })
-            .collect())
-    }
-}
-
-/// `tenant`'s summary of bytes measured at `measured_at`, saturating at the
-/// column's range.
-fn summary_row(
-    tenant: DataTenantId,
-    standalone_bytes: u64,
-    bifrost_bytes: u64,
-    measured_at: DateTime<Utc>,
-    reconciled_through: Option<DateTime<Utc>>,
-) -> TenantStorageSummaryRow {
-    let column = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
-    TenantStorageSummaryRow {
-        data_tenant_id: tenant.as_uuid(),
-        standalone_bytes: column(standalone_bytes),
-        bifrost_bytes: column(bifrost_bytes),
-        stored_bytes: column(standalone_bytes.saturating_add(bifrost_bytes)),
-        measured_at,
-        reconciled_through,
+        Ok(hours)
     }
 }
 

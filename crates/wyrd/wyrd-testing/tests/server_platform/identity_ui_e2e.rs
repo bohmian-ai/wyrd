@@ -282,6 +282,7 @@ const ONBOARDING_CASES: &[&str] = &[
 const USAGE_AVAILABLE_CASES: &[&str] = &[
     "available: a usage-only member reads, switches and exports exact usage for each month",
     "available: a viewer without usage:read sees a refusal, never zero",
+    "available: bytes past 2^53 stay exact in the totals, the table and the export",
 ];
 
 /// Active usage Chromium cases that read a deployment without accounting.
@@ -1076,6 +1077,8 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
             "otherTenant": "ui-usage-other",
             "reader": member("ui-usage-reader-human"),
             "viewer": member("ui-usage-viewer-human"),
+            "largeTenant": "ui-usage-large",
+            "largeReader": member("ui-usage-large-human"),
         }),
         filter: Some(&exact),
         required_cases: &selected,
@@ -1094,10 +1097,13 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "exercises real Bifrost usage accounting against Postgres"]
 async fn usage_ui_journey() {
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
     use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
     use wyrd_client::{Bifrost, WyrdClient};
+    use wyrd_server_outbox::usage::ScribeUsageEmitter;
+    use wyrd_spec::usage::UsageSource;
 
     let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -1121,27 +1127,42 @@ async fn usage_ui_journey() {
         .expect("admin key")
         .expose_secret()
         .to_owned();
-    let token = access_token(&server, &admin_key).await;
     let host = http_addr.to_string();
-    call(
-        &server,
-        &host,
-        &token,
-        reqwest::Method::PUT,
-        "/v1/tenants/ui-usage/access/roles/usage_reader",
-        json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
-    )
-    .await;
-    for (username, role) in [
-        ("ui-usage-viewer-human", "viewer"),
-        ("ui-usage-reader-human", "usage_reader"),
+    let large = srv
+        .seed_tenant("ui-usage-large")
+        .await
+        .expect("tenant seeds");
+    let large_admin = srv
+        .bootstrap_service_in_tenant(large, "ui-usage-large-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let large_key = large_admin.api_key().expect("admin key").expose_secret();
+    let tokens = [
+        ("ui-usage", access_token(&server, &admin_key).await),
+        ("ui-usage-large", access_token(&server, large_key).await),
+    ];
+    for (key, token) in &tokens {
+        call(
+            &server,
+            &host,
+            token,
+            reqwest::Method::PUT,
+            &format!("/v1/tenants/{key}/access/roles/usage_reader"),
+            json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
+        )
+        .await;
+    }
+    for ((key, token), username, role) in [
+        (&tokens[0], "ui-usage-viewer-human", "viewer"),
+        (&tokens[0], "ui-usage-reader-human", "usage_reader"),
+        (&tokens[1], "ui-usage-large-human", "usage_reader"),
     ] {
         call(
             &server,
             &host,
-            &token,
+            token,
             reqwest::Method::POST,
-            "/v1/tenants/ui-usage/principals/users",
+            &format!("/v1/tenants/{key}/principals/users"),
             json!({
                 "username": username,
                 "password": USAGE_PASSWORD,
@@ -1218,6 +1239,28 @@ async fn usage_ui_journey() {
     srv.backdate_usage_pricing_for_test(tenant, 1)
         .await
         .expect("the pricing takes effect");
+    // The first count a double rounds, beside a second source to sum with it.
+    let entry = |source, bytes| UsageEntry {
+        accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+        source,
+        bytes,
+        rows: 1,
+        objects: 0,
+    };
+    ScribeUsageEmitter::new(std::sync::Arc::clone(srv.state().bifrost.scribe_outbox()))
+        .emit(
+            large,
+            uuid::Uuid::now_v7(),
+            &UsageSummary {
+                meter_version: wyrd_spec::usage::USAGE_METER_VERSION,
+                entries: vec![
+                    entry(UsageSource::Traces, 2),
+                    entry(UsageSource::CustomData, 9_007_199_254_740_993),
+                ],
+            },
+        )
+        .await
+        .expect("large usage is recorded");
     srv.project_usage().await.expect("usage is recorded");
 
     let http = reqwest::Client::new();

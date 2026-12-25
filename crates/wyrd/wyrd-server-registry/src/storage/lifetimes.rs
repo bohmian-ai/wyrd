@@ -1,16 +1,27 @@
 //! Integration of recorded object lifetimes into whole UTC hours.
 //!
-//! [`StorageHours::integrate`] turns one tenant's opening balance and ordered
+//! [`StorageHours::integrate`] turns one tenant's opening balance and recorded
 //! effects into each hour's byte-microseconds and closing balance. It does no
 //! IO; the reducer supplies the facts and publishes the result.
+//!
+//! [`Effect`] owns what the inventory's rows mean: which physical object a
+//! fact is about, and whether two facts on it have a provable order.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use wyrd_spec::storage::{ObjectOrigin, ObjectState};
+use wyrd_spec::storage::{ObjectOrigin, ObjectState, StorageBackendKind};
+
+use crate::storage::coverage::CLOCK_BOUND;
 
 /// One UTC hour.
 pub(crate) const HOUR: TimeDelta = TimeDelta::hours(1);
+
+/// The most two servers' clocks can differ by: effects further apart are
+/// ordered by when they were recorded, closer ones only when they also
+/// arrived in that order.
+pub(crate) const ORDER_BOUND: TimeDelta =
+    TimeDelta::seconds((CLOCK_BOUND.as_secs() * 2).cast_signed());
 
 /// Bytes and objects stored at one instant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,7 +44,9 @@ pub(crate) struct OriginHour {
 /// One recorded effect on one physical object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Effect {
-    /// The object's storage path.
+    /// The backend that holds the object.
+    pub(crate) backend: StorageBackendKind,
+    /// The object's storage path, which names it only within its backend.
     pub(crate) path: String,
     /// Where the object came from.
     pub(crate) origin: ObjectOrigin,
@@ -48,6 +61,29 @@ pub(crate) struct Effect {
 }
 
 impl Effect {
+    /// The physical object's identity: the same path on two backends is two
+    /// objects.
+    pub(crate) fn object(&self) -> (StorageBackendKind, &str) {
+        (self.backend, &self.path)
+    }
+
+    /// Sorts `effects` by object, then by when each was recorded.
+    pub(crate) fn sort(effects: &mut [Self]) {
+        effects.sort_by(|a, b| (a.object(), a.recorded_at).cmp(&(b.object(), b.recorded_at)));
+    }
+
+    /// When the first of one object's `effects`, sorted by [`Self::sort`],
+    /// that has no provable order with a later one was recorded.
+    pub(crate) fn first_unordered(effects: &[Self]) -> Option<DateTime<Utc>> {
+        effects.iter().enumerate().find_map(|(index, effect)| {
+            effects[index + 1..]
+                .iter()
+                .take_while(|next| next.recorded_at - effect.recorded_at <= ORDER_BOUND)
+                .any(|next| effect.unordered(next))
+                .then_some(effect.recorded_at)
+        })
+    }
+
     /// What the object occupies after this effect.
     pub(crate) fn occupies(&self) -> Balance {
         match self.state {
@@ -59,15 +95,12 @@ impl Effect {
         }
     }
 
-    /// Whether this effect and `next`, the following one on the same path,
-    /// have no provable order: they disagree and either share an instant or
-    /// arrived in the opposite order within `clock_bound`, the most two
-    /// servers' clocks can differ by.
-    fn unordered(&self, next: &Self, clock_bound: TimeDelta) -> bool {
+    /// Whether this effect and `next`, one on the same object recorded within
+    /// [`ORDER_BOUND`] after it, have no provable order: they disagree and
+    /// either share an instant or arrived in the opposite order.
+    fn unordered(&self, next: &Self) -> bool {
         self.occupies() != next.occupies()
-            && (self.recorded_at == next.recorded_at
-                || (self.arrived_at > next.arrived_at
-                    && next.recorded_at - self.recorded_at <= clock_bound))
+            && (self.recorded_at == next.recorded_at || self.arrived_at > next.arrived_at)
     }
 }
 
@@ -79,45 +112,54 @@ pub(crate) struct StorageHours {
     /// Each hour's measure by origin; an origin absent from the map held
     /// nothing all hour.
     pub(crate) hours: Vec<BTreeMap<ObjectOrigin, OriginHour>>,
-    /// The first instant two effects have no provable order.
+    /// The first instant two effects have no provable order. It precedes
+    /// `start` when an earlier effect is one of them.
     pub(crate) ambiguous_from: Option<DateTime<Utc>>,
 }
 
 impl StorageHours {
-    /// Integrates `effects`, every effect recorded in the `count` hours from
-    /// `start`, over the balance `opening` holds at `start`.
+    /// Integrates `effects` over the `count` hours from `start`.
     ///
-    /// `prior` names what each changed path occupied at `start`, by path; a
-    /// path absent from it occupied nothing. An effect exactly on an hour
-    /// boundary belongs to the hour it starts. A repeated effect changes
-    /// nothing, so a replay is not charged twice.
+    /// `effects` holds every effect recorded in those hours and, for each
+    /// object they change, the earlier ones that could be its state at
+    /// `start`: the last before it and any recorded within [`ORDER_BOUND`] of
+    /// that one. `opening` is the balance at `start`; `None` takes it from the
+    /// earlier effects, which must then cover every object. An effect exactly
+    /// on an hour boundary belongs to the hour it starts. A repeated effect
+    /// changes nothing, so a replay is not charged twice.
     ///
     /// # Errors
     /// Returns a diagnostic when a sum overflows, a balance goes negative,
-    /// or an effect lies outside the range, each of which means the facts do
+    /// or an effect lies after the range, each of which means the facts do
     /// not fit the opening balance.
     pub(crate) fn integrate(
         start: DateTime<Utc>,
         count: usize,
-        opening: &BTreeMap<ObjectOrigin, Balance>,
-        prior: &HashMap<String, Balance>,
+        opening: Option<BTreeMap<ObjectOrigin, Balance>>,
         mut effects: Vec<Effect>,
-        clock_bound: TimeDelta,
     ) -> Result<Self, String> {
         let hour_micros = i128::from(HOUR.num_microseconds().unwrap_or_default());
-        effects.sort_by(|a, b| (&a.path, a.recorded_at).cmp(&(&b.path, b.recorded_at)));
+        Effect::sort(&mut effects);
         let mut ambiguous_from: Option<DateTime<Utc>> = None;
+        let mut held = BTreeMap::<ObjectOrigin, Balance>::new();
         let mut deltas = vec![BTreeMap::<ObjectOrigin, OriginHour>::new(); count];
-        for object in effects.chunk_by(|a, b| a.path == b.path) {
-            let mut occupied = prior.get(&object[0].path).copied().unwrap_or_default();
-            for (index, effect) in object.iter().enumerate() {
-                if let Some(next) = object.get(index + 1)
-                    && effect.unordered(next, clock_bound)
-                {
-                    ambiguous_from = Some(
-                        ambiguous_from.map_or(effect.recorded_at, |at| at.min(effect.recorded_at)),
-                    );
-                }
+        for object in effects.chunk_by(|a, b| a.object() == b.object()) {
+            ambiguous_from = ambiguous_from
+                .into_iter()
+                .chain(Effect::first_unordered(object))
+                .min();
+            let (before, during) =
+                object.split_at(object.partition_point(|effect| effect.recorded_at < start));
+            let mut occupied = before.last().map(Effect::occupies).unwrap_or_default();
+            if let Some(last) = before.last() {
+                let balance = held.entry(last.origin).or_default();
+                balance.bytes = balance
+                    .bytes
+                    .checked_add(occupied.bytes)
+                    .ok_or("stored bytes overflow")?;
+                balance.objects += occupied.objects;
+            }
+            for effect in during {
                 let offset = i128::from(
                     (effect.recorded_at - start)
                         .num_microseconds()
@@ -143,7 +185,7 @@ impl StorageHours {
                 occupied = after;
             }
         }
-        let mut balance = opening.clone();
+        let mut balance = opening.unwrap_or(held);
         let hours = deltas
             .into_iter()
             .map(|hour| {
@@ -194,8 +236,6 @@ mod tests {
     const GIB: i64 = 1 << 30;
     /// Microseconds in one minute.
     const MINUTE: i128 = 60_000_000;
-    /// The clock bound the cases integrate under.
-    const BOUND: TimeDelta = TimeDelta::seconds(4);
 
     /// `minutes` and `seconds` after the first integrated hour starts.
     fn at(minutes: i64, seconds: i64) -> DateTime<Utc> {
@@ -208,6 +248,7 @@ mod tests {
     /// recorded and arrived at `recorded_at`.
     fn effect(path: &str, size: Option<i64>, recorded_at: DateTime<Utc>) -> Effect {
         Effect {
+            backend: StorageBackendKind::S3,
             path: path.to_owned(),
             origin: ObjectOrigin::FileUpload,
             state: size.map_or(ObjectState::Deleted, |_| ObjectState::Completed),
@@ -217,25 +258,17 @@ mod tests {
         }
     }
 
-    /// Integrates `effects` over two hours holding `opening` bytes of the
-    /// File `kept`, and returns each hour's File measure.
+    /// Integrates `effects` over two hours that open holding `opening` bytes of
+    /// the File `kept`, and returns each hour's File measure.
     ///
     /// # Panics
     /// Panics when the facts do not integrate.
-    fn hours(opening: i64, effects: Vec<Effect>) -> (Vec<OriginHour>, Option<DateTime<Utc>>) {
-        let held = Balance {
-            bytes: opening,
-            objects: i64::from(opening > 0),
-        };
-        let result = StorageHours::integrate(
-            at(0, 0),
-            2,
-            &BTreeMap::from([(ObjectOrigin::FileUpload, held)]),
-            &HashMap::from([("kept".to_owned(), held)]),
-            effects,
-            BOUND,
-        )
-        .expect("the facts integrate");
+    fn hours(opening: i64, mut effects: Vec<Effect>) -> (Vec<OriginHour>, Option<DateTime<Utc>>) {
+        if opening > 0 {
+            effects.push(effect("kept", Some(opening), at(-60, 0)));
+        }
+        let result =
+            StorageHours::integrate(at(0, 0), 2, None, effects).expect("the facts integrate");
         let files = result
             .hours
             .iter()
@@ -322,25 +355,71 @@ mod tests {
         }
     }
 
+    /// Unordered effects on either side of the first integrated hour are
+    /// ambiguous from the earlier one, before the hours begin, even when an
+    /// agreeing replay lies between them.
+    ///
+    /// # Panics
+    /// Panics when a conflict across the boundary is missed.
+    #[test]
+    fn a_conflict_across_the_opening_boundary_is_ambiguous() {
+        let mut written = effect("a", Some(5), at(0, -2));
+        written.arrived_at = at(1, 0);
+        let replayed = effect("a", Some(5), at(0, -1));
+        for effects in [
+            vec![written.clone(), effect("a", None, at(0, 1))],
+            vec![written, replayed, effect("a", None, at(0, 1))],
+        ] {
+            let (_, ambiguous) = hours(0, effects);
+            assert_eq!(ambiguous, Some(at(0, -2)));
+        }
+    }
+
+    /// One path on two backends is two objects: deleting one leaves the other
+    /// stored, and effects at one instant on both do not conflict.
+    ///
+    /// # Panics
+    /// Panics when either object's time or state is taken for the other's.
+    #[test]
+    fn one_path_on_two_backends_is_two_objects() {
+        let elsewhere = |mut effect: Effect| {
+            effect.backend = StorageBackendKind::Gcs;
+            effect
+        };
+        let (files, ambiguous) = hours(
+            0,
+            vec![
+                effect("a", Some(5), at(-30, 0)),
+                elsewhere(effect("a", Some(7), at(-30, 0))),
+                effect("a", None, at(30, 0)),
+                elsewhere(effect("a", Some(7), at(30, 0))),
+            ],
+        );
+        assert_eq!(files[0].byte_microseconds, (5 * 30 + 7 * 60) * MINUTE);
+        assert_eq!(
+            files[1].closing,
+            Balance {
+                bytes: 7,
+                objects: 1
+            }
+        );
+        assert_eq!(ambiguous, None);
+    }
+
     /// Facts that do not fit the opening balance are refused, never clamped.
     ///
     /// # Panics
     /// Panics when a negative balance or a foreign hour integrates.
     #[test]
     fn facts_that_contradict_the_balance_are_refused() {
-        let prior = HashMap::from([(
-            "a".to_owned(),
-            Balance {
-                bytes: 5,
-                objects: 1,
-            },
-        )]);
         for effects in [
-            vec![effect("a", None, at(10, 0))],
-            vec![effect("a", Some(1), at(-1, 0))],
+            vec![
+                effect("a", Some(5), at(-10, 0)),
+                effect("a", None, at(10, 0)),
+            ],
             vec![effect("a", Some(1), at(120, 0))],
         ] {
-            StorageHours::integrate(at(0, 0), 2, &BTreeMap::new(), &prior, effects, BOUND)
+            StorageHours::integrate(at(0, 0), 2, Some(BTreeMap::new()), effects)
                 .expect_err("the facts do not fit");
         }
     }

@@ -1,15 +1,16 @@
 //! The authorized tenant usage read shared by HTTP and MCP.
 //!
 //! A read authorizes `usage:read`, stages the decision on the audit outbox,
-//! then sums the caller tenant's recorded hourly deltas through Oracle under
+//! then sums the caller tenant's recorded deltas through Oracle under
 //! the tenant SYSTEM principal granted only the usage table. The SQL binds its
 //! range and is bounded by [`UsageQuery::normalized`]. Freshness reads the
 //! caller tenant's own custody rows on an RLS-bound connection, so a caller
 //! never sees another tenant's totals or queues. Storage is measured apart:
 //! the latest listed capacity, and standalone storage time over the range from
-//! the hours `bifrost.system.storage_hourly` proves. A report costs four
-//! metadata reads, then two aggregates started together under one read
-//! authority; the overview summary costs one aggregate. A range of exactly
+//! the hours `bifrost.system.storage_hourly` proves. A report costs one wave
+//! of four metadata reads, each on its own connection, then two aggregates
+//! started together under one read authority; the overview summary costs one
+//! wave of three, then one aggregate. A range of exactly
 //! one UTC calendar month with pricing in effect at its start is estimated
 //! from those measures, and a category that is not completely measured is
 //! withheld rather than reported as zero.
@@ -32,20 +33,19 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::{AccountingPeriod, Decimal};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantPolicyRevisionId;
-use wyrd_spec::storage::ObjectOrigin;
 use wyrd_spec::tenant_policy::{IngressUsage, TenantPolicySnapshotV1};
 use wyrd_spec::tenant_policy::{UsagePricingDocument, UsagePricingRevision};
 use wyrd_spec::usage::{
-    STORAGE_HOURLY_TABLE, USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageEstimate,
-    UsageFreshness, UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal,
-    UsageStorage, UsageStoragePeriod, UsageSummary,
+    USAGE_HOURLY_TABLE, USAGE_METER_VERSION, UsageBucket, UsageEstimate, UsageFreshness,
+    UsageGranularity, UsageQuery, UsageReport, UsageSource, UsageSourceTotal, UsageStorage,
+    UsageStoragePeriod, UsageSummary,
 };
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam, QueryTerminalOutcome};
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_sql::queries::tenant_policies::{
-    TenantStorageSummaryRow, read_tenant_ingress_budget_totals, read_tenant_storage_summary,
-    read_tenant_storage_summary_operator, usage_report_reader,
+    ReportedStorageRow, TenantStorageSummaryRow, read_tenant_ingress_budget_totals,
+    read_tenant_storage_summary, read_tenant_storage_summary_operator, usage_report_reader,
 };
 
 use crate::state::AnalyticsState;
@@ -106,63 +106,52 @@ impl<'s> UsageReports<'s> {
                 .ok_or_else(|| unavailable(&"no operator pool"))?,
         );
         let now = Utc::now();
-        let (accounting_state, (retained_from, pricing, storage_summary, sums, storage_batches)) =
-            tokio::try_join!(
-                async {
-                    accounting
-                        .state()
-                        .await
-                        .map_err(|error| unavailable(&error))
-                },
-                async {
-                    let (retained_from, (system, pricing, storage_summary)) = tokio::try_join!(
-                        self.retained_from(tenant),
-                        self.report_reader_and_storage(tenant, query.from)
-                    )?;
-                    let tables = [
-                        TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
-                        TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
-                    ];
-                    let read = SystemReadAuthority::resolve(
-                        &self.state.bifrost,
-                        &self.state.postgres,
-                        tenant,
-                        system,
-                        &tables,
-                    )
+        let (accounting_state, retained_from, (system, pricing), storage) = tokio::try_join!(
+            async {
+                accounting
+                    .state()
                     .await
-                    .map_err(|error| unavailable(&error))?;
-                    let bounded_from = query.from.max(retained_from);
-                    let verified = storage_summary
-                        .as_ref()
-                        .and_then(|summary| summary.reconciled_through);
-                    let proven = proven_through(verified, &query);
-                    let (sums, storage_batches) = Box::pin(async {
-                        tokio::try_join!(
-                            self.rows(
-                                read.for_statement(),
-                                bucket_unit(query.granularity),
-                                bounded_from,
-                                query.to
-                            ),
-                            self.storage_hourly_rows(read, bounded_from, proven),
-                        )
-                    })
-                    .await?;
-                    Ok((
-                        retained_from,
-                        pricing,
-                        storage_summary,
-                        sums,
-                        storage_batches,
-                    ))
-                },
-            )?;
+                    .map_err(|error| unavailable(&error))
+            },
+            self.retained_from(tenant),
+            self.report_reader(tenant, query.from),
+            self.reported_storage(tenant),
+        )?;
+        let tables = [
+            TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
+        ];
+        let read = SystemReadAuthority::resolve(
+            &self.state.bifrost,
+            &self.state.postgres,
+            tenant,
+            system,
+            &tables,
+        )
+        .await
+        .map_err(|error| unavailable(&error))?;
+        let bounded_from = query.from.max(retained_from);
+        let verified = storage
+            .as_ref()
+            .and_then(|storage| storage.reconciled_through);
+        let (sums, storage_batches) = Box::pin(async {
+            tokio::try_join!(
+                self.rows(
+                    read.for_statement(),
+                    bucket_unit(query.granularity),
+                    bounded_from,
+                    query.to
+                ),
+                self.storage_hourly_rows(
+                    read.for_statement(),
+                    bounded_from,
+                    proven_through(verified, &query)
+                ),
+            )
+        })
+        .await?;
         let accounting_start = accounting_state.accounting_start;
         let ingress_watermark = accounting_state.oldest_unemitted_usage_at;
-        let verified = storage_summary
-            .as_ref()
-            .and_then(|summary| summary.reconciled_through);
         let (storage_batches, storage_whole) = storage_batches;
         let (standalone_time, proven_hours) = fold_storage_hourly(&storage_batches)?;
         let storage_period = storage_period(
@@ -222,14 +211,17 @@ impl<'s> UsageReports<'s> {
                 pending_summaries,
                 oldest_pending_at: ingress_watermark,
             },
-            storage: storage_summary.as_ref().map(usage_storage),
+            storage: storage
+                .as_ref()
+                .map(|storage| usage_storage(&storage.summary)),
             storage_period,
             estimate,
         })
     }
 
     /// The caller tenant's accepted ingress this UTC month by source, with
-    /// its current storage: three metadata reads and one aggregate.
+    /// its current storage: three metadata reads in one wave, then one
+    /// aggregate.
     ///
     /// # Errors
     /// Returns [`WyrdError::PermissionDeniedRbac`] without `usage:read`,
@@ -249,38 +241,29 @@ impl<'s> UsageReports<'s> {
                 .operator_pool()
                 .ok_or_else(|| unavailable(&"no operator pool"))?,
         );
-        let (accounting, (storage, (batches, whole))) = tokio::try_join!(
+        let (accounting, system, storage) = tokio::try_join!(
             async {
                 accounting
                     .state()
                     .await
                     .map_err(|error| unavailable(&error))
             },
-            async {
-                let mut conn = self.state.registry_tenant_conn(tenant).await?;
-                let system = system_principal_id(&mut conn)
-                    .await
-                    .map_err(|error| unavailable(&error))?;
-                let storage = read_tenant_storage_summary(&mut conn, tenant)
-                    .await
-                    .map_err(|error| unavailable(&error))?;
-                conn.commit().await.map_err(|error| unavailable(&error))?;
-                let read = SystemReadAuthority::resolve(
-                    &self.state.bifrost,
-                    &self.state.postgres,
-                    tenant,
-                    system.map(PrincipalId::new),
-                    &[TableRef::new(
-                        BifrostNamespace::Audit,
-                        UsageHourlyTable::NAME,
-                    )],
-                )
-                .await
-                .map_err(|error| unavailable(&error))?;
-                let sums = Box::pin(self.rows(read, "month", from, to)).await?;
-                Ok::<_, WyrdError>((storage, sums))
-            },
+            self.system_principal(tenant),
+            self.reported_storage(tenant),
         )?;
+        let read = SystemReadAuthority::resolve(
+            &self.state.bifrost,
+            &self.state.postgres,
+            tenant,
+            system,
+            &[TableRef::new(
+                BifrostNamespace::Audit,
+                UsageHourlyTable::NAME,
+            )],
+        )
+        .await
+        .map_err(|error| unavailable(&error))?;
+        let (batches, whole) = Box::pin(self.rows(read, "month", from, to)).await?;
         if !whole {
             return Err(unavailable(&"the usage read was degraded"));
         }
@@ -293,7 +276,9 @@ impl<'s> UsageReports<'s> {
             total_bytes: totals.iter().map(|total| total.bytes).sum(),
             totals,
             provisional: true,
-            storage: storage.as_ref().map(usage_storage),
+            storage: storage
+                .as_ref()
+                .map(|storage| usage_storage(&storage.summary)),
         })
     }
 
@@ -364,13 +349,11 @@ impl<'s> UsageReports<'s> {
         Ok(snapshot)
     }
 
-    /// `tenant`'s SYSTEM principal, read once per report so the sums and
-    /// the inventory aggregates all run under it.
+    /// `tenant`'s SYSTEM principal, which the overview's aggregate runs under.
     ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when it cannot be
     /// read, and the registry connection's error.
-    #[cfg(any(test, feature = "test-support"))]
     async fn system_principal(
         &self,
         tenant: DataTenantId,
@@ -383,38 +366,42 @@ impl<'s> UsageReports<'s> {
         Ok(system.map(PrincipalId::new))
     }
 
-    /// `tenant`'s SYSTEM principal, pricing revision pinned to `month_start`,
-    /// and reconciled current storage summary, read on one tenant connection.
+    /// `tenant`'s SYSTEM principal and the pricing revision pinned to
+    /// `month_start`, read in one statement.
     ///
     /// # Errors
     /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when they cannot
     /// be read, the registry connection's error, and `Internal` for an
     /// invalid stored revision.
-    async fn report_reader_and_storage(
+    async fn report_reader(
         &self,
         tenant: DataTenantId,
         month_start: DateTime<Utc>,
-    ) -> Result<
-        (
-            Option<PrincipalId>,
-            Option<UsagePricingRevision>,
-            Option<TenantStorageSummaryRow>,
-        ),
-        WyrdError,
-    > {
+    ) -> Result<(Option<PrincipalId>, Option<UsagePricingRevision>), WyrdError> {
         let mut conn = self.state.registry_tenant_conn(tenant).await?;
         let (system, row) = usage_report_reader(&mut conn, tenant, month_start)
             .await
             .map_err(|error| unavailable(&error))?;
-        let storage_summary = read_tenant_storage_summary(&mut conn, tenant)
+        conn.commit().await.map_err(|error| unavailable(&error))?;
+        Ok((system.map(PrincipalId::new), row.map(pricing).transpose()?))
+    }
+
+    /// `tenant`'s listed capacity with how far its storage history is proven,
+    /// both as of one statement; `None` before the first listing.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when they cannot
+    /// be read, and the registry connection's error.
+    async fn reported_storage(
+        &self,
+        tenant: DataTenantId,
+    ) -> Result<Option<ReportedStorageRow>, WyrdError> {
+        let mut conn = self.state.registry_tenant_conn(tenant).await?;
+        let storage = read_tenant_storage_summary(&mut conn, tenant)
             .await
             .map_err(|error| unavailable(&error))?;
         conn.commit().await.map_err(|error| unavailable(&error))?;
-        Ok((
-            system.map(PrincipalId::new),
-            row.map(pricing).transpose()?,
-            storage_summary,
-        ))
+        Ok(storage)
     }
 
     /// The first UTC day whose usage history is still retained for `tenant`.
@@ -446,10 +433,9 @@ impl<'s> UsageReports<'s> {
     /// one row aggregated from `bifrost.system.storage_hourly`, pruned to the
     /// range's daily partitions.
     ///
-    /// Each hour reads its highest revision as a unit, which counts only when
-    /// it holds every origin exactly once and all of them are proven. A
-    /// repeated delivery is collapsed; one revision holding two values for an
-    /// origin is a conflict, so its hour is not proven rather than charged.
+    /// An hour counts only when [`StorageHourlyTable::latest_hours_sql`] calls
+    /// it whole and it is proven, so a conflicting one is withheld rather than
+    /// charged.
     ///
     /// Also returns whether every selected source answered. When one did not,
     /// a missing newer revision may leave an older one looking latest, which
@@ -469,8 +455,8 @@ impl<'s> UsageReports<'s> {
         self.run(read, storage_sql(), from, to).await
     }
 
-    /// The tenant's sums per `unit` bucket and source over the hours
-    /// in `[from, to)`, aggregated by one grouped query whose `hour_start`
+    /// The tenant's sums per `unit` bucket and source over the data accepted
+    /// in `[from, to)`, aggregated by one grouped query whose `accepted_at`
     /// range prunes the table's daily partitions, under `read`, the tenant
     /// SYSTEM authority granted the usage table. A table the tenant never
     /// wrote reads as no rows.
@@ -635,49 +621,33 @@ fn storage_period(
     })
 }
 
-/// The storage time and proven hours of `[$1, $2)` as one row.
+/// The storage time and proven hours of `[$1, $2)` as one row, over the whole
+/// hours [`StorageHourlyTable::latest_hours_sql`] defines.
 fn storage_sql() -> String {
-    let origins = ObjectOrigin::ALL.len();
-    let bifrost: Vec<String> = ObjectOrigin::ALL
-        .into_iter()
-        .filter(|origin| origin.is_bifrost())
-        .map(|origin| format!("'{}'", origin.as_str()))
-        .collect();
-    let bifrost = bifrost.join(", ");
     format!(
-        "WITH measured AS ( \
-             SELECT DISTINCT hour_start, revision, origin, byte_microseconds, reconciled \
-               FROM {STORAGE_HOURLY_TABLE} \
-              WHERE hour_start >= $1 AND hour_start < $2), \
-         revisions AS ( \
-             SELECT hour_start, revision, \
-                    count(*) = {origins} AND count(DISTINCT origin) = {origins} \
-                        AND bool_and(reconciled) AS proven, \
-                    sum(byte_microseconds) FILTER (WHERE origin NOT IN ({bifrost})) \
-                        AS byte_microseconds \
-               FROM measured GROUP BY hour_start, revision), \
-         latest AS ( \
-             SELECT last_value(proven ORDER BY revision) AS proven, \
-                    last_value(byte_microseconds ORDER BY revision) AS byte_microseconds \
-               FROM revisions GROUP BY hour_start) \
-         SELECT CAST(coalesce(sum(byte_microseconds), 0) AS DECIMAL(38, 0)) \
+        "{} SELECT CAST(coalesce(sum(standalone_byte_microseconds), 0) AS DECIMAL(38, 0)) \
                     AS byte_microseconds, \
                 count(*) AS proven_hours \
-           FROM latest WHERE proven"
+           FROM hours WHERE reconciled",
+        StorageHourlyTable::latest_hours_sql()
     )
 }
 
-/// The ingress sum of the delivered hours in `[$1, $2)` per `unit` bucket and
+/// The ingress sum of the data accepted in `[$1, $2)` per `unit` bucket and
 /// source, each delivered delta counted once.
+///
+/// The buckets are projected here from exact acceptance instants, which stay
+/// part of a delta's identity: two equal submissions of one delivery differ
+/// only by theirs.
 fn ingress_sql(unit: &str) -> String {
     format!(
-        "SELECT date_trunc('{unit}', hour_start) AS bucket, source, \
+        "SELECT date_trunc('{unit}', accepted_at) AS bucket, source, \
          sum(bytes_delta) AS bytes, sum(rows_delta) AS row_count, \
          sum(object_count_delta) AS objects \
-         FROM (SELECT DISTINCT delivery_id, hour_start, source, bytes_delta, \
+         FROM (SELECT DISTINCT delivery_id, accepted_at, source, bytes_delta, \
          rows_delta, object_count_delta FROM {USAGE_HOURLY_TABLE} \
          WHERE meter_version = {USAGE_METER_VERSION} \
-         AND hour_start >= $1 AND hour_start < $2) AS delivered \
+         AND accepted_at >= $1 AND accepted_at < $2) AS delivered \
          GROUP BY 1, source"
     )
 }

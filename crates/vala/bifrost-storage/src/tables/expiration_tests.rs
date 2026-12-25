@@ -171,7 +171,7 @@ const BUILTIN_LAYOUT_LEDGER: &[(&str, &str, &str, PartitionTransformWire, &[&str
     (
         "system",
         "usage_hourly",
-        "hour_start",
+        "accepted_at",
         PartitionTransformWire::Day,
         &["delivery_id"],
     ),

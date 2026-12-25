@@ -10,19 +10,29 @@
  */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { chromium, type Browser, type Page } from 'playwright';
+import { chromium, type Browser, type Locator, type Page } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { browserContext, submitPasswordLogin } from './support/browser';
+import { SpaRequestRecorder } from './support/recorder';
 
 type Member = { username: string; password: string };
-type Fixture = { origin: string; tenant: string; otherTenant: string; reader: Member; viewer: Member };
+type Fixture = {
+  origin: string;
+  tenant: string;
+  otherTenant: string;
+  reader: Member;
+  viewer: Member;
+  largeTenant: string;
+  largeReader: Member;
+};
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture | null;
-if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer) {
+if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.largeTenant || !fixture.largeReader) {
   throw new Error('WYRD_UI_USAGE fixture is missing required fields');
 }
-const { origin, tenant, otherTenant, reader, viewer } = fixture;
-const usagePath = `${origin}/t/${tenant}/settings/usage`;
+const { origin, tenant, otherTenant, reader, viewer, largeTenant, largeReader } = fixture;
+const usagePage = (workspace: string) => `${origin}/t/${workspace}/settings/usage`;
+const widths = [1440, 1280, 820, 390];
 const timeout = 90_000;
 let chrome: Browser;
 
@@ -34,33 +44,91 @@ afterAll(async () => {
   await chrome?.close();
 });
 
-/** Sign `member` in on a fresh profile and record every API request it sends from then on. */
-async function signedIn(member: Member): Promise<{ page: Page; requests: URL[] }> {
+/** Sign `member` in to `workspace` on a fresh profile and record every request the page sends from then on. */
+async function signedIn(member: Member, workspace = tenant): Promise<{ page: Page; recorder: SpaRequestRecorder }> {
   const context = await chrome.newContext(browserContext);
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
-  await page.goto(`${origin}/t/${tenant}/login`);
+  await page.goto(`${origin}/t/${workspace}/login`);
   await submitPasswordLogin(page, member.username, member.password);
   await page.waitForURL((url) => !url.pathname.endsWith('/login'));
-  const requests: URL[] = [];
-  context.on('request', (request) => {
-    const url = new URL(request.url());
-    if (/^\/(?:v1|auth)\//.test(url.pathname)) requests.push(url);
-  });
-  return { page, requests };
+  await page.waitForLoadState('networkidle');
+  return { page, recorder: new SpaRequestRecorder(page, origin) };
 }
 
-/** Full-page screenshots at desktop and phone width in both themes when `WYRD_UI_CAPTURE_DIR` is set. */
+/**
+ * Once the page has settled, everything it sent since the last call was
+ * `reports` usage reports of `workspace`, plus the shell's session and profile
+ * reads when it was a `cold` entry, beside its own document, modules and
+ * assets: no other product read, and nothing to another origin. Returns the
+ * reports.
+ */
+async function settledReads(recorder: SpaRequestRecorder, reports: number, { cold = false, workspace = tenant } = {}): Promise<URL[]> {
+  await recorder.waitForSettled();
+  const sent = recorder.all().map(({ method, path, category, resourceType }) => ({ method, path, category, resourceType }));
+  const product = sent.filter(({ category }) => category === 'product');
+  const profile = cold ? [`GET /v1/tenants/${workspace}/principals/me`] : [];
+  expect(product.map(({ method, path }) => `${method} ${path.split('?')[0]}`).sort()).toEqual([
+    ...profile,
+    ...Array(reports).fill(`GET /v1/tenants/${workspace}/usage`),
+  ]);
+  recorder.assertProductBudget({ maxWaves: Math.max(reports, cold ? 1 : 0) });
+  expect(recorder.byCategory('session').length, 'session reads').toBe(cold ? 1 : 0);
+  expect(recorder.byCategory('external'), 'nothing leaves this origin').toEqual([]);
+  expect(sent.filter(({ category, resourceType }) => category === 'other' && resourceType !== 'document')).toEqual([]);
+  recorder.reset();
+  return product.filter(({ path }) => path.includes('/usage')).map(({ path }) => new URL(path, origin));
+}
+
+/** Reach `target` with Tab alone, see its focus, and press `key` on it. */
+async function pressWithKeyboard(page: Page, target: Locator, key: 'Enter' | 'Space') {
+  const focused = () => target.evaluate((element) => element === document.activeElement);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  for (let presses = 0; presses < 120 && !(await focused()); presses += 1) await page.keyboard.press('Tab');
+  expect(await focused(), 'Tab reaches the control').toBe(true);
+  const outlined = await target.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return element.matches(':focus-visible') && style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0;
+  });
+  expect(outlined, 'the focused control is outlined').toBe(true);
+  await page.keyboard.press(key);
+}
+
+/** At every checked width the page fits its viewport and no section cuts off its own content; a wide table scrolls inside its own box. */
+async function nothingIsClipped(page: Page) {
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 940 });
+    const clipped = () =>
+      page.evaluate(() => {
+        const cut: string[] = [];
+        if (document.documentElement.scrollWidth > window.innerWidth) cut.push('page');
+        for (const section of document.querySelectorAll('main section[aria-label]')) {
+          const edge = section.getBoundingClientRect().right;
+          for (const part of section.querySelectorAll('canvas, button, p, dt, dd, th, td')) {
+            const scrolls = [...section.querySelectorAll('*')].some(
+              (box) => box.contains(part) && box !== part && /auto|scroll/.test(getComputedStyle(box).overflowX) && box.scrollWidth > box.clientWidth,
+            );
+            if (!scrolls && part.getBoundingClientRect().right > edge + 0.5) cut.push(`${section.getAttribute('aria-label')}: ${part.textContent}`);
+          }
+        }
+        return cut;
+      });
+    await expect.poll(clipped, { message: `${width}px` }).toEqual([]);
+  }
+  await page.setViewportSize(browserContext.viewport);
+}
+
+/** Screenshots tall enough for the whole page, at every checked width in both themes, when `WYRD_UI_CAPTURE_DIR` is set. */
 async function capture(page: Page, name: string) {
   const directory = process.env.WYRD_UI_CAPTURE_DIR;
   if (!directory) return;
-  for (const width of [1440, 820, 390]) {
-    await page.setViewportSize({ width, height: 940 });
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 1800 });
     for (const mode of ['light', 'dark']) {
       await page.evaluate((dark) => document.documentElement.classList.toggle('dark', dark), mode === 'dark');
       // The theme transition and the chart's resize have settled.
       await page.waitForTimeout(400);
-      await page.screenshot({ path: join(directory, `usage-${name}-${mode}-${width}.png`), fullPage: true });
+      await page.screenshot({ path: join(directory, `usage-${name}-${mode}-${width}.png`) });
     }
   }
   await page.evaluate(() => document.documentElement.classList.remove('dark'));
@@ -68,14 +136,21 @@ async function capture(page: Page, name: string) {
 }
 
 const region = (page: Page, name: string) => page.getByRole('region', { name, exact: true });
-const usageReads = (requests: readonly URL[]) => requests.filter((url) => url.pathname === `/v1/tenants/${tenant}/usage`);
+
+/** Export the shown month with `trigger` and return the file's name and lines. */
+async function exported(page: Page, trigger: () => Promise<void>): Promise<{ name: string; lines: string[] }> {
+  const downloading = page.waitForEvent('download');
+  await trigger();
+  const download = await downloading;
+  return { name: download.suggestedFilename(), lines: (await readFile(await download.path(), 'utf8')).split('\n') };
+}
 
 test('available: a usage-only member reads, switches and exports exact usage for each month', async () => {
-  const { page, requests } = await signedIn(reader);
-  await page.goto(usagePath);
+  const { page, recorder } = await signedIn(reader);
+  await page.goto(usagePage(tenant));
   const custom = region(page, 'Accepted by source').getByRole('row', { name: /^Custom data/ });
   await custom.getByText('6 B', { exact: true }).waitFor();
-  expect(usageReads(requests), 'the page is one report').toHaveLength(1);
+  await settledReads(recorder, 1, { cold: true });
   expect(await page.getByRole('link', { name: 'Usage', exact: true }).getAttribute('aria-current')).toBe('page');
 
   // What is stored now is measured; this month's storage time is not proven, so its charge is unknown rather than zero.
@@ -85,24 +160,15 @@ test('available: a usage-only member reads, switches and exports exact usage for
   expect(await charges.getByRole('definition').allTextContents()).toEqual(['$12.50', 'Unknown', 'Unknown', 'Unknown']);
   await capture(page, 'chart');
 
-  // At phone width the chart and its legend shrink with the page instead of being cut off.
-  await page.setViewportSize({ width: 390, height: 940 });
-  const cut = () =>
-    region(page, 'Daily ingress').evaluate((section) => {
-      const edge = section.getBoundingClientRect().right;
-      return [...section.querySelectorAll('canvas, button')].filter((part) => part.getBoundingClientRect().right > edge).length;
-    });
-  await expect.poll(cut).toBe(0);
-  await page.setViewportSize(browserContext.viewport);
+  await nothingIsClipped(page);
 
-  // Hiding a source survives Table then Chart; neither these nor the export reads anything.
-  requests.length = 0;
+  // Hiding a source survives Table then Chart; neither these nor the export reads anything. Each works from the keyboard.
   const legend = page.getByRole('group', { name: 'Sources shown' });
   const source = (name: string) => legend.getByRole('button', { name, exact: true });
-  await source('Traces').click();
+  await pressWithKeyboard(page, source('Traces'), 'Space');
   expect(await source('Traces').getAttribute('aria-pressed')).toBe('false');
   const views = page.getByRole('group', { name: 'Show as' });
-  await views.getByRole('button', { name: 'Table' }).click();
+  await pressWithKeyboard(page, views.getByRole('button', { name: 'Table' }), 'Enter');
   const daily = page.getByRole('table', { name: 'Accepted ingress per day' });
   await daily.waitFor();
   const headings = await daily.getByRole('columnheader').allTextContents();
@@ -119,32 +185,31 @@ test('available: a usage-only member reads, switches and exports exact usage for
   ]);
   expect(await daily.getByRole('row', { name: /\*/ }).getByRole('cell').nth(headings.indexOf('Custom data')).textContent()).toBe('6 B');
   await capture(page, 'table');
+  await nothingIsClipped(page);
   await views.getByRole('button', { name: 'Chart' }).click();
   await source('Traces').waitFor();
   expect(await source('Traces').getAttribute('aria-pressed')).toBe('false');
   expect(await source('Custom data').getAttribute('aria-pressed')).toBe('true');
 
-  const downloading = page.waitForEvent('download');
-  await page.getByRole('button', { name: 'Export CSV' }).click();
-  const download = await downloading;
+  const file = await exported(page, () => pressWithKeyboard(page, page.getByRole('button', { name: 'Export CSV' }), 'Enter'));
   const today = new Date().toISOString().slice(0, 10);
-  expect(download.suggestedFilename()).toBe(`${tenant}-usage-${today.slice(0, 7)}.csv`);
-  const [heading, ...rows] = (await readFile(await download.path(), 'utf8')).split('\n');
+  expect(file.name).toBe(`${tenant}-usage-${today.slice(0, 7)}.csv`);
+  const [heading, ...rows] = file.lines;
   expect(heading).toBe('"date_utc","source","accepted_bytes"');
   expect(rows.filter((row) => row.includes('custom_data'))).toEqual([`"${today}","custom_data","6"`]);
-  expect(requests.map(String), 'view, legend and export read nothing').toEqual([]);
+  // Resizing, the view, the legend and the export read nothing.
+  await settledReads(recorder, 0);
 
   // Each earlier month is one read of that month alone, and says its usage was never recorded.
   const months = page.getByRole('group', { name: 'Month' }).getByRole('button');
   expect(await months.count()).toBe(3);
   const now = new Date();
   for (const back of [1, 2]) {
-    await months.nth(back).click();
+    await pressWithKeyboard(page, months.nth(back), 'Space');
     await page.getByRole('alert').getByText(/was not recorded/).waitFor();
     await expect.poll(() => months.nth(back).getAttribute('aria-pressed')).toBe('true');
-    const reads = usageReads(requests);
-    expect(reads).toHaveLength(back);
-    expect(Object.fromEntries(reads[back - 1].searchParams)).toEqual({
+    const [read] = await settledReads(recorder, 1);
+    expect(Object.fromEntries(read.searchParams)).toEqual({
       from: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1)).toISOString(),
       to: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back + 1, 1)).toISOString(),
       granularity: 'day',
@@ -155,11 +220,12 @@ test('available: a usage-only member reads, switches and exports exact usage for
   }
   await months.nth(0).click();
   await custom.getByText('6 B', { exact: true }).waitFor();
-  expect(usageReads(requests), 'a month already read is still fresh').toHaveLength(2);
+  // A month already read is still fresh.
+  await settledReads(recorder, 0);
   expect(await source('Traces').getAttribute('aria-pressed'), 'the hidden source stays hidden').toBe('false');
 
   // The session is this workspace's alone.
-  await page.goto(`${origin}/t/${otherTenant}/settings/usage`);
+  await page.goto(usagePage(otherTenant));
   await page.waitForURL((url) => url.pathname === `/t/${otherTenant}/login`);
   expect(await region(page, 'Accepted ingress').count()).toBe(0);
   await page.context().close();
@@ -177,17 +243,42 @@ async function showsOnly(page: Page, title: string, other: string) {
 }
 
 test('available: a viewer without usage:read sees a refusal, never zero', async () => {
-  const { page, requests } = await signedIn(viewer);
-  await page.goto(usagePath);
+  const { page, recorder } = await signedIn(viewer);
+  await page.goto(usagePage(tenant));
   await showsOnly(page, 'You can’t read usage in this workspace', 'Usage is unavailable');
-  expect(usageReads(requests), 'a refusal is not retried').toHaveLength(1);
+  // A refusal is not retried.
+  await settledReads(recorder, 1, { cold: true });
   await capture(page, 'denied');
+  await page.context().close();
+}, timeout);
+
+test('available: bytes past 2^53 stay exact in the totals, the table and the export', async () => {
+  const { page, recorder } = await signedIn(largeReader, largeTenant);
+  await page.goto(usagePage(largeTenant));
+  // 2^53 + 1 custom bytes, which a double reads as 2^53. The month adds the workspace's own audit bytes, so its total is the exact sum of the rows.
+  const accepted = region(page, 'Accepted by source');
+  await accepted.getByRole('row', { name: /^Custom data/ }).getByText('9,007,199,254,740,993', { exact: true }).waitFor();
+  await settledReads(recorder, 1, { cold: true, workspace: largeTenant });
+  const bytes = await accepted.locator('tbody tr').evaluateAll((rows) => rows.map((row) => row.children[3].textContent ?? ''));
+  const total = `${bytes.reduce((sum, text) => sum + BigInt(text.replaceAll(',', '')), 0n).toLocaleString('en-US')} bytes`;
+  await region(page, 'Accepted ingress').getByTitle(total, { exact: true }).waitFor();
+
+  await page.getByRole('group', { name: 'Show as' }).getByRole('button', { name: 'Table' }).click();
+  const today = page.getByRole('table', { name: 'Accepted ingress per day' }).getByRole('row', { name: /\*/ });
+  await today.getByTitle('9,007,199,254,740,993 bytes', { exact: true }).waitFor();
+  await today.getByTitle(total, { exact: true }).waitFor();
+
+  const { lines } = await exported(page, () => page.getByRole('button', { name: 'Export CSV' }).click());
+  const date = new Date().toISOString().slice(0, 10);
+  expect(lines).toContain(`"${date}","custom_data","9007199254740993"`);
+  expect(lines).toContain(`"${date}","traces","2"`);
+  await settledReads(recorder, 0);
   await page.context().close();
 }, timeout);
 
 test('unavailable: unreadable accounting is a problem, never zero', async () => {
   const { page } = await signedIn(reader);
-  await page.goto(usagePath);
+  await page.goto(usagePage(tenant));
   await showsOnly(page, 'Usage is unavailable', 'You can’t read usage');
   await capture(page, 'unavailable');
   await page.context().close();

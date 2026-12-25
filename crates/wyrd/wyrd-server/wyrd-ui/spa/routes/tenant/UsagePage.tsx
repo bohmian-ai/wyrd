@@ -5,7 +5,8 @@
  * One report per UTC calendar month. Switching the view, hiding a source and
  * exporting use the report already read. The server measures and prices; this
  * page lays its answer out, and a measure the server could not prove reads as
- * unknown, never as zero.
+ * unknown, never as zero. Bytes stay exact integers in every sum, label and
+ * export; only a chart coordinate or a share is a rounded number.
  */
 import { useState, type ReactNode } from 'react';
 import { useNavigate } from '@tanstack/react-router';
@@ -284,17 +285,17 @@ function Report({
   const span = `${DAY.formatRange(firstMs, Math.max(firstMs, lastMs))}, ${new Date(month.startMs).getUTCFullYear()} · UTC`;
 
   // A day before counting began or still to come has no value, rather than zero.
-  const byDay = new Map(report.buckets.map((bucket) => [`${Date.parse(bucket.start)}|${bucket.source}`, bucket.bytes]));
+  const byDay = new Map(report.buckets.map((bucket) => [`${Date.parse(bucket.start)}|${bucket.source}`, BigInt(bucket.bytes)]));
   const days = Array.from({ length: (month.endMs - month.startMs) / DAY_MS }, (_, day) => month.startMs + day * DAY_MS).filter(
     (startMs) => startMs <= now && startMs + DAY_MS > countedMs,
   );
   const sources = report.totals.map(({ source }) => source);
-  const bytesOf = (startMs: number, source: UsageSource) => byDay.get(`${startMs}|${source}`) ?? 0;
-  const dayTotal = (startMs: number) => sources.reduce((sum, source) => sum + bytesOf(startMs, source), 0);
+  const bytesOf = (startMs: number, source: UsageSource) => byDay.get(`${startMs}|${source}`) ?? 0n;
+  const dayTotal = (startMs: number, of = sources) => of.reduce((sum, source) => sum + bytesOf(startMs, source), 0n);
   const isToday = (startMs: number) => startMs + DAY_MS > now;
 
   const shown = sources.filter((source) => !hidden.has(source));
-  const largest = Math.max(0, ...days.map((startMs) => shown.reduce((sum, source) => sum + bytesOf(startMs, source), 0)));
+  const largest = Math.max(0, ...days.map((startMs) => Number(dayTotal(startMs, shown))));
   const [scale, unit] = SCALES.find(([size]) => largest >= size) ?? SCALES[SCALES.length - 1];
   const plot: TimePlot = {
     from: new Date(month.startMs).toISOString(),
@@ -306,7 +307,7 @@ function Report({
       id: source,
       label: SOURCES[source].label,
       quantity: { kind: 'metric', unit },
-      points: days.map((startMs) => ({ at: new Date(startMs).toISOString(), value: bytesOf(startMs, source) / scale })),
+      points: days.map((startMs) => ({ at: new Date(startMs).toISOString(), value: Number(bytesOf(startMs, source)) / scale })),
     })),
   };
 
@@ -432,7 +433,7 @@ function Report({
                     <TableCell className={cn('text-[13px] font-semibold', NUMERIC)}>{counted ? fmtBytes(bytes) : '—'}</TableCell>
                     <TableCell className={cn('hidden text-[13px] @min-[690px]:table-cell', NUMERIC)}>{counted ? fmtNumber(bytes) : '—'}</TableCell>
                     <TableCell className={cn('text-[13px]', NUMERIC)}>
-                      {counted && report.total_bytes > 0 ? `${((bytes / report.total_bytes) * 100).toFixed(1)}%` : '—'}
+                      {counted && report.total_bytes > 0 ? `${((Number(bytes) / Number(report.total_bytes)) * 100).toFixed(1)}%` : '—'}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -498,7 +499,7 @@ function Swatch({ source }: { readonly source: UsageSource }) {
   return <span aria-hidden="true" className="inline-block h-[9px] w-[9px] shrink-0 rounded-[2px]" style={{ backgroundColor: SOURCES[source].color }} />;
 }
 
-function Bytes({ bytes }: { readonly bytes: number }) {
+function Bytes({ bytes }: { readonly bytes: bigint }) {
   return (
     <TableCell className={cn('text-[13px]', NUMERIC)} title={`${fmtNumber(bytes)} bytes`}>
       {fmtBytes(bytes)}

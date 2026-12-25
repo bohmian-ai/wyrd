@@ -230,6 +230,16 @@ def test_browser_only_root_and_nested_field_change_reflect_in_spa_only() -> None
     assert "readonly added_flag: boolean;" in spa_text
 
 
+def test_exact_integers_admit_bigint_in_the_browser_only() -> None:
+    bundle = _load_real_bundle()
+    report = "interface UsageReport {"
+    spa = gen_ts_types.render_spa(bundle)[0].split(report)[1].split("\n}")[0]
+    sdk = gen_ts_types.render_sdk(bundle)[0].split(report)[1].split("\n}")[0]
+    assert "readonly total_bytes: number | bigint;" in spa
+    assert "readonly total_bytes: number;" in sdk
+    assert "readonly meter_version: number;" in spa
+
+
 def test_problem_examples_and_tenant_slug_constants_render() -> None:
     bundle = _load_real_bundle()
     spa_text, _ = gen_ts_types.render_spa(bundle)

@@ -375,7 +375,7 @@ impl ScribeMemberStager {
             summary
                 .entries
                 .iter()
-                .map(|entry| entry.hour_start_micros)
+                .map(|entry| entry.accepted_at_micros)
                 .min()
                 .and_then(DateTime::from_timestamp_micros)
         });

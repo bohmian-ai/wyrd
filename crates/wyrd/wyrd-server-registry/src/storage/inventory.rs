@@ -43,7 +43,7 @@ use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 use wyrd_storage::tenant_path::{self, ValidatedPath};
 
 use crate::state::RegistryState;
-use crate::storage::lifetimes::Effect;
+use crate::storage::lifetimes::{Effect, ORDER_BOUND};
 use std::sync::Arc;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND, sql_quote_text};
@@ -87,15 +87,31 @@ const STORAGE_TIME_SQL: &str = "WITH events AS ( \
      GROUP BY origin";
 
 /// Every distinct effect recorded in `[$1, $2)`, with its earliest arrival.
-const EFFECTS_SQL: &str = "SELECT storage_path, origin, state, size_bytes, recorded_at, \
+const EFFECTS_SQL: &str = "SELECT backend, storage_path, origin, state, size_bytes, recorded_at, \
      min(wyrd_ingested_at) AS arrived_at \
      FROM bifrost.storage.objects WHERE recorded_at >= $1 AND recorded_at < $2 \
-     GROUP BY storage_path, origin, state, size_bytes, recorded_at";
+     GROUP BY backend, storage_path, origin, state, size_bytes, recorded_at";
 
 /// The earliest effect recorded in `[$2, $3)` that arrived at or after `$1`.
 const LATE_EFFECT_SQL: &str = "SELECT min(recorded_at) AS recorded_at \
      FROM bifrost.storage.objects \
      WHERE wyrd_ingested_at >= $1 AND recorded_at >= $2 AND recorded_at < $3";
+
+/// Every distinct effect recorded before `$1`, narrowed by `filter`, that
+/// could be its object's state then: the object's latest, and any other within
+/// [`ORDER_BOUND`] of it, which a second server's clock may have misplaced.
+fn latest_effects_sql(filter: &str) -> String {
+    format!(
+        "SELECT backend, storage_path, origin, state, size_bytes, recorded_at, \
+         min(wyrd_ingested_at) AS arrived_at \
+         FROM (SELECT *, max(recorded_at) OVER ( \
+         PARTITION BY backend, storage_path) AS latest_at \
+         FROM {OBJECTS} WHERE recorded_at < $1{filter}) AS recorded \
+         WHERE recorded_at >= latest_at - INTERVAL '{} seconds' \
+         GROUP BY backend, storage_path, origin, state, size_bytes, recorded_at",
+        ORDER_BOUND.num_seconds()
+    )
+}
 
 /// Paths one [`ObjectInventory::latest_effects`] statement names.
 const PATH_CHUNK: usize = 500;
@@ -336,9 +352,10 @@ impl<'s> ObjectInventory<'s> {
         effects(&self.query(tenant, EFFECTS_SQL.to_owned(), params).await?)
     }
 
-    /// The latest effect recorded before `cutoff` on each of `paths`, or on
-    /// every object `tenant` ever recorded when `paths` is `None`. A
-    /// deletion wins a completion recorded at the same instant.
+    /// Every effect that could be an object's state at `cutoff`, for the
+    /// objects at `paths` on any backend, or for every object `tenant` ever
+    /// recorded when `paths` is `None`: its latest before `cutoff`, and any
+    /// other close enough that their order must still be proven.
     ///
     /// # Errors
     /// Returns the errors of [`Self::effects`].
@@ -358,14 +375,7 @@ impl<'s> ObjectInventory<'s> {
         };
         let mut latest = Vec::new();
         for filter in filters {
-            let sql = format!(
-                "SELECT storage_path, \
-                 last_value(origin ORDER BY recorded_at, state) AS origin, \
-                 last_value(state ORDER BY recorded_at, state) AS state, \
-                 last_value(size_bytes ORDER BY recorded_at, state) AS size_bytes, \
-                 max(recorded_at) AS recorded_at, max(wyrd_ingested_at) AS arrived_at \
-                 FROM {OBJECTS} WHERE recorded_at < $1{filter} GROUP BY storage_path"
-            );
+            let sql = latest_effects_sql(&filter);
             let batches = self.query(tenant, sql, vec![instant(cutoff)]).await?;
             latest.extend(effects(&batches)?);
         }
@@ -715,6 +725,9 @@ fn effects(batches: &[RecordBatch]) -> Result<Vec<Effect>, WyrdError> {
             let instant =
                 |column| cell::<TimestampMicrosecondType>(batch, column, row).and_then(at_micros);
             let effect = Effect {
+                backend: text(batch, "backend", row)?
+                    .parse()
+                    .map_err(|_| malformed("backend"))?,
                 path: text(batch, "storage_path", row)?.to_owned(),
                 origin: ObjectOrigin::parse(text(batch, "origin", row)?)
                     .ok_or_else(|| malformed("origin"))?,
@@ -795,19 +808,28 @@ mod tests {
             .with_timezone(&Utc)
     }
 
-    /// Runs `sql` bound to `params` over `facts` of `(path, origin, state,
-    /// size, recorded_at)`, planned then bound as Oracle does, and returns
-    /// its totals by origin.
+    /// One recorded `(path, origin, state, size, recorded_at)`.
+    type Fact<'a> = (&'a str, &'a str, &'a str, i64, &'a str);
+
+    /// Runs `sql` bound to `params` over `facts` with each one's backend and
+    /// arrival, planned then bound as Oracle does, and returns its rows.
     ///
     /// # Panics
     /// Panics when the fixture cannot be built, or the query does not plan,
-    /// bind, run, or fold.
-    async fn run(
+    /// bind, or run.
+    async fn select(
         sql: &str,
         params: &[DateTime<Utc>],
-        facts: &[(&str, &str, &str, i64, &str)],
-        value: &str,
-    ) -> BTreeMap<ObjectOrigin, u128> {
+        facts: &[(&str, Fact<'_>, &str)],
+    ) -> Vec<RecordBatch> {
+        let instants = |text: fn(&(&str, Fact<'_>, &str)) -> DateTime<Utc>| -> ArrayRef {
+            Arc::new(
+                TimestampMicrosecondArray::from_iter_values(
+                    facts.iter().map(|fact| text(fact).timestamp_micros()),
+                )
+                .with_timezone("UTC"),
+            )
+        };
         let schema = Arc::new(Schema::new(vec![
             Field::new("backend", DataType::Utf8, false),
             Field::new("storage_path", DataType::Utf8, false),
@@ -819,34 +841,32 @@ mod tests {
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
                 false,
             ),
+            Field::new(
+                "wyrd_ingested_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
         ]));
         let column = |index: usize| {
             Arc::new(StringArray::from(
                 facts
                     .iter()
-                    .map(|fact| [fact.0, fact.1, fact.2][index])
+                    .map(|(backend, fact, _)| [backend, fact.0, fact.1, fact.2][index])
                     .collect::<Vec<_>>(),
             )) as ArrayRef
         };
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(StringArray::from(vec!["local"; facts.len()])),
                 column(0),
                 column(1),
                 column(2),
-                Arc::new(Int64Array::from(
-                    facts.iter().map(|fact| fact.3).collect::<Vec<_>>(),
+                column(3),
+                Arc::new(Int64Array::from_iter_values(
+                    facts.iter().map(|(_, fact, _)| fact.3),
                 )),
-                Arc::new(
-                    TimestampMicrosecondArray::from(
-                        facts
-                            .iter()
-                            .map(|fact| at(fact.4).timestamp_micros())
-                            .collect::<Vec<_>>(),
-                    )
-                    .with_timezone("UTC"),
-                ),
+                instants(|(_, fact, _)| at(fact.4)),
+                instants(|(_, _, arrived)| at(arrived)),
             ],
         )
         .expect("fixture batch");
@@ -866,7 +886,7 @@ mod tests {
                 _ => unreachable!("instants bind as text"),
             })
             .collect::<Vec<_>>();
-        let batches = context
+        context
             .sql(sql)
             .await
             .expect("plans")
@@ -874,7 +894,22 @@ mod tests {
             .expect("binds")
             .collect()
             .await
-            .expect("runs");
+            .expect("runs")
+    }
+
+    /// The totals by origin of `sql` over `facts` on one backend, as
+    /// [`select`] runs it.
+    ///
+    /// # Panics
+    /// Panics when the query fails or does not fold.
+    async fn run(
+        sql: &str,
+        params: &[DateTime<Utc>],
+        facts: &[Fact<'_>],
+        value: &str,
+    ) -> BTreeMap<ObjectOrigin, u128> {
+        let facts: Vec<_> = facts.iter().map(|fact| ("local", *fact, fact.4)).collect();
+        let batches = select(sql, params, &facts).await;
         by_origin(&batches, value, |column, row| {
             column
                 .as_primitive_opt::<Decimal128Type>()
@@ -1065,5 +1100,90 @@ mod tests {
             Some(30 * 10 * day + 60 * day / 2),
             "a cutoff inside the month ends the open interval there"
         );
+    }
+
+    /// Effects keep their backend, so one path on two backends stays two
+    /// objects, and an object's state at a cutoff keeps every effect close
+    /// enough to its latest that their order must still be proven, with the
+    /// earliest arrival of each. Nothing older, and nothing at or past the
+    /// cutoff, is returned.
+    ///
+    /// # Panics
+    /// Panics when a backend, an effect or an arrival is lost or added.
+    #[tokio::test]
+    async fn effects_keep_their_backend_and_every_unsettled_state() {
+        let file = |path, state, size, recorded| (path, "file_upload", state, size, recorded);
+        let facts = [
+            (
+                "s3",
+                file("t/a", "completed", 3, "2026-11-01T08:00:00Z"),
+                "2026-11-01T08:00:01Z",
+            ),
+            (
+                "s3",
+                file("t/a", "completed", 5, "2026-11-01T09:59:57Z"),
+                "2026-11-01T10:05:00Z",
+            ),
+            (
+                "s3",
+                file("t/a", "completed", 5, "2026-11-01T09:59:57Z"),
+                "2026-11-01T10:01:00Z",
+            ),
+            (
+                "s3",
+                file("t/a", "deleted", 0, "2026-11-01T09:59:59Z"),
+                "2026-11-01T10:00:00Z",
+            ),
+            (
+                "s3",
+                file("t/a", "completed", 9, "2026-11-01T10:00:00Z"),
+                "2026-11-01T10:00:01Z",
+            ),
+            (
+                "gcs",
+                file("t/a", "completed", 7, "2026-11-01T07:00:00Z"),
+                "2026-11-01T07:00:01Z",
+            ),
+        ];
+        let cutoff = at("2026-11-01T10:00:00Z");
+        let read = async |sql: String, params: Vec<DateTime<Utc>>| {
+            let mut found = effects(&select(&sql, &params, &facts).await).expect("rows decode");
+            Effect::sort(&mut found);
+            found
+                .into_iter()
+                .map(|effect| {
+                    (
+                        effect.backend.to_string(),
+                        effect.size_bytes,
+                        effect.recorded_at,
+                        effect.arrived_at,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let row = |backend: &str, size, recorded, arrived| {
+            (backend.to_owned(), size, at(recorded), at(arrived))
+        };
+        let other = row("gcs", 7, "2026-11-01T07:00:00Z", "2026-11-01T07:00:01Z");
+        let unsettled = [
+            row("s3", 5, "2026-11-01T09:59:57Z", "2026-11-01T10:01:00Z"),
+            row("s3", 0, "2026-11-01T09:59:59Z", "2026-11-01T10:00:00Z"),
+        ];
+        let latest = read(
+            latest_effects_sql(" AND storage_path IN ('t/a')"),
+            vec![cutoff],
+        )
+        .await;
+        for expected in unsettled.iter().chain([&other]) {
+            assert!(latest.contains(expected), "{expected:?} in {latest:?}");
+        }
+        assert_eq!(latest.len(), 3, "{latest:?}");
+        let inside = read(
+            EFFECTS_SQL.to_owned(),
+            vec![at("2026-11-01T07:00:00Z"), at("2026-11-01T08:00:01Z")],
+        )
+        .await;
+        assert!(inside.contains(&other), "{inside:?}");
+        assert_eq!(inside.len(), 2, "one per backend: {inside:?}");
     }
 }

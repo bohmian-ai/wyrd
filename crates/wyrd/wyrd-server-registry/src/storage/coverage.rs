@@ -7,11 +7,10 @@
 //! stops without closing leaves a gap rather than a wrong amount. Nothing
 //! here runs on a caller's path.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::sync::Mutex;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -33,7 +32,7 @@ pub(crate) const CLOCK_BOUND: Duration = Duration::from_secs(2);
 const MARGIN: TimeDelta = TimeDelta::seconds(5);
 
 /// The registration a [`StorageProducer`] reports under.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct Incarnation {
     /// The registered producer.
     id: Uuid,
@@ -48,7 +47,8 @@ pub struct StorageProducer {
     /// Holds the operator pool the registration is written through.
     postgres: Arc<ServerPostgres>,
     /// The current registration; `None` before [`Self::register`] and after
-    /// [`Self::close`].
+    /// [`Self::close`]. Held only to copy or replace it, never while
+    /// PostgreSQL is awaited.
     current: Mutex<Option<Incarnation>>,
 }
 
@@ -63,6 +63,23 @@ impl StorageProducer {
         }
     }
 
+    /// The current registration, whatever a panicking holder left: each write
+    /// replaces it whole.
+    fn current(&self) -> MutexGuard<'_, Option<Incarnation>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stores `next` in place of the registration `seen`, and returns whether
+    /// that was still the current one.
+    fn supersede(&self, seen: Uuid, next: Incarnation) -> bool {
+        let mut current = self.current();
+        let held = current.as_ref().is_some_and(|held| held.id == seen);
+        if held {
+            *current = Some(next);
+        }
+        held
+    }
+
     /// Registers this server before it changes any managed object. A server
     /// without an operator pool has nowhere to register and stays unproven.
     ///
@@ -75,7 +92,7 @@ impl StorageProducer {
         let id = Uuid::now_v7();
         let covered_through = Utc::now();
         coverage::register_storage_producer(&operator, id).await?;
-        *self.current.lock().await = Some(Incarnation {
+        *self.current() = Some(Incarnation {
             id,
             covered_through,
         });
@@ -87,16 +104,15 @@ impl StorageProducer {
     ///
     /// A producer another server declared lost registers again as a new
     /// incarnation and ends every tenant's coverage where the lost one last
-    /// proved it, since its writes since then were charged to no one.
+    /// proved it, since its writes since then were charged to no one. Reports
+    /// that overlap keep one registration and remove any other.
     ///
     /// # Errors
     /// Returns [`SqlError`] when PostgreSQL rejects the report; the gaps are
     /// kept for the next one.
     pub async fn report(&self) -> Result<bool, SqlError> {
-        self.storage.check_unknown_effects().await;
-        let mut current = self.current.lock().await;
-        let (Some(incarnation), Some(operator)) = (current.as_mut(), self.postgres.operator_pool())
-        else {
+        let current = *self.current();
+        let (Some(incarnation), Some(operator)) = (current, self.postgres.operator_pool()) else {
             return Ok(false);
         };
         let recorder = self.storage.recorder();
@@ -115,16 +131,26 @@ impl StorageProducer {
             &gaps,
         )
         .await?;
-        if let Some(covered) = covered {
-            incarnation.covered_through = covered;
+        if let Some(covered_through) = covered {
+            self.supersede(
+                incarnation.id,
+                Incarnation {
+                    covered_through,
+                    ..incarnation
+                },
+            );
         } else {
             tracing::warn!("this storage producer was declared lost; registering again");
-            let id = Uuid::now_v7();
-            coverage::replace_storage_producer(&operator, id, incarnation.covered_through).await?;
-            *incarnation = Incarnation {
-                id,
+            let next = Incarnation {
+                id: Uuid::now_v7(),
                 covered_through: Utc::now(),
             };
+            coverage::replace_storage_producer(&operator, next.id, incarnation.covered_through)
+                .await?;
+            if !self.supersede(incarnation.id, next) {
+                coverage::close_storage_producer(&operator, next.id).await?;
+                return Ok(false);
+            }
         }
         recorder.gaps_reported(&proven.gaps);
         Ok(proven.idle)
@@ -158,10 +184,8 @@ impl StorageProducer {
         if !self.report().await? {
             return Ok(());
         }
-        if let (Some(incarnation), Some(operator)) = (
-            self.current.lock().await.take(),
-            self.postgres.operator_pool(),
-        ) {
+        let closing = self.current().take();
+        if let (Some(incarnation), Some(operator)) = (closing, self.postgres.operator_pool()) {
             coverage::close_storage_producer(&operator, incarnation.id).await?;
         }
         Ok(())

@@ -193,11 +193,14 @@ pub struct UsageBucket {
     /// Category the data was accepted under.
     pub source: UsageSource,
     /// Exact logical bytes accepted.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub bytes: u64,
     /// Rows accepted.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub rows: u64,
     /// Opaque objects accepted; meter version 1 counts none, since object
     /// content is retained storage, not ingress.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub objects: u64,
 }
 
@@ -209,10 +212,13 @@ pub struct UsageSourceTotal {
     /// The category.
     pub source: UsageSource,
     /// Exact logical bytes accepted in the range.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub bytes: u64,
     /// Rows accepted in the range.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub rows: u64,
     /// Opaque objects accepted in the range; meter version 1 counts none.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub objects: u64,
 }
 
@@ -247,10 +253,12 @@ pub struct UsageFreshness {
 pub struct UsageStorage {
     /// Bytes of every stored object: Bifrost data and metadata files and
     /// standalone objects alike.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub stored_bytes: u64,
     /// Bytes of stored standalone objects only: Card, File, source-map, and
     /// Gateway capture content, the measure object capacity limits. Bifrost
     /// files are excluded; their storage is included in ingress.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub standalone_bytes: u64,
     /// The instant storage was listed at.
     pub measured_at: DateTime<Utc>,
@@ -357,6 +365,7 @@ pub struct UsageReport {
     /// Every source's range total, in [`UsageSource::ALL`] order.
     pub totals: Vec<UsageSourceTotal>,
     /// Exact logical bytes accepted in the range across every source.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub total_bytes: u64,
     /// Whether the totals may still grow.
     pub provisional: bool,
@@ -392,6 +401,7 @@ pub struct UsageSummary {
     /// Every source's total this month, in [`UsageSource::ALL`] order.
     pub totals: Vec<UsageSourceTotal>,
     /// Exact logical bytes accepted this month across every source.
+    #[schemars(extend("x-wyrd-exact-integer" = true))]
     pub total_bytes: u64,
     /// Whether the totals may still grow; true until the month ends.
     pub provisional: bool,

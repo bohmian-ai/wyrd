@@ -199,13 +199,6 @@ impl StorageHandle {
         self.objects.reserve(&path.location(), state)
     }
 
-    /// Checks every effect whose outcome its writer never learned against
-    /// the backend, so [`ObjectRecorder::coverage`] can move past the ones
-    /// that changed nothing.
-    pub async fn check_unknown_effects(&self) {
-        self.objects.recorder().check_unknown(&self.objects).await;
-    }
-
     /// Return the configured backend kind.
     #[must_use]
     pub fn backend(&self) -> StorageBackendKind {
@@ -640,8 +633,8 @@ impl StorageHandle {
     /// Delete an object directly from the backend.
     ///
     /// Deleting an absent object succeeds, so a repeated delete is idempotent.
-    /// A managed path's deletion is recorded only when the backend confirms
-    /// it; an absent object the backend reports as such records nothing.
+    /// A managed path's deletion is recorded once the backend confirms it or
+    /// reports the object absent.
     ///
     /// # Errors
     /// Returns [`StorageError::InventoryFull`] before deleting when no

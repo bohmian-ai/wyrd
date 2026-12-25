@@ -70,8 +70,9 @@ pub struct ObjectRecorder {
     effects: Arc<Mutex<Effects>>,
 }
 
-/// Longest an effect of unknown outcome settles before its path is checked,
-/// past which a backend no longer applies a request it already failed.
+/// How long an effect of unknown outcome holds coverage back before it becomes
+/// a gap, past which a backend no longer applies a request it already failed.
+/// A baseline listed after the gap therefore sees whatever the request did.
 const SETTLE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
 /// Every effect of one process whose record is not yet durable.
@@ -162,21 +163,28 @@ impl Effects {
     }
 
     /// Settles every staged effect whose acknowledgement arrived, losing one
-    /// whose fact was dropped or whose order is unknown.
+    /// whose fact was dropped or whose order is unknown, and one whose outcome
+    /// stayed unknown for [`SETTLE`].
+    ///
+    /// Nothing read later can say what an unknown effect did: an object absent
+    /// now may have been created and deleted since, and one present now may
+    /// have been deleted and written again.
     fn settle(&mut self) {
+        let due = Utc::now() - SETTLE;
         let mut lost = Vec::new();
         self.open.retain(|id, effect| {
-            let Progress::Staged(acked) = &effect.progress else {
-                return true;
+            let settled = match &effect.progress {
+                Progress::Running => None,
+                Progress::Staged(acked) => acked
+                    .clone()
+                    .now_or_never()
+                    .map(|acked| acked.is_ok() && !effect.contended),
+                Progress::Unknown(at) => (*at <= due).then_some(false),
             };
-            match acked.clone().now_or_never() {
-                None => true,
-                Some(Ok(())) if !effect.contended => false,
-                Some(_) => {
-                    lost.push(*id);
-                    true
-                }
+            if settled == Some(false) {
+                lost.push(*id);
             }
+            settled != Some(true)
         });
         for id in lost {
             self.lose(id);
@@ -316,36 +324,6 @@ impl ObjectRecorder {
         }
     }
 
-    /// Settles effects of unknown outcome that have waited out [`SETTLE`]:
-    /// an object still absent after a write, or still present after a
-    /// deletion, proves nothing changed, and any other state proves an
-    /// effect at an unknown instant. A failed check leaves its effect open.
-    pub(crate) async fn check_unknown(&self, store: &dyn ObjectStore) {
-        let due = Utc::now() - SETTLE;
-        let unknown: Vec<(u64, Path, ObjectState)> = lock(&self.effects)
-            .open
-            .iter()
-            .filter(|(_, effect)| matches!(effect.progress, Progress::Unknown(at) if at <= due))
-            .map(|(id, effect)| (*id, effect.path.clone(), effect.state))
-            .collect();
-        for (id, path, state) in unknown {
-            let present = match store.head(&path).await {
-                Ok(_) => true,
-                Err(object_store::Error::NotFound { .. }) => false,
-                Err(error) => {
-                    tracing::warn!(%error, "an object effect of unknown outcome could not be checked");
-                    continue;
-                }
-            };
-            let mut effects = lock(&self.effects);
-            if present == (state == ObjectState::Deleted) {
-                effects.open.remove(&id);
-            } else {
-                effects.lose(id);
-            }
-        }
-    }
-
     /// Tracks an effect that will leave `path` in `state`.
     fn track(&self, tenant: DataTenantId, path: &Path, state: ObjectState) -> Tracked {
         Tracked {
@@ -465,8 +443,8 @@ impl ObjectScope {
 /// One object mutation that reserved its fact and awaits its outcome.
 ///
 /// Its owner reports the outcome through [`Self::confirm`] or
-/// [`Self::unchanged`]; dropping it leaves the effect unknown, which holds
-/// this process's coverage back until the object is checked.
+/// [`Self::unchanged`]; dropping it leaves the effect unknown, which ends the
+/// tenant's coverage where the mutation was reserved.
 pub struct PendingObject {
     /// The object path.
     path: Path,
@@ -610,9 +588,9 @@ impl ObjectAcks {
 /// conditional create, multipart completion, copy, or rename records the
 /// written object once the backend confirms it; a put refused because the
 /// object already exists records nothing. A bulk delete records exactly the
-/// members the backend confirms. A backend that confirms deleting an absent
-/// key, as S3 does, records that path deleted: the backend's answer is the
-/// path's confirmed state, a retry thereby records a deletion whose first
+/// members the backend confirms, and one it reports absent, whether it answers
+/// success as S3 does or not found: the backend's answer is the path's
+/// confirmed state, a retry thereby records a deletion whose first
 /// fact was lost, and latest-state accounting frees nothing twice. A rename
 /// also records its source deleted. A writer attaches an [`ObjectDetail`] through the options' `extensions`.
 #[derive(Debug)]
@@ -862,15 +840,18 @@ impl ObjectStore for RecordedObjectStore {
                             drop(slot.confirm(ObjectState::Deleted, 0, ObjectDetail::default()));
                         }
                     }
-                    // A backend may name an absent object by its own full
-                    // path, which ends with the key it was given.
+                    // The object is gone, but the answer may be to a retry of
+                    // an attempt that deleted it and lost its reply, so it is
+                    // recorded as S3 answers it. A backend may name an absent
+                    // object by its own full path, which ends with the key it
+                    // was given.
                     Err(object_store::Error::NotFound { path: absent, .. }) => {
                         let slot = lock(&pending)
                             .iter_mut()
                             .find(|(path, _)| absent.ends_with(path.as_ref()))
                             .and_then(|(_, slots)| slots.pop());
                         if let Some(slot) = slot {
-                            slot.unchanged();
+                            drop(slot.confirm(ObjectState::Deleted, 0, ObjectDetail::default()));
                         }
                     }
                     Err(_) => {}
@@ -1341,15 +1322,13 @@ pub(crate) mod tests {
         assert!(store.recorder().coverage().gaps.is_empty());
     }
 
-    /// Effects that certainly changed nothing hold nothing back, one dropped
-    /// without an outcome holds coverage until its object is checked, and
-    /// only a check that finds the object changed makes a gap.
+    /// Effects that certainly changed nothing hold nothing back.
     ///
     /// # Panics
-    /// Panics when an unchanged effect blocks coverage or an unknown one is
-    /// settled without evidence.
+    /// Panics when a refused or unstarted effect blocks coverage or records a
+    /// fact.
     #[tokio::test]
-    async fn unknown_effects_are_settled_by_checking_their_object() {
+    async fn effects_that_changed_nothing_hold_nothing_back() {
         let (store, captured) = recorded(20);
         let tenant = DataTenantId::new_v7();
         let (kept, absent) = (file_path(tenant, "kept"), file_path(tenant, "absent"));
@@ -1366,41 +1345,196 @@ pub(crate) mod tests {
             .await
             .expect_err("the object already exists");
         drop(store.put_multipart(&absent).await.expect("upload starts"));
-        assert!(
-            store.recorder().coverage().idle,
-            "refused and unstarted effects"
-        );
+        let coverage = store.recorder().coverage();
+        assert!(coverage.idle && coverage.gaps.is_empty(), "{coverage:?}");
         assert_eq!(captured.facts().len(), 1);
+    }
 
-        let unknown = |path: &Path, state| {
-            drop(store.reserve(path, state).expect("a slot is free"));
+    /// A backend whose next put or deletion lands and then loses its reply.
+    #[derive(Debug, Clone, Default)]
+    struct LostReply {
+        /// The objects themselves.
+        objects: Arc<InMemory>,
+        /// Whether the next mutation's reply is lost.
+        lose: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::fmt::Display for LostReply {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LostReply")
+        }
+    }
+
+    impl LostReply {
+        /// `reply`, or a transport failure when this one is to be lost.
+        fn answer<T>(&self, reply: object_store::Result<T>) -> object_store::Result<T> {
+            if self.lose.swap(false, Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "the reply was lost".into(),
+                });
+            }
+            reply
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for LostReply {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            let reply = self.objects.put_opts(location, payload, opts).await;
+            self.answer(reply)
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.objects.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.objects.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            let store = self.clone();
+            self.objects
+                .delete_stream(locations)
+                .map(move |reply| store.answer(reply))
+                .boxed()
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.objects.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.objects.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.objects.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A create or deletion that landed while its reply was lost is a gap from
+    /// before it ran, even when a second mutation has since restored what a
+    /// look at the object would have expected had nothing happened.
+    ///
+    /// # Panics
+    /// Panics when a mutation misbehaves or the intervening one hides the gap.
+    #[tokio::test]
+    async fn a_lost_reply_is_a_gap_whatever_happened_to_the_object_since() {
+        for creating in [true, false] {
+            let backend = LostReply::default();
+            let recorder = ObjectRecorder::default();
+            recorder.bind(Arc::new(Captured::new(10)));
+            let store = RecordedObjectStore::new(
+                Arc::new(backend.clone()),
+                recorder,
+                ObjectScope::Standalone,
+                StorageBackendKind::Local,
+            );
+            let tenant = DataTenantId::new_v7();
+            let path = file_path(tenant, "a");
+            let put = || store.put(&path, PutPayload::from_static(b"x"));
+            if !creating {
+                put().await.expect("the object is stored first");
+            }
+            let before = Utc::now();
+            backend.lose.store(true, Ordering::SeqCst);
+            if creating {
+                put().await.expect_err("the create's reply is lost");
+            } else {
+                store
+                    .delete(&path)
+                    .await
+                    .expect_err("the delete's reply is lost");
+            }
+            let lost_by = Utc::now();
+            assert_eq!(
+                backend.objects.head(&path).await.is_ok(),
+                creating,
+                "the mutation landed although its reply was lost"
+            );
+            // The opposite mutation leaves the object as it was at first.
+            if creating {
+                store.delete(&path).await.expect("the object is deleted");
+            } else {
+                put().await.expect("the object is written again");
+            }
+
+            let held = store.recorder().coverage();
+            assert!(!held.idle && held.through <= lost_by, "{held:?}");
             for effect in lock(&store.recorder().effects).open.values_mut() {
                 if let Progress::Unknown(at) = &mut effect.progress {
                     *at -= SETTLE;
                 }
             }
-        };
-        for (path, state) in [
-            (&absent, ObjectState::Completed),
-            (&kept, ObjectState::Deleted),
-        ] {
-            unknown(path, state);
-            assert!(!store.recorder().coverage().idle, "unknown until checked");
-            store.recorder().check_unknown(&store).await;
-            let settled = store.recorder().coverage();
-            assert!(settled.idle && settled.gaps.is_empty(), "{path}: unchanged");
-        }
-        for (path, state) in [
-            (&kept, ObjectState::Completed),
-            (&absent, ObjectState::Deleted),
-        ] {
-            unknown(path, state);
-            store.recorder().check_unknown(&store).await;
             let settled = store.recorder().coverage();
             assert!(settled.idle);
-            assert_eq!(settled.gaps.len(), 1, "{path}: may have changed");
-            store.recorder().gaps_reported(&settled.gaps);
+            let [(owner, at)] = settled.gaps[..] else {
+                panic!("one gap, not {settled:?}");
+            };
+            assert_eq!(owner, tenant);
+            assert!(at >= before && at <= lost_by, "{at} is when it began");
         }
+    }
+
+    /// Deleting an object the backend reports absent records it deleted: the
+    /// answer may be to a retry of the attempt that removed it.
+    ///
+    /// # Panics
+    /// Panics when the absent object is not recorded deleted.
+    #[tokio::test]
+    async fn an_absent_object_is_recorded_deleted() {
+        let captured = Captured::new(10);
+        let recorder = ObjectRecorder::default();
+        recorder.bind(Arc::new(captured.clone()));
+        let root = tempfile::tempdir().expect("a backend directory");
+        let store = RecordedObjectStore::new(
+            Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(root.path())
+                    .expect("a local backend"),
+            ),
+            recorder,
+            ObjectScope::Standalone,
+            StorageBackendKind::Local,
+        );
+        let path = file_path(DataTenantId::new_v7(), "gone");
+        let refused = store.delete(&path).await.expect_err("nothing is there");
+        assert!(matches!(refused, object_store::Error::NotFound { .. }));
+        let facts = captured.facts();
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(
+            (facts[0].storage_path.as_str(), facts[0].state),
+            (path.as_ref(), ObjectState::Deleted)
+        );
+        assert!(store.recorder().coverage().idle);
     }
 
     /// Overlapping effects of different outcome on one path have no provable

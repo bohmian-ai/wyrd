@@ -15,6 +15,7 @@ use bifrost_oracle::catalog::{
     CreateTableRequest, TableRef, reset_cut_reads_for_test, reset_metadata_reads_for_test,
 };
 use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::{DomainTable, StorageHourlyTable};
 use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
 use chrono::{DurationRound as _, Utc};
 use uuid::Uuid;
@@ -28,6 +29,8 @@ use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
 use wyrd_spec::tenant_policy::UsagePricingDocument;
 use wyrd_spec::usage::{USAGE_HOURLY_TABLE, USAGE_METER_VERSION};
+use wyrd_spec::vala::api::BifrostQueryRequest;
+use wyrd_sql::queries::storage::admin::coverage;
 use wyrd_sql::queries::tenant_policies;
 use wyrd_storage::tenant_path;
 use wyrd_testing::StatementCapture;
@@ -157,7 +160,6 @@ async fn project_until(server: &WyrdTestServer, usage: &Usage, expected: u64) ->
 /// # Panics
 /// Panics when a total, isolation, or refusal differs from the story.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn accepted_rows_are_counted_once_and_read_by_their_tenant() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
@@ -445,7 +447,6 @@ async fn price_from(
 /// storage changes with the selected range or misses a recorded object, or
 /// an estimate differs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
     let statements = StatementCapture::installed(&["read_usage", "read_usage_summary"]);
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
@@ -466,6 +467,7 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
         statements.take();
         // A first read warms the pod's registration cache.
         read(&usage).await;
+        let _ = statements.take_submissions();
         let lookups = count(&statements.take(), "FROM vala.bifrost_tables");
         assert!(
             lookups <= 2,
@@ -498,6 +500,11 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
                 .await
                 .expect("the tenant reads its usage");
             stored.push(standalone(&report));
+            assert_eq!(
+                statements.take_submissions(),
+                2,
+                "a {granularity:?} read over {objects} objects submits two aggregates"
+            );
             let read = statements.take();
             let data_reads = read
                 .iter()
@@ -592,6 +599,11 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
             "a summary over {objects} objects issues three metadata reads: {read:#?}"
         );
         assert!(cuts.len() <= 1, "a summary aggregates one table: {read:#?}");
+        assert_eq!(
+            statements.take_submissions(),
+            1,
+            "a summary over {objects} objects submits one aggregate"
+        );
         assert_eq!(summary.from, month_start_of(Utc::now()));
         let custom = summary
             .totals
@@ -611,6 +623,149 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
     server.shutdown().await.expect("the pod stops");
 }
 
+/// Tables whose lock makes each metadata read of a report wait at its own
+/// statement: accounting, retention, pricing and storage coverage.
+const REPORT_METADATA: [&str; 4] = [
+    "vala.usage_accounting",
+    "vala.table_expiration_policies",
+    "wyrd.usage_pricing_revisions",
+    "wyrd.storage_coverage",
+];
+
+/// The table every Oracle read cut waits at.
+const READ_CUT: &str = "vala.bifrost_table_publication_revisions";
+
+/// Holds an exclusive lock on `tables`, so any read of one waits for it.
+///
+/// # Panics
+/// Panics when the lock cannot be taken.
+async fn hold(pool: &sqlx::PgPool, tables: &[&str]) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut lock = pool.begin().await.expect("the lock transaction begins");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+        tables.join(", ")
+    )))
+    .execute(&mut *lock)
+    .await
+    .expect("the tables lock");
+    lock
+}
+
+/// Waits until `readers` backends wait to read `tables`, one per table when
+/// there are several, all at the same instant.
+///
+/// # Panics
+/// Panics when they never wait together, as reads issued one after another
+/// do not.
+async fn await_waiting_readers(pool: &sqlx::PgPool, tables: &[&str], readers: i64) {
+    let mut waiting = (0, 0);
+    for _ in 0..200 {
+        waiting = sqlx::query_as(
+            "SELECT count(DISTINCT pid), count(DISTINCT relation) FROM pg_locks \
+              WHERE NOT granted AND mode = 'AccessShareLock' \
+                AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                AND relation = ANY($1::text[]::regclass[])",
+        )
+        .bind(tables)
+        .fetch_one(pool)
+        .await
+        .expect("lock waiters read");
+        if waiting.0 >= readers && waiting.1 == i64::try_from(tables.len()).expect("a count") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{readers} reads of {tables:?} never waited together, only {waiting:?}");
+}
+
+/// A report's four metadata reads wait together, and only once all four
+/// answered do its two aggregates start, which then also wait together. A
+/// caller that leaves during the metadata wave causes no aggregate.
+///
+/// Each wave is held at a lock its reads need, so a read that waited for a
+/// sibling would leave fewer waiting than the wave has.
+///
+/// # Panics
+/// Panics when a wave is serial, an aggregate starts before the metadata
+/// answered or after its caller left, or the released report fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reports_metadata_and_aggregates_each_run_as_one_wave() {
+    let statements = StatementCapture::installed(&["read_usage"]);
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let table = register(&server, tenant).await;
+    append_batch(&client, &table, Uuid::now_v7(), &rows())
+        .await
+        .expect("the rows are accepted");
+    project_until(&server, &usage, BYTES).await;
+    record_objects(&server, tenant, 1, 100).await;
+    server.flush_bifrost().await.expect("accepted rows publish");
+    let fixture = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool");
+    // Two locks are held while a third connection watches their waiters.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with((*fixture.connect_options()).clone())
+        .await
+        .expect("the lock pool connects");
+
+    let _ = statements.take_submissions();
+    let metadata = hold(&pool, &REPORT_METADATA).await;
+    let abandoned = tokio::spawn({
+        let usage = usage.clone();
+        async move { read(&usage).await }
+    });
+    await_waiting_readers(&pool, &REPORT_METADATA, 4).await;
+    abandoned.abort();
+    assert!(abandoned.await.expect_err("aborted").is_cancelled());
+    // The server learns of a closed connection only through its socket.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    metadata.rollback().await.expect("the metadata unlocks");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        statements.take_submissions(),
+        0,
+        "a caller that left during the metadata wave starts no aggregate"
+    );
+
+    // Every node forgets its read cuts, so both aggregates must read one.
+    sqlx::query("SELECT pg_notify('bifrost_cut', '')")
+        .execute(&pool)
+        .await
+        .expect("the cut caches reset");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cuts = hold(&pool, &[READ_CUT]).await;
+    let metadata = hold(&pool, &REPORT_METADATA).await;
+    let report = tokio::spawn({
+        let usage = usage.clone();
+        async move { read(&usage).await }
+    });
+    await_waiting_readers(&pool, &REPORT_METADATA, 4).await;
+    assert_eq!(
+        statements.take_submissions(),
+        0,
+        "no aggregate starts before the metadata answered"
+    );
+    metadata.rollback().await.expect("the metadata unlocks");
+    await_waiting_readers(&pool, &[READ_CUT], 2).await;
+    assert_eq!(
+        statements.take_submissions(),
+        2,
+        "both aggregates are in flight together"
+    );
+    cuts.rollback().await.expect("the cuts unlock");
+    assert_eq!(
+        custom(&report.await.expect("the report answers")),
+        (BYTES, 3)
+    );
+
+    server.shutdown().await.expect("the pod stops");
+}
+
 /// A delivery whose sender stopped is taken over identical once its lease
 /// lapses, and a delivery sent twice, as after a lost acknowledgement,
 /// records its rows once.
@@ -618,7 +773,6 @@ async fn a_read_resolves_its_principal_state_and_accounting_start_once() {
 /// # Panics
 /// Panics when a resend or takeover changes the recorded totals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn a_resent_or_taken_over_delivery_counts_once() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
@@ -632,7 +786,7 @@ async fn a_resent_or_taken_over_delivery_counts_once() {
     let summary = UsageSummary {
         meter_version: USAGE_METER_VERSION,
         entries: vec![UsageEntry {
-            hour_start_micros: hour.timestamp_micros(),
+            accepted_at_micros: hour.timestamp_micros(),
             source: UsageSource::CustomData,
             bytes: BYTES,
             rows: 3,
@@ -665,7 +819,6 @@ async fn a_resent_or_taken_over_delivery_counts_once() {
 /// # Panics
 /// Panics when the stale offer is not acknowledged or changes the totals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
     let builder =
@@ -682,7 +835,7 @@ async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
     let summary = UsageSummary {
         meter_version: USAGE_METER_VERSION,
         entries: vec![UsageEntry {
-            hour_start_micros: hour.timestamp_micros(),
+            accepted_at_micros: hour.timestamp_micros(),
             source: UsageSource::CustomData,
             bytes: BYTES,
             rows: 3,
@@ -752,7 +905,6 @@ async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
 /// armed fault does not fire, or the recorded totals differ from the rows
 /// accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
     ambiguous_publication(true).await;
 }
@@ -766,7 +918,12 @@ async fn console_ambiguous_publication() {
     ambiguous_publication(false).await;
 }
 
-/// Publish two distinct submissions of identical rows, optionally restarting first.
+/// Publish two distinct submissions of identical rows, accepted either side of
+/// the middle of one hour, optionally restarting first.
+///
+/// The hour is one bucket of the report, but the recorded usage keeps each
+/// submission at its own acceptance instant, so a boundary inside the hour
+/// still separates them after replay and a lost acknowledgement.
 ///
 /// # Panics
 /// Panics if setup, fault injection or reconciliation fails.
@@ -789,11 +946,11 @@ async fn ambiguous_publication(restart: bool) {
         .expect("the pod composes a WAL")
         .to_path_buf();
     let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
-    let mut accepted = Vec::new();
-    for hours in [3, 2] {
-        let behind = Duration::from_secs(hours * 3600);
+    let accepted_hour = floor_hour(Utc::now()) - chrono::TimeDelta::hours(3);
+    for minutes in [10, 50] {
+        let at = accepted_hour + chrono::TimeDelta::minutes(minutes);
+        let behind = (Utc::now() - at).to_std().expect("the hour has passed");
         scribe.shift_receipt_clock_back_for_test(behind);
-        accepted.push(floor_hour(Utc::now() - behind));
         append_batch(&client, &table, Uuid::now_v7(), &rows())
             .await
             .expect("the rows are accepted");
@@ -854,8 +1011,18 @@ async fn ambiguous_publication(restart: bool) {
             .filter(|bucket| bucket.source == UsageSource::CustomData)
             .map(|bucket| (bucket.start, bucket.bytes))
             .collect::<Vec<_>>(),
-        [(accepted[0], BYTES), (accepted[1], BYTES)],
-        "identical submissions count in the hours each was first accepted"
+        [(accepted_hour, 2 * BYTES)],
+        "identical submissions count in the hour both were first accepted"
+    );
+    let recorded = accepted_deltas(&server, tenant).await;
+    let boundary = accepted_hour + chrono::TimeDelta::minutes(30);
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|(at, bytes)| (*at < boundary, floor_hour(*at), *bytes))
+            .collect::<Vec<_>>(),
+        [(true, accepted_hour, BYTES), (false, accepted_hour, BYTES)],
+        "each submission is recorded once, on its own side of 30 minutes past: {recorded:?}"
     );
     assert_eq!(published_rows(&server, tenant, &name).await, 6);
 
@@ -878,7 +1045,6 @@ async fn ambiguous_publication(restart: bool) {
 /// hour or day, a daily bucket is not the sum of its hours, or a range opens
 /// a partition file outside its days.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn late_summaries_update_their_original_hours_and_days() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
@@ -909,7 +1075,7 @@ async fn late_summaries_update_their_original_hours_and_days() {
         let summary = UsageSummary {
             meter_version: USAGE_METER_VERSION,
             entries: vec![UsageEntry {
-                hour_start_micros: at.timestamp_micros(),
+                accepted_at_micros: at.timestamp_micros(),
                 source: UsageSource::CustomData,
                 bytes,
                 rows: 1,
@@ -1025,7 +1191,6 @@ async fn late_summaries_update_their_original_hours_and_days() {
 /// issues another number of queries, cuts, metadata reads, HTTP requests,
 /// listings, or per-object HEADs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn a_read_issues_two_queries_whatever_its_range_sources_or_inventory() {
     // Without Forge no promotion publishes a snapshot behind the test's
     // back, so snapshots change only when the test writes.
@@ -1138,7 +1303,6 @@ async fn a_read_issues_two_queries_whatever_its_range_sources_or_inventory() {
 /// Panics when the pod cannot start, a write or read fails, the refresh
 /// never publishes a measurement of the revision, or the two months differ.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn the_budget_refresh_measures_the_reports_month_of_ingress() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
@@ -1239,7 +1403,6 @@ async fn the_budget_refresh_measures_the_reports_month_of_ingress() {
 /// Panics when the server, append, sync, or measurement fails or reports the
 /// wrong byte count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn ingress_budget_updates_before_memtable_seal() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
@@ -1333,7 +1496,6 @@ async fn ingress_budget_updates_before_memtable_seal() {
 /// # Panics
 /// Panics when writing, deleting, reconciling, or reading storage totals fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
@@ -1393,7 +1555,6 @@ async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
 /// Panics when cluster setup, normal sync enforcement, tenant isolation, or
 /// staleness expiry/restoration fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_outage() {
     let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::two_mixed())
         .await
@@ -1814,7 +1975,6 @@ impl bifrost_oracle::usage::UsageEmitter for TenantFaultingUsageEmitter {
 /// Panics when boundary watermark, outage retention, tenant isolation, or
 /// post-restart once-only finality fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage() {
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
     let builder =
@@ -1877,8 +2037,12 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
         .oldest_unemitted_usage_at()
         .expect("staged watermark present");
     assert_eq!(
-        wm_staged, yesterday_last_hour,
-        "staged watermark must reflect accepted usage hour, not post-midnight ready_at"
+        wm_staged, wm_memtable,
+        "the staged watermark is the acceptance instant, not post-midnight ready_at"
+    );
+    assert!(
+        wm_staged >= yesterday_last_hour,
+        "accepted at 23:59: {wm_staged:?}"
     );
 
     // Sync watermark to vala.cluster_nodes and verify yesterday's closed report stays provisional.
@@ -1939,7 +2103,7 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
     assert!(
         scribe
             .oldest_unemitted_usage_at()
-            .is_some_and(|wm| wm <= yesterday_last_hour),
+            .is_some_and(|wm| wm <= wm_staged),
         "tenant A's unretired staged member keeps watermark pinned before midnight"
     );
     let report_b = read(&usage_b).await;
@@ -2251,7 +2415,6 @@ async fn console_storage_lifetime() {
 /// Panics when a measure or charge differs, a correction is charged before
 /// it is whole, or one workspace's facts reach the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn storage_minutes_are_charged_exactly_corrected_whole_or_withheld() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
@@ -2371,7 +2534,6 @@ async fn storage_minutes_are_charged_exactly_corrected_whole_or_withheld() {
 /// # Panics
 /// Panics when the old day is not retained, not measured, or differs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn a_year_old_storage_day_is_retained_and_read_exactly() {
     let server = WyrdTestServer::start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
@@ -2403,15 +2565,79 @@ async fn a_year_old_storage_day_is_retained_and_read_exactly() {
     server.shutdown().await.expect("the pod stops");
 }
 
+/// One origin's `(name, closing bytes, object count, byte time)` in an hour.
+type Measure = (&'static str, i64, i64, i128);
+
+/// Publishes `measures` as proven rows of `tenant`'s hour `start` under
+/// `revision`, as a reducer's delivery would land.
+///
+/// # Panics
+/// Panics when Scribe does not accept the rows.
+async fn publish_storage_revision(
+    server: &WyrdTestServer,
+    tenant: DataTenantId,
+    start: chrono::DateTime<Utc>,
+    measures: &[Measure],
+    revision: i64,
+) {
+    let count = measures.len();
+    let int64 = |value: fn(&Measure) -> i64| -> arrow::array::ArrayRef {
+        Arc::new(Int64Array::from_iter_values(measures.iter().map(value)))
+    };
+    let columns: Vec<arrow::array::ArrayRef> = vec![
+        Arc::new(
+            arrow::array::TimestampMicrosecondArray::from(vec![start.timestamp_micros(); count])
+                .with_timezone(wyrd_spec::vala::api::UTC_TIME_ZONE),
+        ),
+        Arc::new(StringArray::from_iter_values(
+            measures.iter().map(|measure| measure.0),
+        )),
+        int64(|measure| measure.1),
+        Arc::new(
+            arrow::array::Decimal128Array::from_iter_values(
+                measures.iter().map(|measure| measure.3),
+            )
+            .with_precision_and_scale(38, 0)
+            .expect("the measure fits"),
+        ),
+        int64(|measure| measure.2),
+        Arc::new(arrow::array::BooleanArray::from(vec![true; count])),
+        Arc::new(Int64Array::from(vec![revision; count])),
+    ];
+    let rows = RecordBatch::try_new(
+        Arc::new(Schema::new(
+            <StorageHourlyTable as DomainTable>::arrow_fields(),
+        )),
+        columns,
+    )
+    .expect("a storage revision builds");
+    let (sender, acked) = tokio::sync::oneshot::channel();
+    server
+        .state()
+        .bifrost
+        .scribe_outbox()
+        .reserve_until(1, std::time::Instant::now() + Duration::from_secs(10))
+        .await
+        .expect("the outbox admits the revision")
+        .stage(
+            tenant,
+            wyrd_server_outbox::ScribeWrite::StorageHourly {
+                delivery: Uuid::now_v7(),
+                rows,
+                acked: std::sync::Mutex::new(Some(sender)),
+            },
+        );
+    acked.await.expect("Scribe accepts the revision");
+}
+
 /// Late deletions replace the origins they empty from their own hour on, an
 /// hour still running is never charged, and a revision that is not whole is
 /// never read as a measure.
 ///
 /// # Panics
 /// Panics when a replaced origin keeps its charge, an open hour is charged,
-/// or a missing or conflicting origin is.
+/// or a missing, substituted or conflicting origin is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn late_effects_replace_whole_hours_and_partial_revisions_are_unproven() {
     let server = WyrdTestServer::start_bound().await.expect("pod starts");
     let tenant = server.data_tenant_id();
@@ -2458,73 +2684,210 @@ async fn late_effects_replace_whole_hours_and_partial_revisions_are_unproven() {
         running.storage_period
     );
 
-    let revision = |origins: Vec<(wyrd_spec::storage::ObjectOrigin, i128)>, revision: i64| {
-        let count = origins.len();
-        let columns: Vec<arrow::array::ArrayRef> = vec![
-            Arc::new(
-                arrow::array::TimestampMicrosecondArray::from(vec![from.timestamp_micros(); count])
-                    .with_timezone(wyrd_spec::vala::api::UTC_TIME_ZONE),
-            ),
-            Arc::new(StringArray::from_iter_values(
-                origins.iter().map(|(origin, _)| origin.as_str()),
-            )),
-            Arc::new(Int64Array::from(vec![0; count])),
-            Arc::new(
-                arrow::array::Decimal128Array::from_iter_values(
-                    origins.iter().map(|(_, measure)| *measure),
-                )
-                .with_precision_and_scale(38, 0)
-                .expect("the measure fits"),
-            ),
-            Arc::new(Int64Array::from(vec![0; count])),
-            Arc::new(arrow::array::BooleanArray::from(vec![true; count])),
-            Arc::new(Int64Array::from(vec![revision; count])),
-        ];
-        RecordBatch::try_new(
-            Arc::new(Schema::new(
-                <bifrost_oracle::tables::StorageHourlyTable as bifrost_oracle::tables::DomainTable>::arrow_fields(),
-            )),
-            columns,
-        )
-        .expect("a storage revision builds")
+    let origins = wyrd_spec::storage::ObjectOrigin::ALL;
+    let all = origins.map(|origin| (origin.as_str(), 0, 0, 7_i128));
+    let standalone = origins.iter().filter(|origin| !origin.is_bifrost()).count();
+    let beside = |other: Measure| {
+        let mut rows = all.to_vec();
+        rows.push(other);
+        rows
     };
-    let all = wyrd_spec::storage::ObjectOrigin::ALL.map(|origin| (origin, 7_i128));
-    let mut conflicting = all.to_vec();
-    conflicting.push((wyrd_spec::storage::ObjectOrigin::FileUpload, 8));
-    let standalone = all
-        .iter()
-        .filter(|(origin, _)| !origin.is_bifrost())
-        .count();
+    let file = "file_upload";
+    let mut substituted = all.to_vec();
+    substituted[0].0 = "unknown_origin";
     for (rows, number, proven) in [
         (all[1..].to_vec(), 1_001, false),
-        (conflicting, 1_002, false),
+        (beside((file, 0, 0, 8)), 1_002, false),
         (all.to_vec(), 1_003, true),
+        (beside((file, 1, 0, 7)), 1_004, false),
+        (beside((file, 0, 1, 7)), 1_005, false),
+        (substituted, 1_006, false),
+        (beside((file, 0, 0, 7)), 1_007, true),
     ] {
-        let (sender, acked) = tokio::sync::oneshot::channel();
-        server
-            .state()
-            .bifrost
-            .scribe_outbox()
-            .reserve_until(1, std::time::Instant::now() + Duration::from_secs(10))
-            .await
-            .expect("the outbox admits the revision")
-            .stage(
-                tenant,
-                wyrd_server_outbox::ScribeWrite::StorageHourly {
-                    delivery: Uuid::now_v7(),
-                    rows: revision(rows, number),
-                    acked: std::sync::Mutex::new(Some(sender)),
-                },
-            );
-        acked.await.expect("Scribe accepts the revision");
+        publish_storage_revision(&server, tenant, from, &rows, number).await;
         assert_eq!(
             storage_time(&over(&usage, from, from + hour(1)).await),
             proven.then(|| 7 * u128::try_from(standalone).expect("a count")),
-            "revision {number} counts only when it holds each origin once"
+            "revision {number} counts only when it holds each origin once and agrees with itself"
         );
     }
 
     server.shutdown().await.expect("pod stops");
+}
+
+/// Effects either side of an hour whose order is unproven withdraw the hour
+/// already charged before the second one was read.
+///
+/// The deletion just after the hour arrives before the completion just before
+/// it, so the first pass publishes the hour from the completion alone and the
+/// next one finds the conflict.
+///
+/// # Panics
+/// Panics when the first pass proves nothing or the conflict leaves the hour
+/// charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unproven_order_across_two_passes_withdraws_the_earlier_hour() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let from = floor_hour(Utc::now());
+    let to = from + chrono::TimeDelta::hours(1);
+    let second = chrono::TimeDelta::seconds(1);
+    let path = file_path(tenant);
+    effect(&server, &path, ObjectState::Deleted, 0, to + second).await;
+    effect(&server, &path, ObjectState::Completed, 5, to - second).await;
+    server
+        .backdate_storage_coverage_for_test(tenant, from)
+        .await
+        .expect("the hour is covered from its start");
+    server
+        .close_storage_hour_for_test(to)
+        .await
+        .expect("the hour closes");
+    meter(&server).await;
+    let charged = over(&usage, from, to).await;
+    assert_eq!(charged.storage_period.measured_through, to);
+    assert_eq!(
+        charged.storage_period.standalone_byte_microseconds.as_str(),
+        "5000000",
+        "five bytes for the hour's last second"
+    );
+
+    server
+        .close_storage_hour_for_test(to + chrono::TimeDelta::hours(1))
+        .await
+        .expect("the next hour closes");
+    meter(&server).await;
+    let withdrawn = over(&usage, from, to).await;
+    assert_eq!(
+        (
+            withdrawn.storage_period.measured_through,
+            withdrawn.storage_period.provisional
+        ),
+        (from, true),
+        "an hour whose last effect may have come second is not proven"
+    );
+    server.shutdown().await.expect("the pod stops");
+}
+
+/// A report's proven storage follows corrections as they are published, not
+/// the last capacity measurement.
+///
+/// A correction shows while the capacity listing fails. One claimed and never
+/// finished withholds the hours it covers, its rows change nothing when they
+/// land after a newer revision, and it can no longer be committed. Two passes
+/// racing on one correction settle on its measure without ever showing the
+/// withdrawn one.
+///
+/// # Panics
+/// Panics when a report charges a withdrawn hour, a stale publication counts,
+/// or the passes do not settle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reported_storage_follows_corrections_whatever_else_fails() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let hour = chrono::TimeDelta::hours;
+    let to = floor_hour(Utc::now());
+    let from = to - hour(4);
+    let (first, second) = (file_path(tenant), file_path(tenant));
+    for path in [&first, &second] {
+        effect(&server, path, ObjectState::Completed, 10, from - hour(9)).await;
+    }
+    server
+        .backdate_storage_coverage_for_test(tenant, from)
+        .await
+        .expect("four hours are covered");
+    meter(&server).await;
+    let time = async || storage_time(&over(&usage, from, to).await);
+    assert_eq!(time().await, Some(80 * HOUR_MICROS));
+
+    // A link back to its own directory cannot be walked, which fails the
+    // capacity refresh.
+    let wyrd_storage::settings::BackendConfig::Local { root } =
+        server.state().storage.backend_config()
+    else {
+        panic!("test server must use local storage backend");
+    };
+    let unlistable = root.join(format!("{tenant}/evidence/loop"));
+    let parent = unlistable.parent().expect("parent dir");
+    std::fs::create_dir_all(parent).expect("creates parent dir");
+    std::os::unix::fs::symlink(parent, &unlistable).expect("links the directory to itself");
+    server
+        .state()
+        .storage
+        .list_tenant_standalone_usage(tenant)
+        .await
+        .expect_err("the capacity listing fails");
+    effect(&server, &first, ObjectState::Deleted, 0, from + hour(3)).await;
+    server.meter_storage().await.expect("the pass runs");
+    assert_eq!(
+        time().await,
+        Some(70 * HOUR_MICROS),
+        "the correction shows although capacity could not be measured"
+    );
+    std::fs::remove_file(&unlistable).expect("removes the link");
+
+    // Another reducer claims hours from the second on, and stops there.
+    let operator = server.operator_pool();
+    let seen = coverage::storage_coverage(&operator, tenant.as_uuid())
+        .await
+        .expect("coverage reads");
+    let stale = coverage::claim_storage_revision(
+        &operator,
+        tenant.as_uuid(),
+        seen.revision,
+        from + hour(1),
+    )
+    .await
+    .expect("the claim runs")
+    .expect("the claim wins");
+    let withheld = over(&usage, from, to).await;
+    assert_eq!(
+        (
+            withheld.storage_period.measured_through,
+            storage_time(&withheld)
+        ),
+        (from + hour(1), None),
+        "an unfinished correction withholds its hours"
+    );
+    meter(&server).await;
+    assert_eq!(time().await, Some(70 * HOUR_MICROS));
+    let all = wyrd_spec::storage::ObjectOrigin::ALL.map(|origin| (origin.as_str(), 9, 9, 9_i128));
+    publish_storage_revision(&server, tenant, from + hour(1), &all, stale).await;
+    assert_eq!(
+        time().await,
+        Some(70 * HOUR_MICROS),
+        "the older revision's late rows change nothing"
+    );
+    assert!(
+        !coverage::commit_storage_hours(&operator, tenant.as_uuid(), stale, to, to, None)
+            .await
+            .expect("the commit runs"),
+        "a superseded reducer cannot commit"
+    );
+
+    effect(&server, &second, ObjectState::Deleted, 0, from + hour(2)).await;
+    let race = async {
+        let (one, two) = tokio::join!(server.meter_storage(), server.meter_storage());
+        one.expect("one pass runs");
+        two.expect("the other pass runs");
+    };
+    let watch = async {
+        for _ in 0..10 {
+            let read = time().await;
+            assert!(
+                [None, Some(70 * HOUR_MICROS), Some(50 * HOUR_MICROS)].contains(&read),
+                "no mixture of two revisions is charged: {read:?}"
+            );
+        }
+    };
+    tokio::join!(race, watch);
+    meter(&server).await;
+    assert_eq!(time().await, Some(50 * HOUR_MICROS));
+    server.shutdown().await.expect("the pod stops");
 }
 
 /// A graceful restart leaves no gap in storage history, a pass whose
@@ -2536,7 +2899,6 @@ async fn late_effects_replace_whole_hours_and_partial_revisions_are_unproven() {
 /// Panics when a restart or replay changes the measure, or an hour after the
 /// lost server's last proof is charged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn storage_history_survives_restart_and_stops_at_a_lost_server() {
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
     let builder =
@@ -2671,6 +3033,45 @@ async fn count_file_list_rows(server: &WyrdTestServer, tenant: DataTenantId, nam
         .len()
 }
 
+/// `tenant`'s recorded custom-data deltas as `(accepted_at, bytes)`, each
+/// delivered delta once, oldest first.
+///
+/// # Panics
+/// Panics when the recorded usage cannot be read.
+async fn accepted_deltas(
+    server: &WyrdTestServer,
+    tenant: DataTenantId,
+) -> Vec<(chrono::DateTime<Utc>, u64)> {
+    use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
+
+    let client = endpoint_client(server, &tenant_key(server, tenant).await);
+    let mut stream = wyrd_client::Bifrost::query_only(&client)
+        .query(&BifrostQueryRequest {
+            sql: format!(
+                "SELECT DISTINCT delivery_id, accepted_at, bytes_delta FROM {USAGE_HOURLY_TABLE} \
+                 WHERE source = 'custom_data' ORDER BY accepted_at"
+            ),
+            params: Vec::new(),
+            deadline_ms: Some(60_000),
+            profile: false,
+            row_limit: None,
+        })
+        .await
+        .expect("the recorded usage query starts");
+    let mut deltas = Vec::new();
+    while let Some(batch) = stream.next_batch().await.expect("the recorded usage reads") {
+        let at = batch.column(1).as_primitive::<TimestampMicrosecondType>();
+        let bytes = batch.column(2).as_primitive::<Int64Type>();
+        for row in 0..batch.num_rows() {
+            deltas.push((
+                chrono::DateTime::from_timestamp_micros(at.value(row)).expect("in range"),
+                u64::try_from(bytes.value(row)).expect("a positive delta"),
+            ));
+        }
+    }
+    deltas
+}
+
 /// Counts fenced `bifrost.system.usage_hourly` deliveries for `tenant`.
 async fn count_usage_fences(pool: &wyrd_sql::OperatorPool, tenant: DataTenantId) -> i64 {
     sqlx::query_scalar::<_, i64>(
@@ -2693,7 +3094,6 @@ async fn count_usage_fences(pool: &wyrd_sql::OperatorPool, tenant: DataTenantId)
 /// Panics when direct publication, outage deferral, restart recovery, or real
 /// durable `Usage` readback disagrees with the exact once-only row/byte totals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn direct_claim_recovers_real_durable_usage_once_across_restart() {
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
     let builder = || {
@@ -2907,7 +3307,6 @@ async fn assert_variant_retry_phase(
 /// or produces daily/monthly UTC ingress counters disagreeing with canonical
 /// metered bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires Postgres and object storage"]
 async fn ingress_reconciliation_retries_staged_and_direct_generations_once() {
     let faults = PersistenceFaults::default();
     let server = WyrdTestServer::builder()

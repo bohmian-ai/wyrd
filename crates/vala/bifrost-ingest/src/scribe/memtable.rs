@@ -1579,15 +1579,15 @@ impl MemtableBucket {
         usage: Option<crate::usage::UsageSummary>,
     ) {
         if let Some(summary) = usage {
-            if let Some(min_hour) = summary
+            if let Some(min_accepted) = summary
                 .entries
                 .iter()
-                .map(|entry| entry.hour_start_micros)
+                .map(|entry| entry.accepted_at_micros)
                 .min()
             {
                 self.oldest_usage_at_micros = Some(
                     self.oldest_usage_at_micros
-                        .map_or(min_hour, |current| current.min(min_hour)),
+                        .map_or(min_accepted, |current| current.min(min_accepted)),
                 );
             }
             if self.all_batches_metered {

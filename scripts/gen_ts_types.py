@@ -341,6 +341,8 @@ class Lowering:
                     f"{owner}: closed object without properties is not supported"
                 )
             return ("map", self.expr(owner + "Value", extra))
+        if kinds == "integer" and schema.get("x-wyrd-exact-integer"):
+            return ("prim", "exact_integer")
         if kinds in ("string", "integer", "number", "boolean", "null"):
             return ("prim", kinds)
         raise SystemExit(
@@ -372,13 +374,21 @@ class TypeScript:
         "any": "JsonValue",
     }
 
+    def __init__(self, exact_integer: str = "number") -> None:
+        """Render `x-wyrd-exact-integer` counts as `exact_integer`.
+
+        A transport that decodes integers past 2^53 as `bigint` must say so in
+        the types, so a caller cannot sum or print one as a rounded number.
+        """
+        self.prims = {**self.PRIMS, "exact_integer": exact_integer}
+
     def expr(self, expr: tuple) -> str:
         """Render one type expression."""
         tag = expr[0]
         if tag == "ref":
             return expr[1]
         if tag == "prim":
-            return self.PRIMS[expr[1]]
+            return self.prims[expr[1]]
         if tag == "lit":
             return json.dumps(expr[1])
         if tag == "array":
@@ -743,7 +753,7 @@ def render_spa(bundle: dict) -> tuple[str, int]:
     nodes = lower(bundle, audience="spa")
     if "WyrdProblem" not in nodes:
         raise SystemExit("WyrdProblem: required SPA contract root is missing")
-    return TypeScript().render(nodes, footer=render_spa_constants(bundle)), len(nodes)
+    return TypeScript(exact_integer="number | bigint").render(nodes, footer=render_spa_constants(bundle)), len(nodes)
 
 
 def write_if_changed(path: Path, content: str) -> bool:

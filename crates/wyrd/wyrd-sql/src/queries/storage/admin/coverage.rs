@@ -215,7 +215,8 @@ pub async fn storage_coverage(
 
 /// Starts a new proven interval for `tenant` at `covered_from`, clearing the
 /// gap `seen` reported. Returns whether it applied: a newer gap or
-/// publication leaves the row unchanged.
+/// publication leaves the row unchanged. It takes the next revision, so a
+/// publication claimed before it can no longer commit.
 ///
 /// # Errors
 /// Returns [`SqlError`] when Postgres rejects the write.
@@ -229,7 +230,8 @@ pub async fn begin_storage_coverage(
     let updated = sqlx::query(
         "UPDATE wyrd.storage_coverage
             SET covered_from = $2, verified_through = $2, facts_seen_through = $3,
-                uncertain_from = NULL, uncertain_at = NULL
+                uncertain_from = NULL, uncertain_at = NULL,
+                revision = revision + 1
           WHERE data_tenant_id = $1 AND revision = $4 AND uncertain_at = $5",
     )
     .bind(tenant)

@@ -913,7 +913,7 @@ pub enum ScribeTable {
     ExperimentRunCards,
     /// `bifrost.rum.events`, one row per accepted browser event.
     RumEvents,
-    /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
+    /// `bifrost.system.usage_hourly`, one row per tenant, acceptance instant,
     /// source, and meter version of a usage delivery.
     UsageHourly,
     /// `bifrost.system.storage_hourly`, one row per tenant, UTC hour, and

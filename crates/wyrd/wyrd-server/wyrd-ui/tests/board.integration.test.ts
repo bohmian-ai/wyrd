@@ -3471,6 +3471,8 @@ test(
     try {
       const deployment = unique('visual');
       const address = `${deployment}/m`;
+      // A name with nowhere to break must not widen the narrow list.
+      await provider.deploy(api, unique('visualinternalevaluationprovider'));
       await provider.deploy(api, deployment, ['m', 'spare', 'z-down']);
       await api.ok('POST', '/admin/gateway/model-prices', {
         model: { deployment, model: 'm' },
@@ -3505,9 +3507,17 @@ test(
               await j.page.setViewportSize({ width, height });
               const at = `${name} ${theme} ${width}`;
               await waitVisible(shown);
-              expect(await j.page.evaluate(() => document.documentElement.scrollWidth), at).toBeLessThanOrEqual(width);
-              const box = (await shown.first().boundingBox())!;
-              expect([box.x >= 0, scrolls || box.x + box.width <= width], at).toEqual([true, true]);
+              // The shell swaps its layout just after the resize, so wait for the settled one.
+              await expect
+                .poll(
+                  async () => {
+                    const page = await j.page.evaluate(() => document.documentElement.scrollWidth);
+                    const box = (await shown.first().boundingBox())!;
+                    return [page <= width, box.x >= 0, scrolls || box.x + box.width <= width];
+                  },
+                  { message: at },
+                )
+                .toEqual([true, true, true]);
               if (shots) await j.page.screenshot({ path: `${shots}/${name}-${theme}-${width}.png`, animations: 'disabled' });
             }
           }

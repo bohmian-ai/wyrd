@@ -133,7 +133,7 @@ function DeploymentRow({
           <Server size={16} aria-hidden="true" className="shrink-0 text-[var(--declare)]" />
           <span className="min-w-0">
             {/* The row's own handler opens it, however the button is pressed. */}
-            <button id={rowId(name)} type="button" aria-expanded={selected} className={cn(LINK, 'font-semibold text-[var(--text)]')}>
+            <button id={rowId(name)} type="button" aria-expanded={selected} className={cn(LINK, 'font-semibold text-[var(--text)] max-[760px]:[overflow-wrap:anywhere]')}>
               {name}
             </button>
             <small className="block text-[12px] text-[var(--muted)]">{adapterLabel(adapter)}</small>

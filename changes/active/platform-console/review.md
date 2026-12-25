@@ -161,3 +161,16 @@ request + Oracle submission probe, and seeded 2,000-tenant / 20,000-rule
 `fmt:check`, `check:tenant-isolation`, clippy on touched crates, and
 `migrations_apply_and_are_idempotent`. Evidence is recorded in
 [TASK-027-quotas.md](tasks/TASK-027-quotas.md).
+
+## TASK-024 · Capture
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `1bec18b56f5ae565a01107fe476e140077e84d12` (base
+`6e290899e5`, Round-1 `db41d60a5f`, Round-2 `1cafc55e29`, Round-3
+`08edcc2ee1`) after closing all findings (non-waiting record admission before
+async binary object persistence without holding staging capacity, same-lane
+request-ID affinity with audit decisions, real Bifrost saturation and recovery
+journey, shutdown byte-counter fix, `docs:check`, and TS SDK checks). Merged
+cleanly with `b79771f7f6` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, `docs:check`, and clippy on touched crates.
+Evidence is recorded in [TASK-024-capture.md](tasks/TASK-024-capture.md).

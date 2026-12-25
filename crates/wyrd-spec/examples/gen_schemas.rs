@@ -571,7 +571,7 @@ fn contracts() -> Value {
         (GatewayFallbackPolicy, Both, Input),
         (GatewayFallbackOverride, SchemaOnly, Output),
         (GatewayGovernancePolicy, Sdk, Input),
-        (GatewayCapturePolicyWrite, Sdk, Input),
+        (GatewayCapturePolicyWrite, Both, Input),
         (GatewayCapturePolicy, Sdk, Output),
         (GatewayAccountingEntryV1, SchemaOnly, Output),
         (GatewayCallPayloadV1, SchemaOnly, Output),

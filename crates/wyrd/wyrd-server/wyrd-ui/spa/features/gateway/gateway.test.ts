@@ -5,6 +5,8 @@ import { GATEWAY_WINDOWS, gatewayWindowOf, gatewayWindowRange, parseGatewaySearc
 import {
   budgetKey,
   budgetQuota,
+  captureWrite,
+  capturedFields,
   coverage,
   coverageDraft,
   fallbackDrafts,
@@ -178,4 +180,11 @@ test('a Gateway link carries only what its page reads', () => {
   ]) {
     expect(parseGatewaySearch(raw), JSON.stringify(raw)).toMatchObject({ ok: false });
   }
+});
+
+test('capture records exactly the chosen content, and Disabled reads as none', () => {
+  expect(capturedFields({ mode: 'disabled', payload_fields: [], version: 1 })).toEqual([]);
+  expect(capturedFields({ mode: 'payload', payload_fields: ['response'], version: 2 })).toEqual(['response']);
+  expect(captureWrite([])).toEqual({ mode: 'metadata', payload_fields: [] });
+  expect(captureWrite(['request'])).toEqual({ mode: 'payload', payload_fields: ['request'] });
 });

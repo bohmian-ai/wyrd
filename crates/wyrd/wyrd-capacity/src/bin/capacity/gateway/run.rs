@@ -71,16 +71,14 @@ pub const QUEUE_DELAY_SECONDS: &str = "wyrd_gateway_queue_delay_seconds";
 /// The server's benchmark-only Gateway controlled-wait histogram.
 pub const WAIT_SECONDS: &str = "wyrd_gateway_wait_seconds";
 
-/// Every controlled wait a governed call records once while benchmarking;
-/// `capture_slot` only when the call captures.
-pub const WAITS: [&str; 9] = [
+/// Every controlled wait a governed call records once while benchmarking.
+pub const WAITS: [&str; 8] = [
     "dispatch",
     "provider_headers",
     "provider_body",
     "resume",
     "admission",
     "pressure",
-    "capture_slot",
     "execute",
     "settle",
 ];

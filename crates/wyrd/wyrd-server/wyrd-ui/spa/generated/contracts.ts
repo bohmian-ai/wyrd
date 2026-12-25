@@ -5173,6 +5173,20 @@ export interface GatewayCapturePolicy {
 }
 
 /**
+ * `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy` body.
+ */
+export interface GatewayCapturePolicyWrite {
+  /**
+   * Capture mode.
+   */
+  readonly mode: GatewayCaptureMode;
+  /**
+   * Payload fields; empty unless `mode` is `payload`.
+   */
+  readonly payload_fields: readonly GatewayPayloadField[];
+}
+
+/**
  * Freshness of the background price catalog.
  */
 export type GatewayCatalogState = "current" | "stale" | "unavailable";
@@ -19268,7 +19282,6 @@ export type WyrdErrorCode =
   | "WYRD_GATEWAY_409_RESOURCE_CONFLICT"
   | "WYRD_GATEWAY_422_COST_UNBOUNDED"
   | "WYRD_GATEWAY_429_BUDGET_EXCEEDED"
-  | "WYRD_GATEWAY_429_CAPTURE_STAGING_FULL"
   | "WYRD_GATEWAY_429_LIMIT_EXCEEDED"
   | "WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE"
   | "WYRD_GATEWAY_504_DEADLINE_EXCEEDED"

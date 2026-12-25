@@ -81,6 +81,7 @@ import type {
   GatewayControlsView,
   GatewayDeploymentsView,
   GatewayFallbackPolicy,
+  GatewayCapturePolicyWrite,
   GatewayGovernancePatch,
   GatewayOverviewView,
   GatewayPriceRetirement,
@@ -1937,6 +1938,11 @@ export async function patchGatewayGovernance(tenantKey: string, body: GatewayGov
 /** `PUT /v1/tenants/{tenantKey}/admin/gateway/fallback-policy` (200). */
 export async function putGatewayFallback(tenantKey: string, body: GatewayFallbackPolicy): Promise<void> {
   await sendSameOrigin('PUT', tenantApi(tenantKey, '/admin/gateway/fallback-policy'), 200, { body });
+}
+
+/** `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy` (200). */
+export async function putGatewayCapture(tenantKey: string, body: GatewayCapturePolicyWrite): Promise<void> {
+  await sendSameOrigin('PUT', tenantApi(tenantKey, '/admin/gateway/capture-policy'), 200, { body });
 }
 
 /** `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices` (201). */

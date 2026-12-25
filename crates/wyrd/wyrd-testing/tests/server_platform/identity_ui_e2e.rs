@@ -274,6 +274,7 @@ const PRODUCTION_AUTH_CASES: &[&str] = &[
     "production SSO account settings",
     "production provider replacement settings",
     "production required company SSO settings",
+    "A failed policy reread holds back ending company sign-in until it recovers",
 ];
 
 /// Active onboarding Chromium cases in `tests/onboarding.integration.test.ts`.

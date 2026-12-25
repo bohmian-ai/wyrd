@@ -34,6 +34,14 @@ export function shouldRetryRead(failureCount: number, error: unknown): boolean {
   return true;
 }
 
+/**
+ * A read's answer while it still stands. A failed reread keeps the earlier data
+ * in the cache, but what it says may no longer be true, so it counts as unknown.
+ */
+export function currentData<T>(read: { readonly data: T | undefined; readonly isError: boolean }): T | undefined {
+  return read.isError ? undefined : read.data;
+}
+
 /** Exponential backoff with cap for transient read retries. */
 export function retryDelay(attemptIndex: number): number {
   return Math.min(250 * 2 ** attemptIndex, 2_000);

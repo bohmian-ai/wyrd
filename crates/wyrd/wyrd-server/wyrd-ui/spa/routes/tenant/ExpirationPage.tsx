@@ -30,6 +30,7 @@ import { formatAccountTimestamp, holdsPermission } from '@spa/lib/account';
 import { fmtHorizon, retentionSource } from '@spa/lib/expiration';
 import { deleteTableExpiration, putDefaultRetention, putTableExpiration } from '@spa/lib/http';
 import { shownProblem } from '@spa/lib/problems';
+import { currentData } from '@spa/lib/query';
 import { defaultRetentionQueryOptions, profileQueryOptions, queryKeys, tableExpirationsQueryOptions } from '@spa/lib/queries';
 import { useTenantSession } from './TenantLayout';
 
@@ -263,8 +264,9 @@ export default function ExpirationPage() {
   const page = useQuery(tableExpirationsQueryOptions(tenant, viewer, cursor ?? null));
   const fallback = useQuery(defaultRetentionQueryOptions(tenant, viewer));
   const profile = useQuery(profileQueryOptions(tenant, viewer));
-  const editable = holdsPermission(profile.data?.permissions ?? [], 'table_expiration:write');
-  const tables = page.data?.tables;
+  const editable = holdsPermission(currentData(profile)?.permissions ?? [], 'table_expiration:write');
+  const stored = currentData(fallback);
+  const tables = currentData(page)?.tables;
   const selected = tables?.find((table) => tableId(table) === selectedId);
 
   const select = (table?: string) => void navigate({ to: base, search: { cursor, table } as never, replace: true, resetScroll: false });
@@ -281,9 +283,9 @@ export default function ExpirationPage() {
       <PageBand title="Data expiration" detail="Rules apply to Bifrost tables. Cards and standalone files are unaffected.">
         <span className="text-[var(--muted)]">Workspace default</span>
         <b data-testid="workspace-default" className="font-semibold">
-          {fallback.data ? (fallback.data.horizon ? fmtHorizon(fallback.data.horizon) : 'Each table’s default') : fallback.error ? 'Unavailable' : '…'}
+          {stored ? (stored.horizon ? fmtHorizon(stored.horizon) : 'Each table’s default') : fallback.error ? 'Unavailable' : '…'}
         </b>
-        {fallback.data && editable && (
+        {stored && editable && (
           <Button type="button" onClick={() => setEditingDefault(true)}>
             Edit default
           </Button>
@@ -354,7 +356,7 @@ export default function ExpirationPage() {
           )}
         </InspectorLayout>
       )}
-      {editingDefault && fallback.data && <DefaultDialog stored={fallback.data.horizon ?? null} onClose={() => setEditingDefault(false)} />}
+      {editingDefault && stored && <DefaultDialog stored={stored.horizon ?? null} onClose={() => setEditingDefault(false)} />}
     </div>
   );
 }

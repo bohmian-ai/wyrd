@@ -1137,3 +1137,69 @@ test('production required company SSO settings', async () => {
     await close();
   }
 }, journeyTimeout + 30_000);
+
+test('A failed policy reread holds back ending company sign-in until it recovers', async () => {
+  const tenant = journey.switchTenants.peer;
+  const login = identity(tenant, '/login-policy');
+  const first = new DirectBrowser();
+  await ssoLogin(first, journey.users.admin, 0, 1, tenant);
+  const second = new DirectBrowser();
+  await ssoLogin(second, journey.users.admin, 1, 0, tenant);
+  const change = async (require_company_sso: boolean) => {
+    const read = await readJson<LoginPolicyView>(second, 1, login);
+    const json: LoginPolicyChange = { require_company_sso, expected_revision: read.revision, expected_connection: read.connection };
+    expect((await second.go(1, login, { method: 'PUT', json })).status).toBe(200);
+  };
+
+  const { page, close } = await first.render(0, signInSettings(tenant));
+  let mandatory = false;
+  try {
+    const policy = page.getByRole('region', { name: 'Workspace policy' });
+    const dialog = page.getByRole('dialog');
+    const failure = page.getByText('The workspace policy could not be read', { exact: true });
+    const deactivate = page.getByRole('button', { name: 'Deactivate', exact: true });
+    const remove = page.getByRole('button', { name: 'Remove', exact: true });
+    await page.getByText('Connection management', { exact: true }).click();
+    expect([await deactivate.isEnabled(), await remove.isEnabled()]).toEqual([true, true]);
+
+    // Another administrator requires company SSO after this page read the policy as optional.
+    await change(true);
+    mandatory = true;
+
+    // The stale change is refused, and the reread it causes cannot reach the server.
+    await page.route(/\/identity\/login-policy$/, (route) =>
+      route.request().method() === 'GET' ? route.abort('connectionrefused') : route.fallback(),
+    );
+    await policy.getByRole('button', { name: 'Require SSO', exact: true }).click();
+    await dialog.getByRole('checkbox').check();
+    const [refused] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/login-policy') && response.request().method() === 'PUT'),
+      dialog.getByRole('button', { name: 'Require company SSO', exact: true }).click(),
+    ]);
+    expect(refused.status()).toBe(409);
+
+    // The optional policy still in the cache decides nothing: its confirmation closes and no ending is offered.
+    await failure.waitFor();
+    await expect.poll(() => dialog.count()).toBe(0);
+    expect(await policy.getByRole('button', { name: /SSO|methods/ }).count()).toBe(0);
+    expect([await deactivate.isDisabled(), await remove.isDisabled()]).toEqual([true, true]);
+    expect(await page.locator('main').innerText()).not.toContain('Members can use any available method.');
+
+    // Retrying that read alone restores the requirement and what removal now means.
+    await page.unroute(/\/identity\/login-policy$/);
+    const reads: string[] = [];
+    page.on('request', (request) => reads.push(`${request.method()} ${new URL(request.url()).pathname}`));
+    await page.getByRole('button', { name: 'Retry: The workspace policy could not be read' }).click();
+    await policy.getByRole('button', { name: 'Allow other methods', exact: true }).waitFor();
+    expect(reads).toEqual([`GET ${login}`]);
+    expect(await failure.count()).toBe(0);
+    expect(await dialog.count()).toBe(0);
+    expect(await deactivate.isDisabled()).toBe(true);
+    const removal = await askToEnd(page, 'Remove');
+    expect(await removal.textContent()).toContain('Company SSO remains required');
+    await removal.getByRole('button', { name: 'Cancel', exact: true }).click();
+  } finally {
+    await close();
+    if (mandatory) await change(false);
+  }
+}, journeyTimeout);

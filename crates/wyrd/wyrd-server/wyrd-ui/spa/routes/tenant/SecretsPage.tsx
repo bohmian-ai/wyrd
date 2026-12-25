@@ -49,6 +49,7 @@ import {
 } from '@spa/lib/http';
 import { issuerHost } from '@spa/lib/account';
 import { shownProblem } from '@spa/lib/problems';
+import { currentData } from '@spa/lib/query';
 import {
   humanConnectionsQueryOptions,
   operatorConnectionsQueryOptions,
@@ -441,18 +442,20 @@ export default function SecretsPage() {
     enabled: linked !== '' && providers.isSuccess && !providers.data.credentials.some(({ credential }) => credential.name === linked),
   });
 
+  // A failed reread leaves no row, inspector or dialog acting on what was read before it.
+  const company = currentData(connections);
   const groups = [
-    { owner: 'provider', read: providers, rows: providers.data?.credentials.map(providerSecret), page: 'keys', next: providers.data?.next },
-    { owner: 'operator', read: operators, rows: operators.data?.connections.map(operatorSecret), page: 'connections', next: operators.data?.next },
+    { owner: 'provider', read: providers, rows: currentData(providers)?.credentials.map(providerSecret), page: 'keys', next: currentData(providers)?.next },
+    { owner: 'operator', read: operators, rows: currentData(operators)?.connections.map(operatorSecret), page: 'connections', next: currentData(operators)?.next },
     {
       owner: 'sso',
       read: connections,
       // A public client stores no secret.
-      rows: connections.data && [connections.data.active, connections.data.candidate].flatMap((view) => (view && view.client_auth !== 'Public' ? [ssoSecret(connections.data, view)] : [])),
+      rows: company && [company.active, company.candidate].flatMap((view) => (view && view.client_auth !== 'Public' ? [ssoSecret(company, view)] : [])),
     },
-    { owner: 'issuer', read: issuers, rows: issuers.data?.issuers.map(issuerSecret), page: 'issuers', next: issuers.data?.next },
+    { owner: 'issuer', read: issuers, rows: currentData(issuers)?.issuers.map(issuerSecret), page: 'issuers', next: currentData(issuers)?.next },
   ] as const;
-  const selected = [...groups.flatMap(({ rows }) => rows ?? []), ...(beyond.data?.credentials.map(providerSecret) ?? [])].find(
+  const selected = [...groups.flatMap(({ rows }) => rows ?? []), ...(currentData(beyond)?.credentials.map(providerSecret) ?? [])].find(
     (secret) => secretId(secret) === search.secret,
   );
 

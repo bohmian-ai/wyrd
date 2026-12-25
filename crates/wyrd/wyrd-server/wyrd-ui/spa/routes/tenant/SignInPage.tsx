@@ -48,6 +48,7 @@ import {
   putLoginPolicy,
 } from '@spa/lib/http';
 import { SpaHttpError, shownProblem } from '@spa/lib/problems';
+import { currentData } from '@spa/lib/query';
 import { humanConnectionsQueryOptions, invalidateSignIn, loginPolicyQueryOptions, methodsQueryOptions, queryKeys } from '@spa/lib/queries';
 import { changeStep, type Setup } from '@spa/lib/sign-in';
 import { useTenantSession } from './TenantLayout';
@@ -341,7 +342,7 @@ function ActivateStep({ candidate, replacing, onEdit, onActivated }: { candidate
   );
 }
 
-function SetupWizard({ connections, setup, go }: { connections: HumanConnectionsResponse; setup: Setup; go: (setup?: Setup) => void }) {
+function SetupWizard({ connections, current, setup, go }: { connections: HumanConnectionsResponse; current: boolean; setup: Setup; go: (setup?: Setup) => void }) {
   const { tenant } = useTenantSession();
   const { reread, onError } = useSignInChanged();
   const active = connections.active ?? null;
@@ -366,7 +367,7 @@ function SetupWizard({ connections, setup, go }: { connections: HumanConnections
       actions={
         <>
           {candidate && (
-            <Button type="button" size="xs" disabled={discard.isPending} onClick={() => discard.mutate(candidate.id)}>
+            <Button type="button" size="xs" disabled={discard.isPending || !current} onClick={() => discard.mutate(candidate.id)}>
               Discard candidate
             </Button>
           )}
@@ -508,7 +509,7 @@ function PolicyDialog({ policy, onClose }: { policy: LoginPolicyView; onClose: (
   );
 }
 
-function EndingDialog({ ending, active, required, onClose }: { ending: Ending; active: HumanConnectionView; required: boolean; onClose: () => void }) {
+function EndingDialog({ ending, active, required, settled, onClose }: { ending: Ending; active: HumanConnectionView; required: boolean; settled: boolean; onClose: () => void }) {
   const { tenant } = useTenantSession();
   const { reread, onError } = useSignInChanged();
   const end = useMutation({
@@ -530,7 +531,7 @@ function EndingDialog({ ending, active, required, onClose }: { ending: Ending; a
           <Button type="button" disabled={end.isPending} onClick={onClose}>
             Cancel
           </Button>
-          <Button type="button" variant="danger" disabled={end.isPending} onClick={() => end.mutate()}>
+          <Button type="button" variant="danger" disabled={end.isPending || !settled} onClick={() => end.mutate()}>
             {end.isPending ? 'Saving…' : action}
           </Button>
         </>
@@ -595,10 +596,15 @@ export default function SignInPage() {
     void navigate({ to: `/t/${encodeURIComponent(tenant)}/settings/sign-in`, search: { setup: next } as never, resetScroll: false });
   };
   const close = () => setDialog(null);
-  const policy = policyRead.data;
-  const active = connections.data?.active ?? null;
-  const candidate = connections.data?.candidate ?? null;
-  const replace = active && connections.data ? changeStep(connections.data, active) : null;
+  const policy = currentData(policyRead);
+  const known = currentData(connections);
+  const active = known?.active ?? null;
+  const candidate = known?.candidate ?? null;
+  // Ending company sign-in carries no revision for the server to check, so it waits for any reread to settle.
+  const settled = !!policy && !!known && policyRead.fetchStatus === 'idle' && connections.fetchStatus === 'idle';
+  // A confirmation closes with the answer it was made against, and does not reopen by itself.
+  if ((dialog === 'policy' && !policy) || (dialog === 'details' && !active) || ((dialog === 'deactivate' || dialog === 'remove') && !(policy && active))) setDialog(null);
+  const replace = active && known ? changeStep(known, active) : null;
   const required = policy?.require_company_sso ?? false;
   const locked = policy?.users_without_company_identity ?? 0;
   const [tone, status] = policy ? (policy.ready ? (['ok', 'Active'] as const) : (['warn', 'Unavailable'] as const)) : (['neutral', policyRead.error ? 'Unknown' : 'Reading…'] as const);
@@ -612,14 +618,14 @@ export default function SignInPage() {
       {setup ? (
         <>
           <ReadState read={connections} title="The company connection could not be read" />
-          {connections.data && <SetupWizard connections={connections.data} setup={setup} go={go} />}
+          {connections.data && <SetupWizard connections={connections.data} current={!connections.isError && connections.fetchStatus === 'idle'} setup={setup} go={go} />}
         </>
       ) : (
         <>
           <Section title="Sign-in methods" padded={false} aria-label="Sign-in methods" className={HEADED} actions={<span className={HINT}>{name}</span>}>
             <div className={ROWS}>
               <ReadState read={connections} title="The company connection could not be read" className="px-[17px] py-3" />
-              {connections.data && (
+              {known && (
                 <SettingRow
                   mark={<Mark method="sso" />}
                   title="Company SSO"
@@ -697,12 +703,12 @@ export default function SignInPage() {
               <div className={cn(ROWS, 'mt-3 rounded-md border border-[var(--border)]')}>
                 {/* Both consequences depend on whether company SSO is required, so neither is offered until that is known. */}
                 <SettingRow mark={null} title="Deactivate company SSO" detail={!policy ? POLICY_UNKNOWN : required ? 'Turn off the requirement first.' : 'Ends existing company sessions.'}>
-                  <Button type="button" variant="danger" disabled={!policy || required} onClick={() => setDialog('deactivate')}>
+                  <Button type="button" variant="danger" disabled={!settled || required} onClick={() => setDialog('deactivate')}>
                     Deactivate
                   </Button>
                 </SettingRow>
                 <SettingRow mark={null} title="Remove connection" detail={policy ? 'Deletes the connection and its client secret.' : POLICY_UNKNOWN}>
-                  <Button type="button" variant="danger" disabled={!policy} onClick={() => setDialog('remove')}>
+                  <Button type="button" variant="danger" disabled={!settled} onClick={() => setDialog('remove')}>
                     Remove
                   </Button>
                 </SettingRow>
@@ -713,7 +719,7 @@ export default function SignInPage() {
       )}
       {policy && dialog === 'policy' && <PolicyDialog policy={policy} onClose={close} />}
       {active && dialog === 'details' && <DetailsDialog active={active} onReplace={replace && (() => go(replace))} onClose={close} />}
-      {active && policy && (dialog === 'deactivate' || dialog === 'remove') && <EndingDialog ending={dialog} active={active} required={required} onClose={close} />}
+      {active && policy && (dialog === 'deactivate' || dialog === 'remove') && <EndingDialog ending={dialog} active={active} required={required} settled={settled} onClose={close} />}
     </div>
   );
 }

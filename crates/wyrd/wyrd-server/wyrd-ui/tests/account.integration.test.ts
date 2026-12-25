@@ -2342,6 +2342,19 @@ test('Secrets adds, replaces, renews and revokes a provider key without ever sho
     await inspector.getByRole('button', { name: 'Renew encryption' }).click();
     await dialog.getByRole('button', { name: 'Renew encryption' }).click();
     await page.getByText(`Encryption renewed for ${name}. Its value is unchanged.`).waitFor();
+    await page.waitForLoadState('networkidle');
+
+    // A change whose reread fails leaves nothing to act on until that owner is read again.
+    const inventory = /\/views\/credentials/;
+    await page.route(inventory, (route) => route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) }));
+    await inspector.getByRole('button', { name: 'Renew encryption' }).click();
+    await dialog.getByRole('button', { name: 'Renew encryption' }).click();
+    const reread = page.getByRole('button', { name: 'Retry: Gateway provider keys unavailable' });
+    await reread.waitFor();
+    expect([await inspector.count(), await dialog.count(), await row.count()]).toEqual([0, 0, 0]);
+    await page.unroute(inventory);
+    await reread.click();
+    await row.waitFor();
     await inspector.getByRole('button', { name: 'Revoke', exact: true }).click();
     expect(await dialog.innerText()).toContain('Revocation is permanent.');
     await dialog.getByRole('button', { name: 'Revoke key' }).click();

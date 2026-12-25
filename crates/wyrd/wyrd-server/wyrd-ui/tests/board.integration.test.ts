@@ -4,6 +4,7 @@
  * run alone or in any order. Faults and holds sit on the browser's side of the
  * wire; every successful answer comes from the server.
  */
+import { readFile } from 'node:fs/promises';
 import type { Locator } from 'playwright';
 import { expect, test } from 'vitest';
 import {
@@ -3219,24 +3220,17 @@ test(
     const link = { kind: 'Model', name: model, version: '1.0.0' };
 
     await journey(fixture, async (j) => {
-      await j.page.addInitScript(() => {
-        const opened: string[] = [];
-        Object.assign(window, { openedUrls: opened });
-        window.open = (url) => {
-          opened.push(String(url));
-          return null;
-        };
-      });
-      /** Press Download, then fetch the URL it opened as this browser would. */
+      /** Press Download and return the bytes Chromium saved, after checking the headers it was served. */
       const download = async () => {
+        const served = j.context.waitForEvent('response', (response) => /\/cards\/.*(notes\.txt|weights\.bin)/.test(decodeURIComponent(response.url())));
+        const saved = j.page.waitForEvent('download');
         await button(j, 'Download').click();
-        const opened = () => j.page.evaluate(() => (window as Window & { openedUrls?: string[] }).openedUrls ?? []);
-        await expect.poll(async () => (await opened()).length).toBe(1);
-        const response = await j.context.request.get(new URL((await opened())[0], fixture.server).href);
+        const [response, file] = await Promise.all([served, saved]);
         expect(response.status()).toBe(200);
-        expect(response.headers()['x-content-type-options']).toBe('nosniff');
-        expect(response.headers()['content-disposition']).toMatch(/^attachment/);
-        return new Uint8Array(await response.body());
+        expect(await response.headerValue('x-content-type-options')).toBe('nosniff');
+        expect(await response.headerValue('content-disposition')).toMatch(/^attachment/);
+        expect(file.url()).toBe(response.url());
+        return new Uint8Array(await readFile(await file.path()));
       };
 
       await j.signIn(admin.username, cardPath(tenant, link));
@@ -3252,9 +3246,16 @@ test(
       expect(await download()).toEqual(files['notes.txt']);
 
       // A binary file is refused as a preview and still downloads whole.
+      const previewed = j.page.waitForResponse((response) => response.url().endsWith('/cards/preview'));
       await j.open(cardPath(tenant, { ...link, tab: 'files', file: 'weights.bin' }));
       const binary = j.page.getByRole('region', { name: 'File weights.bin' });
       await waitVisible(binary.getByText('No preview'));
+      const preview = await previewed;
+      expect(preview.status()).toBe(200);
+      const { content, limitations } = (await preview.json()) as { content: unknown; limitations: string[] };
+      expect(content).toBeNull();
+      expect(limitations).toEqual([expect.stringContaining('unknown format')]);
+      await waitVisible(binary.getByText(limitations.join(' ')));
       expect(await binary.locator('pre, table, img').count()).toBe(0);
       expect(await download()).toEqual(files['weights.bin']);
 
@@ -3351,7 +3352,27 @@ test(
       await expectCard(j, verifier, '1.0.0');
       await j.page.goBack();
       await expectCard(j, uid, '1.0.0');
+
+      // Back restores the list a binding was opened in, and then the list without it.
+      const bindingKey = `${verifierName}@1.0.0`;
+      const opened = openedCard(j).getByRole('region', { name: `Binding ${bindingKey}` });
+      const noComponents = openedCard(j).getByText('This version declares no components.');
+      await openedCard(j).getByRole('button', { name: /^Verification/ }).click();
+      await button(j, verifierName).click();
+      await waitVisible(opened);
+      await openedCard(j).getByRole('button', { name: /^Components/ }).click();
+      await waitVisible(noComponents);
+      expect(j.param('binding')).toBeNull();
+      await j.page.goBack();
+      await waitVisible(opened);
+      expect(j.param('binding')).toBe(bindingKey);
+      await j.page.goBack();
+      await expect.poll(() => opened.count()).toBe(0);
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([bindingKey]);
+      await j.page.goBack();
+      await waitVisible(noComponents);
       const before = cardReads();
+      const answered = j.page.waitForResponse((response) => response.url().endsWith('/analytics/dashboards/execute'));
       await button(j, 'Charts').click();
       await waitVisible(panel('verification'));
       expect(await attributes(j.page.locator('[data-panel]'), 'data-panel')).toEqual([
@@ -3371,6 +3392,25 @@ test(
         await waitVisible(panel(id).locator('[role="img"], canvas, svg'));
       }
       expect([runs(), cardReads()]).toEqual([1, before]);
+
+      // A chart hands Query the SQL and binds that ran; nothing runs until asked, and then it runs as is.
+      const { family } = (await (await answered).json()) as {
+        family: { panels: Array<{ id: string; executed: { sql: string; params: unknown[] } }> };
+      };
+      const ranChart = family.panels.find(({ id }) => id === 'operations')?.executed;
+      expect(ranChart?.params).toHaveLength(3);
+      await panel('operations').getByRole('link', { name: /^Open in Query/ }).click();
+      await waitVisible(button(j, 'Run query'));
+      expect(j.param('sql')).toBe(ranChart?.sql);
+      // The router writes this JSON text as a JSON string.
+      expect(JSON.parse(JSON.parse(j.param('params') ?? 'null') as string)).toEqual(ranChart?.params);
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/analytics/execute')).toEqual([]);
+      const rerun = j.page.waitForResponse((response) => response.url().endsWith('/analytics/execute'));
+      await button(j, 'Run query').click();
+      expect(await (await rerun).json()).toMatchObject({ outcome: { state: 'populated' } });
+      await j.page.goBack();
+      await waitVisible(panel('operations'));
 
       // The Service's own results, over the range on screen.
       await j.page.getByRole('link', { name: 'View verification' }).click();

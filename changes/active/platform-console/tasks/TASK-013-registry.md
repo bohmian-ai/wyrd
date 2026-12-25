@@ -32,12 +32,12 @@ Journeys are in `tests/board.integration.test.ts`.
 
 1. **Exact links** — `Registry exact Card links and version bindings`. Home's Verifier link lists 1.0.0, 2.0.0 and the prerelease; a recent registration opens its own version. Verify and the execution page both open Verifier 1.0.0 with 2.0.0 registered. UID, metadata, both relationship directions and Back are checked.
 2. **Versions and bindings** — same journey. Two bindings on one Agent version show their schedule, destination and message override; version 2.0.0 shows its default. A version switch clears the selection, Back restores it, and a stale binding or a UID of another version is named. Data source, Mcp endpoint and requested scopes, Prompt variables and Repository identity are read from registered Cards. The Repository is registered against the GitHub App mock.
-3. **Files** — `Registry file previews and downloads`. Preview text equals the stored bytes and does not execute; both downloads equal the stored bytes, with `nosniff` and `attachment`. A binary file shows no preview.
-4. **Service charts** — `Registry Service charts and scoped Verify`. Declared charts with the starters, then with the saved family dashboard. One failing chart leaves its siblings. One execute request and no further Card read. Both links open Verify with only this Service's result.
+3. **Files** — `Registry file previews and downloads`. Preview text equals the stored bytes and does not execute; both downloads equal the stored bytes, with `nosniff` and `attachment`. A binary file shows no preview and the server's reason.
+4. **Service charts** — `Registry Service charts and scoped Verify`. Declared charts with the starters, then with the saved family dashboard. One failing chart leaves its siblings. One execute request and no further Card read. Each executed chart opens its SQL and binds in Query. Both links open Verify with only this Service's result.
 
 **Differences from the planned wording**
 
-- A binary preview is refused inside a 200 response (`content: null` and a limitation), the contract `pg_browser_sessions` and `pg_experiment_tracking` already pin. Ledger row 114 requires 400, so it stays Open until the maintainer chooses the contract or the wording.
+- A binary preview is refused inside a 200 response (`content: null` and a limitation), the contract `pg_browser_sessions` and `pg_experiment_tracking` already pin. The 400 in ledger row 114 belonged to the retired BFF endpoint; the row now states the current contract.
 - A Card outside the caller's grants answers 404, as an absent one does. 403 is the answer for a caller with no Card permission. The ledger row said 403 for both.
 - An Mcp Card declares requested scopes, not capabilities. The page shows those and infers nothing.
 - A destination's default message has no HTTP read before TASK-016, so a binding without an override says it sends the destination's default.
@@ -50,3 +50,16 @@ Journeys are in `tests/board.integration.test.ts`.
 **Checks** — `ui:check`; `ts:typecheck`; `codegen:check`; `fmt:check`; `git diff --check`; `dev:lint` for `wyrd-spec`, `wyrd-server-analytics`, `wyrd-server` and `wyrd-testing`; Clippy on the `server_platform` test target and the `gen_schemas` example; `dev:test` for the starter definitions; `dev:journey` for the affected `server_registry` cases; `test:board:ui` for the three Registry journeys and the Execution, Home and Verify journeys whose pages changed.
 
 **Not clean** — Clippy on the `server_registry` test target reports two `needless_borrow` errors in `pg_card_declaration_route.rs` (lines 4687 and 4734). They are on the base commit and this task does not touch that file.
+
+## Review closure
+
+Round 1, on `ea4a0324d`.
+
+| Finding | Correction | Proof |
+|---|---|---|
+| 1. Back lost the Service's Verification list | The list comes from the URL (`list=verification`, or an open binding), not component state. | `Registry Service charts and scoped Verify`: select a binding, open Components, then Back through the binding, the list without it, and Components |
+| 2. Service charts had no Open in Query | Each panel with an executed query links its SQL and binds. Query has no input for the Service population, so the page says the opened SQL covers every Service the caller can read. | Same journey: URL SQL and binds equal the executed panel's, no execution on arrival, and Run query returns rows |
+| 3. Download proof bypassed the browser | The stub is gone. The journey presses Download and reads the file Chromium saved. | `Registry file previews and downloads`: saved bytes, status, `nosniff` and `attachment` for the text and binary file |
+| Ledger row 114 | Wording corrected to the current `CardFilePreview` contract. | Same journey: 200, null content, and the server's limitation on screen |
+
+**Checks** — `ui:check`, `test:board:ui` with `WYRD_UI_BOARD_FILTER='Registry'` (3 of 3), and `git diff --check`.

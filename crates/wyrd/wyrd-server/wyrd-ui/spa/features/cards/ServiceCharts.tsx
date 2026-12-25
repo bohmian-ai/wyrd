@@ -90,11 +90,15 @@ export function ServiceCharts({
         <p className={cn(NOTE, PAD, 'py-4')}>Loading charts…</p>
       ) : (
         <>
+          <p className={cn(NOTE, PAD, 'pt-3')}>
+            Every chart counts {name} alone. Open in Query runs a chart's SQL over every Service you can read.
+          </p>
           {query.data.panels.length > 0 && (
-            <ChartGroup title={`Declared by v${version}`} execution={query.data} timeZone={timeZone} onBrush={brush} />
+            <ChartGroup base={base} title={`Declared by v${version}`} execution={query.data} timeZone={timeZone} onBrush={brush} />
           )}
           {family && (
             <ChartGroup
+              base={base}
               title={family.asset ? family.asset.title : 'Starter charts'}
               note={
                 family.asset ? (
@@ -124,12 +128,15 @@ export function ServiceCharts({
 }
 
 function ChartGroup({
+  base,
   title,
   note,
   execution,
   timeZone,
   onBrush,
 }: {
+  /** The workspace's path. */
+  readonly base: string;
   readonly title: string;
   readonly note?: ReactNode;
   readonly execution: DashboardExecution;
@@ -153,7 +160,19 @@ function ChartGroup({
               data-panel={panel.id}
               className="min-w-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3"
             >
-              <h3 className="m-0 mb-2 truncate text-[13px] font-semibold">{panel.title ?? panel.id}</h3>
+              <header className="mb-2 flex items-baseline gap-3">
+                <h3 className="m-0 min-w-0 flex-1 truncate text-[13px] font-semibold">{panel.title ?? panel.id}</h3>
+                {panel.executed && (
+                  <Link
+                    to={`${base}/query` as never}
+                    search={{ sql: panel.executed.sql, params: JSON.stringify(panel.executed.params) } as never}
+                    aria-label={`Open in Query: ${panel.title ?? panel.id}`}
+                    className={cn(LINK, 'shrink-0 text-[12px]')}
+                  >
+                    Open in Query
+                  </Link>
+                )}
+              </header>
               <PanelBody
                 title={panel.title ?? panel.id}
                 run={{ state: 'answered', outcome: panel.outcome, chart: panel.chart, range: execution.range }}

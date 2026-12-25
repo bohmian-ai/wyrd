@@ -518,7 +518,7 @@ function ServiceBody({ card, spec, search, apply }: KindBodyProps & { readonly s
   const id = useId();
   const components = spec.components ?? [];
   const bindings = serviceBindings(spec);
-  const [view, setView] = useState<'components' | 'verification'>(search.binding ? 'verification' : 'components');
+  const view = search.binding || search.list === 'verification' ? 'verification' : 'components';
   const [text, setText] = useState('');
   const [kind, setKind] = useState('');
   const kindOf = (reference: Ref): CardKind | undefined => exactRef(reference)?.kind;
@@ -569,10 +569,7 @@ function ServiceBody({ card, spec, search, apply }: KindBodyProps & { readonly s
             aria-label="Service declaration"
             className="border-b-0"
             value={view}
-            onChange={(next) => {
-              setView(next);
-              if (next === 'components' && search.binding) apply({ binding: undefined });
-            }}
+            onChange={(next) => apply(next === 'verification' ? { list: next } : { list: undefined, binding: undefined })}
             tabs={[
               { id: 'components', label: <>Components <Count>{components.length}</Count></> },
               { id: 'verification', label: <>Verification <Count>{bindings.length}</Count></> },
@@ -584,7 +581,12 @@ function ServiceBody({ card, spec, search, apply }: KindBodyProps & { readonly s
         </div>
         {view === 'verification' ? (
           <div className="pt-3">
-            <BindingTable bindings={bindings} selected={search.binding} onSelect={(binding) => apply({ binding })} scopes />
+            <BindingTable
+              bindings={bindings}
+              selected={search.binding}
+              onSelect={(binding) => apply({ list: 'verification', binding })}
+              scopes
+            />
           </div>
         ) : components.length === 0 ? (
           <p className={cn(NOTE, PAD, 'py-4')}>This version declares no components.</p>

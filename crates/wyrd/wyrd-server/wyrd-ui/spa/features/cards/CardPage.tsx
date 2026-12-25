@@ -119,11 +119,11 @@ function Loaded({ response, search }: { readonly response: GetCardResponse; read
 
   const apply = (change: Partial<CardSearch>) =>
     void navigate({ to: '.', search: { ...search, ...change } as never, resetScroll: false });
-  /** Another version keeps the tab and range; a binding, file or comparison belongs to the version it was chosen in. */
+  /** Another version keeps the tab, list and range; a binding, file or comparison belongs to the version it was chosen in. */
   const openVersion = (next: string) =>
     void navigate({
       to: '.',
-      search: { kind, name, version: next, tab: search.tab, from: search.from, to: search.to } as never,
+      search: { kind, name, version: next, tab: search.tab, list: search.list, from: search.from, to: search.to } as never,
     });
 
   const tabs = (Object.keys(TAB_LABELS) as CardTab[]).filter((each) => each !== 'charts' || kind === 'Service');

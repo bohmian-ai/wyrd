@@ -935,6 +935,8 @@ export interface ExactCard {
 
 export interface CardSearch extends ExactCard, Partial<UtcRange> {
   readonly tab?: CardTab;
+  /** What a Service's Overview lists; its components when absent. An open binding implies `verification`. */
+  readonly list?: 'verification';
   /** The binding opened in the version's declaration, by its place there. */
   readonly binding?: string;
   readonly file?: string;
@@ -950,6 +952,7 @@ export function parseCardSearch(raw: RawSearch): SearchResult<CardSearch> {
       version: text(raw, 'version'),
       uid: uuid(raw, 'uid'),
       tab: oneOf(raw, 'tab', CARD_TABS),
+      list: oneOf(raw, 'list', ['verification'] as const),
       binding: text(raw, 'binding'),
       file: text(raw, 'file'),
       compare: text(raw, 'compare'),

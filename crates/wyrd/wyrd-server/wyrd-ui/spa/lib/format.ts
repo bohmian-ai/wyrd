@@ -30,6 +30,16 @@ export function fmtMoney(amount: string | number, currency: string): string {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency, ...places }).format(value);
 }
 
+/**
+ * An amount somebody set, with every digit they gave it → "$5,000.00",
+ * "$0.0000004"; without a currency → "2.40".
+ */
+export function fmtExact(amount: string, currency?: string): string {
+  const style = currency ? ({ style: 'currency', currency } as const) : { minimumFractionDigits: 2 };
+  // A decimal string is formatted without passing through a float.
+  return new Intl.NumberFormat('en-US', { ...style, maximumFractionDigits: 64 }).format(amount as `${number}`);
+}
+
 /** Numbers in a chart or stat: grouped, at most three fraction digits. */
 const NUMBER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
 

@@ -1701,12 +1701,15 @@ async fn access_changes_reach_another_replica_within_the_bound() {
 /// The choice list a subject picker reads pages every assignable principal
 /// by id with only an id, a kind and a label, resolves already-referenced ids beyond
 /// the first page in one batch, and never names a deleted, tenant
-/// administrator, or foreign principal.
+/// administrator, or foreign principal. A page of one, a page of 50 and a
+/// batch of 200 ids each cost one account statement.
 ///
 /// # Panics
-/// Panics when the server fails to start, a fixture fails, or a page differs.
+/// Panics when the server fails to start, a fixture fails, a page differs,
+/// or a read issues another statement.
 #[tokio::test(flavor = "current_thread")]
 async fn principal_choices_page_and_resolve_referenced_ids() {
+    let capture = wyrd_testing::StatementCapture::installed(&["list_principal_choices_route"]);
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -1810,6 +1813,26 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
             "next": null
         })
     );
+
+    let batch = services
+        .iter()
+        .take(200)
+        .map(Uuid::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    for (query, size) in [
+        ("limit=1".to_owned(), 1),
+        ("limit=50".to_owned(), 50),
+        (format!("limit=200&ids={batch}"), 200),
+    ] {
+        let _ = capture.take();
+        let uri = format!("/v1/tenants/test-tenant-1/principals/choices?{query}");
+        let (status, page) = call(&server, &admin_jwt, Method::GET, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["choices"].as_array().map(Vec::len), Some(size));
+        let statements = capture.take_touching(&["wyrd.auth_"]);
+        assert_eq!(statements.len(), 1, "{size}: {statements:?}");
+    }
 
     let too_many = vec![Uuid::nil().to_string(); 201].join(",");
     for uri in [

@@ -1403,7 +1403,7 @@ export function principalNamesQueryOptions(tenantKey: string, viewerId: string, 
   const batch = ids.toSorted().slice(0, PRINCIPAL_NAME_BATCH);
   return queryOptions({
     queryKey: queryKeys.principalNames(tenantKey, viewerId, batch),
-    queryFn: ({ signal }) => getPrincipalChoices(tenantKey, { ids: batch.join(',') }, signal),
+    queryFn: ({ signal }) => getPrincipalChoices(tenantKey, { ids: batch.join(','), limit: PRINCIPAL_NAME_BATCH }, signal),
     enabled: batch.length > 0,
     ...CACHE_TIERS.settings,
   });

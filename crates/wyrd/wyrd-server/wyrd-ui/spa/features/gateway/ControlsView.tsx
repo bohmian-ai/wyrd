@@ -20,7 +20,7 @@ import type {
   GatewayQuotaView,
   UnknownCostPolicy,
 } from '@spa/generated/contracts';
-import { fmtMoney, fmtNumber } from '@spa/lib/format';
+import { fmtExact, fmtMoney, fmtNumber } from '@spa/lib/format';
 import { patchGatewayGovernance, putGatewayFallback } from '@spa/lib/http';
 import type { GatewaySection } from '@spa/lib/investigation';
 import { shownProblem } from '@spa/lib/problems';
@@ -60,7 +60,25 @@ type ControlsProps = GatewayPageProps & {
 };
 
 export function ControlsView(props: ControlsProps) {
-  const query = useInfiniteQuery(gatewayControlsViewQueryOptions(props.tenant, props.viewer));
+  const { tenant, viewer, search } = props;
+  // These need nothing from each other, so they start together; only names wait.
+  const query = useInfiniteQuery(gatewayControlsViewQueryOptions(tenant, viewer));
+  const principalPages = useInfiniteQuery(principalChoicesQueryOptions(tenant, viewer));
+  const unpriced = useUnpricedThisMonth(tenant, viewer, openSection(search) === 'budgets');
+  const view = query.data?.pages[0];
+  const firstPage = principalPages.data?.pages[0];
+  // Only the first page decides who is still unnamed, so paging further never asks for names again.
+  const unnamed =
+    view && firstPage ? namedPrincipals(view).filter((id) => !firstPage.choices.some(({ principal_id }) => principal_id === id)) : [];
+  const names = useQuery(principalNamesQueryOptions(tenant, viewer, unnamed));
+  const principals = [
+    ...new Map(
+      [...(principalPages.data?.pages.flatMap(({ choices }) => choices) ?? []), ...(names.data?.choices ?? [])].map((choice) => [
+        choice.principal_id,
+        choice,
+      ]),
+    ).values(),
+  ];
   return (
     <>
       <h1 className="sr-only">Gateway controls</h1>
@@ -69,11 +87,28 @@ export function ControlsView(props: ControlsProps) {
         Save each section separately. Enforcement across servers is approximate and can briefly exceed a limit.
       </p>
       <ReadState query={query} loading="Loading controls…">
-        {({ pages }) => <Sections {...props} view={pages[0]} deployments={pages.flatMap((page) => page.deployments)} deploymentPages={query} />}
+        {({ pages }) => (
+          <Sections
+            {...props}
+            view={pages[0]}
+            unpriced={unpriced}
+            choices={{
+              tenant,
+              viewer,
+              principals,
+              principalPages,
+              names,
+              deployments: pages.flatMap((page) => page.deployments),
+              deploymentPages: query,
+            }}
+          />
+        )}
       </ReadState>
     </>
   );
 }
+
+const openSection = ({ section }: ControlsProps['search']): GatewaySection => section ?? 'budgets';
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const count = (n: number, noun: string): string => `${n} ${noun}${n === 1 ? '' : 's'}`;
@@ -86,33 +121,17 @@ function Sections({
   drafts,
   onDrafts,
   view,
-  deployments,
-  deploymentPages,
-}: ControlsProps & { readonly view: GatewayControlsView } & Pick<PolicyChoices, 'deployments' | 'deploymentPages'>) {
+  unpriced,
+  choices,
+}: ControlsProps & { readonly view: GatewayControlsView; readonly unpriced: UnpricedCount; readonly choices: PolicyChoices }) {
   const go = useGatewayNavigate(base);
-  const open = search.section ?? 'budgets';
-  const principalPages = useInfiniteQuery(principalChoicesQueryOptions(tenant, viewer));
-  const [firstPage] = principalPages.data?.pages ?? [];
-  // Only the first page decides who is still unnamed, so paging further never asks for names again.
-  const unnamed = firstPage
-    ? namedPrincipals(view).filter((id) => !firstPage.choices.some(({ principal_id }) => principal_id === id))
-    : [];
-  const names = useQuery(principalNamesQueryOptions(tenant, viewer, unnamed));
-  const principals = [
-    ...new Map(
-      [...(principalPages.data?.pages.flatMap(({ choices }) => choices) ?? []), ...(names.data?.choices ?? [])].map((choice) => [
-        choice.principal_id,
-        choice,
-      ]),
-    ).values(),
-  ];
-  const choices: PolicyChoices = { tenant, viewer, principals, principalPages, deployments, deploymentPages };
+  const open = openSection(search);
 
   const who = (subject: GatewayPolicySubject): string => {
     if (subject === 'tenant') return 'Whole workspace';
     if ('role' in subject) return `Role · ${subject.role.role_name}`;
     const id = subject.principal.principal_id;
-    return principals.find(({ principal_id }) => principal_id === id)?.label ?? `${id.slice(0, 8)}…`;
+    return choices.principals.find(({ principal_id }) => principal_id === id)?.label ?? `${id.slice(0, 8)}…`;
   };
 
   const stored = {
@@ -122,6 +141,9 @@ function Sections({
   };
   const unsaved = (section: keyof ControlDrafts) => drafts[section] !== undefined && !same(drafts[section], stored[section]);
   const edit = <K extends keyof ControlDrafts>(section: K, draft: ControlDrafts[K]) => onDrafts((all) => ({ ...all, [section]: draft }));
+  // Edits made while a save was on its way are not what it stored, so they stay.
+  const saved = <K extends keyof ControlDrafts>(section: K, draft: ControlDrafts[K]) =>
+    onDrafts((all) => (same(all[section], draft) ? { ...all, [section]: undefined } : all));
   const shared = { tenant, viewer, view, who, choices };
   const spend = (drafts.budgets ?? stored.budgets).unknown_cost === 'reject' ? 'Refuse unpriced' : 'Allow unpriced unless budget blocks';
 
@@ -144,21 +166,40 @@ function Sections({
         Gauge,
         'Limits',
         count((drafts.limits ?? stored.limits).length, 'limit'),
-        <Limits {...shared} limits={drafts.limits ?? stored.limits} dirty={unsaved('limits')} onDraft={(draft) => edit('limits', draft)} />,
+        <Limits
+          {...shared}
+          limits={drafts.limits ?? stored.limits}
+          dirty={unsaved('limits')}
+          onDraft={(draft) => edit('limits', draft)}
+          onSaved={(draft) => saved('limits', draft)}
+        />,
       )}
       {section(
         'budgets',
         Wallet,
         'Budgets',
         `${count((drafts.budgets ?? stored.budgets).budgets.length, 'budget')} · ${spend}`,
-        <Budgets {...shared} draft={drafts.budgets ?? stored.budgets} dirty={unsaved('budgets')} onDraft={(draft) => edit('budgets', draft)} />,
+        <Budgets
+          {...shared}
+          unpriced={unpriced}
+          draft={drafts.budgets ?? stored.budgets}
+          dirty={unsaved('budgets')}
+          onDraft={(draft) => edit('budgets', draft)}
+          onSaved={(draft) => saved('budgets', draft)}
+        />,
       )}
       {section(
         'fallback',
         Route,
         'Fallback',
         count((drafts.fallback ?? stored.fallback).length, 'rule'),
-        <Fallback {...shared} rules={drafts.fallback ?? stored.fallback} dirty={unsaved('fallback')} onDraft={(draft) => edit('fallback', draft)} />,
+        <Fallback
+          {...shared}
+          rules={drafts.fallback ?? stored.fallback}
+          dirty={unsaved('fallback')}
+          onDraft={(draft) => edit('fallback', draft)}
+          onSaved={(draft) => saved('fallback', draft)}
+        />,
       )}
       {section('capture', Database, 'Capture', CAPTURE[view.capture.mode].label, <Capture view={view} />)}
     </>
@@ -222,21 +263,23 @@ interface SectionProps<D> {
   readonly dirty: boolean;
   /** Replace this section's draft; undefined returns to what is stored. */
   readonly onDraft: (draft: D | undefined) => void;
+  /** `draft` is now what is stored. */
+  readonly onSaved: (draft: D) => void;
 }
 
-/** Store one section, then show it as stored and drop its draft. A refusal changes neither. */
-function useSectionSave<D, P extends Partial<GatewayControlsView>>({ tenant, viewer, onDraft }: SectionProps<D>, write: (patch: P) => Promise<void>) {
+/** Store one section's draft, then show it as stored. A refusal changes neither, and newer edits stay unsaved. */
+function useSectionSave<D, P extends Partial<GatewayControlsView>>({ tenant, viewer, onSaved }: SectionProps<D>, write: (patch: P) => Promise<void>) {
   const queryClient = useQueryClient();
   const { queryKey } = gatewayControlsViewQueryOptions(tenant, viewer);
   return useMutation({
-    mutationFn: write,
-    onSuccess: async (_, patch) => {
+    mutationFn: ({ patch }: { readonly draft: D; readonly patch: P }) => write(patch),
+    onSuccess: async (_, { draft, patch }) => {
       // A read that began before the save would answer with the policy it replaced.
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, (data) =>
         data && { ...data, pages: data.pages.map((page) => ({ ...page, ...patch })) },
       );
-      onDraft(undefined);
+      onSaved(draft);
       void queryClient.invalidateQueries({ queryKey });
       // Saving budgets also moves them to current prices.
       void queryClient.invalidateQueries({ queryKey: queryKeys.gatewayPricingPrefix(tenant, viewer) });
@@ -364,7 +407,13 @@ function Limits(props: SectionProps<readonly GatewayLimit[]> & { readonly limits
           </tbody>
         </Table>
       )}
-      <SaveBar name="limits" dirty={dirty} save={save} onSave={() => save.mutate({ limits })} onDiscard={() => onDraft(undefined)} />
+      <SaveBar
+        name="limits"
+        dirty={dirty}
+        save={save}
+        onSave={() => save.mutate({ draft: limits, patch: { limits } })}
+        onDiscard={() => onDraft(undefined)}
+      />
       {editing !== null && (
         <LimitEditor
           rule={editing === 'new' ? null : limits[editing]}
@@ -398,12 +447,11 @@ function WhoAndScope({ who, scope }: { readonly who: string; readonly scope: str
 
 type BudgetsDraft = NonNullable<ControlDrafts['budgets']>;
 
-function Budgets(props: SectionProps<BudgetsDraft> & { readonly draft: BudgetsDraft }) {
-  const { tenant, viewer, view, who, choices, draft, dirty, onDraft } = props;
+function Budgets(props: SectionProps<BudgetsDraft> & { readonly draft: BudgetsDraft; readonly unpriced: UnpricedCount }) {
+  const { tenant, view, unpriced, who, choices, draft, dirty, onDraft } = props;
   const { budgets, unknown_cost } = draft;
   const [editing, setEditing] = useState<Editing>(null);
   const save = useSectionSave(props, (patch: BudgetsDraft) => patchGatewayGovernance(tenant, patch));
-  const unpriced = useUnpricedThisMonth(tenant, viewer);
   const refreshed = view.quotas.flatMap(({ scope, refreshed_at }) => ('budget' in scope ? [refreshed_at ?? null] : []));
   const oldest = refreshed.includes(null) ? null : (refreshed as string[]).toSorted()[0];
   return (
@@ -467,9 +515,9 @@ function Budgets(props: SectionProps<BudgetsDraft> & { readonly draft: BudgetsDr
           </label>
         ))}
       </fieldset>
-      <SaveBar name="budgets" dirty={dirty} save={save} onSave={() => save.mutate(draft)} onDiscard={() => onDraft(undefined)}>
+      <SaveBar name="budgets" dirty={dirty} save={save} onSave={() => save.mutate({ draft, patch: draft })} onDiscard={() => onDraft(undefined)}>
         {!dirty && budgets.length > 0 && (
-          <Button type="button" variant="ghost" disabled={save.isPending} onClick={() => save.mutate(draft)}>
+          <Button type="button" variant="ghost" disabled={save.isPending} onClick={() => save.mutate({ draft, patch: draft })}>
             Update to current prices
           </Button>
         )}
@@ -500,14 +548,17 @@ const UNKNOWN_COST = [
   { value: 'reject', label: 'Refuse unpriced calls' },
 ] as const;
 
-/** Calls without a price since the UTC month began, counted up to when the section opened. */
-function useUnpricedThisMonth(tenant: string, viewer: string) {
+type UnpricedCount = ReturnType<typeof useUnpricedThisMonth>;
+
+/** Calls without a price since the UTC month began, counted up to when Controls opened. */
+function useUnpricedThisMonth(tenant: string, viewer: string, enabled: boolean) {
   const [month] = useState(() => {
     const now = new Date();
     return { from: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString(), to: now.toISOString() };
   });
   return useQuery({
     ...gatewayUsageSummaryQueryOptions(tenant, viewer, { ...month, section: 'unpriced' }),
+    enabled,
     select: (data) => (data.section === 'unpriced' ? data : undefined),
   });
 }
@@ -541,7 +592,7 @@ function BudgetRow({
       </TableCell>
       <TableCell className="text-right tabular-nums max-[760px]:pr-[22px]">
         <span className={STACKED_LABEL}>Budget </span>
-        {fmtMoney(budget.amount, budget.currency)}
+        {fmtExact(budget.amount, budget.currency)}
       </TableCell>
       <TableCell className="pl-9 max-[760px]:pl-[22px]">
         <span className={STACKED_LABEL}>Known cost</span>
@@ -597,7 +648,7 @@ function Fallback(props: SectionProps<readonly FallbackDraft[]> & { readonly rul
 
   function submit() {
     setChecked(true);
-    if ('policy' in result) save.mutate({ fallback: result.policy });
+    if ('policy' in result) save.mutate({ draft: rules, patch: { fallback: result.policy } });
   }
 
   return (

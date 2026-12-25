@@ -113,6 +113,8 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Verify budgets independent support and probe sensitivity",
     "Gateway overview frozen window and independent sections",
     "Gateway controls independent drafts and principal budgets",
+    "Gateway controls two waves, exact amounts and newer edits",
+    "Gateway pages at every width and theme",
     "Gateway deployments and negotiated prices",
 ];
 

@@ -144,23 +144,30 @@ const ACCESS_COUNTS_SQL: &str = r"
                ) principals";
 
 /// A keyset page of assignable principals' ids, kinds and labels, or exactly the
-/// listed ids; no Roles, identities or counts.
+/// listed ids; no Roles, identities or counts. Each branch takes its own page in
+/// index order, so a page never reads every account.
 const PRINCIPAL_CHOICES_SQL: &str = r"
         SELECT id, kind, COALESCE(display_name, name, email, id::text) AS label
           FROM (
-                SELECT u.id, 'user'::text AS kind, u.display_name, u.username AS name, u.email
-                  FROM wyrd.auth_users u
-                 WHERE u.data_tenant_id = wyrd.current_tenant()
-                   AND u.status <> 'deleted'
+                (SELECT u.id, 'user'::text AS kind, u.display_name, u.username AS name, u.email
+                   FROM wyrd.auth_users u
+                  WHERE u.data_tenant_id = wyrd.current_tenant()
+                    AND u.status <> 'deleted'
+                    AND ($1::uuid[] IS NULL OR u.id = ANY($1))
+                    AND ($2::uuid IS NULL OR u.id > $2)
+                  ORDER BY u.data_tenant_id, u.id
+                  LIMIT $3)
                 UNION ALL
-                SELECT s.id, 'service'::text, NULL::text, s.name, NULL::text
-                  FROM wyrd.auth_service_accounts s
-                 WHERE s.data_tenant_id = wyrd.current_tenant()
-                   AND s.principal_kind = 'service'
-                   AND s.status <> 'deleted'
+                (SELECT s.id, 'service'::text, NULL::text, s.name, NULL::text
+                   FROM wyrd.auth_service_accounts s
+                  WHERE s.data_tenant_id = wyrd.current_tenant()
+                    AND s.principal_kind = 'service'
+                    AND s.status <> 'deleted'
+                    AND ($1::uuid[] IS NULL OR s.id = ANY($1))
+                    AND ($2::uuid IS NULL OR s.id > $2)
+                  ORDER BY s.data_tenant_id, s.id
+                  LIMIT $3)
                ) principals
-         WHERE ($1::uuid[] IS NULL OR id = ANY($1))
-           AND ($2::uuid IS NULL OR id > $2)
          ORDER BY id
          LIMIT $3";
 
@@ -394,19 +401,110 @@ mod pg_tests {
     use sqlx::types::{Json, Uuid};
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{FIRST_ISSUERS_SQL, PRINCIPAL_ASSIGNMENTS_SQL};
+    use super::{FIRST_ISSUERS_SQL, PRINCIPAL_ASSIGNMENTS_SQL, PRINCIPAL_CHOICES_SQL};
+
+    /// Every node of `plan`, parents before children.
+    fn nodes(plan: &Value) -> Vec<&Value> {
+        let mut found = vec![&plan[0]["Plan"]];
+        let mut next = 0;
+        while let Some(&node) = found.get(next) {
+            found.extend(node["Plans"].as_array().into_iter().flatten());
+            next += 1;
+        }
+        found
+    }
 
     /// Every relation `plan` scans sequentially.
     fn seq_scans(plan: &Value) -> Vec<Value> {
-        let mut scans = Vec::new();
-        let mut nodes = vec![&plan[0]["Plan"]];
-        while let Some(node) = nodes.pop() {
-            if node["Node Type"] == "Seq Scan" {
-                scans.push(node["Relation Name"].clone());
-            }
-            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        nodes(plan)
+            .into_iter()
+            .filter(|node| node["Node Type"] == "Seq Scan")
+            .map(|node| node["Relation Name"].clone())
+            .collect()
+    }
+
+    /// Under the tenant policy, with 20,000 analyzed Users and as many
+    /// Service accounts beside another workspace's, the first page of
+    /// choices, a later page and a full batch of 200 referenced ids each read
+    /// both tables through their workspace-and-id index, and no more rows of
+    /// either than one page holds.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
+    /// a plan reads a table sequentially or past its page.
+    #[tokio::test]
+    async fn principal_choices_read_only_their_page() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips foreign keys");
+        // Half of each table is another workspace's, interleaved by id.
+        for statement in [
+            "INSERT INTO wyrd.auth_users (id, data_tenant_id, email, auth_type, status)
+             SELECT gen_random_uuid(), t, 'u' || g || '@plan.test', 'oidc', 'active'
+               FROM generate_series(1, 20000) g, unnest(ARRAY[$1, $2]) t",
+            "INSERT INTO wyrd.auth_service_accounts
+                 (id, data_tenant_id, principal_kind, name, status, sub_principal_id,
+                  act_principal_id)
+             SELECT gen_random_uuid(), t, 'service', 's' || g, 'active', gen_random_uuid(),
+                    gen_random_uuid()
+               FROM generate_series(1, 20000) g, unnest(ARRAY[$1, $2]) t",
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(tenant)
+                .bind(Uuid::now_v7())
+                .execute(&mut *seed)
+                .await
+                .expect("seed statement");
         }
-        scans
+        sqlx::query("RESET session_replication_role")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding restores foreign keys");
+        drop(seed);
+        sqlx::query("ANALYZE wyrd.auth_users, wyrd.auth_service_accounts")
+            .execute(&superuser)
+            .await
+            .expect("analyze");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let users: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM wyrd.auth_users ORDER BY id")
+            .fetch_all(&mut **conn.transaction())
+            .await
+            .expect("users list");
+        let referenced: Vec<Uuid> = users.iter().copied().step_by(100).take(200).collect();
+        let middle = referenced.get(100);
+        for (ids, after, limit) in [
+            (None, None, 101_i64),
+            (None, middle, 101),
+            (Some(&referenced), None, 201),
+        ] {
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) {PRINCIPAL_CHOICES_SQL}"
+            )))
+            .bind(ids)
+            .bind(after)
+            .bind(limit)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("choices explain");
+            for index in [
+                "auth_users_data_tenant_id_id_key",
+                "auth_service_accounts_data_tenant_id_id_key",
+            ] {
+                let read = nodes(&plan)
+                    .into_iter()
+                    .find(|node| node["Index Name"] == index)
+                    .and_then(|node| node["Actual Rows"].as_f64())
+                    .unwrap_or_else(|| panic!("{index}: {plan:#}"));
+                assert!(read <= 201.0, "{index} read {read}: {plan:#}");
+            }
+            assert_eq!(seq_scans(&plan), Vec::<Value>::new(), "{plan:#}");
+        }
     }
 
     /// Under the tenant policy, with 60,000 analyzed bindings, 20,000 Group

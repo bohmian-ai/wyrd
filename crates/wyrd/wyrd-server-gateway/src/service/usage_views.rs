@@ -24,7 +24,7 @@ use wyrd_server_auth::{Caller, audit};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::{AccountingPeriod, Decimal};
-use wyrd_spec::error::WyrdError;
+use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::gateway::{
     CurrencyCode, GATEWAY_USAGE_MODEL_PAGE, GatewayContractError, GatewayKnownCost,
     GatewayLatencyBucket, GatewayModelTokens, GatewayModelUsage, GatewayOutcomeBucket,
@@ -120,6 +120,14 @@ fn bucket_starts(
     std::iter::successors(Some(from), move |at| Some(*at + width)).take_while(move |at| *at < to)
 }
 
+/// One statement ready to run: its text and its bound values.
+struct Statement {
+    /// `SELECT` text.
+    sql: String,
+    /// Bound values in placeholder order.
+    params: Vec<QueryParam>,
+}
+
 /// The calls one statement reads: its bound values and row predicate.
 struct Calls {
     /// Bound values in placeholder order; `$1` and `$2` are the window.
@@ -167,6 +175,157 @@ impl Calls {
             .join(" OR ");
         self.filter = format!("{} AND ({pairs})", self.filter);
         self
+    }
+
+    /// The statement answering `section`, in buckets of `width` where the
+    /// section has buckets.
+    fn section(mut self, section: GatewayUsageSection, width: TimeDelta) -> Statement {
+        let counts = count_columns();
+        let sql = match section {
+            GatewayUsageSection::Counts | GatewayUsageSection::Unpriced => format!(
+                "SELECT {counts} FROM bifrost.gateway.calls WHERE {}",
+                self.filter
+            ),
+            GatewayUsageSection::Costs => format!(
+                "SELECT currency, {COST_SUM} AS amount FROM bifrost.gateway.calls \
+                 WHERE {} AND cost IS NOT NULL AND currency IS NOT NULL \
+                 GROUP BY currency ORDER BY currency",
+                self.filter
+            ),
+            GatewayUsageSection::Totals => format!(
+                "SELECT currency, {counts}, {COST_SUM} AS amount FROM bifrost.gateway.calls \
+                 WHERE {} GROUP BY currency ORDER BY currency",
+                self.filter
+            ),
+            GatewayUsageSection::Outcomes | GatewayUsageSection::Latency => {
+                let interval = self.bind(&format!("{} seconds", width.num_seconds()));
+                let measures = if section == GatewayUsageSection::Outcomes {
+                    format!(
+                        "count(*) FILTER (WHERE outcome = 'succeeded' AND NOT refused) AS succeeded, \
+                         count(*) FILTER (WHERE {FAILED}) AS failed, \
+                         count(*) FILTER (WHERE refused) AS refused"
+                    )
+                } else {
+                    format!(
+                        "approx_percentile_cont({DURATION}, 0.50) AS p50_seconds, \
+                         approx_percentile_cont({DURATION}, 0.95) AS p95_seconds"
+                    )
+                };
+                format!(
+                    "SELECT date_bin({interval}::interval, started_at, $1::timestamptz) AS at, \
+                     {measures} FROM bifrost.gateway.calls WHERE {} GROUP BY 1 ORDER BY 1",
+                    self.filter
+                )
+            }
+        };
+        Statement {
+            sql,
+            params: self.params,
+        }
+    }
+
+    /// The statement reading one page of deployment models, and one past it,
+    /// in the direction `cursor` continues.
+    ///
+    /// The position drops whole deployment models before grouping, so no
+    /// returned group loses calls.
+    fn model_page(mut self, cursor: Option<&ModelCursor>) -> Statement {
+        let backward = cursor.is_some_and(|cursor| cursor.before);
+        if let Some(cursor) = cursor {
+            let deployment = self.bind(cursor.deployment.as_str());
+            let model = self.bind(cursor.model.as_str());
+            let past = if backward { '<' } else { '>' };
+            self.filter = format!(
+                "{} AND (requested_deployment {past} {deployment} \
+                 OR (requested_deployment = {deployment} AND {MODEL} {past} {model}))",
+                self.filter
+            );
+        }
+        let order = if backward { "DESC" } else { "ASC" };
+        Statement {
+            sql: format!(
+                "SELECT requested_deployment AS deployment, {MODEL} AS model, {}, \
+                 approx_percentile_cont({DURATION}, 0.95) AS p95_seconds \
+                 FROM bifrost.gateway.calls WHERE {} \
+                 GROUP BY 1, 2 ORDER BY deployment {order}, model {order} LIMIT {}",
+                count_columns(),
+                self.filter,
+                GATEWAY_USAGE_MODEL_PAGE + 1
+            ),
+            params: self.params,
+        }
+    }
+
+    /// The statement totalling tokens per deployment model. Only this one
+    /// expands the usage list, so no call is counted or costed per amount.
+    fn model_tokens(self) -> Statement {
+        let sum = |dimension: &str| {
+            format!(
+                "CAST(sum(CAST(amount['quantity'] AS DECIMAL(38, 0))) \
+                 FILTER (WHERE amount['dimension'] = '{dimension}') AS VARCHAR) AS {dimension}"
+            )
+        };
+        Statement {
+            sql: format!(
+                "WITH amounts AS (SELECT requested_deployment AS deployment, {MODEL} AS model, \
+                 unnest(usage) AS amount FROM bifrost.gateway.calls WHERE {}) \
+                 SELECT deployment, model, {}, {}, {} FROM amounts WHERE amount['unit'] = 'tokens' \
+                 GROUP BY deployment, model",
+                self.filter,
+                sum("input_tokens"),
+                sum("output_tokens"),
+                sum("cache_read_input_tokens"),
+            ),
+            params: self.params,
+        }
+    }
+
+    /// The statement summing known cost per deployment model and currency,
+    /// in currency order.
+    fn model_costs(self) -> Statement {
+        Statement {
+            sql: format!(
+                "SELECT requested_deployment AS deployment, {MODEL} AS model, currency, \
+                 {COST_SUM} AS amount FROM bifrost.gateway.calls \
+                 WHERE {} AND cost IS NOT NULL AND currency IS NOT NULL \
+                 GROUP BY 1, 2, 3 ORDER BY currency",
+                self.filter
+            ),
+            params: self.params,
+        }
+    }
+}
+
+/// The statement answering `request` and the width of its buckets.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for an unsupported window.
+fn summary_statement(
+    request: &GatewayUsageSummaryRequest,
+) -> Result<(Statement, TimeDelta), WyrdError> {
+    let (from, to) = (request.from, request.to);
+    let width = if request.section == GatewayUsageSection::Unpriced {
+        month_to_date(from, to)?;
+        to - from
+    } else {
+        bucket_width(from, to)?
+    };
+    let calls = Calls::started(from, to, request.deployment.as_ref());
+    Ok((calls.section(request.section, width), width))
+}
+
+/// The problem shown beside a page whose enrichment failed with `error`.
+///
+/// # Errors
+/// Returns `error` itself when it says the caller may no longer read, so a
+/// lost authority refuses the page instead of leaving it partly answered.
+fn enrichment_problem(error: WyrdError) -> Result<WyrdProblem, WyrdError> {
+    let unauthorized = matches!(error.status(), 401 | 403)
+        || matches!(error, WyrdError::AuthorizationUnavailable { .. });
+    if unauthorized {
+        Err(error)
+    } else {
+        Ok(error.problem())
     }
 }
 
@@ -406,15 +565,6 @@ fn count_columns() -> String {
     )
 }
 
-/// The statement counting `calls` in one row.
-fn counts_sql(calls: &Calls) -> String {
-    format!(
-        "SELECT {} FROM bifrost.gateway.calls WHERE {}",
-        count_columns(),
-        calls.filter
-    )
-}
-
 impl GatewayAdministration<'_> {
     /// One section of the caller tenant's recorded usage, in one statement.
     ///
@@ -429,35 +579,33 @@ impl GatewayAdministration<'_> {
     ) -> Result<GatewayUsageSummaryResponse, WyrdError> {
         self.authorize_usage(caller, "gateway.usage.summary")?;
         let (from, to) = (request.from, request.to);
-        let calls = Calls::started(from, to, request.deployment.as_ref());
-        let width = if request.section == GatewayUsageSection::Unpriced {
-            month_to_date(from, to)?;
-            to - from
-        } else {
-            bucket_width(from, to)?
-        };
+        let (statement, width) = summary_statement(request)?;
         let interval_ms = width.num_milliseconds();
         Ok(match request.section {
             GatewayUsageSection::Counts => GatewayUsageSummaryResponse::Counts {
-                counts: self.usage_counts(caller, calls).await?,
+                counts: self.usage_counts(caller, statement).await?,
             },
             GatewayUsageSection::Costs => GatewayUsageSummaryResponse::Costs {
-                costs: self.usage_costs(caller, calls).await?,
+                costs: self.usage_costs(caller, statement).await?,
             },
             GatewayUsageSection::Totals => {
-                let (counts, costs) = self.usage_totals(caller, calls).await?;
+                let (counts, costs) = self.usage_totals(caller, statement).await?;
                 GatewayUsageSummaryResponse::Totals { counts, costs }
             }
             GatewayUsageSection::Outcomes => GatewayUsageSummaryResponse::Outcomes {
                 interval_ms,
-                buckets: self.usage_outcomes(caller, calls, from, to, width).await?,
+                buckets: self
+                    .usage_outcomes(caller, statement, from, to, width)
+                    .await?,
             },
             GatewayUsageSection::Latency => GatewayUsageSummaryResponse::Latency {
                 interval_ms,
-                buckets: self.usage_latency(caller, calls, from, to, width).await?,
+                buckets: self
+                    .usage_latency(caller, statement, from, to, width)
+                    .await?,
             },
             GatewayUsageSection::Unpriced => GatewayUsageSummaryResponse::Unpriced {
-                calls: self.usage_counts(caller, calls).await?.unpriced,
+                calls: self.usage_counts(caller, statement).await?.unpriced,
             },
         })
     }
@@ -466,13 +614,15 @@ impl GatewayAdministration<'_> {
     /// then the shown models' tokens and costs in two parallel statements.
     ///
     /// An empty page reads neither, and one failed enrichment leaves the page
-    /// with that field absent beside its problem.
+    /// with that field absent beside its problem. A caller whose authority
+    /// changes before the whole response is ready receives none of it.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:read` or the call table's
     /// read grant, `GatewayInvalidConfiguration` for an unsupported window or
-    /// a foreign cursor, a result-ceiling error on overflow, and the page
-    /// query's own errors.
+    /// a foreign cursor, a result-ceiling error on overflow, the page
+    /// query's own errors, and an authorization error from any statement or
+    /// from the final check of the caller's authority.
     pub async fn usage_models(
         &self,
         caller: &Caller,
@@ -486,6 +636,7 @@ impl GatewayAdministration<'_> {
             .as_deref()
             .map(|raw| ModelCursor::decode(raw, tenant, request))
             .transpose()?;
+        let authority = self.state.auth.admit_stream(caller).await?;
         let (mut models, more) = self
             .usage_model_page(caller, request, cursor.as_ref())
             .await?;
@@ -504,8 +655,8 @@ impl GatewayAdministration<'_> {
         if !models.is_empty() {
             let shown = || Calls::started(request.from, request.to, None).of_models(&models);
             let (tokens, costs) = tokio::join!(
-                self.usage_model_tokens(caller, shown()),
-                self.usage_model_costs(caller, shown()),
+                self.usage_model_tokens(caller, shown().model_tokens()),
+                self.usage_model_costs(caller, shown().model_costs()),
             );
             let keyed = |row: &GatewayModelUsage| (row.deployment.clone(), row.model.clone());
             match tokens {
@@ -514,7 +665,7 @@ impl GatewayAdministration<'_> {
                         row.tokens = Some(tokens.remove(&keyed(row)).unwrap_or_default());
                     }
                 }
-                Err(error) => tokens_problem = Some(error.problem()),
+                Err(error) => tokens_problem = Some(enrichment_problem(error)?),
             }
             match costs {
                 Ok(mut costs) => {
@@ -522,8 +673,11 @@ impl GatewayAdministration<'_> {
                         row.costs = Some(costs.remove(&keyed(row)).unwrap_or_default());
                     }
                 }
-                Err(error) => costs_problem = Some(error.problem()),
+                Err(error) => costs_problem = Some(enrichment_problem(error)?),
             }
+        }
+        if let Some(mut authority) = authority {
+            authority.revalidate().await?;
         }
         Ok(GatewayUsageModelsResponse {
             models,
@@ -560,17 +714,16 @@ impl GatewayAdministration<'_> {
         require(&Permission::bifrost_query_read())
     }
 
-    /// The call counts of `calls`; no calls is zero calls.
+    /// The call counts `statement` reads; no calls is zero calls.
     ///
     /// # Errors
     /// Returns every error of [`Self::usage_rows`].
     async fn usage_counts(
         &self,
         caller: &Caller,
-        calls: Calls,
+        statement: Statement,
     ) -> Result<GatewayUsageCounts, WyrdError> {
-        let sql = counts_sql(&calls);
-        let batches = self.usage_rows(caller, sql, calls.params, 1).await?;
+        let batches = self.usage_rows(caller, statement, 1).await?;
         let mut counts = GatewayUsageCounts::default();
         for batch in &batches {
             counts = Columns(batch).usage_counts()?.pop().unwrap_or(counts);
@@ -578,39 +731,77 @@ impl GatewayAdministration<'_> {
         Ok(counts)
     }
 
-    /// The executed plan of the `counts` section of `request`, analyzed as
+    /// The executed plan of the statement answering `request`, analyzed as
     /// `caller` over the same query path: `plan_type` and `plan` text rows
     /// whose `Plan with Metrics` row reports the files each scan opened.
     ///
     /// # Errors
-    /// Returns every error of [`Self::usage_rows`].
+    /// Returns `GatewayInvalidConfiguration` for an unsupported window and
+    /// every error of [`Self::usage_rows`].
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn explain_usage_counts(
+    pub async fn explain_usage_summary(
         &self,
         caller: &Caller,
         request: &GatewayUsageSummaryRequest,
     ) -> Result<Vec<RecordBatch>, WyrdError> {
-        let calls = Calls::started(request.from, request.to, request.deployment.as_ref());
-        let sql = format!("EXPLAIN ANALYZE {}", counts_sql(&calls));
-        self.usage_rows(caller, sql, calls.params, MAX_ROWS).await
+        self.explain(caller, summary_statement(request)?.0).await
     }
 
-    /// The known cost of `calls` per currency, in currency order.
+    /// The executed plans of the page, token and cost statements of
+    /// `request`, enriching the models of `shown`.
+    ///
+    /// # Errors
+    /// Returns `GatewayInvalidConfiguration` for a foreign cursor and every
+    /// error of [`Self::usage_rows`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn explain_usage_models(
+        &self,
+        caller: &Caller,
+        request: &GatewayUsageModelsRequest,
+        shown: &[GatewayModelUsage],
+    ) -> Result<[Vec<RecordBatch>; 3], WyrdError> {
+        let cursor = request
+            .cursor
+            .as_deref()
+            .map(|raw| ModelCursor::decode(raw, caller.data_tenant_id, request))
+            .transpose()?;
+        let calls = Calls::started(request.from, request.to, request.deployment.as_ref());
+        let enriched = || Calls::started(request.from, request.to, None).of_models(shown);
+        Ok([
+            self.explain(caller, calls.model_page(cursor.as_ref()))
+                .await?,
+            self.explain(caller, enriched().model_tokens()).await?,
+            self.explain(caller, enriched().model_costs()).await?,
+        ])
+    }
+
+    /// Runs `statement` under `EXPLAIN ANALYZE`.
+    ///
+    /// # Errors
+    /// Returns every error of [`Self::usage_rows`].
+    #[cfg(any(test, feature = "test-support"))]
+    async fn explain(
+        &self,
+        caller: &Caller,
+        statement: Statement,
+    ) -> Result<Vec<RecordBatch>, WyrdError> {
+        let analyzed = Statement {
+            sql: format!("EXPLAIN ANALYZE {}", statement.sql),
+            ..statement
+        };
+        self.usage_rows(caller, analyzed, MAX_ROWS).await
+    }
+
+    /// The known cost per currency `statement` reads, in currency order.
     ///
     /// # Errors
     /// Returns every error of [`Self::usage_rows`].
     async fn usage_costs(
         &self,
         caller: &Caller,
-        calls: Calls,
+        statement: Statement,
     ) -> Result<Vec<GatewayKnownCost>, WyrdError> {
-        let sql = format!(
-            "SELECT currency, {COST_SUM} AS amount FROM bifrost.gateway.calls \
-             WHERE {} AND cost IS NOT NULL AND currency IS NOT NULL \
-             GROUP BY currency ORDER BY currency",
-            calls.filter
-        );
-        let batches = self.usage_rows(caller, sql, calls.params, MAX_ROWS).await?;
+        let batches = self.usage_rows(caller, statement, MAX_ROWS).await?;
         let mut costs = Vec::new();
         for batch in &batches {
             costs.extend(Columns(batch).known_costs()?.into_iter().flatten());
@@ -618,23 +809,17 @@ impl GatewayAdministration<'_> {
         Ok(costs)
     }
 
-    /// The counts and known costs of `calls` from one statement grouped by
-    /// currency, whose counts add up across the groups.
+    /// The counts and known costs of one `statement` grouped by currency,
+    /// whose counts add up across the groups.
     ///
     /// # Errors
     /// Returns every error of [`Self::usage_rows`].
     async fn usage_totals(
         &self,
         caller: &Caller,
-        calls: Calls,
+        statement: Statement,
     ) -> Result<(GatewayUsageCounts, Vec<GatewayKnownCost>), WyrdError> {
-        let sql = format!(
-            "SELECT currency, {}, {COST_SUM} AS amount FROM bifrost.gateway.calls \
-             WHERE {} GROUP BY currency ORDER BY currency",
-            count_columns(),
-            calls.filter
-        );
-        let batches = self.usage_rows(caller, sql, calls.params, MAX_ROWS).await?;
+        let batches = self.usage_rows(caller, statement, MAX_ROWS).await?;
         let (mut counts, mut costs) = (GatewayUsageCounts::default(), Vec::new());
         for batch in &batches {
             let columns = Columns(batch);
@@ -649,29 +834,20 @@ impl GatewayAdministration<'_> {
         Ok((counts, costs))
     }
 
-    /// The outcomes of `calls` in every bucket of the window, zero where no
-    /// call started.
+    /// The outcomes `statement` reads in every bucket of the window, zero
+    /// where no call started.
     ///
     /// # Errors
     /// Returns every error of [`Self::usage_rows`].
     async fn usage_outcomes(
         &self,
         caller: &Caller,
-        mut calls: Calls,
+        statement: Statement,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         width: TimeDelta,
     ) -> Result<Vec<GatewayOutcomeBucket>, WyrdError> {
-        let interval = calls.bind(&format!("{} seconds", width.num_seconds()));
-        let sql = format!(
-            "SELECT date_bin({interval}::interval, started_at, $1::timestamptz) AS at, \
-             count(*) FILTER (WHERE outcome = 'succeeded' AND NOT refused) AS succeeded, \
-             count(*) FILTER (WHERE {FAILED}) AS failed, \
-             count(*) FILTER (WHERE refused) AS refused \
-             FROM bifrost.gateway.calls WHERE {} GROUP BY 1 ORDER BY 1",
-            calls.filter
-        );
-        let batches = self.usage_rows(caller, sql, calls.params, MAX_ROWS).await?;
+        let batches = self.usage_rows(caller, statement, MAX_ROWS).await?;
         let mut rows = HashMap::new();
         for batch in &batches {
             let columns = Columns(batch);
@@ -697,28 +873,20 @@ impl GatewayAdministration<'_> {
             .collect())
     }
 
-    /// The approximate duration of `calls` in every bucket of the window,
-    /// absent where no call started.
+    /// The approximate durations `statement` reads in every bucket of the
+    /// window, absent where no call started.
     ///
     /// # Errors
     /// Returns every error of [`Self::usage_rows`].
     async fn usage_latency(
         &self,
         caller: &Caller,
-        mut calls: Calls,
+        statement: Statement,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         width: TimeDelta,
     ) -> Result<Vec<GatewayLatencyBucket>, WyrdError> {
-        let interval = calls.bind(&format!("{} seconds", width.num_seconds()));
-        let sql = format!(
-            "SELECT date_bin({interval}::interval, started_at, $1::timestamptz) AS at, \
-             approx_percentile_cont({DURATION}, 0.50) AS p50_seconds, \
-             approx_percentile_cont({DURATION}, 0.95) AS p95_seconds \
-             FROM bifrost.gateway.calls WHERE {} GROUP BY 1 ORDER BY 1",
-            calls.filter
-        );
-        let batches = self.usage_rows(caller, sql, calls.params, MAX_ROWS).await?;
+        let batches = self.usage_rows(caller, statement, MAX_ROWS).await?;
         let mut rows = HashMap::new();
         for batch in &batches {
             let columns = Columns(batch);
@@ -746,9 +914,6 @@ impl GatewayAdministration<'_> {
     /// then model order, and whether another lies past it in the direction
     /// read.
     ///
-    /// The position drops whole deployment models before grouping, so no
-    /// returned group loses calls.
-    ///
     /// # Errors
     /// Returns every error of [`Self::usage_rows`].
     async fn usage_model_page(
@@ -757,30 +922,11 @@ impl GatewayAdministration<'_> {
         request: &GatewayUsageModelsRequest,
         cursor: Option<&ModelCursor>,
     ) -> Result<(Vec<GatewayModelUsage>, bool), WyrdError> {
-        let mut calls = Calls::started(request.from, request.to, request.deployment.as_ref());
-        let backward = cursor.is_some_and(|cursor| cursor.before);
-        if let Some(cursor) = cursor {
-            let deployment = calls.bind(cursor.deployment.as_str());
-            let model = calls.bind(cursor.model.as_str());
-            let past = if backward { '<' } else { '>' };
-            calls.filter = format!(
-                "{} AND (requested_deployment {past} {deployment} \
-                 OR (requested_deployment = {deployment} AND {MODEL} {past} {model}))",
-                calls.filter
-            );
-        }
-        let order = if backward { "DESC" } else { "ASC" };
+        let calls = Calls::started(request.from, request.to, request.deployment.as_ref());
         let size = GATEWAY_USAGE_MODEL_PAGE as usize;
-        let sql = format!(
-            "SELECT requested_deployment AS deployment, {MODEL} AS model, {}, \
-             approx_percentile_cont({DURATION}, 0.95) AS p95_seconds \
-             FROM bifrost.gateway.calls WHERE {} \
-             GROUP BY 1, 2 ORDER BY deployment {order}, model {order} LIMIT {}",
-            count_columns(),
-            calls.filter,
-            size + 1
-        );
-        let batches = self.usage_rows(caller, sql, calls.params, size + 1).await?;
+        let batches = self
+            .usage_rows(caller, calls.model_page(cursor), size + 1)
+            .await?;
         let mut models = Vec::new();
         for batch in &batches {
             let columns = Columns(batch);
@@ -798,39 +944,23 @@ impl GatewayAdministration<'_> {
         }
         let more = models.len() > size;
         models.truncate(size);
-        if backward {
+        if cursor.is_some_and(|cursor| cursor.before) {
             models.reverse();
         }
         Ok((models, more))
     }
 
-    /// Token totals of `calls` per deployment model. Only this statement
-    /// expands the usage list, so no call is counted or costed per amount.
+    /// Token totals per deployment model, from a [`Calls::model_tokens`]
+    /// statement.
     ///
     /// # Errors
     /// Returns every error of [`Self::usage_rows`].
     async fn usage_model_tokens(
         &self,
         caller: &Caller,
-        calls: Calls,
+        statement: Statement,
     ) -> Result<HashMap<(ProviderDeploymentName, ModelId), GatewayModelTokens>, WyrdError> {
-        let sum = |dimension: &str| {
-            format!(
-                "CAST(sum(CAST(amount['quantity'] AS DECIMAL(38, 0))) \
-                 FILTER (WHERE amount['dimension'] = '{dimension}') AS VARCHAR) AS {dimension}"
-            )
-        };
-        let sql = format!(
-            "WITH amounts AS (SELECT requested_deployment AS deployment, {MODEL} AS model, \
-             unnest(usage) AS amount FROM bifrost.gateway.calls WHERE {}) \
-             SELECT deployment, model, {}, {}, {} FROM amounts WHERE amount['unit'] = 'tokens' \
-             GROUP BY deployment, model",
-            calls.filter,
-            sum("input_tokens"),
-            sum("output_tokens"),
-            sum("cache_read_input_tokens"),
-        );
-        let batches = self.usage_rows(caller, sql, calls.params, MAX_ROWS).await?;
+        let batches = self.usage_rows(caller, statement, MAX_ROWS).await?;
         let mut tokens = HashMap::new();
         for batch in &batches {
             let columns = Columns(batch);
@@ -851,24 +981,17 @@ impl GatewayAdministration<'_> {
         Ok(tokens)
     }
 
-    /// Known cost of `calls` per deployment model and currency, in currency
-    /// order.
+    /// Known cost per deployment model and currency, from a
+    /// [`Calls::model_costs`] statement.
     ///
     /// # Errors
     /// Returns every error of [`Self::usage_rows`].
     async fn usage_model_costs(
         &self,
         caller: &Caller,
-        calls: Calls,
+        statement: Statement,
     ) -> Result<HashMap<(ProviderDeploymentName, ModelId), Vec<GatewayKnownCost>>, WyrdError> {
-        let sql = format!(
-            "SELECT requested_deployment AS deployment, {MODEL} AS model, currency, \
-             {COST_SUM} AS amount FROM bifrost.gateway.calls \
-             WHERE {} AND cost IS NOT NULL AND currency IS NOT NULL \
-             GROUP BY 1, 2, 3 ORDER BY currency",
-            calls.filter
-        );
-        let batches = self.usage_rows(caller, sql, calls.params, MAX_ROWS).await?;
+        let batches = self.usage_rows(caller, statement, MAX_ROWS).await?;
         let mut costs: HashMap<_, Vec<_>> = HashMap::new();
         for batch in &batches {
             let columns = Columns(batch);
@@ -892,8 +1015,7 @@ impl GatewayAdministration<'_> {
     async fn usage_rows(
         &self,
         caller: &Caller,
-        sql: String,
-        params: Vec<QueryParam>,
+        Statement { sql, params }: Statement,
         rows: usize,
     ) -> Result<Vec<RecordBatch>, WyrdError> {
         // Oracle tracks a running query by request identity, and one request

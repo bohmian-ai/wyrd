@@ -10,6 +10,7 @@ import { ReadState } from '@spa/components/FacetRail';
 import { Refused } from '@spa/components/settings/controls';
 import { Button, Dropdown, EmptyState, FOCUS, Field, Input, KeyValueList, LINK, MONO, Modal, StatusBadge, TableHead, TableRow, cn } from '@spa/components/ui/core';
 import type { GatewayModelPricingSummary, GatewayPriceCatalogStatus, GatewayPriceHistory, ModelRef } from '@spa/generated/contracts';
+import { fmtExact } from '@spa/lib/format';
 import { postGatewayModelPrice, postGatewayPriceRetirement } from '@spa/lib/http';
 import type { GatewaySearch } from '@spa/lib/investigation';
 import { shownProblem } from '@spa/lib/problems';
@@ -206,7 +207,7 @@ function PriceRow({ summary, open, onToggle }: { readonly summary: GatewayModelP
               <span title="Not billed">–</span>
             ) : (
               <>
-                {perMillionText(rate)}
+                {fmtExact(rate)}
                 {tiered && <small className="block font-sans text-[11px] text-[var(--muted)]">lowest tier</small>}
               </>
             )}
@@ -231,9 +232,6 @@ function PriceRow({ summary, open, onToggle }: { readonly summary: GatewayModelP
     </TableRow>
   );
 }
-
-const RATE_FORMAT = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
-const perMillionText = (rate: number): string => RATE_FORMAT.format(rate);
 
 /* ── One model's history ───────────────────────────────────────────────── */
 
@@ -262,7 +260,7 @@ function History({
             return (
               <div key={dimension}>
                 <dt className="text-[12px] text-[var(--muted)]">{label}</dt>
-                <dd className={cn(MONO, 'm-0 text-[13.5px]')}>{rate === null ? '–' : perMillionText(rate)}</dd>
+                <dd className={cn(MONO, 'm-0 text-[13.5px]')}>{rate === null ? '–' : fmtExact(rate)}</dd>
               </div>
             );
           })}
@@ -311,7 +309,7 @@ function History({
                 <span className="text-[12.5px] text-[var(--muted)]">
                   {PRICE_DIMENSIONS.flatMap(({ dimension, label }) => {
                     const rate = perMillion(rates, dimension);
-                    return rate === null ? [] : [`${label} ${perMillionText(rate)}`];
+                    return rate === null ? [] : [`${label} ${fmtExact(rate)}`];
                   }).join(' · ')}{' '}
                   {priced}
                 </span>
@@ -385,7 +383,7 @@ function PriceDialog({
   const form = useId();
   const [from, setFrom] = useState(() => new Date().toISOString().slice(0, 10));
   const [prices, setPrices] = useState(() =>
-    PRICE_DIMENSIONS.map(({ dimension }) => String((analytics && perMillion(analytics.rates, dimension)) ?? '')),
+    PRICE_DIMENSIONS.map(({ dimension }) => (analytics && perMillion(analytics.rates, dimension)) ?? ''),
   );
   const [attempted, setAttempted] = useState(false);
   const save = usePriceWrite(tenant, viewer, (body: Parameters<typeof postGatewayModelPrice>[1]) => postGatewayModelPrice(tenant, body), onClose);

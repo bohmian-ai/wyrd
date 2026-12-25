@@ -4,7 +4,10 @@
 //! before the typed usage operations read them, so a wrong classification,
 //! price, or grant shows up as a differing figure rather than a stub.
 
-use arrow::array::AsArray as _;
+use std::time::Duration;
+
+use arrow::array::{AsArray as _, RecordBatch};
+use bifrost_oracle::resources::OracleQueryPark;
 use chrono::{DateTime, DurationRound as _, SecondsFormat, TimeDelta, Utc};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -14,12 +17,18 @@ use wyrd_server_gateway::GatewayAdministration;
 use wyrd_server_gateway::capture::call_capture_from_facts;
 use wyrd_server_gateway::capture::capture_fixtures::refused_facts;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::gateway::{GatewayUsageSummaryRequest, ModelRef};
+use wyrd_spec::accounting::{AccountingPeriod, Decimal};
+use wyrd_spec::gateway::{
+    CurrencyCode, GATEWAY_USAGE_MODEL_PAGE, GatewayCallOutcome, GatewayModelUsage,
+    GatewayUsageModelsRequest, GatewayUsageSummaryRequest, ModelRef,
+};
 use wyrd_testing::StatementCapture;
 use wyrd_testing::gateway_capture::GatewayCapture;
 use wyrd_testing::server_journeys::user;
 
-use crate::harness::{Journey, api_key, chat, deploy_compatible, exchange, openai_code, refusal};
+use crate::harness::{
+    Journey, api_key, chat, deploy_compatible, exchange, openai_code, refusal, tokens,
+};
 
 /// One chat completion route of the mock upstream.
 const COMPLETIONS: &str = "/v1/chat/completions";
@@ -293,7 +302,7 @@ async fn gateway_usage_reports_controlled_calls() {
                "counts": {"requests": 1, "failed": 0, "refused": 0, "unpriced": 1},
                "costs": []})
     );
-    let month = wyrd_spec::accounting::AccountingPeriod::CalendarMonthUtc
+    let month = AccountingPeriod::CalendarMonthUtc
         .bounds(from)
         .expect("month");
     let unpriced = answer(
@@ -309,19 +318,7 @@ async fn gateway_usage_reports_controlled_calls() {
         "the month holds every call unless it began today"
     );
 
-    let controls: Value = journey
-        .http
-        .get(format!(
-            "{}/v1/tenants/test-tenant-1/admin/gateway/views/controls",
-            journey.base
-        ))
-        .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
-        .send()
-        .await
-        .expect("controls request sends")
-        .json()
-        .await
-        .expect("controls json");
+    let controls = controls(&journey).await;
     let quota = &controls["quotas"][0];
     assert_eq!(
         quota["consumed"], "0.075",
@@ -457,7 +454,7 @@ async fn answer_post(journey: &Journey, route: &str, body: Value) -> Value {
     answered
 }
 
-/// Stages one refused call for each of `models` at `started_at` on the
+/// Stages one priced, answered call for each of `models` at `started_at` on the
 /// server's own recording outbox.
 ///
 /// # Panics
@@ -465,8 +462,16 @@ async fn answer_post(journey: &Journey, route: &str, body: Value) -> Value {
 fn stage(journey: &Journey, tenant: DataTenantId, started_at: DateTime<Utc>, models: &[String]) {
     for model in models {
         let requested = ModelRef::from_projection(model).expect("model address");
-        let row = call_capture_from_facts(refused_facts(tenant, requested, started_at))
+        let mut row = call_capture_from_facts(refused_facts(tenant, requested, started_at))
             .expect("the call row projects");
+        // The one fixture dated in the past is a refusal; make it a priced answer.
+        let call = &mut row.payload;
+        (call.refused, call.outcome, call.error_code) =
+            (false, GatewayCallOutcome::Succeeded, None);
+        call.usage = serde_json::from_value(tokens(11, 4)).expect("usage amounts");
+        call.cost = Some(Decimal::new("0.5").expect("cost"));
+        call.currency = Some(CurrencyCode::new("USD").expect("currency"));
+        call.pricing_versions = ["v1".to_owned()].into();
         let outbox = journey.server.state().bifrost.scribe_outbox();
         assert!(outbox.stage(tenant, row), "the outbox takes the row");
     }
@@ -492,8 +497,11 @@ async fn landed(journey: &Journey, inspector: &secrecy::SecretString, expected: 
 /// The model page costs one statement when empty and three otherwise, the
 /// same for one model as for fifty, and pages 51 models in both directions
 /// without repeating or losing one. A cursor from another window or
-/// deployment is refused. A summary section costs one statement at either
-/// size, and its scan opens only the hourly files its window covers.
+/// deployment is refused. Every summary section costs one statement at
+/// either size. No usage read issues a configuration statement, which the
+/// same capture does see from the controls view. Each statement's scan opens
+/// only the hourly files its window covers, a following page skips the file
+/// that holds only earlier models, and a page keeps no more than its groups.
 ///
 /// # Panics
 /// Panics when a page, a statement count, a cursor refusal, or an opened
@@ -501,7 +509,7 @@ async fn landed(journey: &Journey, inspector: &secrecy::SecretString, expected: 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn gateway_usage_pages_models_within_its_budget() {
-    let capture = StatementCapture::installed(&["usage_summary", "usage_models"]);
+    let capture = StatementCapture::installed(&["usage_summary", "usage_models", "controls_view"]);
     let journey = Journey::start().await;
     let tenant = journey.server.data_tenant_id();
     let inspector = api_key(&journey.server, "usage-inspector", &["admin"]).await;
@@ -526,6 +534,43 @@ async fn gateway_usage_pages_models_within_its_budget() {
     stage(&journey, tenant, before, &models[..1]);
     stage(&journey, tenant, from + TimeDelta::hours(3), &models[..1]);
     landed(&journey, &inspector, 2).await;
+    let month = AccountingPeriod::CalendarMonthUtc
+        .bounds(from)
+        .expect("month");
+    let requests: Vec<GatewayUsageSummaryRequest> = [
+        "counts", "costs", "totals", "outcomes", "latency", "unpriced",
+    ]
+    .into_iter()
+    .map(|section| {
+        let (from, to) = if section == "unpriced" {
+            month
+        } else {
+            (from, to)
+        };
+        serde_json::from_value(json!({"from": wire(from), "to": wire(to), "section": section}))
+            .expect("summary request")
+    })
+    .collect();
+    let sections = async || {
+        for request in &requests {
+            let _ = (capture.take_submissions(), capture.take());
+            answer(&journey, "usage/summary", json!(request)).await;
+            assert_eq!(
+                (capture.take_submissions(), lookups(capture)),
+                (1, Vec::new()),
+                "{:?}",
+                request.section
+            );
+        }
+    };
+    sections().await;
+    let _ = capture.take();
+    controls(&journey).await;
+    assert!(
+        !lookups(capture).is_empty(),
+        "the capture sees a configuration read"
+    );
+    assert_eq!(capture.take_submissions(), 0, "the view reads no calls");
 
     let page = async |cursor: Option<&str>| {
         let mut body = window.clone();
@@ -567,6 +612,7 @@ async fn gateway_usage_pages_models_within_its_budget() {
 
     stage(&journey, tenant, from + TimeDelta::hours(9), &models[1..]);
     landed(&journey, &inspector, 52).await;
+    sections().await;
     let (statements, first, answered) = page(None).await;
     assert_eq!((statements, first), (3, models[..50].to_vec()));
     assert_eq!(answered["previous"], Value::Null);
@@ -601,53 +647,99 @@ async fn gateway_usage_pages_models_within_its_budget() {
         );
     }
 
-    let request: GatewayUsageSummaryRequest =
-        serde_json::from_value(json!({"from": wire(from), "to": wire(to), "section": "counts"}))
-            .expect("summary request");
-    let _ = capture.take_submissions();
-    let counts = answer(&journey, "usage/summary", json!(request)).await;
+    let counts = answer(&journey, "usage/summary", json!(requests[0])).await;
     assert_eq!(
-        counts["counts"]["refused"], 51,
+        counts["counts"]["requests"], 51,
         "the earlier call is outside"
     );
-    assert_eq!(capture.take_submissions(), 1);
-    opened_files(&journey, tenant, &request).await;
+    opened_files(&journey, tenant, &requests, &window, next).await;
     journey.server.shutdown().await.expect("server shuts down");
 }
 
-/// Asserts the counts section opens exactly the published hourly files of
-/// its window, some but not all of the table's.
+/// Asserts every usage statement opens exactly the published hourly files of
+/// its window, which for the day's window are some but not all of them: each
+/// of `requests`, and the page, token and cost statements of the first model
+/// page of `window` and of the one after `next`.
 ///
 /// # Panics
-/// Panics when the plan cannot be read or the scan opens another file.
+/// Panics when a plan cannot be read or a scan opens another file.
 async fn opened_files(
     journey: &Journey,
     tenant: DataTenantId,
-    request: &GatewayUsageSummaryRequest,
+    requests: &[GatewayUsageSummaryRequest],
+    window: &Value,
+    next: &str,
 ) {
     let files = journey
         .server
         .published_hot_files_for_test(tenant, "bifrost.gateway", "calls")
         .await
         .expect("published call files are inspectable");
-    let in_range = files
-        .iter()
-        .filter(|file| {
-            (request.from..request.to).contains(&file.promotion_record.partition.time.start_utc())
-        })
-        .count();
-    assert!(
-        0 < in_range && in_range < files.len(),
-        "{} files",
-        files.len()
+    let in_range = |from: DateTime<Utc>, to: DateTime<Utc>| {
+        files
+            .iter()
+            .filter(|file| (from..to).contains(&file.promotion_record.partition.time.start_utc()))
+            .count()
+    };
+    let caller = user(
+        tenant,
+        [Permission::bifrost_query_read(), Permission::gateway_read()],
     );
-    let caller = user(tenant, [Permission::bifrost_query_read()]);
-    let plan = GatewayAdministration::new(journey.server.state().gateway_state())
-        .explain_usage_counts(&caller, request)
-        .await
-        .expect("the counts section explains");
-    let executed: String = plan
-        .iter()
+    let gateway = GatewayAdministration::new(journey.server.state().gateway_state());
+    for request in requests {
+        let plan = gateway
+            .explain_usage_summary(&caller, request)
+            .await
+            .expect("the section explains");
+        assert_eq!(
+            files_opened(&executed(&plan)),
+            in_range(request.from, request.to),
+            "{:?}",
+            request.section
+        );
+    }
+    for cursor in [Value::Null, json!(next)] {
+        let mut body = window.clone();
+        body["cursor"] = cursor;
+        let shown = answer(journey, "usage/models", body.clone()).await;
+        let shown: Vec<GatewayModelUsage> =
+            serde_json::from_value(shown["models"].clone()).expect("model rows");
+        let request: GatewayUsageModelsRequest =
+            serde_json::from_value(body).expect("models request");
+        let expected = in_range(request.from, request.to);
+        assert!(
+            0 < expected && expected < files.len(),
+            "{} files",
+            files.len()
+        );
+        let plans = gateway
+            .explain_usage_models(&caller, &request, &shown)
+            .await
+            .expect("the model page explains");
+        // The earlier hour holds only the first model, so what follows the
+        // first page never opens it.
+        let opened = if request.cursor.is_some() {
+            expected - 1
+        } else {
+            expected
+        };
+        for plan in &plans {
+            assert_eq!(files_opened(&executed(plan)), opened);
+        }
+        let page = executed(&plans[0]);
+        assert!(
+            page.contains(&format!("TopK(fetch={})", GATEWAY_USAGE_MODEL_PAGE + 1)),
+            "only one page of groups is kept: {page}"
+        );
+    }
+}
+
+/// The executed text of an analyzed `plan`.
+///
+/// # Panics
+/// Panics when `plan` is not an EXPLAIN result.
+fn executed(plan: &[RecordBatch]) -> String {
+    plan.iter()
         .flat_map(|batch| {
             let text = |name: &str| {
                 batch
@@ -662,11 +754,155 @@ async fn opened_files(
                 .map(|row| plans.value(row).to_owned())
                 .collect::<Vec<_>>()
         })
-        .collect();
-    let opened: Option<usize> = executed
-        .split("files_opened=")
-        .nth(1)
-        .and_then(|rest| rest.split(',').next())
-        .and_then(|count| count.parse().ok());
-    assert_eq!(opened, Some(in_range), "{executed}");
+        .collect()
+}
+
+/// How many files the one scan of the `executed` plan opened.
+///
+/// # Panics
+/// Panics when the plan holds another number of scans or reports no files.
+fn files_opened(executed: &str) -> usize {
+    let scans: Vec<&str> = executed.split("files_opened=").skip(1).collect();
+    assert_eq!(scans.len(), 1, "one scan of the calls: {executed}");
+    scans[0]
+        .split(',')
+        .next()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{executed}"))
+}
+
+/// The controls view as the administrator.
+///
+/// # Panics
+/// Panics when the view is refused.
+async fn controls(journey: &Journey) -> Value {
+    let response = journey
+        .http
+        .get(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/views/controls",
+            journey.base
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+        .send()
+        .await
+        .expect("controls request sends");
+    assert_eq!(response.status().as_u16(), 200);
+    response.json().await.expect("controls json")
+}
+
+/// The model page reads its page first and then both enrichments at once,
+/// and a caller revoked while those run receives neither the page already
+/// read nor any part of it, though a single failed enrichment would leave
+/// the page usable.
+///
+/// The caller is revoked through the public route after the page statement
+/// completed, while both enrichment statements hold their first rows.
+///
+/// # Panics
+/// Panics when the statements overlap differently, the intact caller is
+/// refused, or the revoked one receives any usage.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gateway_usage_refuses_a_caller_revoked_mid_read() {
+    /// Longest a statement takes to reach its park.
+    const WAIT: Duration = Duration::from_secs(30);
+    let journey = Journey::start().await;
+    let server = &journey.server;
+    let inspector = api_key(server, "usage-inspector", &["admin"]).await;
+    let to = Utc::now()
+        .duration_trunc(TimeDelta::hours(1))
+        .expect("hour truncates");
+    let from = to - TimeDelta::hours(24);
+    let window = json!({"from": wire(from), "to": wire(to)});
+    stage(
+        &journey,
+        server.data_tenant_id(),
+        from + TimeDelta::hours(3),
+        &["board/m00".to_owned()],
+    );
+    landed(&journey, &inspector, 1).await;
+    server
+        .seed_role(
+            "usage_reader",
+            &[Permission::gateway_read(), Permission::bifrost_query_read()],
+        )
+        .await
+        .expect("role seeds");
+    let service = server
+        .bootstrap_service("usage-reader", &["usage_reader"])
+        .await
+        .expect("service bootstraps");
+    let token = exchange(server, service.api_key().expect("service key")).await;
+
+    for revoked in [false, true] {
+        let [page, first, second] =
+            std::array::from_fn(|_| server.park_next_query_after_rows().expect("park"));
+        let entered = async |park: &OracleQueryPark| {
+            tokio::time::timeout(WAIT, park.wait_entered())
+                .await
+                .expect("the statement reaches its rows");
+        };
+        let answered = tokio::join!(
+            read(&journey, &token, "test-tenant-1", "usage/models", &window),
+            async {
+                entered(&page).await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(500), first.wait_entered())
+                        .await
+                        .is_err(),
+                    "no enrichment starts before the page is read"
+                );
+                page.resume();
+                // Neither resumes until both hold rows, so they overlap.
+                entered(&first).await;
+                entered(&second).await;
+                if revoked {
+                    revoke(&journey, service.id().as_uuid()).await;
+                }
+                first.resume();
+                second.resume();
+            }
+        )
+        .0;
+        let (status, body) = answered;
+        if revoked {
+            assert_eq!(
+                (status, &body["code"]),
+                (401, &json!("WYRD_PERMISSION_401_UNAUTHENTICATED")),
+                "{body}"
+            );
+            assert!(!body.to_string().contains("m00"), "{body}");
+        } else {
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["models"][0]["model"], "m00");
+            assert_eq!(
+                (&body["tokens_problem"], &body["costs_problem"]),
+                (&Value::Null, &Value::Null)
+            );
+        }
+    }
+    journey.server.shutdown().await.expect("server shuts down");
+}
+
+/// Revokes the Service account `principal` through the public route.
+///
+/// # Panics
+/// Panics when the administrator is refused.
+async fn revoke(journey: &Journey, principal: uuid::Uuid) {
+    let response = journey
+        .http
+        .post(format!(
+            "{}/v1/tenants/test-tenant-1/principals/{principal}/revoke",
+            journey.base
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+        .json(&json!({"principal_kind": "service", "reason": "the reader retires"}))
+        .send()
+        .await
+        .expect("revocation sends");
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.expect("revocation body")
+    );
 }

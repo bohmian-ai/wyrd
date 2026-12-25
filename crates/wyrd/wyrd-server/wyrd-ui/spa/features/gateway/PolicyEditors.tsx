@@ -3,7 +3,7 @@
  * section's draft; nothing is stored until that section is saved.
  */
 import { useId, useState, type FormEvent, type ReactNode } from 'react';
-import { useInfiniteQuery, type UseInfiniteQueryResult } from '@tanstack/react-query';
+import { useInfiniteQuery, type UseInfiniteQueryResult, type UseQueryResult } from '@tanstack/react-query';
 import { Building2, Server, ShieldCheck, User, Wallet } from 'lucide-react';
 import { NextPageButton, Segmented } from '@spa/components/library';
 import { Button, Field, Input, Modal, ProblemNotice, SelectMenu, cn } from '@spa/components/ui/core';
@@ -15,7 +15,7 @@ import type {
   GatewayLimit,
   PrincipalChoice,
 } from '@spa/generated/contracts';
-import { fmtMoney } from '@spa/lib/format';
+import { fmtExact } from '@spa/lib/format';
 import { shownProblem } from '@spa/lib/problems';
 import { roleChoicesQueryOptions } from '@spa/lib/queries';
 import {
@@ -26,6 +26,7 @@ import {
   limitKey,
   modelAddress,
   periodReset,
+  resolveSubject,
   targetLabel,
   type CoverageDraft,
   type SubjectKind,
@@ -42,7 +43,9 @@ export interface PolicyChoices {
   readonly tenant: string;
   readonly viewer: string;
   readonly principals: readonly PrincipalChoice[];
-  readonly principalPages: Paged;
+  readonly principalPages: Paged & Pick<UseInfiniteQueryResult, 'isPending'>;
+  /** The read naming stored principals the first page did not. */
+  readonly names: Pick<UseQueryResult<unknown, Error>, 'error' | 'isFetching'>;
   readonly deployments: readonly GatewayDeploymentModels[];
   readonly deploymentPages: Paged;
 }
@@ -95,6 +98,7 @@ function CoverageFields({
     ...roleChoicesQueryOptions(choices.tenant, choices.viewer),
     enabled: draft.who === 'role',
   });
+  const identityError = choices.principalPages.error ?? choices.names.error;
   const { subject, target } = coverage(draft);
   const named = SUBJECTS.find(({ value }) => value === draft.who)?.label ?? '';
   const missing = attempted && subject === null ? `Choose a ${named.toLowerCase()}.` : undefined;
@@ -111,6 +115,17 @@ function CoverageFields({
           className="w-full"
         />
       </Choice>
+      {draft.who === 'unresolved' && (
+        <div className="grid gap-1.5 text-[13px]">
+          <p role="status" className="m-0 text-[var(--muted)]">
+            {choices.principalPages.isPending || choices.names.isFetching
+              ? 'Identifying the current principal…'
+              : 'The current principal could not be identified. It is kept unless you choose another.'}
+          </p>
+          <code className="break-all text-[12px]">{draft.principal}</code>
+          {identityError && <ProblemNotice problem={shownProblem(identityError)} />}
+        </div>
+      )}
       {draft.who === 'role' && (
         <Field id={ids.subject} label="Role" error={missing}>
           <SelectMenu
@@ -181,9 +196,6 @@ function Choice({ label, children }: { readonly label: string; readonly children
     </div>
   );
 }
-
-const isUserIn = (choices: PolicyChoices) => (id: string) =>
-  choices.principals.some(({ principal_id, kind }) => principal_id === id && kind !== 'service');
 
 interface EditorProps<T> {
   /** The rule being edited; null adds one. */
@@ -257,12 +269,13 @@ export function BudgetEditor({ currency, ...editor }: EditorProps<GatewayBudget>
   const { rule, others, choices, onApply } = editor;
   const form = useId();
   const period = useId();
-  const [draft, setDraft] = useState(() => coverageDraft(rule, isUserIn(choices)));
+  const [edited, setDraft] = useState(() => coverageDraft(rule));
   const [amount, setAmount] = useState(rule?.amount ?? '');
   const [resets, setResets] = useState<AccountingPeriod>(rule?.period ?? 'calendar_month_utc');
   const [exhausted, setExhausted] = useState<BudgetExhaustionAction>(rule?.on_exhaustion ?? 'allow_and_report');
   const [attempted, setAttempted] = useState(false);
 
+  const draft = resolveSubject(edited, choices.principals);
   const { subject, target } = coverage(draft);
   const money = rule?.currency ?? currency;
   const valid = isBudgetAmount(amount.trim());
@@ -289,7 +302,7 @@ export function BudgetEditor({ currency, ...editor }: EditorProps<GatewayBudget>
       <div className="grid grid-cols-2 items-start gap-3.5 max-[580px]:grid-cols-1">
         <Field
           label={`Amount · ${money}`}
-          error={attempted && !valid ? 'Enter an amount above zero with up to two decimal places.' : undefined}
+          error={attempted && !valid ? 'Enter an amount above zero, such as 500 or 0.25.' : undefined}
         >
           <Input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} />
         </Field>
@@ -326,7 +339,7 @@ export function BudgetEditor({ currency, ...editor }: EditorProps<GatewayBudget>
           <Wallet size={17} aria-hidden="true" className="shrink-0 text-[var(--declare)]" />
           <p className="m-0 text-[13px]">
             <b className="font-semibold">
-              {who} · {fmtMoney(next.amount, money)} / {resets === 'calendar_day_utc' ? 'day' : 'month'}
+              {who} · {fmtExact(next.amount, money)} / {resets === 'calendar_day_utc' ? 'day' : 'month'}
             </b>
             <span className="block text-[12px] text-[var(--muted)]">
               {targetLabel(next.target)} · Resets {utcDay(periodReset(resets))}, 00:00 UTC
@@ -336,7 +349,7 @@ export function BudgetEditor({ currency, ...editor }: EditorProps<GatewayBudget>
       )}
       <p className="m-0 text-[13px] text-[var(--muted)]">
         {exhausted === 'reject'
-          ? 'Unpriced attempts, and calls without an output token limit, are blocked even before this budget runs out.'
+          ? 'Unpriced attempts, and calls without an output token limit, are blocked even before this budget runs out. Other eligible fallbacks can still run.'
           : 'Calls continue after this budget runs out. Unpriced attempts are not counted.'}{' '}
         A budget never gives anyone access to a model.
       </p>
@@ -358,10 +371,11 @@ const MEASURES = [
 export function LimitEditor(editor: EditorProps<GatewayLimit>) {
   const { rule, others, choices, onApply } = editor;
   const form = useId();
-  const [draft, setDraft] = useState(() => coverageDraft(rule, isUserIn(choices)));
+  const [edited, setDraft] = useState(() => coverageDraft(rule));
   const [values, setValues] = useState(() => MEASURES.map(({ field }) => String(rule?.[field] ?? '')));
   const [attempted, setAttempted] = useState(false);
 
+  const draft = resolveSubject(edited, choices.principals);
   const { subject: chosen, target } = coverage(draft);
   // A limit has no role subject, and its editor offers none.
   const subject = chosen !== null && chosen !== 'tenant' && 'role' in chosen ? null : chosen;

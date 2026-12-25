@@ -17,6 +17,7 @@ import type {
   GatewayPriceRate,
   GatewayQuotaView,
   ModelRef,
+  PrincipalChoice,
   ProviderAdapter,
   ProviderDeployment,
 } from '@spa/generated/contracts';
@@ -69,7 +70,8 @@ export function namedPrincipals(view: Pick<GatewayControlsView, 'limits' | 'budg
 
 /* ── Who and what a rule covers ────────────────────────────────────────── */
 
-export type SubjectKind = 'workspace' | 'role' | 'service' | 'user';
+/** `unresolved` is a stored principal nobody has yet said is a User or a Service account. */
+export type SubjectKind = 'workspace' | 'role' | 'service' | 'user' | 'unresolved';
 export type TargetKind = 'all' | 'deployment' | 'model';
 
 /** A subject and target as they are edited: every choice made so far is kept, whichever kind is picked. */
@@ -84,18 +86,24 @@ export interface CoverageDraft {
 
 export function coverageDraft(
   rule: { readonly subject: GatewayPolicySubject; readonly target: GatewayPolicyTarget } | null,
-  isUser: (principal: string) => boolean,
 ): CoverageDraft {
   const { subject, target } = rule ?? { subject: 'tenant', target: 'all' };
   const principal = subject !== 'tenant' && 'principal' in subject ? subject.principal.principal_id : '';
   return {
-    who: subject === 'tenant' ? 'workspace' : principal === '' ? 'role' : isUser(principal) ? 'user' : 'service',
+    who: subject === 'tenant' ? 'workspace' : principal === '' ? 'role' : 'unresolved',
     role: subject !== 'tenant' && 'role' in subject ? subject.role.role_name : '',
     principal,
     what: target === 'all' ? 'all' : 'deployment' in target ? 'deployment' : 'model',
     deployment: target !== 'all' && 'deployment' in target ? target.deployment.deployment : '',
     model: target !== 'all' && 'model' in target ? modelAddress(target.model.model) : '',
   };
+}
+
+/** `draft` with its stored principal's kind, once `principals` holds it. */
+export function resolveSubject(draft: CoverageDraft, principals: readonly PrincipalChoice[]): CoverageDraft {
+  if (draft.who !== 'unresolved') return draft;
+  const found = principals.find(({ principal_id }) => principal_id === draft.principal);
+  return found ? { ...draft, who: found.kind === 'service' ? 'service' : 'user' } : draft;
 }
 
 /** The subject and target `draft` names; each is null while its choice is incomplete. */
@@ -125,8 +133,8 @@ export function budgetQuota(quotas: readonly GatewayQuotaView[], budget: Gateway
   return quotas.find(({ scope }) => 'budget' in scope && budgetKey(scope.budget) === key);
 }
 
-/** An amount a budget may have: positive, written plainly, with up to two decimal places. */
-export const isBudgetAmount = (text: string): boolean => /^\d+(\.\d{1,2})?$/.test(text) && Number(text) > 0;
+/** An amount a budget may have: a positive plain decimal of any precision the server stores. */
+export const isBudgetAmount = (text: string): boolean => /^\d+(\.\d+)?$/.test(text) && /[1-9]/.test(text) && text.length <= 64;
 
 /** When the current UTC day or month ends. */
 export function periodReset(period: GatewayBudget['period'], now = new Date()): Date {
@@ -199,16 +207,22 @@ export const PRICE_DIMENSIONS = [
   { dimension: 'cache_read_input_tokens', label: 'Cached input' },
 ] as const;
 
-const TOKENS_PER_UNIT: Readonly<Record<string, number>> = { tokens: 1, '1k_tokens': 1_000, '1m_tokens': 1_000_000 };
+/** How many places a price per unit moves to become one per million tokens. */
+const PLACES_TO_MILLION: Readonly<Record<string, number>> = { tokens: 6, '1k_tokens': 3, '1m_tokens': 0 };
 
-/** What a dimension costs per million tokens at its lowest tier; null when no token rate names it. */
-export function perMillion(rates: readonly GatewayPriceRate[], dimension: string): number | null {
+/** What a dimension costs per million tokens at its lowest tier, to the last digit; null when no token rate names it. */
+export function perMillion(rates: readonly GatewayPriceRate[], dimension: string): string | null {
   const [rate] = rates
-    .filter((each) => each.dimension === dimension && Object.hasOwn(TOKENS_PER_UNIT, each.unit))
+    .filter((each) => each.dimension === dimension && Object.hasOwn(PLACES_TO_MILLION, each.unit))
     .toSorted((a, b) => (a.min_input_tokens ?? 0) - (b.min_input_tokens ?? 0));
   if (!rate) return null;
-  // Scaling a price per token leaves binary noise in its last digits.
-  return Number(((Number(rate.price) * 1_000_000) / TOKENS_PER_UNIT[rate.unit]).toPrecision(12));
+  // Moving the decimal point keeps digits a float would round away.
+  const places = PLACES_TO_MILLION[rate.unit];
+  const [whole, fraction = ''] = rate.price.split('.');
+  const digits = fraction.padEnd(places, '0');
+  const units = `${whole}${digits.slice(0, places)}`.replace(/^0+(?=\d)/, '');
+  const rest = digits.slice(places).replace(/0+$/, '');
+  return rest === '' ? units : `${units}.${rest}`;
 }
 
 /** Whether a price holds rates the three-column editor cannot express: a tier, or another dimension. */
@@ -216,7 +230,7 @@ export const hasOtherRates = (rates: readonly GatewayPriceRate[]): boolean =>
   rates.some(
     ({ dimension, min_input_tokens, unit }) =>
       (min_input_tokens ?? 0) > 0 ||
-      !Object.hasOwn(TOKENS_PER_UNIT, unit) ||
+      !Object.hasOwn(PLACES_TO_MILLION, unit) ||
       !PRICE_DIMENSIONS.some((shown) => shown.dimension === dimension),
   );
 

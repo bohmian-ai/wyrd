@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { GatewayBudget, GatewayFallbackPolicy, GatewayQuotaView } from '@spa/generated/contracts';
-import { fmtMoney } from '@spa/lib/format';
+import { fmtExact, fmtMoney } from '@spa/lib/format';
 import { GATEWAY_WINDOWS, gatewayWindowOf, gatewayWindowRange, parseGatewaySearch } from '@spa/lib/investigation';
 import {
   budgetKey,
@@ -15,6 +15,7 @@ import {
   parseModelAddress,
   perMillion,
   periodReset,
+  resolveSubject,
   type FallbackDraft,
 } from './policy';
 
@@ -53,9 +54,9 @@ test('a budget reads only the quota of its own subject, target and period', () =
   expect(budgetQuota(quotas, budget({ subject: 'tenant' }))).toBeUndefined();
 });
 
-test('a budget amount is positive with at most two decimal places', () => {
-  expect(['1', '0.01', '5000.50'].every(isBudgetAmount)).toBe(true);
-  expect(['', '0', '0.00', '-1', '1.001', '1e3', '1,000', 'NaN'].some(isBudgetAmount)).toBe(false);
+test('a budget amount is a positive plain decimal of any precision', () => {
+  expect(['1', '0.01', '5000.50', '0.000001'].every(isBudgetAmount)).toBe(true);
+  expect(['', '0', '0.00', '-1', '0.000000', '1e3', '1.', '.5', '1,000', 'NaN'].some(isBudgetAmount)).toBe(false);
 });
 
 test('a period resets at the next UTC midnight or month', () => {
@@ -71,11 +72,20 @@ test('a coverage draft round-trips each subject and target, and an incomplete on
     budget({ target: { model: { model: { deployment: 'a', model: 'org/b' } } } }),
   ];
   for (const { subject, target } of rules) {
-    expect(coverage(coverageDraft({ subject, target }, () => false))).toEqual({ subject, target });
+    expect(coverage(coverageDraft({ subject, target }))).toEqual({ subject, target });
   }
-  expect(coverageDraft(budget(), (id) => id === 'p1').who).toBe('user');
-  const empty = coverageDraft(null, () => false);
+  const empty = coverageDraft(null);
   expect(coverage({ ...empty, who: 'service', what: 'model', model: 'nodeployment' })).toEqual({ subject: null, target: null });
+});
+
+test('a stored principal is neither a User nor a Service account until it is found, and can be saved either way', () => {
+  const unresolved = resolveSubject(coverageDraft(budget()), [{ principal_id: 'p2', kind: 'user', label: 'Other' }]);
+  expect(unresolved.who).toBe('unresolved');
+  expect(coverage(unresolved).subject).toEqual(budget().subject);
+  for (const kind of ['user', 'service'] as const) {
+    const resolved = resolveSubject(unresolved, [{ principal_id: 'p1', kind, label: 'Ada' }]);
+    expect([resolved.who, coverage(resolved).subject]).toEqual([kind, budget().subject]);
+  }
 });
 
 test('the principals to name are those the policies use, each once', () => {
@@ -119,9 +129,26 @@ test('a rate reads per million tokens whatever its unit, at its lowest tier', ()
     { dimension: 'output_tokens', unit: '1k_tokens', price: '0' },
     { dimension: 'cache_read_input_tokens', unit: 'requests', price: '9' },
   ];
-  expect(['input_tokens', 'output_tokens', 'cache_read_input_tokens'].map((each) => perMillion(rates, each))).toEqual([2.4, 0, null]);
+  expect(['input_tokens', 'output_tokens', 'cache_read_input_tokens'].map((each) => perMillion(rates, each))).toEqual(['2.4', '0', null]);
   expect(hasOtherRates(rates)).toBe(true);
   expect(hasOtherRates(rates.slice(2, 3))).toBe(false);
+});
+
+test('a price keeps every digit when it becomes one per million tokens', () => {
+  const rate = (unit: string, price: string) => perMillion([{ dimension: 'input_tokens', unit, price }], 'input_tokens');
+  expect(rate('tokens', '0.0000012345678901234567')).toBe('1.2345678901234567');
+  expect(rate('1k_tokens', '1234567890.12345')).toBe('1234567890123.45');
+  expect(rate('1m_tokens', '1234567890123.4567')).toBe('1234567890123.4567');
+  expect(rate('tokens', '12')).toBe('12000000');
+});
+
+test('an amount somebody set is shown with every digit', () => {
+  expect([fmtExact('10.005', 'USD'), fmtExact('0.0000004', 'USD'), fmtExact('5000', 'USD'), fmtExact('1234567890123.4567')]).toEqual([
+    '$10.005',
+    '$0.0000004',
+    '$5,000.00',
+    '1,234,567,890,123.4567',
+  ]);
 });
 
 test('money keeps the digits of a small amount and only cents of a large one', () => {

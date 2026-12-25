@@ -1076,6 +1076,53 @@ def test_checkout_verification_rejects_mismatched_head() -> None:
         )
         assert res.returncode != 0 and "checkout verification failed" in res.stderr, res.stderr
 
+        # Container jobs (e.g. rockylinux:9 running as root over a runner-owned
+        # checkout) require safe.directory=${PWD}; also surface git stderr.
+        work = Path(tmp) / "container-checkout"
+        work.mkdir()
+        bin_dir = Path(tmp) / "bin"
+        bin_dir.mkdir()
+        args_log = Path(tmp) / "git-args.txt"
+        fake_git = bin_dir / "git"
+        fake_git.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s\\n" "$@" > "{args_log}"\n'
+            'if [[ "$*" == *"safe.directory="* ]]; then\n'
+            f'  echo "{MERGE_SHA}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo "fatal: detected dubious ownership" >&2\n'
+            "exit 128\n",
+            encoding="utf-8",
+        )
+        fake_git.chmod(0o755)
+        checker = SCRIPTS / "verify-checkout.sh"
+        ok_res = subprocess.run(
+            ["bash", str(checker), MERGE_SHA],
+            cwd=work,
+            env={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        assert ok_res.returncode == 0, ok_res.stderr
+        recorded_args = args_log.read_text(encoding="utf-8").splitlines()
+        assert "-c" in recorded_args and f"safe.directory={work}" in recorded_args, recorded_args
+
+        fail_res = subprocess.run(
+            ["bash", str(checker), MERGE_SHA],
+            cwd=work,
+            env={"PATH": os.environ.get("PATH", "")},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        assert fail_res.returncode == 1
+        assert "unable to resolve HEAD commit" in fail_res.stderr
+        assert "not a git repository" in fail_res.stderr.lower(), fail_res.stderr
+
 
 if __name__ == "__main__":
     tests: dict[str, Callable[[], None]] = {

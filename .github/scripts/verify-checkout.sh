@@ -8,9 +8,12 @@ if [[ -z "$expected" ]]; then
   exit 2
 fi
 
-actual="$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)"
+err_file="$(mktemp)"
+trap 'rm -f "$err_file"' EXIT
+actual="$(git -c "safe.directory=${PWD}" rev-parse --verify "HEAD^{commit}" 2>"$err_file" || true)"
 if [[ -z "$actual" ]]; then
-  echo "checkout verification failed: unable to resolve HEAD commit (expected ${expected})" >&2
+  git_err="$(tr '\n' ' ' < "$err_file" | sed 's/[[:space:]]*$//')"
+  echo "checkout verification failed: unable to resolve HEAD commit (expected ${expected})${git_err:+: ${git_err}}" >&2
   exit 1
 fi
 

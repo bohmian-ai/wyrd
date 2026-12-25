@@ -28,7 +28,7 @@ matrices and `matrix-plan` retirement), and local `REQ-005` checks.
 
 1. **Closed — Complete rerun wedge after untimed failed/cancelled attempt-1 `detect changes`** (`.github/scripts/verify_required_jobs.py`, `_detect_execution_attempts`): skips non-successful attempts before enforcing multi-attempt timestamp/carried-copy continuity checks; pinned by `test_complete_rerun_after_untimed_failed_or_cancelled_detect_passes` in `.github/scripts/tests/test_verify_required_jobs.py`.
 2. **Closed — Task/requirement citations in production scripts** (`.github/scripts/detect-changes.sh`, `.github/scripts/select-ci.py`): removed `TASK-002` and `REQ-004` references; audited remaining production scripts/workflow clean.
-3. **Hardening & DRY consolidation — `WYRD_TESTED_SHA` checkout verification** (`.github/scripts/ci_report.py`, `run_lanes`): delegates directly to the single authoritative `.github/scripts/verify-checkout.sh` whenever `WYRD_TESTED_SHA` is present in the environment (failing closed on empty/whitespace with exit `2` and mismatch with exit `1`, while leaving unset invocations unchanged); covered in `.github/scripts/tests/test_ci_report.py`.
+3. **Hardening & DRY consolidation — `WYRD_TESTED_SHA` checkout verification** (`.github/scripts/ci_report.py`, `.github/scripts/verify-checkout.sh`): `run_lanes` delegates directly to `.github/scripts/verify-checkout.sh`; `verify-checkout.sh` passes `-c "safe.directory=${PWD}"` for container jobs (`rockylinux:9`) and surfaces git stderr on resolution failure. Covered in `.github/scripts/tests/test_ci_report.py` and `.github/scripts/tests/test_verify_required_jobs.py`.
 
 ### Open pre-merge / live CI gates (distinct from local `PASS`)
 

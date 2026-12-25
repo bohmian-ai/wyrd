@@ -1,6 +1,6 @@
 //! Storage handle shared by server-tier crates.
 
-use crate::error::StorageError;
+use crate::error::{ConfigParseError, StorageError};
 use crate::local::LocalSigner;
 use crate::recorded::{
     ObjectAck, ObjectAcks, ObjectRecorder, ObjectScope, PendingObject, RecordedObjectStore,
@@ -648,6 +648,96 @@ impl StorageHandle {
             Err(error) => Err(self.store_error(&error, "delete_object", path)),
         };
         active.finish(result, 0)
+    }
+
+    /// Deletes every object of `tenant`, standalone and Bifrost, except those
+    /// under `retained` Bifrost table prefixes such as `system/audit_log`, and
+    /// returns how many there were; `0` proves none is left.
+    ///
+    /// Nothing is recorded: the tenant's inventory is removed with it, and a
+    /// recorded deletion would write that inventory again. Repeating it is safe.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Backend`] when a listing or delete fails;
+    /// objects already deleted stay deleted.
+    #[tracing::instrument(skip(self), fields(backend = ?self.backend(), %tenant))]
+    pub async fn remove_tenant_objects(
+        &self,
+        tenant: DataTenantId,
+        retained: &[String],
+    ) -> Result<u64, StorageError> {
+        let active = self.start(StorageOperation::Delete);
+        let store = self.objects.unrecorded();
+        let warehouse = Path::from(format!("tenants/{tenant}"));
+        let kept: Vec<Path> = retained
+            .iter()
+            .map(|table| Path::from(format!("tenants/{tenant}/{table}")))
+            .collect();
+        let removed = async {
+            let mut removed = 0;
+            for prefix in [Path::from(tenant.to_string()), warehouse] {
+                let kept = kept.clone();
+                let doomed = store
+                    .list(Some(&prefix))
+                    .map_ok(|meta| meta.location)
+                    .try_filter(move |path| {
+                        std::future::ready(!kept.iter().any(|table| path.prefix_matches(table)))
+                    })
+                    .boxed();
+                let mut deleted = store.delete_stream(doomed);
+                while let Some(result) = deleted.next().await {
+                    match result {
+                        Ok(_) | Err(object_store::Error::NotFound { .. }) => removed += 1,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok(removed)
+        }
+        .await
+        .map_err(|error: object_store::Error| StorageError::Backend {
+            backend: self.backend(),
+            op: "remove_tenant_objects",
+            message: error.to_string(),
+        });
+        active.finish(removed, 0)
+    }
+
+    /// Opens the store at `url` with this handle's endpoint, region and tuning,
+    /// for data that must not share this store's fate.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] when `url` is not a storage URL, names this
+    /// handle's own store, or its store cannot be opened.
+    pub async fn beside(&self, url: &str) -> Result<Arc<Self>, StorageError> {
+        let (endpoint, region) = match &self.backend_config {
+            BackendConfig::Local { .. } => (None, None),
+            BackendConfig::S3(s3) => (s3.endpoint_url.clone(), s3.region.clone()),
+            BackendConfig::Gcs(gcs) => (gcs.endpoint_url.clone(), None),
+            BackendConfig::Azure(azure) => (azure.endpoint_url.clone(), None),
+        };
+        let endpoint = endpoint.filter(|_| !url.starts_with("file:"));
+        let backend = BackendConfig::from_url(url, endpoint, region)?;
+        let refused = |source| StorageError::ConfigParse {
+            var: "WYRD_DELETION_JOURNAL_URL",
+            source,
+        };
+        if backend
+            .overlaps(&self.backend_config)
+            .map_err(|error| refused(ConfigParseError::InvalidPath(error.to_string())))?
+        {
+            return Err(refused(ConfigParseError::InvalidUrl(
+                "must name a store apart from WYRD_STORAGE_URL".to_owned(),
+            )));
+        }
+        Self::from_settings(StorageSettings {
+            backend,
+            require_encryption: self.require_encryption,
+            presign_ttl: self.presign_ttl,
+            part_size_bytes: self.default_part_size_bytes,
+            multipart_threshold_bytes: self.multipart_threshold_bytes,
+        })
+        .await
     }
 
     /// Start one metered data-plane operation.

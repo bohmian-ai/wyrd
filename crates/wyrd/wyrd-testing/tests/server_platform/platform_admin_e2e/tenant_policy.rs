@@ -36,6 +36,9 @@ use super::{
 /// Hosted subscription changes against a loopback billing authority.
 pub(crate) mod subscription;
 
+/// Workspace deletion, its undo, removal and restored backups.
+mod deletion;
+
 /// Sends one tenant-plane request as `jwt` and returns its status and body.
 ///
 /// # Panics

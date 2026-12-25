@@ -808,6 +808,8 @@ const DUE_TENANTS_SQL: &str = r"
       FROM wyrd.verification_bindings
      WHERE activation = 'schedule'
        AND next_run_at + ($2::bigint * INTERVAL '1 millisecond') <= statement_timestamp()
+       AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
+                                   WHERE state <> 'restored')
      GROUP BY data_tenant_id
      ORDER BY min(next_run_at), data_tenant_id
      LIMIT $1
@@ -818,6 +820,8 @@ const DUE_GROUP_TENANTS_SQL: &str = r"
     SELECT data_tenant_id
       FROM wyrd.verification_group_pending
      WHERE due_at <= statement_timestamp()
+       AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
+                                   WHERE state <> 'restored')
      GROUP BY data_tenant_id
      ORDER BY min(due_at), data_tenant_id
      LIMIT $1

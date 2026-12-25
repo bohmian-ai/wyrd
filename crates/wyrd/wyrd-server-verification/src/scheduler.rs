@@ -861,6 +861,7 @@ impl VerificationScheduler {
             Err(
                 error @ (WyrdError::ResourceBudgetExceeded { .. }
                 | WyrdError::MemberLimitReached { .. }
+                | WyrdError::WorkspaceDeleting { .. }
                 | WyrdError::SubscriptionUnpaid { .. }),
             ) => Some(Some(error)),
             Err(error) => {

@@ -404,6 +404,14 @@ const USAGE_HOSTED_CASES: &[&str] = &[
     "hosted: a renewed workspace over its seats sees what it paid, what it owes and what to do",
 ];
 
+/// The usage-suite Chromium case that schedules a deletion and undoes it.
+const DELETION_CASES: &[&str] =
+    &["deleting: an administrator verifies, schedules and undoes a workspace's deletion"];
+
+/// The usage-suite Chromium case that finds a deletion's recovery over.
+const DELETION_ENDED_CASES: &[&str] =
+    &["ended: nobody restores a workspace whose recovery is over"];
+
 /// Active usage Chromium cases over one unpaid renewal, each at its own stage.
 const USAGE_RECOVERY_CASES: &[&str] = &[
     "recovery due: a failed renewal says what is owed by when, and an unavailable portal changes nothing",
@@ -432,6 +440,8 @@ fn identity_family() -> Vec<&'static str> {
         USAGE_MEASURED_CASES,
         USAGE_UNAVAILABLE_CASES,
         USAGE_HOSTED_CASES,
+        DELETION_CASES,
+        DELETION_ENDED_CASES,
         USAGE_RECOVERY_CASES,
         USAGE_REFERRAL_CASES,
     ]
@@ -1208,6 +1218,22 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
 /// # Panics
 /// Panics when the filter is invalid or matches no Identity case.
 async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<bool, String> {
+    run_usage_cases_as(origin, cases, None).await
+}
+
+/// [`run_usage_cases`], handing the browser `cookie`: an administrator's
+/// session of `ui-usage-other` that signed in too long ago to delete it.
+///
+/// # Errors
+/// As [`run_usage_cases`].
+///
+/// # Panics
+/// As [`run_usage_cases`].
+async fn run_usage_cases_as(
+    origin: &str,
+    cases: &[&str],
+    cookie: Option<&str>,
+) -> Result<bool, String> {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
@@ -1233,6 +1259,7 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<bool, String> {
             "storageTenant": "ui-usage-storage",
             "storageAdmin": member("ui-usage-storage-human"),
             "billedTenant": "test-tenant-1",
+            "staleCookie": cookie,
             "operator": member("ui-usage-operator"),
         }),
         filter: Some(&exact),
@@ -1632,10 +1659,12 @@ async fn hosted_usage_cases() {
     let origin = format!("http://{http_addr}");
     let simulator = BillingSimulator::start().expect("the billing simulator starts");
     simulator.send_notices_to(Some(&origin));
+    let journal = tempfile::tempdir().expect("journal directory");
     let srv = WyrdTestServerBuilder::default()
         .with_bind_addrs_for_test(http_addr, grpc_addr)
         .with_public_url_for_test(&origin)
         .with_billing_for_test(&simulator)
+        .with_deletion_journal_for_test(journal.path(), 35)
         .start_bound()
         .await
         .expect("server starts");
@@ -1669,6 +1698,7 @@ async fn hosted_usage_cases() {
     billed_workspace(&srv, &simulator, &tokens[0]).await;
     let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
     let charges = simulator.charges();
+    let deletion = deletion_cases(&srv, &origin, &tokens[2], tenants[2]).await;
     let mut recovery = Vec::new();
     for (case, stage) in USAGE_RECOVERY_CASES.iter().zip(DelinquencyStage::ALL) {
         unpaid_workspace(&srv, &simulator, &tokens[0], stage).await;
@@ -1689,6 +1719,7 @@ async fn hosted_usage_cases() {
     .await;
     recovery.push(run_usage_cases(&origin, USAGE_REFERRAL_CASES).await);
     srv.shutdown().await.expect("server shuts down");
+    deletion.expect("deletion UI journey passes");
     if hosted.expect("hosted usage UI journey passes") {
         let charged: Vec<_> = charges
             .iter()
@@ -1704,6 +1735,83 @@ async fn hosted_usage_cases() {
     for case in recovery {
         case.expect("payment recovery UI journey passes");
     }
+}
+
+/// Run the deletion cases over `tenant`, whose administrators `token` belongs
+/// to: first from a session that signed in six minutes ago, then once the
+/// scheduled deletion's recovery is over and an operator's hold keeps its
+/// data.
+///
+/// # Errors
+/// Returns the launcher's diagnostic when a selected case does not pass.
+///
+/// # Panics
+/// Panics when seeding fails.
+async fn deletion_cases(
+    srv: &WyrdTestServer,
+    origin: &str,
+    token: &str,
+    tenant: wyrd_spec::DataTenantId,
+) -> Result<(), String> {
+    call(
+        origin,
+        origin.trim_start_matches("http://"),
+        token,
+        reqwest::Method::POST,
+        "/v1/tenants/ui-usage-other/principals/users",
+        json!({
+            "username": "ui-usage-viewer-human",
+            "password": USAGE_PASSWORD,
+            "assignments": [{ "role": "viewer", "scope": "all" }],
+        }),
+    )
+    .await;
+    let signed_in = post_password_login(
+        &reqwest::Client::new(),
+        origin,
+        origin,
+        "ui-usage-other",
+        "ui-usage-admin-human",
+        USAGE_PASSWORD,
+    )
+    .await
+    .expect("the administrator signs in");
+    let cookie = tenant_session_cookie(signed_in.headers(), "ui-usage-other")
+        .expect("the administrator's session cookie");
+    let pool = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    sqlx::query(
+        "UPDATE wyrd.auth_browser_sessions
+            SET created_at = created_at - interval '6 minutes',
+                expires_at = expires_at - interval '6 minutes'
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .expect("the session ages");
+    if !run_usage_cases_as(origin, DELETION_CASES, Some(&cookie)).await? {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO platform.workspace_holds
+             (data_tenant_id, hold_id, reason, placed_by, placed_at)
+         VALUES ($1, gen_random_uuid(), 'dispute', gen_random_uuid(), statement_timestamp())",
+    )
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .expect("the hold is placed");
+    sqlx::query(
+        "UPDATE platform.workspace_deletions SET recover_until = statement_timestamp()
+          WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .expect("the recovery ends");
+    run_usage_cases(origin, DELETION_ENDED_CASES)
+        .await
+        .map(|_| ())
 }
 
 /// Seed a lightweight workspace, human user, and known personal credentials

@@ -385,6 +385,42 @@ impl ApplicationMail {
             .await
     }
 
+    /// Tell `to`, an administrator of the workspace `name`, that its deletion
+    /// was requested and that `recovery_page` undoes it until `recover_until`.
+    ///
+    /// # Errors
+    /// As [`Self::send_signup_proof`].
+    pub async fn send_workspace_deletion(
+        &self,
+        to: &EmailAddress,
+        name: &str,
+        recovery_page: &str,
+        recover_until: DateTime<Utc>,
+    ) -> Result<(), WyrdError> {
+        let until = recover_until.format("%B %-d, %Y at %H:%M UTC");
+        let body = format!(
+            "An administrator asked to delete the Wyrd workspace {name}. It has \
+             stopped accepting work.\n\nAny administrator can restore it until \
+             {until}. Sign in here:\n\n{recovery_page}\n\nAfter that its data is \
+             permanently removed. If you expected this, you do not need to do \
+             anything.\n"
+        );
+        self.send_notice(to, "Your Wyrd workspace is scheduled for deletion", body)
+            .await
+    }
+
+    /// Whether the deployment has a relay to send through. It may still refuse
+    /// a message.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::AuthVerifyUnavailable`] when the read fails.
+    pub async fn configured(&self) -> Result<bool, WyrdError> {
+        Ok(mail_relay(&self.operator)
+            .await
+            .map_err(store_error)?
+            .is_some())
+    }
+
     /// Mail `to`, an administrator of `workspace`, one dated notice about its
     /// failed renewal payment. `link` opens the workspace's subscription, where
     /// payment and export start.

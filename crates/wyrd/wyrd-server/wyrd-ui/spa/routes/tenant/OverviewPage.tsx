@@ -12,6 +12,7 @@ import { Link } from '@tanstack/react-router';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import {
   Activity,
+  ArrowRight,
   ChevronRight,
   CircleAlert,
   Clock,
@@ -26,7 +27,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { ROWS } from '@spa/components/settings/controls';
-import { Button, FOCUS, Section, cn } from '@spa/components/ui/core';
+import { Button, CONTROL, FOCUS, Section, cn } from '@spa/components/ui/core';
 import { budgetQuota, deploymentStatus, isExhausted, targetLabel } from '@spa/features/gateway/policy';
 import { GITHUB_STATES } from '@spa/features/repositories/readiness';
 import type { GatewayPolicySubject, PrincipalStatusCounts } from '@spa/generated/contracts';
@@ -73,7 +74,7 @@ function budgetOwner(subject: GatewayPolicySubject): string {
 }
 
 export default function OverviewPage() {
-  const { tenant, principal_id: viewer } = useTenantSession();
+  const { tenant, tenant_name: workspace, principal_id: viewer } = useTenantSession();
   // Fixed while the page is open, so the figures and the links beside them cover the same calls.
   const [week] = useState(() => gatewayWindowRange(GATEWAY_WINDOWS[1]));
 
@@ -343,6 +344,21 @@ export default function OverviewPage() {
             }
           </Answer>
         </Card>
+
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-2.5 rounded-md border border-[var(--border)] px-4 py-3.5">
+          <div className="min-w-0 flex-1 basis-[220px]">
+            <h2 className="m-0 text-[14px] font-semibold">
+              Delete workspace
+            </h2>
+            <p className="m-0 mt-0.5 text-[13px] text-[var(--muted)] [overflow-wrap:anywhere]">
+              Review the impact on {workspace} and the 30-day recovery window.
+            </p>
+          </div>
+          <Link to={`${settings}/delete`} className={cn(CONTROL, 'text-[var(--danger-text)]')}>
+            Review deletion
+            <ArrowRight size={14} aria-hidden="true" />
+          </Link>
+        </div>
       </div>
     </div>
   );

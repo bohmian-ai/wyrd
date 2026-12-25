@@ -418,7 +418,7 @@ impl AuthorizationCodeExchange {
             LoginInitiation::Browser(_) => {
                 let verified = self
                     .issuer
-                    .verify(&mut conn, principal_id, TenantGrant::OidcLogin)
+                    .verify_sign_in(&mut conn, principal_id, TenantGrant::OidcLogin)
                     .await?;
                 LoginCompletion::SignedIn(
                     create_session(

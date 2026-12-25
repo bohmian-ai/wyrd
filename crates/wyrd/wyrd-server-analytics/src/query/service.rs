@@ -1431,6 +1431,7 @@ mod pg_tests {
                     });
                 }
                 TenantAuthority::compile(AuthorityState {
+                    admitted: true,
                     revision,
                     bindings: Json(bindings),
                     memberships: Json(Vec::new()),

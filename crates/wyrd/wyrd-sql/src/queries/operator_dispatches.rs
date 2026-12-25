@@ -146,8 +146,10 @@ const RELEASE_SQL: &str = r"
 const DUE_TENANTS_SQL: &str = r"
     SELECT data_tenant_id
       FROM wyrd.operator_dispatches
-     WHERE (status IN ('pending', 'retrying') AND next_attempt_at <= statement_timestamp())
-        OR (status = 'running' AND lease_expires_at <= statement_timestamp())
+     WHERE ((status IN ('pending', 'retrying') AND next_attempt_at <= statement_timestamp())
+        OR (status = 'running' AND lease_expires_at <= statement_timestamp()))
+       AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
+                                   WHERE state <> 'restored')
      GROUP BY data_tenant_id
      ORDER BY min(COALESCE(next_attempt_at, lease_expires_at)), data_tenant_id
 ";

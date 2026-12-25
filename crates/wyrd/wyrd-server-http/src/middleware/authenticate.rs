@@ -153,6 +153,10 @@ async fn authenticate_tenant_http(
     authenticate_browser_session(handles, request, next, &cookie, catalog_selector).await
 }
 
+/// The tenant routes a browser session keeps while its workspace is being
+/// deleted.
+const RECOVERY_ROUTES: [&str; 2] = ["tenant/deletion", "tenant/deletion/restore"];
+
 /// Authenticate a tenant `/v1` request by the one browser session it presents.
 async fn authenticate_browser_session(
     handles: &AuthHandles,
@@ -172,7 +176,19 @@ async fn authenticate_browser_session(
         Ok(sessions) => sessions,
         Err(error) => return WyrdErrorResponse(error).into_response(),
     };
-    match sessions.resolve(cookie).await {
+    // A workspace being deleted admits its members to nothing but its recovery.
+    // The mount strips `/v1` from the request's own URI.
+    let path = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| request.uri().path(), |original| original.path());
+    let recovery = tenant_route(path).is_some_and(|(_, rest)| RECOVERY_ROUTES.contains(&rest));
+    let resolved = if recovery {
+        sessions.resolve_recovering(cookie).await
+    } else {
+        sessions.resolve(cookie).await
+    };
+    match resolved {
         Ok(session) => {
             if session.recent {
                 request

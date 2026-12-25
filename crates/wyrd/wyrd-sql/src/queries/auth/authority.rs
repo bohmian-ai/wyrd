@@ -12,11 +12,12 @@ use sqlx::types::{Json, Uuid};
 use crate::TenantConn;
 
 /// Reads, in one statement, everything one tenant's authority compiles
-/// from: the committed revision, every binding with its role's operations,
+/// from: whether the tenant is live, the committed revision, every binding with its role's operations,
 /// group memberships, live Users and Services, and every stored API key,
 /// revoked ones included, with its ceiling.
 const AUTHORITY_STATE_SQL: &str = r"
 SELECT
+  platform.tenant_admits_credentials(wyrd.current_tenant()) AS admitted,
   COALESCE((SELECT revision FROM wyrd.auth_authorization_revisions), 0) AS revision,
   COALESCE((
     SELECT jsonb_agg(jsonb_build_object(
@@ -102,6 +103,8 @@ pub struct AuthorityApiKey {
 /// A tenant's complete current authorization state at one revision.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct AuthorityState {
+    /// Whether the tenant's lifecycle admits its credentials at all.
+    pub admitted: bool,
     /// Committed authorization revision; `0` before the first change.
     pub revision: i64,
     /// Every binding.

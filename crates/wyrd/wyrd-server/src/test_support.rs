@@ -175,6 +175,13 @@ pub fn shell_owners(
         ServerAuth::default(),
         Arc::clone(bifrost.scribe_outbox()),
     );
+    let deletions = Arc::new(wyrd_server_platform::WorkspaceDeletions::new(
+        Arc::clone(&postgres),
+        Arc::clone(&storage),
+        None,
+        None,
+        None,
+    ));
     AppStateInner {
         settings: ServerSettings {
             deployment_profile: DeploymentProfile::Development,
@@ -220,6 +227,7 @@ pub fn shell_owners(
         mcp: Arc::new(Mcp::default()),
         platform_telemetry: Arc::new(wyrd_server_platform::PlatformTelemetry::default()),
         subscriptions: None,
+        deletions,
         github: None,
         health: Health::default(),
         shutdown_token: tokio_util::sync::CancellationToken::new(),

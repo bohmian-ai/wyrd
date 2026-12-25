@@ -40,7 +40,8 @@ pub use principals::access::permissions_catalog_router;
 pub use principals::routes::principals_router;
 pub use state::{PlatformState, PlatformStateInner};
 pub use tenant_policy::{
-    BillingSettings, SubscriptionMeter, Subscriptions, platform_tenant_policy_router,
-    reconcile_subscriptions, subscription_notice_router, subscription_reconcile_worker,
-    subscription_router, tenant_policy_router,
+    BillingSettings, SubscriptionMeter, Subscriptions, WorkspaceDeletions,
+    platform_deletion_router, platform_tenant_policy_router, reconcile_subscriptions,
+    subscription_notice_router, subscription_reconcile_worker, subscription_router,
+    tenant_policy_router, workspace_deletion_router, workspace_deletion_worker,
 };

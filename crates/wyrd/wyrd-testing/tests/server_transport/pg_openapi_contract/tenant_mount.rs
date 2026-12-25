@@ -10,14 +10,18 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 /// discovery and permissions, cancelling a platform re-authentication,
 /// workspace reservation, the Home, Gateway usage, Observe, usage summary and
 /// Verify reads, short links, the stored-object listing, Bifrost bulk load,
-/// Experiment console reads, and notification destinations with their test
-/// send, references and delivery history.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 56] = [
+/// Experiment console reads, notification destinations with their test send,
+/// references and delivery history, and workspace deletion with its undo and
+/// operator holds.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 62] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
     "POST /platform/tenants/{tenant_id}/owner-invitation",
     "DELETE /platform/tenants/{tenant_id}/owner-invitation",
+    "GET /platform/tenants/{tenant_id}/deletion",
+    "DELETE /platform/tenants/{tenant_id}/holds/{hold_id}",
+    "PUT /platform/tenants/{tenant_id}/holds/{hold_id}",
     "GET /v1/access/permissions",
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/models",
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary",
@@ -58,6 +62,9 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 56] = [
     "POST /v1/tenants/{tenantKey}/short-links",
     "GET /v1/tenants/{tenantKey}/short-links/{link_id}",
     "GET /v1/tenants/{tenantKey}/storage/objects",
+    "GET /v1/tenants/{tenantKey}/tenant/deletion",
+    "POST /v1/tenants/{tenantKey}/tenant/deletion",
+    "POST /v1/tenants/{tenantKey}/tenant/deletion/restore",
     "GET /v1/tenants/{tenantKey}/usage/summary",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/group-members",

@@ -665,6 +665,12 @@ impl RecordedObjectStore {
         &self.recorder
     }
 
+    /// The wrapped store, whose effects are not recorded. Only the removal of a
+    /// whole tenant may use it, because its inventory is removed as well.
+    pub(crate) const fn unrecorded(&self) -> &Arc<dyn ObjectStore> {
+        &self.inner
+    }
+
     /// Reserves the fact of one mutation that leaves `path` in `state`,
     /// before the caller performs it; `None` for a path that is never
     /// recorded.

@@ -257,6 +257,8 @@ import type {
   SignupCompleteResponse,
   SignupProofResponse,
   SubscriptionStatus,
+  RequestWorkspaceDeletion,
+  WorkspaceDeletionStatus,
   SignupVerifyRequest,
   SocialProvider,
   SocialProvidersResponse,
@@ -1605,6 +1607,25 @@ export async function postBillingPortal(tenantKey: string): Promise<BillingPorta
 /** `DELETE /v1/tenants/{tenantKey}/tenant/subscription/scheduled/{schedule_id}` (204): keeps the current plan past the end of its cycle, unless the scheduled change is no longer that one. */
 export async function deleteScheduledSubscription(tenantKey: string, scheduleId: string): Promise<void> {
   await sendSameOrigin('DELETE', tenantApi(tenantKey, `/tenant/subscription/scheduled/${encodeURIComponent(scheduleId)}`), 204, { expectEmpty: true });
+}
+
+/** `GET /v1/tenants/{tenantKey}/tenant/deletion` (200): administrators only, also while the workspace is being deleted. */
+export async function getWorkspaceDeletion(tenantKey: string, signal?: AbortSignal): Promise<WorkspaceDeletionStatus> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/tenant/deletion'), 200, { signal }), 200);
+  if (typeof raw.workspace_name !== 'string') malformed(200);
+  return raw as unknown as WorkspaceDeletionStatus;
+}
+
+/** `POST /v1/tenants/{tenantKey}/tenant/deletion` (201): stops the workspace at once and starts its recovery. */
+export async function postWorkspaceDeletion(tenantKey: string, body: RequestWorkspaceDeletion): Promise<WorkspaceDeletionStatus> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/tenant/deletion'), 201, { body }), 201);
+  return raw as unknown as WorkspaceDeletionStatus;
+}
+
+/** `POST /v1/tenants/{tenantKey}/tenant/deletion/restore` (200): undoes the deletion while its recovery lasts. */
+export async function postWorkspaceRestore(tenantKey: string): Promise<WorkspaceDeletionStatus> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/tenant/deletion/restore'), 200), 200);
+  return raw as unknown as WorkspaceDeletionStatus;
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */

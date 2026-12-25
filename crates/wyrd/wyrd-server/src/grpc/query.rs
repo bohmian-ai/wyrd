@@ -687,6 +687,7 @@ mod tests {
                     state.auth.authority.generation(),
                     wyrd_auth::authority::TenantAuthority::compile(
                         wyrd_sql::queries::auth::AuthorityState {
+                            admitted: true,
                             revision: 1,
                             bindings: sqlx::types::Json(vec![
                                 wyrd_sql::queries::auth::AuthorityBinding {
@@ -762,6 +763,7 @@ mod tests {
                     state.auth.authority.generation(),
                     wyrd_auth::authority::TenantAuthority::compile(
                         wyrd_sql::queries::auth::AuthorityState {
+                            admitted: true,
                             revision: 2,
                             bindings: sqlx::types::Json(Vec::new()),
                             memberships: sqlx::types::Json(Vec::new()),

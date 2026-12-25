@@ -53,7 +53,7 @@ use wyrd_spec::subscription::{
     BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse, CycleDelinquency,
     CycleUsage, DelinquencyStage, NOTICE_SIGNATURE_HEADER, PendingSubscription,
     SubscriptionCatalog, SubscriptionChange, SubscriptionCheckout, SubscriptionNotice,
-    SubscriptionStatus,
+    SubscriptionPlan, SubscriptionStatus,
 };
 use wyrd_sql::queries::auth::contacts::billing_contacts;
 use wyrd_sql::queries::subscriptions::{
@@ -61,6 +61,7 @@ use wyrd_sql::queries::subscriptions::{
     SubscriptionOperationRow,
 };
 use wyrd_sql::queries::tenant_policies::advance;
+use wyrd_sql::queries::workspace_deletions as deletions;
 
 use super::cycles;
 use super::routes::{decoded, operator_pool};
@@ -122,6 +123,12 @@ impl Subscriptions {
     #[must_use]
     pub const fn new(settings: BillingSettings, http: ScreenedHttp) -> Self {
         Self { settings, http }
+    }
+
+    /// The plan a workspace moves to when it stops paying.
+    #[must_use]
+    pub const fn free_plan(&self) -> &SubscriptionPlan {
+        &self.settings.catalog.free
     }
 
     /// Calls the authority at `path`: a `PUT` of `submit`, or a `GET` without
@@ -270,6 +277,18 @@ impl Subscriptions {
             }
         }
         .map_err(unavailable)?;
+        // A checkout from before a deletion still buys its period when it is
+        // paid, but never the next one, even once the deletion was undone.
+        if settled
+            && let Some(billing) = &state.subscriptions
+            && let Some(by) = deletions::renewal_stopped_by(&mut conn, tenant, operation)
+                .await
+                .map_err(unavailable)?
+        {
+            subscriptions::stop_renewal(&mut conn, tenant, by, billing.free_plan())
+                .await
+                .map_err(unavailable)?;
+        }
         conn.commit().await.map_err(unavailable)?;
         if settled {
             tracing::info!(%operation, outcome = ?record.outcome, "subscription operation settled");

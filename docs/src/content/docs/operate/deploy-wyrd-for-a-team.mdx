@@ -106,6 +106,8 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`.
 | `WYRD_SELF_COLLECT_SERVER_TRACES` | `true` to keep the server's own sampled traces, without customer data, for Platform admin's Performance page | Performance shows no server traces |
 | `WYRD_PLATFORM_METRICS_URL` | Your Prometheus-compatible backend's HTTP API base, such as `http://prometheus:9090`, scraping each server every 15 seconds with a `replica` label | Performance shows its metric panels as unconfigured |
 | `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` | Path to a file holding the backend's bearer token, if it needs one | The server calls the backend without a token |
+| `WYRD_DELETION_JOURNAL_URL` | A second bucket that you never roll back, in the same form as `WYRD_STORAGE_URL`. Wyrd reads it before serving, so restoring a backup cannot bring back a deleted workspace | Workspaces cannot be deleted. The server does not start if this names the same bucket as `WYRD_STORAGE_URL` |
+| `WYRD_DELETION_BACKUP_RETENTION_DAYS` | How many days your backups are kept | A finished deletion does not say when its last backup copy expires |
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash

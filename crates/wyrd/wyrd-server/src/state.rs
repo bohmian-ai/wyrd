@@ -245,6 +245,8 @@ pub struct AppStateInner {
     /// The deployment's billing authority; `None` when not configured, which
     /// mounts no subscription route.
     pub subscriptions: Option<Arc<wyrd_server_platform::Subscriptions>>,
+    /// The owner of workspace deletion and its decision journal.
+    pub deletions: Arc<wyrd_server_platform::WorkspaceDeletions>,
     /// The deployment's GitHub App; `None` when not configured, which makes
     /// only the GitHub integration unavailable.
     pub github: Option<Arc<GithubApp>>,
@@ -365,6 +367,7 @@ impl AppState {
                 gateway_state: gateway_state.clone(),
                 platform_telemetry: Arc::clone(&inner.platform_telemetry),
                 subscriptions: inner.subscriptions.clone(),
+                deletions: Arc::clone(&inner.deletions),
             });
         let mcp_state = wyrd_server_mcp::McpState::new(wyrd_server_mcp::McpStateInner {
             mcp: Arc::clone(&inner.mcp),

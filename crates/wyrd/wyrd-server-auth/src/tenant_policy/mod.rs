@@ -115,6 +115,8 @@ pub struct TenantBudgets {
     /// Whether the tenant has more members with access than its plan allows, which stops
     /// new covered work until a member is removed or the plan changes.
     pub over_seat_limit: bool,
+    /// Whether the workspace is being deleted, which stops all new work.
+    pub deleting: bool,
     /// How far the subscription's unpaid renewal has gone; absent without one.
     pub delinquency: Option<DelinquencyStage>,
     /// When this replica read the row.
@@ -205,6 +207,7 @@ impl TenantBudgets {
             snapshot,
             cycle,
             over_seat_limit: row.over_seat_limit,
+            deleting: row.deleting,
             delinquency: row.delinquency.map(|stage| stage.0),
             loaded_at: Instant::now(),
         })
@@ -612,7 +615,8 @@ impl TenantPolicies {
     /// paying lifts only that, and every other limit still applies.
     ///
     /// # Errors
-    /// Returns `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` once an unpaid renewal's
+    /// Returns `WYRD_AUTH_403_WORKSPACE_DELETING` for a workspace being
+    /// deleted, `WYRD_AUTH_402_SUBSCRIPTION_UNPAID` once an unpaid renewal's
     /// grace period ended, `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` over the plan's seats,
     /// `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted explicit `reject` budget on any of `resources`, and the retryable
     /// `ServiceUnavailable` when there is no operator pool or the cold read
@@ -628,6 +632,12 @@ impl TenantPolicies {
         let Some(budgets) = self.budgets(operator, tenant).await? else {
             return Ok(());
         };
+        if budgets.deleting {
+            return Err(WyrdError::WorkspaceDeleting {
+                message: "the workspace is being deleted and accepts no new work".to_owned(),
+                details: json!({}),
+            });
+        }
         if let Some(stage) = budgets
             .delinquency
             .filter(|stage| *stage >= DelinquencyStage::Restricted)
@@ -1214,6 +1224,7 @@ mod tests {
             }),
             cycle: None,
             over_seat_limit: false,
+            deleting: false,
             delinquency: None,
             loaded_at: Instant::now(),
         }

@@ -29,8 +29,9 @@ pub use oidc_fixture::{
 };
 pub use principal::Bootstrap;
 pub use server::{
-    OracleRuntimeInspection, WyrdTestServer, WyrdTestServerBuilder, WyrdTestServerError,
-    built_wyrd_server_bin, reserve_loopback_addr, server_postgres_from_fixture,
+    OracleRuntimeInspection, StoppedServer, WyrdTestServer, WyrdTestServerBuilder,
+    WyrdTestServerError, built_wyrd_server_bin, reserve_loopback_addr,
+    server_postgres_from_fixture,
 };
 pub use statements::StatementCapture;
 pub use time::ClockHandle;

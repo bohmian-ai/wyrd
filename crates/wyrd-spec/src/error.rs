@@ -755,6 +755,20 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// The workspace is being deleted and accepts no ordinary request.
+    #[error("[WYRD_AUTH_403_WORKSPACE_DELETING] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_403_WORKSPACE_DELETING",
+        status = 403,
+        title = "Workspace is being deleted",
+        remediation = "A workspace administrator can sign in to the console and restore the workspace until its recovery ends; nothing else is accepted."
+    )]
+    WorkspaceDeleting {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// OIDC ID token nonce did not match the stored login nonce.
     #[error("[WYRD_AUTH_400_INVALID_NONCE] {message}")]
     #[wyrd_error(
@@ -4576,6 +4590,7 @@ impl WyrdError {
             | Self::SignupChallenge { message, details }
             | Self::OneTimeCodeInvalid { message, details }
             | Self::RecentLoginRequired { message, details }
+            | Self::WorkspaceDeleting { message, details }
             | Self::DeviceAuthorization { message, details }
             | Self::InvalidNonce { message, details }
             | Self::RefreshReused { message, details }

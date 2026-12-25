@@ -50,6 +50,7 @@ pub mod trace;
 pub mod usage;
 pub mod vala;
 pub mod verification;
+pub mod workspace_deletion;
 
 pub use card::agent::{
     AgentCard, AgentRunConfigSpec, AgentSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT,

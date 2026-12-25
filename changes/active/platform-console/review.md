@@ -326,3 +326,20 @@ role-binding contact lookups and `PERF-2` warm-cache zero-SQL budgets across
 HTTP, gRPC, direct execution, Gateway, ingest, and MCP, and verifying `VIS-1` /
 `AC-1` across all 112 recovery and 8 operator referral Playwright captures.
 Evidence is recorded in [TASK-031-recovery.md](tasks/TASK-031-recovery.md).
+
+## TASK-032 · Deletion
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `178faad592` (base `a1032afac4`, Round-1 `a3394356e0`,
+Round-2 `e182a5887e`, Round-3 `00db9fc37e`) after closing every finding across
+journal durability before acknowledgment, pre-deletion checkout cancellation
+after undo, concurrent hold-release serialization and lock-ordering alignment,
+post-undo hold replay preserving subsequent paid plans, metering delivery
+identity preservation across isolated 3-workspace backup-and-restore, honest
+notification messaging for unconfigured mail relays, strict canonicalization
+checks in `wyrd-storage/src/settings.rs`, positive statement capture and
+indexed EXPLAIN plans across 5,050 deletions and 20,200 holds, zero added or
+moved production hot-path waits, and `VIS-1` / `AC-1` Playwright visual
+comparison across all 64 refreshed captures. Merged cleanly with `5bacc485df`
+(including `TASK-031`) and reverified focused post-merge checks. Evidence is
+recorded in [TASK-032-deletion.md](tasks/TASK-032-deletion.md).

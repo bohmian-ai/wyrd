@@ -455,7 +455,7 @@ async fn put_pricing(
 ///
 /// # Errors
 /// Returns `ServiceUnavailable` when the deployment has no operator pool.
-fn platform(state: &PlatformState) -> Result<PlatformAuthorization, WyrdError> {
+pub(super) fn platform(state: &PlatformState) -> Result<PlatformAuthorization, WyrdError> {
     Ok(PlatformAuthorization::new(
         operator_pool(state)?,
         Arc::clone(state.bifrost.scribe_outbox()) as _,
@@ -479,7 +479,7 @@ pub(super) fn operator_pool(state: &PlatformState) -> Result<OperatorPool, WyrdE
 /// # Errors
 /// Returns `PermissionDeniedRbac` for a recorded denial and
 /// `ServiceUnavailable` when the transaction fails.
-async fn decide<'a>(
+pub(super) async fn decide<'a>(
     authz: &'a PlatformAuthorization,
     caller: &PlatformCaller,
     required: &Permission,

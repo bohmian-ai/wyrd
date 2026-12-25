@@ -383,7 +383,7 @@ async fn live_view(
     let Some(label) = label else {
         return Ok(None);
     };
-    let session = match sessions.resolve(value).await {
+    let session = match sessions.resolve_recovering(value).await {
         Ok(session) => session,
         Err(error @ WyrdError::AuthVerifyUnavailable { .. }) => return Err(error),
         Err(_) => return Ok(None),

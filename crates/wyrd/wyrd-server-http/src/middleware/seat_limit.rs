@@ -86,7 +86,9 @@ pub const STILL_AVAILABLE: &[(Method, &str)] = &[
         Method::POST,
         "verification/executions/{execution_id}/cancel",
     ),
-    // Paying, changing the plan and the workspace's own limits.
+    // Paying, deletion recovery, changing the plan and the workspace's own limits.
+    (Method::POST, "tenant/deletion"),
+    (Method::POST, "tenant/deletion/restore"),
     (Method::POST, "tenant/subscription"),
     (Method::POST, "tenant/subscription/portal"),
     (Method::PUT, "tenant/policy/resources"),

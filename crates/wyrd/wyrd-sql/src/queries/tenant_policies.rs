@@ -79,6 +79,8 @@ pub struct TenantPolicyEntryRow {
     /// Whether the tenant has more members with access than its plan, or the operator's
     /// override of the plan, allows.
     pub over_seat_limit: bool,
+    /// Whether the workspace is being deleted or gone.
+    pub deleting: bool,
     /// Start of the subscription's current cycle; absent without one.
     pub cycle_starts_at: Option<DateTime<Utc>>,
     /// Exclusive end of that cycle.
@@ -164,6 +166,9 @@ SELECT p.data_tenant_id, p.revision, p.has_budget,
            OFFSET COALESCE((p.operator_resources->>'member_limit')::integer,
                            (p.plan_resources->>'member_limit')::integer) LIMIT 1
        ) AS over_seat_limit,
+       COALESCE((SELECT closing.status IN ('deleting', 'deleted')
+                   FROM platform.tenants closing
+                  WHERE closing.data_tenant_id = p.data_tenant_id), false) AS deleting,
        c.starts_at AS cycle_starts_at, c.ends_at AS cycle_ends_at, c.usage AS cycle_usage,
        (SELECT d.delinquency->'stage' FROM wyrd.subscription_cycles d
          WHERE d.data_tenant_id = p.data_tenant_id
@@ -223,7 +228,8 @@ const MEASUREMENT_PAGE: i64 = 256;
 /// it, so its work is bounded however few tenants have a budget.
 const MEASUREMENT_PAGE_SQL: &str = "
 SELECT t.data_tenant_id,
-       COALESCE(p.has_budget, false) AND s.data_tenant_id IS NULL AS unmeasured
+       COALESCE(p.has_budget, false) AND s.data_tenant_id IS NULL
+           AND t.deleted_at IS NULL AS unmeasured
   FROM platform.tenants t
   LEFT JOIN wyrd.tenant_policies p ON p.data_tenant_id = t.data_tenant_id
   LEFT JOIN wyrd.tenant_storage_summary s ON s.data_tenant_id = t.data_tenant_id
@@ -767,7 +773,7 @@ pub async fn read_tenant_storage_summary_operator(
     .await
 }
 
-/// Lists all active non-system tenant IDs for scheduled background storage
+/// Lists every non-system tenant ID not yet deleted for scheduled background storage
 /// reconciliation.
 ///
 /// # Errors
@@ -778,7 +784,7 @@ pub async fn list_reconcilable_tenants(
 ) -> Result<Vec<DataTenantId>, Error> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT data_tenant_id FROM platform.tenants
-          WHERE data_tenant_id <> $1
+          WHERE data_tenant_id <> $1 AND deleted_at IS NULL
           ORDER BY data_tenant_id",
     )
     .bind(DataTenantId::SYSTEM_OWNER.as_uuid())

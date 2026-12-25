@@ -94,6 +94,9 @@ pub enum ServerBootError {
     /// Pool construction, schema readiness, or a SQL operation failed.
     #[error(transparent)]
     Sql(#[from] wyrd_sql::error::SqlError),
+    /// Deletions a restored database lost could not be put back.
+    #[error("workspace deletions could not be reapplied: {0}")]
+    Deletions(#[source] Box<wyrd_spec::error::WyrdError>),
     /// Storage boot failed.
     #[error(transparent)]
     Storage(#[from] wyrd_storage::StorageError),
@@ -626,6 +629,32 @@ impl AppState {
                 detail: "platform-admin operator pool is unavailable".to_owned(),
             }
         })?;
+        let subscriptions = config
+            .billing
+            .resolve(config.deployment_profile.is_production())?
+            .map(|settings| {
+                Arc::new(wyrd_server_platform::Subscriptions::new(
+                    settings,
+                    config.deployment_profile.screened_http(),
+                ))
+            });
+        let journal = match &config.deletion.journal_url {
+            Some(url) => Some(dependencies.storage.beside(url).await?),
+            None => None,
+        };
+        let deletions = Arc::new(wyrd_server_platform::WorkspaceDeletions::new(
+            Arc::clone(&dependencies.postgres),
+            Arc::clone(&dependencies.storage),
+            journal,
+            config.deletion.backup_retention(),
+            subscriptions.as_ref().map(|s| s.free_plan().clone()),
+        ));
+        // Before any role reads a tenant: a restored database may hold a
+        // workspace that was deleted after its backup.
+        deletions
+            .reapply()
+            .await
+            .map_err(|error| ServerBootError::Deletions(Box::new(error)))?;
         // Every active tenant holds the whole built-in inventory before any role
         // activates, so a table added to the inventory is backfilled on restart
         // and a failure aborts boot rather than serving a partial tenant.
@@ -731,18 +760,9 @@ impl AppState {
                         CodeReviewMetadata::new(Arc::clone(&dependencies.postgres)),
                     ))
                 });
-            let subscriptions = config
-                .billing
-                .resolve(config.deployment_profile.is_production())?
-                .map(|settings| {
-                    Arc::new(wyrd_server_platform::Subscriptions::new(
-                        settings,
-                        config.deployment_profile.screened_http(),
-                    ))
-                });
-            Ok::<_, ServerBootError>((gateway, verification, github, subscriptions))
+            Ok::<_, ServerBootError>((gateway, verification, github))
         };
-        let (gateway, verification, github, subscriptions) = match owners.await {
+        let (gateway, verification, github) = match owners.await {
             Ok(owners) => owners,
             Err(error) => {
                 rollback_roles(&bifrost).await;
@@ -800,6 +820,7 @@ impl AppState {
             mcp: Arc::new(Mcp::default()),
             platform_telemetry: Arc::new(platform_telemetry),
             subscriptions,
+            deletions,
             github,
             health: Health::default(),
             shutdown_token: shutdown,
@@ -888,6 +909,13 @@ impl AppState {
             "short_link_cleanup",
             Box::pin(wyrd_server_analytics::short_link_cleanup_worker(
                 Arc::clone(&self.postgres),
+                shutdown.clone(),
+            )),
+        ));
+        workers.push((
+            "workspace_deletion",
+            Box::pin(wyrd_server_platform::workspace_deletion_worker(
+                self.platform_state().clone(),
                 shutdown.clone(),
             )),
         ));

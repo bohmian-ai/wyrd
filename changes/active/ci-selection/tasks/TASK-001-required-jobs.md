@@ -127,7 +127,7 @@ fail explicitly. Keep the independent case comparison in review. Restore the las
    pair. Verify `ci complete` still evaluates after dependency failure and a
    superseded run cannot pass or hold up its replacement.
    - *Evidence (`f0bc307c28` + working tree):* Verified via `mise run check:ci-selection`
-     (`test-verify-required-jobs.sh` → `test_verify_required_jobs.py`: 16 passed
+     (`test-verify-required-jobs.sh` → `test_verify_required_jobs.py`: 17 passed
      plus CLI usage check; `test-detect-changes.sh` YAML checks). Passing
      accounted empty plan and real nonempty plans from `select-ci.py` succeed
      through `verify-required-jobs.sh`; failed detection, missing/malformed/tampered/
@@ -144,7 +144,7 @@ fail explicitly. Keep the independent case comparison in review. Restore the las
    Distinguish incomplete or unavailable listings from optional timing
    failures. Verify only the final job has Actions read access.
    - *Evidence (`f0bc307c28` + working tree):* Verified via `mise run check:ci-selection`
-     (`test_verify_required_jobs.py`: 16 passed + `test_ci_report.py`: 18 passed +
+     (`test_verify_required_jobs.py`: 17 passed + `test_ci_report.py`: 18 passed +
      `test-detect-changes.sh` parsed YAML check). Exercised 2-page `gh api
      --paginate --slurp` responses via `ci_report.fetch_run_and_jobs` with a
      required child on page 2; truncated pages, duplicate-id-truncated pages,
@@ -163,7 +163,7 @@ fail explicitly. Keep the independent case comparison in review. Restore the las
    On real CI compare required identities and final verdict to jobs and
    candidate evidence before permitting narrower routes.
    - *Evidence (`f0bc307c28` + working tree):* Verified via `mise run check:ci-selection`
-     (`test_verify_required_jobs.py` 16/16 passed, `test_ci_report.py` 18/18 passed,
+     (`test_verify_required_jobs.py` 17/17 passed, `test_ci_report.py` 18/18 passed,
      `test_ci_cases.py` 15/15 passed). Both `ci_report.executions()` and
      `verify_required_jobs.py` share `ci_report.resolve_execution_origins()`.
      Partial-rerun tests modeled on real run `51716181998` and real selector

@@ -24,11 +24,14 @@ sys.path.insert(0, str(SCRIPTS))
 sys.dont_write_bytecode = True
 
 from ci_plan import (
+    PLAN_SCHEMA_VERSION,
     WORKFLOW_ROLES,
     CandidateRef,
     CiPlan,
     PlannedJob,
+    PlanValidationError,
     SelectionSummary,
+    compute_plan_digest,
 )
 from ci_report import JobRecord, RunRecord
 from verify_required_jobs import VerificationError, verify_required_jobs
@@ -124,6 +127,51 @@ def make_plan(
         ),
         jobs=jobs,
     ).to_dict()
+
+
+def make_raw_plan(
+    jobs: Sequence[PlannedJob],
+    *,
+    event: str = "pull_request",
+    run_id: int | None = 51716181998,
+    plan_attempt: int = 1,
+    base_sha: str = BASE_SHA,
+    head_sha: str = HEAD_SHA,
+    tested_sha: str = MERGE_SHA,
+    full_gate: bool = False,
+    full_gate_reason: str = "",
+    bifrost_only: bool = False,
+    accounted_empty: bool = False,
+    changed_packages: Sequence[str] = (),
+    rust_packages: Sequence[str] = (),
+    lanes: Sequence[str] = (),
+    targets: Sequence[str] = (),
+    features: Sequence[str] = (),
+    filters: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build a raw plan dictionary with a valid digest for negative invariant tests."""
+    raw: dict[str, Any] = {
+        "version": PLAN_SCHEMA_VERSION,
+        "event": event,
+        "run_id": run_id,
+        "plan_attempt": plan_attempt,
+        "candidate": CandidateRef(base_sha=base_sha, head_sha=head_sha, tested_sha=tested_sha).to_dict(),
+        "full_gate": full_gate,
+        "full_gate_reason": full_gate_reason,
+        "bifrost_only": bifrost_only,
+        "accounted_empty": accounted_empty,
+        "selection": SelectionSummary(
+            changed_packages=tuple(changed_packages),
+            rust_packages=tuple(rust_packages),
+            lanes=tuple(lanes),
+            targets=tuple(targets),
+            features=tuple(features),
+            filters=tuple(filters),
+        ).to_dict(),
+        "jobs": [job.to_dict() for job in jobs],
+    }
+    raw["plan_digest"] = compute_plan_digest(raw)
+    return raw
 
 
 def run_real_selector(
@@ -362,15 +410,40 @@ def test_failed_detection_and_missing_or_malformed_plans_fail() -> None:
         res = run_verify_cli(default_needs(empty_plan), plan=tampered, plans_dir=plans_dir)
         assert res.returncode != 0 and "plan_digest mismatch" in res.stderr, res.stderr
 
-        # Unaccounted empty plan fails.
-        unaccounted = make_plan([], accounted_empty=False)
+        # Unaccounted empty plan fails (and CiPlan.create itself rejects it).
+        unaccounted = make_raw_plan([], accounted_empty=False)
         res = run_verify_cli(default_needs(unaccounted), plan=unaccounted, plans_dir=plans_dir)
         assert res.returncode != 0 and "accounted_empty=true" in res.stderr, res.stderr
 
         # Full gate with zero jobs fails.
-        bad_full = make_plan([], full_gate=True, accounted_empty=False)
+        bad_full = make_raw_plan([], full_gate=True, accounted_empty=False)
         res = run_verify_cli(default_needs(bad_full), plan=bad_full, plans_dir=plans_dir)
         assert res.returncode != 0 and "full_gate plan cannot contain zero jobs" in res.stderr, res.stderr
+
+        # Direct construction enforces the same invariants and freezes matrix copies.
+        source_matrix = {"job": "checks"}
+        job = PlannedJob(role="ci", name="ci (checks)", matrix=source_matrix, lanes=("check",))
+        source_matrix["job"] = "mutated"
+        assert job.matrix["job"] == "checks"
+        try:
+            job.matrix["job"] = "other"  # type: ignore[index]
+            raise AssertionError("PlannedJob.matrix must be immutable")
+        except TypeError:
+            pass
+        try:
+            CiPlan.create(
+                event="pull_request",
+                run_id=51716181998,
+                plan_attempt=1,
+                candidate=CandidateRef(BASE_SHA, HEAD_SHA, MERGE_SHA),
+                full_gate=False,
+                accounted_empty=True,
+                selection=SelectionSummary(lanes=("test:wyrd",)),
+                jobs=(),
+            )
+            raise AssertionError("CiPlan.create must reject contradictory empty plan")
+        except PlanValidationError as error:
+            assert "accounted_empty=true" in str(error), error
 
 
 def test_required_role_and_child_status_failures_name_offending_identity() -> None:
@@ -1258,15 +1331,15 @@ def test_job_absent_from_current_attempt_cannot_inherit_earlier_attempt() -> Non
 
 def test_contradictory_empty_plans_are_rejected() -> None:
     contradictions: list[tuple[str, dict[str, Any]]] = [
-        ("lanes", make_plan([], accounted_empty=True, lanes=["test:wyrd"])),
-        ("rust_packages", make_plan([], accounted_empty=True, rust_packages=["wyrd-server"])),
-        ("changed_packages", make_plan([], accounted_empty=True, changed_packages=["wyrd-server"])),
-        ("targets", make_plan([], accounted_empty=True, targets=["--lib"])),
-        ("features", make_plan([], accounted_empty=True, features=["bifrost-oracle/test-support"])),
-        ("filters", make_plan([], accounted_empty=True, filters=["-m tensorflow"])),
-        ("full_gate", make_plan([], accounted_empty=True, full_gate=True)),
-        ("bifrost_only", make_plan([], accounted_empty=True, bifrost_only=True)),
-        ("jobs", make_plan([make_job_spec("docs", "docs", lanes=["docs:check"])], accounted_empty=True)),
+        ("lanes", make_raw_plan([], accounted_empty=True, lanes=["test:wyrd"])),
+        ("rust_packages", make_raw_plan([], accounted_empty=True, rust_packages=["wyrd-server"])),
+        ("changed_packages", make_raw_plan([], accounted_empty=True, changed_packages=["wyrd-server"])),
+        ("targets", make_raw_plan([], accounted_empty=True, targets=["--lib"])),
+        ("features", make_raw_plan([], accounted_empty=True, features=["bifrost-oracle/test-support"])),
+        ("filters", make_raw_plan([], accounted_empty=True, filters=["-m tensorflow"])),
+        ("full_gate", make_raw_plan([], accounted_empty=True, full_gate=True)),
+        ("bifrost_only", make_raw_plan([], accounted_empty=True, bifrost_only=True)),
+        ("jobs", make_raw_plan([make_job_spec("docs", "docs", lanes=["docs:check"])], accounted_empty=True)),
     ]
     with tempfile.TemporaryDirectory() as tmp:
         plans_dir = Path(tmp) / "plans"
@@ -1275,6 +1348,39 @@ def test_contradictory_empty_plans_are_rejected() -> None:
             res = run_verify_cli(default_needs(bad_plan), plan=bad_plan, plans_dir=plans_dir)
             assert res.returncode != 0, f"contradictory empty plan ({label}) must fail"
             assert "accounted_empty=true" in res.stderr, f"{label}: {res.stderr}"
+
+
+def test_carried_success_superseded_by_newer_failure_is_rejected() -> None:
+    job_name = "ci (checks)"
+    plan = make_plan([make_job_spec("ci", job_name, matrix={"job": "checks"})])
+    with tempfile.TemporaryDirectory() as tmp:
+        plans_dir = Path(tmp) / "plans"
+        write_retained_plan(plans_dir, 1, plan)
+        jobs = [
+            JobRecord.from_api(api_job("detect changes", job_id=10, attempt=1, created=0, started=1, completed=2)),
+            JobRecord.from_api(api_job(job_name, job_id=11, attempt=1, created=2, started=3, completed=10, conclusion="success")),
+            JobRecord.from_api(api_job("detect changes", job_id=20, attempt=2, created=20, started=1, completed=2)),
+            JobRecord.from_api(api_job(job_name, job_id=21, attempt=2, created=22, started=23, completed=30, conclusion="failure")),
+            JobRecord.from_api(api_job("detect changes", job_id=30, attempt=3, created=40, started=1, completed=2)),
+            # Attempt 3 carries attempt 1's older passing execution despite attempt 2's newer failure.
+            JobRecord.from_api(api_job(job_name, job_id=31, attempt=3, created=42, started=3, completed=10, conclusion="success")),
+        ]
+        try:
+            verify_required_jobs(
+                default_needs(plan),
+                plan_raw=json.dumps(plan),
+                plans_dir=plans_dir,
+                run_record=RunRecord.from_api(api_run(run_attempt=3)),
+                jobs=jobs,
+                expected_run_id=plan["run_id"],
+                current_attempt=3,
+                expected_event="pull_request",
+                expected_tested_sha=MERGE_SHA,
+                expected_head_sha=HEAD_SHA,
+            )
+            raise AssertionError("carried attempt-1 success superseded by attempt-2 failure must fail")
+        except VerificationError as error:
+            assert "superseded" in str(error) and "attempt 2" in str(error), error
 
 
 def test_changed_targets_features_or_filters_break_partial_rerun_continuity() -> None:
@@ -1478,10 +1584,12 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                         },
                         lane_checks={"ci (rust:journeys)": ["test:identity:journey"]},
                         target_checks={
-                            "python (ubuntu-24.04 / py3.13)": ["scripts/run_unit_tests.py"]
+                            "python (ubuntu-24.04 / py3.13)": ["tests/unit"],
+                            "python (macos-15 / py3.13)": ["tests/unit"],
                         },
                         filter_checks={
-                            "python (ubuntu-24.04 / py3.13)": ["-m tensorflow"],
+                            "python (ubuntu-24.04 / py3.13)": ["-m not tensorflow", "-m tensorflow"],
+                            "python (macos-15 / py3.13)": ["-m not tensorflow", "-m tensorflow"],
                             "ci (rust:journeys)": ["-m identity"],
                         },
                     )
@@ -1582,11 +1690,25 @@ def test_real_selector_to_verifier_round_trip_across_routes_and_events() -> None
                         lane_checks={"ui": ["ui:check"]},
                         target_checks={
                             "ci (gate:rust:families)": ["--test server_transport"],
-                            "ui": ["pnpm:check", "pnpm:test"],
+                            "ui": ["pnpm:check", "pnpm:test", "brand/gen-theme.mjs --check"],
+                            "python (macos-15 / py3.13)": ["tests/unit"],
+                            "image (ubuntu-24.04)": ["--test server_transport", "--test server_platform"],
+                            "image (ubuntu-24.04-arm)": ["--test server_transport", "--test server_platform"],
+                            "image (rocky-9-amd64)": ["--test server_transport", "--test server_platform"],
+                            "rocky bundle (amd64)": ["scripts/build.sh bundle"],
                         },
                         feature_checks={"ci (gate:rust:families)": ["bifrost-oracle/test-support"]},
                         filter_checks={
-                            "ci (gate:rust:families)": [storage_exclusion, origin_filter]
+                            "ci (gate:rust:families)": [storage_exclusion, origin_filter],
+                            "python (macos-15 / py3.13)": ["-m not tensorflow", "-m tensorflow"],
+                            "image (ubuntu-24.04)": [
+                                "test(=startup_image_journey::$1)",
+                                "test(=identity_ui_e2e::production_ui_container_journey)",
+                            ],
+                            "image (rocky-9-amd64)": [
+                                "test(=startup_image_journey::$1)",
+                                "test(=identity_ui_e2e::production_ui_container_journey)",
+                            ],
                         },
                     )
                 ),

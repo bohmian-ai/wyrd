@@ -12,6 +12,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 PLAN_SCHEMA_VERSION = 1
@@ -179,6 +180,22 @@ class PlannedJob:
     environment: str = "ubuntu-24.04"
     needs: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        if self.role not in WORKFLOW_ROLES:
+            raise PlanValidationError(f"planned job '{self.name}': unknown workflow role '{self.role}'")
+        if not isinstance(self.name, str) or not self.name:
+            raise PlanValidationError("planned job: field 'name' must not be empty")
+        if not isinstance(self.matrix, Mapping):
+            raise PlanValidationError(f"planned job '{self.name}': field 'matrix' must be an object")
+        if self.partition is not None and (not isinstance(self.partition, str) or not self.partition):
+            raise PlanValidationError(
+                f"planned job '{self.name}': field 'partition' must be null or a non-empty string"
+            )
+        if not isinstance(self.environment, str) or not self.environment:
+            raise PlanValidationError(f"planned job '{self.name}': field 'environment' must not be empty")
+        # Freeze a defensive copy so external mutations cannot invalidate plan_digest.
+        object.__setattr__(self, "matrix", MappingProxyType(dict(self.matrix)))
+
     @property
     def label(self) -> str:
         """Human-readable identity including partition when present."""
@@ -254,6 +271,77 @@ class CiPlan:
     selection: SelectionSummary
     jobs: tuple[PlannedJob, ...]
     plan_digest: str
+
+    def __post_init__(self) -> None:
+        self._validate_invariants(context="CI plan")
+
+    def _validate_invariants(self, *, context: str) -> None:
+        """Enforce structural, identity, digest, and empty-plan invariants."""
+        if isinstance(self.version, bool) or self.version != PLAN_SCHEMA_VERSION:
+            raise PlanValidationError(
+                f"{context}: unsupported schema version {self.version!r} (expected {PLAN_SCHEMA_VERSION})"
+            )
+        if not isinstance(self.event, str) or not self.event:
+            raise PlanValidationError(f"{context}: field 'event' must not be empty")
+        if self.run_id is not None and (
+            isinstance(self.run_id, bool) or not isinstance(self.run_id, int) or self.run_id < 1
+        ):
+            raise PlanValidationError(f"{context}: field 'run_id' must be a positive integer")
+        if (
+            isinstance(self.plan_attempt, bool)
+            or not isinstance(self.plan_attempt, int)
+            or self.plan_attempt < 1
+        ):
+            raise PlanValidationError(f"{context}: field 'plan_attempt' must be a positive integer")
+
+        seen_names: set[str] = set()
+        seen_identities: set[tuple[str, str, str | None]] = set()
+        for planned in self.jobs:
+            if planned.name in seen_names:
+                raise PlanValidationError(f"{context}: duplicate planned job name '{planned.name}'")
+            seen_names.add(planned.name)
+            identity_key = (
+                planned.role,
+                json.dumps(dict(planned.matrix), sort_keys=True, separators=(",", ":")),
+                planned.partition,
+            )
+            if identity_key in seen_identities:
+                raise PlanValidationError(
+                    f"{context}: duplicate planned job identity for '{planned.label}'"
+                )
+            seen_identities.add(identity_key)
+
+        expected_digest = compute_plan_digest(self.to_dict())
+        if self.plan_digest != expected_digest:
+            raise PlanValidationError(
+                f"{context}: plan_digest mismatch (recorded {self.plan_digest}, expected {expected_digest})"
+            )
+
+        if self.accounted_empty:
+            if self.jobs:
+                raise PlanValidationError(
+                    f"{context}: accounted_empty=true is invalid when jobs are planned"
+                )
+            if self.full_gate:
+                raise PlanValidationError(
+                    f"{context}: accounted_empty=true is invalid when full_gate=true"
+                )
+            if self.bifrost_only:
+                raise PlanValidationError(
+                    f"{context}: accounted_empty=true is invalid when bifrost_only=true"
+                )
+            non_empty = self.selection.non_empty_fields()
+            if non_empty:
+                raise PlanValidationError(
+                    f"{context}: contradictory empty plan has accounted_empty=true with non-empty "
+                    f"selection field(s): {', '.join(non_empty)}"
+                )
+        elif not self.jobs:
+            if self.full_gate:
+                raise PlanValidationError(f"{context}: full_gate plan cannot contain zero jobs")
+            if self.bifrost_only:
+                raise PlanValidationError(f"{context}: bifrost_only plan cannot contain zero jobs")
+            raise PlanValidationError(f"{context}: empty job list requires accounted_empty=true")
 
     @classmethod
     def create(
@@ -347,70 +435,28 @@ class CiPlan:
         if not isinstance(raw_jobs, list):
             raise PlanValidationError(f"{context}: field 'jobs' must be a list")
 
-        jobs: list[PlannedJob] = []
-        seen_names: set[str] = set()
-        seen_identities: set[tuple[str, str, str | None]] = set()
-        for index, item in enumerate(raw_jobs):
-            planned = PlannedJob.from_dict(item, context=f"{context}.jobs[{index}]")
-            if planned.name in seen_names:
-                raise PlanValidationError(f"{context}: duplicate planned job name '{planned.name}'")
-            seen_names.add(planned.name)
-            identity_key = (
-                planned.role,
-                json.dumps(dict(planned.matrix), sort_keys=True, separators=(",", ":")),
-                planned.partition,
-            )
-            if identity_key in seen_identities:
-                raise PlanValidationError(
-                    f"{context}: duplicate planned job identity for '{planned.label}'"
-                )
-            seen_identities.add(identity_key)
-            jobs.append(planned)
-
-        recorded_digest = _require_str(raw, "plan_digest", context=context)
-        expected_digest = compute_plan_digest(raw)
-        if recorded_digest != expected_digest:
-            raise PlanValidationError(
-                f"{context}: plan_digest mismatch (recorded {recorded_digest}, expected {expected_digest})"
-            )
-
-        if accounted_empty:
-            if jobs:
-                raise PlanValidationError(
-                    f"{context}: accounted_empty=true is invalid when jobs are planned"
-                )
-            if full_gate:
-                raise PlanValidationError(
-                    f"{context}: accounted_empty=true is invalid when full_gate=true"
-                )
-            if bifrost_only:
-                raise PlanValidationError(
-                    f"{context}: accounted_empty=true is invalid when bifrost_only=true"
-                )
-            non_empty = selection.non_empty_fields()
-            if non_empty:
-                raise PlanValidationError(
-                    f"{context}: contradictory empty plan has accounted_empty=true with non-empty "
-                    f"selection field(s): {', '.join(non_empty)}"
-                )
-        elif not jobs:
-            if full_gate:
-                raise PlanValidationError(f"{context}: full_gate plan cannot contain zero jobs")
-            if bifrost_only:
-                raise PlanValidationError(f"{context}: bifrost_only plan cannot contain zero jobs")
-            raise PlanValidationError(f"{context}: empty job list requires accounted_empty=true")
-
-        return cls(
-            version=version,
-            event=event,
-            run_id=run_id,
-            plan_attempt=plan_attempt,
-            candidate=candidate,
-            full_gate=full_gate,
-            full_gate_reason=full_gate_reason,
-            bifrost_only=bifrost_only,
-            accounted_empty=accounted_empty,
-            selection=selection,
-            jobs=tuple(jobs),
-            plan_digest=recorded_digest,
+        jobs = tuple(
+            PlannedJob.from_dict(item, context=f"{context}.jobs[{index}]")
+            for index, item in enumerate(raw_jobs)
         )
+        recorded_digest = _require_str(raw, "plan_digest", context=context)
+        try:
+            return cls(
+                version=version,
+                event=event,
+                run_id=run_id,
+                plan_attempt=plan_attempt,
+                candidate=candidate,
+                full_gate=full_gate,
+                full_gate_reason=full_gate_reason,
+                bifrost_only=bifrost_only,
+                accounted_empty=accounted_empty,
+                selection=selection,
+                jobs=jobs,
+                plan_digest=recorded_digest,
+            )
+        except PlanValidationError as error:
+            message = str(error)
+            if context != "CI plan" and message.startswith("CI plan: "):
+                raise PlanValidationError(f"{context}: {message.removeprefix('CI plan: ')}") from error
+            raise

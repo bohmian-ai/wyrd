@@ -26,6 +26,7 @@ RUNS_ON shards share one job, marked `runs_on`, on a RunsOn runner. `save`
 marks the first job of each cache, which refreshes it from main.
 """
 
+import ast
 import json
 import os
 import re
@@ -764,6 +765,42 @@ def _extract_cargo_flags(
         index += 1
 
 
+def _resolve_script_path(root: str, script_rel: str, task_dir: str = "") -> Path | None:
+    """Resolve a repository script relative to `task_dir` (if set) or `root`."""
+    if task_dir:
+        candidate = _resolve_repo_file(root, os.path.join(task_dir, script_rel))
+        if candidate is not None:
+            return candidate
+    return _resolve_repo_file(root, script_rel)
+
+
+def _extract_python_pytest_args(script_path: Path) -> list[list[str]]:
+    """Extract constant string argument lists passed to `pytest.main([...])` in a Python runner."""
+    try:
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
+    invocations: list[list[str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_pytest_main = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "main"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "pytest"
+        )
+        if not is_pytest_main or not node.args:
+            continue
+        first_arg = node.args[0]
+        if isinstance(first_arg, (ast.List, ast.Tuple)) and all(
+            isinstance(elt, ast.Constant) and isinstance(elt.value, str) for elt in first_arg.elts
+        ):
+            invocations.append([elt.value for elt in first_arg.elts])  # type: ignore[union-attr]
+    return invocations
+
+
 def _extract_command_metadata(
     tokens: list[str],
     targets: list[str],
@@ -771,8 +808,12 @@ def _extract_command_metadata(
     filters: list[str],
     *,
     root: str,
+    task_dir: str = "",
+    seen_scripts: set[Path] | None = None,
 ) -> None:
     """Extract targets, features, and filters from one tokenized command."""
+    if seen_scripts is None:
+        seen_scripts = set()
     for tok in tokens:
         if tok.startswith("WYRD_UI_BOARD_SUITE="):
             _add_unique(filters, tok)
@@ -784,12 +825,12 @@ def _extract_command_metadata(
             _extract_cargo_flags(tokens, index + 2, targets, features, filters)
             return
         if tok == "pytest" or (
-            tok == "python"
+            tok in ("python", "python3")
             and index + 2 < len(tokens)
             and tokens[index + 1] == "-m"
             and tokens[index + 2] == "pytest"
         ):
-            pos = index + (3 if tok == "python" else 1)
+            pos = index + (3 if tok in ("python", "python3") else 1)
             while pos < len(tokens):
                 arg = tokens[pos]
                 if arg in ("-m", "-k") and pos + 1 < len(tokens):
@@ -856,23 +897,63 @@ def _extract_command_metadata(
                 _add_unique(targets, f"node {prefix} {entry}" if prefix else entry)
                 return
         if tok in ("python", "python3") and index + 1 < len(tokens) and tokens[index + 1].endswith(".py"):
-            _add_unique(targets, tokens[index + 1])
-            return
-        if tok == "bash" and index + 1 < len(tokens) and tokens[index + 1].endswith(".sh"):
             script_rel = tokens[index + 1]
-            if script_rel.endswith("run-bifrost-journeys.sh"):
-                script_path = _resolve_repo_file(root, script_rel)
-                if script_path is not None:
-                    for inner_cmd in _split_shell_commands(script_path.read_text(encoding="utf-8")):
-                        _extract_command_metadata(inner_cmd, targets, features, filters, root=root)
-            elif not script_rel.endswith(("run-family-tests.sh", "run-bifrost-tests.sh")):
+            script_path = _resolve_script_path(root, script_rel, task_dir)
+            pytest_calls = _extract_python_pytest_args(script_path) if script_path is not None else []
+            if pytest_calls:
+                for args in pytest_calls:
+                    _extract_command_metadata(
+                        ["pytest", *args],
+                        targets,
+                        features,
+                        filters,
+                        root=root,
+                        task_dir=task_dir,
+                        seen_scripts=seen_scripts,
+                    )
+            else:
                 _add_unique(targets, script_rel)
             return
-        if tok.endswith(".sh") and not tok.startswith(".github/scripts/"):
-            if tok == "scripts/build.sh" and index + 1 < len(tokens) and not tokens[index + 1].startswith("-"):
-                _add_unique(targets, f"{tok} {tokens[index + 1]}")
-            elif not tok.endswith(("run-family-tests.sh", "run-bifrost-tests.sh")):
-                _add_unique(targets, tok)
+        if (tok == "bash" and index + 1 < len(tokens) and tokens[index + 1].endswith(".sh")) or (
+            tok.endswith(".sh") and not tok.startswith(".github/scripts/")
+        ):
+            is_bash = tok == "bash"
+            script_rel = tokens[index + 1] if is_bash else tok
+            after_script = index + (2 if is_bash else 1)
+            if "--" in tokens[after_script:]:
+                dash_pos = tokens.index("--", after_script)
+                if dash_pos + 1 < len(tokens):
+                    _extract_command_metadata(
+                        tokens[dash_pos + 1 :],
+                        targets,
+                        features,
+                        filters,
+                        root=root,
+                        task_dir=task_dir,
+                        seen_scripts=seen_scripts,
+                    )
+                    return
+            if script_rel.endswith(("run-family-tests.sh", "run-bifrost-tests.sh")):
+                return
+            if script_rel == "scripts/build.sh" and after_script < len(tokens) and not tokens[after_script].startswith("-"):
+                _add_unique(targets, f"{script_rel} {tokens[after_script]}")
+                return
+            script_path = _resolve_script_path(root, script_rel, task_dir)
+            before = (len(targets), len(features), len(filters))
+            if script_path is not None and script_path not in seen_scripts:
+                seen_scripts.add(script_path)
+                for inner_cmd in _split_shell_commands(script_path.read_text(encoding="utf-8")):
+                    _extract_command_metadata(
+                        inner_cmd,
+                        targets,
+                        features,
+                        filters,
+                        root=root,
+                        task_dir=task_dir,
+                        seen_scripts=seen_scripts,
+                    )
+            if (len(targets), len(features), len(filters)) == before:
+                _add_unique(targets, script_rel)
             return
         index += 1
 
@@ -999,6 +1080,7 @@ def extract_lane_selection(
         for dep in task.get("depends", []):
             if dep not in visited:
                 pending.append(dep)
+        task_dir = str(task.get("dir", ""))
         run = task.get("run", "")
         run_entries = run if isinstance(run, list) else ([run] if run else [])
         for entry in run_entries:
@@ -1034,7 +1116,14 @@ def extract_lane_selection(
                     if inner_lane not in visited:
                         pending.append(inner_lane)
             for cmd in _split_shell_commands(entry_str):
-                _extract_command_metadata(cmd, targets, features, filters, root=root)
+                _extract_command_metadata(
+                    cmd,
+                    targets,
+                    features,
+                    filters,
+                    root=root,
+                    task_dir=task_dir,
+                )
 
     for entry_str in workflow_commands:
         for cmd in _split_shell_commands(entry_str):

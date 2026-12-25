@@ -165,6 +165,7 @@ def _verify_resolved_entry(
     *,
     label: str,
     effective_attempt: int,
+    by_attempt: Mapping[int, ResolvedExecution],
 ) -> int:
     """Validate execution status and carried-copy continuity for a resolved entry."""
     job = entry.job
@@ -202,6 +203,20 @@ def _verify_resolved_entry(
             f"(status={origin.status or '<missing>'}, "
             f"conclusion={origin.conclusion or '<missing>'})"
         )
+    if attempt == effective_attempt and origin_attempt < attempt:
+        later_execs = sorted(
+            candidate.origin.run_attempt
+            for candidate_attempt, candidate in by_attempt.items()
+            if origin_attempt < candidate_attempt < attempt
+            and candidate.origin.run_attempt is not None
+            and candidate.origin.run_attempt > origin_attempt
+        )
+        if later_execs:
+            raise VerificationError(
+                f"carried result for '{label}' from attempt {origin_attempt} in attempt {attempt} "
+                f"is superseded by newer execution in attempt {later_execs[-1]}; "
+                f"a complete rerun is required"
+            )
     return origin_attempt
 
 
@@ -228,6 +243,7 @@ def _detect_execution_attempts(
         by_attempt[effective_attempt],
         label=DETECT_CHANGES_JOB_NAME,
         effective_attempt=effective_attempt,
+        by_attempt=by_attempt,
     )
 
     origins: set[int] = set()
@@ -238,6 +254,7 @@ def _detect_execution_attempts(
             entry,
             label=DETECT_CHANGES_JOB_NAME,
             effective_attempt=effective_attempt,
+            by_attempt=by_attempt,
         )
         origins.add(origin_attempt)
     return sorted(origins)
@@ -446,6 +463,7 @@ def _reconcile_actions(
             current_entry,
             label=planned_job.label,
             effective_attempt=effective_attempt,
+            by_attempt=by_attempt,
         )
         governing_attempt = max((a for a in detect_exec_attempts if a <= origin), default=None)
         if governing_attempt is None:

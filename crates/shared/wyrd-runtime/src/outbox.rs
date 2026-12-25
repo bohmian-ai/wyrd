@@ -386,7 +386,7 @@ impl<S: OutboxSink> Outbox<S> {
     /// The process memory ledger admitted items are charged to, when the
     /// outbox was started by [`Self::charging`], so a producer can charge
     /// an item before building it and hand the charge to
-    /// [`Self::stage_charged`].
+    /// [`Held::stage`].
     #[must_use]
     pub fn memory(&self) -> Option<crate::resources::ByteLedger> {
         self.admission.memory.as_ref().map(|memory| {
@@ -400,74 +400,56 @@ impl<S: OutboxSink> Outbox<S> {
 
     /// Queues one item for `tenant` without waiting and never fails.
     ///
-    /// The item is admitted and counted pending before it is sent, so the
-    /// writer can never release it first. Admission happens under the queue's
-    /// read lock, so nothing is admitted once shutdown has taken the queue.
-    /// When either unreserved limit would be passed the item is shed: counted
-    /// lost with [`LossReason::Shed`] and recorded by [`Self::shed`]. Once
-    /// shutdown has begun, or if the writer is gone, the item is counted lost
-    /// with [`LossReason::Shutdown`] and logged.
+    /// The item is admitted by [`Self::hold`], which sheds it when either
+    /// unreserved limit would be passed, and counted pending before it is
+    /// sent, so the writer can never release it first. Once shutdown has
+    /// begun, or if the writer is gone, the item is counted lost with
+    /// [`LossReason::Shutdown`] and logged.
     ///
     /// Returns whether the item was queued, so a producer that reports its
     /// own recording health can count the loss under its own owner.
     pub fn stage(&self, tenant: DataTenantId, item: impl Into<S::Item>) -> bool {
-        self.stage_held(tenant, item.into(), None)
+        let item = item.into();
+        self.hold(tenant, S::weight(&item))
+            .is_some_and(|held| held.stage(item, None))
     }
 
-    /// Queues one item as [`Self::stage`] does, handing the outbox `held`,
-    /// memory the producer charged for the item before building it. A queued
-    /// item's bytes stay charged once, without a gap or a second promise;
-    /// `held` is returned to its ledger when the item is lost.
+    /// Admits one item of `bytes` for `tenant` to the unreserved share without
+    /// waiting, for a producer that must know its item will be queued before
+    /// it does work the item refers to, such as storing an object.
     ///
-    /// Returns whether the item was queued.
-    ///
-    /// # Panics
-    /// Panics when `held` was charged to another ledger than this charging
-    /// outbox's, as [`ByteCharge::merge`] refuses to combine them.
-    pub fn stage_charged(
-        &self,
-        tenant: DataTenantId,
-        item: impl Into<S::Item>,
-        held: ByteCharge,
-    ) -> bool {
-        self.stage_held(tenant, item.into(), Some(held))
-    }
-
-    /// Admits `item` to the unreserved share, taking over its `held` charge,
-    /// or counts it lost and returns `held`.
-    ///
-    /// # Panics
-    /// Panics when `held` was charged to another ledger than this charging
-    /// outbox's.
-    fn stage_held(&self, tenant: DataTenantId, item: S::Item, held: Option<ByteCharge>) -> bool {
-        let bytes = S::weight(&item);
-        let queue = self.queue.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(sender) = queue.as_ref() else {
-            drop(queue);
+    /// Returns `None` when either unreserved limit would be passed, counting
+    /// the item lost with [`LossReason::Shed`] and recording it by
+    /// [`Self::shed`], or once shutdown has begun, counting it lost with
+    /// [`LossReason::Shutdown`]. The producer has then nothing left to stage.
+    #[must_use = "dropping the hold releases the admitted space"]
+    pub fn hold(&self, tenant: DataTenantId, bytes: usize) -> Option<Held<'_, S>> {
+        let closed = self
+            .queue
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none();
+        if closed {
             lose_late::<S>(tenant);
-            return false;
-        };
+            return None;
+        }
         let admission = &self.admission;
-        if admit(
-            &admission.unreserved,
-            1,
-            self.limits.items - self.reservable(),
-        )
-        .is_err()
-        {
-            drop(queue);
+        let item_limit = self.limits.items - self.reservable();
+        if admit(&admission.unreserved, 1, item_limit).is_err() {
             self.shed(tenant);
-            return false;
+            return None;
         }
         let byte_limit = self.limits.bytes - self.reservable_bytes();
         if admit(&admission.unreserved_bytes, bytes, byte_limit).is_err() {
             admission.unreserved.fetch_sub(1, Ordering::AcqRel);
-            drop(queue);
             self.shed(tenant);
-            return false;
+            return None;
         }
-        admission.charge(bytes, held);
-        self.enqueue(sender, tenant, item, Load::one(false, bytes))
+        Some(Held {
+            outbox: self,
+            tenant,
+            bytes,
+        })
     }
 
     /// Counts one shed item of `tenant` and writes a shed record when the
@@ -659,6 +641,9 @@ impl<S: OutboxSink> Outbox<S> {
         self.admission
             .staged_reserved
             .fetch_add(load.reserved, Ordering::AcqRel);
+        self.admission
+            .staged_unreserved_bytes
+            .fetch_add(load.bytes - load.reserved_bytes, Ordering::AcqRel);
         gauge.increment(1.0);
         if sender.send((tenant, item, load)).is_ok() {
             return true;
@@ -667,6 +652,9 @@ impl<S: OutboxSink> Outbox<S> {
         self.admission
             .staged_reserved
             .fetch_sub(load.reserved, Ordering::AcqRel);
+        self.admission
+            .staged_unreserved_bytes
+            .fetch_sub(load.bytes - load.reserved_bytes, Ordering::AcqRel);
         gauge.decrement(1.0);
         self.admission.release(load);
         lose_late::<S>(tenant);
@@ -739,19 +727,19 @@ impl<S: OutboxSink> Outbox<S> {
             self.abandon.cancel();
             self.writer.wait().await;
         }
-        // With the queue closed and the writer gone nothing else moves these
-        // counts, and admission only happens under the queue lock, so the
-        // admitted bytes are exactly the abandoned items'. The caller that
-        // takes a nonzero `pending` owns its reserved part and settles every
-        // share alone.
+        // With the queue closed and the writer gone nothing else moves the
+        // staged counts, which only grow under the queue lock, so they are
+        // exactly the abandoned items'; an unstaged hold or reservation
+        // releases its own share. The caller that takes a nonzero `pending`
+        // settles every share alone.
         let lost = self.pending.swap(0, Ordering::AcqRel);
         if lost == 0 {
             return 0;
         }
         let admission = &self.admission;
         let reserved = admission.staged_reserved.swap(0, Ordering::AcqRel);
-        let reserved_bytes = admission.reserved_bytes.swap(0, Ordering::AcqRel);
-        let bytes = admission.unreserved_bytes.swap(0, Ordering::AcqRel) + reserved_bytes;
+        let reserved_bytes = admission.reserved_bytes.load(Ordering::Acquire);
+        let bytes = admission.staged_unreserved_bytes.swap(0, Ordering::AcqRel) + reserved_bytes;
         admission.release(Load {
             items: lost,
             reserved,
@@ -831,19 +819,98 @@ impl<S: OutboxSink> std::fmt::Debug for Reservation<S> {
     }
 }
 
+/// Unreserved space an [`Outbox`] admitted for one item, from
+/// [`Outbox::hold`].
+///
+/// Staging spends it; dropping it releases the space, so a producer whose work
+/// fails or is cancelled leaves nothing admitted.
+pub struct Held<'a, S: OutboxSink> {
+    /// The outbox the space was admitted in.
+    outbox: &'a Outbox<S>,
+    /// The tenant the item is staged for.
+    tenant: DataTenantId,
+    /// Bytes admitted for the item.
+    bytes: usize,
+}
+
+impl<S: OutboxSink> Held<'_, S> {
+    /// Queues `item` in this space without waiting, handing the outbox
+    /// `charge`, memory the producer charged for the item before building it.
+    ///
+    /// The item is accounted at its own weight: space it does not need is
+    /// released, and an item heavier than its hold is shed, as
+    /// [`Outbox::stage`] sheds, unless the rest of it is admitted too. Its
+    /// bytes stay charged once, without a gap or a second promise, and
+    /// `charge` returns to its ledger when the item is lost.
+    ///
+    /// Returns whether the item was queued. Once shutdown has begun, or if the
+    /// writer is gone, it is counted lost with [`LossReason::Shutdown`]
+    /// and logged.
+    ///
+    /// # Panics
+    /// Panics when `charge` was charged to another ledger than this charging
+    /// outbox's, as [`ByteCharge::merge`] refuses to combine them.
+    pub fn stage(self, item: impl Into<S::Item>, charge: Option<ByteCharge>) -> bool {
+        let item = item.into();
+        let queue = self
+            .outbox
+            .queue
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(sender) = queue.as_ref() else {
+            drop(queue);
+            lose_late::<S>(self.tenant);
+            return false;
+        };
+        let bytes = S::weight(&item);
+        let limit = self.outbox.limits.bytes - self.outbox.reservable_bytes();
+        let grown = bytes.saturating_sub(self.bytes);
+        if admit(&self.outbox.admission.unreserved_bytes, grown, limit).is_err() {
+            drop(queue);
+            self.outbox.shed(self.tenant);
+            return false;
+        }
+        // The queued item owns the space from here, so it is not released.
+        let held = std::mem::ManuallyDrop::new(self);
+        let admission = &held.outbox.admission;
+        admission
+            .unreserved_bytes
+            .fetch_sub(held.bytes.saturating_sub(bytes), Ordering::AcqRel);
+        admission.charge(bytes, charge);
+        held.outbox
+            .enqueue(sender, held.tenant, item, Load::one(false, bytes))
+    }
+}
+
+/// Releases the space of an item that was never staged.
+impl<S: OutboxSink> Drop for Held<'_, S> {
+    /// Returns the item and its bytes to the unreserved share.
+    fn drop(&mut self) {
+        let admission = &self.outbox.admission;
+        admission.unreserved.fetch_sub(1, Ordering::AcqRel);
+        admission
+            .unreserved_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// The two shares an [`Outbox`] admits items and bytes into, shared with its
 /// writer.
 #[derive(Debug, Default)]
 struct Admission {
-    /// Unreserved items not yet written or lost.
+    /// Held unreserved items plus staged ones not yet written or lost.
     unreserved: AtomicUsize,
     /// Unspent reserved slots plus reserved items not yet written or lost.
     reserved: AtomicUsize,
     /// Reserved items pending in the writer, which shutdown releases from
     /// `reserved` when it abandons them.
     staged_reserved: AtomicUsize,
-    /// Bytes of unreserved items not yet written or lost.
+    /// Bytes of held unreserved items plus staged ones not yet written or
+    /// lost.
     unreserved_bytes: AtomicUsize,
+    /// Bytes of unreserved items pending in the writer, which shutdown
+    /// releases from `unreserved_bytes` when it abandons them.
+    staged_unreserved_bytes: AtomicUsize,
     /// Bytes of reserved items not yet written or lost; unspent slots hold
     /// none.
     reserved_bytes: AtomicUsize,
@@ -1376,6 +1443,9 @@ impl<S: OutboxSink> OutboxWriter<S> {
         self.admission
             .staged_reserved
             .fetch_sub(load.reserved, Ordering::AcqRel);
+        self.admission
+            .staged_unreserved_bytes
+            .fetch_sub(load.bytes - load.reserved_bytes, Ordering::AcqRel);
         self.admission.release(load);
         if self.pending.fetch_sub(load.items, Ordering::AcqRel) == load.items {
             self.idle.notify_waiters();
@@ -2610,17 +2680,65 @@ mod tests {
         let tenant = DataTenantId::new_v7();
         state.lock().expect("unpoisoned").hanging.insert(tenant);
 
-        assert!(outbox.stage_charged(tenant, 50_u32, memory.charge_infallible(30)));
+        let stage = |item: u32, charge| {
+            outbox
+                .hold(tenant, item as usize)
+                .is_some_and(|held| held.stage(item, Some(charge)))
+        };
+        assert!(stage(50, memory.charge_infallible(30)));
         assert_eq!(memory.used(), 50, "a smaller charge is topped up once");
-        assert!(outbox.stage_charged(tenant, 20_u32, memory.charge_infallible(35)));
+        assert!(stage(20, memory.charge_infallible(35)));
         assert_eq!(memory.used(), 70, "a larger charge is trimmed to weight");
-        assert!(!outbox.stage_charged(tenant, 60_u32, memory.charge_infallible(60)));
+        assert!(!stage(60, memory.charge_infallible(60)));
         assert_eq!(memory.used(), 70, "a shed item returns its charge");
 
         state.lock().expect("unpoisoned").hanging.clear();
         hang.notify_one();
         assert_eq!(outbox.settle(within(10)).await, 0);
         assert_eq!(memory.used(), 0, "written items return their bytes");
+    }
+
+    /// Held space counts against the unreserved limits until it is staged or
+    /// dropped, a staged item is accounted at its own weight, and shutdown
+    /// releases abandoned items without touching space still held.
+    ///
+    /// # Panics
+    /// Panics when held space is given away, a release is missed, or a share
+    /// does not settle at zero.
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_space_is_kept_until_staged_or_dropped() {
+        let sink = MemorySink::default();
+        let state = Arc::clone(&sink.state);
+        // Unreserved staging holds 100 bytes.
+        let outbox = Outbox::new(
+            sink,
+            4,
+            OutboxLimits {
+                items: 1_024,
+                bytes: 400,
+            },
+        );
+        let tenant = DataTenantId::new_v7();
+        state.lock().expect("unpoisoned").hanging.insert(tenant);
+
+        let held = outbox.hold(tenant, 80).expect("the share is free");
+        assert!(!outbox.stage(tenant, 30_u32), "held bytes are taken");
+        drop(held);
+        let held = outbox.hold(tenant, 80).expect("a drop releases the space");
+        assert!(held.stage(20_u32, None));
+        let small = outbox.hold(tenant, 10).expect("bytes are left");
+        assert!(!small.stage(90_u32, None), "growth is admitted or shed");
+        let late = outbox
+            .hold(tenant, 80)
+            .expect("a staged item keeps only its own weight");
+
+        assert_eq!(outbox.shutdown(Instant::now()).await, 1);
+        let bytes = &outbox.admission.unreserved_bytes;
+        assert_eq!(bytes.load(Ordering::Acquire), 80, "only the hold remains");
+        assert!(!late.stage(80_u32, None), "shutdown takes nothing more");
+        assert_eq!(bytes.load(Ordering::Acquire), 0);
+        assert_eq!(outbox.admission.unreserved.load(Ordering::Acquire), 0);
+        assert!(outbox.hold(tenant, 1).is_none());
     }
 
     /// Large items shed on bytes before the item limit is reached, small ones

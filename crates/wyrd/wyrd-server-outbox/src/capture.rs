@@ -308,8 +308,10 @@ impl CallCapture {
         self.payload_bytes() + self.objects.bytes()
     }
 
-    /// Encoded bytes of both selected payloads.
-    fn payload_bytes(&self) -> usize {
+    /// Encoded bytes of both selected payloads: what [`Self::content_bytes`]
+    /// is once [`Self::persist`] has released the referenced objects.
+    #[must_use]
+    pub fn payload_bytes(&self) -> usize {
         [&self.request, &self.response]
             .into_iter()
             .flatten()

@@ -5135,6 +5135,67 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
     );
 }
 
+/// A binary answer whose record finds no staging space stores no object, so
+/// nothing is retained that no row references, and the same content is stored
+/// with its row once space returns.
+///
+/// # Panics
+/// Panics when a call fails, a shed record leaves an object, or the recovered
+/// call's object or row is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shed_binary_capture_stores_no_object() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let (state, scribe) = crate::state::test_support::attach_recording_scribe(
+        replica_with_fixture_catalog(&fixture, dispatch.clone()).await,
+    );
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    capture_payload(&state, tenant).await;
+    let caller = invoker(tenant, 1, [open_access()]);
+    let digest = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(PAYLOAD_OBJECT_BYTES))
+    );
+    let wyrd_storage::settings::BackendConfig::Local { root } = state.storage.backend_config()
+    else {
+        panic!("the test replica stores locally");
+    };
+    let object = root.join(
+        &object_path(tenant, &digest)
+            .expect("the digest derives a key")
+            .full,
+    );
+    let speak = async || {
+        dispatch.push(Step::Return(media_completed(PAYLOAD_OBJECT_BYTES)));
+        let answered = GatewayInvocation::new(&state)
+            .invoke(&caller, request("dep-a/a", None, Duration::from_secs(10)))
+            .await
+            .expect("saturation never fails the call");
+        settle_gateway_tasks(&state).await;
+        answered.call_id
+    };
+    drain_gateway(&state).await;
+
+    let outbox = state.bifrost.scribe_outbox();
+    let full: Vec<_> = std::iter::from_fn(|| outbox.hold(tenant, 0)).collect();
+    speak().await;
+    let health = state.gateway.recorder().health(tenant);
+    assert_eq!((health.staged, health.dropped), (0, 1));
+    assert_eq!(health.last_drop_reason.as_deref(), Some("shed"));
+    assert!(!object.exists(), "a shed record stores no object");
+
+    drop(full);
+    let recorded = speak().await;
+    drain_gateway(&state).await;
+    captured(&scribe, recorded);
+    assert!(scribe.published().contains(&digest));
+    assert_eq!(
+        std::fs::read(&object).expect("the recorded object is stored"),
+        PAYLOAD_OBJECT_BYTES
+    );
+}
+
 /// Proves post-response capture work is bounded by the admitted call's
 /// absolute deadline. With the captured object's storage read parked on a
 /// FIFO, the call still answers, its payload is dropped once as

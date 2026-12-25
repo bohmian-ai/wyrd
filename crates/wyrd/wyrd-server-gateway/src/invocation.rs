@@ -1265,6 +1265,7 @@ impl<'a> GatewayInvocation<'a> {
         mut facts: CallFacts,
     ) {
         let tenant = call.tenant;
+        let outbox = state.bifrost.scribe_outbox();
         let work = async {
             let mut unavailable = None;
             if selects(&facts.policy, GatewayPayloadField::Request) {
@@ -1280,30 +1281,26 @@ impl<'a> GatewayInvocation<'a> {
             if let Some(drop) = unavailable {
                 capture.drop_payload(drop);
             }
+            // The record's space comes first: a shed record must not leave
+            // stored objects that no row references.
+            let Some(held) = outbox.hold(tenant, capture.payload_bytes()) else {
+                return Err(CaptureDrop::Shed);
+            };
             match tokio::time::timeout_at(call.deadline, capture.persist(&state.storage)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(drop)) => capture.drop_payload(drop),
                 Err(_) => capture.drop_payload(CaptureDrop::Unavailable),
             }
-            Ok(capture)
+            let payload = capture.payload_drop();
+            let custody = capture.take_custody();
+            if held.stage(capture, custody) {
+                payload.map_or(Ok(()), Err)
+            } else {
+                Err(CaptureDrop::Shed)
+            }
         }
         .instrument(tracing::debug_span!("gateway.capture"));
-        let result = match work.await {
-            Ok(mut capture) => {
-                let payload = capture.payload_drop();
-                let outbox = state.bifrost.scribe_outbox();
-                let staged = match capture.take_custody() {
-                    Some(custody) => outbox.stage_charged(tenant, capture, custody),
-                    None => outbox.stage(tenant, capture),
-                };
-                if staged {
-                    payload.map_or(Ok(()), Err)
-                } else {
-                    Err(CaptureDrop::Shed)
-                }
-            }
-            Err(drop) => Err(drop),
-        };
+        let result = work.await;
         record(state.gateway.recorder(), tenant, call.call_id, result);
     }
 

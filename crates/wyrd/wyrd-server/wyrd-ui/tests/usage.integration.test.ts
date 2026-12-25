@@ -59,13 +59,13 @@ async function signedIn(member: Member, workspace = tenant): Promise<{ page: Pag
 /**
  * Once the page has settled, everything it sent since the last call was
  * `reports` usage reports of `workspace`, plus the shell's session and profile
- * reads when it was a `cold` entry, beside its own document, modules and
+ * reads and the one page load when it was a `cold` entry, beside modules and
  * assets: no other product read, and nothing to another origin. Returns the
  * reports.
  */
 async function settledReads(recorder: SpaRequestRecorder, reports: number, { cold = false, workspace = tenant } = {}): Promise<URL[]> {
   await recorder.waitForSettled();
-  const sent = recorder.all().map(({ method, path, category, resourceType }) => ({ method, path, category, resourceType }));
+  const sent = recorder.all().map(({ method, path, category }) => ({ method, path, category }));
   const product = sent.filter(({ category }) => category === 'product');
   const profile = cold ? [`GET /v1/tenants/${workspace}/principals/me`] : [];
   expect(product.map(({ method, path }) => `${method} ${path.split('?')[0]}`).sort()).toEqual([
@@ -75,7 +75,8 @@ async function settledReads(recorder: SpaRequestRecorder, reports: number, { col
   recorder.assertProductBudget({ maxWaves: Math.max(reports, cold ? 1 : 0) });
   expect(recorder.byCategory('session').length, 'session reads').toBe(cold ? 1 : 0);
   expect(recorder.byCategory('external'), 'nothing leaves this origin').toEqual([]);
-  expect(sent.filter(({ category, resourceType }) => category === 'other' && resourceType !== 'document')).toEqual([]);
+  const document = cold ? [`GET /t/${workspace}/settings/usage`] : [];
+  expect(sent.filter(({ category }) => category === 'other').map(({ method, path }) => `${method} ${path}`), 'page loads').toEqual(document);
   recorder.reset();
   return product.filter(({ path }) => path.includes('/usage')).map(({ path }) => new URL(path, origin));
 }
@@ -224,14 +225,17 @@ test('available: a usage-only member reads, switches and exports exact usage for
   await settledReads(recorder, 0);
   expect(await source('Traces').getAttribute('aria-pressed'), 'the hidden source stays hidden').toBe('false');
 
-  // The session is this workspace's alone: another's page asks who is signed in there and how to sign in, and nothing else.
+  // The session is this workspace's alone: another's page asks who is signed in there, loads its sign-in page and asks how to sign in, and nothing else.
   await page.goto(usagePage(otherTenant));
   await page.waitForURL((url) => url.pathname === `/t/${otherTenant}/login`);
   await recorder.waitForSettled();
   expect(await region(page, 'Accepted ingress').count()).toBe(0);
-  const asked = recorder.all().filter(({ category, resourceType }) => !['module', 'asset'].includes(category) && resourceType !== 'document');
+  expect(recorder.byCategory('external'), 'nothing leaves this origin').toEqual([]);
+  const asked = recorder.all().filter(({ category }) => !['module', 'asset'].includes(category));
   expect(asked.map(({ method, path }) => `${method} ${path}`)).toEqual([
+    `GET /t/${otherTenant}/settings/usage`,
     `GET /auth/browser/session?tenant=${otherTenant}`,
+    `GET /t/${otherTenant}/login?next=${encodeURIComponent(`/t/${otherTenant}/settings/usage`)}`,
     `GET /auth/browser/methods?tenant=${otherTenant}`,
   ]);
   await page.context().close();

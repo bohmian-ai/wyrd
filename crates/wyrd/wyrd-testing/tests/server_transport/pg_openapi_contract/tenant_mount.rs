@@ -10,8 +10,8 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 /// discovery and permissions, cancelling a platform re-authentication,
 /// workspace reservation, the Home, Gateway usage, Observe, usage summary and
 /// Verify reads, short links, the stored-object listing, Bifrost bulk load,
-/// and notification destinations with their test send.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 46] = [
+/// Experiment console reads, and notification destinations with their test send.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 51] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
@@ -28,6 +28,11 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 46] = [
     "DELETE /v1/tenants/{tenantKey}/destinations/{destination_id}",
     "GET /v1/tenants/{tenantKey}/destinations/{destination_id}",
     "PATCH /v1/tenants/{tenantKey}/destinations/{destination_id}",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/compare",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/metric-histories",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/{run_id}/hardware",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/{run_id}/table-preview",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/{run_id}/tables",
     "POST /v1/tenants/{tenantKey}/observe/attributes",
     "POST /v1/tenants/{tenantKey}/observe/logs/detail",
     "POST /v1/tenants/{tenantKey}/observe/logs/search",

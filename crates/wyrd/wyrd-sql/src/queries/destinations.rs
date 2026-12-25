@@ -207,3 +207,80 @@ impl DestinationRow {
         })
     }
 }
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::FIND_SQL;
+    use crate::queries::operator_connections::pg_tests::assert_seeks_names;
+
+    /// Under the tenant policy, with 20,000 analyzed destinations of another
+    /// tenant and 300 of this one, reading one or fifty destinations by name
+    /// seeks the tenant name key: no sequential scan and no sort.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan scans or sorts the destinations.
+    #[tokio::test]
+    async fn named_destinations_seek_the_tenant_name_key() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let neighbor = fixture
+            .seed_additional_tenant("destination-plan-neighbor")
+            .await
+            .expect("neighbor tenant");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        for (tenant, count) in [
+            (neighbor.as_uuid(), 20_000),
+            (fixture.data_tenant_id().as_uuid(), 300),
+        ] {
+            sqlx::query(
+                "INSERT INTO wyrd.operator_connections
+                     (connection_id, data_tenant_id, provider, name, config, secret_ciphertext,
+                      secret_version, sub_principal_id, act_principal_id, updated_by,
+                      created_at, updated_at)
+                 VALUES (gen_random_uuid(), $1, 'slack', 'ops',
+                         '{\"provider\":\"slack\",\"workspace_id\":\"T1\"}', '\\x07', 1,
+                         gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), now(), now())",
+            )
+            .bind(tenant)
+            .execute(&mut *seed)
+            .await
+            .expect("connection seeds");
+            sqlx::query(
+                "INSERT INTO wyrd.destinations
+                     (data_tenant_id, destination_id, name, provider, connection_name, channel,
+                      sub_principal_id, act_principal_id, updated_by, created_at, updated_at)
+                 SELECT $1, gen_random_uuid(), format('alerts-%s', g), 'slack', 'ops',
+                        '{\"kind\":\"slack\",\"connection\":\"ops\",\"channel_id\":\"C1\",\"text\":\"t\"}',
+                        gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), now(), now()
+                   FROM generate_series(1, $2) AS g",
+            )
+            .bind(tenant)
+            .bind(count)
+            .execute(&mut *seed)
+            .await
+            .expect("destinations seed");
+        }
+        sqlx::query("ANALYZE wyrd.destinations")
+            .execute(&mut *seed)
+            .await
+            .expect("analyze");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for count in [1, 50] {
+            let names: Vec<String> = (1..=count).map(|n| format!("alerts-{n}")).collect();
+            let (Json(plan),): (Json<Value>,) =
+                sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {FIND_SQL}")))
+                    .bind(&names)
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("named read explains");
+            assert_seeks_names(&plan, "destinations_data_tenant_id_name_key");
+        }
+    }
+}

@@ -3837,6 +3837,34 @@ async fn seed_binding_dependencies(server: &WyrdTestServer) {
     .await;
 }
 
+/// Create the connection `body` describes through the public route as the
+/// administrator `jwt`; returns its identity.
+///
+/// # Panics
+/// Panics when the create is refused or answers no identity.
+async fn connect(
+    server: &WyrdTestServer,
+    jwt: &str,
+    body: &Value,
+) -> wyrd_spec::ids::OperatorConnectionId {
+    let response = server
+        .oneshot_authenticated(
+            jwt,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/tenants/test-tenant-1/operator-connections")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("connection request builds"),
+        )
+        .await
+        .expect("connection create responds");
+    let status = response.status();
+    let view = response_json(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    serde_json::from_value(view["connection_id"].clone()).expect("the view names its identity")
+}
+
 /// Create the `ops-slack` connection through the public route and store the
 /// `ops-alerts` destination that posts `text` through it.
 ///
@@ -3851,23 +3879,13 @@ async fn seed_alerts(server: &WyrdTestServer, text: &str) -> wyrd_spec::ids::Des
     else {
         panic!("user bootstrap returned a non-user principal");
     };
-    let response = server
-        .oneshot_authenticated(
-            &jwt,
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/tenants/test-tenant-1/operator-connections")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "provider": "slack", "name": "ops-slack", "workspace_id": "T0001",
-                            "bot_token": "xoxb-registry-tests" })
-                    .to_string(),
-                ))
-                .expect("connection request builds"),
-        )
-        .await
-        .expect("connection create responds");
-    assert_eq!(response.status(), StatusCode::CREATED);
+    connect(
+        server,
+        &jwt,
+        &json!({ "provider": "slack", "name": "ops-slack", "workspace_id": "T0001",
+                 "bot_token": "xoxb-registry-tests" }),
+    )
+    .await;
     server
         .seed_destination(
             "ops-alerts",
@@ -4610,10 +4628,13 @@ async fn every_accepted_binding_holds_its_destination() {
     server.shutdown().await.expect("test server shuts down");
 }
 
-/// Declaring 50 destination reactions as a caller granted each destination
-/// singly costs exactly the statements declaring one does: one destination
-/// read and one connection read to authorize and validate, one of each to
-/// fence, and one write of every reference.
+/// Declaring 50 reactions costs exactly the statements declaring one does.
+///
+/// A caller granted each destination singly costs one destination read and
+/// one connection read to authorize and validate, one of each to fence, and
+/// one write of every reference. A caller granted each HTTP connection singly
+/// and naming a different one in every request costs the same two connection
+/// reads, and reads and references no destination.
 ///
 /// # Panics
 /// Panics when the server or a seed fails, a declaration is refused, or
@@ -4658,19 +4679,88 @@ async fn reactions_cost_the_same_however_many_are_declared() {
     else {
         panic!("user bootstrap returned a non-user principal");
     };
+    let alerts: Vec<Value> = names
+        .iter()
+        .map(|name| json!({ "kind": "destination", "destination": name }))
+        .collect();
+    assert_eq!(
+        reaction_costs(&server, &capture, &jwt, "vb-alerts", &alerts).await,
+        (2, 2, 1)
+    );
+
+    let Bootstrap::User { jwt: admin, .. } = server
+        .bootstrap_user("hooks-admin", &["admin"])
+        .await
+        .expect("administrator bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let mut grants = vec![
+        wyrd_runtime::Permission::card_write(),
+        wyrd_runtime::Permission::destinations_invoke(),
+    ];
+    let mut hooks = Vec::new();
+    for n in 0..50 {
+        let name = format!("hooks-{n}");
+        let origin = format!("https://hooks-{n}.example.test");
+        let connection = connect(
+            &server,
+            &admin,
+            &json!({ "provider": "http", "name": name, "origin": origin,
+                     "auth": { "scheme": "header", "name": "X-Api-Key", "value": "hook-key" } }),
+        )
+        .await;
+        grants.push(wyrd_runtime::Permission::connection(
+            connection,
+            wyrd_spec::auth::Action::Use,
+        ));
+        hooks.push(json!({
+            "kind": "http", "method": "post", "url": format!("{origin}/failed"),
+            "auth": { "scheme": "header", "name": "x-api-key", "connection": name }
+        }));
+    }
+    server
+        .seed_role("vb_each_hook", &grants)
+        .await
+        .expect("role seeds");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("vb-hook-budget", &["vb_each_hook"])
+        .await
+        .expect("caller bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    assert_eq!(
+        reaction_costs(&server, &capture, &jwt, "vb-hooks", &hooks).await,
+        (0, 2, 0)
+    );
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// Declare the first and then all of `reactions` as `jwt`, on Services named
+/// after `prefix`, and prove both cost the same statements; returns how many
+/// read destinations, read connections, and write destination references.
+///
+/// # Panics
+/// Panics when a declaration is refused or the two costs differ.
+async fn reaction_costs(
+    server: &WyrdTestServer,
+    capture: &StatementCapture,
+    jwt: &str,
+    prefix: &str,
+    reactions: &[Value],
+) -> (usize, usize, usize) {
     let mut costs = Vec::new();
-    for (name, count) in [("vb-warm", 1), ("vb-one", 1), ("vb-fifty", 50)] {
-        let on_failure: Vec<Value> = names[..count]
-            .iter()
-            .map(|destination| json!({ "kind": "destination", "destination": destination }))
-            .collect();
+    // Authentication reads are cached after the first request.
+    for (label, count) in [("warm", 1), ("one", 1), ("all", reactions.len())] {
+        let name = format!("{prefix}-{label}");
         let request = request_with_body(
             &format!("{name}-operation"),
-            reacting_body(name, &json!(on_failure)),
+            reacting_body(&name, &json!(reactions[..count])),
         );
         capture.take();
         let response = server
-            .oneshot_authenticated(&jwt, request)
+            .oneshot_authenticated(jwt, request)
             .instrument(tracing::info_span!("reactions.request"))
             .await
             .expect("declaration responds");
@@ -4696,8 +4786,7 @@ async fn reactions_cost_the_same_however_many_are_declared() {
         ));
     }
     assert_eq!(costs[1], costs[2], "the cost does not grow with reactions");
-    assert_eq!((costs[2].1, costs[2].2, costs[2].3), (2, 2, 1));
-    server.shutdown().await.expect("test server shuts down");
+    (costs[2].1, costs[2].2, costs[2].3)
 }
 
 /// A declaration persists only the objects it was authorized for: while its

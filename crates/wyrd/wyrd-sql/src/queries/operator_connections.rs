@@ -380,13 +380,13 @@ where
 }
 
 #[cfg(test)]
-mod pg_tests {
+pub(in crate::queries) mod pg_tests {
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use sqlx::types::{Json, Uuid};
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::LIST_SQL;
+    use super::{FIND_VIEWS_SQL, LIST_SQL};
 
     /// The node types of `plan` and every relation it scans sequentially.
     fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
@@ -402,10 +402,38 @@ mod pg_tests {
         (types, scans)
     }
 
+    /// Assert `plan` reads its table only by seeking `index` on `name`, with
+    /// no sequential scan and no sort anywhere.
+    ///
+    /// # Panics
+    /// Panics when the plan scans, sorts, reads another index, or uses the
+    /// index without the name.
+    pub(in crate::queries) fn assert_seeks_names(plan: &Value, index: &str) {
+        let (types, scans) = shape(plan);
+        assert!(scans.is_empty(), "{plan}");
+        assert!(
+            !types
+                .iter()
+                .any(|kind| kind == "Sort" || kind == "Incremental Sort"),
+            "{plan}"
+        );
+        let mut seeks = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            if let Some(used) = node["Index Name"].as_str() {
+                let on = node["Index Cond"].as_str().unwrap_or_default();
+                seeks.push((used, on.contains("(name = ")));
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        assert_eq!(seeks, [(index, true)], "{plan}");
+    }
+
     /// Under the tenant policy, with 20,000 analyzed connections of another
     /// tenant and 300 of this one, a connection page, first or continued,
     /// reads connections on the tenant (provider, name) key in order, and the
-    /// resume key by its primary key: no sequential scan and no sort.
+    /// resume key by its primary key: no sequential scan and no sort. Reading
+    /// one or fifty connections by name seeks the same key once per name.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
@@ -459,6 +487,21 @@ mod pg_tests {
             let (types, scans) = shape(&plan);
             assert!(scans.is_empty(), "{plan}");
             assert!(!types.contains(&Value::from("Sort")), "{plan}");
+        }
+        for count in [1, 50] {
+            let names: Vec<String> = (1..=count).map(|n| format!("ops-{n}")).collect();
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN (FORMAT JSON) {FIND_VIEWS_SQL}"
+            )))
+            .bind(vec!["slack"; names.len()])
+            .bind(&names)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("named read explains");
+            assert_seeks_names(
+                &plan,
+                "operator_connections_data_tenant_id_provider_name_key",
+            );
         }
     }
 }

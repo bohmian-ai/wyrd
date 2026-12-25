@@ -6,7 +6,9 @@
 //! on one connection is decided on that connection. Each decision is staged on the process audit outbox
 //! before the operation runs. Secrets are sealed by [`OperatorSecrets`] before
 //! any transaction opens, writes are fenced on the exact row they were
-//! prepared from, and no operation returns or logs a secret.
+//! prepared from, and no operation returns or logs a secret. The notification
+//! destinations that send through these connections extend the same owner in
+//! [`super::destinations`].
 
 use wyrd_runtime::{Action, Permission};
 use wyrd_spec::error::WyrdError;
@@ -78,7 +80,7 @@ enum Change {
 /// Owner of Operator connection management for one request.
 pub struct OperatorConnectionControl<'a> {
     /// Server state providing tenant connections, authorization, audit, and keys.
-    state: &'a PlatformState,
+    pub(super) state: &'a PlatformState,
 }
 
 impl<'a> OperatorConnectionControl<'a> {
@@ -366,7 +368,7 @@ impl<'a> OperatorConnectionControl<'a> {
     /// # Errors
     /// Returns [`WyrdError::PermissionDeniedRbac`] when the caller lacks
     /// `required`.
-    fn authorize(
+    pub(super) fn authorize(
         &self,
         caller: &Caller,
         required: &Permission,
@@ -386,7 +388,7 @@ impl<'a> OperatorConnectionControl<'a> {
 
 /// Postgres-backed proofs for the redacted Operator connection directory.
 #[cfg(test)]
-mod pg_tests {
+pub(super) mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
     use wyrd_runtime::Permission;
     use wyrd_spec::error::WyrdError;
@@ -402,7 +404,7 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when the insert fails.
-    async fn seed(fixture: &PgFixture, from: i32, count: i32) {
+    pub(in crate::operators) async fn seed(fixture: &PgFixture, from: i32, count: i32) {
         let superuser = fixture.superuser_pool().expect("superuser pool");
         sqlx::query(
             "INSERT INTO wyrd.operator_connections
@@ -423,7 +425,7 @@ mod pg_tests {
     }
 
     /// A user of the fixture tenant holding exactly `permissions`.
-    fn caller(fixture: &PgFixture, permissions: &[Permission]) -> Caller {
+    pub(in crate::operators) fn caller(fixture: &PgFixture, permissions: &[Permission]) -> Caller {
         let tenant = fixture.data_tenant_id();
         Caller {
             data_tenant_id: tenant,

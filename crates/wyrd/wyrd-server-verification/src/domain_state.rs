@@ -191,6 +191,7 @@ pub(crate) mod test_support {
 
     use super::{VerificationState, VerificationStateInner};
     use crate::external_mcp::ExternalMcp;
+    use crate::operators::{OperatorDelivery, ProviderEndpoints};
     use crate::runtime::{RuntimeLimits, Verification};
 
     /// Process-lifetime fixture database, catalog and storage shared by this
@@ -417,6 +418,10 @@ pub(crate) mod test_support {
             Arc::clone(bifrost.scribe_outbox()),
             None,
             RuntimeLimits::default().execution_timeout,
+            OperatorDelivery::new(
+                DeploymentProfile::Development.screened_http(),
+                ProviderEndpoints::default(),
+            ),
         ));
         let external_mcp = Arc::new(ExternalMcp::new(
             Arc::clone(&postgres),

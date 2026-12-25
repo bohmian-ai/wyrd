@@ -339,14 +339,14 @@ pub async fn session(
     if let Some(ref tenant) = query.tenant {
         if let Some(value) = select_session_cookie(&headers, tenant)? {
             match live_view(&sessions, Some(tenant), &value).await? {
-                Some(view) => live.push(view),
+                Some(view) => live.push(state.offering_billing(view)),
                 None => dead.push(Some(tenant.clone())),
             }
         }
     } else {
         for (label, value) in session_cookies(&headers) {
             match live_view(&sessions, label.as_ref(), &value).await? {
-                Some(view) => live.push(view),
+                Some(view) => live.push(state.offering_billing(view)),
                 None => dead.push(label),
             }
         }
@@ -485,7 +485,7 @@ pub async fn password_signup(
     let created = sessions
         .password_signup(request, request_id(id).as_str())
         .await?;
-    signed_in_view(&sessions, &origin, StatusCode::CREATED, &created).await
+    signed_in_view(&state, &sessions, &origin, StatusCode::CREATED, &created).await
 }
 
 /// `POST /auth/browser/password/login` — sign a local User in.
@@ -533,7 +533,7 @@ pub async fn password_login(
     let created = sessions
         .password_login(request, source, request_id(id).as_str())
         .await?;
-    signed_in_view(&sessions, &origin, StatusCode::OK, &created).await
+    signed_in_view(&state, &sessions, &origin, StatusCode::OK, &created).await
 }
 
 /// `POST /auth/browser/password/change` — change the selected tenant's
@@ -1114,12 +1114,13 @@ pub(crate) fn method_unavailable(method: &str) -> WyrdErrorResponse {
 /// # Errors
 /// Returns the refusals of [`BrowserSessions::view`].
 async fn signed_in_view(
+    state: &PlatformState,
     sessions: &BrowserSessions,
     origin: &Url,
     status: StatusCode,
     created: &CreatedBrowserSession,
 ) -> Result<Response, WyrdErrorResponse> {
-    let view = sessions.view(&created.session).await?;
+    let view = state.offering_billing(sessions.view(&created.session).await?);
     Ok(with_cookies(
         status,
         vec![set_session_cookie(origin, &view.tenant, &created.cookie)],

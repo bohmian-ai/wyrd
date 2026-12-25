@@ -102,6 +102,16 @@ impl GatewayCapture {
     /// # Errors
     /// Returns a mock URL or server start error.
     pub async fn start() -> Result<Self, GatewayCaptureError> {
+        Self::start_with(WyrdTestServer::builder()).await
+    }
+
+    /// [`Self::start`] with a server `builder` already carrying other options.
+    ///
+    /// # Errors
+    /// Returns a mock URL or server start error.
+    pub async fn start_with(
+        builder: crate::WyrdTestServerBuilder,
+    ) -> Result<Self, GatewayCaptureError> {
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
@@ -118,7 +128,7 @@ impl GatewayCapture {
             .mount(&upstream)
             .await;
         let server = Box::pin(
-            WyrdTestServer::builder()
+            builder
                 .with_gateway_provider_root_for_test(Url::parse(&upstream.uri())?)
                 .start_bound(),
         )

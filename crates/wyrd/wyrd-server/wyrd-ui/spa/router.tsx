@@ -58,6 +58,7 @@ import {
   type UsageSearch,
   type VerifySearch,
 } from './lib/investigation';
+import { parseGuideSearch } from './features/guides/guide-search';
 import { parseDirectorySearch } from './features/platform/directory-search';
 import { parsePerformanceSearch, parseServerTraceSearch } from './features/platform/performance-search';
 import { selectedSessionQueryOptions } from './lib/queries';
@@ -341,6 +342,15 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
+  const guidesEntry = createGuardedLoader(() => import('./features/guides/GuidesPage'), getRouter);
+  const tenantGuidesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/getting-started',
+    validateSearch: parseGuideSearch,
+    beforeLoad: guidesEntry.guard,
+    component: () => guidesEntry.render({}),
+  });
+
   const verifyEntry = createGuardedLoader(() => import('./features/verify/VerifyPage'), getRouter);
   const tenantVerifyRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -593,6 +603,18 @@ export function createSpaRouter(controller: SessionController) {
     component: () => secretsEntry.render({}),
   });
 
+  const notificationsEntry = createGuardedLoader(() => import('./routes/tenant/NotificationsPage'), getRouter);
+  const tenantNotificationsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/integrations/notifications',
+    validateSearch: (search: Record<string, unknown>) => ({
+      after: optionalText(search.after),
+      destination: optionalText(search.destination),
+    }),
+    beforeLoad: notificationsEntry.guard,
+    component: () => notificationsEntry.render({}),
+  });
+
   const expirationEntry = createGuardedLoader(() => import('./routes/tenant/ExpirationPage'), getRouter);
   const tenantExpirationRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -743,6 +765,7 @@ export function createSpaRouter(controller: SessionController) {
     tenantContactVerifyRoute,
     tenantLayoutRoute.addChildren([
       tenantHomeRoute,
+      tenantGuidesRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
       tenantPeopleRoute,
@@ -751,6 +774,7 @@ export function createSpaRouter(controller: SessionController) {
       tenantGatewayRoute,
       tenantSignInRoute,
       tenantSecretsRoute,
+      tenantNotificationsRoute,
       tenantExpirationRoute,
       tenantIntegrationsRoute,
       tenantUsageRoute,

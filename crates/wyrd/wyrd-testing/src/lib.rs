@@ -1,6 +1,8 @@
 //! Shared Wyrd integration-test harness.
 
 pub mod bifrost;
+/// A loopback billing authority for hosted subscription journeys.
+pub mod billing;
 pub mod gateway_capture;
 pub mod gateway_harness;
 /// A loopback GitHub for GitHub App connection journeys.

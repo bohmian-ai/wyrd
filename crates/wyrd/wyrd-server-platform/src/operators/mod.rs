@@ -1,5 +1,7 @@
-//! Tenant Operator connections control plane and routes.
+//! Tenant Operator connections and notification destinations control plane and
+//! routes.
 
+pub mod destinations;
 pub mod routes;
 pub mod service;
 

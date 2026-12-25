@@ -74,11 +74,11 @@ const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN
 const CHECK: &[u8] = b"def main(x):\n    return x + 1\n";
 
 /// A bound server holding one registered two-file Artifact.
-struct Registered {
+pub(crate) struct Registered {
     /// The server; dropping it stops the server.
-    server: WyrdTestServer,
+    pub(crate) server: WyrdTestServer,
     /// The Artifact's exact reference, UID included.
-    card: CardRef,
+    pub(crate) card: CardRef,
 }
 
 impl Registered {
@@ -86,7 +86,7 @@ impl Registered {
     ///
     /// # Panics
     /// Panics when the server, bootstrap, load, or registration fails.
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         Self::start_with(WyrdTestServer::builder()).await
     }
 
@@ -137,7 +137,7 @@ impl Registered {
     ///
     /// # Panics
     /// Panics when bootstrap, load, or registration fails.
-    async fn plot(&self) -> CardRef {
+    pub(crate) async fn plot(&self) -> CardRef {
         use base64::Engine as _;
         let temp = tempfile::tempdir().expect("loader workspace creates");
         let png = base64::engine::general_purpose::STANDARD

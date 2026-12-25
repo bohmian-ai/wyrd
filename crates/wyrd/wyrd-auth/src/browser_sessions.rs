@@ -293,6 +293,7 @@ impl BrowserSessions {
                     .flatten()
                     .unwrap_or_default(),
             ),
+            hosted_billing: false,
             expires_at: session.expires_at,
         })
     }

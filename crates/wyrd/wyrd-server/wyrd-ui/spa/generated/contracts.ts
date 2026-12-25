@@ -1424,6 +1424,12 @@ export interface BrowserSessionView {
    */
   readonly expires_at: string;
   /**
+   * Whether this principal can manage a hosted subscription here: the
+   * deployment has a billing authority and the principal administers the
+   * workspace. Informational only; every billing route checks again.
+   */
+  readonly hosted_billing: boolean;
+  /**
    * The principal's current operations as `resource:action` names,
    * resolved for this request; informational only, never authority.
    */
@@ -1502,6 +1508,23 @@ export type BudgetedResource = "bifrost_ingress" | "object_storage";
  * vocabulary, so a name is either a built-in everywhere or nowhere.
  */
 export type BuiltinTool = "cards.list" | "cards.get" | "bifrost.list_tables" | "bifrost.describe_table" | "bifrost.query" | "fs.list" | "fs.read" | "fs.search" | "fs.extract" | "fs.write" | "code.run" | "publish" | "artifacts.list_files" | "artifacts.download" | "artifacts.open" | "experiments.search_runs" | "experiments.list_artifacts";
+
+/**
+ * Exact amount per explicit byte quantity.
+ *
+ * Cost is `bytes * amount / per_bytes`, in the parent pricing currency;
+ * `per_bytes` of 1073741824 prices per GiB.
+ */
+export interface ByteRate {
+  /**
+   * Amount per `per_bytes`; zero is valid.
+   */
+  readonly amount: Decimal;
+  /**
+   * Byte denominator of `amount`.
+   */
+  readonly per_bytes: number;
+}
 
 /**
  * What executed one Agent, code, extract, or drift block.
@@ -1667,6 +1690,16 @@ export interface CardFilePreviewRequest {
    * What part of the file to read.
    */
   readonly selection: ArtifactSelection2;
+}
+
+/**
+ * A filter on a Run's registered Cards.
+ */
+export interface CardFilter {
+  /**
+   * Exact registered Model or Data Card.
+   */
+  readonly card: CardRef;
 }
 
 /**
@@ -2315,6 +2348,56 @@ export type CommitSha = string;
  */
 export type CompactionTypeWire = "auto" | "full" | "small-files" | "files-with-delete";
 
+/**
+ * Request to read selected Runs of one Experiment side by side.
+ */
+export interface CompareRunsRequest {
+  /**
+   * Exact Experiment version every Run must belong to.
+   */
+  readonly experiment_uid: CardUid;
+  /**
+   * Two or three distinct Runs, in the order they are compared.
+   */
+  readonly run_ids: readonly RunId[];
+}
+
+/**
+ * Selected Runs side by side.
+ */
+export interface CompareRunsResponse {
+  /**
+   * One outcome per requested Run, in request order.
+   */
+  readonly runs: readonly ComparedRun[];
+}
+
+/**
+ * One selected Run of a comparison, or why it cannot be compared; one
+ * missing Run never fails the others.
+ */
+export type ComparedRun = ComparedRunRun | ComparedRunProblem;
+
+/**
+ * `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`: the tenant's Experiment has no
+ * such Run.
+ */
+export interface ComparedRunProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * The Run as recorded.
+ */
+export interface ComparedRunRun {
+  readonly run: RunRecord;
+}
+
+/**
+ * Comparison a [`MetricPredicate`] applies.
+ */
+export type Comparison = "eq" | "ne" | "lt" | "le" | "gt" | "ge";
+
 export type ComparisonOperator = ParameterlessComparisonOperatorSchema | ParameterizedComparisonOperator;
 
 /**
@@ -2643,6 +2726,20 @@ export interface CreateAnalyticsAssetRequest {
    * Title, 1–200 characters.
    */
   readonly title: string;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destinations` body.
+ */
+export interface CreateDestinationRequest {
+  /**
+   * Connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * Immutable name bindings declare, unique in the workspace.
+   */
+  readonly name: DestinationName;
 }
 
 /**
@@ -3562,6 +3659,140 @@ export type DestinationId = string;
  * Immutable tenant-scoped notification destination name.
  */
 export type DestinationName = string;
+
+/**
+ * One page of the workspace's destinations, ordered by name.
+ */
+export interface DestinationPage {
+  /**
+   * Destinations.
+   */
+  readonly destinations: readonly DestinationView[];
+  /**
+   * `after` for the next page; `null` when no further destination exists.
+   */
+  readonly next: DestinationName | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/destinations`: keyset paging in name
+ * order. Every reply is one bounded page; follow `next` for the rest.
+ */
+export interface DestinationQuery {
+  /**
+   * Last `name` of the previous page.
+   */
+  readonly after?: DestinationName | null;
+  /**
+   * Page size between 1 and 200; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * Durable identity of one notification destination test send.
+ *
+ * The server mints it before sending; it is the PagerDuty dedup key of
+ * the test event and the batch identity of the retained test record.
+ */
+export type DestinationTestId = string;
+
+/**
+ * What is known about one test send.
+ */
+export type DestinationTestOutcome = "accepted" | "failed" | "unknown";
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-tests` body: the target one
+ * synthetic message is sent to.
+ */
+export type DestinationTestRequest = DestinationTestRequestSaved | DestinationTestRequestDraft;
+
+/**
+ * An unsaved target. Needs workspace `destinations:write` and
+ * `destinations:invoke` plus `connections:use` on its connection, even
+ * when it edits a saved destination. Nothing is saved.
+ */
+export interface DestinationTestRequestDraft {
+  /**
+   * The unsaved connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * The saved destination this draft edits, when there is one.
+   */
+  readonly destination_id?: DestinationId | null;
+  readonly target: "draft";
+}
+
+/**
+ * The saved target, unchanged. Needs only `destinations:invoke` on it.
+ */
+export interface DestinationTestRequestSaved {
+  /**
+   * The destination to test.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * The revision whose target was confirmed; when given, a destination
+   * changed since then is refused instead of sent to.
+   */
+  readonly revision?: number | null;
+  readonly target: "saved";
+}
+
+/**
+ * The result of one test send.
+ */
+export interface DestinationTestResult {
+  /**
+   * What is known about the send.
+   */
+  readonly outcome: DestinationTestOutcome;
+  /**
+   * The provider the message was sent through.
+   */
+  readonly provider: OperatorProvider;
+  /**
+   * Stable reason of a `failed` or `unknown` outcome, such as
+   * `provider_rejected`; never provider response content.
+   */
+  readonly reason: string | null;
+  /**
+   * Identity of this test and its retained record.
+   */
+  readonly test_id: DestinationTestId;
+  /**
+   * When the outcome was known.
+   */
+  readonly tested_at: string;
+}
+
+/**
+ * One workspace destination.
+ */
+export interface DestinationView {
+  /**
+   * Connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * Destination identity, kept across every edit.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * Immutable name.
+   */
+  readonly name: DestinationName;
+  /**
+   * Advances by one on every change.
+   */
+  readonly revision: number;
+  /**
+   * Whether bindings, delivery, and tests may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+}
 
 /**
  * One dimension in a field shape.
@@ -4564,6 +4795,13 @@ export interface ExecutionTargetAsset {
 export interface ExecutionTargetDefinition {
   readonly definition: AnalyticsDefinition;
 }
+
+/**
+ * The Experiment a Run starts in or a search reads: a name, which selects
+ * the latest Active version, or one exact reference, which is never
+ * retargeted.
+ */
+export type ExperimentSelector = CardName | CardRef;
 
 /**
  * Where the code that produced a Run came from, recorded independently of
@@ -6432,6 +6670,46 @@ export interface HardwareRecording {
 }
 
 /**
+ * One recorded hardware sample with its accepted position.
+ */
+export interface HardwareSample {
+  /**
+   * Measurement name.
+   */
+  readonly name: string;
+  /**
+   * When the producer observed the sample.
+   */
+  readonly observed_at: string;
+  /**
+   * Position within that operation.
+   */
+  readonly record_ordinal: number;
+  /**
+   * Sequence of the Run operation that recorded it.
+   */
+  readonly run_sequence: number;
+  /**
+   * Measured value.
+   */
+  readonly value: number;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface HardwareSamplePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly HardwareSample[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
  * How far one execution's history has been projected into
  * `bifrost.verification.execution_events`.
  *
@@ -6945,6 +7223,22 @@ export interface IngressBudgetInput {
    * Calendar period the bytes accrue over.
    */
   readonly period: AccountingPeriod;
+}
+
+/**
+ * Monthly Bifrost ingress pricing.
+ *
+ * Overage bytes are the month's accepted bytes above `included_bytes`.
+ */
+export interface IngressPricing {
+  /**
+   * Accepted bytes included each month; zero is valid.
+   */
+  readonly included_bytes: number;
+  /**
+   * Rate charged for overage bytes.
+   */
+  readonly overage: ByteRate;
 }
 
 /**
@@ -7997,6 +8291,72 @@ export interface Metadata {
 }
 
 /**
+ * Request to read or continue several metric series at once.
+ *
+ * Every series reads in one order. A cursor is interchangeable with the
+ * single-series read of the same Run, metric, order and direction.
+ */
+export interface MetricHistoriesRequest {
+  /**
+   * Direction of the order; ascending when omitted.
+   */
+  readonly direction?: SortDirection | null;
+  /**
+   * Order of every series; accepted order when omitted.
+   */
+  readonly order?: MetricHistoryOrder | null;
+  /**
+   * One to twelve distinct Run and metric pairs.
+   */
+  readonly series: readonly MetricSeriesRequest[];
+}
+
+/**
+ * Pages of several metric series.
+ */
+export interface MetricHistoriesResponse {
+  /**
+   * One outcome per requested series, in request order.
+   */
+  readonly series: readonly MetricSeriesOutcome[];
+}
+
+/**
+ * What orders a metric history page; the direction applies to every key.
+ */
+export type MetricHistoryOrder = "recorded" | "step" | "observed_at";
+
+/**
+ * Query of a metric history read.
+ */
+export interface MetricHistoryQuery {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Direction of the order; ascending when omitted.
+   */
+  readonly direction?: SortDirection | null;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Observation the read observations precede, exclusive.
+   */
+  readonly observed_before?: string | null;
+  /**
+   * Earliest observation read, inclusive.
+   */
+  readonly observed_from?: string | null;
+  /**
+   * Page order; accepted order when omitted.
+   */
+  readonly order?: MetricHistoryOrder | null;
+}
+
+/**
  * The registered fleet metric panels. Each names fixed server-owned queries
  * over the series Wyrd already emits; no request supplies a query.
  */
@@ -8032,6 +8392,41 @@ export interface MetricPoint {
 }
 
 /**
+ * One bounded page of a tracking read.
+ */
+export interface MetricPointPage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly MetricPoint[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * A condition on a Run's latest metric value.
+ *
+ * Without a context the predicate matches any series of the name. A Run
+ * without the metric satisfies no comparison, `ne` included.
+ */
+export interface MetricPredicate {
+  /**
+   * Metric name.
+   */
+  readonly name: string;
+  /**
+   * Comparison to apply.
+   */
+  readonly op: Comparison;
+  /**
+   * Finite value compared against.
+   */
+  readonly value: number;
+}
+
+/**
  * One series of a panel.
  */
 export interface MetricSeries {
@@ -8044,6 +8439,59 @@ export interface MetricSeries {
    * Samples at the actual step; a missing sample is absent, never zero.
    */
   readonly points: readonly PanelPoint[];
+}
+
+/**
+ * One series of a batched history read, or why it cannot be read; one
+ * refused series never fails the others.
+ */
+export type MetricSeriesOutcome = MetricSeriesOutcomePage | MetricSeriesOutcomeProblem;
+
+/**
+ * The series' next observations.
+ */
+export interface MetricSeriesOutcomePage {
+  readonly page: MetricSeriesPage;
+}
+
+/**
+ * The Run does not exist, or the cursor belongs to another series.
+ */
+export interface MetricSeriesOutcomeProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * Up to [`MAX_PAGE_LIMIT`] observations of one metric series.
+ */
+export interface MetricSeriesPage {
+  /**
+   * Continuation of this series; absent on its last page.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Observations in the requested order; empty for a metric the Run never
+   * recorded.
+   */
+  readonly points: readonly MetricPoint[];
+}
+
+/**
+ * One metric series of a batched history read.
+ */
+export interface MetricSeriesRequest {
+  /**
+   * Continuation a previous page of this series returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Metric name.
+   */
+  readonly name: string;
+  /**
+   * Run that recorded the series.
+   */
+  readonly run_id: RunId;
 }
 
 /**
@@ -8309,6 +8757,62 @@ export interface NonSecretValueObject {
 export interface NonSecretValueStr {
   readonly type: "str";
   readonly value: string;
+}
+
+/**
+ * Typed notification target: a connection, non-secret routing, and message
+ * templates.
+ *
+ * A workspace destination stores one as its configuration; a dispatch freezes
+ * the effective one, with any binding message override applied.
+ */
+export type NotifyChannel = NotifyChannelPagerDuty | NotifyChannelSlack;
+
+/**
+ * PagerDuty Events API v2 trigger through a tenant Global Integration key.
+ */
+export interface NotifyChannelPagerDuty {
+  /**
+   * Name of the tenant's `pager_duty` connection.
+   */
+  readonly connection: ConnectionName;
+  /**
+   * Optional de-duplication key template; the dispatch ID when omitted.
+   */
+  readonly dedup_key?: string | null;
+  readonly kind: "pager_duty";
+  /**
+   * Route sent as `payload.custom_details.wyrd_route` for PagerDuty
+   * Service Routes.
+   */
+  readonly route: string;
+  /**
+   * PagerDuty event severity.
+   */
+  readonly severity: PagerDutySeverity;
+  /**
+   * Event summary template.
+   */
+  readonly summary: string;
+}
+
+/**
+ * Slack `chat.postMessage` through a tenant workspace bot token.
+ */
+export interface NotifyChannelSlack {
+  /**
+   * Slack conversation ID the app may post in.
+   */
+  readonly channel_id: string;
+  /**
+   * Name of the tenant's `slack` connection.
+   */
+  readonly connection: ConnectionName;
+  readonly kind: "slack";
+  /**
+   * Message text template.
+   */
+  readonly text: string;
 }
 
 /**
@@ -10121,6 +10625,11 @@ export interface OperatorDispatchState {
 export type OperatorDispatchStatus = "pending" | "running" | "retrying" | "delivered" | "failed";
 
 /**
+ * The closed set of Operator connection providers.
+ */
+export type OperatorProvider = "slack" | "pager_duty" | "http";
+
+/**
  * What a platform operator needs to change one tenant's limits: the
  * operator's own rules at the effective revision, and every source's
  * budgets beside the use they are measured against.
@@ -10237,6 +10746,11 @@ export interface OwnerInvitationView {
    */
   readonly recipient: string;
 }
+
+/**
+ * PagerDuty Events API v2 severities.
+ */
+export type PagerDutySeverity = "critical" | "error" | "warning" | "info";
 
 /**
  * Pandas interface metadata.
@@ -10776,6 +11290,39 @@ export interface PasswordSignupRequest {
    * The chosen tenant-local username, canonicalized by the server.
    */
   readonly username: string;
+}
+
+/**
+ * One subscription change reserved but not yet confirmed.
+ *
+ * Any workspace administrator continues it by sending these values back as a
+ * [`StartSubscriptionRequest`].
+ */
+export interface PendingSubscription {
+  /**
+   * Catalog revision they were quoted at.
+   */
+  readonly catalog_revision: string;
+  /**
+   * When the operation was reserved.
+   */
+  readonly created_at: string;
+  /**
+   * Policy revision they were quoted at.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * The reserved operation.
+   */
+  readonly operation_id: SubscriptionOperationId;
+  /**
+   * The pinned terms.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * Request that reserved it.
+   */
+  readonly request_id: string;
 }
 
 /**
@@ -15108,13 +15655,23 @@ export interface RunFile {
    */
   readonly path: string;
   /**
-   * When storage recorded the completed object.
+   * Position within that operation. Of two outputs read for one path, the
+   * one with the greater `(run_sequence, record_ordinal)` is current.
+   */
+  readonly record_ordinal: number;
+  /**
+   * When storage recorded the completed object, which can precede the
+   * Run's reference to it.
    */
   readonly recorded_at: string;
   /**
    * The file's path inside the Artifact.
    */
   readonly relative_path: string;
+  /**
+   * Sequence of the Run operation that bound the file at `output_path`.
+   */
+  readonly run_sequence: number;
   /**
    * Lowercase hex SHA-256 of the stored bytes.
    */
@@ -15126,6 +15683,65 @@ export interface RunFile {
 }
 
 /**
+ * One bounded page of a tracking read.
+ */
+export interface RunFilePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunFile[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * Query of a Run's stored-file listing: the files of its current Artifact
+ * outputs, in path order.
+ */
+export interface RunFilesQuery {
+  /**
+   * Prefix of every listed file's recorded content type, such as
+   * `image/`; empty lists every file, and a file stored without a
+   * content type matches only an empty prefix.
+   */
+  readonly content_type?: string;
+  /**
+   * Continuation a previous page of the same query returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Exact Run-relative path of the one file to read, for a direct link;
+   * it combines with no other filter or paging.
+   */
+  readonly path?: string | null;
+  /**
+   * Run-relative path prefix; empty lists every file.
+   */
+  readonly prefix?: string;
+  /**
+   * Case-insensitive substring every listed Run-relative path contains;
+   * empty lists every file.
+   */
+  readonly search?: string;
+}
+
+/**
+ * Request for one page of a Run's hardware samples.
+ */
+export interface RunHardwareRequest {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+}
+
+/**
  * Run identifier carried by every observation from one agent invocation.
  *
  * UUIDv7 string at the wire boundary. Client-generated so retries converge on
@@ -15133,6 +15749,86 @@ export interface RunFile {
  * before the server first sees the run.
  */
 export type RunId = string;
+
+/**
+ * A search over Runs. Every filter given must hold.
+ */
+export interface RunQuery {
+  /**
+   * Exact Model or Data associations the Run must have.
+   */
+  readonly cards?: readonly CardFilter[];
+  /**
+   * Continuation a previous page of this same search returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Run end selected Runs precede, exclusive; a running Run has no end.
+   */
+  readonly ended_before?: string | null;
+  /**
+   * Earliest Run end selected, inclusive; a running Run has no end.
+   */
+  readonly ended_from?: string | null;
+  /**
+   * Experiment to search; a name resolves once per search and its cursor.
+   */
+  readonly experiment?: ExperimentSelector | null;
+  /**
+   * Labels the Run must carry with these values.
+   */
+  readonly labels?: Readonly<Record<string, LabelValue>>;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Metric observation those reads precede, exclusive.
+   */
+  readonly metric_observed_before?: string | null;
+  /**
+   * Earliest metric observation the metric predicates, metric sort and
+   * returned summaries read, inclusive; their latest is then the latest
+   * within the bounds.
+   */
+  readonly metric_observed_from?: string | null;
+  /**
+   * Conditions on the Run's latest metric values.
+   */
+  readonly metrics?: readonly MetricPredicate[];
+  /**
+   * Parameters the Run must have recorded with these values.
+   */
+  readonly parameters?: Readonly<Record<string, ParameterValue>>;
+  /**
+   * Parent whose child Runs are selected.
+   */
+  readonly parent_run_id?: RunId | null;
+  /**
+   * Runs to select, any of which may match; empty selects every Run.
+   */
+  readonly run_ids?: readonly RunId[];
+  /**
+   * Order; latest ended first when omitted.
+   */
+  readonly sort?: RunSort | null;
+  /**
+   * Producing source the Run must have recorded.
+   */
+  readonly source?: SourceFilter | null;
+  /**
+   * Run start selected Runs precede, exclusive.
+   */
+  readonly started_before?: string | null;
+  /**
+   * Earliest Run start selected, inclusive.
+   */
+  readonly started_from?: string | null;
+  /**
+   * Statuses to include; empty includes running and terminal Runs.
+   */
+  readonly statuses?: readonly RunStatus[];
+}
 
 /**
  * One Run in full: its summary, registered Cards, and hardware state.
@@ -15199,12 +15895,220 @@ export interface RunRecord {
 }
 
 /**
+ * Explicit order of a Run search. Missing values come last and the Run id
+ * breaks ties.
+ */
+export type RunSort = RunSortStartedAt | RunSortEndedAt | RunSortMetric;
+
+/**
+ * By server end time.
+ */
+export interface RunSortEndedAt {
+  readonly by: "ended_at";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+}
+
+/**
+ * By the latest value of one metric series: "best" is this sort with an
+ * explicit direction.
+ */
+export interface RunSortMetric {
+  readonly by: "metric";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+  /**
+   * Metric name.
+   */
+  readonly name: string;
+}
+
+/**
+ * By server start time.
+ */
+export interface RunSortStartedAt {
+  readonly by: "started_at";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+}
+
+/**
  * Lifecycle status of a Run.
  *
  * Status is lifecycle metadata with start and end times; it is not a writer
  * lease or proof that the producing process is alive.
  */
 export type RunStatus = "running" | "finished" | "failed" | "killed";
+
+/**
+ * A Run with its current metadata, parameters, and latest metrics.
+ */
+export interface RunSummary {
+  /**
+   * Current description.
+   */
+  readonly description?: string;
+  /**
+   * When the server ended the Run.
+   */
+  readonly ended_at?: string;
+  /**
+   * Exact Experiment the Run belongs to.
+   */
+  readonly experiment_ref: CardRef;
+  /**
+   * Current labels.
+   */
+  readonly labels: Readonly<Record<string, LabelValue>>;
+  /**
+   * Latest point of each metric series.
+   */
+  readonly metrics: readonly MetricPoint[];
+  /**
+   * Recorded parameters by name.
+   */
+  readonly parameters: Readonly<Record<string, ParameterValue>>;
+  /**
+   * Parent Run, for a child trial.
+   */
+  readonly parent_run_id?: RunId;
+  /**
+   * Run identity.
+   */
+  readonly run_id: RunId;
+  /**
+   * Display and search name.
+   */
+  readonly run_name?: string;
+  /**
+   * Producing source provenance; absent when none was recorded.
+   */
+  readonly source?: ExperimentSource;
+  /**
+   * When the server started the Run.
+   */
+  readonly started_at: string;
+  /**
+   * Lifecycle status.
+   */
+  readonly status: RunStatus;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface RunSummaryPage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunSummary[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * One path of a Run whose current output is a native Bifrost table.
+ */
+export interface RunTable {
+  /**
+   * Run-relative logical path.
+   */
+  readonly path: string;
+  /**
+   * Position within that operation. Of two outputs read for one path, the
+   * one with the greater `(run_sequence, record_ordinal)` is current.
+   */
+  readonly record_ordinal: number;
+  /**
+   * When the server recorded the reference.
+   */
+  readonly recorded_at: string;
+  /**
+   * Sequence of the Run operation that recorded the reference.
+   */
+  readonly run_sequence: number;
+  /**
+   * Resolved Bifrost table name, for display.
+   */
+  readonly table_name: string;
+  /**
+   * Resolved Bifrost table identity.
+   */
+  readonly table_uid: string;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface RunTablePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunTable[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * The first rows one Run wrote to a native table output.
+ *
+ * Columns are the author's own, without the identity columns Wyrd manages;
+ * a registered table with no rows still names them.
+ */
+export interface RunTablePreview {
+  /**
+   * Typed columns in table order.
+   */
+  readonly columns: readonly TablePreviewColumn[];
+  /**
+   * Positional rows, at most [`TABLE_PREVIEW_ROWS`].
+   */
+  readonly rows: readonly (readonly JsonValue[])[];
+  /**
+   * Whether the Run wrote more rows than these.
+   */
+  readonly truncated: boolean;
+}
+
+/**
+ * Request to preview the native table a Run currently holds at one path.
+ */
+export interface RunTablePreviewRequest {
+  /**
+   * Exact Run-relative path.
+   */
+  readonly path: string;
+  /**
+   * Table identity the caller saw at that path; a path that now holds
+   * another output is refused.
+   */
+  readonly table_uid: string;
+}
+
+/**
+ * Request for a Run's current native table outputs: a page in path order, or
+ * the one at an exact path.
+ */
+export interface RunTablesRequest {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Exact Run-relative path; excludes `cursor`.
+   */
+  readonly path?: string | null;
+}
 
 /**
  * Sample input description for loader-side rehydration.
@@ -16331,6 +17235,11 @@ export interface SocialProvidersResponse {
 }
 
 /**
+ * Direction of a sort.
+ */
+export type SortDirection = "asc" | "desc";
+
+/**
  * Sort direction of one declared physical sort key.
  */
 export type SortDirectionWire = "asc" | "desc";
@@ -16373,6 +17282,20 @@ export interface SourceAnchor {
    * First line, one-based.
    */
   readonly start_line: number;
+}
+
+/**
+ * A filter on a Run's producing source.
+ */
+export interface SourceFilter {
+  /**
+   * Exact producing commit.
+   */
+  readonly commit?: string | null;
+  /**
+   * Exact producing Repository Card.
+   */
+  readonly repository: CardRef;
 }
 
 /**
@@ -16524,6 +17447,47 @@ export interface Stage {
    * Task ids in this stage, sorted lexicographically for determinism.
    */
   readonly tasks: readonly TaskId[];
+}
+
+/**
+ * Start a workspace's first paid term.
+ *
+ * Every value but `request_id` is what the administrator was quoted; the
+ * start is refused when any of them has changed. Sending the same request
+ * again continues the same operation.
+ */
+export interface StartSubscriptionRequest {
+  /**
+   * Catalog revision the plan was read at.
+   */
+  readonly catalog_revision: string;
+  /**
+   * Policy revision the quote was read at.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * Name of the chosen plan.
+   */
+  readonly plan: string;
+  /**
+   * Client-minted identity of this request.
+   */
+  readonly request_id: string;
+}
+
+/**
+ * Where to confirm a started subscription.
+ */
+export interface StartSubscriptionResponse {
+  /**
+   * The billing authority's checkout page for it. The link is short-lived;
+   * send the same request again for a new one to the same operation.
+   */
+  readonly checkout_url: string;
+  /**
+   * The reserved operation.
+   */
+  readonly operation_id: SubscriptionOperationId;
 }
 
 /**
@@ -16691,6 +17655,23 @@ export interface StorageCapacityBudgetInput {
 }
 
 /**
+ * Monthly standalone-object storage-time pricing in GiB-months.
+ *
+ * Overage is measured GiB-months above `included_gib_month`, priced at
+ * `overage_per_gib_month` in the parent pricing currency.
+ */
+export interface StoragePricing {
+  /**
+   * GiB-months included each month; zero is valid.
+   */
+  readonly included_gib_month: Decimal;
+  /**
+   * Amount per overage GiB-month; zero is valid.
+   */
+  readonly overage_per_gib_month: Decimal;
+}
+
+/**
  * One stored artifact.
  */
 export interface StoredArtifactEntry {
@@ -16710,6 +17691,219 @@ export interface StoredArtifactEntry {
    * Stored byte length.
    */
   readonly size_bytes: number;
+}
+
+/**
+ * One stored standalone object the caller may see.
+ */
+export type StoredObject = StoredObjectFile | StoredObjectCardFile | StoredObjectCardDefinition;
+
+/**
+ * A Card's stored definition, deleted only with that Card.
+ */
+export interface StoredObjectCardDefinition {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "card_definition";
+  /**
+   * The owning Card; `None` once it is no longer registered.
+   */
+  readonly owner?: CardRef | null;
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+}
+
+/**
+ * A file a Card declared, deleted only with that Card.
+ */
+export interface StoredObjectCardFile {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "card_file";
+  /**
+   * The owning Card; `None` once it is no longer registered.
+   */
+  readonly owner?: CardRef | null;
+  /**
+   * The path the file has inside its Card.
+   */
+  readonly path: string;
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+}
+
+/**
+ * A standalone verification File bound to no Card.
+ */
+export interface StoredObjectFile {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "file";
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * The content's SHA-256 as lowercase hex.
+   */
+  readonly sha256: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+  /**
+   * The id that deletes the File.
+   */
+  readonly upload_id: UploadId;
+}
+
+/**
+ * One page of the stored objects the caller may see, newest first.
+ *
+ * A page reads a bounded span of history, so it can hold fewer objects than
+ * its limit, or none, while `next_cursor` still names older ones.
+ */
+export interface StoredObjectPage {
+  /**
+   * Capacity measured at or before this instant may still count a deleted
+   * object: the latest deletion of an object the caller may see, among
+   * those since `searched_from`, plus the most a server's clock and the
+   * measuring clock can differ by. `None` when none was deleted.
+   */
+  readonly capacity_pending_until?: string | null;
+  /**
+   * Whether standalone Files are listed, which needs an explicit
+   * `storage:delete` grant.
+   */
+  readonly files_included: boolean;
+  /**
+   * The page's objects, newest first.
+   */
+  readonly items: readonly StoredObject[];
+  /**
+   * Continues with older objects; `None` once all of them were searched.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The page holds every visible object stored from this instant up to
+   * where the page began.
+   */
+  readonly searched_from: string;
+}
+
+/**
+ * Position and size of one stored-object page.
+ */
+export interface StoredObjectQuery {
+  /**
+   * The previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size from 1 to 100; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * Server-minted identity of one subscription change.
+ *
+ * Reserved before the billing authority is asked to charge, and reused by
+ * every retry, so one change is charged and applied once.
+ */
+export type SubscriptionOperationId = string;
+
+/**
+ * One paid plan: what it costs and what it grants.
+ *
+ * `pricing.bifrost_ingress.included_bytes` is the full monthly allowance a
+ * first paid term grants.
+ */
+export interface SubscriptionPlan {
+  /**
+   * Name shown to people.
+   */
+  readonly label: string;
+  /**
+   * Stable plan name, unique in its catalog.
+   */
+  readonly name: string;
+  /**
+   * Monthly price, included ingress and excess rate.
+   */
+  readonly pricing: UsagePricing;
+  /**
+   * Plan default limits; operator overrides and the workspace's own limits
+   * still apply beside them.
+   */
+  readonly resources: TenantResourcePolicyV1;
+}
+
+/**
+ * The workspace's subscription, from locally confirmed terms.
+ */
+export interface SubscriptionStatus {
+  /**
+   * Current catalog revision, which a start request names.
+   */
+  readonly catalog_revision: string;
+  /**
+   * The change waiting for the billing authority.
+   */
+  readonly pending?: PendingSubscription | null;
+  /**
+   * Plans this workspace can start now; empty while a change is pending
+   * or a paid term exists.
+   */
+  readonly plans: readonly SubscriptionPlan[];
+  /**
+   * Effective policy revision, which a start request names.
+   */
+  readonly policy_revision: TenantPolicyRevisionId;
+  /**
+   * The latest confirmed paid term; absent on the free plan.
+   */
+  readonly term?: SubscriptionTerm | null;
+}
+
+/**
+ * One confirmed paid term at the price and allowance it was sold at.
+ */
+export interface SubscriptionTerm {
+  /**
+   * Exclusive end of the term, clamped to the last day of a short month.
+   */
+  readonly ends_at: string;
+  /**
+   * The operation that granted it.
+   */
+  readonly operation_id: SubscriptionOperationId;
+  /**
+   * The pinned terms, whatever the catalog offers now.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * When the term began; monthly renewals keep this UTC day and time.
+   */
+  readonly starts_at: string;
 }
 
 /**
@@ -16821,6 +18015,24 @@ export interface TableExpirationView {
    * `default`; always `null` for a deployment table.
    */
   readonly tenant_default?: ExpirationHorizon | null;
+}
+
+/**
+ * One column of a native table preview.
+ */
+export interface TablePreviewColumn {
+  /**
+   * Arrow type, as displayed.
+   */
+  readonly data_type: string;
+  /**
+   * Column name.
+   */
+  readonly name: string;
+  /**
+   * Whether the column may hold nulls.
+   */
+  readonly nullable: boolean;
 }
 
 /**
@@ -17927,6 +19139,27 @@ export interface UpdateAnalyticsAssetRequest {
 }
 
 /**
+ * `PATCH /v1/tenants/{tenantKey}/destinations/{destination_id}` body.
+ *
+ * Omitted fields are kept. The name is not patchable.
+ */
+export interface UpdateDestinationRequest {
+  /**
+   * Replacement connection, routing, and default message.
+   */
+  readonly channel?: NotifyChannel | null;
+  /**
+   * The revision this edit was prepared from; a destination changed since
+   * then refuses it.
+   */
+  readonly revision: number;
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+}
+
+/**
  * `PATCH /v1/tenants/{tenantKey}/operator-connections/{connection_id}` body.
  *
  * Omitted fields are preserved; a supplied secret replaces the encrypted
@@ -17987,6 +19220,11 @@ export interface UpdateOperatorConnectionRequestSlack {
    */
   readonly workspace_id?: string | null;
 }
+
+/**
+ * Typed upload identifier displayed as `wyu_{uuid_v7}`.
+ */
+export type UploadId = string;
 
 /**
  * Accepted ingress of one source in one bucket.
@@ -18090,6 +19328,33 @@ export interface UsageFreshness {
  * Period a usage read groups its buckets by, in UTC.
  */
 export type UsageGranularity = "hour" | "day";
+
+/**
+ * Monthly resource pricing used for usage estimates.
+ *
+ * Separate from budgets: included amounts never refuse work. An absent
+ * category has no configured charge; zero amounts are valid. One revision
+ * applies to a whole UTC calendar month and a change takes effect the next
+ * month, without proration.
+ */
+export interface UsagePricing {
+  /**
+   * Recurring monthly amount.
+   */
+  readonly base_fee: Decimal;
+  /**
+   * Bifrost ingress pricing, which includes its storage.
+   */
+  readonly bifrost_ingress?: IngressPricing | null;
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Standalone-object storage-time pricing.
+   */
+  readonly object_storage?: StoragePricing | null;
+}
 
 /**
  * Server-minted identity of one immutable tenant resource-pricing
@@ -19716,6 +20981,10 @@ export type WyrdErrorCode =
   | "WYRD_DATA_400_TARGET_COLUMN_UNKNOWN"
   | "WYRD_DATA_400_UNKNOWN_DATA_TYPE"
   | "WYRD_DATA_400_VALIDATION"
+  | "WYRD_DESTINATION_404_NOT_FOUND"
+  | "WYRD_DESTINATION_409_CONFLICT"
+  | "WYRD_DESTINATION_409_IN_USE"
+  | "WYRD_DESTINATION_429_TEST_ATTEMPTS"
   | "WYRD_DRIFT_400_PROFILE_REQUIRED"
   | "WYRD_DRIFT_400_SIGNAL_METHOD_MISMATCH"
   | "WYRD_DRIFT_400_VALIDATION"

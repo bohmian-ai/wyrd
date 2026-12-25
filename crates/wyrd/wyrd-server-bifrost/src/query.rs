@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 
-use arrow::datatypes::Field;
+use arrow::datatypes::{Field, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use bifrost_oracle::catalog::{CompactionRegistration, TableRef};
 use bifrost_oracle::namespaces::BifrostNamespace;
@@ -153,6 +153,8 @@ pub fn query_profile_recorder(outbox: Arc<ScribeOutbox>) -> QueryProfileRecorder
 pub struct ScheduledQueryOutcome {
     /// Rows the caller decoded before the terminal frame.
     pub rows: u64,
+    /// The result's Arrow schema, which an empty result still carries.
+    pub schema: SchemaRef,
     /// The server's own terminal, carrying the path it selected.
     pub terminal: QueryTerminalFrame,
 }
@@ -387,6 +389,7 @@ where
 {
     let mut decoder = QueryIpcDecoder::new();
     let mut rows = 0_u64;
+    let mut accepted: Option<SchemaRef> = None;
     let mut settled: Option<ScheduledQueryOutcome> = None;
     loop {
         let frame = tokio::select! {
@@ -412,9 +415,11 @@ where
         }
         match frame {
             QueryStreamFrame::Schema(schema) => {
-                decoder
-                    .accept_schema(&schema.arrow_ipc_schema)
-                    .map_err(|_| WyrdError::from(BifrostError::QueryExecutionFailed))?;
+                accepted = Some(
+                    decoder
+                        .accept_schema(&schema.arrow_ipc_schema)
+                        .map_err(|_| WyrdError::from(BifrostError::QueryExecutionFailed))?,
+                );
             }
             QueryStreamFrame::Batch(batch) => {
                 let decoded = decoder
@@ -440,7 +445,14 @@ where
                     .accept_eos(&terminal.arrow_ipc_eos)
                     .map_err(arrow_decode_error)?;
                 *observed = Some(terminal.clone());
-                settled = Some(ScheduledQueryOutcome { rows, terminal });
+                let schema = accepted
+                    .take()
+                    .ok_or_else(|| WyrdError::from(BifrostError::QueryStreamProtocol))?;
+                settled = Some(ScheduledQueryOutcome {
+                    rows,
+                    schema,
+                    terminal,
+                });
             }
         }
     }

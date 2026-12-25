@@ -7,6 +7,10 @@
 //! decisions, tenant isolation, malformed typed IDs, and a missing or
 //! unreachable `[kms]` refusing only credential writes. Row inspection proves
 //! only the common envelope reaches Postgres.
+//!
+//! The same server manages the notification destinations that send through
+//! those connections and tests them against a local mock provider, whose
+//! received requests show what a test sent and that a refusal sent nothing.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +18,11 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
 use serde_json::{Value, json};
 use uuid::Uuid;
+use wiremock::matchers::{body_partial_json, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_kms::{KmsBackendKind, KmsConfig, WyrdKms};
+use wyrd_server_verification::operators::ProviderEndpoints;
+use wyrd_spec::auth::PermissionScope;
 use wyrd_spec::ids::DataTenantId;
 use wyrd_testing::kms::TransitFixture;
 use wyrd_testing::logs::LogCapture;
@@ -52,8 +60,8 @@ async fn call(
     decoded(response).await
 }
 
-/// Split a response into its status and JSON body, asserting no plaintext
-/// secret appears in it.
+/// Split a response into its status and JSON body, null when it has none,
+/// asserting no plaintext secret appears in it.
 ///
 /// # Panics
 /// Panics when the body cannot be read, is not JSON, or contains a secret.
@@ -66,10 +74,12 @@ async fn decoded(response: Response<Body>) -> (StatusCode, Value) {
     for secret in SECRETS {
         assert!(!text.contains(secret), "response leaked a secret: {text}");
     }
-    (
-        status,
-        serde_json::from_slice(&bytes).expect("response body is JSON"),
-    )
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("response body is JSON")
+    };
+    (status, body)
 }
 
 /// Bootstrap a user holding `roles` and return its principal ID and token.
@@ -1095,8 +1105,6 @@ async fn create_connections(server: &WyrdTestServer, jwt: &str) -> BTreeMap<Stri
 /// operation is refused.
 #[tokio::test(flavor = "current_thread")]
 async fn connection_grants_reach_one_connection() {
-    use wyrd_spec::auth::PermissionScope;
-
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -1141,5 +1149,912 @@ async fn connection_grants_reach_one_connection() {
     ] {
         let (status, body) = call(&server, &scoped, method.clone(), &path, None).await;
         assert_eq!(status, expected, "{method} {path}: {body}");
+    }
+}
+
+/// Destination collection of the fixture workspace.
+const DESTINATIONS: &str = "/v1/tenants/test-tenant-1/destinations";
+/// Notification test route of the fixture workspace.
+const TESTS: &str = "/v1/tenants/test-tenant-1/destination-tests";
+/// Refusal code of a caller without a required grant.
+const DENIED: &str = "WYRD_PERMISSION_403_DENIED_RBAC";
+
+/// A Slack target sending to `channel_id` through `connection`.
+fn slack_channel(connection: &str, channel_id: &str) -> Value {
+    json!({ "kind": "slack", "connection": connection, "channel_id": channel_id,
+            "text": "verification {{verdict}}" })
+}
+
+/// A PagerDuty target sending to `route` through the fixture connection.
+fn pager_channel(route: &str) -> Value {
+    json!({ "kind": "pager_duty", "connection": "ops-pagerduty", "route": route,
+            "severity": "critical", "summary": "verification failed" })
+}
+
+/// A test-server workspace with every connection and mock providers.
+struct Notifications {
+    /// The in-process server.
+    server: WyrdTestServer,
+    /// Administrator token.
+    admin: String,
+    /// Connection IDs by provider.
+    connections: BTreeMap<String, String>,
+    /// Slack at `/slack` and PagerDuty at `/pagerduty`.
+    provider: MockServer,
+}
+
+impl Notifications {
+    /// Boot the server against a mock provider and create the connections.
+    ///
+    /// Slack confirms every channel except `C-REFUSED`, which it does not
+    /// know, `C-BROKEN`, which answers 500, and `C-SLOW`, which answers after
+    /// the test has given up.
+    ///
+    /// # Panics
+    /// Panics when startup or a connection create fails.
+    async fn start() -> Self {
+        let provider = MockServer::start().await;
+        let refused = json!({ "ok": false, "error": "channel_not_found" });
+        let posted = json!({ "ok": true });
+        for (channel, reply) in [
+            (
+                "C-REFUSED",
+                ResponseTemplate::new(200).set_body_json(refused),
+            ),
+            ("C-BROKEN", ResponseTemplate::new(500)),
+            (
+                "C-SLOW",
+                ResponseTemplate::new(200)
+                    .set_body_json(&posted)
+                    .set_delay(std::time::Duration::from_secs(30)),
+            ),
+        ] {
+            Mock::given(path("/slack"))
+                .and(body_partial_json(json!({ "channel": channel })))
+                .respond_with(reply)
+                .with_priority(1)
+                .mount(&provider)
+                .await;
+        }
+        Mock::given(path("/slack"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&posted))
+            .mount(&provider)
+            .await;
+        Mock::given(path("/pagerduty"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "status": "success" })))
+            .mount(&provider)
+            .await;
+        let at = |route: &str| {
+            format!("{}{route}", provider.uri())
+                .parse()
+                .expect("provider URL")
+        };
+        let server = WyrdTestServer::builder()
+            .with_provider_endpoints_for_test(ProviderEndpoints {
+                slack: at("/slack"),
+                pager_duty: at("/pagerduty"),
+            })
+            .start_in_process()
+            .await
+            .expect("test server starts");
+        let (_, admin) = user(&server, "nd-admin", &["admin"]).await;
+        let connections = create_connections(&server, &admin).await;
+        for (role, resource, action) in [
+            ("destination_reader", "destinations", "read"),
+            ("destination_writer", "destinations", "write"),
+            ("destination_tester", "destinations", "invoke"),
+            ("connection_user", "connections", "use"),
+        ] {
+            custom_role(
+                &server,
+                role,
+                json!([{ "resource": resource, "action": action }]),
+            )
+            .await;
+        }
+        Self {
+            server,
+            admin,
+            connections,
+            provider,
+        }
+    }
+
+    /// Bootstrap a user holding each role at its scope and return its token.
+    ///
+    /// # Panics
+    /// Panics when bootstrapping or a grant fails.
+    async fn holder(&self, name: &str, grants: &[(&str, PermissionScope)]) -> String {
+        let principal = self
+            .server
+            .bootstrap_user(name, &[])
+            .await
+            .expect("user bootstraps");
+        for (role, scope) in grants {
+            self.server
+                .grant_role_at(&principal, role, scope)
+                .await
+                .expect("scoped role grants");
+        }
+        let Bootstrap::User { jwt, .. } = principal else {
+            panic!("user bootstrap returned a non-user principal");
+        };
+        jwt
+    }
+
+    /// The scope of the `provider` connection alone.
+    ///
+    /// # Panics
+    /// Panics when the fixture has no such connection.
+    fn connection(&self, provider: &str) -> PermissionScope {
+        PermissionScope::Connection(self.connections[provider].parse().expect("connection id"))
+    }
+
+    /// Create destination `name` as the administrator and return its view.
+    ///
+    /// # Panics
+    /// Panics when the create is refused.
+    async fn destination(&self, name: &str, channel: Value) -> Value {
+        let body = json!({ "name": name, "channel": channel });
+        let (status, view) = self
+            .send(&self.admin, Method::POST, DESTINATIONS, &body)
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{view}");
+        view
+    }
+
+    /// Send `body` to `uri` as `jwt`.
+    async fn send(
+        &self,
+        jwt: &str,
+        method: Method,
+        uri: &str,
+        body: &Value,
+    ) -> (StatusCode, Value) {
+        call(&self.server, jwt, method, uri, Some(body)).await
+    }
+
+    /// Require `body` sent to `uri` as `jwt` to be refused with `code`.
+    ///
+    /// # Panics
+    /// Panics when the response differs.
+    async fn refused(
+        &self,
+        jwt: &str,
+        (method, uri, body): (Method, &str, &Value),
+        (status, code): (StatusCode, &str),
+        case: &str,
+    ) {
+        let (answered, problem) = self.send(jwt, method, uri, body).await;
+        assert_eq!(
+            (answered, problem["code"].as_str()),
+            (status, Some(code)),
+            "{case}: {problem}"
+        );
+    }
+
+    /// Bodies the provider received, oldest first.
+    ///
+    /// # Panics
+    /// Panics when the provider records nothing or a body is not JSON.
+    async fn received(&self) -> Vec<Value> {
+        self.provider
+            .received_requests()
+            .await
+            .expect("requests recorded")
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).expect("JSON body"))
+            .collect()
+    }
+
+    /// Retained test rows as (destination, draft, routing, outcome, reason),
+    /// in the order the tests were made.
+    ///
+    /// # Panics
+    /// Panics when recording does not settle or the rows cannot be read.
+    async fn records(&self) -> Vec<Vec<Option<String>>> {
+        self.server
+            .settle_bifrost_outbox()
+            .await
+            .expect("records settle");
+        self.server
+            .retained_system_records(
+                self.server.data_tenant_id(),
+                "SELECT destination_id, CAST(draft AS VARCHAR), routing, outcome, reason \
+                 FROM bifrost.system.destination_tests ORDER BY tested_at"
+                    .to_owned(),
+            )
+            .await
+            .expect("test records read")
+    }
+}
+
+/// The path of the destination `view` describes.
+///
+/// # Panics
+/// Panics when `view` has no ID.
+fn item(view: &Value) -> String {
+    format!(
+        "{DESTINATIONS}/{}",
+        view["destination_id"].as_str().expect("destination id")
+    )
+}
+
+/// Destinations are created, paged, read, edited, disabled, and removed under
+/// their own grants: selecting a connection also needs use of that connection,
+/// a scoped grant reaches one destination, another workspace sees and reaches
+/// nothing, and a referenced destination cannot be removed even when disabled.
+///
+/// # Panics
+/// Panics when any status, code, readback, or audited decision differs.
+#[tokio::test(flavor = "current_thread")]
+async fn destinations_are_managed_with_separate_connection_authority() {
+    let fixture = Notifications::start().await;
+    let admin = fixture.admin.as_str();
+    let alerts = fixture
+        .destination("ops-alerts", slack_channel("ops-slack", "C-ALERTS"))
+        .await;
+    let pages = fixture
+        .destination("ops-pages", pager_channel("model-alerts"))
+        .await;
+    assert_eq!(
+        (&alerts["channel"], &alerts["status"], &alerts["revision"]),
+        (
+            &slack_channel("ops-slack", "C-ALERTS"),
+            &json!("active"),
+            &json!(1)
+        )
+    );
+
+    let (status, first) = call(
+        &fixture.server,
+        admin,
+        Method::GET,
+        &format!("{DESTINATIONS}?limit=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(
+        first,
+        json!({ "destinations": [alerts], "next": "ops-alerts" })
+    );
+    let (_, last) = call(
+        &fixture.server,
+        admin,
+        Method::GET,
+        &format!("{DESTINATIONS}?limit=1&after=ops-alerts"),
+        None,
+    )
+    .await;
+    assert_eq!(last, json!({ "destinations": [pages], "next": null }));
+
+    // Creating needs the workspace write and use of the selected connection.
+    let slack_only = [
+        ("destination_writer", PermissionScope::All),
+        ("connection_user", fixture.connection("slack")),
+    ];
+    let author = fixture.holder("nd-author", &slack_only).await;
+    let (writer_id, writer) = user(&fixture.server, "nd-writer", &["destination_writer"]).await;
+    let create = |name: &str, channel: Value| json!({ "name": name, "channel": channel });
+    let slack = create("team-slack", slack_channel("ops-slack", "C-TEAM"));
+    let forbidden = (StatusCode::FORBIDDEN, DENIED);
+    fixture
+        .refused(
+            &writer,
+            (Method::POST, DESTINATIONS, &slack),
+            forbidden,
+            "write without use",
+        )
+        .await;
+    assert_eq!(
+        decisions(&fixture.server, writer_id, "destination.create").await,
+        [
+            ("destinations:write", "allowed"),
+            ("connections:use", "denied")
+        ]
+        .map(|(permission, outcome)| (permission.to_owned(), outcome.to_owned()))
+    );
+    fixture
+        .refused(
+            &author,
+            (
+                Method::POST,
+                DESTINATIONS,
+                &create("team-pages", pager_channel("team")),
+            ),
+            forbidden,
+            "use of another connection",
+        )
+        .await;
+    let (status, team) = fixture
+        .send(&author, Method::POST, DESTINATIONS, &slack)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{team}");
+    let unavailable = (
+        StatusCode::BAD_REQUEST,
+        "WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE",
+    );
+    let conflict = (StatusCode::CONFLICT, "WYRD_DESTINATION_409_CONFLICT");
+    for (case, body, expected) in [
+        ("a taken name", slack.clone(), conflict),
+        (
+            "a connection of another provider",
+            create("wrong-kind", slack_channel("ops-pagerduty", "C1")),
+            unavailable,
+        ),
+        (
+            "a blank channel",
+            create("blank", slack_channel("ops-slack", " ")),
+            (StatusCode::BAD_REQUEST, "WYRD_SPEC_400_INVALID_OPERATOR"),
+        ),
+    ] {
+        fixture
+            .refused(admin, (Method::POST, DESTINATIONS, &body), expected, case)
+            .await;
+    }
+
+    // Editing the target keeps the connection's authority separate too.
+    let team_path = item(&team);
+    let moved = json!({ "revision": 1, "channel": slack_channel("ops-slack", "C-MOVED") });
+    let (status, edited) = fixture
+        .send(&writer, Method::PATCH, &team_path, &moved)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(
+        (&edited["channel"], &edited["revision"]),
+        (&moved["channel"], &json!(2))
+    );
+    fixture
+        .refused(
+            admin,
+            (Method::PATCH, &team_path, &moved),
+            conflict,
+            "a stale revision",
+        )
+        .await;
+    fixture
+        .refused(
+            &author,
+            (
+                Method::PATCH,
+                &team_path,
+                &json!({ "revision": 2, "channel": pager_channel("team") }),
+            ),
+            forbidden,
+            "an edit selecting another connection",
+        )
+        .await;
+
+    // A destination grant reaches only the destination it names.
+    let scope = PermissionScope::Destination(
+        team["destination_id"]
+            .as_str()
+            .expect("id")
+            .parse()
+            .expect("destination id"),
+    );
+    let reader = fixture
+        .holder("nd-reader", &[("destination_reader", scope)])
+        .await;
+    for (path, expected) in [
+        (team_path.as_str(), StatusCode::OK),
+        (&item(&alerts), StatusCode::FORBIDDEN),
+        (DESTINATIONS, StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = call(&fixture.server, &reader, Method::GET, path, None).await;
+        assert_eq!(status, expected, "{path}: {body}");
+    }
+
+    // Another workspace reaches neither the destination nor the connection.
+    let other = fixture
+        .server
+        .seed_tenant("nd-other")
+        .await
+        .expect("tenant seeds");
+    let foreign = fixture
+        .server
+        .bootstrap_service_in_tenant(other, "nd-foreign", &["admin"])
+        .await
+        .expect("foreign admin bootstraps");
+    let foreign = fixture
+        .server
+        .exchange_api_key(foreign.api_key().expect("api key"))
+        .await
+        .expect("api key exchanges");
+    let elsewhere = |path: &str| path.replacen("/test-tenant-1/", "/nd-other/", 1);
+    let missing = (StatusCode::NOT_FOUND, "WYRD_DESTINATION_404_NOT_FOUND");
+    let disable = json!({ "revision": 2, "status": "disabled" });
+    let saved = json!({ "target": "saved", "destination_id": team["destination_id"] });
+    for (method, path, body, expected) in [
+        (Method::GET, elsewhere(&team_path), &Value::Null, missing),
+        (Method::PATCH, elsewhere(&team_path), &disable, missing),
+        (Method::DELETE, elsewhere(&team_path), &Value::Null, missing),
+        (Method::POST, elsewhere(TESTS), &saved, missing),
+        (Method::POST, elsewhere(DESTINATIONS), &slack, unavailable),
+    ] {
+        fixture
+            .refused(
+                &foreign,
+                (method.clone(), &path, body),
+                expected,
+                &format!("foreign {method} {path}"),
+            )
+            .await;
+    }
+
+    // A referenced destination can be disabled but not removed.
+    let reaction = json!({ "kind": "destination", "destination": "ops-alerts" });
+    let (status, body) = declare_reaction(&fixture.server, admin, "nd-agent", reaction).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let alerts_path = item(&alerts);
+    let in_use = (StatusCode::CONFLICT, "WYRD_DESTINATION_409_IN_USE");
+    let remove = (Method::DELETE, alerts_path.as_str(), &Value::Null);
+    fixture
+        .refused(admin, remove.clone(), in_use, "referenced")
+        .await;
+    let disable = json!({ "revision": 1, "status": "disabled" });
+    let (status, disabled) = fixture
+        .send(admin, Method::PATCH, &alerts_path, &disable)
+        .await;
+    assert_eq!(
+        (status, &disabled["status"], &disabled["channel"]),
+        (StatusCode::OK, &json!("disabled"), &alerts["channel"])
+    );
+    fixture
+        .refused(admin, remove, in_use, "referenced and disabled")
+        .await;
+    let (status, body) = call(&fixture.server, admin, Method::DELETE, &team_path, None).await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+    fixture
+        .refused(
+            admin,
+            (Method::GET, &team_path, &Value::Null),
+            missing,
+            "removed",
+        )
+        .await;
+    assert_eq!(fixture.received().await, Vec::<Value>::new());
+}
+
+/// The saved target is tested with invoke on it alone; a draft, even of that
+/// same destination, needs workspace write, workspace invoke, and use of its
+/// connection. Without any one of them, or with one limited to the saved
+/// destination or another connection, nothing is sent. A test changes no
+/// configuration and starts no verification, and each send is one record.
+///
+/// # Panics
+/// Panics when a grant set sends or refuses wrongly, the provider receives
+/// another target, or stored state changes.
+#[tokio::test(flavor = "current_thread")]
+async fn saved_and_draft_tests_need_exactly_their_grants() {
+    let fixture = Notifications::start().await;
+    let stored = fixture
+        .destination("ops-alerts", slack_channel("ops-slack", "C-SAVED"))
+        .await;
+    let id = stored["destination_id"].as_str().expect("destination id");
+    let this = PermissionScope::Destination(id.parse().expect("destination id"));
+    let saved = json!({ "target": "saved", "destination_id": id, "revision": 1 });
+    let edited = json!({ "target": "draft", "destination_id": id,
+                         "channel": slack_channel("ops-slack", "C-EDITED") });
+    let new = json!({ "target": "draft", "channel": slack_channel("ops-slack", "C-NEW") });
+    let tester = |scope: &PermissionScope| ("destination_tester", scope.clone());
+    let writer = |scope: &PermissionScope| ("destination_writer", scope.clone());
+    let user_of = |provider: &str| ("connection_user", fixture.connection(provider));
+    let all = PermissionScope::All;
+
+    let forbidden = (StatusCode::FORBIDDEN, DENIED);
+    let invoker = fixture.holder("nd-invoker", &[tester(&this)]).await;
+    let author = fixture
+        .holder(
+            "nd-drafter",
+            &[writer(&all), tester(&all), user_of("slack")],
+        )
+        .await;
+    let without_invoke = fixture
+        .holder("nd-no-invoke", &[writer(&all), user_of("slack")])
+        .await;
+    fixture
+        .refused(
+            &without_invoke,
+            (Method::POST, TESTS, &saved),
+            forbidden,
+            "saved without invoke",
+        )
+        .await;
+    for (name, grants) in [
+        ("nd-lacks-write", vec![tester(&all), user_of("slack")]),
+        ("nd-lacks-invoke", vec![writer(&all), user_of("slack")]),
+        ("nd-lacks-use", vec![writer(&all), tester(&all)]),
+        (
+            "nd-one-write",
+            vec![writer(&this), tester(&all), user_of("slack")],
+        ),
+        (
+            "nd-one-invoke",
+            vec![writer(&all), tester(&this), user_of("slack")],
+        ),
+        (
+            "nd-other-use",
+            vec![writer(&all), tester(&all), user_of("pager_duty")],
+        ),
+    ] {
+        let jwt = fixture.holder(name, &grants).await;
+        for draft in [&edited, &new] {
+            fixture
+                .refused(&jwt, (Method::POST, TESTS, draft), forbidden, name)
+                .await;
+        }
+    }
+    assert_eq!(
+        fixture.received().await,
+        Vec::<Value>::new(),
+        "a refused test reaches no provider"
+    );
+
+    for (jwt, body, channel) in [
+        (&invoker, &saved, "C-SAVED"),
+        (&author, &edited, "C-EDITED"),
+        (&author, &new, "C-NEW"),
+    ] {
+        let (status, result) = fixture.send(jwt, Method::POST, TESTS, body).await;
+        assert_eq!(
+            (status, &result["outcome"], &result["provider"]),
+            (StatusCode::OK, &json!("accepted"), &json!("slack")),
+            "{channel}: {result}"
+        );
+    }
+    let sent = fixture.received().await;
+    let channels: Vec<_> = sent.iter().map(|body| &body["channel"]).collect();
+    assert_eq!(channels, ["C-SAVED", "C-EDITED", "C-NEW"]);
+    for body in &sent {
+        let text = body["text"].as_str().expect("message text");
+        assert!(text.starts_with("[Wyrd test] "), "{text}");
+        assert!(!text.contains("verdict"), "the saved template is not sent");
+    }
+
+    let row = |destination: Option<&str>, draft: &str, routing: &str| {
+        vec![
+            destination.map(str::to_owned),
+            Some(draft.to_owned()),
+            Some(routing.to_owned()),
+            Some("accepted".to_owned()),
+            None,
+        ]
+    };
+    assert_eq!(
+        fixture.records().await,
+        [
+            row(Some(id), "false", "C-SAVED"),
+            row(Some(id), "true", "C-EDITED"),
+            row(None, "true", "C-NEW"),
+        ]
+    );
+    let (_, listed) = call(
+        &fixture.server,
+        &fixture.admin,
+        Method::GET,
+        DESTINATIONS,
+        None,
+    )
+    .await;
+    assert_eq!(listed, json!({ "destinations": [stored], "next": null }));
+    let mut conn = fixture
+        .server
+        .tenant_conn_for(fixture.server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let started: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM wyrd.verification_bindings) \
+              + (SELECT count(*) FROM wyrd.verifier_executions) \
+              + (SELECT count(*) FROM wyrd.operator_dispatches)",
+    )
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("verification rows count");
+    assert_eq!(started, 0, "a test binds, executes, and dispatches nothing");
+}
+
+/// A test whose confirmed target changed, is disabled, or cannot be resolved
+/// sends nothing, and a workspace past its rate is told when to retry without
+/// another provider call.
+///
+/// # Panics
+/// Panics when a refusal differs or the provider hears of a refused test.
+#[tokio::test(flavor = "current_thread")]
+async fn refused_targets_and_rate_excess_reach_no_provider() {
+    let fixture = Notifications::start().await;
+    let admin = fixture.admin.as_str();
+    let stored = fixture
+        .destination("ops-alerts", slack_channel("ops-slack", "C-SAVED"))
+        .await;
+    let id = &stored["destination_id"];
+    let saved =
+        |revision: i64| json!({ "target": "saved", "destination_id": id, "revision": revision });
+    let draft = |channel: Value| json!({ "target": "draft", "channel": channel });
+    let unavailable = "WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE";
+    let bad = StatusCode::BAD_REQUEST;
+
+    let edit = json!({ "revision": 1, "channel": slack_channel("ops-slack", "C-MOVED") });
+    let (status, _) = fixture
+        .send(admin, Method::PATCH, &item(&stored), &edit)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture
+        .refused(
+            admin,
+            (Method::POST, TESTS, &saved(1)),
+            (StatusCode::CONFLICT, "WYRD_DESTINATION_409_CONFLICT"),
+            "changed since confirmed",
+        )
+        .await;
+    let disable = json!({ "revision": 2, "status": "disabled" });
+    let (status, _) = fixture
+        .send(admin, Method::PATCH, &item(&stored), &disable)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let pager = format!(
+        "/v1/tenants/test-tenant-1/operator-connections/{}",
+        fixture.connections["pager_duty"]
+    );
+    let (status, _) = call(&fixture.server, admin, Method::DELETE, &pager, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let disabled = "WYRD_SPEC_400_DESTINATION_UNAVAILABLE";
+    let edited = json!({ "target": "draft", "destination_id": id,
+                         "channel": slack_channel("ops-slack", "C-EDITED") });
+    for (case, body, expected) in [
+        ("disabled destination", saved(3), (bad, disabled)),
+        ("edit of a disabled destination", edited, (bad, disabled)),
+        (
+            "disabled connection",
+            draft(pager_channel("model-alerts")),
+            (bad, unavailable),
+        ),
+        (
+            "connection of another provider",
+            draft(slack_channel("ops-pagerduty", "C1")),
+            (bad, unavailable),
+        ),
+        (
+            "missing connection",
+            draft(slack_channel("no-such-connection", "C1")),
+            (bad, unavailable),
+        ),
+    ] {
+        fixture
+            .refused(admin, (Method::POST, TESTS, &body), expected, case)
+            .await;
+    }
+    assert_eq!(fixture.received().await, Vec::<Value>::new());
+
+    let sendable = draft(slack_channel("ops-slack", "C-NEW"));
+    let mut sent = 0;
+    let limited = loop {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(TESTS)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(sendable.to_string()))
+            .expect("request builds");
+        let response = fixture
+            .server
+            .oneshot_authenticated(admin, request)
+            .await
+            .expect("request responds");
+        if response.status() != StatusCode::OK {
+            break response;
+        }
+        sent += 1;
+        assert!(sent <= 10, "the workspace's rate never refused");
+    };
+    let retry_after: u64 = limited.headers()[header::RETRY_AFTER]
+        .to_str()
+        .expect("header is text")
+        .parse()
+        .expect("seconds");
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
+    let (status, problem) = decoded(limited).await;
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("WYRD_DESTINATION_429_TEST_ATTEMPTS")
+        )
+    );
+    assert!(sent > 0, "a workspace inside its rate sends");
+    assert_eq!(fixture.received().await.len(), sent);
+}
+
+/// The result says only what the provider answered: PagerDuty accepting the
+/// marked event, Slack refusing the channel, a provider error, and a send
+/// that got no answer, which stays unknown and is not sent again.
+///
+/// # Panics
+/// Panics when an outcome, a sent request, or a record differs.
+#[tokio::test(flavor = "current_thread")]
+async fn test_results_report_only_what_the_provider_answered() {
+    let fixture = Notifications::start().await;
+    let test = async |channel: Value| {
+        let body = json!({ "target": "draft", "channel": channel });
+        let (status, result) = fixture
+            .send(&fixture.admin, Method::POST, TESTS, &body)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result
+    };
+
+    let paged = test(pager_channel("model-alerts")).await;
+    assert_eq!(
+        (&paged["outcome"], &paged["reason"]),
+        (&json!("accepted"), &Value::Null)
+    );
+    let events = fixture.received().await;
+    let [event] = events.as_slice() else {
+        panic!("one test sends one event: {events:?}");
+    };
+    assert_eq!(
+        (&event["routing_key"], &event["event_action"]),
+        (&json!(SECRETS[1]), &json!("trigger"))
+    );
+    assert_eq!(
+        event["dedup_key"], paged["test_id"],
+        "each test is its own alert"
+    );
+    assert_eq!(
+        (
+            &event["payload"]["severity"],
+            &event["payload"]["custom_details"]
+        ),
+        (
+            &json!("critical"),
+            &json!({ "wyrd_route": "model-alerts", "wyrd_test": true })
+        )
+    );
+    let summary = event["payload"]["summary"].as_str().expect("summary");
+    assert!(summary.starts_with("[Wyrd test] "), "{summary}");
+
+    let mut expected = vec![("accepted", None)];
+    for (channel, outcome, reason) in [
+        ("C-REFUSED", "failed", "provider_rejected"),
+        ("C-BROKEN", "failed", "provider_transient"),
+        ("C-SLOW", "unknown", "attempt_timed_out"),
+    ] {
+        let result = test(slack_channel("ops-slack", channel)).await;
+        assert_eq!(
+            (&result["outcome"], &result["reason"]),
+            (&json!(outcome), &json!(reason)),
+            "{channel}"
+        );
+        expected.push((outcome, Some(reason)));
+    }
+    let requests = fixture
+        .provider
+        .received_requests()
+        .await
+        .expect("requests recorded");
+    assert_eq!(requests.len(), 4, "every test is sent exactly once");
+    assert_eq!(
+        requests[1].headers[header::AUTHORIZATION.as_str()],
+        format!("Bearer {}", SECRETS[0])
+    );
+    let recorded: Vec<_> = fixture
+        .records()
+        .await
+        .into_iter()
+        .map(|row| (row[3].clone().unwrap_or_default(), row[4].clone()))
+        .collect();
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|(outcome, reason)| (outcome.to_owned(), reason.map(str::to_owned)))
+        .collect();
+    assert_eq!(recorded, expected);
+    assert_eq!(
+        fixture.received().await.len(),
+        4,
+        "an unknown test is not sent again"
+    );
+}
+
+/// Reading destinations over HTTP costs the same at one and fifty of them.
+///
+/// The directory and one destination each add a single destination statement to
+/// what authenticating the same bearer costs, submit nothing to Bifrost, and
+/// return exactly the created destinations in name order. A caller without
+/// `destinations:read` is refused before any destination is read.
+///
+/// # Panics
+/// Panics when a probe misses its control request, or any status, row, order,
+/// or count differs.
+#[tokio::test]
+async fn destination_reads_cost_the_same_at_one_and_fifty() {
+    use tracing::Instrument as _;
+
+    let capture = wyrd_testing::StatementCapture::installed(&["destination.request"]);
+    let fixture = Notifications::start().await;
+    let denied = fixture
+        .holder("nd-unread", &[("destination_tester", PermissionScope::All)])
+        .await;
+    let measure = async |jwt: &str, uri: &str| {
+        capture.take();
+        let _ = capture.take_submissions();
+        let answer = call(&fixture.server, jwt, Method::GET, uri, None)
+            .instrument(tracing::info_span!("destination.request"))
+            .await;
+        let statements: Vec<String> = capture.take().into_iter().map(|(_, sql)| sql).collect();
+        (answer, statements, capture.take_submissions())
+    };
+
+    // The submission probe registers a query known to reach Bifrost.
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/tenants/test-tenant-1/query")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
+        ))
+        .expect("request builds");
+    let response = fixture
+        .server
+        .oneshot_authenticated(&fixture.admin, request)
+        .instrument(tracing::info_span!("destination.request"))
+        .await
+        .expect("query responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("query drains");
+    assert_eq!(capture.take_submissions(), 1);
+
+    let mut created: Vec<Value> = Vec::new();
+    for count in [1, 50] {
+        for index in created.len()..count {
+            let channel = slack_channel("ops-slack", &format!("C-{index:02}"));
+            created.push(
+                fixture
+                    .destination(&format!("alerts-{index:02}"), channel)
+                    .await,
+            );
+        }
+        let last = created.last().expect("a destination").clone();
+        for (uri, expected) in [
+            (
+                format!("{DESTINATIONS}?limit=50"),
+                json!({ "destinations": created, "next": null }),
+            ),
+            (item(&last), last),
+        ] {
+            // The path is refused after authentication and before any read, so
+            // this is what authenticating costs, once its caches are warm.
+            let malformed = format!("{DESTINATIONS}/not-a-uuid");
+            measure(&fixture.admin, &malformed).await;
+            let ((status, _), authentication, _) = measure(&fixture.admin, &malformed).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            let ((status, body), statements, submitted) = measure(&fixture.admin, &uri).await;
+            assert_eq!((status, &body), (StatusCode::OK, &expected), "{uri}");
+            assert_eq!(submitted, 0, "{uri}");
+            assert_eq!(
+                statements[..authentication.len()],
+                authentication,
+                "{uri} authenticates as the refused path does"
+            );
+            let [read, commit] = &statements[authentication.len()..] else {
+                panic!("{count} rows, {uri}: {statements:#?}");
+            };
+            assert!(read.contains("FROM wyrd.destinations"), "{uri}: {read}");
+            assert_eq!(commit.trim_end_matches(';'), "COMMIT", "{uri}");
+
+            let ((status, problem), statements, submitted) = measure(&denied, &uri).await;
+            assert_eq!(
+                (status, problem["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some(DENIED)),
+                "{uri}"
+            );
+            assert!(
+                !statements.iter().any(|sql| sql.contains("destinations")),
+                "{uri}: {statements:#?}"
+            );
+            assert_eq!(submitted, 0, "{uri}");
+        }
     }
 }

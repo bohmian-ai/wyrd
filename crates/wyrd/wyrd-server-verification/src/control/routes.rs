@@ -2,7 +2,8 @@
 //!
 //! Evidence upload planning, deferred evidence publication, direct execution, background submission,
 //! execution status and details, invocation and publication inspection,
-//! publication download planning, cancellation, approval decisions, and binding status. Evidence bytes travel
+//! publication download planning, cancellation, approval decisions, binding
+//! status, and notification destination tests. Evidence bytes travel
 //! through the shared storage upload lifecycle. Each handler parses its
 //! path, header, and body, then delegates to [`VerificationControl`], which
 //! owns authorization, audit, tenancy, and error mapping.
@@ -13,6 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use wyrd_spec::destination::{DestinationTestRequest, DestinationTestResult};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{ApprovalId, BindingId, ExecutionId, SlotName};
 use wyrd_spec::registry::{CardFilePreview, CardFilePreviewRequest};
@@ -44,6 +46,7 @@ use wyrd_spec::verification::{
 use super::search::VerifySearch;
 use super::service::{InputDownload, VerificationControl};
 use crate::domain_state::VerificationState;
+use crate::operators::DestinationTester;
 use crate::telemetry::record_submission;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -83,6 +86,7 @@ pub fn verification_router(state: VerificationState) -> OpenApiRouter<()> {
         .routes(routes!(preview_card_file))
         .routes(routes!(decide_approval))
         .routes(routes!(finding_feedback, save_finding_feedback))
+        .routes(routes!(test_destination))
         .with_state(state)
 }
 
@@ -1509,5 +1513,59 @@ async fn preview_card_file(
     .map_err(|_| WyrdError::internal("the stored file path is not a valid tenant path"))?;
     Ok(Json(
         crate::hosted::inspection::preview(&state, &object, &stored, body.selection).await?,
+    ))
+}
+
+/// Send one synthetic message to a saved or draft notification target.
+///
+/// This is a real send: Slack posts it, and PagerDuty may open an incident and
+/// page someone. It saves nothing and starts no verification. An `unknown`
+/// outcome means no answer arrived; the message is never sent again
+/// automatically.
+///
+/// # Errors
+/// Returns a stable Wyrd error, with nothing sent, when the body is malformed,
+/// the caller lacks a grant the target needs, the destination or connection is
+/// missing, disabled, or changed, the workspace's test limit is spent, or the
+/// credential or registry is unavailable.
+#[utoipa::path(
+    post,
+    path = "/destination-tests",
+    request_body = DestinationTestRequest,
+    responses(
+        (status = 200, description = "What the provider answered: accepted, failed, or unknown", body = DestinationTestResult),
+        (status = 400, description = "The body or draft target is invalid, or the destination or \
+          connection is missing or disabled (WYRD_SPEC_400_VALIDATION, \
+          WYRD_SPEC_400_INVALID_OPERATOR, WYRD_SPEC_400_DESTINATION_UNAVAILABLE, \
+          WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks destinations:invoke on the saved \
+          destination or, for a draft, workspace destinations:write, workspace \
+          destinations:invoke, or connections:use on the connection \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "No such destination in the caller's workspace \
+          (WYRD_DESTINATION_404_NOT_FOUND)", body = WyrdProblem),
+        (status = 409, description = "The saved destination changed since the given revision \
+          (WYRD_DESTINATION_409_CONFLICT)", body = WyrdProblem),
+        (status = 429, description = "The workspace sent too many tests; Retry-After says when \
+          to try again (WYRD_DESTINATION_429_TEST_ATTEMPTS)", body = WyrdProblem),
+        (status = 503, description = "The connection credential or the registry is unavailable \
+          (WYRD_OPERATOR_503_KEY_UNAVAILABLE, WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Notification destinations"
+)]
+#[tracing::instrument(skip(state, caller, body), fields(operation = "destination.test"))]
+async fn test_destination(
+    State(state): State<VerificationState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    body: Result<Json<DestinationTestRequest>, JsonRejection>,
+) -> Result<Json<DestinationTestResult>, WyrdErrorResponse> {
+    let Json(request) = body.map_err(|rejection| body_rejection(&rejection))?;
+    Ok(Json(
+        DestinationTester::new(&state)
+            .send(&caller, request)
+            .await?,
     ))
 }

@@ -142,7 +142,8 @@ pub fn wyrd_error_response_from_parts(
         WyrdError::PasswordAttempts { details, .. }
         | WyrdError::SignupAttempts { details, .. }
         | WyrdError::SignInAttempts { details, .. }
-        | WyrdError::EmailAttempts { details, .. } => details
+        | WyrdError::EmailAttempts { details, .. }
+        | WyrdError::DestinationTestAttempts { details, .. } => details
             .get("retry_after_seconds")
             .and_then(serde_json::Value::as_u64)
             .map(|seconds| seconds.to_string()),

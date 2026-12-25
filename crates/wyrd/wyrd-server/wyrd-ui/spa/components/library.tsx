@@ -109,6 +109,8 @@ export function SearchInput({
         placeholder={placeholder}
         value={value}
         onChange={(event) => onChange(event.currentTarget.value)}
+        // It filters as it is typed, so Enter must not submit a form around it.
+        onKeyDown={(event) => event.key === 'Enter' && event.preventDefault()}
         className="w-full min-w-0 pl-8 text-[13px]"
       />
     </div>

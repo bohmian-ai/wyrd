@@ -655,6 +655,141 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
     }
 }
 
+/// Creating a Service account with one scoped role grants exactly the role's
+/// operations that apply at that scope: a destination or connection scope
+/// takes its own operation and leaves the other out. A role with nothing to
+/// contribute, or a target that does not exist, is refused with no account and
+/// no key. A family restriction alone grants nothing.
+///
+/// # Panics
+/// Panics when the server fails to start, an account holds more or less than
+/// its assignment contributes, or a refusal leaves an account or key behind.
+#[tokio::test(flavor = "current_thread")]
+async fn account_creation_grants_only_what_its_scope_takes() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let (_, admin_jwt) = user(&server, "cr-admin", &["admin"]).await;
+    let (status, connection) = send(
+        &server,
+        &admin_jwt,
+        Method::POST,
+        "/v1/tenants/test-tenant-1/operator-connections",
+        Some(
+            json!({ "provider": "slack", "name": "cr-slack", "workspace_id": "T0001",
+                     "bot_token": "xoxb-account-creation" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let connection = connection["connection_id"].clone();
+    let destination = server
+        .seed_destination(
+            "cr-alerts",
+            &json!({ "kind": "slack", "connection": "cr-slack",
+                     "channel_id": "C0123456789", "text": "verification failed" }),
+        )
+        .await
+        .expect("destination stores");
+    let (status, role) = send(
+        &server,
+        &admin_jwt,
+        Method::PUT,
+        "/v1/tenants/test-tenant-1/access/roles/cr_notifier",
+        Some(json!({ "operations": [
+            { "resource": "destinations", "action": "invoke" },
+            { "resource": "connections", "action": "use" },
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    let keys = async || {
+        let mut conn = server
+            .tenant_conn_for(server.data_tenant_id())
+            .await
+            .expect("tenant connection opens");
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wyrd.auth_api_keys")
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("keys count")
+    };
+
+    let held = keys().await;
+    let family = json!({ "card": { "family": { "kind": "Service", "name": "cr-checkout" } } });
+    for (case, role, scope) in [
+        ("notifier-card", "cr_notifier", family),
+        (
+            "admin-connection",
+            "admin",
+            json!({ "connection": connection }),
+        ),
+        (
+            "no-destination",
+            "cr_notifier",
+            json!({ "destination": Uuid::now_v7() }),
+        ),
+        (
+            "no-connection",
+            "cr_notifier",
+            json!({ "connection": Uuid::now_v7() }),
+        ),
+    ] {
+        let (status, problem) = send(
+            &server,
+            &admin_jwt,
+            Method::POST,
+            "/v1/tenants/test-tenant-1/principals",
+            Some(json!({ "name": case, "assignments": [{ "role": role, "scope": scope }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {problem}");
+        let (_, page) = call(
+            &server,
+            &admin_jwt,
+            Method::GET,
+            &format!("/v1/tenants/test-tenant-1/principals?name={case}"),
+        )
+        .await;
+        assert_eq!(page["principals"], json!([]), "{case}: no account");
+        assert_eq!(keys().await, held, "{case}: no key");
+    }
+
+    let restriction = json!({ "mode": "family", "kind": "Service", "name": "cr-checkout" });
+    let destination = json!({ "destination": destination });
+    let connection = json!({ "connection": connection });
+    for (body, permissions) in [
+        (
+            json!({ "name": "cr-sender", "assignments": [{ "role": "cr_notifier", "scope": destination }] }),
+            json!([{ "resource": "destinations", "action": "invoke", "scope": destination }]),
+        ),
+        (
+            json!({ "name": "cr-attacher", "assignments": [{ "role": "cr_notifier", "scope": connection }] }),
+            json!([{ "resource": "connections", "action": "use", "scope": connection }]),
+        ),
+        (
+            json!({ "name": "cr-restricted", "workload_restriction": restriction }),
+            json!([]),
+        ),
+    ] {
+        let (status, created) = send(
+            &server,
+            &admin_jwt,
+            Method::POST,
+            "/v1/tenants/test-tenant-1/principals",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = created["principal_id"]
+            .as_str()
+            .expect("created principal")
+            .parse()
+            .expect("uuid");
+        let effective = access(&server, &admin_jwt, id).await;
+        assert_eq!(effective["permissions"], permissions, "{effective}");
+    }
+}
+
 /// Unknown, deleted, foreign-tenant, and tenant-administrator principals all
 /// answer with one non-enumerating not-found error; malformed ids, unknown
 /// Roles, and out-of-range pages are validation errors.

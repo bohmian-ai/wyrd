@@ -5,6 +5,8 @@
  */
 import { infiniteQueryOptions, queryOptions, type QueryClient } from '@tanstack/react-query';
 import type {
+  AccessCounts,
+  AccessSummary,
   AnalyticsAsset,
   AnalyticsAssetKind,
   AnalyticsAssetList,
@@ -73,11 +75,16 @@ import type {
   ObserveTracesSummaryResponse,
   OperatorConnectionPage,
   PanelChart,
+  PermissionCatalog,
+  PrincipalPage,
+  PrincipalQuery,
   ProviderCredentialInventory,
   Publication,
   PublicationPage,
   PublicationSelector,
   ResolvedShortLink,
+  RoleList,
+  RoleQuery,
   RumExplorer,
   RumExplorerQuery,
   SignupProofResponse,
@@ -86,6 +93,7 @@ import type {
   TraceSpanDetailResponse,
   TraceSpansPageResponse,
   TrustedIssuerPage,
+  UserInvitationList,
   VerificationDetails,
   VerificationExecutionState,
   VerifyFacetField,
@@ -99,6 +107,7 @@ import type {
 import {
   deleteUserCredential,
   describeBifrostTable,
+  getAccessCounts,
   getAnalyticsAsset,
   getAnalyticsHome,
   getBrowserSessions,
@@ -120,14 +129,19 @@ import {
   getHumanConnections,
   getLoginMethods,
   getLoginPolicy,
+  getPermissionCatalog,
+  getPrincipalAccess,
   getRumExplorer,
   getShortLink,
   getTraceSpanDetail,
   listAnalyticsAssets,
   listBifrostTables,
+  listInvitations,
   listOperatorConnections,
   listPrincipalCredentials,
+  listPrincipals,
   listProviderCredentials,
+  listRoles,
   listTableExpirations,
   listTrustedIssuers,
   postCreateUserCredential,
@@ -196,6 +210,9 @@ export interface FacetSection {
   readonly next_cursor?: string | null;
 }
 
+/** The access reads a change can make stale, each invalidated on its own. */
+export type AccessRead = 'accounts' | 'grants' | 'keys' | 'roles' | 'counts' | 'invitations';
+
 /** The owners whose stored secrets are listed one page at a time. */
 export type PagedSecretOwner = 'provider' | 'operator' | 'issuer';
 
@@ -250,6 +267,10 @@ export const queryKeys = {
   tableExpirations: (tenantKey: string, viewerId: string, cursor: string | null) =>
     ['tenant', tenantKey, viewerId, 'expiration', 'tables', cursor ?? ''] as const,
   defaultRetention: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'expiration', 'default'] as const,
+  // Access
+  permissionCatalog: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'permission-catalog'] as const,
+  /** Every cached answer of one access read. */
+  access: (tenantKey: string, viewerId: string, read: AccessRead) => ['tenant', tenantKey, viewerId, 'access', read] as const,
   // Verify & Execution
   verifySearch: (tenantKey: string, viewerId: string, req: VerifySearchRequest) =>
     ['tenant', tenantKey, viewerId, 'verify', 'search', req] as const,
@@ -580,6 +601,91 @@ export function defaultRetentionQueryOptions(tenantKey: string, viewerId: string
     queryKey: queryKeys.defaultRetention(tenantKey, viewerId),
     queryFn: ({ signal }): Promise<TenantDefaultRetention> => getDefaultRetention(tenantKey, signal),
     ...CACHE_TIERS.settings,
+  });
+}
+
+/* ── Access ────────────────────────────────────────────────────────────── */
+
+/** Accounts on one directory page. */
+const ACCOUNT_PAGE_LIMIT = 100;
+
+/** The permission vocabulary: read once, then every preview and role edit works from it. */
+export function permissionCatalogQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.permissionCatalog(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<PermissionCatalog> => getPermissionCatalog(tenantKey, signal),
+    ...CACHE_TIERS.immutable,
+  });
+}
+
+/** One page of people or Service accounts, with counts over the whole filter. */
+export function principalsQueryOptions(tenantKey: string, viewerId: string, query: Omit<PrincipalQuery, 'limit'>) {
+  return queryOptions({
+    queryKey: [...queryKeys.access(tenantKey, viewerId, 'accounts'), query] as const,
+    queryFn: ({ signal }): Promise<PrincipalPage> => listPrincipals(tenantKey, { ...query, limit: ACCOUNT_PAGE_LIMIT }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One account's status and one page of its grants. */
+export function principalAccessQueryOptions(tenantKey: string, viewerId: string, principalId: string, after: string | null) {
+  return queryOptions({
+    queryKey: [...queryKeys.access(tenantKey, viewerId, 'grants'), principalId, after ?? ''] as const,
+    queryFn: ({ signal }): Promise<AccessSummary> => getPrincipalAccess(tenantKey, principalId, after, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One page of one account's key metadata. */
+export function principalKeysQueryOptions(tenantKey: string, viewerId: string, principalId: string, cursor: string | null) {
+  return queryOptions({
+    queryKey: [...queryKeys.access(tenantKey, viewerId, 'keys'), principalId, cursor ?? ''] as const,
+    queryFn: ({ signal }): Promise<CredentialListResponse> => listPrincipalCredentials(tenantKey, principalId, { limit: 50, cursor }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One page of roles, by name prefix or exact name. */
+export function rolesQueryOptions(tenantKey: string, viewerId: string, query: RoleQuery) {
+  return queryOptions({
+    queryKey: [...queryKeys.access(tenantKey, viewerId, 'roles'), query] as const,
+    queryFn: ({ signal }): Promise<RoleList> => listRoles(tenantKey, query, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** People and Service accounts by status, and how many roles there are. */
+export function accessCountsQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.access(tenantKey, viewerId, 'counts'),
+    queryFn: ({ signal }): Promise<AccessCounts> => getAccessCounts(tenantKey, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Pending invitations and what became of emailing each. */
+export function invitationsQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.access(tenantKey, viewerId, 'invitations'),
+    queryFn: ({ signal }): Promise<UserInvitationList> => listInvitations(tenantKey, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Reread only what a change to accounts, keys or invitations made stale. */
+export async function invalidateAccess(queryClient: QueryClient, tenantKey: string, viewerId: string, reads: readonly AccessRead[]): Promise<void> {
+  await Promise.all(reads.map((read) => queryClient.invalidateQueries({ queryKey: queryKeys.access(tenantKey, viewerId, read) })));
+}
+
+/**
+ * Mark everything this viewer has read stale after their own authority may have
+ * changed, so nothing shown outlives the grant it was read under. The
+ * permission catalog grants nothing and stays.
+ */
+export async function invalidateAuthority(queryClient: QueryClient, tenantKey: string, viewerId: string): Promise<void> {
+  await queryClient.invalidateQueries({
+    queryKey: ['tenant', tenantKey, viewerId],
+    predicate: ({ queryKey }) => queryKey[3] !== 'permission-catalog',
   });
 }
 

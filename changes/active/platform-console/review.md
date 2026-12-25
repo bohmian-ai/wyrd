@@ -31,3 +31,15 @@ handoff after day 90 without a second recovery window.
 
 Independent 004 PASS and integration through 004 remain separate start
 conditions. This verdict grants no delivery authority.
+
+## TASK-020 · Security
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `2e9ce0f869ebda29aaea752a0e2819bd31ef96be` (code
+`da71a6255a33dc3a65ca2c96ad23445a2586e633`, base `576cc7bd400311849399010beb42a27482bddd1a`)
+after closing all five Round-1 findings (`F-01`–`F-05`). Verified with
+`fmt:check`, `ui:check`, `codegen:check`, `check:deps`, `check:tenant-isolation`,
+`docs:check`, clippy, `test:board:ui` (47 cases), `test:identity:ui` (22 cases +
+usage), `test:identity:journey`, `platform_admin_e2e` (37 cases), and
+`pg_openapi_contract` (30 cases). Evidence is recorded in
+[TASK-020-security.md](tasks/TASK-020-security.md).

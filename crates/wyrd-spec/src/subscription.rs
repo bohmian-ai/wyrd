@@ -163,7 +163,8 @@ pub struct StartSubscriptionRequest {
 pub struct StartSubscriptionResponse {
     /// The reserved operation.
     pub operation_id: SubscriptionOperationId,
-    /// The billing authority's checkout page for it.
+    /// The billing authority's checkout page for it. The link is short-lived;
+    /// send the same request again for a new one to the same operation.
     pub checkout_url: String,
 }
 
@@ -226,7 +227,7 @@ pub struct PendingSubscription {
 ///
 /// Sent as `PUT /v1/subscription-operations/{operation_id}`; the authority
 /// keeps the first terms it receives for an operation, so a repeat never
-/// charges again.
+/// charges again. While the operation is pending a repeat opens a new checkout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityRequest {
@@ -256,7 +257,7 @@ pub struct AuthorityOperation {
     pub plan: SubscriptionPlan,
     /// The authority's own name for it.
     pub provider_reference: String,
-    /// The authority's checkout page.
+    /// The authority's latest checkout page, which soon expires.
     pub checkout_url: String,
     /// Increases with every change of `outcome`.
     pub version: u32,

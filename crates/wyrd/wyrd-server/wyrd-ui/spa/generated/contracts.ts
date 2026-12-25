@@ -16173,7 +16173,8 @@ export interface StartSubscriptionRequest {
  */
 export interface StartSubscriptionResponse {
   /**
-   * The billing authority's checkout page for it.
+   * The billing authority's checkout page for it. The link is short-lived;
+   * send the same request again for a new one to the same operation.
    */
   readonly checkout_url: string;
   /**

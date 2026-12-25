@@ -9,7 +9,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button, Notice, ProblemNotice, Section } from '@spa/components/ui/core';
 import type { BrowserSessionView, StartSubscriptionRequest, SubscriptionPlan } from '@spa/generated/contracts';
-import { fmtInstant, fmtMoney } from '@spa/lib/format';
+import { fmtExact, fmtInstant } from '@spa/lib/format';
 import { postSubscription } from '@spa/lib/http';
 import { problemGuidance, shownProblem } from '@spa/lib/problems';
 import { queryKeys, subscriptionQueryOptions } from '@spa/lib/queries';
@@ -19,7 +19,7 @@ const NOTE = 'm-0 text-[13px] text-[var(--muted)]';
 const DATE = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 
 function price({ pricing }: SubscriptionPlan): string {
-  return `${fmtMoney(pricing.base_fee, pricing.currency)} per month`;
+  return `${fmtExact(pricing.base_fee, pricing.currency)} per month`;
 }
 
 /** What a month of `plan` includes, and what more costs. */
@@ -27,7 +27,7 @@ function terms({ pricing, resources }: SubscriptionPlan): string {
   const { bifrost_ingress: ingress } = pricing;
   const members = resources.member_limit;
   return [
-    ingress && `${fmtCapacity(ingress.included_bytes)} ingress, then ${fmtMoney(ingress.overage.amount, pricing.currency)} per ${fmtCapacity(ingress.overage.per_bytes)}`,
+    ingress && `${fmtCapacity(ingress.included_bytes)} ingress, then ${fmtExact(ingress.overage.amount, pricing.currency)} per ${fmtCapacity(ingress.overage.per_bytes)}`,
     resources.object_storage && `${fmtCapacity(resources.object_storage.bytes)} standalone storage`,
     members ? `${members} ${members === 1 ? 'member' : 'members'}` : 'Unlimited members',
   ]

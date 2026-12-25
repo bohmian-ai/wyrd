@@ -19,12 +19,13 @@ use axum::extract::{Form, Json, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::json;
 use tempfile::TempDir;
 use url::Url;
+use uuid::Uuid;
 use wyrd_server::config::BillingConfig;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::SubscriptionOperationId;
@@ -35,6 +36,9 @@ use wyrd_spec::subscription::{
 
 use crate::github::HeldAnswer;
 use crate::server::WyrdTestServerError;
+
+/// How long a checkout link works after the submission that opened it.
+pub const CHECKOUT_LIFETIME: TimeDelta = TimeDelta::minutes(30);
 
 /// One GiB in bytes.
 const GIB: u64 = 1 << 30;
@@ -112,6 +116,10 @@ struct Account {
     record: AuthorityOperation,
     /// Where the checkout page sends the browser.
     return_url: String,
+    /// The one checkout that can still settle the operation.
+    checkout: Uuid,
+    /// When that checkout stops working.
+    checkout_expires_at: DateTime<Utc>,
 }
 
 /// Everything the provider knows, as the test scripts it.
@@ -131,6 +139,82 @@ struct SimulatorState {
     hold: Option<HeldAnswer>,
     /// Wyrd's base URL, where checkouts send notices.
     server: Option<String>,
+}
+
+impl SimulatorState {
+    /// The provider's current time.
+    fn clock(&self) -> DateTime<Utc> {
+        self.now.unwrap_or_else(Utc::now)
+    }
+
+    /// Settle `operation` as paid now and charge it, unless already settled.
+    ///
+    /// # Panics
+    /// Panics when the operation does not exist.
+    fn confirm(&mut self, operation: SubscriptionOperationId) {
+        let confirmed_at = self.clock();
+        let account = self
+            .accounts
+            .get_mut(&operation)
+            .expect("the operation was submitted");
+        if account.record.outcome != AuthorityOutcome::Pending {
+            return;
+        }
+        account.record.outcome = AuthorityOutcome::Confirmed { confirmed_at };
+        account.record.version += 1;
+        let charge = BillingCharge {
+            tenant: account.record.tenant_id,
+            operation,
+            amount: account.record.plan.pricing.base_fee.as_str().to_owned(),
+        };
+        self.charges.push(charge);
+    }
+
+    /// Settle `operation` as refused, unless already settled.
+    ///
+    /// # Panics
+    /// Panics when the operation does not exist.
+    fn decline(&mut self, operation: SubscriptionOperationId) {
+        let account = self
+            .accounts
+            .get_mut(&operation)
+            .expect("the operation was submitted");
+        if account.record.outcome == AuthorityOutcome::Pending {
+            account.record.outcome = AuthorityOutcome::Declined;
+            account.record.version += 1;
+        }
+    }
+
+    /// The account of `operation` while `checkout` can still settle it.
+    ///
+    /// # Errors
+    /// Returns `404` for an unknown operation, and `410` with the way back to
+    /// Wyrd once the checkout expired or a newer one replaced it.
+    fn open_checkout(
+        &self,
+        operation: SubscriptionOperationId,
+        checkout: Uuid,
+    ) -> Result<Account, CheckoutRefusal> {
+        let account = self.accounts.get(&operation).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Html("No such simulated checkout.".to_owned()),
+            )
+        })?;
+        if account.checkout != checkout || self.clock() >= account.checkout_expires_at {
+            return Err((
+                StatusCode::GONE,
+                Html(format!(
+                    "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+                     <title>Simulated checkout expired</title><h1>Simulated checkout expired</h1>\
+                     <p>Nothing was charged here. <a href=\"{}\">Return to Wyrd</a> and choose \
+                     Continue to payment for a new link.</p></html>",
+                    account.return_url
+                )),
+            ));
+        }
+        Ok(account.clone())
+    }
 }
 
 /// The shared simulator owner.
@@ -205,8 +289,8 @@ impl BillingSimulator {
             });
             Inner {
                 origin,
-                token: format!("simulated-token-{}", uuid::Uuid::new_v4().simple()),
-                notice_secret: format!("simulated-notice-{}", uuid::Uuid::new_v4().simple()),
+                token: format!("simulated-token-{}", Uuid::new_v4().simple()),
+                notice_secret: format!("simulated-notice-{}", Uuid::new_v4().simple()),
                 catalog,
                 state: Mutex::default(),
                 task,
@@ -311,23 +395,7 @@ impl BillingSimulator {
     /// # Panics
     /// Panics when the operation does not exist.
     pub fn confirm(&self, operation: SubscriptionOperationId) {
-        let mut state = self.state();
-        let confirmed_at = state.now.unwrap_or_else(Utc::now);
-        let account = state
-            .accounts
-            .get_mut(&operation)
-            .expect("the operation was submitted");
-        if account.record.outcome != AuthorityOutcome::Pending {
-            return;
-        }
-        account.record.outcome = AuthorityOutcome::Confirmed { confirmed_at };
-        account.record.version += 1;
-        let charge = BillingCharge {
-            tenant: account.record.tenant_id,
-            operation,
-            amount: account.record.plan.pricing.base_fee.as_str().to_owned(),
-        };
-        state.charges.push(charge);
+        self.state().confirm(operation);
     }
 
     /// Settle `operation` as refused. An operation already settled keeps its
@@ -336,15 +404,7 @@ impl BillingSimulator {
     /// # Panics
     /// Panics when the operation does not exist.
     pub fn decline(&self, operation: SubscriptionOperationId) {
-        let mut state = self.state();
-        let account = state
-            .accounts
-            .get_mut(&operation)
-            .expect("the operation was submitted");
-        if account.record.outcome == AuthorityOutcome::Pending {
-            account.record.outcome = AuthorityOutcome::Declined;
-            account.record.version += 1;
-        }
+        self.state().decline(operation);
     }
 
     /// A signed notice for `operation` of `tenant`: its raw body and the
@@ -428,8 +488,8 @@ fn router(inner: std::sync::Weak<Inner>) -> Router {
             "/v1/subscription-operations/{operation}",
             put(submit).get(read),
         )
-        .route("/checkout/{operation}", get(checkout))
-        .route("/checkout/{operation}/settle", post(settle))
+        .route("/checkout/{operation}/{checkout}", get(checkout))
+        .route("/checkout/{operation}/{checkout}/settle", post(settle))
         .route("/outage", post(outage))
         .with_state(inner)
 }
@@ -483,7 +543,8 @@ impl BillingSimulator {
 }
 
 /// Accept an operation, or return the one already accepted with that identity;
-/// other terms under the same identity are refused.
+/// other terms under the same identity are refused. A pending operation gets a
+/// new checkout each time, which replaces its last one.
 ///
 /// # Errors
 /// Returns `503` once every handle dropped.
@@ -495,12 +556,14 @@ async fn submit(
 ) -> Result<Response, StatusCode> {
     let simulator = alive(&inner)?;
     let answer = simulator.admit(&headers).and_then(|()| {
-        let checkout = simulator
+        let checkout = Uuid::new_v4();
+        let checkout_url = simulator
             .inner
             .origin
-            .join(&format!("/checkout/{operation}"));
-        let checkout_url = checkout.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .join(&format!("/checkout/{operation}/{checkout}"))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let mut state = simulator.state();
+        let checkout_expires_at = state.clock() + CHECKOUT_LIFETIME;
         let account = state.accounts.entry(operation).or_insert_with(|| Account {
             record: AuthorityOperation {
                 operation_id: operation,
@@ -508,14 +571,21 @@ async fn submit(
                 catalog_revision: request.catalog_revision.clone(),
                 plan: request.plan.clone(),
                 provider_reference: format!("sim_{}", operation.as_uuid().simple()),
-                checkout_url: checkout_url.into(),
+                checkout_url: checkout_url.to_string(),
                 version: 1,
                 outcome: AuthorityOutcome::Pending,
             },
             return_url: request.return_url.clone(),
+            checkout,
+            checkout_expires_at,
         });
         if account.record.tenant_id != request.tenant_id || account.record.plan != request.plan {
             return Err(StatusCode::CONFLICT);
+        }
+        if account.record.outcome == AuthorityOutcome::Pending {
+            account.record.checkout_url = checkout_url.into();
+            account.checkout = checkout;
+            account.checkout_expires_at = checkout_expires_at;
         }
         Ok(account.record.clone())
     });
@@ -538,17 +608,24 @@ async fn read(
     Ok(simulator.answer("GET", operation, answer).await)
 }
 
+/// Why a checkout page cannot be used, as the browser shows it.
+type CheckoutRefusal = (StatusCode, Html<String>);
+
 /// The checkout page: what will be charged and the scripted ways it can end.
 ///
 /// # Errors
-/// Returns `404` for an unknown operation and `503` once every handle dropped.
+/// Returns `404` for an unknown operation, `410` for a checkout that expired
+/// or was replaced, and `503` once every handle dropped.
 async fn checkout(
     State(inner): Shared,
-    Path(operation): Path<SubscriptionOperationId>,
-) -> Result<Html<String>, StatusCode> {
-    let simulator = alive(&inner)?;
-    let record = simulator.record(operation).ok_or(StatusCode::NOT_FOUND)?;
-    let outage = simulator.state().outage;
+    Path((operation, checkout)): Path<(SubscriptionOperationId, Uuid)>,
+) -> Result<Html<String>, CheckoutRefusal> {
+    let simulator = alive(&inner).map_err(|status| (status, Html(String::new())))?;
+    let (record, outage) = {
+        let state = simulator.state();
+        let account = state.open_checkout(operation, checkout)?;
+        (account.record, state.outage)
+    };
     let button = |outcome: &str, label: &str| {
         format!("<button name=\"outcome\" value=\"{outcome}\">{label}</button>")
     };
@@ -558,7 +635,7 @@ async fn checkout(
          <title>Simulated checkout</title><h1>Simulated checkout</h1>\
          <p>Local billing simulation. No payment is taken.</p>\
          <p>{label}: {fee} {currency} per month</p>\
-         <form method=\"post\" action=\"/checkout/{operation}/settle\">{confirm}{duplicate}{silent}{decline}{cancel}</form>\
+         <form method=\"post\" action=\"/checkout/{operation}/{checkout}/settle\">{confirm}{duplicate}{silent}{decline}{cancel}</form>\
          <form method=\"post\" action=\"/outage\"><button name=\"outage\" value=\"{toggle}\">{toggle_label}</button></form></html>",
         label = record.plan.label,
         fee = record.plan.pricing.base_fee.as_str(),
@@ -600,32 +677,31 @@ struct SettleForm {
 /// to Wyrd. The return address says nothing about the outcome.
 ///
 /// # Errors
-/// Returns `404` for an unknown operation and `503` once every handle dropped.
+/// Returns `404` for an unknown operation, `410` for a checkout that expired
+/// or was replaced, which settles nothing, and `503` once every handle dropped.
 async fn settle(
     State(inner): Shared,
-    Path(operation): Path<SubscriptionOperationId>,
+    Path((operation, checkout)): Path<(SubscriptionOperationId, Uuid)>,
     Form(form): Form<SettleForm>,
-) -> Result<Redirect, StatusCode> {
-    let simulator = alive(&inner)?;
-    let (return_url, server) = {
-        let state = simulator.state();
-        let account = state
-            .accounts
-            .get(&operation)
-            .ok_or(StatusCode::NOT_FOUND)?;
-        (account.return_url.clone(), state.server.clone())
-    };
+) -> Result<Redirect, CheckoutRefusal> {
+    let simulator = alive(&inner).map_err(|status| (status, Html(String::new())))?;
     let notices = match form.outcome {
         CheckoutOutcome::Confirm | CheckoutOutcome::Decline | CheckoutOutcome::Cancel => 1,
         CheckoutOutcome::Duplicate => 2,
         CheckoutOutcome::Delay => 0,
     };
-    match form.outcome {
-        CheckoutOutcome::Confirm | CheckoutOutcome::Duplicate | CheckoutOutcome::Delay => {
-            simulator.confirm(operation);
+    let (return_url, server) = {
+        // One lock, so a checkout replaced meanwhile can never settle.
+        let mut state = simulator.state();
+        let account = state.open_checkout(operation, checkout)?;
+        match form.outcome {
+            CheckoutOutcome::Confirm | CheckoutOutcome::Duplicate | CheckoutOutcome::Delay => {
+                state.confirm(operation);
+            }
+            CheckoutOutcome::Decline | CheckoutOutcome::Cancel => state.decline(operation),
         }
-        CheckoutOutcome::Decline | CheckoutOutcome::Cancel => simulator.decline(operation),
-    }
+        (account.return_url, state.server.clone())
+    };
     if let Some(server) = server {
         for _ in 0..notices {
             // A lost notice is the provider's ordinary failure; Wyrd asks later.

@@ -78,7 +78,7 @@ fixture plans. It drops any inherited `WYRD_BILLING_*` setting, stops the stack
 when it cannot start, and never takes a payment. The plans and prices are
 examples, not product defaults.
 
-It also seeds three workspaces beside `dev`. Sign in to each at
+It also seeds three workspaces beside `dev`, and stops if it cannot. Sign in to each at
 `/t/<name>/login` as `development` / `development-local`:
 
 | Workspace | Plan | Accepted this month |
@@ -90,7 +90,8 @@ It also seeds three workspaces beside `dev`. Sign in to each at
 Each holds one uploaded File that nothing refers to and one Artifact Card with
 a file. To try a purchase, open **Settings → Usage** in `free` or `dev` and
 choose a plan. The simulated checkout can confirm, refuse, cancel, notify Wyrd
-twice, withhold its notice, or start an outage.
+twice, withhold its notice, or start an outage. Its link works for 30 minutes;
+**Continue to payment** opens a new one for the same purchase.
 
 ### Pull request review in `dev:full`
 

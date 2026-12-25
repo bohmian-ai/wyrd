@@ -5,12 +5,13 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
 use chrono::{DateTime, TimeZone as _, Utc};
 use wyrd_spec::ids::SubscriptionOperationId;
 use wyrd_spec::subscription::SubscriptionStatus;
-use wyrd_spec::tenant_policy::BudgetedResource;
 use wyrd_testing::StatementCapture;
-use wyrd_testing::billing::{BillingSimulator, fixture_catalog, send_notice};
+use wyrd_testing::billing::{BillingSimulator, CHECKOUT_LIFETIME, fixture_catalog, send_notice};
+use wyrd_testing::gateway_capture::GatewayCapture;
 use wyrd_testing::principal::within_propagation;
 
 use super::*;
@@ -424,12 +425,10 @@ async fn a_confirmation_interrupted_before_commit_is_applied_once_after_restart(
 /// same request finishes it once the authority is back; a refused payment
 /// frees the workspace to choose again on unchanged terms, and a notice that
 /// arrives after the refusal changes nothing. A lapsed administrator can no
-/// longer continue a change. During the outage the workspace still ingests,
-/// queries and starts uploads, none of which asks the authority anything.
+/// longer continue a change.
 ///
 /// # Panics
-/// Panics when an outage loses or repeats a change, or other work depends on
-/// the authority.
+/// Panics when an outage loses or repeats a change.
 #[tokio::test]
 async fn an_outage_pauses_only_checkout() {
     let simulator = BillingSimulator::start().expect("simulator starts");
@@ -452,69 +451,6 @@ async fn an_outage_pauses_only_checkout() {
     let (code_, body) = start(&srv, &token, &request).await;
     assert_eq!(code_, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["details"]["dependency"], "billing");
-    let asked = simulator.requests().len();
-    assert_eq!(asked, 1, "the log sees a call that reaches the authority");
-
-    let now = Utc::now()
-        .timestamp_nanos_opt()
-        .expect("now fits")
-        .to_string();
-    let traces = json!({ "resourceSpans": [{
-        "resource": { "attributes": [
-            { "key": "service.name", "value": { "stringValue": "billing" } }
-        ] },
-        "scopeSpans": [{ "spans": [{
-            "traceId": "5b8efff798038103d269b633813fc60c",
-            "spanId": "eee19b7ec3c1b174",
-            "name": "during outage",
-            "kind": 1,
-            "startTimeUnixNano": now,
-            "endTimeUnixNano": now,
-        }] }],
-    }] });
-    let (code_, body) = tenant(&srv, &admin, Method::POST, "/v1/traces", Some(traces)).await;
-    assert_eq!(code_, StatusCode::OK, "ingest: {body}");
-    let query = Request::post("/v1/tenants/test-tenant-1/query")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
-        ))
-        .expect("request builds");
-    let answer = srv
-        .oneshot_authenticated(&admin, query)
-        .await
-        .expect("query responds");
-    assert_eq!(answer.status(), StatusCode::OK);
-    axum::body::to_bytes(answer.into_body(), 1 << 20)
-        .await
-        .expect("query answer drains");
-    let state = srv.state();
-    state
-        .tenant_policies
-        .admit(
-            Some(&srv.operator_pool()),
-            srv.data_tenant_id(),
-            &[BudgetedResource::ObjectStorage],
-        )
-        .await
-        .expect("storage admission");
-    let (code_, body) = tenant(
-        &srv,
-        &admin,
-        Method::POST,
-        "/v1/chat/completions",
-        Some(json!({ "model": "none/none", "messages": [{ "role": "user", "content": "hi" }] })),
-    )
-    .await;
-    assert!(code_.is_client_error(), "Gateway admission: {code_} {body}");
-    // Only the reconciler may ask meanwhile, and only about this operation.
-    assert!(
-        simulator.requests()[asked..]
-            .iter()
-            .all(|request| request.method == "GET"),
-        "{:?}",
-        simulator.requests()
-    );
 
     simulator.set_outage(false);
     srv.revoke_role(&lapsed, "admin")
@@ -542,6 +478,245 @@ async fn an_outage_pauses_only_checkout() {
     assert_ne!(again, refused);
     assert_eq!(simulator.charges(), []);
     assert_eq!(bystander.requests(), [], "simulators share nothing");
+}
+
+/// Drives one request through every live boundary of a workspace as its
+/// administrator, each answered with its ordinary success: an OTLP export, a
+/// query, a direct and a queued verification, an upload admitted against the
+/// storage budget, and a model call the Gateway's provider answers.
+///
+/// # Panics
+/// Panics when any of them is refused.
+async fn live_work(capture: &GatewayCapture, admin: &str) {
+    let srv = &capture.server;
+    let now = Utc::now()
+        .timestamp_nanos_opt()
+        .expect("now fits")
+        .to_string();
+    let traces = json!({ "resourceSpans": [{
+        "resource": { "attributes": [
+            { "key": "service.name", "value": { "stringValue": "billing" } }
+        ] },
+        "scopeSpans": [{ "spans": [{
+            "traceId": "5b8efff798038103d269b633813fc60c",
+            "spanId": "eee19b7ec3c1b174",
+            "name": "live work",
+            "kind": 1,
+            "startTimeUnixNano": now,
+            "endTimeUnixNano": now,
+        }] }],
+    }] });
+    let (code_, body) = tenant(srv, admin, Method::POST, "/v1/traces", Some(traces)).await;
+    assert_eq!(code_, StatusCode::OK, "ingest: {body}");
+    let query = Request::post("/v1/tenants/test-tenant-1/query")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" }).to_string(),
+        ))
+        .expect("request builds");
+    let answer = srv
+        .oneshot_authenticated(admin, query)
+        .await
+        .expect("query responds");
+    assert_eq!(answer.status(), StatusCode::OK);
+    axum::body::to_bytes(answer.into_body(), 1 << 20)
+        .await
+        .expect("query answer drains");
+
+    let seed = srv
+        .verification_fixture()
+        .await
+        .expect("verification fixture provisions");
+    let (service, _) = seed
+        .service("billing-service")
+        .await
+        .expect("Service registers");
+    let verifier = seed
+        .verifier(
+            "billing-verifier",
+            &json!({
+                "inputs": { "answer": { "type": "json" } },
+                "requirements": [{
+                    "id": "answer-is-one",
+                    "statement": "The answer is one.",
+                    "check": { "kind": "assert", "path": "inputs.answer",
+                               "operator": "equals", "expected": 1 }
+                }]
+            }),
+        )
+        .await
+        .expect("Verifier registers");
+    let judged = json!({
+        "verifier_card_uid": verifier,
+        "card_uid": service,
+        "inputs": { "answer": { "kind": "json", "value": 1 } }
+    });
+    let verification = "/v1/tenants/test-tenant-1/verification";
+    let (code_, body) = tenant(
+        srv,
+        admin,
+        Method::POST,
+        &format!("{verification}/execute"),
+        Some(judged.clone()),
+    )
+    .await;
+    assert_eq!(code_, StatusCode::OK, "direct execution: {body}");
+    assert_eq!(body["outcome"]["verdict"], "passed", "{body}");
+    let (code_, body) = tenant(
+        srv,
+        admin,
+        Method::POST,
+        &format!("{verification}/enqueue"),
+        Some(judged),
+    )
+    .await;
+    assert_eq!(code_, StatusCode::ACCEPTED, "queued execution: {body}");
+    let queued = format!(
+        "{verification}/executions/{}",
+        body["execution_id"].as_str().expect("an execution id")
+    );
+    let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
+    loop {
+        let (_, body) = tenant(srv, admin, Method::GET, &queued, None).await;
+        if body["status"] == "completed" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the queued execution never completed: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (code_, body) = tenant(
+        srv,
+        admin,
+        Method::POST,
+        "/v1/tenants/test-tenant-1/cards/upload/init",
+        Some(json!({
+            "card_uid": service,
+            "relative_path": "live.json",
+            "expected_sha256": base64::engine::general_purpose::STANDARD.encode([0_u8; 32]),
+            "expected_size_bytes": 2,
+        })),
+    )
+    .await;
+    assert_eq!(code_, StatusCode::OK, "storage admission: {body}");
+
+    capture
+        .capture_call()
+        .await
+        .expect("the Gateway answers through its provider");
+}
+
+/// A workspace's live work never asks the billing authority, whose outage it
+/// therefore survives on the terms already confirmed. The reconciler asks only
+/// about pending operations and this workspace's one is settled, so any
+/// request logged while the work runs is that work's own; the log is shown to
+/// record both the purchase's submission and its read.
+///
+/// # Panics
+/// Panics when live work is refused, asks the authority anything, or the
+/// confirmed terms change.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_work_never_asks_the_billing_authority() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let capture = GatewayCapture::start_with(
+        WyrdTestServer::builder()
+            .with_verification_runtime_for_test()
+            .with_billing_for_test(&simulator),
+    )
+    .await
+    .expect("server starts");
+    let srv = &capture.server;
+    let admin = user(srv, "live-admin", &["admin"]).await;
+    let quoted = status(srv, &admin).await;
+    let operation = started(start(srv, &admin, &quote(&quoted, "team")).await);
+    simulator.confirm(operation);
+    let base = srv.base_url().expect("bound").to_owned();
+    assert_eq!(
+        simulator.notify(&base, operation).await.expect("answers"),
+        StatusCode::NO_CONTENT
+    );
+    let paid = status(srv, &admin).await;
+    assert!(paid.term.is_some() && paid.pending.is_none());
+    let asked = simulator.requests();
+    for method in ["PUT", "GET"] {
+        assert!(
+            asked.iter().any(|request| request.method == method),
+            "the log sees every {method}: {asked:?}"
+        );
+    }
+
+    simulator.set_outage(true);
+    live_work(&capture, &admin).await;
+    assert_eq!(simulator.requests(), asked, "live work asked the authority");
+    assert_eq!(status(srv, &admin).await, paid);
+}
+
+/// A checkout link stops working after its short life, charging and granting
+/// nothing, and sending the same request again opens a new link to the same
+/// operation, which replaces the old one and is charged once.
+///
+/// # Panics
+/// Panics when an expired or replaced link still settles, the continuation is
+/// another operation, or it is charged other than once.
+#[tokio::test]
+async fn an_expired_checkout_continues_under_the_same_operation() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let srv = selling(&simulator).await;
+    let base = srv.base_url().expect("bound").to_owned();
+    simulator.send_notices_to(Some(&base));
+    let admin = user(&srv, "expiry-admin", &["admin"]).await;
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client builds");
+    let page = async |link: &str| {
+        let answer = browser.get(link).send().await.expect("the page answers");
+        answer.status().as_u16()
+    };
+    let pay = async |link: &str| {
+        let form = browser
+            .post(format!("{link}/settle"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("outcome=confirm");
+        let answer = form.send().await.expect("the form answers");
+        answer.status().as_u16()
+    };
+    let link = |(code_, body): (StatusCode, Value)| {
+        let url = body["checkout_url"].as_str().map(str::to_owned);
+        (started((code_, body)), url.expect("a checkout link"))
+    };
+
+    let opened = Utc
+        .with_ymd_and_hms(2027, 3, 1, 9, 0, 0)
+        .single()
+        .expect("a UTC instant");
+    simulator.set_now(opened);
+    let request = quote(&status(&srv, &admin).await, "individual");
+    let (operation, first) = link(start(&srv, &admin, &request).await);
+    simulator.set_now(opened + CHECKOUT_LIFETIME - chrono::TimeDelta::seconds(1));
+    assert_eq!(page(&first).await, 200, "the link works for its whole life");
+    simulator.set_now(opened + CHECKOUT_LIFETIME);
+    assert_eq!((page(&first).await, pay(&first).await), (410, 410));
+    assert_eq!(simulator.charges(), [], "an expired link charges nothing");
+    let waiting = status(&srv, &admin).await;
+    assert!(waiting.term.is_none());
+    assert_eq!(
+        waiting.pending.map(|pending| pending.operation_id),
+        Some(operation)
+    );
+
+    let (continued, second) = link(start(&srv, &admin, &request).await);
+    assert_eq!(continued, operation);
+    assert_ne!(second, first);
+    assert_eq!(pay(&first).await, 410, "the old link stays dead");
+    assert_eq!(simulator.charges(), []);
+    assert_eq!((pay(&second).await, pay(&second).await), (303, 303));
+    let term = status(&srv, &admin).await.term.expect("the paid term");
+    assert_eq!(term.operation_id, operation);
+    assert_eq!(simulator.charges().len(), 1);
 }
 
 /// A deployment with no authority sells nothing, and setting usage prices does
@@ -677,7 +852,12 @@ async fn the_status_read_costs_one_statement_however_long_the_history() {
                 .expect("a month"),
             "the latest term is the one shown"
         );
-        let statements = capture.take_touching(&["subscription_operations", "tenant_policies"]);
+        // Everything the handler ran but its transaction's own framing.
+        let mut statements = capture.take();
+        statements.retain(|(_, sql)| {
+            let sql = sql.trim();
+            sql != "COMMIT" && !sql.starts_with("SELECT set_config('app.current_tenant'")
+        });
         assert_eq!(statements.len(), 1, "{last} operations: {statements:?}");
         assert_eq!(capture.take_submissions(), 0);
     }

@@ -129,6 +129,9 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Metrics lifecycle cross-tab logout and Back",
     "Investigation transport retries and cancellation",
     "Verify budgets independent support and probe sensitivity",
+    "Registry exact Card links and version bindings",
+    "Registry file previews and downloads",
+    "Registry Service charts and scoped Verify",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.
@@ -1890,6 +1893,7 @@ async fn board_ui_journey() {
 
     let google_mock = wiremock::MockServer::start().await;
     let github_mock = wiremock::MockServer::start().await;
+    let github_app = wyrd_testing::github::GithubAppMock::start().expect("GitHub App mock starts");
     let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let account_origin = format!("http://{http_addr}");
@@ -1901,6 +1905,7 @@ async fn board_ui_journey() {
     let srv = WyrdTestServerBuilder::default()
         .with_bind_addrs_for_test(http_addr, grpc_addr)
         .with_public_url_for_test(&account_origin)
+        .with_github_app_for_test(&github_app)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google_mock.uri()),
             github_url: Some(github_mock.uri()),
@@ -2373,6 +2378,56 @@ async fn board_ui_journey() {
             wyrd_testing::verification::VerificationFixture::provision(srv.state(), board_a_id)
                 .await
                 .expect("board-a verification fixture");
+        // A destination and a GitHub installation come from flows outside this
+        // suite, so the launcher seeds the ones the Registry journey declares
+        // against; the journey registers its own Cards.
+        let board_admin = access_token(
+            &server,
+            board_fixture["tenants"][0]["adminKey"]
+                .as_str()
+                .expect("board-a admin key"),
+        )
+        .await;
+        let connected = reqwest::Client::new()
+            .post(format!(
+                "{server}/v1/tenants/{}/operator-connections",
+                board_fixture["tenants"][0]["key"]
+                    .as_str()
+                    .expect("board-a key")
+            ))
+            .header("x-wyrd-access-token", format!("Bearer {board_admin}"))
+            .json(&json!({ "provider": "slack", "name": "board-slack",
+                           "workspace_id": "T0001", "bot_token": "xoxb-board-tests" }))
+            .send()
+            .await
+            .expect("connection create responds");
+        assert_eq!(connected.status(), reqwest::StatusCode::CREATED);
+        vf.destination(
+            "board-alerts",
+            &json!({ "kind": "slack", "connection": "board-slack",
+                     "channel_id": "C0001", "text": "verification failed" }),
+        )
+        .await
+        .expect("board destination stores");
+        let mut conn = srv
+            .tenant_conn_for(board_a_id)
+            .await
+            .expect("board-a tenant connection");
+        sqlx::query(
+            "INSERT INTO wyrd.github_installations
+                 (data_tenant_id, connection_id, revision, host, installation_id, repositories,
+                  connected_at)
+             VALUES ($1, $2, 1, $3, 101,
+                     '[{\"repository_id\":\"836214729\",\"full_name\":\"acme/board\"}]'::jsonb,
+                     statement_timestamp())",
+        )
+        .bind(board_a_id.as_uuid())
+        .bind(uuid::Uuid::now_v7())
+        .bind(github_app.host())
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("board-a GitHub installation stores");
+        conn.commit().await.expect("installation commits");
         let (board_subject, _) = vf
             .service("board-approval-svc")
             .await

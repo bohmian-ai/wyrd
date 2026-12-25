@@ -24,6 +24,8 @@ import { PageHeader, ProblemNotice } from './components/ui/core';
 import {
   OBSERVE_DEFAULT_RANGE_MS,
   VERIFY_DEFAULT_RANGE_MS,
+  parseCardSearch,
+  parseCardsSearch,
   parseDashboardSearch,
   parseExecutionSearch,
   parseHomeSearch,
@@ -33,6 +35,8 @@ import {
   parseShortLinkRoute,
   parseTraceSearch,
   parseVerifySearch,
+  type CardSearch,
+  type CardsSearch,
   type ObserveSearch,
   type RawSearch,
   type SearchResult,
@@ -171,6 +175,8 @@ function ValidatedSearch<T>({
 
 const verifySearch: SearchParser<VerifySearch> = (_params, search) => parseVerifySearch(search);
 const observeSearch: SearchParser<ObserveSearch> = (_params, search) => parseObserveSearch(search);
+const cardsSearch: SearchParser<CardsSearch> = (_params, search) => parseCardsSearch(search);
+const cardSearch: SearchParser<CardSearch> = (_params, search) => parseCardSearch(search);
 const homeSearch: SearchParser<RawSearch> = (_params, search) => parseHomeSearch(search);
 const querySearch: SearchParser<RawSearch> = (_params, search) => parseQuerySearch(search);
 
@@ -361,6 +367,32 @@ export function createSpaRouter(controller: SessionController) {
     component: () => (
       <ValidatedSearch title="Trace" parse={parseTraceSearch}>
         {(selection) => traceEntry.render({ selection })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const cardsEntry = createGuardedLoader(() => import('./features/cards/CardsPage'), getRouter);
+  const tenantCardsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/cards',
+    validateSearch: canonicalSearch(parseCardsSearch),
+    beforeLoad: cardsEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Cards" parse={cardsSearch}>
+        {(search) => cardsEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const cardEntry = createGuardedLoader(() => import('./features/cards/CardPage'), getRouter);
+  const tenantCardRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/cards/detail',
+    validateSearch: canonicalSearch(parseCardSearch),
+    beforeLoad: cardEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Card" parse={cardSearch}>
+        {(search) => cardEntry.render({ search })}
       </ValidatedSearch>
     ),
   });
@@ -560,7 +592,8 @@ export function createSpaRouter(controller: SessionController) {
       tenantDashboardsRoute,
       tenantDashboardRoute,
       tenantShortLinkRoute,
-      placeholder('/cards', 'Registry'),
+      tenantCardsRoute,
+      tenantCardRoute,
       placeholder('/pulls', 'Review'),
       placeholder('/settings/gateway', 'Gateway'),
     ]),

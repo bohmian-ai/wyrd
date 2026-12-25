@@ -10,10 +10,13 @@ import type {
   AnalyticsAssetList,
   AnalyticsExecution,
   AnalyticsHome,
+  ArtifactInventoryResponse,
   BifrostTableDescription,
   BifrostTableEntry,
   BrowserSessionView,
+  CardFilePreview,
   CardInventoryResponse,
+  CardRef,
   CreateUserCredentialRequest,
   CredentialListResponse,
   CurrentUserProfile,
@@ -41,6 +44,8 @@ import type {
   InvocationPage,
   IssuedCredential,
   ListAnalyticsAssetsQuery,
+  ListCardsRequest,
+  ListCardsResponse,
   LoginMethodsResponse,
   LoginPolicyView,
   ObserveAttributeKeysRequest,
@@ -77,6 +82,8 @@ import type {
   Publication,
   PublicationPage,
   PublicationSelector,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
   ResolvedShortLink,
   RumExplorer,
   RumExplorerQuery,
@@ -102,7 +109,12 @@ import {
   getAnalyticsAsset,
   getAnalyticsHome,
   getBrowserSessions,
+  getCardByRef,
   getCardByUid,
+  listCardFiles,
+  listCards,
+  postCardFilePreview,
+  postRelatedCards,
   getCardInventory,
   getCurrentUserProfile,
   getDefaultRetention,
@@ -156,6 +168,7 @@ import {
 } from './http';
 import { fetchDiscoveryPage, fetchSignupProof } from './onboarding';
 import { classifyHttpError, localFailureDisplay, SpaHttpError } from './problems';
+import type { ExactCard } from './investigation';
 import { CACHE_TIERS } from './query';
 
 /** Highlight context a trace view carries from the search it was opened from. */
@@ -351,6 +364,16 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'cards', 'inventory'] as const,
   cardByUid: (tenantKey: string, viewerId: string, kind: string, cardUid: string) =>
     ['tenant', tenantKey, viewerId, 'cards', 'by-uid', kind, cardUid] as const,
+  cardByRef: (tenantKey: string, viewerId: string, kind: string, name: string, version: string) =>
+    ['tenant', tenantKey, viewerId, 'cards', 'by-ref', kind, name, version] as const,
+  cardList: (tenantKey: string, viewerId: string, query: ListCardsRequest) =>
+    ['tenant', tenantKey, viewerId, 'cards', 'list', query] as const,
+  relatedCards: (tenantKey: string, viewerId: string, request: RelatedCardsRequest) =>
+    ['tenant', tenantKey, viewerId, 'cards', 'related', request] as const,
+  cardFiles: (tenantKey: string, viewerId: string, cardUid: string) =>
+    ['tenant', tenantKey, viewerId, 'cards', 'files', cardUid] as const,
+  cardFilePreview: (tenantKey: string, viewerId: string, cardUid: string, path: string) =>
+    ['tenant', tenantKey, viewerId, 'cards', 'preview', cardUid, path] as const,
   analyticsAssetsPrefix: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'analytics', 'assets'] as const,
   analyticsAssets: (tenantKey: string, viewerId: string, kind: AnalyticsAssetKind | 'all', cursor: string | null) =>
@@ -1253,6 +1276,66 @@ export function cardByUidQueryOptions(
   return queryOptions({
     queryKey: queryKeys.cardByUid(tenantKey, viewerId, kind, cardUid),
     queryFn: ({ signal }): Promise<GetCardResponse> => getCardByUid(tenantKey, kind, cardUid, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One Card version by the identity a link carries: its UID when it names one, else its exact reference. */
+export function exactCardQueryOptions(tenantKey: string, viewerId: string, card: ExactCard) {
+  const { kind, name, version, uid } = card;
+  return queryOptions({
+    queryKey: uid
+      ? queryKeys.cardByUid(tenantKey, viewerId, kind, uid)
+      : queryKeys.cardByRef(tenantKey, viewerId, kind, name ?? '', version ?? ''),
+    queryFn: ({ signal }): Promise<GetCardResponse> =>
+      uid
+        ? getCardByUid(tenantKey, kind, uid, signal)
+        : getCardByRef(tenantKey, kind, name ?? '', version ?? '', signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Rows on one page of a Card list. */
+const CARD_PAGE_LIMIT = 50;
+
+export function cardListQueryOptions(tenantKey: string, viewerId: string, query: ListCardsRequest) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.cardList(tenantKey, viewerId, query),
+    queryFn: ({ pageParam, signal }): Promise<ListCardsResponse> =>
+      listCards(tenantKey, { ...query, limit: CARD_PAGE_LIMIT, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Cards that reference one exact Card, by kind then name. */
+export function inboundCardsQueryOptions(tenantKey: string, viewerId: string, card: CardRef) {
+  const request: RelatedCardsRequest = { card_ref: card, direction: 'inbound' };
+  return infiniteQueryOptions({
+    queryKey: queryKeys.relatedCards(tenantKey, viewerId, request),
+    queryFn: ({ pageParam, signal }): Promise<RelatedCardsResponse> =>
+      postRelatedCards(tenantKey, { ...request, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.settings,
+  });
+}
+
+export function cardFilesQueryOptions(tenantKey: string, viewerId: string, cardUid: string) {
+  return queryOptions({
+    queryKey: queryKeys.cardFiles(tenantKey, viewerId, cardUid),
+    queryFn: ({ signal }): Promise<ArtifactInventoryResponse> => listCardFiles(tenantKey, cardUid, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** The first bounded part of one stored file, as the server reads it. */
+export function cardFilePreviewQueryOptions(tenantKey: string, viewerId: string, cardUid: string, path: string) {
+  return queryOptions({
+    queryKey: queryKeys.cardFilePreview(tenantKey, viewerId, cardUid, path),
+    queryFn: ({ signal }): Promise<CardFilePreview> =>
+      postCardFilePreview(tenantKey, { card_uid: cardUid, relative_path: path, selection: 'auto' }, signal),
     ...CACHE_TIERS.settings,
   });
 }

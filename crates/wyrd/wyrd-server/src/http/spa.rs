@@ -103,6 +103,7 @@ impl SpaAssets {
                 get(serve_tenant_resource_document),
             )
             .route("/t/{tenantKey}/cards", get(serve_tenant_document))
+            .route("/t/{tenantKey}/cards/detail", get(serve_tenant_document))
             .route("/t/{tenantKey}/query", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/dashboards/{dashboardId}",

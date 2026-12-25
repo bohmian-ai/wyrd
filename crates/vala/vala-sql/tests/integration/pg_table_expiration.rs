@@ -2,6 +2,7 @@ mod pg_tests {
     //! PostgreSQL coverage for tenant table-expiration policies.
 
     use chrono::{DateTime, Months, TimeDelta, Utc};
+    use uuid::Uuid;
     use vala_sql::queries::forge_catalog_operator::{
         expiration_cutoff_for_operator, list_expiration_candidates_for_operator,
     };
@@ -757,6 +758,126 @@ mod pg_tests {
             at(bounds(&[], Some(months))).await,
             None,
             "a minimum alone retains"
+        );
+    }
+
+    /// The tenant's retention reads seek their tables by key, and its rule
+    /// listing can be read in key order, without a sort or a full scan.
+    ///
+    /// # Panics
+    /// Panics when the fixture or `EXPLAIN` fails, or a plan scans or sorts.
+    #[tokio::test]
+    async fn retention_reads_seek_by_key_without_sorting() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut **conn.transaction())
+            .await
+            .expect("disable sequential scans");
+        let (stored, stored_log) =
+            StatementLog::capture(stored_retention(&mut conn, "bifrost.events")).await;
+        stored.expect("stored retention reads");
+        let (rules, rules_log) = StatementLog::capture(tenant_rules(&mut conn)).await;
+        rules.expect("tenant rules read");
+        for (log, fqn) in [(stored_log, Some("bifrost.events")), (rules_log, None)] {
+            let explain = format!("EXPLAIN {}", log.only_statement());
+            let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(explain)).bind(tenant);
+            if let Some(fqn) = fqn {
+                query = query.bind(fqn);
+            }
+            let plan: Vec<String> = query
+                .fetch_all(&mut **conn.transaction())
+                .await
+                .expect("plan");
+            let plan = plan.join("\n");
+            assert!(
+                !plan.contains("Seq Scan") && !plan.contains("Sort"),
+                "keyed read without scan or sort: {plan}"
+            );
+        }
+    }
+
+    /// With 2,000 tenants' policies, defaults and ten rules each, and the
+    /// planner's own settings, the operator listing seeks every table through
+    /// its key, without a full scan or a sort, on the operator transaction
+    /// that runs it.
+    ///
+    /// # Panics
+    /// Panics when the fixture, seed or `EXPLAIN` fails, or the plan misses an
+    /// index, scans or sorts.
+    #[tokio::test]
+    async fn the_operator_listing_seeks_by_key_among_many_tenants() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.begin().await.expect("seed begins");
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *seed)
+            .await
+            .expect("operator session");
+        // Creating a tenant creates its policy row.
+        let tenants: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT wyrd.uuid_v7(), 'plan-' || g, 'Plan', 'active' FROM generate_series(1, 2000) g
+             RETURNING data_tenant_id",
+        )
+        .fetch_all(&mut *seed)
+        .await
+        .expect("tenants seed");
+        sqlx::query(
+            "INSERT INTO vala.operator_expiration_defaults (data_tenant_id, horizon_amount, horizon_unit)
+             SELECT t, 90, 'days' FROM unnest($1::uuid[]) t",
+        )
+        .bind(&tenants)
+        .execute(&mut *seed)
+        .await
+        .expect("defaults seed");
+        sqlx::query(
+            "INSERT INTO vala.operator_expiration_rules (data_tenant_id, fqn, horizon_amount, horizon_unit)
+             SELECT t, 'bifrost.datasets.rule_' || g, 30, 'days'
+               FROM unnest($1::uuid[]) t, generate_series(1, 10) g",
+        )
+        .bind(&tenants)
+        .execute(&mut *seed)
+        .await
+        .expect("rules seed");
+        seed.commit().await.expect("seed commits");
+        sqlx::query(
+            "ANALYZE wyrd.tenant_policies, vala.operator_expiration_defaults,
+                     vala.operator_expiration_rules",
+        )
+        .execute(&superuser)
+        .await
+        .expect("analyzes");
+
+        let mut conn = fixture
+            .operator_pool()
+            .begin_platform_audited()
+            .await
+            .expect("operator conn");
+        let listed = DataTenantId::new(tenants[17]).expect("tenant id");
+        let (retention, log) = StatementLog::capture(operator_retention(&mut conn, listed)).await;
+        let (_, (_, rules)) = retention.expect("operator retention reads");
+        assert_eq!(rules.len(), 10, "the operator transaction sees the rules");
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN {}",
+            log.only_statement()
+        )))
+        .bind(tenants[17])
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("plan");
+        let plan = plan.join("\n");
+        for index in [
+            "tenant_policies_pkey",
+            "operator_expiration_defaults_pkey",
+            "operator_expiration_rules_pkey",
+        ] {
+            assert!(plan.contains(index), "the listing seeks {index}: {plan}");
+        }
+        assert!(
+            !plan.contains("Seq Scan") && !plan.contains("Sort"),
+            "keyed read without scan or sort: {plan}"
         );
     }
 }

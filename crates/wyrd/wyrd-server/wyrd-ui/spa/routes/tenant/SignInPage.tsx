@@ -8,7 +8,7 @@
  * confirmed against the revisions on screen; a refused one rereads them.
  */
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { useNavigate, useSearch } from '@tanstack/react-router';
+import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck } from 'lucide-react';
 import { HINT, Mark, PasswordInput, ROWS, ReadFailed, Refused, type Method } from '@spa/components/settings/controls';
@@ -693,7 +693,11 @@ export default function SignInPage() {
                 title={`${people(locked)} could lose access`}
                 detail="They haven’t linked a company identity. A matching email address won’t link their accounts."
                 className="rounded-none border-x-0 border-b-0 px-[17px]"
-              />
+              >
+                <Link to={`/t/${encodeURIComponent(tenant)}/settings/people`} className={LINK}>
+                  Review people
+                </Link>
+              </Notice>
             )}
           </Section>
 

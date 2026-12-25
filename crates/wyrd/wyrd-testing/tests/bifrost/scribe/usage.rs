@@ -1967,6 +1967,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
         tenant: rules.clone(),
         operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
+        plan: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
         snapshot: Some(stale_snapshot),
         loaded_at: std::time::Instant::now(),
     };
@@ -2014,6 +2015,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
         tenant: rules,
         operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
+        plan: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
         snapshot: Some(fresh_snapshot),
         loaded_at: std::time::Instant::now(),
     };

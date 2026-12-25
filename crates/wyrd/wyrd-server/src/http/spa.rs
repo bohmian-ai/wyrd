@@ -75,6 +75,12 @@ impl SpaAssets {
                 "/t/{tenantKey}/settings/account",
                 get(serve_tenant_document),
             )
+            .route("/t/{tenantKey}/settings/people", get(serve_tenant_document))
+            .route("/t/{tenantKey}/settings/roles", get(serve_tenant_document))
+            .route(
+                "/t/{tenantKey}/settings/service-accounts",
+                get(serve_tenant_document),
+            )
             .route(
                 "/t/{tenantKey}/settings/sign-in",
                 get(serve_tenant_document),
@@ -104,6 +110,7 @@ impl SpaAssets {
                 get(serve_tenant_resource_document),
             )
             .route("/t/{tenantKey}/cards", get(serve_tenant_document))
+            .route("/t/{tenantKey}/cards/detail", get(serve_tenant_document))
             .route("/t/{tenantKey}/query", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/dashboards/{dashboardId}",
@@ -703,6 +710,9 @@ mod tests {
             "/t/acme/settings/usage",
             "/t/v1/login",
             "/t/acme/pulls",
+            "/t/acme/settings/people",
+            "/t/acme/settings/roles",
+            "/t/acme/settings/service-accounts",
             "/t/acme/settings/sign-in",
             "/t/acme/settings/secrets",
             "/t/acme/settings/expiration",

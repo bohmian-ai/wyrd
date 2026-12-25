@@ -4,6 +4,7 @@
  * run alone or in any order. Faults and holds sit on the browser's side of the
  * wire; every successful answer comes from the server.
  */
+import { readFile } from 'node:fs/promises';
 import type { Locator } from 'playwright';
 import { expect, test } from 'vitest';
 import {
@@ -2952,6 +2953,461 @@ test(
       await expectVerifyIds(j, visibleIds);
       await waitVisible(j.page.getByText('3 executions', { exact: true }));
       await waitVisible(facet(j, 'verdict').getByText('3', { exact: true }));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Registry ──────────────────────────────────────────────────────────── */
+
+const cardPath = (tenant: string, card: Readonly<Record<string, string>>) => consolePath(tenant, '/cards/detail', card);
+const openedCard = (j: Journey) => j.page.locator('article[data-card-uid]');
+const bindingRows = (j: Journey) => j.page.locator('tr[data-binding]');
+
+/** Wait for the page of exactly this version. */
+async function expectCard(j: Journey, uid: string, version: string): Promise<void> {
+  await expect.poll(() => attributes(openedCard(j), 'data-card-uid'), { timeout: 15_000 }).toEqual([uid]);
+  await waitVisible(j.page.getByRole('button', { name: `Version ${version}`, exact: true }));
+}
+
+/** One Drift Verifier spec a schedule can start: it judges recorded samples. */
+const LATENCY_DRIFT = {
+  inputs: { samples: { type: 'samples', features: ['latency_ms'] } },
+  requirements: [
+    {
+      id: 'latency-stable',
+      statement: 'Latency keeps its baseline',
+      check: {
+        kind: 'drift',
+        on: 'inputs.samples',
+        method: 'Custom',
+        signal: { kind: 'Metric', name: 'latency_ms' },
+        condition: { kind: 'Statistical' },
+        profile: { kind: 'Custom', metric_name: 'latency_ms', baseline_value: 100, alert_threshold: 10 },
+      },
+    },
+  ],
+};
+
+test(
+  'Registry exact Card links and version bindings',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const names = {
+      prompt: unique('reg-prompt'),
+      verifier: unique('reg-check'),
+      drift: unique('reg-drift'),
+      agent: unique('reg-agent'),
+      repository: unique('reg-repository'),
+      data: unique('reg-data'),
+      mcp: unique('reg-mcp'),
+    };
+    const answer = { inputs: { answer: { type: 'json' } }, requirements: [ANSWER_CHECK] };
+    const ref = (kind: string, name: string, version = '1.0.0') => ({ kind, name, version });
+
+    await api.prompt(names.prompt);
+    const verifier = await api.card('Verifier', names.verifier, answer);
+    await api.card('Verifier', names.verifier, answer, '2.0.0');
+    await api.card('Verifier', names.verifier, answer, '3.0.0-rc.1');
+    await api.card('Verifier', names.drift, LATENCY_DRIFT);
+    await api.card('Data', names.data, {
+      interface: { kind: 'Sql', meta: { dialect: 'postgres' } },
+      schema: { columns: [{ name: 'order_total', dtype: 'float64' }] },
+      stats: { row_count: 7, col_count: 1, byte_count: 56, sha256: 'ab'.repeat(32) },
+      sql: { queries: { orders: 'SELECT order_total FROM orders' }, default_query: 'orders' },
+    });
+    await api.card('Mcp', names.mcp, { transport: 'http', url: 'https://example.com/mcp', scopes: ['issues:read', 'issues:write'] });
+    await api.card('Repository', names.repository, { provider: 'github', repository_id: '836214729', verified_by: [] });
+    const agent = (verified_by: unknown) => ({
+      prompt: ref('Prompt', names.prompt),
+      execution_route: { kind: 'wyrd_gateway', deployment: 'openai' },
+      run_config: { max_iterations: 6 },
+      verified_by,
+    });
+    const override = 'Check {{subject_ref}} before release.';
+    const first = await api.card(
+      'Agent',
+      names.agent,
+      agent([
+        {
+          verifier: ref('Verifier', names.verifier),
+          on_failure: [{ kind: 'destination', destination: 'board-alerts', message: override }],
+        },
+        { verifier: ref('Verifier', names.drift), runs_on: { kind: 'schedule', cron: '0 2 * * *', tz: 'Europe/Berlin' } },
+      ]),
+    );
+    const second = await api.card(
+      'Agent',
+      names.agent,
+      agent([
+        { verifier: ref('Verifier', names.verifier, '2.0.0'), on_failure: [{ kind: 'destination', destination: 'board-alerts' }] },
+      ]),
+      '2.0.0',
+    );
+    const execution = await api.execute(verifier, first, true);
+    await expect.poll(async () => (await api.newestExecutions(first)).length, { timeout: 30_000, interval: 250 }).toBe(1);
+    const admin = await api.user('registry-admin');
+
+    await journey(fixture, async (j) => {
+      // Home names exact versions: the kind link lists prereleases, and a recent registration opens itself.
+      await j.signIn(admin.username, consolePath(tenant, ''));
+      const cards = j.page.locator('[aria-label="Cards by kind"]');
+      await cards.getByRole('link', { name: names.agent, exact: true }).first().click();
+      await expectCard(j, second, '2.0.0');
+      await waitVisible(j.page.getByRole('heading', { level: 1, name: names.agent }));
+      await j.page.goBack();
+      await cards.getByRole('link', { name: /^Verifier/ }).click();
+      await j.page.getByLabel('Filter Cards').fill(names.verifier);
+      const listed = j.page.locator('table[aria-label="Cards"] tbody tr');
+      await expect.poll(() => listed.allInnerTexts().then((rows) => rows.map((row) => /\d+\.\d+\.\d+\S*/.exec(row)?.[0]))).toEqual([
+        '1.0.0',
+        '2.0.0',
+        '3.0.0-rc.1',
+      ]);
+      expect([j.param('kind'), j.param('prerelease')]).toEqual(['Verifier', '1']);
+
+      // Verify and the execution both open the version that ran, though two newer ones exist.
+      await j.open(consolePath(tenant, '/verify', { ...bounds, subject: [names.agent] }));
+      await expectVerifyIds(j, [execution]);
+      const ran = () => j.page.getByRole('link', { name: 'v1.0.0', exact: true }).first();
+      await ran().click();
+      await expectCard(j, verifier, '1.0.0');
+      await waitVisible(j.page.getByText('Answer equals 1'));
+      await waitVisible(j.page.getByRole('region', { name: 'Metadata' }).getByText(verifier));
+      await j.page.goBack();
+      await expectVerifyIds(j, [execution]);
+      await j.open(consolePath(tenant, `/verify/executions/${execution}`));
+      await ran().click();
+      await expectCard(j, verifier, '1.0.0');
+
+      // Its relationships lead to the Agent version that binds it, and only that one.
+      const usedBy = j.page.getByRole('region', { name: 'Used by' });
+      await waitVisible(usedBy.getByRole('link'));
+      expect(await usedBy.getByRole('link').allInnerTexts()).toEqual([`${names.agent} v1.0.0`]);
+      await usedBy.getByRole('link').click();
+      await expectCard(j, first, '1.0.0');
+      const uses = j.page.getByRole('region', { name: 'Uses' });
+      expect((await uses.getByRole('link').allInnerTexts()).toSorted()).toEqual(
+        [`${names.prompt} v1.0.0`, `${names.verifier} v1.0.0`, `${names.drift} v1.0.0`].toSorted(),
+      );
+      await waitVisible(j.page.getByRole('region', { name: 'Prompt', exact: true }).getByText('{{name}}'));
+
+      // Each binding shows what this version declared, and the open one survives a reload.
+      const checkKey = `${names.verifier}@1.0.0`;
+      const driftKey = `${names.drift}@1.0.0`;
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([checkKey, driftKey]);
+      const binding = (key: string) => j.page.getByRole('region', { name: `Binding ${key}` });
+      await button(j, names.drift).click();
+      await waitVisible(binding(driftKey).getByText('0 2 * * * · Europe/Berlin'));
+      await button(j, names.verifier).click();
+      await waitVisible(binding(checkKey).getByText('Override'));
+      expect(await binding(checkKey).innerText()).toContain(override);
+      expect(await binding(checkKey).innerText()).toContain('board-alerts');
+      await j.page.reload();
+      await waitVisible(binding(checkKey).getByText('Override'));
+
+      // Another version drops the selection and shows its own binding; Back returns to the first.
+      await button(j, 'Version 1.0.0').click();
+      await button(j, 'v2.0.0').click();
+      await expectCard(j, second, '2.0.0');
+      expect(j.param('binding')).toBeNull();
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([`${names.verifier}@2.0.0`]);
+      expect(await j.page.getByText(override).count()).toBe(0);
+      await button(j, names.verifier).click();
+      await waitVisible(binding(`${names.verifier}@2.0.0`).getByText('Default', { exact: true }));
+      await j.page.goBack();
+      await j.page.goBack();
+      await expectCard(j, first, '1.0.0');
+      await waitVisible(binding(checkKey).getByText('Override'));
+
+      // A stale selection and a UID of another version are named, never silently repaired.
+      const agentLink = { kind: 'Agent', name: names.agent };
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', binding: checkKey }));
+      await waitVisible(j.page.getByText(`This version declares no binding ${checkKey}.`));
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', uid: first }));
+      await waitVisible(alertWith(j, 'This link contradicts itself'));
+      expect(await openedCard(j).count()).toBe(0);
+
+      // Versions compares two declarations.
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', tab: 'versions', compare: '1.0.0' }));
+      await waitVisible(j.page.locator('pre[aria-label="Spec changes"]').getByText(override));
+
+      // Each kind shows its own declaration: source, variables, scopes and Repository identity.
+      const shows = async (kind: string, name: string, ...texts: string[]) => {
+        await j.open(cardPath(tenant, { kind, name, version: '1.0.0' }));
+        for (const text of texts) await expect.poll(() => openedCard(j).innerText().catch(() => ''), { timeout: 15_000 }).toContain(text);
+      };
+      await shows('Data', names.data, 'SELECT order_total FROM orders', 'float64');
+      await shows('Mcp', names.mcp, 'https://example.com/mcp', 'issues:read', 'issues:write');
+      await shows('Prompt', names.prompt, 'gpt-4o', 'hello {{name}}');
+      await shows('Repository', names.repository, '836214729', 'acme/board');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Registry file previews and downloads',
+  async () => {
+    const fixture = loadFixture();
+    const [api, foreign] = await Promise.all([TenantApi.open(fixture), TenantApi.open(fixture, 1)]);
+    const tenant = api.tenant.key;
+    const spec = {
+      interface: { kind: 'Custom', meta: { framework_version: '0.1.0', loader_module: 'risk', loader_class: 'Risk' } },
+      task_type: 'BinaryClassification',
+      signature: {
+        inputs: [{ name: 'order_total', dtype: 'float32' }],
+        outputs: [{ name: 'will_return', dtype: 'bool' }],
+      },
+    };
+    const files = {
+      'notes.txt': new TextEncoder().encode('threshold 0.5\n<script>document.title = "ran"</script>\n'),
+      'weights.bin': Uint8Array.from({ length: 512 }, (_, index) => (index * 37) % 256),
+    };
+    const [model, agentName, promptName] = [unique('reg-model'), unique('reg-reader'), unique('reg-hidden')];
+    const uid = await api.card('Model', model, spec, '1.0.0', files);
+    await api.card('Model', model, spec, '2.0.0');
+    const foreignUid = await foreign.card('Model', model, spec, '1.0.0', files);
+    await api.prompt(promptName);
+    const agent = await api.card('Agent', agentName, {
+      prompt: { kind: 'Prompt', name: promptName, version: '1.0.0' },
+      execution_route: { kind: 'native' },
+    });
+    const [admin, ungranted, reader] = await Promise.all([
+      api.user('files-admin'),
+      api.user('files-ungranted', []),
+      api.user('files-reader', [{ role: 'viewer', scope: { card: { family: { kind: 'Agent', name: agentName } } } }]),
+    ]);
+    const link = { kind: 'Model', name: model, version: '1.0.0' };
+
+    await journey(fixture, async (j) => {
+      /** Press Download and return the bytes Chromium saved, after checking the headers it was served. */
+      const download = async () => {
+        const served = j.context.waitForEvent('response', (response) => /\/cards\/.*(notes\.txt|weights\.bin)/.test(decodeURIComponent(response.url())));
+        const saved = j.page.waitForEvent('download');
+        await button(j, 'Download').click();
+        const [response, file] = await Promise.all([served, saved]);
+        expect(response.status()).toBe(200);
+        expect(await response.headerValue('x-content-type-options')).toBe('nosniff');
+        expect(await response.headerValue('content-disposition')).toMatch(/^attachment/);
+        expect(file.url()).toBe(response.url());
+        return new Uint8Array(await readFile(await file.path()));
+      };
+
+      await j.signIn(admin.username, cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      expect(await attributes(j.page.locator('tr[data-field]'), 'data-field')).toEqual(['order_total', 'will_return']);
+      await button(j, 'Files').click();
+      await j.page.getByRole('button', { name: /^notes\.txt/ }).click();
+      const text = j.page.getByRole('region', { name: 'File notes.txt' });
+      await waitVisible(text.locator('pre'));
+      const shown = (await text.locator('pre').innerText()).trimEnd();
+      expect(shown).toBe(new TextDecoder().decode(files['notes.txt']).trimEnd());
+      expect(await j.page.title()).not.toBe('ran');
+      expect(await download()).toEqual(files['notes.txt']);
+
+      // A binary file is refused as a preview and still downloads whole.
+      const previewed = j.page.waitForResponse((response) => response.url().endsWith('/cards/preview'));
+      await j.open(cardPath(tenant, { ...link, tab: 'files', file: 'weights.bin' }));
+      const binary = j.page.getByRole('region', { name: 'File weights.bin' });
+      await waitVisible(binary.getByText('No preview'));
+      const preview = await previewed;
+      expect(preview.status()).toBe(200);
+      const { content, limitations } = (await preview.json()) as { content: unknown; limitations: string[] };
+      expect(content).toBeNull();
+      expect(limitations).toEqual([expect.stringContaining('unknown format')]);
+      await waitVisible(binary.getByText(limitations.join(' ')));
+      expect(await binary.locator('pre, table, img').count()).toBe(0);
+      expect(await download()).toEqual(files['weights.bin']);
+
+      // The version without files offers none of the other's.
+      await j.open(cardPath(tenant, { ...link, version: '2.0.0', tab: 'files', file: 'notes.txt' }));
+      await waitVisible(j.page.getByText('This version stores no files.'));
+
+      // Another workspace's UID is unknown here, and this session cannot ask there.
+      await j.open(cardPath(tenant, { kind: 'Model', uid: foreignUid }));
+      await waitVisible(j.page.getByText('Model unavailable'));
+      const ask = async (workspace: string, action: 'preview' | 'download/init', card_uid: string) => {
+        const response = await j.context.request.post(`${fixture.server}/v1/tenants/${workspace}/cards/${action}`, {
+          headers: { origin: fixture.server },
+          data: { card_uid, relative_path: 'notes.txt', ...(action === 'preview' && { selection: 'auto' }) },
+        });
+        expect(await response.text()).not.toContain('threshold');
+        return response.status();
+      };
+      expect([await ask(tenant, 'preview', foreignUid), await ask(tenant, 'download/init', foreignUid)]).toEqual([404, 404]);
+      expect(await ask(foreign.tenant.key, 'preview', foreignUid)).toBe(401);
+
+      // A reader of the Agent alone sees it, but not the Prompt it links or the Model's files.
+      await j.signOut(tenant);
+      await j.signIn(reader.username, cardPath(tenant, { kind: 'Agent', name: agentName, version: '1.0.0' }));
+      await expectCard(j, agent, '1.0.0');
+      await waitVisible(alertWith(j, 'Prompt unavailable'));
+      expect(await openedCard(j).innerText()).not.toContain('hello');
+      expect([await ask(tenant, 'preview', uid), await ask(tenant, 'download/init', uid)]).toEqual([404, 404]);
+      await j.open(cardPath(tenant, { ...link, tab: 'files' }));
+      await waitVisible(j.page.getByText('Model unavailable'));
+
+      // A person without any Card permission is refused outright.
+      await j.signOut(tenant);
+      await j.signIn(ungranted.username, cardPath(tenant, { ...link, tab: 'files' }));
+      await waitVisible(j.page.getByRole('alert'));
+      expect(await j.page.getByText('notes.txt').count()).toBe(0);
+      expect([await ask(tenant, 'preview', uid), await ask(tenant, 'download/init', uid)]).toEqual([403, 403]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Registry Service charts and scoped Verify',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [service, other] = [unique('reg-service'), unique('reg-other')];
+    const count = (name: string, sql: string) => ({
+      name,
+      title: name,
+      chart: { visualization: { type: 'stat', y: 'n' }, query: { inline: { sql, parameters: [] } } },
+    });
+    const spans = 'SELECT count(*) AS n FROM bifrost.traces.spans';
+    const verifierName = unique('reg-service-check');
+    const verifier = await api.verifier(verifierName);
+    const uid = await api.card('Service', service, {
+      service_type: 'agent',
+      charts: [count('all-spans', spans), count('broken', 'SELECT missing AS n FROM bifrost.traces.spans'), count('same-spans', spans)],
+      verified_by: [{ verifier: { kind: 'Verifier', name: verifierName, version: '1.0.0' } }],
+    });
+    const otherUid = await api.card('Service', other, { service_type: 'agent' });
+    const at = Date.now() - 10 * 60_000;
+    const seed = (index: number) => ({
+      traceId: newTraceId(),
+      spanId: newTraceId().slice(0, 16),
+      name: 'answer',
+      startMs: at + index * 1_000,
+      durationMs: 40,
+    });
+    await api.spans(service, [seed(0), seed(1), seed(2)]);
+    await api.spans(other, [seed(3)]);
+    const ran = await (await api.asService(service, uid)).execute(verifier, uid, false);
+    await (await api.asService(other, otherUid)).execute(verifier, otherUid, true);
+    for (const subject of [uid, otherUid]) {
+      await expect.poll(async () => (await api.newestExecutions(subject)).length, { timeout: 30_000, interval: 250 }).toBe(1);
+    }
+    await expect
+      .poll(async () => Number((await api.rows(`${spans} WHERE service_name = '${service}'`))[0]?.[0]), { timeout: 30_000, interval: 250 })
+      .toBe(3);
+    const admin = await api.user('charts-admin');
+    const link = { kind: 'Service', name: service, version: '1.0.0' };
+
+    await journey(fixture, async (j) => {
+      const panel = (id: string) => j.page.locator(`[data-panel="${id}"]`);
+      const runs = () => j.requests('POST', '/analytics/dashboards/execute').length;
+      const cardReads = () => j.requests('GET', '/cards/by-ref').length + j.requests('GET', `/cards/by-uid/Service/${uid}`).length;
+
+      await j.signIn(admin.username, cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      expect(runs()).toBe(0);
+      await j.page.getByRole('region', { name: 'Uses' }).getByRole('link', { name: verifierName }).click();
+      await expectCard(j, verifier, '1.0.0');
+      await j.page.goBack();
+      await expectCard(j, uid, '1.0.0');
+
+      // Back restores the list a binding was opened in, and then the list without it.
+      const bindingKey = `${verifierName}@1.0.0`;
+      const opened = openedCard(j).getByRole('region', { name: `Binding ${bindingKey}` });
+      const noComponents = openedCard(j).getByText('This version declares no components.');
+      await openedCard(j).getByRole('button', { name: /^Verification/ }).click();
+      await button(j, verifierName).click();
+      await waitVisible(opened);
+      await openedCard(j).getByRole('button', { name: /^Components/ }).click();
+      await waitVisible(noComponents);
+      expect(j.param('binding')).toBeNull();
+      await j.page.goBack();
+      await waitVisible(opened);
+      expect(j.param('binding')).toBe(bindingKey);
+      await j.page.goBack();
+      await expect.poll(() => opened.count()).toBe(0);
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([bindingKey]);
+      await j.page.goBack();
+      await waitVisible(noComponents);
+      const before = cardReads();
+      const answered = j.page.waitForResponse((response) => response.url().endsWith('/analytics/dashboards/execute'));
+      await button(j, 'Charts').click();
+      await waitVisible(panel('verification'));
+      expect(await attributes(j.page.locator('[data-panel]'), 'data-panel')).toEqual([
+        'all-spans',
+        'broken',
+        'same-spans',
+        'operations',
+        'errors',
+        'duration',
+        'verification',
+      ]);
+      // One chart fails alone; every other chart holds this Service's rows and no other's.
+      for (const id of ['all-spans', 'same-spans']) await waitVisible(panel(id).getByText('3', { exact: true }));
+      expect(await panel('broken').getByRole('alert').count()).toBe(1);
+      for (const id of ['operations', 'errors', 'duration', 'verification']) {
+        expect(await panel(id).getByRole('alert').count(), id).toBe(0);
+        await waitVisible(panel(id).locator('[role="img"], canvas, svg'));
+      }
+      expect([runs(), cardReads()]).toEqual([1, before]);
+
+      // A chart hands Query the SQL and binds that ran; nothing runs until asked, and then it runs as is.
+      const { family } = (await (await answered).json()) as {
+        family: { panels: Array<{ id: string; executed: { sql: string; params: unknown[] } }> };
+      };
+      const ranChart = family.panels.find(({ id }) => id === 'operations')?.executed;
+      expect(ranChart?.params).toHaveLength(3);
+      await panel('operations').getByRole('link', { name: /^Open in Query/ }).click();
+      await waitVisible(button(j, 'Run query'));
+      expect(j.param('sql')).toBe(ranChart?.sql);
+      // The router writes this JSON text as a JSON string.
+      expect(JSON.parse(JSON.parse(j.param('params') ?? 'null') as string)).toEqual(ranChart?.params);
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/analytics/execute')).toEqual([]);
+      const rerun = j.page.waitForResponse((response) => response.url().endsWith('/analytics/execute'));
+      await button(j, 'Run query').click();
+      expect(await (await rerun).json()).toMatchObject({ outcome: { state: 'populated' } });
+      await j.page.goBack();
+      await waitVisible(panel('operations'));
+
+      // The Service's own results, over the range on screen.
+      await j.page.getByRole('link', { name: 'View verification' }).click();
+      await expectVerifyIds(j, [ran]);
+      expect(j.param('service')).toBe(JSON.stringify([service]));
+      await j.page.goBack();
+      await waitVisible(panel('operations'));
+
+      // Once the family saves a dashboard, it replaces the starters.
+      await api.asset(`${service} board`, {
+        kind: 'dashboard',
+        spec: {
+          default_range: { last: '1h' },
+          panels: [
+            {
+              id: 'saved-spans',
+              title: 'Saved spans',
+              layout: { x: 0, y: 0, w: 12, h: 4 },
+              chart: { inline: count('saved', spans).chart },
+            },
+          ],
+        },
+      }, { service_family: { name: service } });
+      await j.page.reload();
+      await waitVisible(panel('saved-spans').getByText('3', { exact: true }));
+      expect(await panel('operations').count()).toBe(0);
+      await waitVisible(j.page.getByRole('link', { name: 'Open revision 1' }));
+
+      // Overview reaches the same results without a chart read.
+      await j.open(cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      await j.page.getByRole('link', { name: 'View verification' }).click();
+      await expectVerifyIds(j, [ran]);
     });
   },
   CASE_TIMEOUT,

@@ -52,6 +52,7 @@ import {
   Sun,
   Table2,
   User,
+  Users,
   Wallet,
   Waypoints,
   Workflow,
@@ -108,7 +109,7 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     icon: ShieldCheck,
     sections: [
       { label: 'Executions', suffix: '/verify', icon: ListChecks },
-      { label: 'Verifiers', suffix: '/cards', icon: ShieldCheck, search: { kind: 'verifier' } },
+      { label: 'Verifiers', suffix: '/cards', icon: ShieldCheck, search: { kind: 'Verifier' } },
     ],
   },
   {
@@ -118,7 +119,7 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     icon: GitPullRequest,
     sections: [
       { label: 'Pull requests', suffix: '/pulls', icon: GitPullRequest },
-      { label: 'Repositories', suffix: '/cards', icon: GitBranch, search: { kind: 'repository' } },
+      { label: 'Repositories', suffix: '/cards', icon: GitBranch, search: { kind: 'Repository' } },
     ],
   },
   {
@@ -168,7 +169,10 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     icon: Settings,
     sections: [
       { label: 'Account', suffix: '/settings/account', icon: User, scope: 'Account' },
-      { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace' },
+      { label: 'People', suffix: '/settings/people', icon: Users, scope: 'Workspace' },
+      { label: 'Roles', suffix: '/settings/roles', icon: ShieldCheck, scope: 'Workspace' },
+      { label: 'Service accounts', suffix: '/settings/service-accounts', icon: Server, scope: 'Workspace' },
+      { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace', divided: true },
       { label: 'Secrets', suffix: '/settings/secrets', icon: KeyRound, scope: 'Workspace' },
       { label: 'Data expiration', suffix: '/settings/expiration', icon: Clock, scope: 'Workspace', divided: true },
       { label: 'Usage', suffix: '/settings/usage', icon: Activity, scope: 'Workspace' },
@@ -270,7 +274,12 @@ export function WorkspaceShell({
   const onHome = product?.id === 'home';
   const section = sectionAt(product, path, (search as { tab?: unknown }).tab);
   const crumb = pageCrumb(product, section, path);
-  const onDashboard = path.startsWith('/dashboards/');
+  /** The list a page showing one of its records goes back to. */
+  const parent = path.startsWith('/dashboards/')
+    ? { label: 'Dashboards', suffix: '/dashboards' }
+    : path === '/cards/detail'
+      ? { label: 'Cards', suffix: '/cards' }
+      : null;
   const traceId = under(path, '/observe/traces') ? path.split('/')[3] : undefined;
 
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, () => true);
@@ -634,13 +643,13 @@ export function WorkspaceShell({
               </Button>
               <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
                 <ol className="m-0 flex list-none items-center gap-[7px] p-0 text-[14px]">
-                  {onDashboard ? (
+                  {parent ? (
                     <li className="shrink-0">
                       <Link
-                        to={`${base}/dashboards`}
+                        to={`${base}${parent.suffix}`}
                         className={cn('rounded-sm text-[var(--muted)] no-underline hover:text-[var(--declare)]', FOCUS)}
                       >
-                        Dashboards
+                        {parent.label}
                       </Link>
                     </li>
                   ) : (
@@ -673,7 +682,7 @@ export function WorkspaceShell({
                     </>
                   ) : (
                     crumb &&
-                    !onDashboard && (
+                    !parent && (
                       <li className="flex shrink-0 items-center gap-[7px] font-semibold" aria-current="page">
                         <ChevronRight size={16} aria-hidden="true" className="text-[var(--muted)]" />
                         {crumb}

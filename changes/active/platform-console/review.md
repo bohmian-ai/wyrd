@@ -116,3 +116,61 @@ Merged cleanly with `5d612893f3` and reverified `codegen:check`, `ui:check`,
 `ui:build:spa`, `fmt:check`, clippy on touched crates, and
 `pg_openapi_contract`. Evidence is recorded in
 [TASK-023-gateway.md](tasks/TASK-023-gateway.md).
+
+## TASK-013 · Registry
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `8de9043314b92e2bdf2c503026b751dee598a1e1` (base
+`deb0346c38`, Round-1 `ea4a0324d7`) after closing all three Round-1 findings
+(Service Verification list URL/Back restoration, ServiceCharts Open in Query
+handoff with broader-scope disclosure, real Chromium download byte/header
+checks) and updating `acceptance.md` row 114 to match the current
+`CardFilePreview` 200 `content: null` contract. Verified with `ui:check`,
+`codegen:check`, `fmt:check`, filtered `test:board:ui` (3/3 Registry cases),
+and `git diff --check`. Merged cleanly with `6e290899e5` and reverified
+`codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`, and clippy on
+touched crates. Evidence is recorded in
+[TASK-013-registry.md](tasks/TASK-013-registry.md).
+
+## TASK-019 · Access
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `bf4d45ca82c3be4e814d427f31f05d07c65ca640` (base
+`deb0346c38`, Round-1 `bc95c86650`) after closing all three Round-1 findings
+(atomic `If-None-Match: *` create-only role creation with 409 race test,
+paginated role pickers beyond 50 roles, and audit-read independence matrix).
+Verified with `pg_principal_roles` (30), `pg_openapi_contract`, `ui:check`,
+`codegen:check`, `fmt:check`, clippy on touched crates, filtered Board UI, and
+filtered Identity UI. Merged cleanly with `e08e54fa16` and ran the combined
+019+020+023 Board 2582 integration cases per `tasks/README.md` alongside
+`codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`, and clippy on
+touched crates. Evidence is recorded in
+[TASK-019-access.md](tasks/TASK-019-access.md).
+
+## TASK-027 · Quotas
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `08c3da6b482b94566f15d63cc784e50a5f4455d8` (base
+`5d612893f3`, Round-1 `d2e0b9ce8f`, Round-2 `1324cda733`) after closing all
+Round-1 and Round-2 findings (single-wave concurrent operator read with
+lock-held concurrency test, metered Free-overshoot proof, unfiltered browser
+request + Oracle submission probe, and seeded 2,000-tenant / 20,000-rule
+`EXPLAIN` plan test in `vala-sql`). `STORE-1` migration
+`20261207100000_tenant_plan_resources.sql` passed review. Merged cleanly with
+`6b6b6212c3` and reverified `codegen:check`, `ui:check`, `ui:build:spa`,
+`fmt:check`, `check:tenant-isolation`, clippy on touched crates, and
+`migrations_apply_and_are_idempotent`. Evidence is recorded in
+[TASK-027-quotas.md](tasks/TASK-027-quotas.md).
+
+## TASK-024 · Capture
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `1bec18b56f5ae565a01107fe476e140077e84d12` (base
+`6e290899e5`, Round-1 `db41d60a5f`, Round-2 `1cafc55e29`, Round-3
+`08edcc2ee1`) after closing all findings (non-waiting record admission before
+async binary object persistence without holding staging capacity, same-lane
+request-ID affinity with audit decisions, real Bifrost saturation and recovery
+journey, shutdown byte-counter fix, `docs:check`, and TS SDK checks). Merged
+cleanly with `b79771f7f6` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, `docs:check`, and clippy on touched crates.
+Evidence is recorded in [TASK-024-capture.md](tasks/TASK-024-capture.md).

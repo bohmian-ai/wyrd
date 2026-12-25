@@ -4516,36 +4516,41 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
     let mut long_history = history.clone();
     long_history["pull_request"]["number"] = json!(71);
     for (read, mut body, submissions, sizes) in [
-        ("search", json!({ "scope": window }), 1, [(1, 1), (50, 50)]),
+        (
+            "search",
+            json!({ "scope": window }),
+            1,
+            &[(1, 1), (50, 50)][..],
+        ),
         (
             "search",
             json!({ "scope": long_history }),
             1,
-            [(1, 1), (50, 50)],
+            &[(1, 1), (50, 50)][..],
         ),
         (
             "members",
             json!({ "pull_request": pull_request, "generation": newer }),
             3,
-            [(1, 1), (50, 50)],
+            &[(1, 1), (50, 50)][..],
         ),
         (
             "members",
             json!({ "pull_request": pull_request, "generation": newer, "execution_id": first_execution }),
             3,
-            [(1, 1), (50, 50)],
+            &[(1, 1), (50, 50)][..],
         ),
         // The last member is alone on its page and was refused, so no judgment
         // is read.
-        ("members", last, 2, [(50, 1), (50, 1)]),
+        ("members", last, 2, &[(50, 1)]),
         (
             "members",
             json!({ "pull_request": pull_request, "generation": newer, "execution_id": last_execution }),
             2,
-            [(1, 1), (50, 1)],
+            &[(1, 1), (50, 1)],
         ),
     ] {
-        for (limit, rows) in sizes {
+        for &(limit, rows) in sizes {
             if body["cursor"].is_null() {
                 body["limit"] = json!(limit);
             }

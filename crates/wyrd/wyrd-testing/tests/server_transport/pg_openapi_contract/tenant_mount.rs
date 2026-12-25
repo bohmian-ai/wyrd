@@ -9,9 +9,10 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 /// Every operation added since the tenant mount, as it is served: tenant
 /// discovery and permissions, cancelling a platform re-authentication,
 /// workspace reservation, the Home, Gateway usage, Observe, usage summary and
-/// Verify reads, short links, Bifrost bulk load, and notification
-/// destinations with their test send, references and delivery history.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 50] = [
+/// Verify reads, short links, the stored-object listing, Bifrost bulk load,
+/// Experiment console reads, and notification destinations with their test
+/// send, references and delivery history.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 56] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
@@ -33,6 +34,11 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 50] = [
     "DELETE /v1/tenants/{tenantKey}/destinations/{destination_id}",
     "GET /v1/tenants/{tenantKey}/destinations/{destination_id}",
     "PATCH /v1/tenants/{tenantKey}/destinations/{destination_id}",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/compare",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/metric-histories",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/{run_id}/hardware",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/{run_id}/table-preview",
+    "POST /v1/tenants/{tenantKey}/experiments/runs/{run_id}/tables",
     "POST /v1/tenants/{tenantKey}/observe/attributes",
     "POST /v1/tenants/{tenantKey}/observe/logs/detail",
     "POST /v1/tenants/{tenantKey}/observe/logs/search",
@@ -51,6 +57,7 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 50] = [
     "POST /v1/tenants/{tenantKey}/observe/values",
     "POST /v1/tenants/{tenantKey}/short-links",
     "GET /v1/tenants/{tenantKey}/short-links/{link_id}",
+    "GET /v1/tenants/{tenantKey}/storage/objects",
     "GET /v1/tenants/{tenantKey}/usage/summary",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift",
     "GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/group-members",

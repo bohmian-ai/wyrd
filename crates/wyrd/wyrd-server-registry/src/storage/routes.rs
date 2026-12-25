@@ -23,7 +23,8 @@ use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{CardUid, IdempotencyKey};
 use wyrd_spec::storage::{
     AbortResponse, DownloadInitRequest, IDEMPOTENCY_KEY_HEADER, LocalBlobUploadResponse,
-    PartUrlResponse, StorageBackendKind, UploadCompleteRequest, UploadId, UploadInitRequest,
+    PartUrlResponse, StorageBackendKind, StoredObjectPage, StoredObjectQuery,
+    UploadCompleteRequest, UploadId, UploadInitRequest,
 };
 use wyrd_storage::BackendConfig;
 use wyrd_storage::service::{self, StorageCaller, UploadOwner};
@@ -46,6 +47,7 @@ pub fn storage_router(state: RegistryState) -> OpenApiRouter<()> {
         .routes(routes!(complete))
         .routes(routes!(abort))
         .routes(routes!(download_init))
+        .routes(routes!(list_objects))
         .routes(routes!(delete_file));
 
     if matches!(state.storage.backend_config(), BackendConfig::Local { .. }) {
@@ -324,6 +326,57 @@ pub async fn card_upload_creator(
             })
     })
     .transpose()
+}
+
+/// List the stored objects the caller may see, newest first.
+///
+/// Files are listed for a grant naming `storage:delete`, Card files and
+/// definitions for Card read within its scope; either suffices.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query and the errors of
+/// [`ObjectInventory::stored_objects`].
+#[utoipa::path(
+    get,
+    path = "/storage/objects",
+    params(
+        ("limit" = Option<u32>, Query, description = "Page size, 1 to 100; default 100"),
+        ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` of the \
+          previous page")
+    ),
+    responses(
+        (status = 200, description = "One page of stored objects. It covers a bounded span of \
+          history, so it can be short or empty while `next_cursor` names older objects",
+         body = StoredObjectPage),
+        (status = 400, description = "The limit or cursor is invalid \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal holds neither a grant naming \
+          `storage:delete` nor Card read (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 503, description = "No verifier is configured for the access token, or the \
+          registry or object inventory is transiently unavailable \
+          (WYRD_AUTH_503_VERIFY_UNAVAILABLE, WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Storage"
+)]
+#[tracing::instrument(skip_all, fields(operation = "storage.object.list"))]
+async fn list_objects(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    query: Result<Query<StoredObjectQuery>, QueryRejection>,
+) -> Result<Json<StoredObjectPage>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| WyrdError::Validation {
+        message: rejection.body_text(),
+        details: serde_json::Value::Null,
+    })?;
+    Ok(Json(
+        ObjectInventory::new(&state)
+            .stored_objects(&caller, &query)
+            .await?,
+    ))
 }
 
 /// Delete one standalone verification File and its stored object.

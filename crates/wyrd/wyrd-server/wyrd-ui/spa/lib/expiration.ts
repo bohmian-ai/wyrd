@@ -8,6 +8,9 @@ export function fmtHorizon(horizon: ExpirationHorizon): string {
   return `${horizon.amount} ${horizon.amount === 1 ? horizon.unit.slice(0, -1) : horizon.unit}`;
 }
 
+/** How long the server keeps `table`'s data now. */
+export const inForce = (table: TableExpirationView): string => (table.effective ? fmtHorizon(table.effective) : 'Indefinite');
+
 const same = (a: Horizon, b: Horizon) => (a?.amount ?? null) === (b?.amount ?? null) && (a?.unit ?? null) === (b?.unit ?? null);
 
 /** Which rule decided the period the server enforces, and why when it overrides the workspace's own choice. */

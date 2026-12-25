@@ -11,6 +11,8 @@
 # `development-local` (setup requires 15 to 128 characters) bound to the tenant
 # `admin` role. The key then replaces the Wyrd config directory's
 # `credentials.toml`, where every SDK and CLI process finds it.
+# With WYRD_DEV_BILLING naming the dev-billing binary, its example workspaces
+# are seeded before that key is saved, and a failed seed stops the server.
 # The database is discarded on exit, and the server's `.wyrd` data is removed
 # before each start so a fresh database never replays an old Bifrost log.
 set -Eeuo pipefail
@@ -33,8 +35,15 @@ exec "$root/scripts/postgres/with-test-postgres.sh" -- bash -c '
     kill -0 "$server" 2>/dev/null || exit 1
     sleep 1
   done
-  key=$(printf "development-local\n" | "$server_bin" setup --tenant dev --admin-username development --admin-password-stdin --server "$public_url" | sed -n "s/^admin_credential: //p")
+  setup=$(printf "development-local\n" | "$server_bin" setup --tenant dev --admin-username development --admin-password-stdin --server "$public_url")
+  key=$(sed -n "s/^admin_credential: //p" <<< "$setup")
   [[ -n $key ]] || { echo "wyrd-server setup printed no tenant credential" >&2; exit 1; }
+  # Seeded before the credential below, which tells dev:full the stack is ready, so a failed
+  # seed stops the stack instead of advertising workspaces that are not there.
+  if [[ -n ${WYRD_DEV_BILLING:-} ]]; then
+    WYRD_PLATFORM_CREDENTIAL=$(grep -m1 "^wyrd_global_" <<< "$setup") "$WYRD_DEV_BILLING" seed ||
+      { echo "the billing workspaces could not be seeded" >&2; exit 1; }
+  fi
   # SDKs and the CLI refuse a saved credential others can read.
   mkdir -p "$config"
   chmod 700 "$config"

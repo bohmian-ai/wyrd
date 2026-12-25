@@ -23,6 +23,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_sql::queries::gateway::gateway_credential_secret;
 use wyrd_sql::queries::operator_connections::{get_connection, list_connections};
+use wyrd_testing::billing::BillingSimulator;
 use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
 
@@ -149,6 +150,8 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Metrics lifecycle cross-tab logout and Back",
     "Investigation transport retries and cancellation",
     "Verify budgets independent support and probe sensitivity",
+    "Getting started published files and return",
+    "Getting started holds the approved study and works by keyboard",
     "Registry exact Card links and version bindings",
     "Registry edits one binding and keeps its sibling and prior version",
     "Registry file previews and downloads",
@@ -168,6 +171,8 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Reviews follow a newer review under another policy version",
     "Deliveries page outcomes, keep tests apart and hide unreadable rows",
     DELIVERY_RETRY_CASE,
+    "Settings Overview matches the pages that own its figures",
+    "Settings Overview reads once and refuses each section alone",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.
@@ -177,6 +182,8 @@ pub(crate) enum ActiveUiSuite {
     Account,
     /// Embedded investigation workbench journeys (`tests/board.integration.test.ts`).
     Board,
+    /// Recorded Run journeys (`tests/experiment.integration.test.ts`).
+    Experiment,
     /// Mailpit and Google/Turnstile onboarding journeys (`tests/onboarding.integration.test.ts`).
     Onboarding,
     /// Platform console journeys (`tests/platform.integration.test.ts`).
@@ -193,6 +200,7 @@ impl ActiveUiSuite {
         match self {
             Self::Account => "tests/account.integration.test.ts",
             Self::Board => "tests/board.integration.test.ts",
+            Self::Experiment => "tests/experiment.integration.test.ts",
             Self::Onboarding => "tests/onboarding.integration.test.ts",
             Self::Platform => "tests/platform.integration.test.ts",
             Self::ProductionAuth => "tests/production-auth.integration.test.ts",
@@ -204,6 +212,7 @@ impl ActiveUiSuite {
     pub(crate) const fn fixture_env(self) -> &'static str {
         match self {
             Self::Account | Self::Board => "WYRD_UI_BOARD",
+            Self::Experiment => "WYRD_UI_EXPERIMENT",
             Self::Onboarding => "WYRD_UI_ONBOARDING",
             Self::Platform => "WYRD_UI_PLATFORM",
             Self::ProductionAuth => "WYRD_UI_JOURNEY",
@@ -301,7 +310,7 @@ pub(crate) struct UiVitestRequest<'a> {
 ///
 /// # Panics
 /// Panics when no port can be bound.
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     free_addr().port()
 }
 
@@ -372,7 +381,22 @@ const USAGE_AVAILABLE_CASES: &[&str] = &[
     "available: a usage-only member reads, switches and exports exact usage for each month",
     "available: a viewer without usage:read sees a refusal, never zero",
     "available: bytes past 2^53 stay exact in the totals, the table and the export",
+    "available: an administrator of a deployment that sells nothing is offered nothing",
 ];
+
+/// Active usage Chromium cases that free storage before it is measured again.
+const USAGE_CLEANUP_CASES: &[&str] = &[
+    "cleanup: a confirmed and an interrupted deletion free Files while capacity waits to be measured",
+    "cleanup: a usage-only member is refused the listing",
+];
+
+/// Active usage Chromium cases that follow the freed storage's measurement.
+const USAGE_MEASURED_CASES: &[&str] =
+    &["measured: capacity falls by the deleted Files once measured, and nothing is pending"];
+
+/// Active usage Chromium cases that read a deployment selling the fixture plans.
+const USAGE_HOSTED_CASES: &[&str] =
+    &["hosted: an administrator buys a plan through the simulated checkout"];
 
 /// Active usage Chromium cases that read a deployment without accounting.
 const USAGE_UNAVAILABLE_CASES: &[&str] =
@@ -386,7 +410,10 @@ fn identity_family() -> Vec<&'static str> {
         PLATFORM_CASES,
         ACCOUNT_PROVIDER_CASES,
         USAGE_AVAILABLE_CASES,
+        USAGE_CLEANUP_CASES,
+        USAGE_MEASURED_CASES,
         USAGE_UNAVAILABLE_CASES,
+        USAGE_HOSTED_CASES,
     ]
     .concat()
 }
@@ -1152,21 +1179,22 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
 }
 
 /// Runs the `cases` of the usage suite that `WYRD_UI_FILTER` selects against
-/// `origin`, or none when it selects only another suite's.
+/// `origin`, or none when it selects only another suite's. Returns whether any
+/// ran.
 ///
 /// # Errors
 /// Returns the launcher's diagnostic when a selected case does not pass.
 ///
 /// # Panics
 /// Panics when the filter is invalid or matches no Identity case.
-async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
+async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<bool, String> {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
     let selected = resolve_family_selection(&identity_family(), cases, filter.as_deref())
         .expect("usage UI case selection is valid");
     if selected.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let member = |username: &str| json!({ "username": username, "password": USAGE_PASSWORD });
     let exact = exact_case_filter(&selected);
@@ -1179,23 +1207,104 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
             "otherTenant": "ui-usage-other",
             "reader": member("ui-usage-reader-human"),
             "viewer": member("ui-usage-viewer-human"),
+            "admin": member("ui-usage-admin-human"),
             "largeTenant": "ui-usage-large",
             "largeReader": member("ui-usage-large-human"),
+            "storageTenant": "ui-usage-storage",
+            "storageAdmin": member("ui-usage-storage-human"),
         }),
         filter: Some(&exact),
         required_cases: &selected,
     })
     .await
-    .map(|_| ())
+    .map(|_| true)
+}
+
+/// Seeds the `ui-usage-storage` workspace: a member who may read usage and
+/// Cards and delete Files, one registered Prompt, and measured standalone
+/// Files of 1, 1 and 8 GiB.
+///
+/// # Panics
+/// Panics when seeding, storing or measuring fails.
+async fn seed_storage_tenant(srv: &WyrdTestServer, server: &str) {
+    use wyrd_spec::auth::Sha256Hex;
+    use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+
+    let slug = "ui-usage-storage";
+    let tenant = srv.seed_tenant(slug).await.expect("tenant seeds");
+    let admin = srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-storage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let key = admin.api_key().expect("admin key").expose_secret();
+    let token = access_token(server, key).await;
+    call(
+        server,
+        server.trim_start_matches("http://"),
+        &token,
+        reqwest::Method::PUT,
+        &format!("/v1/tenants/{slug}/access/roles/storage_cleaner"),
+        json!({ "operations": [
+            { "resource": "usage", "action": "read" },
+            { "resource": "cards", "action": "read" },
+            { "resource": "storage", "action": "delete" },
+        ] }),
+    )
+    .await;
+    post(
+        server,
+        &token,
+        &format!("/v1/tenants/{slug}/principals/users"),
+        json!({
+            "username": "ui-usage-storage-human",
+            "password": USAGE_PASSWORD,
+            "assignments": [{ "role": "storage_cleaner", "scope": "all" }],
+        }),
+    )
+    .await;
+    post(
+        server,
+        &token,
+        &format!("/v1/tenants/{slug}/cards"),
+        json!({ "submissions": [{
+            "apiVersion": "wyrd/v1", "kind": "Prompt",
+            "metadata": { "name": "storage-prompt", "version": "1.0.0" },
+            "spec": {
+                "provider": "openai", "model": "gpt-test",
+                "messages": [{ "role": "user", "content": "Answer." }]
+            },
+            "artifacts": []
+        }] }),
+    )
+    .await;
+    let root = srv.local_storage_root().expect("local storage");
+    for (content, gib) in [(b"first", 1), (b"other", 1), (b"large", 8_u64)] {
+        let size = gib * 1024 * 1024 * 1024;
+        let path = wyrd_storage::tenant_path::evidence(
+            tenant,
+            &Sha256Hex::digest(content),
+            &UploadId::from_uuid(uuid::Uuid::now_v7()),
+        );
+        let full = root.join(&path.full);
+        std::fs::create_dir_all(full.parent().expect("a parent")).expect("directory creates");
+        std::fs::File::create(&full)
+            .and_then(|file| file.set_len(size))
+            .expect("the sparse File writes");
+        srv.record_object_for_test(&path, ObjectState::Completed, size, ObjectDetail::default())
+            .await
+            .expect("the File records");
+    }
 }
 
 /// The usage report over HTTP and in Chromium: exact accounting of rows the
-/// SDK wrote, refusal without `usage:read`, tenant isolation, and an outage
-/// that never reads as zero.
+/// SDK wrote, refusal without `usage:read`, tenant isolation, Files freed
+/// before and after capacity is measured again, and an outage that never reads
+/// as zero. A second deployment sells plans through the billing simulator, and
+/// charges its one purchase once.
 ///
 /// # Panics
-/// Panics when seeding, accounting projection, a usage read, or a browser case
-/// fails.
+/// Panics when seeding, accounting projection, a usage read, a purchase, or a
+/// browser case fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "exercises real Bifrost usage accounting against Postgres"]
 async fn usage_ui_journey() {
@@ -1256,6 +1365,7 @@ async fn usage_ui_journey() {
     }
     for ((key, token), username, role) in [
         (&tokens[0], "ui-usage-viewer-human", "viewer"),
+        (&tokens[0], "ui-usage-admin-human", "admin"),
         (&tokens[0], "ui-usage-reader-human", "usage_reader"),
         (&tokens[1], "ui-usage-large-human", "usage_reader"),
     ] {
@@ -1363,6 +1473,7 @@ async fn usage_ui_journey() {
         )
         .await
         .expect("large usage is recorded");
+    seed_storage_tenant(&srv, &server).await;
     srv.project_usage().await.expect("usage is recorded");
 
     let http = reqwest::Client::new();
@@ -1447,6 +1558,9 @@ async fn usage_ui_journey() {
     assert_eq!(cross.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let available = run_usage_cases(&origin, USAGE_AVAILABLE_CASES).await;
+    let cleanup = run_usage_cases(&origin, USAGE_CLEANUP_CASES).await;
+    srv.project_usage().await.expect("storage is measured");
+    let measured = run_usage_cases(&origin, USAGE_MEASURED_CASES).await;
 
     // 4. Unreadable accounting surfaces unavailable problem (5xx), never zero.
     sqlx::query("DELETE FROM vala.usage_accounting")
@@ -1470,7 +1584,60 @@ async fn usage_ui_journey() {
 
     srv.shutdown().await.expect("server shuts down");
     available.expect("usage UI journey passes");
+    cleanup.expect("storage cleanup UI journey passes");
+    measured.expect("measured storage UI journey passes");
     unavailable.expect("unavailable usage UI journey passes");
+    hosted_usage_cases().await;
+}
+
+/// Run the hosted usage cases against a fresh deployment whose billing
+/// authority is a [`BillingSimulator`], then check what it charged.
+///
+/// # Panics
+/// Panics when seeding or a browser case fails, or when the purchase was not
+/// charged exactly once.
+async fn hosted_usage_cases() {
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let origin = format!("http://{http_addr}");
+    let simulator = BillingSimulator::start().expect("the billing simulator starts");
+    simulator.send_notices_to(Some(&origin));
+    let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
+        .with_public_url_for_test(&origin)
+        .with_billing_for_test(&simulator)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
+    let admin = srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let key = admin.api_key().expect("admin key").expose_secret();
+    call(
+        &origin,
+        &http_addr.to_string(),
+        &access_token(&origin, key).await,
+        reqwest::Method::POST,
+        "/v1/tenants/ui-usage/principals/users",
+        json!({
+            "username": "ui-usage-admin-human",
+            "password": USAGE_PASSWORD,
+            "assignments": [{ "role": "admin", "scope": "all" }],
+        }),
+    )
+    .await;
+    let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
+    let charges = simulator.charges();
+    srv.shutdown().await.expect("server shuts down");
+    if hosted.expect("hosted usage UI journey passes") {
+        assert_eq!(charges.len(), 1, "one purchase is one charge: {charges:?}");
+        assert_eq!(
+            (charges[0].tenant, charges[0].amount.as_str()),
+            (tenant, "15")
+        );
+    }
 }
 
 /// Seed a lightweight workspace, human user, and known personal credentials
@@ -2772,6 +2939,15 @@ async fn board_ui_journey() {
         github_app.add_user("beta-owner", &[202]);
         github_app.sign_in("beta-owner");
         github_app.install_target(202);
+        if selected_board
+            .iter()
+            .any(|case| case.starts_with("Settings Overview"))
+        {
+            // Accepted ingress is published in the background and storage is
+            // measured hourly; the journey reads what the seeds above cost.
+            board_fixture["ingress"] = record_board_ingress(&srv, board_a_id).await;
+            srv.project_usage().await.expect("usage is recorded");
+        }
         let reviews = if selected_board
             .iter()
             .any(|case| case.starts_with("Reviews "))
@@ -2828,6 +3004,54 @@ async fn board_ui_journey() {
     srv.shutdown().await.expect("account server shuts down");
     result.expect("Account UI journey passes");
     board_result.expect("Board investigation UI journey passes");
+}
+
+/// Record a different, known amount of accepted ingress for each source of
+/// `tenant`, and return the bytes by source.
+///
+/// The amounts are whole GiB, so the few MiB other journeys write to the same
+/// tenant do not change the one decimal place the console shows.
+///
+/// # Panics
+/// Panics when the outbox does not take the usage.
+async fn record_board_ingress(srv: &WyrdTestServer, tenant: wyrd_spec::DataTenantId) -> Value {
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+
+    let entries: Vec<UsageEntry> = wyrd_spec::usage::UsageSource::ALL
+        .into_iter()
+        .zip(2_u64..)
+        .map(|(source, gib)| UsageEntry {
+            accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+            source,
+            bytes: gib << 30,
+            rows: 1,
+            objects: 0,
+        })
+        .collect();
+    let recorded = entries
+        .iter()
+        .map(|entry| {
+            let source = serde_json::to_value(entry.source).expect("a source encodes");
+            (
+                source.as_str().expect("a source is text").to_owned(),
+                json!(entry.bytes),
+            )
+        })
+        .collect();
+    wyrd_server_outbox::usage::ScribeUsageEmitter::new(std::sync::Arc::clone(
+        srv.state().bifrost.scribe_outbox(),
+    ))
+    .emit(
+        tenant,
+        uuid::Uuid::now_v7(),
+        &UsageSummary {
+            meter_version: wyrd_spec::usage::USAGE_METER_VERSION,
+            entries,
+        },
+    )
+    .await
+    .expect("board ingress is recorded");
+    Value::Object(recorded)
 }
 
 /// Serve `POST /age/{what}` on `listener`: move every live platform browser

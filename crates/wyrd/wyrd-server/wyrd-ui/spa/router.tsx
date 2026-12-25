@@ -58,6 +58,7 @@ import {
   type UsageSearch,
   type VerifySearch,
 } from './lib/investigation';
+import { parseGuideSearch } from './features/guides/guide-search';
 import { parseDirectorySearch } from './features/platform/directory-search';
 import { parsePerformanceSearch, parseServerTraceSearch } from './features/platform/performance-search';
 import { selectedSessionQueryOptions } from './lib/queries';
@@ -342,6 +343,15 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
+  const guidesEntry = createGuardedLoader(() => import('./features/guides/GuidesPage'), getRouter);
+  const tenantGuidesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/getting-started',
+    validateSearch: parseGuideSearch,
+    beforeLoad: guidesEntry.guard,
+    component: () => guidesEntry.render({}),
+  });
+
   const verifyEntry = createGuardedLoader(() => import('./features/verify/VerifyPage'), getRouter);
   const tenantVerifyRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -473,16 +483,15 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
-  const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
+  const overviewEntry = createGuardedLoader(() => import('./routes/tenant/OverviewPage'), getRouter);
   const tenantSettingsIndexRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/settings',
-    validateSearch: (search: Record<string, unknown>) => ({
-      after: typeof search.after === 'string' ? search.after : undefined,
-    }),
-    beforeLoad: accountEntry.guard,
-    component: () => accountEntry.render({ controller }),
+    beforeLoad: overviewEntry.guard,
+    component: () => overviewEntry.render({}),
   });
+
+  const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
   const tenantAccountRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/settings/account',
@@ -761,6 +770,7 @@ export function createSpaRouter(controller: SessionController) {
     tenantContactVerifyRoute,
     tenantLayoutRoute.addChildren([
       tenantHomeRoute,
+      tenantGuidesRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
       tenantPeopleRoute,

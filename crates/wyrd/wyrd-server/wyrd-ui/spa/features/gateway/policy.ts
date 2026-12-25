@@ -11,6 +11,7 @@ import type {
   GatewayCapturePolicy,
   GatewayCapturePolicyWrite,
   GatewayControlsView,
+  GatewayDeploymentState,
   GatewayFallbackPolicy,
   GatewayLimit,
   GatewayOperation,
@@ -136,6 +137,20 @@ export function budgetQuota(quotas: readonly GatewayQuotaView[], budget: Gateway
   return quotas.find(({ scope }) => 'budget' in scope && budgetKey(scope.budget) === key);
 }
 
+/**
+ * Whether the known cost has reached `budget`; false while the cost is unknown.
+ * Compared digit for digit, because a float cannot tell apart amounts the server can.
+ */
+export function isExhausted(budget: GatewayBudget, quota: GatewayQuotaView | undefined): boolean {
+  if (quota?.consumed == null) return false;
+  // The server keeps at most 64 characters of an amount, so 64 places hold every fraction.
+  const units = (amount: string) => {
+    const [whole, fraction = ''] = amount.split('.');
+    return BigInt(whole + fraction.padEnd(64, '0'));
+  };
+  return units(quota.consumed) >= units(budget.amount);
+}
+
 /** An amount a budget may have: a positive plain decimal of any precision the server stores. */
 export const isBudgetAmount = (text: string): boolean => /^\d+(\.\d+)?$/.test(text) && /[1-9]/.test(text) && text.length <= 64;
 
@@ -248,6 +263,15 @@ export function adapterLabel(adapter: ProviderAdapter): string {
 export function credentialName({ auth }: Pick<ProviderDeployment, 'auth'>): string | null {
   if (auth === 'none') return null;
   return 'bearer' in auth ? auth.bearer.credential : auth.api_key_header.credential;
+}
+
+/** Whether a deployment admits calls. One whose credential is missing or revoked cannot reach its provider at all. */
+export function deploymentStatus({ deployment, credential_state, cooling_down }: GatewayDeploymentState): {
+  readonly tone: 'ok' | 'warn' | 'danger';
+  readonly label: 'Admitting calls' | 'Cooling down' | 'Refusing calls';
+} {
+  if (credentialName(deployment) !== null && credential_state !== 'active') return { tone: 'danger', label: 'Refusing calls' };
+  return cooling_down ? { tone: 'warn', label: 'Cooling down' } : { tone: 'ok', label: 'Admitting calls' };
 }
 
 /* ── Capture ───────────────────────────────────────────────────────────── */

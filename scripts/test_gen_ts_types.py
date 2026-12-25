@@ -489,7 +489,9 @@ def test_mutated_browser_projection_typechecks_trips_build_rs_staleness_and_pres
         )
 
         # Construct a disposable manifest layout matching `wyrd-server/build.rs`'s watched inputs.
-        manifest_dir = tmp / "manifest"
+        manifest_dir = tmp / "crates" / "wyrd" / "wyrd-server"
+        (tmp / "examples" / "quickstarts").mkdir(parents=True)
+        (tmp / "examples" / "setup-check").mkdir(parents=True)
         fake_ui = manifest_dir / "wyrd-ui"
         contracts_path = fake_ui / "spa" / "generated" / "contracts.ts"
         contracts_path.parent.mkdir(parents=True)

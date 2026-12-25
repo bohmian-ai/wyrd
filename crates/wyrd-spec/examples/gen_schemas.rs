@@ -86,8 +86,10 @@ use wyrd_spec::destination::{
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::experiment::{
-    ExperimentSource, MetricHistoryQuery, MetricPoint, RunArtifact, RunArtifactsQuery, RunFile,
-    RunFilesQuery, RunQuery, RunRecord, RunSummary,
+    CompareRunsRequest, CompareRunsResponse, ExperimentSource, HardwareSample,
+    MetricHistoriesRequest, MetricHistoriesResponse, MetricHistoryQuery, MetricPoint, Page,
+    RunArtifact, RunArtifactsQuery, RunFile, RunFilesQuery, RunHardwareRequest, RunQuery,
+    RunRecord, RunSummary, RunTable, RunTablePreview, RunTablePreviewRequest, RunTablesRequest,
 };
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
@@ -160,8 +162,12 @@ use wyrd_spec::short_link::{
 };
 use wyrd_spec::storage::{
     AbortResponse, DownloadInitRequest, DownloadInitResponse, DownloadPlan,
-    LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
-    UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
+    LocalBlobUploadResponse, PartUrlResponse, StoredObjectPage, StoredObjectQuery,
+    UploadCompleteRequest, UploadCompleteResponse, UploadInitRequest, UploadInitResponse,
+    UploadPlan, VerificationGuarantee, WireProtocol,
+};
+use wyrd_spec::subscription::{
+    StartSubscriptionRequest, StartSubscriptionResponse, SubscriptionStatus,
 };
 use wyrd_spec::tenant_policy::{
     OperatorResourcesView, PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision,
@@ -307,6 +313,17 @@ fn main() -> Result<(), Box<dyn StdError>> {
         .into()),
     }
 }
+
+/// One page of recorded Runs.
+type RunSummaryPage = Page<RunSummary>;
+/// One page of a metric history.
+type MetricPointPage = Page<MetricPoint>;
+/// One page of a Run's current files.
+type RunFilePage = Page<RunFile>;
+/// One page of a Run's current tables.
+type RunTablePage = Page<RunTable>;
+/// One page of a Run's hardware samples.
+type HardwareSamplePage = Page<HardwareSample>;
 
 /// Registers each listed `(type, audience, direction)` tuple as a named root of
 /// one shared schema generator, returning both the root schema map and the
@@ -734,9 +751,14 @@ fn contracts() -> Value {
         (UsageQuery, Both, Input),
         (UsageReport, Both, Output),
         (UsageSummary, Spa, Output),
+        (StoredObjectQuery, Spa, Input),
+        (StoredObjectPage, Spa, Output),
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
         (OperatorResourcesView, Spa, Output),
+        (StartSubscriptionRequest, Spa, Input),
+        (StartSubscriptionResponse, Spa, Output),
+        (SubscriptionStatus, Spa, Output),
         (PutTenantResourcesRequest, Both, SplitInput),
         (TenantResourcesRevision, Sdk, Output),
         (UsagePricingDocument, Sdk, SplitInput),
@@ -744,15 +766,30 @@ fn contracts() -> Value {
         // Traces and experiments.
         (SpanRecord, Sdk, Output),
         (ExperimentSource, Sdk, Output),
-        (RunSummary, Sdk, Output),
+        (RunSummary, Both, Output),
         (RunRecord, Both, Output),
         (RunArtifact, Both, Output),
         (MetricPoint, Both, Output),
-        (RunQuery, Sdk, Input),
-        (MetricHistoryQuery, Sdk, Input),
+        (RunQuery, Both, Input),
+        (MetricHistoryQuery, Both, Input),
         (RunArtifactsQuery, Sdk, Input),
         (RunFile, Both, Output),
-        (RunFilesQuery, Sdk, Input),
+        (RunFilesQuery, Both, Input),
+        (CompareRunsRequest, Spa, Input),
+        (CompareRunsResponse, Spa, Output),
+        (MetricHistoriesRequest, Spa, Input),
+        (MetricHistoriesResponse, Spa, Output),
+        (RunHardwareRequest, Spa, Input),
+        (HardwareSample, Spa, Output),
+        (RunTablesRequest, Spa, Input),
+        (RunTable, Spa, Output),
+        (RunTablePreviewRequest, Spa, Input),
+        (RunTablePreview, Spa, Output),
+        (RunSummaryPage, Spa, Output),
+        (MetricPointPage, Spa, Output),
+        (RunFilePage, Spa, Output),
+        (RunTablePage, Spa, Output),
+        (HardwareSamplePage, Spa, Output),
         (CardFilePreviewRequest, Both, Input),
         (CardFilePreview, Both, Output),
         // Browser RUM.
@@ -1178,6 +1215,7 @@ fn sample_fixtures() -> Value {
         username: Some("alice".to_owned()),
         credential: BrowserCredential::Password,
         permissions: vec!["cards:read".to_owned()],
+        hosted_billing: false,
         expires_at,
     };
     let sso_session = BrowserSessionView {
@@ -1189,6 +1227,7 @@ fn sample_fixtures() -> Value {
         username: None,
         credential: BrowserCredential::Sso,
         permissions: vec!["cards:read".to_owned()],
+        hosted_billing: false,
         expires_at,
     };
     let sessions = BrowserSessionsResponse {

@@ -205,3 +205,91 @@ maintainer-approved PR `#274` (`95d82d7e82`) updating
 reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
 `docs:check`, clippy on touched crates, and `pg_openapi_contract`. Evidence is
 recorded in [TASK-016-destinations.md](tasks/TASK-016-destinations.md).
+
+## TASK-029 · Confirmation
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `069cd57522154a0cf8cdba772d35a26452f2add5` (base
+`b79771f7f6`, Round-1 `546caaf3aa`) after closing all five Round-1 findings
+(30-minute expiring checkout links with single-charge continuation, real-boundary
+hot-path isolation during billing outage, exact decimal `fmtExact` pricing,
+unfiltered handler SQL status budget, and fail-closed `dev-server.sh` seeding).
+`STORE-1` migration `20261208100000_subscription_operations.sql` passed review.
+Merged cleanly with `ee9979aaa6` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, `check:deps`, `check:tenant-isolation`, clippy on
+touched crates, and `migrations_apply_and_are_idempotent`. Evidence is recorded
+in [TASK-029-confirmation.md](tasks/TASK-029-confirmation.md).
+
+## TASK-028 · Cleanup
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `6ede16f6ecb9072827e36bee423671b444e82fe1` (base
+`5d612893f3`, Round-1 `875761cec6`) after closing all five Round-1 findings
+(Finding 1 deletion anti-join scope reconciled in maintainer-approved PR `#274`
+`95d82d7e82`; Findings 2–5 fixed: reconciled Card files listed without 503,
+pending status preserved without `measuredAt`, **Open Card** link on Card
+items, and `upload_id` key preserving focus across refresh). Verified with
+`fmt:check`, `codegen:check`, `ui:check`, clippy on touched crates,
+`pg_hosted_files`, `pg_openapi_contract`, and filtered Usage Chromium cases.
+Merged cleanly with `8eaa353205` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, clippy on touched crates, and
+`pg_openapi_contract`. Evidence is recorded in
+[TASK-028-cleanup.md](tasks/TASK-028-cleanup.md).
+
+## TASK-015 · Guides
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+closed Findings 1, 3, and 4 on candidate `d396576b81` (base `deb0346c38`,
+Round-1 `dae8a1b4cc`), and Finding 2 (pre-release `0.4.2` starter verification
+against local workspace artifacts under `RT-7`) was reconciled in
+maintainer-approved PR `#274` (`95d82d7e82`). Verified single-pass trusted
+origin substitution, published starter configuration isolation, keyboard and
+visual study checks, and runnable Python/TypeScript/Rust/YAML quickstarts.
+Merged cleanly with `64e3e3c08a` and reverified focused post-merge checks;
+`test:examples` remains tracked as an integrated acceptance obligation.
+Evidence is recorded in [TASK-015-guides.md](tasks/TASK-015-guides.md).
+
+## TASK-014 · Runs
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `108e9e031d` (base `e08e54fa16`, Round-1 `1bc850d03c`) after
+closing all four Round-1 findings (mid-read authorization revalidation across
+all ten HTTP reads with frozen hosted execution authority preserved, Run
+sequence and record ordinal conflict ordering for files and tables, pagination
+cancellation in Chromium, and unfiltered product request count assertions),
+with `runs/{runId}/hardware` authorized in maintainer-approved PR `#274`
+(`95d82d7e82`). Merged cleanly with `676e8127e5` and reverified `codegen:check`,
+`ui:check`, `ui:build:spa`, `fmt:check`, clippy on touched crates, and
+`pg_openapi_contract`. Evidence is recorded in
+[TASK-014-runs.md](tasks/TASK-014-runs.md).
+
+## TASK-025 · Overview
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `f444476deb` (base `1a87910faa`, Round-1 `770aada230`) after
+closing all three Round-1 findings (shared exact decimal `isExhausted`
+comparison across Overview and Controls, independent source–amount pair
+reconciliation for all seven ingress sources, and complete surviving-figure
+assertions for all ten independent section refusals), while keeping a cold
+Settings Overview load at 11 requests (1 session + 10 overlapping product reads)
+with zero added or moved production hot-path waits. Merged cleanly with
+`818dedbe5f` and reverified `ui:check`, `ui:build:spa`, `fmt:check`, and clippy
+on `wyrd-testing`. Evidence is recorded in
+[TASK-025-overview.md](tasks/TASK-025-overview.md).
+
+## TASK-017 · Delivery history
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `5ac7934d86` (base `ee9979aaa6`, Round-1 `a7008cf66c`,
+Round-2 `d2ed2d6d62`) after closing all five Round-1 findings, all three proof
+gaps, and Round-2 F2 (post-commit exhaustion recording verified against
+rollback + competing settlement, `STORE-1` PR `#285` migration
+`20261210100000_destination_references_index.sql` + `LATERAL ... LIMIT 1`
+eliminating PostgreSQL `Sort` for both unrestricted and scoped reference reads,
+off-page current destination resolution beyond row 50, accurate binding message
+labels, test-history cache invalidation, and `VIS-1` / `AC-1` Playwright visual
+inspection across 44 light/dark screenshots). Merged cleanly with `8fda0220e7`
+and reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
+`check:tenant-isolation`, clippy on touched crates,
+`migrations_apply_and_are_idempotent`, and `pg_openapi_contract`. Evidence is
+recorded in [TASK-017-delivery-history.md](tasks/TASK-017-delivery-history.md).

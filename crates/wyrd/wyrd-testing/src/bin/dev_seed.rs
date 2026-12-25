@@ -24,7 +24,10 @@ use std::process::{Command, ExitCode};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array};
+use arrow::array::{
+    ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    UInt32Array,
+};
 use arrow::compute::{SortColumn, SortOptions, lexsort_to_indices, take_record_batch};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use bifrost_oracle::catalog::{
@@ -37,16 +40,17 @@ use bifrost_oracle::scribe::execution_lanes::{DecodeContext, stamp_correlation_c
 use bifrost_oracle::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use bifrost_oracle::tables::{
-    CardDescriptor, DomainTable as _, FrameDimensions, RumEventsTable, builtin_table,
-    stamp_registered_field_ids,
+    CardDescriptor, DomainTable as _, FrameDimensions, RumEventsTable, UsageHourlyTable,
+    builtin_table, stamp_registered_field_ids,
 };
 use bifrost_oracle::vortex::evidence::iceberg_data_file;
 use bifrost_oracle::vortex::{BifrostVortexWriter, VORTEX_EXTENSION, VortexWriterOptions};
 use bytes::Bytes;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Datelike as _, Duration as ChronoDuration, Utc};
 use clap::Parser;
 use iceberg::spec::{DataFile, DataFileBuilder};
 use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
+use num_traits::ToPrimitive as _;
 use object_store::ObjectStoreExt as _;
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
@@ -57,7 +61,7 @@ use vala_sql::queries::oracle_reader_authority::{BifrostTableMaintenanceAuthorit
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{CardPermissionScope, PrincipalId, Sha256Hex};
+use wyrd_spec::auth::{Attribution, CardPermissionScope, PrincipalId, Sha256Hex};
 use wyrd_spec::card::agent::ExecutionRoute;
 use wyrd_spec::card::verifier::{
     Action, Check, CodeRuntime, InputSlot, Requirement, Step, VerifierSpec,
@@ -70,6 +74,8 @@ use wyrd_spec::rum::{
     RumError, RumErrorSource, RumEvent, RumEventBody, RumInitiator, RumLoadingType, RumResource,
     RumResourceOutcome, RumView, RumVital, RumVitalName, RumVitalSupport, RumVitalUnit,
 };
+use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
+use wyrd_spec::vala::api::UTC_TIME_ZONE;
 use wyrd_spec::vala::ids::{RunId, TraceId};
 use wyrd_spec::vala::managed_columns::{
     RUN_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID, WYRD_INGESTED_AT,
@@ -84,6 +90,7 @@ use wyrd_sql::WyrdPostgres;
 use wyrd_sql::dsn::ResolvedDsns;
 use wyrd_sql::queries::auth::owner_invitations::list_tenants;
 use wyrd_sql::queries::rum::{RumApplicationRow, rum_application};
+use wyrd_sql::queries::tenant_policies::{IngressBudgetWrite, sync_tenant_ingress_budget_usage};
 use wyrd_storage::BackendConfig;
 
 /// Unified boxed error type for this CLI binary.
@@ -123,6 +130,10 @@ struct SeedArgs {
     /// Running `wyrd-server` base URL for discovering live trace IDs.
     #[arg(long, env = "WYRD_PUBLIC_URL", default_value = DEFAULT_SERVER_URL)]
     server: String,
+    /// Add only this many GiB of accepted ingress to today's usage accounting
+    /// and quota totals, instead of verification history.
+    #[arg(long)]
+    ingress_gib: Option<f64>,
 }
 
 /// One active Card registered in `wyrd.cards`.
@@ -361,6 +372,30 @@ impl BifrostAppender {
         if staged_rows.is_empty() {
             return Ok(0);
         }
+        let raw_batch = StagedRow::project(staged_rows)?;
+        self.append_batch(
+            namespace,
+            table_name,
+            &raw_batch,
+            ingested_at,
+            skip_if_missing,
+        )
+        .await
+    }
+
+    /// [`Self::append_table`] for rows already encoded as the table's authored
+    /// columns.
+    ///
+    /// # Errors
+    /// As [`Self::append_table`].
+    async fn append_batch(
+        &self,
+        namespace: BifrostNamespace,
+        table_name: &str,
+        raw_batch: &RecordBatch,
+        ingested_at: IngestedAt<'_>,
+        skip_if_missing: bool,
+    ) -> Result<usize, Failure> {
         let table_ref = TableRef::new(namespace, table_name);
         let fqn = table_ref.fqn();
         let binding = TenantTableBinding::resolve((self.tenant, table_ref))?;
@@ -389,8 +424,7 @@ impl BifrostAppender {
         let builtin = builtin_table(namespace_segment, table_name)
             .ok_or_else(|| format!("missing built-in table definition for {fqn}"))?;
 
-        let raw_batch = StagedRow::project(staged_rows)?;
-        let attributed = attach_attribution(&raw_batch, self.principal)?;
+        let attributed = attach_attribution(raw_batch, self.principal)?;
         let card_scope: Vec<CardUid> = self
             .dimensions
             .cards
@@ -448,7 +482,7 @@ impl BifrostAppender {
         self.commit_fast_append(&binding, physical, data_files)
             .await?;
         self.announce_cut(&binding).await?;
-        Ok(staged_rows.len())
+        Ok(raw_batch.num_rows())
     }
 
     /// Encode one partition batch as a sealed Bifrost Vortex object and write it
@@ -832,18 +866,15 @@ async fn fetch_live_traces(server_url: &str, tenant_slug: &str, hours: f64) -> V
         .collect()
 }
 
-/// Look up the target tenant, admin principal, active Cards (including full
-/// [`VerifierSpec`] definitions), and local Iceberg warehouse root from
-/// PostgreSQL.
+/// The active tenant called `slug` and the principal its seeded rows name: its
+/// first User, or its system principal.
 ///
 /// # Errors
-/// Returns an error when the tenant does not exist, has no active Verifier Cards,
-/// or a PostgreSQL read fails.
-async fn load_tenant_context(
+/// Returns an error when the tenant does not exist or a PostgreSQL read fails.
+async fn resolve_tenant(
     wyrd_pg: &WyrdPostgres,
     slug: &str,
-    bifrost_dir: &Path,
-) -> Result<TenantContext, Failure> {
+) -> Result<(DataTenantId, PrincipalId), Failure> {
     let operator = wyrd_pg
         .operator_pool()
         .ok_or("platform operator pool is required to resolve tenant slug and Iceberg catalog")?;
@@ -866,7 +897,27 @@ async fn load_tenant_context(
         let system = wyrd_sql::queries::auth::system_principal_id(&mut conn).await?;
         PrincipalId::new(system.unwrap_or_else(Uuid::now_v7))
     };
+    conn.commit().await?;
+    Ok((tenant, principal))
+}
 
+/// Look up the target tenant, admin principal, active Cards (including full
+/// [`VerifierSpec`] definitions), and local Iceberg warehouse root from
+/// PostgreSQL.
+///
+/// # Errors
+/// Returns an error when the tenant does not exist, has no active Verifier Cards,
+/// or a PostgreSQL read fails.
+async fn load_tenant_context(
+    wyrd_pg: &WyrdPostgres,
+    slug: &str,
+    bifrost_dir: &Path,
+) -> Result<TenantContext, Failure> {
+    let operator = wyrd_pg
+        .operator_pool()
+        .ok_or("platform operator pool is required to resolve tenant slug and Iceberg catalog")?;
+    let (tenant, principal) = resolve_tenant(wyrd_pg, slug).await?;
+    let mut conn = wyrd_pg.tenant_conn(tenant).await?;
     let card_rows: Vec<(Uuid, String, String, String, Value)> = sqlx::query_as(
         "SELECT card_uid, kind, name, version, spec \
            FROM wyrd.cards \
@@ -2852,12 +2903,118 @@ fn push_rum_event(
     Ok(())
 }
 
+/// Add `gib` GiB of ingress accepted now to `slug`'s usage accounting, split
+/// across three sources, and to the totals its ingress budgets are checked
+/// against.
+///
+/// # Errors
+/// Returns any discovery, PostgreSQL, encoding, storage, or Iceberg failure,
+/// and refuses an amount that is not a positive number of bytes.
+async fn seed_ingress(
+    dsns: &ResolvedDsns,
+    slug: &str,
+    bifrost_dir: &Path,
+    gib: f64,
+) -> Result<(), Failure> {
+    let total = (gib * f64::from(1_u32 << 30))
+        .to_i64()
+        .filter(|bytes| *bytes > 0)
+        .ok_or("--ingress-gib must be a positive number of bytes")?;
+    let wyrd_pg = WyrdPostgres::connect_from_dsns(dsns).await?;
+    let operator = wyrd_pg
+        .operator_pool()
+        .ok_or("the platform operator pool is required to seed usage")?;
+    let (tenant, principal) = resolve_tenant(&wyrd_pg, slug).await?;
+    let ctx = TenantContext {
+        tenant,
+        principal,
+        warehouse_root: resolve_warehouse_root(&operator, tenant, bifrost_dir).await?,
+        scenarios: Vec::new(),
+        dimensions: FrameDimensions::default(),
+        rum_app: None,
+    };
+    let appender =
+        BifrostAppender::open(dsns, ValaPostgres::connect_from_dsns(dsns).await?, &ctx).await?;
+    let definition = builtin_table(UsageHourlyTable::NAMESPACE, UsageHourlyTable::NAME)
+        .ok_or("usage accounting has no built-in table")?;
+    appender
+        .catalog
+        .ensure_builtin(tenant, definition, Attribution::new(principal, principal))
+        .await?;
+
+    let now = Utc::now();
+    let traces = total / 2;
+    let logs = total / 4;
+    let sources = [
+        (UsageSource::Traces, traces),
+        (UsageSource::Logs, logs),
+        (UsageSource::CustomData, total - traces - logs),
+    ];
+    let delivery = Uuid::now_v7().to_string();
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(UsageHourlyTable::arrow_fields())),
+        vec![
+            Arc::new(StringArray::from(vec![delivery.as_str(); sources.len()])),
+            Arc::new(Int32Array::from(vec![
+                i32::from(USAGE_METER_VERSION);
+                sources.len()
+            ])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![now.timestamp_micros(); sources.len()])
+                    .with_timezone(UTC_TIME_ZONE),
+            ),
+            Arc::new(StringArray::from_iter_values(
+                sources.iter().map(|(source, _)| source.as_str()),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                sources.iter().map(|(_, bytes)| *bytes),
+            )),
+            Arc::new(Int64Array::from(vec![1; sources.len()])),
+            Arc::new(Int64Array::from(vec![0; sources.len()])),
+        ],
+    )?;
+    appender
+        .append_batch(
+            BifrostNamespace::Audit,
+            UsageHourlyTable::NAME,
+            &batch,
+            IngestedAt::Uniform(now.timestamp_micros()),
+            false,
+        )
+        .await?;
+
+    let day = now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
+    let month = day - ChronoDuration::days(i64::from(day.day0()));
+    let write = |period_kind, period_start| IngressBudgetWrite {
+        data_tenant_id: tenant.as_uuid(),
+        period_kind,
+        period_start,
+        bytes: total,
+    };
+    sync_tenant_ingress_budget_usage(
+        &operator,
+        Uuid::now_v7(),
+        &[
+            write("calendar_day_utc", day),
+            write("calendar_month_utc", month),
+        ],
+        day,
+        month,
+    )
+    .await?;
+    println!("dev-seed     added {gib} GiB of accepted ingress to tenant '{slug}'");
+    Ok(())
+}
+
 /// Execute the full seeding workflow.
 ///
 /// # Errors
 /// Returns any discovery, PostgreSQL, encoding, storage, or Iceberg failure.
 async fn run(args: SeedArgs) -> Result<(), Failure> {
     let dsns = resolve_dsns(args.database_url.as_deref())?;
+    if let Some(gib) = args.ingress_gib {
+        return seed_ingress(&dsns, &args.tenant, &args.bifrost_dir, gib).await;
+    }
     let wyrd_pg = WyrdPostgres::connect_from_dsns(&dsns).await?;
     let vala_pg = ValaPostgres::connect_from_dsns(&dsns).await?;
     let ctx = load_tenant_context(&wyrd_pg, &args.tenant, &args.bifrost_dir).await?;

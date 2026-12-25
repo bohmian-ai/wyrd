@@ -5,6 +5,9 @@
 // raw-query grep allowlist: every read appends the caller's Card visibility
 // predicate through QueryBuilder. Every statement runs on a TenantConn (RLS).
 
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::{FromRow, Postgres, QueryBuilder};
 use uuid::Uuid;
@@ -164,6 +167,92 @@ fn push_card_columns(
     )
     .push_bind(i64::from(MAX_LOOKUP_INBOUND) + 1)
     .push(") sources) AS inbound");
+}
+
+/// The Cards one stored-object listing may name, and where its history starts.
+#[derive(Debug, Clone)]
+pub struct ObjectOwners {
+    /// When the tenant's SYSTEM principal was created, which is with the
+    /// tenant and before any object it stored.
+    pub since: DateTime<Utc>,
+    /// The live Cards by UID.
+    pub cards: HashMap<CardUid, CardRef>,
+}
+
+/// Read the tenant's start and its live Cards named by `uids`, or every one
+/// inside `visible` when `uids` is `None`, in one statement; neither names
+/// no Card. `None` when the tenant has no SYSTEM principal.
+///
+/// # Errors
+/// Returns `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when the read or a stored
+/// row's decoding fails.
+#[tracing::instrument(skip_all, fields(tenant_id = %conn.data_tenant_id(), scoped = visible.is_some()))]
+pub async fn object_owners(
+    conn: &mut TenantConn<'_>,
+    uids: Option<&[CardUid]>,
+    visible: Option<&[CardPermissionScope]>,
+) -> Result<Option<ObjectOwners>, WyrdError> {
+    let rows = owners_statement("", uids, visible)
+        .build_query_as::<OwnerRow>()
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(registry_db_error)?;
+    let Some(since) = rows.first().map(|row| row.since) else {
+        return Ok(None);
+    };
+    let cards = rows
+        .into_iter()
+        .filter_map(|row| Some((row.card_uid?, row.kind?, row.name?, row.version?)))
+        .map(|(uid, kind, name, version)| {
+            let uid = CardUid::from_uuid(uid).map_err(registry_db_error)?;
+            let card = serde_json::from_value(serde_json::json!({
+                "kind": kind, "name": name, "version": version, "uid": uid,
+            }))
+            .map_err(registry_db_error)?;
+            Ok((uid, card))
+        })
+        .collect::<Result<_, WyrdError>>()?;
+    Ok(Some(ObjectOwners { since, cards }))
+}
+
+/// One [`object_owners`] row: the tenant's start beside one Card, whose
+/// columns are null when none matched.
+#[derive(Debug, FromRow)]
+struct OwnerRow {
+    /// When the tenant's SYSTEM principal was created.
+    since: DateTime<Utc>,
+    /// The Card's UID.
+    card_uid: Option<Uuid>,
+    /// The Card's stored kind name.
+    kind: Option<String>,
+    /// The Card's name.
+    name: Option<String>,
+    /// The Card's exact version.
+    version: Option<String>,
+}
+
+/// The [`object_owners`] statement, after `prefix` (empty, or `EXPLAIN`).
+fn owners_statement(
+    prefix: &str,
+    uids: Option<&[CardUid]>,
+    visible: Option<&[CardPermissionScope]>,
+) -> QueryBuilder<Postgres> {
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "{prefix}SELECT account.created_at AS since, card.card_uid, card.kind, card.name, \
+         card.version FROM wyrd.auth_service_accounts account LEFT JOIN wyrd.cards card \
+         ON card.status NOT IN ('deleted', 'failed', 'expired')"
+    ));
+    if let Some(uids) = uids {
+        let uids: Vec<Uuid> = uids.iter().map(CardUid::as_uuid).collect();
+        qb.push(" AND card.card_uid = ANY(")
+            .push_bind(uids)
+            .push("::uuid[])");
+    }
+    if uids.is_none() || visible.is_some() {
+        push_visible_as(&mut qb, "card.", visible.unwrap_or_default());
+    }
+    qb.push(" WHERE account.principal_kind = 'system' AND account.status = 'active'");
+    qb
 }
 
 /// The position and filters of one [`related_cards`] page.
@@ -471,7 +560,7 @@ pub(super) mod pg_tests {
 
     use super::{
         InboundSource, RelatedQuery, RepositoryListQuery, list_repositories, lookup_cards,
-        lookup_statement, related_cards, related_statement,
+        lookup_statement, object_owners, owners_statement, related_cards, related_statement,
     };
     use crate::tenant_conn::TenantConn;
 
@@ -1100,6 +1189,82 @@ pub(super) mod pg_tests {
             indexes.contains(&"cards_pkey") || indexes.contains(&"cards_tenant_uid_unique"),
             "{plan}"
         );
+    }
+
+    /// Over a tenant of 20,000 analyzed Cards, naming a listing's owners by
+    /// UID or by granted family is one statement probing an index, never a
+    /// scan, and returns only those Cards; naming none still returns the
+    /// tenant's start.
+    ///
+    /// # Panics
+    /// Panics when seeding or `EXPLAIN` fails, a plan scans the Cards, or
+    /// another Card is returned.
+    #[tokio::test]
+    async fn object_owners_probe_an_index_and_name_only_the_asked_cards() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        superuser(
+            &fixture,
+            "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                                     status, sub_principal_id, act_principal_id)
+             SELECT gen_random_uuid(), $1, 'Service', 'svc-' || g, '1.0.0', '{}', 'h', 'active',
+                    gen_random_uuid(), gen_random_uuid()
+               FROM generate_series(1, 20000) AS g",
+        )
+        .await;
+        let named = seed(
+            &fixture,
+            "Agent",
+            "owner",
+            "1.0.0",
+            "active",
+            serde_json::json!({}),
+        )
+        .await;
+        let deleted = seed(
+            &fixture,
+            "Agent",
+            "owner",
+            "2.0.0",
+            "deleted",
+            serde_json::json!({}),
+        )
+        .await;
+        superuser(&fixture, "ANALYZE wyrd.cards").await;
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
+            .await
+            .expect("tenant connection");
+        let uids = [named, deleted].map(|uid| CardUid::from_uuid(uid).expect("uid"));
+        let family = [CardPermissionScope::Family {
+            kind: CardKind::Agent,
+            name: CardName::new("owner").expect("name"),
+        }];
+        for (uids, visible, cards) in [
+            (Some(&uids[..]), None, 1),
+            (None, Some(&family[..]), 1),
+            (Some(&[][..]), None, 0),
+        ] {
+            let (Json(plan),): (Json<Value>,) =
+                owners_statement("EXPLAIN (FORMAT JSON) ", uids, visible)
+                    .build_query_as()
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("owners explain");
+            assert!(
+                probed_indexes(&plan)
+                    .iter()
+                    .any(|index| index.starts_with("cards_")),
+                "{plan}"
+            );
+            let (owners, statements) = capture(object_owners(&mut conn, uids, visible)).await;
+            let owners = owners.expect("owners read").expect("a SYSTEM principal");
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            let found: Vec<_> = owners.cards.values().map(ToString::to_string).collect();
+            assert_eq!(found.len(), cards, "{found:?}");
+            assert!(
+                found.iter().all(|card| card.contains("owner@1.0.0")),
+                "{found:?}"
+            );
+        }
     }
 
     /// The index names `plan` probes, after asserting it reads neither

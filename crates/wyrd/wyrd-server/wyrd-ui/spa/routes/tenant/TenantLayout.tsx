@@ -30,6 +30,7 @@ const TenantSessionContext = createContext<BrowserSessionView | null>(null);
 const TenantLogoutContext = createContext<LogoutHandler | null>(null);
 const TenantRecordRecentContext = createContext<RecordRecentHandler>(() => {});
 const TenantForgetRecentContext = createContext<ForgetRecentHandler>(() => {});
+const TenantRecentContext = createContext<readonly RecentEntry[]>([]);
 const ShellSlotsContext = createContext<{
   title: HTMLElement | null;
   topBar: HTMLElement | null;
@@ -110,6 +111,11 @@ export function useTenantLogout(): LogoutHandler {
 /** Record one loaded record in the tab-local Recent list (max 5 distinct entries, zero reads, cleared on identity change). */
 export function useRecordRecent(): RecordRecentHandler {
   return use(TenantRecordRecentContext);
+}
+
+/** The tab-local Recent list, newest first. */
+export function useRecent(): readonly RecentEntry[] {
+  return use(TenantRecentContext);
 }
 
 /** Drop one record from Recent by its key once the reader can no longer read it. */
@@ -294,9 +300,12 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   }, [controller, reconcileSession, validTenant]);
 
   // Shared profile query: identical queryOptions key as AccountPage so cold Account makes exactly 1 request.
+  // Settings Overview spends its whole request budget on its sections, so there the shell shows a
+  // profile already read, or the name the session carries.
+  const onOverview = /^\/t\/[^/]+\/settings\/?$/.test(pathname);
   const profileQuery = useQuery({
     ...profileQueryOptions(tenantKey, session?.principal_id ?? ''),
-    enabled: Boolean(session) && !hidden,
+    enabled: Boolean(session) && !hidden && !onOverview,
   });
 
   // Profile expiry ends the session; a refused profile is suppressed by the session's QueryClient.
@@ -406,26 +415,28 @@ export default function TenantLayout({ controller }: { controller: SessionContro
       <TenantLogoutContext value={handleLogout}>
         <TenantRecordRecentContext value={recordRecent}>
           <TenantForgetRecentContext value={forgetRecent}>
-            <ShellSlotsContext value={slots}>
-              <WorkspaceShell
-                tenantKey={session.tenant}
-                tenantName={session.tenant_name}
-                viewerName={viewerName}
-                viewerDetail={viewerDetail}
-                recent={recent}
-                onSignOut={handleShellSignOut}
-                topBarTitleRef={titleRef}
-                topBarActionsRef={topBarRef}
-                sidebarExtraRef={sidebarRef}
-              >
-                {logoutProblem && (
-                  <div className="px-6 pt-4">
-                    <ProblemNotice problem={logoutProblem} />
-                  </div>
-                )}
-                <Outlet />
-              </WorkspaceShell>
-            </ShellSlotsContext>
+            <TenantRecentContext value={recent}>
+              <ShellSlotsContext value={slots}>
+                <WorkspaceShell
+                  tenantKey={session.tenant}
+                  tenantName={session.tenant_name}
+                  viewerName={viewerName}
+                  viewerDetail={viewerDetail}
+                  recent={recent}
+                  onSignOut={handleShellSignOut}
+                  topBarTitleRef={titleRef}
+                  topBarActionsRef={topBarRef}
+                  sidebarExtraRef={sidebarRef}
+                >
+                  {logoutProblem && (
+                    <div className="px-6 pt-4">
+                      <ProblemNotice problem={logoutProblem} />
+                    </div>
+                  )}
+                  <Outlet />
+                </WorkspaceShell>
+              </ShellSlotsContext>
+            </TenantRecentContext>
           </TenantForgetRecentContext>
         </TenantRecordRecentContext>
       </TenantLogoutContext>

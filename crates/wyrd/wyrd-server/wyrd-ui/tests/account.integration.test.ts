@@ -115,6 +115,12 @@ async function signInOnPage(page: Page, server: string, username: string, passwo
   await expect.poll(() => new URL(page.url()).pathname).toBe(nextPath);
 }
 
+/** Open Account from the header's account menu, as its deep link does, inside the current document. */
+async function openAccount(page: Page) {
+  await page.getByRole('button', { name: /Signed in as/ }).click();
+  await page.getByRole('link', { name: 'Account', exact: true }).last().click();
+}
+
 function trackErrors(page: Page): string[] {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
@@ -408,10 +414,12 @@ test('Account cold load overlaps session and route module, proves real cursor co
     });
 
     // Warm return Registry -> Account reuses active selected session AND fresh Query cache (0 session, 0 product reads).
-    recorder.reset();
     await page.getByRole('link', { name: 'Registry', exact: true }).first().click();
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenantA.key}/cards`);
-    await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
+    // Registry reads its own Cards; only the return is measured.
+    await recorder.waitForSettled();
+    recorder.reset();
+    await openAccount(page);
     await expect.poll(() => new URL(page.url()).pathname).toBe(accountA);
     await expect.poll(() => page.locator('main').innerText()).toContain(tenantA.username);
     const warmFirstUseful = recorder.markFirstUsefulRender();
@@ -1307,7 +1315,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenantA.key}`);
     const [evictedRefresh] = await Promise.all([
       tab2.waitForResponse((res) => res.request().method() === 'GET' && /\/credentials\?limit=50$/.test(`${new URL(res.url()).pathname}${new URL(res.url()).search}`)),
-      tab2.getByRole('link', { name: 'Settings', exact: true }).first().click(),
+      openAccount(tab2),
     ]);
     expect(evictedRefresh.status()).toBe(200);
     await expect.poll(() => tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBeGreaterThan(0);
@@ -1411,7 +1419,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
       try {
         await lateTab.getByRole('link', { name: 'Home', exact: true }).first().click();
         await expect.poll(() => new URL(lateTab.url()).pathname).toBe(`/t/${tenantA.key}`);
-        await lateTab.getByRole('link', { name: 'Settings', exact: true }).first().click();
+        await openAccount(lateTab);
         await expect.poll(() => new URL(lateTab.url()).pathname).toBe(accountA);
         await expect.poll(() => lateTab.getByTestId('credential-name').allTextContents()).toContain(markerKeyName);
         expect(postReloginCredGets).toBe(0);
@@ -3038,10 +3046,11 @@ test('Settings security studies hold at 1280, 1440, and 390 in both themes', asy
     await signInAsAdmin(page, fixture, tenant, `${settings}/sign-in`);
     const capture = (study: string) => captureStudy(page, study);
 
-    // The rail keeps Account first; the sidebar reaches each Security page and marks the open one.
+    // The rail opens Overview; the sidebar reaches each Security page and marks the open one.
     const sidebar = page.locator('aside[aria-label="Workspace sidebar"]');
     const rail = page.locator('aside[aria-label="Product rail"]');
-    expect(await rail.getByRole('link', { name: 'Settings', exact: true }).getAttribute('href')).toBe(`${settings}/account`);
+    expect(await rail.getByRole('link', { name: 'Settings', exact: true }).getAttribute('href')).toBe(settings);
+    expect(await sidebar.getByRole('link', { name: 'Account', exact: true }).getAttribute('href')).toBe(`${settings}/account`);
     await page.getByRole('region', { name: 'Sign-in methods' }).waitFor();
     await capture('sign-in');
     await page.getByRole('button', { name: 'Set up', exact: true }).click();

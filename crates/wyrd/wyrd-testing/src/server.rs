@@ -546,6 +546,8 @@ pub struct WyrdTestServerBuilder {
     bind_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     /// The loopback GitHub this server's App is configured against.
     github: Option<crate::github::GithubAppMock>,
+    /// The loopback billing authority; `None` configures none.
+    billing: Option<crate::billing::BillingSimulator>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
     /// Optional test-only request delay and cancellation observer.
@@ -734,6 +736,7 @@ impl Default for WyrdTestServerBuilder {
             telemetry: None,
             bind_addrs: None,
             github: None,
+            billing: None,
             social: None,
             trusted_ingress: None,
             request_gate: None,
@@ -1102,10 +1105,9 @@ impl WyrdTestServer {
             builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
         }
         on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-                .await?
-                .bind()
-                .await
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }
@@ -1185,10 +1187,9 @@ impl WyrdTestServer {
         let storage = Arc::clone(&self.inner.state.storage);
         let storage_root = self.inner.storage_root.clone();
         on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-                .await?
-                .bind()
-                .await
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }
@@ -5487,6 +5488,14 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Configure the deployment's billing authority as `simulator`; without it
+    /// the server sells no plans, as an ordinary install.
+    #[must_use]
+    pub fn with_billing_for_test(mut self, simulator: &crate::billing::BillingSimulator) -> Self {
+        self.billing = Some(simulator.clone());
+        self
+    }
+
     /// Point the server's shared social sign-in at controlled local providers.
     ///
     /// Without it the server talks to the real providers, as in production.
@@ -6381,6 +6390,9 @@ impl WyrdTestServerBuilder {
                 public_url: Some(public_url),
                 ..mock.server_config()
             };
+        }
+        if let Some(simulator) = &self.billing {
+            config.billing = simulator.server_config();
         }
         if let Some(public_url) = self
             .public_url

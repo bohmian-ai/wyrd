@@ -368,7 +368,8 @@ const TIME_AXIS_HEIGHT = 16;
 /** Left margin of synchronized charts, so their time axes line up whatever their labels say. */
 const SYNCED_LEFT = 64;
 
-const DASHES: readonly ('solid' | number[])[] = ['solid', [4, 2], [2, 2], [6, 2, 2, 2], [1, 2]];
+/** Line patterns by position, so lines of like colour stay apart. */
+export const DASHES: readonly ('solid' | number[])[] = ['solid', [4, 2], [2, 2], [6, 2, 2, 2], [1, 2]];
 const TIMELINE_COLORS = ['var(--declare)', 'var(--danger)', ...SERIES_COLORS.slice(1)] as const;
 
 interface DrawnPoint {
@@ -464,6 +465,12 @@ function barSeries(
   }));
 }
 
+/** Which samples have no neighbour for a line to join. */
+function unjoined(values: readonly (number | null)[]): boolean[] {
+  const absent = (at: number) => (values[at] ?? null) === null;
+  return values.map((_, at) => !absent(at) && absent(at - 1) && absent(at + 1));
+}
+
 /** Lines break at a null sample; a sample with no neighbour to join keeps a symbol, or it would not be drawn. */
 function lineSeries(
   plot: TimePlot,
@@ -474,8 +481,7 @@ function lineSeries(
 ): LineSeriesOption[] {
   return plot.series.map((series, index) => {
     const points = lines[index];
-    const absent = (at: number) => (points[at]?.value ?? null) === null;
-    const alone = points.map((_, at) => !absent(at) && absent(at - 1) && absent(at + 1));
+    const alone = unjoined(points.map(({ value }) => value));
     const symbols = alone.includes(true);
     const color = colors[index % colors.length];
     return {
@@ -736,6 +742,139 @@ export function TimelineChart({
         onBrush={onBrush}
       />
     </div>
+  );
+}
+
+/** One curve over a numeric axis, such as a step or time since a start. */
+export interface Curve {
+  readonly id: string;
+  readonly label: string;
+  /** A `var(--token)` reference. */
+  readonly color: string;
+  readonly symbol?: 'circle' | 'rect' | 'diamond';
+  /** Position that picks the line's dash; solid when absent. */
+  readonly dash?: number;
+  /** In drawing order, with x never decreasing. A null y is a gap. */
+  readonly points: readonly { readonly x: number; readonly y: number | null }[];
+}
+
+/** Curves over one numeric axis. The caller names them, because it also says what each last recorded. */
+export function CurveChart({
+  curves,
+  height,
+  ariaLabel,
+  formatX,
+  formatY,
+  xRange,
+  fromZero = false,
+  syncKey,
+}: {
+  readonly curves: readonly Curve[];
+  readonly height: number;
+  readonly ariaLabel: string;
+  readonly formatX: (x: number) => string;
+  readonly formatY: (y: number) => string;
+  /** The axis's bounds, so charts one above another line up; the curves' own extent when absent. */
+  readonly xRange?: readonly [min: number, max: number];
+  readonly fromZero?: boolean;
+  /** Charts with the same key share their cursor. */
+  readonly syncKey?: string;
+}) {
+  const stops = [...new Set(curves.flatMap(({ points }) => points.map(({ x }) => x)))].sort((a, b) => a - b);
+  if (!curves.some(({ points }) => points.some(({ y }) => y !== null))) {
+    return (
+      <div className="flex items-center justify-center text-[12px] text-[var(--muted)]" style={{ height }}>
+        No recorded points
+      </div>
+    );
+  }
+
+  function tooltip(params: unknown): string {
+    const samples = params as { seriesIndex: number; value: [number, number | null] }[];
+    // One x recorded more than once reads as its last recording.
+    const last = new Map(samples.map(({ seriesIndex, value }) => [seriesIndex, value]));
+    const rows = [...last].map(([index, [, y]]) => {
+      const { id, label, color } = curves[index];
+      const text = y === null ? 'No sample' : formatY(y);
+      return tipRow(label, text, color, `data-series-key="${encodeHTML(id)}" data-value="${y ?? ''}"`);
+    });
+    const [[, [x]]] = last;
+    return tipHtml(formatX(x), rows.join(''), x, ariaLabel);
+  }
+
+  function option(token: Token): ChartOption {
+    return {
+      grid: {
+        left: syncKey ? SYNCED_LEFT : 0,
+        right: 12,
+        top: 8,
+        bottom: syncKey ? TIME_AXIS_HEIGHT + 4 : 0,
+        outerBoundsMode: syncKey ? 'none' : 'same',
+        outerBoundsContain: 'axisLabel',
+      },
+      xAxis: {
+        type: 'value',
+        min: xRange?.[0] ?? stops[0],
+        max: xRange?.[1] ?? stops.at(-1),
+        splitNumber: 4,
+        axisLine: { onZero: false, lineStyle: { color: token('--border') } },
+        axisTick: { show: false },
+        splitLine: { show: false },
+        axisLabel: { ...axisText(token), hideOverlap: true, formatter: formatX },
+      },
+      yAxis: {
+        type: 'value',
+        scale: !fromZero,
+        splitNumber: 3,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { lineStyle: { color: token('--border-soft') } },
+        axisLabel: { ...axisText(token), formatter: formatY },
+      },
+      tooltip: {
+        ...tooltipBox(token),
+        trigger: 'axis',
+        axisPointer: {
+          type: 'line',
+          snap: true,
+          label: { show: false },
+          lineStyle: { color: token('--text'), width: 1, type: 'solid' },
+        },
+        formatter: tooltip,
+      },
+      series: curves.map(({ id, label, color, symbol, dash = 0, points }): LineSeriesOption => {
+        const alone = unjoined(points.map(({ y }) => y));
+        // The last point carries the curve's symbol, which tells curves apart without color.
+        const marked = (at: number) => alone[at] || (symbol !== undefined && at === points.length - 1);
+        const ink = token(color);
+        return {
+          type: 'line',
+          id,
+          name: label,
+          showSymbol: true,
+          symbol: symbol ?? 'circle',
+          symbolSize: symbol ? 7 : 5,
+          connectNulls: false,
+          itemStyle: { color: ink },
+          lineStyle: { color: ink, width: 2, type: DASHES[dash % DASHES.length] },
+          data: points.map(({ x, y }, at) => ({ value: [x, y], ...(!marked(at) && { symbol: 'none' }) })),
+        };
+      }),
+    };
+  }
+
+  function inspect(chart: echarts.EChartsType, stop: number) {
+    chart.dispatchAction({ type: 'updateAxisPointer', x: chart.convertToPixel({ xAxisIndex: 0 }, stops[stop]), y: height / 2 });
+  }
+
+  return (
+    <ChartCanvas
+      option={option}
+      height={height}
+      ariaLabel={ariaLabel}
+      syncKey={syncKey}
+      inspection={{ stops: stops.length, show: inspect }}
+    />
   );
 }
 

@@ -208,9 +208,9 @@ pub struct StoredReference {
 ///
 /// Only live Cards inside `visible` (every Card when `None`) are listed. The
 /// read walks `card_destination_references_by_destination` in listing order and
-/// reads each reference's Card by UID until the page is full. For a narrow
-/// `visible`, PostgreSQL may instead read those Cards' references by key and
-/// sort them.
+/// reads each reference's Card by key until the page is full, so it never
+/// sorts. A reader who may see few of the Cards walks further to fill a page,
+/// at most the destination's own references.
 ///
 /// # Errors
 /// Returns the database error when the read fails, or a decode error when a
@@ -231,6 +231,9 @@ pub async fn list_destination_references(
 
 /// The [`list_destination_references`] statement, after `prefix` (empty, or
 /// `EXPLAIN`).
+///
+/// The Card is read in a limited `LATERAL`, which PostgreSQL cannot reorder:
+/// joined plainly, a narrow `visible` makes it start from the Cards and sort.
 fn references_statement(
     prefix: &str,
     destination_id: DestinationId,
@@ -242,13 +245,15 @@ fn references_statement(
         "{prefix}SELECT r.owner_card_uid, r.reaction_digest, r.message IS NOT NULL AS overrides, \
                 card.kind, card.name, card.version \
            FROM wyrd.card_destination_references r \
-           JOIN wyrd.cards card ON card.card_uid = r.owner_card_uid \
-          WHERE card.status NOT IN ('deleted', 'failed', 'expired') AND r.destination_id = "
+          CROSS JOIN LATERAL (SELECT kind, name, version FROM wyrd.cards \
+                               WHERE card_uid = r.owner_card_uid \
+                                 AND status NOT IN ('deleted', 'failed', 'expired')"
     ));
-    qb.push_bind(destination_id.as_uuid());
     if let Some(visible) = visible {
-        push_visible_as(&mut qb, "card.", visible);
+        push_visible_as(&mut qb, "", visible);
     }
+    qb.push(" LIMIT 1) card WHERE r.destination_id = ")
+        .push_bind(destination_id.as_uuid());
     if let Some((card_uid, digest)) = after {
         qb.push(" AND (r.owner_card_uid, r.reaction_digest) < (")
             .push_bind(card_uid.as_uuid())
@@ -438,9 +443,9 @@ mod pg_tests {
     /// tenant and 300 of this one, reading one or fifty destinations by name
     /// seeks the tenant name key, and a page, first or continued, reads it in
     /// order. Reading one by ID seeks the primary key. None scans or sorts.
-    /// One destination's references, first page or continued, are read in order
-    /// from their destination index, among 20,000 of the tenant's, with their
-    /// Cards by key; a reader of one Card family reads both by key.
+    /// One destination's references, first page or continued, for a reader of
+    /// every Card or of one Card family, are read in order from their
+    /// destination index, among 20,000 of the tenant's, with their Cards by key.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
@@ -565,12 +570,11 @@ mod pg_tests {
             kind: CardKind::Service,
             name: "owner-1".parse().expect("Card name"),
         }];
-        // A reader of one Card family is served from that family instead, so
-        // only its own references are sorted.
-        for (visible, after, ordered) in [
-            (None, None, true),
-            (None, Some((&last, "d")), true),
-            (Some(&scoped[..]), None, false),
+        for (visible, after) in [
+            (None, None),
+            (None, Some((&last, "d"))),
+            (Some(&scoped[..]), None),
+            (Some(&scoped[..]), Some((&last, "d"))),
         ] {
             let (Json(plan),): (Json<Value>,) =
                 references_statement("EXPLAIN (FORMAT JSON) ", id, visible, after, 51)
@@ -578,7 +582,7 @@ mod pg_tests {
                     .fetch_one(&mut **conn.transaction())
                     .await
                     .expect("references explain");
-            let indexes = plan_indexes(&plan, ordered);
+            let indexes = plan_indexes(&plan, true);
             assert!(
                 indexes.contains(&"card_destination_references_by_destination"),
                 "{plan}"

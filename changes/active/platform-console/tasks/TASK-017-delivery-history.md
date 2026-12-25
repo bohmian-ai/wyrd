@@ -54,6 +54,10 @@ Surfaces are HTTP and browser only, because the acceptance names only those.
 - **Proof.** The history cost test names the two PostgreSQL statements each warm read runs, so a catalog statement fails it. The Board paging case compares the listed dispatch IDs with the API's, in order, across both pages. Test sends are measured and paged at 51. The Board case opens a delivery with Enter and requires the focus to stay on its row.
 - **Visual notes.** The "← Integrations" link is added. The duplicate sidebar entry is explained under Readings and limits.
 
+### Round-2 review
+
+- **F2, a scoped reader's references were sorted.** `list_destination_references` now reads each reference's Card in a limited `LATERAL`, so PostgreSQL can no longer start from the reader's Cards and sort. The no-sort assertion applies again to every case, and a continued scoped page is added. No migration was added. `destination_references_page_only_readable_cards` still finds the same rows, order, scoping and statement count.
+
 ### Read cost
 
 | Probe | 1 row | 50 rows |
@@ -78,7 +82,7 @@ The second wave is the latest-outcome batch, which names the rows the list retur
 - Readers with both grants see a binding's override template.
 - An attempt that crashed before settling, or was released at shutdown, has no row. HTTP reactions name no destination, so they need workspace-wide `destinations:read`.
 - The 51 test sends are real sends through the public route. The test ends the workspace's 10-per-minute window between batches with a `test-support` method that production builds do not contain.
-- `destination_reads_seek_a_tenant_key` explains the references read over 20,000 references. The first and the continued page walk `card_destination_references_by_destination` in order, without a sort or a scan, and read Cards by key. For a reader of one Card family PostgreSQL starts from that family, reads its references by key and sorts only those. That case is asserted to read by key, not to avoid the sort.
+- `destination_reads_seek_a_tenant_key` explains the references read over 20,000 references. The first and the continued page, for a reader of every Card and for a reader of one Card family, walk `card_destination_references_by_destination` in order, without a sort or a scan, and read Cards by key. A reader of few Cards walks further to fill a page: at most that destination's references, still in one statement.
 - A delivery whose destination is not on the listed page reads that destination once, to name its current target.
 - "Used by" names the Card whose binding must change, where the study names the Verifier. The stored reference identifies only the Card.
 - Deleting a Card keeps its references, so a destination it used still cannot be removed, and "Used by" does not list the deleted Card. The delete behavior predates this task and is unchanged.
@@ -86,6 +90,19 @@ The second wave is the latest-outcome batch, which names the rows the list retur
 - The sidebar already listed Integrations twice on the base, and both entries highlight on this page. It is unchanged here: one opens Notifications and the other GitHub, and joining them needs the Integrations directory the study describes.
 
 ### Commands
+
+#### Round-2 review
+
+All passed. Only the references statement changed, so only its two tests ran.
+
+```bash
+mise run fmt
+mise run check:tenant-isolation
+mise exec -- cargo clippy --locked -p wyrd-sql --lib --tests -- -D warnings
+# under scripts/postgres/with-test-postgres.sh, after db:migrate:all:inner:
+cargo nextest run --locked -p wyrd-sql --lib -E "test(destination_reads_seek)"                                          # 1 passed
+cargo nextest run --locked -p wyrd-testing --test server_verification -E "test(destination_references_page)"            # 1 passed
+```
 
 #### Round-1 review
 

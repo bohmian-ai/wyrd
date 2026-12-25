@@ -50,7 +50,7 @@ mod pg_tests {
     ];
 
     /// Every operation a caller holding tenant administration (`*`),
-    /// `verifier:run`, `operators:write`, `gateway:write`, and
+    /// `verifier:run`, `connections:write`, `gateway:write`, and
     /// `gateway:delete` can discover: every read, then that caller's writes.
     const CATALOG: [&str; 85] = [
         "bifrost.list_tables",
@@ -511,7 +511,7 @@ mod pg_tests {
             Some(
                 "List this tenant's Operator provider connections as redacted metadata: ID, \
                  provider, name, status, and nonsecret config. Secrets are never returned. \
-                 Requires operators:read."
+                 Requires connections:read."
             ),
             "the list descriptor promises only fields the redacted view returns"
         );

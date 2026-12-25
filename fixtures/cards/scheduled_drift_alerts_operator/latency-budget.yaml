@@ -6,4 +6,4 @@ metadata:
 spec:
   verified_by:
     - verifier: ./latency-error-budget.yaml
-      runs_on: ./daily.yaml
+      runs_on: {kind: schedule, cron: "0 0 * * *"}

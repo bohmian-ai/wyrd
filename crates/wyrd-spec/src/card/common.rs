@@ -137,24 +137,6 @@ pub enum NonSecretValue {
     Object(BTreeMap<String, NonSecretValue>),
 }
 
-/// Declarative governance and audit hooks.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-pub struct Governance {
-    /// Policy Card references.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub policy_refs: Vec<Ref>,
-    /// Audit Card reference.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audit_ref: Option<Ref>,
-    /// Required approval labels or scopes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub approval_requirements: Vec<String>,
-    /// Governance metadata.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, NonSecretValue>,
-}
-
 /// Observation routing hooks for Cards that produce runs or events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]

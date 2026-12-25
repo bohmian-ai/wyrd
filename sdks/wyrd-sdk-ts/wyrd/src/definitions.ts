@@ -83,9 +83,13 @@ type AuthorableMember<T> = T extends Wire.CardRef
                 ? Shape<T> | Table
                 : T extends Wire.VerificationBinding
                   ? Shape<T> | Binding
-                  : T extends Wire.TypedInputSlot
-                    ? Shape<T> | InputSlot
-                    : Shape<T>;
+                  : T extends Wire.TriggerSpec
+                    ? Shape<T> | Trigger
+                    : T extends Wire.Reaction
+                      ? Shape<T> | Reaction
+                      : T extends Wire.TypedInputSlot
+                        ? Shape<T> | InputSlot
+                        : Shape<T>;
 
 /** The members of `T`, each {@link Authorable}. */
 type Shape<T> = T extends readonly (infer U)[]
@@ -109,13 +113,10 @@ type ListEntry<T> = T extends readonly (infer U)[] ? U : never;
 /** One entry's value of the map field `K` of `S`. */
 type Entry<S, K extends keyof S> = NonNullable<S[K]> extends { readonly [key: string]: infer V } ? V : never;
 
-/** `Omit` applied to each member of the union `T`. */
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
-
 /**
  * One verification binding: a {@link Binding} or its canonical object, or a
  * {@link Verifier}, exact {@link CardRef} or reference path bound with no
- * trigger or Operators.
+ * activation or reactions.
  */
 export type BindingArg = Authorable<Wire.VerificationBinding> | Verifier | CardRef | string;
 
@@ -225,18 +226,12 @@ type DataFields = Fields<Wire.DataSpec>;
 type ExperimentFields = Fields<Wire.ExperimentSpec>;
 /** Mcp spec fields as authored. */
 type McpFields = Fields<Wire.McpSpec>;
-/** Audit spec fields as authored. */
-type AuditFields = Fields<Wire.AuditSpec>;
-/** Trigger spec fields as authored: the activation keys of either form, flat. */
-type TriggerFields = Fields<
-  Pick<Wire.TriggerSpec, "description" | "kind"> &
-    Pick<Wire.TriggerSpecSchedule, "cron" | "tz"> &
-    Pick<Wire.TriggerSpecGroupEnd, "after">
+/** Trigger fields as authored. */
+type TriggerFields = Fields<Pick<Wire.TriggerSpecSchedule, "description" | "tz">>;
+/** Reaction fields as authored, of either kind. */
+type ReactionFields = Fields<
+  Pick<Wire.ReactionDestination, "message"> & Omit<Wire.ReactionHttp, "kind" | "method" | "url">
 >;
-/** Operator spec fields as authored: the flattened `action` object apart. */
-type OperatorFields = Fields<Pick<Wire.OperatorSpec, "description" | "budget">> & {
-  readonly action?: DistributiveOmit<Wire.OperatorSpec, "description" | "budget">;
-};
 /** Service component fields as authored. */
 type ComponentFields = Omit<Fields<Wire.ServiceComponent>, "verified_by"> & {
   readonly verified_by?: readonly BindingArg[];
@@ -277,16 +272,16 @@ export type DataOptions = DataFields & Versioned;
 export type ExperimentOptions = ExperimentFields & Versioned;
 /** {@link Mcp} spec options. */
 export type McpOptions = McpFields & Versioned;
-/** {@link Audit} spec options. */
-export type AuditOptions = AuditFields & Versioned;
-/** {@link Trigger} spec options. */
-export type TriggerOptions = TriggerFields & Versioned;
-/** {@link Operator} spec options. */
-export type OperatorOptions = OperatorFields & Versioned;
 /** {@link Component} fields other than its alias and reference. */
 export type ComponentOptions = Omit<ComponentFields, "alias" | "ref">;
 /** {@link Binding} fields other than its Verifier. */
 export type BindingOptions = Omit<BindingFields, "verifier">;
+/** {@link Trigger.schedule} fields other than its cron expression. */
+export type ScheduleOptions = TriggerFields;
+/** {@link Reaction.destination} fields other than the destination. */
+export type DestinationReactionOptions = Pick<ReactionFields, "message">;
+/** {@link Reaction.http} fields other than its method and URL. */
+export type HttpReactionOptions = Omit<ReactionFields, "message">;
 /** {@link Step} fields other than its ID and action. */
 export type StepOptions = Omit<StepFields, "id" | "action">;
 /** {@link InputSlot.media} fields other than its formats. */
@@ -1175,230 +1170,6 @@ export class Mcp extends AuthoredCard {
   }
 }
 
-/** An Audit Card: subjects, policies, and evidence. */
-export class Audit extends AuthoredCard {
-  /**
-   * An empty Audit Card named `name`, at `options.version` when given, else
-   * at the version registration assigns, with any spec fields given in
-   * `options`; nothing is validated until its graph is.
-   *
-   * @param name - The Card name.
-   * @param options - The optional version and spec fields, each set as its
-   * setter sets it.
-   */
-  constructor(name: string, options: AuditOptions = {}) {
-    const { version, ...fields } = options;
-    super(NativeAuthored.card("Audit", name, version));
-    apply(this, fields);
-  }
-
-  /**
-   * Set `description`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `description`.
-   * @returns This value.
-   */
-  description(value: Value<AuditFields, "description">): this {
-    return set(this, "description", value);
-  }
-
-  /**
-   * Set the whole `subject_refs` list, replacing every earlier entry and whatever it referenced.
-   *
-   * @param items - The new entries.
-   * @returns This value.
-   */
-  subjectRefs(items: Value<AuditFields, "subject_refs">): this {
-    return set(this, "subject_refs", items);
-  }
-
-  /**
-   * Append one entry to `subject_refs`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addSubjectRef(item: Item<AuditFields, "subject_refs">): this {
-    return add(this, "subject_refs", item);
-  }
-
-  /**
-   * Set the whole `policy_refs` list, replacing every earlier entry and whatever it referenced.
-   *
-   * @param items - The new entries.
-   * @returns This value.
-   */
-  policyRefs(items: Value<AuditFields, "policy_refs">): this {
-    return set(this, "policy_refs", items);
-  }
-
-  /**
-   * Append one entry to `policy_refs`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addPolicyRef(item: Item<AuditFields, "policy_refs">): this {
-    return add(this, "policy_refs", item);
-  }
-
-  /**
-   * Set the whole `evidence_refs` list, replacing every earlier entry and whatever it referenced.
-   *
-   * @param items - The new entries.
-   * @returns This value.
-   */
-  evidenceRefs(items: Value<AuditFields, "evidence_refs">): this {
-    return set(this, "evidence_refs", items);
-  }
-
-  /**
-   * Append one entry to `evidence_refs`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addEvidenceRef(item: Item<AuditFields, "evidence_refs">): this {
-    return add(this, "evidence_refs", item);
-  }
-
-  /**
-   * Set the whole `details` map, replacing every earlier entry and whatever it referenced.
-   *
-   * @param entries - The new entries.
-   * @returns This value.
-   */
-  details(entries: Value<AuditFields, "details">): this {
-    return set(this, "details", entries);
-  }
-
-  /**
-   * Insert the entry `key` into `details`; a repeated key is refused at validation.
-   *
-   * @param key - The entry's key.
-   * @param value - The entry's value.
-   * @returns This value.
-   */
-  addDetail(key: string, value: Entry<AuditFields, "details">): this {
-    return insert(this, "details", key, value);
-  }
-}
-
-/** A Trigger Card: when a binding's Verifier runs. */
-export class Trigger extends AuthoredCard {
-  /**
-   * An empty Trigger Card named `name`, at `options.version` when given, else
-   * at the version registration assigns, with any spec fields given in
-   * `options`; nothing is validated until its graph is.
-   *
-   * @param name - The Card name.
-   * @param options - The optional version and spec fields, each set as its
-   * setter sets it.
-   */
-  constructor(name: string, options: TriggerOptions = {}) {
-    const { version, ...fields } = options;
-    super(NativeAuthored.card("Trigger", name, version));
-    apply(this, fields);
-  }
-
-  /**
-   * Set `description`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `description`.
-   * @returns This value.
-   */
-  description(value: Value<TriggerFields, "description">): this {
-    return set(this, "description", value);
-  }
-
-  /**
-   * Set `kind`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `kind`.
-   * @returns This value.
-   */
-  kind(value: Value<TriggerFields, "kind">): this {
-    return set(this, "kind", value);
-  }
-
-  /**
-   * Set `cron`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `cron`.
-   * @returns This value.
-   */
-  cron(value: Value<TriggerFields, "cron">): this {
-    return set(this, "cron", value);
-  }
-
-  /**
-   * Set `tz`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `tz`.
-   * @returns This value.
-   */
-  tz(value: Value<TriggerFields, "tz">): this {
-    return set(this, "tz", value);
-  }
-
-  /**
-   * Set `after`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `after`.
-   * @returns This value.
-   */
-  after(value: Value<TriggerFields, "after">): this {
-    return set(this, "after", value);
-  }
-}
-
-/** An Operator Card: what runs when a binding's Verifier fails or changes verdict. */
-export class Operator extends AuthoredCard {
-  /**
-   * An empty Operator Card named `name`, at `options.version` when given, else
-   * at the version registration assigns, with any spec fields given in
-   * `options`; nothing is validated until its graph is.
-   *
-   * @param name - The Card name.
-   * @param options - The optional version and spec fields, each set as its
-   * setter sets it.
-   */
-  constructor(name: string, options: OperatorOptions = {}) {
-    const { version, ...fields } = options;
-    super(NativeAuthored.card("Operator", name, version));
-    apply(this, fields);
-  }
-
-  /**
-   * Set `description`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `description`.
-   * @returns This value.
-   */
-  description(value: Value<OperatorFields, "description">): this {
-    return set(this, "description", value);
-  }
-
-  /**
-   * Set `action`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `action`.
-   * @returns This value.
-   */
-  action(value: Value<OperatorFields, "action">): this {
-    return set(this, "action", value);
-  }
-
-  /**
-   * Set `budget`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `budget`.
-   * @returns This value.
-   */
-  budget(value: Value<OperatorFields, "budget">): this {
-    return set(this, "budget", value);
-  }
-}
 /**
  * A Verifier Card: the evidence it accepts, the steps that compute over it,
  * and the requirements that judge it.
@@ -1811,7 +1582,7 @@ export class Component {
   }
 }
 
-/** One verification binding: the Verifier to run, when it runs, and the Operators that react to its verdicts. */
+/** One verification binding: the Verifier to run, when it runs, and the reactions to its verdicts. */
 export class Binding {
   /** Type-only identity: no other value is a Binding, whatever its shape. */
   declare private readonly family: "Binding";
@@ -1876,6 +1647,196 @@ export class Binding {
    */
   addOnVerdictChange(item: Item<BindingFields, "on_verdict_change">): this {
     return add(this, "on_verdict_change", item);
+  }
+}
+
+/** When a binding's Verifier runs, authored inline on its `runs_on`. */
+export class Trigger {
+  /** Type-only identity: no other value is a Trigger, whatever its shape. */
+  declare private readonly family: "Trigger";
+
+  private constructor() {}
+
+  /**
+   * Run on each occurrence of the five-field `cron` expression, in UTC unless
+   * `options.tz` names a zone.
+   *
+   * @param cron - The cron expression.
+   * @param options - Other fields, each set as its setter sets it.
+   * @returns The activation.
+   */
+  static schedule(cron: string, options: ScheduleOptions = {}): Trigger {
+    const trigger = adopt(Trigger.prototype, NativeAuthored.triggerSchedule(cron));
+    apply(trigger, options);
+    return trigger;
+  }
+
+  /**
+   * Run once per group, the duration `after` past its latest acknowledged
+   * evidence.
+   *
+   * @param after - The quiet period, such as `30m`.
+   * @returns The activation.
+   */
+  static groupEnd(after: string): Trigger {
+    return adopt(Trigger.prototype, NativeAuthored.triggerGroupEnd(after));
+  }
+
+  /**
+   * Run on each eligible pull request event of the owning Repository.
+   *
+   * @returns The activation.
+   */
+  static pullRequest(): Trigger {
+    return adopt(Trigger.prototype, NativeAuthored.triggerPullRequest());
+  }
+
+  /**
+   * Set `description`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `description`.
+   * @returns This value.
+   */
+  description(value: Value<TriggerFields, "description">): this {
+    return set(this, "description", value);
+  }
+
+  /**
+   * Set `tz`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `tz`.
+   * @returns This value.
+   */
+  tz(value: Value<TriggerFields, "tz">): this {
+    return set(this, "tz", value);
+  }
+}
+
+/** What a binding does when its Verifier fails or a group changes verdict. */
+export class Reaction {
+  /** Type-only identity: no other value is a Reaction, whatever its shape. */
+  declare private readonly family: "Reaction";
+
+  private constructor() {}
+
+  /**
+   * Send through the workspace notification destination `name`, with its
+   * default message unless `options.message` sets one.
+   *
+   * @param name - The destination name.
+   * @param options - Other fields, each set as its setter sets it.
+   * @returns The reaction.
+   */
+  static destination(name: string, options: DestinationReactionOptions = {}): Reaction {
+    const reaction = adopt(Reaction.prototype, NativeAuthored.reactionDestination(name));
+    apply(reaction, options);
+    return reaction;
+  }
+
+  /**
+   * Send an HTTP request to `url` with `method`. A `url` beginning with `/`
+   * is sent to the origin of the connection `options.auth` names.
+   *
+   * @param method - The HTTP method, such as `post`.
+   * @param url - The absolute URL or connection-relative path.
+   * @param options - Other fields, each set as its setter sets it.
+   * @returns The reaction.
+   */
+  static http(method: Wire.HttpMethod, url: string, options: HttpReactionOptions = {}): Reaction {
+    const reaction = adopt(Reaction.prototype, NativeAuthored.reactionHttp(method, url));
+    apply(reaction, options);
+    return reaction;
+  }
+
+  /**
+   * Set `message`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `message`.
+   * @returns This value.
+   */
+  message(value: Value<ReactionFields, "message">): this {
+    return set(this, "message", value);
+  }
+
+  /**
+   * Set `description`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `description`.
+   * @returns This value.
+   */
+  description(value: Value<ReactionFields, "description">): this {
+    return set(this, "description", value);
+  }
+
+  /**
+   * Set the whole `headers` map, replacing every earlier entry and whatever it referenced.
+   *
+   * @param entries - The new entries.
+   * @returns This value.
+   */
+  headers(entries: Value<ReactionFields, "headers">): this {
+    return set(this, "headers", entries);
+  }
+
+  /**
+   * Insert the entry `key` into `headers`; a repeated key is refused at validation.
+   *
+   * @param key - The entry's key.
+   * @param value - The entry's value.
+   * @returns This value.
+   */
+  addHeader(key: string, value: Entry<ReactionFields, "headers">): this {
+    return insert(this, "headers", key, value);
+  }
+
+  /**
+   * Set `body`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `body`.
+   * @returns This value.
+   */
+  body(value: Value<ReactionFields, "body">): this {
+    return set(this, "body", value);
+  }
+
+  /**
+   * Set `auth`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `auth`.
+   * @returns This value.
+   */
+  auth(value: Value<ReactionFields, "auth">): this {
+    return set(this, "auth", value);
+  }
+
+  /**
+   * Set `timeout_seconds`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `timeout_seconds`.
+   * @returns This value.
+   */
+  timeoutSeconds(value: Value<ReactionFields, "timeout_seconds">): this {
+    return set(this, "timeout_seconds", value);
+  }
+
+  /**
+   * Set `expect_status`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `expect_status`.
+   * @returns This value.
+   */
+  expectStatus(value: Value<ReactionFields, "expect_status">): this {
+    return set(this, "expect_status", value);
+  }
+
+  /**
+   * Set `budget`, replacing its earlier value and whatever it referenced.
+   *
+   * @param value - The new `budget`.
+   * @returns This value.
+   */
+  budget(value: Value<ReactionFields, "budget">): this {
+    return set(this, "budget", value);
   }
 }
 
@@ -2817,24 +2778,9 @@ export class CardRef {
     return new CardRef("Service", name, version);
   }
 
-  /** The exact reference to the Audit Card `name` at `version`. */
-  static audit(name: string, version: string): CardRef {
-    return new CardRef("Audit", name, version);
-  }
-
   /** The exact reference to the Verifier Card `name` at `version`. */
   static verifier(name: string, version: string): CardRef {
     return new CardRef("Verifier", name, version);
-  }
-
-  /** The exact reference to the Trigger Card `name` at `version`. */
-  static trigger(name: string, version: string): CardRef {
-    return new CardRef("Trigger", name, version);
-  }
-
-  /** The exact reference to the Operator Card `name` at `version`. */
-  static operator(name: string, version: string): CardRef {
-    return new CardRef("Operator", name, version);
   }
 
   /** The referenced kind. */

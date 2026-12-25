@@ -481,15 +481,16 @@ impl VerificationRuntimeBuilder<'_> {
         let postgres = self.state.postgres.wyrd();
         let queue = VerifierExecutionQueue::default();
         let capacity = Arc::new(Semaphore::new(self.limits.execution_slots.max(1)));
+        let authority = BackgroundAuthority::new(
+            self.state
+                .auth
+                .tenant_issuer(self.state.bifrost.scribe_outbox()),
+        );
         let scheduler = VerificationScheduler::new(
             postgres.clone(),
             operator.clone(),
             queue,
-            BackgroundAuthority::new(
-                self.state
-                    .auth
-                    .tenant_issuer(self.state.bifrost.scribe_outbox()),
-            ),
+            authority.clone(),
             DriftEngine::new(self.state.clone(), self.limits.execution_timeout),
             Arc::clone(&self.state.tenant_policies),
             self.limits.poll_interval,
@@ -523,6 +524,11 @@ impl VerificationRuntimeBuilder<'_> {
         let worker = OperatorWorker::new(
             postgres.clone(),
             operator.clone(),
+            (
+                authority,
+                self.state.auth.clone(),
+                Arc::clone(self.state.bifrost.scribe_outbox()),
+            ),
             secrets,
             OperatorDelivery::new(
                 self.state.settings.deployment_profile.screened_http(),

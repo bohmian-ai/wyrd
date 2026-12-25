@@ -151,13 +151,8 @@ class CardKind:
     Agent: CardKind
     Verifier: CardKind
     Service: CardKind
-    Policy: CardKind
     Mcp: CardKind
-    Audit: CardKind
     Artifact: CardKind
-    Trigger: CardKind
-    Operator: CardKind
-    Source: CardKind
     Repository: CardKind
     External: CardKind
 

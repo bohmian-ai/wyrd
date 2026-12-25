@@ -21,9 +21,9 @@ use croner::parser::{CronParser, Seconds, Year};
 use sqlx::types::{Json, Uuid};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::envelope::CardKind;
-use wyrd_spec::ids::{BindingId, CardUid};
-/// The frozen Trigger/Operator identity is the wire contract's own type, so
-/// stored JSON, dispatch rows, and Run GET share one shape.
+use wyrd_spec::ids::{BindingId, CardUid, DestinationId};
+/// The frozen activation and reaction identity is the wire contract's own
+/// type, so stored JSON, dispatch rows, and Run GET share one shape.
 pub use wyrd_spec::verification::FrozenTarget;
 use wyrd_spec::verification::{DriftWindow, GroupEndSettings};
 
@@ -41,12 +41,25 @@ const PROJECT_BINDING_SQL: &str = r"
     INSERT INTO wyrd.verification_bindings (
         binding_id, data_tenant_id, owner_card_uid, owner_card_kind,
         subject_occurrence_key, card_uid, verifier_card_uid,
-        trigger_uid, trigger_digest, operators, activation,
+        trigger_digest, operators, activation,
         schedule_cron, schedule_tz, group_end
-    ) VALUES ($1, wyrd.current_tenant(), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+    ) VALUES ($1, wyrd.current_tenant(), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
     ON CONFLICT ON CONSTRAINT verification_bindings_natural_key
     DO UPDATE SET binding_id = wyrd.verification_bindings.binding_id
     RETURNING binding_id
+";
+
+/// Reference the destinations one binding reacts through.
+///
+/// The restricting foreign key then refuses removal of each destination, and
+/// refuses this insert when the destination was removed meanwhile.
+const REFERENCE_DESTINATIONS_SQL: &str = r"
+    INSERT INTO wyrd.verification_binding_destinations
+        (data_tenant_id, binding_id, reaction_digest, destination_id, message)
+    SELECT wyrd.current_tenant(), $1, r.reaction_digest, r.destination_id, r.message
+      FROM UNNEST($2::text[], $3::uuid[], $4::text[])
+           AS r(reaction_digest, destination_id, message)
+    ON CONFLICT (data_tenant_id, binding_id, reaction_digest) DO NOTHING
 ";
 
 /// List one owner Card version's binding identities in identity order.
@@ -132,7 +145,7 @@ const BINDING_ACTIVITY_SQL: &str = r"
      WHERE b.binding_id = $1
 ";
 
-/// Why a Trigger schedule cannot be armed.
+/// Why a schedule cannot be armed.
 #[derive(Debug, thiserror::Error)]
 pub enum ScheduleError {
     /// The cron expression is not a five-field minute-granularity pattern.
@@ -167,9 +180,9 @@ pub enum ScheduleError {
     },
 }
 
-/// A parsed `schedule` Trigger: a five-field cron pattern in one timezone.
+/// A parsed `schedule` activation: a five-field cron pattern in one timezone.
 ///
-/// The one owner of what a valid Trigger schedule is and where its next
+/// The one owner of what a valid schedule is and where its next
 /// boundary falls. Registration parses it to refuse an unarmable binding, and
 /// arming a cursor computes the first boundary strictly after the qualifying
 /// exchange. Seconds and year fields are refused so a schedule has minute
@@ -305,29 +318,48 @@ pub struct NewBinding {
     pub card_uid: CardUid,
     /// Exact bound Verifier version.
     pub verifier_card_uid: CardUid,
-    /// Effective Trigger.
-    pub trigger: FrozenTarget,
-    /// Effective reaction Operators in authored order: `on_failure` for a
+    /// Canonical digest of the authored activation.
+    pub trigger_digest: String,
+    /// Effective reactions in authored order: `on_failure` for a
     /// schedule binding, `on_verdict_change` for a group_end binding.
-    pub operators: Vec<FrozenTarget>,
+    pub reactions: Vec<NewReaction>,
     /// How the binding activates; its cursor stays null until the owner
     /// activates.
     pub activation: BindingActivation,
 }
 
-/// How a projected binding activates, frozen from its effective Trigger.
+/// One reaction of a projected binding.
+#[derive(Debug, Clone)]
+pub struct NewReaction {
+    /// Canonical digest of the authored reaction; its frozen identity.
+    pub digest: String,
+    /// The workspace destination it sends through; absent for an HTTP
+    /// request, which the owner Card carries whole.
+    pub destination: Option<NewDestinationReference>,
+}
+
+/// The destination one reaction resolved to when it was declared.
+#[derive(Debug, Clone)]
+pub struct NewDestinationReference {
+    /// The destination.
+    pub destination_id: DestinationId,
+    /// Message template replacing the destination's default.
+    pub message: Option<String>,
+}
+
+/// How a projected binding activates, frozen from its declared activation.
 #[derive(Debug, Clone)]
 pub enum BindingActivation {
-    /// A `schedule` Trigger, already validated by [`BindingSchedule`].
+    /// A `schedule` activation, already validated by [`BindingSchedule`].
     Schedule {
         /// Authored five-field cron expression.
         cron: String,
         /// Authored IANA timezone; absent means UTC.
         tz: Option<String>,
     },
-    /// A `group_end` Trigger's pinned duration and exact source bindings.
+    /// A `group_end` activation's pinned duration and exact source bindings.
     GroupEnd(GroupEndSettings),
-    /// A `pull_request` Trigger on a Repository; it has no cursor.
+    /// A `pull_request` activation on a Repository; it has no cursor.
     PullRequest,
 }
 
@@ -356,11 +388,13 @@ impl BindingActivation {
 /// that already exists keeps its stored identity and frozen targets — the
 /// owner Card is immutable, so a re-projection is always of the same content
 /// — which is what makes re-apply and reordering identity-preserving. Returns
-/// the identities in input order.
+/// the identities in input order. Each destination reaction also records a
+/// reference to its destination, at most one statement per binding.
 ///
 /// # Errors
 /// Returns the database error when an insert fails, including a foreign-key
-/// violation when `owner_card_uid` names no Card in the caller's tenant. The
+/// violation when `owner_card_uid` names no Card, or a reaction no
+/// destination, in the caller's tenant. The
 /// caller's transaction then rolls back with the Card it was projecting.
 #[tracing::instrument(skip(conn, bindings), fields(operation = "verification.bindings.project", owner = %owner_card_uid))]
 pub async fn project_bindings(
@@ -371,10 +405,11 @@ pub async fn project_bindings(
 ) -> Result<Vec<BindingId>, sqlx::Error> {
     let mut ids = Vec::with_capacity(bindings.len());
     for binding in bindings {
-        let (trigger_uid, trigger_digest) = match &binding.trigger {
-            FrozenTarget::Uid(uid) => (Some(uid.as_uuid()), None),
-            FrozenTarget::Digest(digest) => (None, Some(digest.as_str())),
-        };
+        let operators: Vec<FrozenTarget> = binding
+            .reactions
+            .iter()
+            .map(|reaction| FrozenTarget::Digest(reaction.digest.clone()))
+            .collect();
         let (activation, cron, tz, group_end) = binding.activation.columns();
         let id: Uuid = sqlx::query_scalar(PROJECT_BINDING_SQL)
             .bind(BindingId::new_v7().as_uuid())
@@ -383,18 +418,52 @@ pub async fn project_bindings(
             .bind(binding.subject_occurrence_key.as_str())
             .bind(binding.card_uid.as_uuid())
             .bind(binding.verifier_card_uid.as_uuid())
-            .bind(trigger_uid)
-            .bind(trigger_digest)
-            .bind(Json(&binding.operators))
+            .bind(binding.trigger_digest.as_str())
+            .bind(Json(&operators))
             .bind(activation)
             .bind(cron)
             .bind(tz)
             .bind(group_end)
             .fetch_one(&mut **conn.transaction())
             .await?;
+        reference_destinations(conn, id, &binding.reactions).await?;
         ids.push(stored_binding_id(id)?);
     }
     Ok(ids)
+}
+
+/// Record which destinations `binding_id` reacts through; writes nothing when
+/// it reacts through none.
+///
+/// # Errors
+/// Returns the database error when the insert fails, including a foreign-key
+/// violation for a destination the tenant no longer has.
+async fn reference_destinations(
+    conn: &mut TenantConn<'_>,
+    binding_id: Uuid,
+    reactions: &[NewReaction],
+) -> Result<(), sqlx::Error> {
+    let mut digests = Vec::new();
+    let mut destinations = Vec::new();
+    let mut messages = Vec::new();
+    for reaction in reactions {
+        if let Some(reference) = &reaction.destination {
+            digests.push(reaction.digest.as_str());
+            destinations.push(reference.destination_id.as_uuid());
+            messages.push(reference.message.as_deref());
+        }
+    }
+    if digests.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(REFERENCE_DESTINATIONS_SQL)
+        .bind(binding_id)
+        .bind(digests)
+        .bind(destinations)
+        .bind(messages)
+        .execute(&mut **conn.transaction())
+        .await?;
+    Ok(())
 }
 
 /// List an owner Card version's binding identities, ordered by identity.

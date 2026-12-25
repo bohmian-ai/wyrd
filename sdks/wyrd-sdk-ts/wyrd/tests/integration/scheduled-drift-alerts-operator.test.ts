@@ -33,7 +33,7 @@ const WAIT_MS = 90_000;
 const QUIET_MS = 5_000;
 
 /**
- * Create the `on-call-hooks` connection that gives a path-only Operator an
+ * Create the `on-call-hooks` connection that gives a path-only reaction an
  * origin, register the baseline and the story's `service` Card after it, and
  * unless `fitted` is false (a Custom Verifier has no baseline) wait for the
  * real fitter to fit its scheduled `verifier`'s baseline.
@@ -140,7 +140,7 @@ async function assertQuiet(hooks: Receiver, already = 0): Promise<void> {
   expect(hooks.received.slice(already)).toEqual([]);
 }
 
-test("failed schedule alerts its operator on the connection origin", async ({ server, hooks, cards, watch }) => {
+test("failed schedule alerts on the connection origin", async ({ server, hooks, cards, watch }) => {
   await submit(
     server,
     cards,
@@ -231,9 +231,9 @@ test("ready spc baseline charts a scheduled window", async ({ server, hooks, car
   });
 });
 
-test("path only operator without connection is refused", async ({ server: _ }) => {
+test("path only reaction without connection is refused", async ({ server: _ }) => {
   const cards = await Cards.connect();
-  await expect(cards.declareFromPath(fixture("invalid/operator-path-without-connection.yaml"))).rejects.toMatchObject({
+  await expect(cards.declareFromPath(fixture("invalid/reaction-path-without-connection/service.yaml"))).rejects.toMatchObject({
     code: "WYRD_SPEC_400_INVALID_OPERATOR",
   });
 });

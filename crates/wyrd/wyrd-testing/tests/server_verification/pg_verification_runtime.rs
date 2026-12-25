@@ -62,8 +62,8 @@ use wyrd_spec::verification::{
 };
 use wyrd_sql::queries::drift_baselines::DriftBaselineQueue;
 use wyrd_sql::queries::verification::{
-    BindingActivation, BindingActivity, FrozenTarget, InactivityTimeout, NewBinding,
-    binding_activity, project_bindings, record_machine_authentication,
+    BindingActivation, BindingActivity, InactivityTimeout, NewBinding, binding_activity,
+    project_bindings, record_machine_authentication,
 };
 use wyrd_sql::queries::verifier_executions::{
     GroupActivity, ScheduleOutcome, ScheduleTick, TerminalStatus, VerifierExecutionQueue,
@@ -3373,9 +3373,10 @@ async fn shutdown_drains_runs_that_finish_within_the_grace() {
     );
 }
 
-/// Concurrent runtimes ticking the same due occurrence, and a runtime
-/// restarted after them, create exactly one run, accepted for the binding
-/// owner with SYSTEM as actor, and health is not degraded.
+/// Concurrent runtimes ticking the same due occurrences of two owner
+/// versions, and a runtime restarted after them, create exactly one run per
+/// binding, naming that binding, its owner version and the due occurrence,
+/// accepted for the owner with SYSTEM as actor, and health is not degraded.
 ///
 /// # Panics
 /// Panics when a duplicate run is created, the scheduler is not composed, or
@@ -3383,22 +3384,39 @@ async fn shutdown_drains_runs_that_finish_within_the_grace() {
 #[tokio::test]
 async fn schedulers_create_one_run_per_occurrence_across_ticks_and_restart() {
     let harness = Harness::start().await;
-    let (owner, principal) = harness
-        .seed
-        .service("owner")
+    let mut due = Vec::new();
+    for version in ["1.0.0", "2.0.0"] {
+        let (owner, principal) = harness
+            .seed
+            .release("owner", version)
+            .await
+            .expect("owner version registers");
+        let binding = harness
+            .seed
+            .bind_schedule(&owner, &owner, &harness.verifier, "0 2 * * *", Vec::new())
+            .await
+            .expect("binding projects");
+        harness
+            .seed
+            .activate(principal, &owner)
+            .await
+            .expect("owner version activates");
+        harness.make_due(binding).await;
+        let occurrence: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT next_run_at FROM wyrd.verification_bindings WHERE binding_id = $1",
+        )
+        .bind(binding.as_uuid())
+        .fetch_one(&harness.assertion)
         .await
-        .expect("owner registers");
-    let binding = harness
-        .seed
-        .bind_schedule(&owner, &owner, &harness.verifier, "0 2 * * *", Vec::new())
-        .await
-        .expect("binding projects");
-    harness
-        .seed
-        .activate(principal, &owner)
-        .await
-        .expect("owner activates");
-    harness.make_due(binding).await;
+        .expect("the due occurrence reads");
+        due.push((
+            binding.as_uuid(),
+            owner.as_uuid(),
+            occurrence,
+            principal.as_uuid(),
+            harness.seed.system_principal(),
+        ));
+    }
     let runtime = || {
         VerificationRuntime::builder(harness.server.state().verification_state())
             .limits(Harness::limits())
@@ -3415,11 +3433,12 @@ async fn schedulers_create_one_run_per_occurrence_across_ticks_and_restart() {
         .executions()
         .await
         .expect("executions read")
-        .is_empty()
+        .len()
+        < due.len()
     {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the occurrence was never scheduled"
+            "an occurrence was never scheduled"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -3431,17 +3450,18 @@ async fn schedulers_create_one_run_per_occurrence_across_ticks_and_restart() {
     let restarted = RunningRuntime::spawn(runtime());
     tokio::time::sleep(Duration::from_millis(300)).await;
     restarted.stop().await;
-    let runs = harness.seed.executions().await.expect("executions read");
-    assert_eq!(runs.len(), 1, "one run per occurrence");
-    let pair: (Uuid, Uuid) =
-        sqlx::query_as("SELECT sub_principal_id, act_principal_id FROM wyrd.verifier_executions")
-            .fetch_one(&harness.assertion)
-            .await
-            .expect("the run's pair reads");
+    let mut runs: Vec<(Uuid, Uuid, chrono::DateTime<chrono::Utc>, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT binding_id, owner_card_uid, window_end, sub_principal_id, act_principal_id \
+         FROM wyrd.verifier_executions",
+    )
+    .fetch_all(&harness.assertion)
+    .await
+    .expect("runs read");
+    runs.sort_unstable();
+    due.sort_unstable();
     assert_eq!(
-        pair,
-        (principal.as_uuid(), harness.seed.system_principal()),
-        "a scheduled run serves its owner with SYSTEM as actor"
+        runs, due,
+        "one run per binding, owner version and occurrence, serving the owner with SYSTEM as actor"
     );
 }
 
@@ -7270,8 +7290,8 @@ async fn accepted_origins_run_without_local_notification() {
             subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
             card_uid: grouper.clone(),
             verifier_card_uid: drift.clone(),
-            trigger: FrozenTarget::Digest("sha256:trigger".to_owned()),
-            operators: Vec::new(),
+            trigger_digest: "sha256:trigger".to_owned(),
+            reactions: Vec::new(),
             activation: BindingActivation::GroupEnd(GroupEndSettings {
                 after: TriggerDuration::parse("1h").expect("valid duration"),
                 sources: BTreeMap::from([(

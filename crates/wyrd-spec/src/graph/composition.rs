@@ -4,8 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::{GraphError, GraphSubmission, RootPick, identity_key, submission_card_ref};
 use crate::card::agent::AgentSpec;
-use crate::card::operator::OperatorSpec;
-use crate::card::trigger::TriggerSpec;
+use crate::card::operator::Reaction;
 use crate::card::verifier::{OWNER_OCCURRENCE_KEY, VerificationBinding};
 use crate::envelope::{CardKind, Spec};
 use crate::error::WyrdError;
@@ -13,9 +12,9 @@ use crate::reference::InlineableRef;
 
 /// Validate peer ownership and verification binding links in a submission graph.
 ///
-/// Service components represent runtime-owned dependencies. Verifier, Trigger,
-/// Operator, Audit, and Source remain peer cards and cannot appear in
-/// `Service.spec.components`. When the selected root is a Service, every
+/// Service components represent runtime-owned dependencies. A Verifier is a
+/// peer Card and cannot appear in `Service.spec.components`. When the
+/// selected root is a Service, every
 /// Verifier submitted in the same bundle must also be the target of a
 /// `verified_by` binding on the Service, one of its components, or a submitted
 /// standalone Agent. Standalone peer-card submissions are intentionally
@@ -62,7 +61,7 @@ pub fn validate_composition(
             let Some(component_ref) = component.card_ref.target() else {
                 continue;
             };
-            if is_peer_only_component(&component_ref.kind) {
+            if component_ref.kind == CardKind::Verifier {
                 return Err(GraphError::InvalidServiceComponentKind {
                     service: Box::new(service_ref),
                     alias: component.alias.clone(),
@@ -106,22 +105,17 @@ pub fn validate_composition(
 ///
 /// Verification bindings are part of the shared Card contract, so loaders and
 /// server registration use this pure projection rather than maintaining
-/// independent kind and duplicate checks. Path forms are
-/// resolved by their owning boundary; only resolved durable references and
-/// inline bodies participate.
+/// independent kind and duplicate checks. An unresolved Verifier path is
+/// left to its owning boundary.
 ///
 /// The checks are: the Verifier reference names a `Verifier` Card; one subject
-/// occurrence binds each Verifier version at most once; `runs_on` names a
-/// `Trigger` Card or is inline; each `on_failure` and `on_verdict_change`
-/// entry names an `Operator` Card or is inline; and one list names each
-/// Operator at most once.
+/// occurrence binds each Verifier version at most once; and one
+/// `on_failure` or `on_verdict_change` list names each workspace destination,
+/// or carries each identical HTTP request, at most once.
 ///
-/// Duplicate detection uses the canonical named identity
-/// ([`crate::reference::CardRef::identity_key`]) for referenced Verifiers and
-/// Operators, so the optional server-managed `uid` cannot make one exact
-/// version look distinct,
-/// and typed [`OperatorSpec`] equality for inline Operators, so an author
-/// cannot repeat the same side effect by inlining it twice.
+/// Duplicate Verifiers are found by canonical named identity
+/// ([`crate::reference::CardRef::identity_key`]), so the optional
+/// server-managed `uid` cannot make one exact version look distinct.
 #[must_use]
 pub fn binding_validation_errors(bindings: &[VerificationBinding], field: &str) -> Vec<WyrdError> {
     let mut seen_verifiers = HashSet::new();
@@ -150,103 +144,33 @@ pub fn binding_validation_errors(bindings: &[VerificationBinding], field: &str) 
                 });
             }
         }
-        if let Some(runs_on) = &binding.runs_on {
-            check_runs_on(runs_on, &binding_field, &mut errors);
-        }
-        for (list, operators) in binding.operator_lists() {
-            check_operators(operators, &format!("{binding_field}.{list}"), &mut errors);
+        for (list, reactions) in binding.reaction_lists() {
+            check_reactions(reactions, &format!("{binding_field}.{list}"), &mut errors);
         }
     }
     errors
 }
 
-/// Push an error when a referenced `runs_on` names a non-Trigger Card.
-fn check_runs_on(
-    runs_on: &InlineableRef<TriggerSpec>,
-    binding_field: &str,
-    errors: &mut Vec<WyrdError>,
-) {
-    let Some(trigger) = runs_on.target() else {
-        return;
-    };
-    if trigger.kind != CardKind::Trigger {
-        errors.push(WyrdError::SpecInvalidBindingRefKind {
-            message: format!(
-                "{binding_field}.runs_on {} has kind {}",
-                trigger.name,
-                trigger.kind.wire_name()
-            ),
-            details: serde_json::json!({
-                "field": format!("{binding_field}.runs_on"),
-                "target": trigger,
-                "expected_kind": "Trigger"
-            }),
-        });
-    }
-}
-
-/// Push kind and duplicate errors for one Operator list at `list_field`,
-/// such as `verified_by[0].on_failure`.
-fn check_operators(
-    operators: &[InlineableRef<OperatorSpec>],
-    list_field: &str,
-    errors: &mut Vec<WyrdError>,
-) {
-    let mut seen_operators = HashSet::new();
-    // ponytail: inline specs have no total order, so equality is a linear scan
-    // over one binding's Operator list. Key them if a list ever grows large.
-    let mut seen_inline_operators: Vec<&OperatorSpec> = Vec::new();
-    for (index, operator) in operators.iter().enumerate() {
-        let operator_field = format!("{list_field}[{index}]");
-        match operator {
-            InlineableRef::Inline(spec) => {
-                if seen_inline_operators
-                    .iter()
-                    .any(|seen| *seen == spec.as_ref())
-                {
-                    errors.push(WyrdError::SpecDuplicateBindingOperator {
-                        message: format!(
-                            "duplicate {list_field} inline Operator at {operator_field}"
-                        ),
-                        details: serde_json::json!({
-                            "field": operator_field,
-                            "operator": spec
-                        }),
-                    });
-                    continue;
+/// Push an error for each reaction repeated in one list at `list_field`, such
+/// as `verified_by[0].on_failure`.
+fn check_reactions(reactions: &[Reaction], list_field: &str, errors: &mut Vec<WyrdError>) {
+    // ponytail: reactions have no total order, so this is a linear scan over
+    // one binding's list. Key them if a list ever grows large.
+    for (index, reaction) in reactions.iter().enumerate() {
+        let repeated = reactions[..index]
+            .iter()
+            .any(|seen| match (seen, reaction) {
+                (Reaction::Destination(seen), Reaction::Destination(reaction)) => {
+                    seen.destination == reaction.destination
                 }
-                seen_inline_operators.push(spec.as_ref());
-            }
-            InlineableRef::Ref(_) | InlineableRef::Sibling { .. } => {
-                let Some(card_ref) = operator.target() else {
-                    continue;
-                };
-                if card_ref.kind != CardKind::Operator {
-                    errors.push(WyrdError::SpecInvalidBindingRefKind {
-                        message: format!(
-                            "{operator_field} {} has kind {}",
-                            card_ref.name,
-                            card_ref.kind.wire_name()
-                        ),
-                        details: serde_json::json!({
-                            "field": operator_field,
-                            "target": card_ref,
-                            "expected_kind": "Operator"
-                        }),
-                    });
-                    continue;
-                }
-                if !seen_operators.insert(card_ref.clone()) {
-                    errors.push(WyrdError::SpecDuplicateBindingOperator {
-                        message: format!("duplicate {list_field} Operator {card_ref}"),
-                        details: serde_json::json!({
-                            "field": operator_field,
-                            "operator": card_ref
-                        }),
-                    });
-                }
-            }
-            InlineableRef::Path(_) => {}
+                _ => seen == reaction,
+            });
+        if repeated {
+            let field = format!("{list_field}[{index}]");
+            errors.push(WyrdError::SpecDuplicateBindingOperator {
+                message: format!("{field} repeats an earlier {list_field} reaction"),
+                details: serde_json::json!({ "field": field, "operator": reaction }),
+            });
         }
     }
 }
@@ -322,13 +246,8 @@ impl Spec {
             | Self::Model(_)
             | Self::Prompt(_)
             | Self::Mcp(_)
-            | Self::Policy(_)
-            | Self::Audit(_)
-            | Self::Source(_)
-            | Self::Trigger(_)
             | Self::Artifact(_)
-            | Self::Experiment(_)
-            | Self::Operator(_) => {}
+            | Self::Experiment(_) => {}
         }
         sites
     }
@@ -373,18 +292,6 @@ fn nested_binding_error(field: &str) -> WyrdError {
         "{field} is not a verification binding location; bind on a Service, \
          a Service component occurrence, or a standalone Agent"
     ))
-}
-
-/// Return whether a Card kind participates beside a Service instead of inside it.
-fn is_peer_only_component(kind: &CardKind) -> bool {
-    matches!(
-        kind,
-        CardKind::Verifier
-            | CardKind::Trigger
-            | CardKind::Operator
-            | CardKind::Audit
-            | CardKind::Source
-    )
 }
 
 #[cfg(test)]
@@ -691,67 +598,6 @@ mod tests {
         assert_eq!(errors[0].code(), "WYRD_SPEC_400_INVALID_VERIFIER_REF_KIND");
     }
 
-    /// Reject a referenced `runs_on` naming any Card kind but `Trigger`.
-    ///
-    /// # Panics
-    /// Panics when the binding fixture fails to decode, or when the wrong-kind
-    /// `runs_on` is not reported as the single stable invalid-binding-ref error.
-    #[test]
-    fn binding_validation_rejects_non_trigger_runs_on_ref() {
-        let bindings: Vec<VerificationBinding> = serde_json::from_value(json!([{
-            "verifier": card_ref(CardKind::Verifier, "quality"),
-            "runs_on": card_ref(CardKind::Data, "hourly"),
-        }]))
-        .expect("binding fixture decodes");
-
-        let errors = binding_validation_errors(&bindings, "spec.verified_by");
-
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code(), "WYRD_SPEC_400_INVALID_BINDING_REF_KIND");
-    }
-
-    /// Reject an `on_failure` reference naming any Card kind but `Operator`.
-    ///
-    /// # Panics
-    /// Panics when the binding fixture fails to decode, or when the wrong-kind
-    /// `on_failure` entry is not reported as the single stable
-    /// invalid-binding-ref error.
-    #[test]
-    fn binding_validation_rejects_non_operator_on_failure_ref() {
-        let bindings: Vec<VerificationBinding> = serde_json::from_value(json!([{
-            "verifier": card_ref(CardKind::Verifier, "quality"),
-            "runs_on": { "kind": "schedule", "cron": "0 * * * *" },
-            "on_failure": [card_ref(CardKind::Agent, "rollback")],
-        }]))
-        .expect("binding fixture decodes");
-
-        let errors = binding_validation_errors(&bindings, "spec.verified_by");
-
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code(), "WYRD_SPEC_400_INVALID_BINDING_REF_KIND");
-    }
-
-    /// Reject one binding listing the same Operator identity twice.
-    ///
-    /// # Panics
-    /// Panics when the binding fixture fails to decode, or when the repeated
-    /// Operator is not reported as the single stable duplicate-Operator error.
-    #[test]
-    fn binding_validation_rejects_duplicate_on_failure_operator() {
-        let operator = card_ref(CardKind::Operator, "page");
-        let bindings: Vec<VerificationBinding> = serde_json::from_value(json!([{
-            "verifier": card_ref(CardKind::Verifier, "quality"),
-            "runs_on": { "kind": "schedule", "cron": "0 * * * *" },
-            "on_failure": [operator, operator],
-        }]))
-        .expect("binding fixture decodes");
-
-        let errors = binding_validation_errors(&bindings, "spec.verified_by");
-
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code(), "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR");
-    }
-
     /// Reject two bindings to one Verifier version that differ only by UID.
     ///
     /// Registry resolution, authorization, and graph ordering all key on
@@ -785,70 +631,60 @@ mod tests {
         );
     }
 
-    /// Reject one binding listing one Operator twice, differing only by UID.
-    ///
-    /// The `on_failure` list keys referenced Operators by the same canonical
-    /// identity as the Verifier target, so UID presentation cannot smuggle a
-    /// repeated side effect past the duplicate check.
+    /// Reject one list repeating a destination, even under another message,
+    /// or an identical HTTP request, and accept distinct reactions.
     ///
     /// # Panics
-    /// Panics when the binding fixture fails to decode, when the test UID is
-    /// not a valid [`crate::ids::CardUid`], or when the duplicate is not
-    /// reported as the single stable duplicate-Operator error.
+    /// Panics when a binding fixture fails to decode, or when a repeated
+    /// reaction is not reported as the single stable duplicate error.
     #[test]
-    fn binding_validation_rejects_duplicate_on_failure_operator_differing_only_by_uid() {
-        let operator = card_ref(CardKind::Operator, "page");
-        let mut uid_bearing = operator.clone();
-        uid_bearing.uid = Some(
-            crate::ids::CardUid::new("01890f28-7c4a-7cc3-98e7-4f4a3c2d1b12")
-                .expect("test uid is valid"),
-        );
-        let bindings: Vec<VerificationBinding> = serde_json::from_value(json!([{
-            "verifier": card_ref(CardKind::Verifier, "quality"),
-            "runs_on": { "kind": "schedule", "cron": "0 * * * *" },
-            "on_failure": [operator, uid_bearing],
-        }]))
-        .expect("binding fixture decodes");
-
-        let errors = binding_validation_errors(&bindings, "spec.verified_by");
-
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code(), "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR");
+    fn binding_validation_rejects_duplicate_reactions() {
+        let errors = |on_failure: serde_json::Value| {
+            let bindings: Vec<VerificationBinding> = serde_json::from_value(json!([{
+                "verifier": card_ref(CardKind::Verifier, "quality"),
+                "runs_on": { "kind": "schedule", "cron": "0 * * * *" },
+                "on_failure": on_failure,
+            }]))
+            .expect("binding fixture decodes");
+            binding_validation_errors(&bindings, "spec.verified_by")
+        };
+        let hook = json!({"kind": "http", "method": "post", "url": "https://hooks.example.com/a"});
+        let oncall = json!({"kind": "destination", "destination": "oncall"});
+        let reworded =
+            json!({"kind": "destination", "destination": "oncall", "message": "{{summary}}"});
+        for repeated in [json!([hook, hook]), json!([oncall, hook, reworded])] {
+            let errors = errors(repeated);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].code(), "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR");
+        }
+        assert!(errors(json!([hook, oncall])).is_empty());
     }
 
-    /// Reject one binding that inlines the same Operator body twice.
-    ///
-    /// An inline Operator carries no reference identity, so its duplicate
-    /// check is typed [`OperatorSpec`] equality. Without it an author can
-    /// repeat one side effect by inlining rather than referencing it.
+    /// Refuse the retired reference forms of an activation and a reaction.
     ///
     /// # Panics
-    /// Panics when the binding fixture fails to decode, or when the repeated
-    /// inline body is not reported as the single stable duplicate-Operator
-    /// error.
+    /// Panics when a binding naming a Trigger or Operator Card decodes.
     #[test]
-    fn binding_validation_rejects_duplicate_inline_on_failure_operator() {
-        let inline = json!({
-            "kind": "notify",
-            "channel": {
-                "kind": "pager_duty",
-                "connection": "pagerduty",
-                "route": "team-a",
-                "severity": "critical",
-                "summary": "verification failed",
-            },
-        });
-        let bindings: Vec<VerificationBinding> = serde_json::from_value(json!([{
-            "verifier": card_ref(CardKind::Verifier, "quality"),
-            "runs_on": { "kind": "schedule", "cron": "0 * * * *" },
-            "on_failure": [inline, inline],
-        }]))
-        .expect("binding fixture decodes");
-
-        let errors = binding_validation_errors(&bindings, "spec.verified_by");
-
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code(), "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR");
+    fn binding_refuses_activation_and_reaction_references() {
+        for (field, value) in [
+            (
+                "runs_on",
+                json!({"kind": "Trigger", "name": "hourly", "version": "1.0.0"}),
+            ),
+            ("runs_on", json!("./hourly.yaml")),
+            (
+                "on_failure",
+                json!([{"kind": "Operator", "name": "page", "version": "1.0.0"}]),
+            ),
+            ("on_failure", json!(["./page.yaml"])),
+        ] {
+            let mut binding = json!({"verifier": card_ref(CardKind::Verifier, "quality")});
+            binding[field] = value.clone();
+            assert!(
+                serde_json::from_value::<VerificationBinding>(binding).is_err(),
+                "{field}: {value}"
+            );
+        }
     }
 
     /// Refuse a binding carried by a Verifier Agent check's inline Agent.

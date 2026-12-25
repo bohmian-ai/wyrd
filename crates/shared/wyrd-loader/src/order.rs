@@ -92,7 +92,7 @@ pub fn order_cards(
 ///
 /// Authored validation already ran [`spec_binding_errors`] on the authored
 /// spellings; an omitted and an explicit sibling naming one submitted
-/// Verifier or Operator only converge after matching, so the same owner runs
+/// Verifier only converge after matching, so the same owner runs
 /// again on the graph-ready specs.
 fn matched_binding_diagnostics(
     cards: &[AuthoredCard],
@@ -400,9 +400,8 @@ mod tests {
         assert_eq!(diagnostics[0].path, PathBuf::from("quality.yaml"));
     }
 
-    /// An omitted and an explicit sibling naming one submitted Verifier, or
-    /// one submitted Operator, are one binding target and are refused as a
-    /// duplicate once matched.
+    /// An omitted and an explicit sibling naming one submitted Verifier
+    /// are one binding target and are refused as a duplicate once matched.
     ///
     /// # Panics
     ///
@@ -422,44 +421,27 @@ mod tests {
                 }]
             }),
         );
-        let operator = authored(
-            "alert",
-            &CardKind::Operator,
-            serde_json::json!({ "kind": "http", "method": "post", "url": "https://hooks.example.com/alert" }),
+        let sibling =
+            |version: serde_json::Value| serde_json::json!({ "verifier": { "sibling": version } });
+        let agent = authored(
+            "agent",
+            &CardKind::Agent,
+            serde_json::json!({
+                "prompt": { "kind": "Prompt", "name": "prompt", "version": "1.0.0" },
+                "execution_route": { "kind": "native" },
+                "verified_by": [
+                    sibling(serde_json::json!({ "kind": "Verifier", "name": "quality" })),
+                    sibling(serde_json::json!({ "kind": "Verifier", "name": "quality", "version": "1.0.0" })),
+                ],
+            }),
         );
-        let omitted = |kind: &str, name: &str| serde_json::json!({ "sibling": { "kind": kind, "name": name } });
-        let explicit = |kind: &str, name: &str| serde_json::json!({ "sibling": { "kind": kind, "name": name, "version": "1.0.0" } });
-        let cases = [
-            (
-                serde_json::json!([
-                    { "verifier": omitted("Verifier", "quality") },
-                    { "verifier": explicit("Verifier", "quality") },
-                ]),
-                "WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING",
-            ),
-            (
-                serde_json::json!([{
-                    "verifier": omitted("Verifier", "quality"),
-                    "on_failure": [omitted("Operator", "alert"), explicit("Operator", "alert")],
-                }]),
-                "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR",
-            ),
-        ];
-        for (verified_by, code) in cases {
-            let agent = authored(
-                "agent",
-                &CardKind::Agent,
-                serde_json::json!({
-                    "prompt": { "kind": "Prompt", "name": "prompt", "version": "1.0.0" },
-                    "execution_route": { "kind": "native" },
-                    "verified_by": verified_by,
-                }),
-            );
-            let diagnostics = order_cards(&[agent, verifier.clone(), operator.clone()])
-                .expect_err("mixed spellings name one target twice");
+        let diagnostics =
+            order_cards(&[agent, verifier]).expect_err("mixed spellings name one target twice");
 
-            assert_eq!(diagnostics[0].code, code);
-            assert_eq!(diagnostics[0].path, PathBuf::from("agent.yaml"));
-        }
+        assert_eq!(
+            diagnostics[0].code,
+            "WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING"
+        );
+        assert_eq!(diagnostics[0].path, PathBuf::from("agent.yaml"));
     }
 }

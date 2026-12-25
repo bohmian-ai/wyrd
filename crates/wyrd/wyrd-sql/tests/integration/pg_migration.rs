@@ -36,6 +36,99 @@ mod pg_tests {
 
     const SYSTEM_TENANT_MIGRATION_VERSION: i64 = 20_260_601_000_015;
 
+    /// The newest migration of the release before versioned bindings.
+    const PRE_VERSIONED_BINDING_VERSION: i64 = 20_261_202_100_000;
+
+    /// Earlier-release state the versioned-binding upgrade accepts whole.
+    const SUPPORTED_STATE: &str = include_str!("../fixtures/pre_versioned_bindings.sql");
+
+    /// Each retired object the upgrade refuses: the words its refusal uses,
+    /// the statement that adds it, and the one that removes it.
+    const RETIRED_STATE: &[(&str, &str, &str)] = &[
+        (
+            "Card Trigger/nightly@1.0.0 is a retired kind",
+            "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                   status, sub_principal_id, act_principal_id)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'Trigger', 'nightly', '1.0.0',
+                   '{}', 'h', 'active', '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000099')",
+            "DELETE FROM wyrd.cards WHERE card_uid = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "Card Agent/legacy@1.0.0 uses a retired kind, activation or reaction",
+            r#"INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                   status, sub_principal_id, act_principal_id)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'Agent', 'legacy', '1.0.0',
+                   '{"verified_by":[{"verifier":{"kind":"Verifier","name":"drift","version":"1.0.0"},"runs_on":{"kind":"Trigger","name":"gone","version":"1.0.0"}}]}',
+                   'h', 'active', '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000099')"#,
+            "DELETE FROM wyrd.cards WHERE card_uid = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "Card Service/notifier@1.0.0 uses a retired kind, activation or reaction",
+            r#"INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                   status, sub_principal_id, act_principal_id)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'Service', 'notifier', '1.0.0',
+                   '{"verified_by":[{"on_failure":[{"kind":"notify","channel":{"kind":"slack"}}]}]}',
+                   'h', 'pending', '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000099')"#,
+            "DELETE FROM wyrd.cards WHERE card_uid = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "binding 00000000-0000-7000-8000-000000000099 has a retired activation or reaction",
+            "INSERT INTO wyrd.verification_bindings (binding_id, data_tenant_id, owner_card_uid,
+                   owner_card_kind, subject_occurrence_key, card_uid, verifier_card_uid, trigger_uid,
+                   activation, schedule_cron)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant,
+                   '00000000-0000-7000-8000-000000000002', 'Agent', '$owner',
+                   '00000000-0000-7000-8000-000000000002', '00000000-0000-7000-8000-000000000098',
+                   '00000000-0000-7000-8000-000000000097', 'schedule', '0 2 * * *')",
+            "DELETE FROM wyrd.verification_bindings
+              WHERE binding_id = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "role responders grants operators or triggers",
+            r#"INSERT INTO wyrd.auth_roles (id, data_tenant_id, name, permissions, builtin)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant, 'responders',
+                   '[{"resource":"operators","action":"invoke"}]', FALSE)"#,
+            "DELETE FROM wyrd.auth_roles WHERE id = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "role binding 00000000-0000-7000-8000-000000000099 is scoped to a retired Card kind",
+            r#"INSERT INTO wyrd.auth_role_bindings (data_tenant_id, id, role_id, group_id, scope, source)
+               VALUES (:tenant, '00000000-0000-7000-8000-000000000099',
+                   '00000000-0000-7000-8000-000000000041', '00000000-0000-7000-8000-000000000043',
+                   '{"card":{"family":{"kind":"Operator","name":"pager"}}}', 'direct')"#,
+            "DELETE FROM wyrd.auth_role_bindings WHERE id = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "unfinished dispatch 00000000-0000-7000-8000-000000000099 targets an Operator Card",
+            "INSERT INTO wyrd.operator_dispatches (dispatch_id, data_tenant_id, execution_id,
+                   operator_uid, status, attempts, next_attempt_at, failure_context, created_at, updated_at)
+               VALUES ('00000000-0000-7000-8000-000000000099', :tenant,
+                   '00000000-0000-7000-8000-000000000022', '00000000-0000-7000-8000-000000000098',
+                   'retrying', 1, now(), '{}', now(), now())",
+            "DELETE FROM wyrd.operator_dispatches
+              WHERE dispatch_id = '00000000-0000-7000-8000-000000000099'",
+        ),
+        (
+            "unfinished execution 00000000-0000-7000-8000-000000000021 reacts through an Operator Card",
+            r#"UPDATE wyrd.verifier_executions
+                  SET operators = '[{"uid":"00000000-0000-7000-8000-000000000004"}]'
+                WHERE execution_id = '00000000-0000-7000-8000-000000000021'"#,
+            r#"UPDATE wyrd.verifier_executions SET operators = '[{"digest":"sha256:hook"}]'
+                WHERE execution_id = '00000000-0000-7000-8000-000000000021'"#,
+        ),
+        (
+            "unfinished execution 00000000-0000-7000-8000-000000000021 holds a retired grant",
+            r#"UPDATE wyrd.verifier_executions
+                  SET authority = '{"permissions":[{"resource":"operators","action":"invoke","scope":"all"}]}'
+                WHERE execution_id = '00000000-0000-7000-8000-000000000021'"#,
+            "UPDATE wyrd.verifier_executions SET authority = '{}'
+              WHERE execution_id = '00000000-0000-7000-8000-000000000021'",
+        ),
+    ];
+
     /// Migrates Wyrd under a freshly acquired migration lease, as the one-off
     /// `wyrd-server migrate` does, releasing the lease whatever the outcome.
     ///
@@ -560,6 +653,15 @@ mod pg_tests {
     /// # Panics
     /// Panics when the database cannot be created or partially migrated.
     async fn pre_human_connection_database() -> UnmigratedDatabase {
+        database_at(PRE_HUMAN_CONNECTION_VERSION).await
+    }
+
+    /// A fresh database migrated through `version`, as an earlier release
+    /// left it.
+    ///
+    /// # Panics
+    /// Panics when the database cannot be created or the set does not apply.
+    async fn database_at(version: i64) -> UnmigratedDatabase {
         let database = UnmigratedDatabase::create()
             .await
             .expect("empty database creates");
@@ -579,9 +681,9 @@ mod pg_tests {
                 .expect("migration bootstrap runs");
         }
         sqlx::migrate!("./migrations")
-            .run_to(PRE_HUMAN_CONNECTION_VERSION, &mut *conn)
+            .run_to(version, &mut *conn)
             .await
-            .expect("migrates through the version before human connections");
+            .expect("migrates through the earlier version");
         conn.close().await.expect("bootstrap connection closes");
         database
     }
@@ -920,6 +1022,123 @@ mod pg_tests {
                 ],
                 "the unbound user row is revoked and the machine row stays live"
             );
+        }
+    }
+
+    /// Every tenant-owned object the versioned-binding upgrade must keep, as
+    /// JSON in a stable order: Cards, bindings, tenant roles, grants, keys,
+    /// executions and dispatches, without the columns the upgrade adds.
+    ///
+    /// # Panics
+    /// Panics when a read fails.
+    async fn versioned_binding_snapshot(pool: &PgPool) -> Vec<Value> {
+        sqlx::query_scalar(
+            "SELECT r.body
+               FROM (SELECT 1 AS n, card_uid AS id, to_jsonb(c) AS body FROM wyrd.cards c
+                     UNION ALL SELECT 2, binding_id, to_jsonb(b) FROM wyrd.verification_bindings b
+                     UNION ALL SELECT 3, id, to_jsonb(o) FROM wyrd.auth_roles o WHERE NOT builtin
+                     UNION ALL SELECT 4, id, to_jsonb(g) FROM wyrd.auth_role_bindings g
+                     UNION ALL SELECT 5, id, to_jsonb(k) FROM wyrd.auth_api_keys k
+                     UNION ALL SELECT 6, execution_id, to_jsonb(e) FROM wyrd.verifier_executions e
+                     UNION ALL SELECT 7, dispatch_id,
+                               to_jsonb(d) - 'channel' - 'destination_id' - 'destination_name'
+                                   - 'destination_revision' - 'message_source'
+                          FROM wyrd.operator_dispatches d) r
+              ORDER BY r.n, r.id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("snapshot reads")
+    }
+
+    /// The versioned-binding upgrade refuses each live object this release
+    /// cannot serve, changing nothing and naming the object, and otherwise
+    /// keeps every selected version, job, grant and retained record exactly.
+    ///
+    /// One earlier-release tenant holds two versions of an Agent with inline
+    /// schedules, their bindings, an unfinished execution, a tenant role with
+    /// its scoped grant and key, a deleted Operator Card, and the delivered
+    /// dispatch that Card sent. Each refusal adds one retired object to that
+    /// state and removes it again; the final run upgrades.
+    ///
+    /// # Panics
+    /// Panics when seeding fails, a retired object is accepted, a refusal
+    /// changes state or does not name its cause, or the accepted upgrade
+    /// loses or rewrites a retained row or admits a retired one afterwards.
+    #[tokio::test]
+    async fn versioned_binding_upgrade_refuses_retired_state_and_preserves_the_rest() {
+        let database = database_at(PRE_VERSIONED_BINDING_VERSION).await;
+        let pool = database.migrator_pool();
+        let tenant = DataTenantId::new_v7();
+        insert_tenant(pool, tenant, "upgrade-bindings").await;
+        let seed = SUPPORTED_STATE.replace(":tenant", &format!("'{}'", tenant.as_uuid()));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
+            .execute(pool)
+            .await
+            .expect("earlier-release state seeds");
+        let before = versioned_binding_snapshot(pool).await;
+
+        for (cause, seed, undo) in RETIRED_STATE {
+            let statement = seed.replace(":tenant", &format!("'{}'", tenant.as_uuid()));
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                .execute(pool)
+                .await
+                .unwrap_or_else(|error| panic!("{cause} seeds: {error}"));
+            let staged = versioned_binding_snapshot(pool).await;
+            let message = migrate_under_lease(pool)
+                .await
+                .expect_err("retired state refuses the upgrade")
+                .to_string();
+            assert!(message.contains(cause), "{cause}: {message}");
+            assert!(
+                message.contains(&tenant.as_uuid().to_string()),
+                "{cause}: the refusal names the tenant: {message}"
+            );
+            assert_eq!(
+                versioned_binding_snapshot(pool).await,
+                staged,
+                "{cause}: a refused upgrade changes nothing"
+            );
+            assert_regclass_exists(pool, "wyrd.destinations", false).await;
+            sqlx::raw_sql(*undo)
+                .execute(pool)
+                .await
+                .unwrap_or_else(|error| panic!("{cause} is removed: {error}"));
+            assert_eq!(versioned_binding_snapshot(pool).await, before, "{cause}");
+        }
+
+        migrate_under_lease(pool)
+            .await
+            .expect("supported state upgrades");
+        assert_eq!(
+            versioned_binding_snapshot(pool).await,
+            before,
+            "versions, jobs, grants and history survive unchanged"
+        );
+        let viewer: Value = sqlx::query_scalar(
+            "SELECT permissions FROM wyrd.auth_roles WHERE builtin AND name = 'viewer'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("built-in role reads");
+        assert_eq!(
+            viewer,
+            serde_json::json!([
+                { "resource": "cards", "action": "read" },
+                { "resource": "destinations", "action": "read" },
+                { "resource": "connections", "action": "read" },
+            ]),
+            "a built-in role trades retired operations for the ones that replace them"
+        );
+        for (cause, seed, _) in RETIRED_STATE
+            .iter()
+            .filter(|(cause, ..)| cause.starts_with("Card Trigger") || cause.starts_with("role "))
+        {
+            let statement = seed.replace(":tenant", &format!("'{}'", tenant.as_uuid()));
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                .execute(pool)
+                .await
+                .expect_err(cause);
         }
     }
 

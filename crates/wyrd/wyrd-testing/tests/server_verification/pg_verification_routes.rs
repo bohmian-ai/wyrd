@@ -670,7 +670,7 @@ async fn staging_refusal_recovers_the_same_enqueue_identity() {
 }
 
 /// Malformed and oversized bodies, an invalid Idempotency-Key, a caller
-/// without `verifier:run`, and a caller holding only an unrelated `operators:invoke` are refused
+/// without `verifier:run`, and a caller holding only an unrelated `destinations:invoke` are refused
 /// with stable codes before anything is staged, each authorization refusal
 /// auditing exactly one `verifier:run` denial; unknown and malformed
 /// execution reads are refused with their stable codes.
@@ -734,7 +734,7 @@ async fn enqueue_refusals_fail_before_staging() {
         vec![run_decision("denied")]
     );
     server
-        .seed_role("vr_operators_only", &[Permission::operator_invoke()])
+        .seed_role("vr_operators_only", &[Permission::destinations_invoke()])
         .await
         .expect("role seeds");
     let (operators_only, operators_only_jwt) =
@@ -1825,6 +1825,68 @@ async fn status_reads_audit_their_decisions() {
     server.shutdown().await.expect("test server shuts down");
 }
 
+/// One binding read, authentication included, issues the same statements
+/// whether the tenant holds the fixture's bindings or 50 more on the same
+/// owner, and serves its own cadence either way.
+///
+/// # Panics
+/// Panics when the server or fixture fails, a read is refused or serves
+/// another cadence, no statement is observed, or the count grows.
+#[tokio::test(flavor = "current_thread")]
+async fn binding_read_costs_the_same_however_many_bindings_exist() {
+    use tracing::Instrument as _;
+
+    let capture = wyrd_testing::StatementCapture::installed(&["binding.request", "get_binding"]);
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let fixture = Fixture::seed(&server).await;
+    let (_, reader) = user(&server, "vr-budget-reader", &["viewer"]).await;
+    let uri = format!(
+        "/v1/tenants/test-tenant-1/verification/bindings/{}",
+        fixture.ready_binding
+    );
+    let read = async || {
+        capture.take();
+        let (status, body) = get(&server, &reader, &uri)
+            .instrument(tracing::info_span!("binding.request"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["schedule"],
+            json!({ "cron": "0 2 * * *", "tz": "UTC" })
+        );
+        capture
+            .take()
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect::<Vec<_>>()
+    };
+    // Authentication reads are cached after the first request.
+    read().await;
+    let small = read().await;
+    assert!(
+        small
+            .iter()
+            .any(|sql| sql.contains("wyrd.verification_bindings")),
+        "the binding read is observed: {small:?}"
+    );
+    for n in 0..50 {
+        let (owner, _) = fixture
+            .seed
+            .release("vr-service", &format!("2.{n}.0"))
+            .await
+            .expect("owner version registers");
+        fixture
+            .seed
+            .bind_schedule(&owner, &owner, &fixture.drift, "0 3 * * *", Vec::new())
+            .await
+            .expect("binding projects");
+    }
+    assert_eq!(read().await, small, "the read does not grow with bindings");
+    server.shutdown().await.expect("test server shuts down");
+}
+
 /// Another tenant's rootless administrator, which Card admission lets
 /// attribute to any Card it can find, cannot read this tenant's binding or
 /// execution, nor execute its Verifier: each is indistinguishable from an
@@ -2328,7 +2390,7 @@ async fn direct_execution_waits_end_at_the_arrival_deadline() {
 
 /// Malformed, oversized, unknown, and non-Verifier executions and a Drift
 /// Verifier, which judges only scheduled windows, are refused with stable
-/// codes. A caller without `verifier:run`, holding only an unrelated `operators:invoke`, or
+/// codes. A caller without `verifier:run`, holding only an unrelated `destinations:invoke`, or
 /// granted only an unrelated Verifier UID is refused with one audited denial,
 /// while the subject's runtime account granted exactly that Verifier UID is
 /// allowed; nothing is ever enqueued.
@@ -2418,7 +2480,7 @@ async fn direct_execution_refusals_are_stable() {
         .await
         .expect("role seeds");
     for (role, permission, card) in [
-        ("vx_operators_only", Permission::operator_invoke(), None),
+        ("vx_operators_only", Permission::destinations_invoke(), None),
         (
             "vx_other_verifier",
             Permission::verifier_run_any(),
@@ -4047,7 +4109,7 @@ async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() 
     for (role, permission) in [
         ("id_executions", Permission::executions_read_any()),
         ("id_cards", Permission::card_read()),
-        ("id_operators", Permission::operator_invoke()),
+        ("id_operators", Permission::destinations_invoke()),
     ] {
         server
             .seed_role(role, &[permission])

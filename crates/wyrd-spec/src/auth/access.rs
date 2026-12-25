@@ -384,6 +384,10 @@ pub enum PermissionScopeKind {
     Tool,
     /// One saved analytics asset.
     Analytics,
+    /// One notification destination.
+    Destination,
+    /// One delivery connection.
+    Connection,
     /// One GitHub connection.
     GithubConnection,
 }
@@ -449,6 +453,10 @@ const ALL_OR_GATEWAY: &[PermissionScopeKind] =
 const ALL_OR_TOOL: &[PermissionScopeKind] = &[PermissionScopeKind::All, PermissionScopeKind::Tool];
 const ALL_OR_ANALYTICS: &[PermissionScopeKind] =
     &[PermissionScopeKind::All, PermissionScopeKind::Analytics];
+const ALL_OR_DESTINATION: &[PermissionScopeKind] =
+    &[PermissionScopeKind::All, PermissionScopeKind::Destination];
+const ALL_OR_CONNECTION: &[PermissionScopeKind] =
+    &[PermissionScopeKind::All, PermissionScopeKind::Connection];
 const ALL_OR_GITHUB_CONNECTION: &[PermissionScopeKind] = &[
     PermissionScopeKind::All,
     PermissionScopeKind::GithubConnection,
@@ -510,6 +518,14 @@ pub fn validate_operation_scope(
             (PermissionScope::Bifrost(_), PermissionScopeKind::Bifrost)
                 | (PermissionScope::Gateway(_), PermissionScopeKind::Gateway)
                 | (PermissionScope::Tool(_), PermissionScopeKind::Tool)
+                | (
+                    PermissionScope::Destination(_),
+                    PermissionScopeKind::Destination
+                )
+                | (
+                    PermissionScope::Connection(_),
+                    PermissionScopeKind::Connection
+                )
                 | (
                     PermissionScope::GithubConnection(_),
                     PermissionScopeKind::GithubConnection
@@ -650,35 +666,51 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         custom_role_eligible: true,
     },
     OperationDef {
-        resource: Resource::Operators,
+        resource: Resource::Destinations,
         action: Action::Read,
-        label: "Read Operators",
-        description: "Read redacted Operator connection metadata.",
-        compatible_scopes: ALL_ONLY,
+        label: "Read destinations",
+        description: "Read notification destinations: connection name, routing, and default message.",
+        compatible_scopes: ALL_OR_DESTINATION,
         custom_role_eligible: true,
     },
     OperationDef {
-        resource: Resource::Operators,
+        resource: Resource::Destinations,
         action: Action::Write,
-        label: "Write Operators",
-        description: "Create, update, rotate, and disable Operator connections.",
-        compatible_scopes: ALL_ONLY,
+        label: "Write destinations",
+        description: "Create, change, enable, disable, and remove notification destinations.",
+        compatible_scopes: ALL_OR_DESTINATION,
         custom_role_eligible: true,
     },
     OperationDef {
-        resource: Resource::Operators,
+        resource: Resource::Destinations,
         action: Action::Invoke,
-        label: "Invoke Operators",
-        description: "Invoke configured Operator connections.",
-        compatible_scopes: ALL_ONLY,
+        label: "Invoke destinations",
+        description: "Send through a destination and declare reactions that do. Workspace scope also covers HTTP reactions.",
+        compatible_scopes: ALL_OR_DESTINATION,
         custom_role_eligible: true,
     },
     OperationDef {
-        resource: Resource::Triggers,
+        resource: Resource::Connections,
+        action: Action::Read,
+        label: "Read connections",
+        description: "Read redacted delivery connection metadata, never secrets.",
+        compatible_scopes: ALL_OR_CONNECTION,
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Connections,
         action: Action::Write,
-        label: "Write Triggers",
-        description: "Create and manage Trigger activations.",
-        compatible_scopes: ALL_ONLY,
+        label: "Write connections",
+        description: "Create, update, rotate, and disable delivery connections.",
+        compatible_scopes: ALL_OR_CONNECTION,
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Connections,
+        action: Action::Use,
+        label: "Use connections",
+        description: "Attach a delivery connection to a destination or an HTTP reaction.",
+        compatible_scopes: ALL_OR_CONNECTION,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -1036,7 +1068,9 @@ mod tests {
     fn catalog_matches_compile_binding_and_custom_role_eligibility() {
         use super::{PermissionScopeKind, is_custom_role_operation, permission_catalog};
         use crate::auth::{BifrostPermissionScope, BifrostSchemaScope, PermissionScopeError};
-        use crate::ids::{AnalyticsAssetId, GithubConnectionId};
+        use crate::ids::{
+            AnalyticsAssetId, DestinationId, GithubConnectionId, OperatorConnectionId,
+        };
 
         let sample = |kind: PermissionScopeKind| match kind {
             PermissionScopeKind::All => PermissionScope::All,
@@ -1066,6 +1100,12 @@ mod tests {
             PermissionScopeKind::Analytics => {
                 PermissionScope::Analytics(AnalyticsAssetId::new_v7())
             }
+            PermissionScopeKind::Destination => {
+                PermissionScope::Destination(DestinationId::new_v7())
+            }
+            PermissionScopeKind::Connection => {
+                PermissionScope::Connection(OperatorConnectionId::new_v7())
+            }
             PermissionScopeKind::GithubConnection => {
                 PermissionScope::GithubConnection(GithubConnectionId::new_v7())
             }
@@ -1079,6 +1119,8 @@ mod tests {
             PermissionScopeKind::Gateway,
             PermissionScopeKind::Tool,
             PermissionScopeKind::Analytics,
+            PermissionScopeKind::Destination,
+            PermissionScopeKind::Connection,
             PermissionScopeKind::GithubConnection,
         ];
         for entry in permission_catalog().permissions {
@@ -1130,7 +1172,7 @@ mod tests {
         let viewer = [
             op(Resource::Cards, Action::Read),
             op(Resource::Executions, Action::Read),
-            op(Resource::Operators, Action::Read),
+            op(Resource::Destinations, Action::Read),
             op(Resource::Gateway, Action::Read),
             op(Resource::BifrostQuery, Action::Read),
         ];
@@ -1146,7 +1188,7 @@ mod tests {
             vec![
                 Permission::card_read(),
                 Permission::executions_read_any(),
-                Permission::operators_read(),
+                Permission::destinations_read(),
                 Permission::gateway_read(),
                 Permission::bifrost_query_read(),
             ]

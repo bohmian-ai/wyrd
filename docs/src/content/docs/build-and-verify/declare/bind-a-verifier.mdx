@@ -35,7 +35,7 @@ It lists the Service, its components, and each bound Verifier. A Verifier with n
 
 ## 2. Run a Verifier on a schedule
 
-A schedule judges samples your service recorded over time, such as request latency, instead of one request. Add `runs_on` with a Trigger:
+A schedule judges samples your service recorded over time, such as request latency, instead of one request. Add `runs_on` with a schedule:
 
 ```yaml title="latency-watch.yaml"
 apiVersion: wyrd/v1
@@ -54,31 +54,17 @@ Only a Verifier whose inputs are `samples` can run on a schedule. The [drift rec
 
 ## 3. React to a failure
 
-Add `on_failure` with the Operators to run after a `failed` verdict:
-
-<Tabs>
-<Tab label="latency-watch.yaml">
+Add `on_failure` with the reactions to send after a `failed` verdict:
 
 <CodeFromFile file="fixtures/cards/scheduled_drift_alerts_operator/latency-watch.yaml" lang="yaml" title="latency-watch.yaml" />
 
-</Tab>
-<Tab label="daily.yaml">
+Each day at midnight UTC, the server judges the day's `latency` samples and, on a `failed` verdict, posts to the on-call hook. A reaction is either an `http` request or a workspace `destination`. Declaring any reaction needs `destinations:invoke`, and an `http` request that names a connection also needs `connections:use` on it.
 
-<CodeFromFile file="fixtures/cards/scheduled_drift_alerts_operator/daily.yaml" lang="yaml" title="daily.yaml" />
-
-</Tab>
-<Tab label="alert-on-call.yaml">
-
-<CodeFromFile file="fixtures/cards/scheduled_drift_alerts_operator/alert-on-call.yaml" lang="yaml" title="alert-on-call.yaml" />
-
-</Tab>
-</Tabs>
-
-The Trigger now lives in its own file, so several bindings can share it. Each day at midnight UTC, the server judges the day's `latency` samples and, on a `failed` verdict, posts to the on-call hook. Declaring an `on_failure` binding needs the `operators:invoke` permission.
+A schedule and its reactions belong to this binding in this version of the Service. To change them, edit the file and declare a new version; the earlier version keeps what it declared.
 
 <Aside type="note" title="Judge a whole conversation">
 
-A `group_end` Trigger judges every turn sharing a `group_id` once the conversation goes quiet, and `on_verdict_change` runs Operators when that verdict changes. See the [grouped recipe](/build-and-verify/verify/verifier-recipes/#grouped-session).
+A `group_end` binding judges every turn sharing a `group_id` once the conversation goes quiet, and `on_verdict_change` sends its reactions when that verdict changes. See the [grouped recipe](/build-and-verify/verify/verifier-recipes/#grouped-session).
 
 </Aside>
 
@@ -87,9 +73,9 @@ A `group_end` Trigger judges every turn sharing a `group_id` once the conversati
 | Field | Required | Holds |
 | --- | --- | --- |
 | `verifier` | Yes | A path to the Verifier's file, or a declared Verifier |
-| `runs_on` | No | A `schedule` or `group_end` Trigger, or `pull_request` on a [Repository](/build-and-verify/declare/declare-a-repository/), as a path, a declared Trigger, or inline. Absent, only your code runs the Verifier |
-| `on_failure` | No | Operators to run after a `failed` verdict. Not allowed with `group_end` |
-| `on_verdict_change` | No | Operators to run when a `group_end` verdict changes |
+| `runs_on` | No | A `schedule` or `group_end` activation, or `pull_request` on a [Repository](/build-and-verify/declare/declare-a-repository/). Absent, only your code runs the Verifier |
+| `on_failure` | No | Reactions to send after a `failed` verdict. Not allowed with `group_end` |
+| `on_verdict_change` | No | Reactions to send when a `group_end` verdict changes |
 
 Any other field is rejected.
 
@@ -100,7 +86,7 @@ Any other field is rejected.
 | `WYRD_SDK_404_UNKNOWN_VERIFIER` from `verify` or `submit` | Call it on the Service or component that binds it, or add the binding |
 | `WYRD_SPEC_400_DUPLICATE_VERIFICATION_BINDING` | The same Verifier is bound twice on one subject: remove one |
 | `WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH` | A schedule is set on a Verifier that doesn't judge `samples`: remove `runs_on` and call it from code |
-| `WYRD_PERMISSION_403_DENIED_RBAC` when you declare | Declare `on_failure` with a credential that has `operators:invoke` |
+| `WYRD_PERMISSION_403_DENIED_RBAC` when you declare | Declare `on_failure` with a credential that has `destinations:invoke` |
 
 ## Next
 

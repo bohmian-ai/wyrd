@@ -1,9 +1,9 @@
-"""A scheduled drift check over submitted samples fails and its Operator alerts the on-call hook.
+"""A scheduled drift check over submitted samples fails and its reaction alerts the on-call hook.
 
 The story follows the full scheduled lifecycle: register the baseline and the
 ``latency-watch`` Service, let the real fitter fit the baseline,
 ``observe.submit`` the samples, make the schedule due, read the retained
-result back, and receive the ``alert-on-call`` Operator's delivery exactly
+result back, and receive the binding's delivery exactly
 once on the origin, and with the bearer token, of the ``on-call-hooks``
 connection. A passing or empty window alerts no one. A second Service,
 ``latency-steady``, control-charts the same latency against its fitted SPC
@@ -48,7 +48,7 @@ QUIET_SECONDS = 5.0
 """How long the story listens for an alert that must not arrive."""
 
 HOOK = "/hooks/latency-shift"
-"""The path the Operator posts to on the connection's origin."""
+"""The path the reaction posts to on the connection's origin."""
 
 
 class Origin(BaseModel):
@@ -72,7 +72,7 @@ def assert_quiet(watch: Watch) -> None:
     assert watch.hooks.to(HOOK) == []
 
 
-def test_failed_schedule_alerts_its_operator_on_the_connection_origin(
+def test_failed_schedule_alerts_on_the_connection_origin(
     latency_watch: Watch,
 ) -> None:
     submit(latency_watch, [99] * 100)
@@ -158,9 +158,9 @@ def test_ready_spc_baseline_charts_a_scheduled_window(latency_steady: Watch) -> 
     ) == (5, 4, 49.5, 4, 0), chart
 
 
-def test_path_only_operator_without_connection_is_refused(cards: Cards) -> None:
+def test_path_only_reaction_without_connection_is_refused(cards: Cards) -> None:
     with pytest.raises(WyrdError) as raised:
-        cards.declare_from_path(FIXTURES / "invalid/operator-path-without-connection.yaml")
+        cards.declare_from_path(FIXTURES / "invalid/reaction-path-without-connection/service.yaml")
     assert raised.value.code == "WYRD_SPEC_400_INVALID_OPERATOR"
 
 

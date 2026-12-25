@@ -200,7 +200,7 @@ pub(super) fn operations() -> &'static Catalog<Operation> {
             .chain(write(
                 operators::write_descriptors(),
                 operators::may_manage,
-                &[&["operators:write"]],
+                &[&["connections:write"]],
             ))
             .chain(write(
                 github::write_descriptors(),

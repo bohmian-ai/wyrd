@@ -1243,6 +1243,9 @@ impl HistoryReader {
         &self,
         runs: &[(Uuid, DateTime<Utc>)],
     ) -> Result<HashMap<Uuid, Vec<RunCardRow>>, WyrdError> {
+        if runs.is_empty() {
+            return Ok(HashMap::new());
+        }
         let batches = self.rows(Self::run_cards_sql(runs)).await?;
         let mut cards: HashMap<Uuid, Vec<RunCardRow>> = HashMap::new();
         for batch in &batches {
@@ -1494,25 +1497,35 @@ impl HistoryReader {
     }
 
     /// The query for every registered Card each of `runs` recorded in
-    /// `bifrost.experiments.run_cards`, scoped by their `run_started_at`.
+    /// `bifrost.experiments.run_cards`, paired with each Run's exact
+    /// `run_started_at`.
     fn run_cards_sql(runs: &[(Uuid, DateTime<Utc>)]) -> (String, Binds) {
         let mut binds = Binds::default();
-        let (ids, starts): (Vec<Uuid>, Vec<DateTime<Utc>>) = runs.iter().copied().unzip();
-        let scope = Scope::Runs(&ids).bind(&mut binds).on("history");
-        let starts: Vec<String> = starts
-            .iter()
-            .map(|at| {
+        if runs.is_empty() {
+            return (
                 format!(
-                    "to_timestamp_micros({})",
-                    binds.bind(QueryParam::Int(at.timestamp_micros()))
+                    "SELECT {RUN_ID}, card_uid, card_kind, card_name, card_version, recorded_at \
+                       FROM bifrost.experiments.run_cards AS history \
+                      WHERE false"
+                ),
+                binds,
+            );
+        }
+        let pairs: Vec<String> = runs
+            .iter()
+            .map(|(id, at)| {
+                let id_bind = binds.text(&id.to_string());
+                let at_bind = binds.bind(QueryParam::Int(at.timestamp_micros()));
+                format!(
+                    "(history.{RUN_ID} = {id_bind} AND history.{RUN_STARTED_AT} = to_timestamp_micros({at_bind}))"
                 )
             })
             .collect();
         let sql = format!(
             "SELECT {RUN_ID}, card_uid, card_kind, card_name, card_version, recorded_at \
                FROM bifrost.experiments.run_cards AS history \
-              WHERE {scope} AND history.{RUN_STARTED_AT} IN ({})",
-            starts.join(", "),
+              WHERE {}",
+            pairs.join(" OR "),
         );
         (sql, binds)
     }

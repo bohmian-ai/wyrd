@@ -64,6 +64,18 @@ import type {
   Finding,
   FindingFeedbackPage,
   FindingFeedbackQuery,
+  GatewayControlsView,
+  GatewayDeploymentsView,
+  GatewayFallbackPolicy,
+  GatewayGovernancePatch,
+  GatewayOverviewView,
+  GatewayPriceRetirement,
+  GatewayPriceVersionWrite,
+  GatewayPricingView,
+  GatewayUsageModelsRequest,
+  GatewayUsageModelsResponse,
+  GatewayUsageSummaryRequest,
+  GatewayUsageSummaryResponse,
   GatewayViewQuery,
   GetCardResponse,
   HomeServicesRequest,
@@ -121,16 +133,18 @@ import type {
   PasswordResetCodeRequest,
   PasswordResetRequest,
   PasswordSignupRequest,
-  PlatformBrowserSessionView,
-  PlatformCallbackRequest,
   MetricsQueryRequest,
   MetricsQueryResponse,
+  PlatformBrowserSessionView,
+  PlatformCallbackRequest,
   PlatformOverview,
   PlatformPasswordLoginRequest,
   PlatformPasswordReauthRequest,
   PlatformPrincipalListResponse,
   PlatformPrincipalQuery,
   PlatformSignInMethods,
+  PrincipalChoicePage,
+  PrincipalChoiceQuery,
   ProofStatusResponse,
   ProviderCredentialInventory,
   ProviderCredentialView,
@@ -147,6 +161,8 @@ import type {
   ReservedTenant,
   ReserveTenantRequest,
   ResolvedShortLink,
+  RoleList,
+  RoleQuery,
   RumExplorer,
   RumExplorerQuery,
   SelectAnalyticsHomeRequest,
@@ -1691,6 +1707,129 @@ export async function getShortLink(
   );
   if (typeof raw.link_id !== 'string' || typeof raw.route_kind !== 'string') malformed(200);
   return raw as unknown as ResolvedShortLink;
+}
+
+/* ── Gateway administration ────────────────────────────────────────────── */
+
+/** `GET /v1/tenants/{tenantKey}/admin/gateway/views/{view}` (200), whose `list` is one page of what it shows. */
+async function getGatewayView(
+  tenantKey: string,
+  view: 'overview' | 'deployments' | 'controls' | 'pricing',
+  list: 'deployments' | 'models',
+  query: GatewayViewQuery,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const qs = encodeQuery([
+    ['after', query.after],
+    ['model', query.model],
+    ['before', query.before],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/admin/gateway/views/${view}${qs}`), 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw[list])) malformed(200);
+  return raw;
+}
+
+export async function getGatewayOverviewView(tenantKey: string, query: GatewayViewQuery, signal?: AbortSignal) {
+  return (await getGatewayView(tenantKey, 'overview', 'deployments', query, signal)) as unknown as GatewayOverviewView;
+}
+
+export async function getGatewayDeploymentsView(tenantKey: string, query: GatewayViewQuery, signal?: AbortSignal) {
+  return (await getGatewayView(tenantKey, 'deployments', 'deployments', query, signal)) as unknown as GatewayDeploymentsView;
+}
+
+export async function getGatewayControlsView(tenantKey: string, query: GatewayViewQuery, signal?: AbortSignal) {
+  return (await getGatewayView(tenantKey, 'controls', 'deployments', query, signal)) as unknown as GatewayControlsView;
+}
+
+export async function getGatewayPricingView(tenantKey: string, query: GatewayViewQuery, signal?: AbortSignal) {
+  return (await getGatewayView(tenantKey, 'pricing', 'models', query, signal)) as unknown as GatewayPricingView;
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary` (200). */
+export async function postGatewayUsageSummary(
+  tenantKey: string,
+  body: GatewayUsageSummaryRequest,
+  signal?: AbortSignal,
+): Promise<GatewayUsageSummaryResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/usage/summary'), 200, { body, signal }),
+    200,
+  );
+  if (raw.section !== body.section) malformed(200);
+  return raw as unknown as GatewayUsageSummaryResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/usage/models` (200). */
+export async function postGatewayUsageModels(
+  tenantKey: string,
+  body: GatewayUsageModelsRequest,
+  signal?: AbortSignal,
+): Promise<GatewayUsageModelsResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/usage/models'), 200, { body, signal }),
+    200,
+  );
+  if (!Array.isArray(raw.models)) malformed(200);
+  return raw as unknown as GatewayUsageModelsResponse;
+}
+
+/** `PATCH /v1/tenants/{tenantKey}/admin/gateway/governance-policy` (200): replaces only the sections `body` names. */
+export async function patchGatewayGovernance(tenantKey: string, body: GatewayGovernancePatch): Promise<void> {
+  await sendSameOrigin('PATCH', tenantApi(tenantKey, '/admin/gateway/governance-policy'), 200, { body });
+}
+
+/** `PUT /v1/tenants/{tenantKey}/admin/gateway/fallback-policy` (200). */
+export async function putGatewayFallback(tenantKey: string, body: GatewayFallbackPolicy): Promise<void> {
+  await sendSameOrigin('PUT', tenantApi(tenantKey, '/admin/gateway/fallback-policy'), 200, { body });
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices` (201). */
+export async function postGatewayModelPrice(tenantKey: string, body: GatewayPriceVersionWrite): Promise<void> {
+  await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/model-prices'), 201, { body });
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices/retire` (200). */
+export async function postGatewayPriceRetirement(tenantKey: string, body: GatewayPriceRetirement): Promise<void> {
+  await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/model-prices/retire'), 200, { body });
+}
+
+/* ── Principals and roles to choose from ───────────────────────────────── */
+
+/** `GET /v1/tenants/{tenantKey}/principals/choices` (200). */
+export async function getPrincipalChoices(
+  tenantKey: string,
+  query: PrincipalChoiceQuery,
+  signal?: AbortSignal,
+): Promise<PrincipalChoicePage> {
+  const qs = encodeQuery([
+    ['after', query.after],
+    ['ids', query.ids],
+    ['limit', query.limit],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/principals/choices${qs}`), 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw.choices)) malformed(200);
+  return raw as unknown as PrincipalChoicePage;
+}
+
+/** `GET /v1/tenants/{tenantKey}/access/roles` (200). */
+export async function listRoles(tenantKey: string, query: RoleQuery, signal?: AbortSignal): Promise<RoleList> {
+  const qs = encodeQuery([
+    ['q', query.q],
+    ['name', query.name],
+    ['after', query.after],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/access/roles${qs}`), 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw.roles)) malformed(200);
+  return raw as unknown as RoleList;
 }
 
 /* ── Platform console ───────────────────────────────────────────────────── */

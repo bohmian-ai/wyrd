@@ -99,3 +99,20 @@ usage journeys, and 4/4 Chromium usage cases. Merged cleanly with `79bc0a7c46`
 and reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
 `check:deps`, `check:tenant-isolation`, clippy, and `pg_openapi_contract`.
 Evidence is recorded in [TASK-026-usage.md](tasks/TASK-026-usage.md).
+
+## TASK-023 · Gateway
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `a4e72b8916d49f47e39fbbafc58ca792ebd73020` (code
+`c089c83b86e6a98e78d6c86c09f9dc077169f11a`, base
+`576cc7bd400311849399010beb42a27482bddd1a`) after closing all Round-1–3
+findings (`F-01`–`F-07`) and landing PR `#264` (`8ed9fcd660`) authorizing
+`kind` in `GET /principals/choices`. Verified with `fmt:check`, `codegen:check`,
+`ui:check`, `check:deps`, `check:tenant-isolation`, clippy `-D warnings` on
+affected crates, `principal_directory` EXPLAIN/no-sort tests,
+`pg_principal_roles::principal_choices_page_and_resolve_referenced_ids`,
+Gateway server journeys, and Board UI Gateway cases (`2462`, `2582` GW slice).
+Merged cleanly with `5d612893f3` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, clippy on touched crates, and
+`pg_openapi_contract`. Evidence is recorded in
+[TASK-023-gateway.md](tasks/TASK-023-gateway.md).

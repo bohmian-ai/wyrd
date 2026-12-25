@@ -963,11 +963,14 @@ async fn list_principal_choices_route(
     rows.truncate(limit as usize);
     let choices: Vec<PrincipalChoice> = rows
         .into_iter()
-        .map(|row| PrincipalChoice {
-            principal_id: PrincipalId::new(row.id),
-            label: row.label,
+        .map(|row| {
+            Ok(PrincipalChoice {
+                principal_id: PrincipalId::new(row.id),
+                kind: assignable_kind(&row.kind)?,
+                label: row.label,
+            })
         })
-        .collect();
+        .collect::<Result<_, WyrdErrorResponse>>()?;
     let next = if more {
         choices.last().map(|last| last.principal_id)
     } else {

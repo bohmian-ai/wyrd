@@ -44,17 +44,20 @@ import {
   PanelTop,
   ScrollText,
   Search,
+  Server,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   SquareTerminal,
   Sun,
   Table2,
   User,
+  Wallet,
   Waypoints,
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
-import type { ObserveTab, QueryTab } from '../lib/investigation';
+import type { GatewayTab, ObserveTab, QueryTab } from '../lib/investigation';
 import { initials } from '../lib/format';
 import type { RecentEntry } from '../lib/session';
 import {
@@ -73,8 +76,8 @@ type ShellSection = {
   readonly label: string;
   readonly suffix: string;
   readonly icon: LucideIcon;
-  /** Observe and Bifrost each keep their sections in one route's `tab` search value. */
-  readonly tab?: ObserveTab | QueryTab;
+  /** Observe, Gateway and Bifrost each keep their sections in one route's `tab` search value. */
+  readonly tab?: ObserveTab | GatewayTab | QueryTab;
   /** Fixed search for a section that is a filtered view of another product's route. */
   readonly search?: Readonly<Record<string, string>>;
   /** Breadcrumb text, when it differs from `label`. */
@@ -139,7 +142,12 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     label: 'Gateway',
     suffix: '/settings/gateway',
     icon: Waypoints,
-    sections: [{ label: 'Gateway', suffix: '/settings/gateway', icon: Waypoints, crumb: 'Overview' }],
+    sections: [
+      { label: 'Overview', suffix: '/settings/gateway', icon: LayoutGrid, tab: 'overview' },
+      { label: 'Deployments', suffix: '/settings/gateway', icon: Server, tab: 'deployments' },
+      { label: 'Controls', suffix: '/settings/gateway', icon: SlidersHorizontal, tab: 'controls' },
+      { label: 'Pricing', suffix: '/settings/gateway', icon: Wallet, tab: 'pricing' },
+    ],
   },
   {
     id: 'bifrost',
@@ -178,6 +186,7 @@ function productAt(path: string): RailProduct | undefined {
 
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
+  if (product?.id === 'gateway') return product.sections.find((section) => section.tab === (tab ?? 'overview'));
   if (product?.id === 'settings') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
   if (product?.id !== 'observe') return product?.sections[0];
   if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
@@ -199,7 +208,7 @@ function sidebarGroups(product: RailProduct): { product: RailProduct; heading: s
 function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
   if (!product) return 'Shared link';
   if (under(path, '/verify/executions')) return 'Execution';
-  return section?.crumb ?? section?.label;
+  return section?.label;
 }
 
 const DESKTOP = '(min-width: 1280px)';

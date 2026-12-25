@@ -8,15 +8,17 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 
 /// Every operation added since the tenant mount, as it is served: tenant
 /// discovery and permissions, cancelling a platform re-authentication,
-/// workspace reservation, the Home, Observe, usage summary and Verify reads,
-/// short links, and Bifrost bulk load.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 35] = [
+/// workspace reservation, the Home, Gateway usage, Observe, usage summary and
+/// Verify reads, short links, and Bifrost bulk load.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 37] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
     "POST /platform/tenants/{tenant_id}/owner-invitation",
     "DELETE /platform/tenants/{tenant_id}/owner-invitation",
     "GET /v1/access/permissions",
+    "POST /v1/tenants/{tenantKey}/admin/gateway/usage/models",
+    "POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary",
     "POST /v1/tenants/{tenantKey}/analytics/home/services",
     "POST /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/bulk-load",
     "POST /v1/tenants/{tenantKey}/observe/attributes",

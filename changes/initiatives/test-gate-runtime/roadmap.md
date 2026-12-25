@@ -4,7 +4,7 @@ Status: finalized
 
 **[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification.
 
-**[CI recovery](../../active/ci-recovery/design/notes.md) is the next change.** The [recovery specification](../../active/ci-recovery/spec.md) retains five requirements. The [revised tasks](../../active/ci-recovery/tasks/) are proposed. The first repair restores [locked startup](../../active/ci-recovery/design/notes.md#locked-startup) from the merged baseline. Subsequent recovery PRs use the same packet until normal PR and nightly verification are trustworthy.
+**[CI recovery](../../active/ci-recovery/spec.md) closed on December 25, 2026 under a maintainer waiver.** The [landed evidence](#landed-evidence) has the runs, coverage, cost and open failures. The packet stays active until its final change review. [Selection](#2-selection) is next.
 
 ## How to use this roadmap
 
@@ -24,7 +24,18 @@ Land each independently verified repair as soon as its outcome is proven. Follow
 | Visible time and cost | From the first recovered runs, report phase times, retries, skips, last finish and runner-minutes in existing summaries. Fix required failures at their owners. | REQ-03, REQ-15 |
 | Nightly operational | After normal PR CI passes, obtain authorization to re-enable nightly and verify the full run and extra checks. Retire temporary diagnosis once the affected builds are proven. | REQ-02, REQ-03 and initiative |
 
-Close recovery with links to green normal PR and complete nightly runs showing restored coverage. The temporary exception expires here. Keep broad coverage until [selection checks](design.md#what-a-passing-check-means) establish that every required job still runs.
+### Landed evidence
+
+[TASK-009](../../active/ci-recovery/tasks/TASK-009-nightly-and-recovery-exit.md#execution-record) holds the full record.
+
+- **Repairs.** PRs [#253](https://github.com/bohmian-ai/wyrd/pull/253), [#254](https://github.com/bohmian-ai/wyrd/pull/254), [#255](https://github.com/bohmian-ai/wyrd/pull/255), [#256](https://github.com/bohmian-ai/wyrd/pull/256), [#257](https://github.com/bohmian-ai/wyrd/pull/257), [#258](https://github.com/bohmian-ai/wyrd/pull/258), [#259](https://github.com/bohmian-ai/wyrd/pull/259), [#260](https://github.com/bohmian-ai/wyrd/pull/260) and [#276](https://github.com/bohmian-ai/wyrd/pull/276) are on `main`.
+- **Normal PR CI passed.** Full runs [51780746690](https://github.com/bohmian-ai/wyrd/actions/runs/51780746690) (tree of `b78fdb0316`) and [51716181998](https://github.com/bohmian-ai/wyrd/actions/runs/51716181998) (tree of `f671ec7e72`) each passed all 19 required jobs, including SDK platforms and images.
+- **Coverage is accounted for.** Of 12,777 baseline cases, 12,731 passed, 45 were renamed, moved or removed in review, and one skips because CI lacks the external example repositories. Another 27 cases passed. All 57 ordinary Oracle cases ran and passed.
+- **Nightly is active, with one job waived.** Run [51793275345](https://github.com/bohmian-ai/wyrd/actions/runs/51793275345) on `b78fdb0316` passed 8 of 9 jobs, including the isolated Postgres checks. `gate:rust:families` failed one test on attempt 1 and lost its runner on attempt 2. Attempt 3 was unfinished when recorded. The maintainer accepted the same shard's pass on the identical tree in run 51780746690 instead.
+- **Still open: `gate:rust:families` has not passed on `main`.** Push runs [51779539471](https://github.com/bohmian-ai/wyrd/actions/runs/51779539471) and [51793213857](https://github.com/bohmian-ai/wyrd/actions/runs/51793213857) also failed it. Six different tests failed once each across the three runs. Their owners must fix them. [Execution](#4-execution) owns splitting the shard.
+- **Cost baseline.** Full PR: 102m03s and 720.9 runner-minutes in one attempt, or 849.7 runner-minutes over two attempts. Nightly: 576.4 runner-minutes before attempt 3, final figure unknown. A documentation-only PR took 0m51s and 0.7 runner-minutes. No scoped product PR has been measured.
+
+The [temporary recovery exception](design.md#temporary-ci-recovery-policy) is closed and cannot excuse a red result in later stages. Keep broad coverage until [selection checks](design.md#what-a-passing-check-means) establish that every required job still runs.
 
 ## 2. Selection
 

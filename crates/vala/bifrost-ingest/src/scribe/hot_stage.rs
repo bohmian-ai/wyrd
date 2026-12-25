@@ -190,7 +190,7 @@ pub struct StagedMemberFacts {
     raw_bytes: u64,
     /// Instant the member was staged, which orders dwell after a restart.
     ready_at: DateTime<Utc>,
-    /// The member's accepted ingress by ingestion hour and source, computed
+    /// The member's accepted ingress by acceptance instant and source, computed
     /// before encoding; `None` for a table the meter excludes and for a run
     /// staged before metering began, which contributes no backfill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -414,7 +414,7 @@ impl StagedMember {
             summary
                 .entries
                 .iter()
-                .map(|entry| entry.hour_start_micros)
+                .map(|entry| entry.accepted_at_micros)
                 .min()
                 .and_then(DateTime::from_timestamp_micros)
         });
@@ -2262,7 +2262,7 @@ mod tests {
         let summary = crate::usage::UsageSummary {
             meter_version: USAGE_METER_VERSION,
             entries: vec![crate::usage::UsageEntry {
-                hour_start_micros: 1_764_000_000_000_000,
+                accepted_at_micros: 1_764_000_000_000_000,
                 source: UsageSource::CustomData,
                 bytes: 512,
                 rows: 4,

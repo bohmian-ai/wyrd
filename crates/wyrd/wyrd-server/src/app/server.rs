@@ -956,6 +956,18 @@ impl BoundServer {
                 "Scribe outbox did not drain before the shutdown deadline"
             );
         }
+        // Every fact is now durable or lost, so this server's storage record
+        // is complete or a gap. Without the close it expires as a gap.
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.state.storage_producer.close(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "storage producer could not be closed"),
+            Err(_) => tracing::warn!("storage producer did not close before the deadline"),
+        }
         #[cfg(any(test, feature = "test-support"))]
         if shutdown_deadline_active(deadline)
             && let Some(probe) = &self.shutdown_probe

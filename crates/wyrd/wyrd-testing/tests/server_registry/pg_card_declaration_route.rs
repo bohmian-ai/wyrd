@@ -34,7 +34,7 @@ use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::ids::{CardName, CardUid, DataTenantId};
 use wyrd_spec::reference::{CardRef, InlineableRef};
 use wyrd_spec::registry::{CardLifecycleStatus, CardListOrder, DeclarationOutcomeKind};
-use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
+use wyrd_spec::storage::{EffectTime, ObjectDetail, ObjectState, UploadId};
 use wyrd_sql::queries::cards::{get_card_by_uid, lock_version_line};
 use wyrd_sql::queries::verification::{InactivityTimeout, binding_activity};
 use wyrd_sql::queries::verifier_executions::{
@@ -4684,7 +4684,7 @@ async fn reactions_cost_the_same_however_many_are_declared() {
         .map(|name| json!({ "kind": "destination", "destination": name }))
         .collect();
     assert_eq!(
-        reaction_costs(&server, &capture, &jwt, "vb-alerts", &alerts).await,
+        reaction_costs(&server, capture, &jwt, "vb-alerts", &alerts).await,
         (2, 2, 1)
     );
 
@@ -4731,7 +4731,7 @@ async fn reactions_cost_the_same_however_many_are_declared() {
         panic!("user bootstrap returned a non-user principal");
     };
     assert_eq!(
-        reaction_costs(&server, &capture, &jwt, "vb-hooks", &hooks).await,
+        reaction_costs(&server, capture, &jwt, "vb-hooks", &hooks).await,
         (0, 2, 0)
     );
     server.shutdown().await.expect("test server shuts down");
@@ -7153,7 +7153,7 @@ async fn deleted_objects_survive_completion_replay() {
                 11,
                 ObjectDetail {
                     intake_id: Some("unowned-intake".to_owned()),
-                    recorded_at: Some(completed_at),
+                    time: EffectTime::At(completed_at),
                     ..ObjectDetail::default()
                 },
             )
@@ -7226,7 +7226,7 @@ async fn deleted_objects_survive_completion_replay() {
             29,
             ObjectDetail {
                 intake_id: Some("archived-intake".to_owned()),
-                recorded_at: Some(old),
+                time: EffectTime::At(old),
                 ..ObjectDetail::default()
             },
         )
@@ -7350,7 +7350,7 @@ async fn deleted_objects_survive_completion_replay() {
                         .encode(sha2::Sha256::digest(prompt.artifact)),
                 ),
                 content_type: Some("text/plain".to_owned()),
-                recorded_at: Some(completed_at),
+                time: EffectTime::At(completed_at),
                 ..ObjectDetail::default()
             },
         )
@@ -7702,18 +7702,13 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
         .expect("policy write builds");
     let (status, body) = send_json(server, &admin, request).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    {
-        let now = chrono::Utc::now();
-        let hour =
-            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
-        wyrd_server_registry::storage::reconciler::StorageReconciler::new(
-            server.state().registry().clone(),
-            server.operator_pool(),
-        )
-        .reconcile_tenant(tenant, hour, now)
-        .await
-        .expect("storage reconciler refreshes summary before admission check");
-    }
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(tenant)
+    .await
+    .expect("storage reconciler refreshes summary before admission check");
 
     let refused = plan_until(server, &prompt.jwt, b"next File", false).await;
     assert_eq!(
@@ -7739,18 +7734,13 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(!root.join(&stored).exists());
     wait_file_unserved(server, &file).await;
-    {
-        let now = chrono::Utc::now();
-        let hour =
-            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
-        wyrd_server_registry::storage::reconciler::StorageReconciler::new(
-            server.state().registry().clone(),
-            server.operator_pool(),
-        )
-        .reconcile_tenant(tenant, hour, now)
-        .await
-        .expect("storage reconciler refreshes summary after deletion");
-    }
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(tenant)
+    .await
+    .expect("storage reconciler refreshes summary after deletion");
     plan_until(server, &prompt.jwt, b"next File", true).await;
     assert!(
         root.join(&card_path).exists(),

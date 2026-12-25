@@ -1146,8 +1146,8 @@ async fn accepted_events_and_source_maps_count_once_in_usage() {
 
     let map_bytes = u64::try_from(MAP.len()).expect("map length");
     assert_eq!(
-        after.storage.standalone_bytes,
-        before.storage.standalone_bytes + map_bytes,
+        standalone(&after),
+        standalone(&before) + map_bytes,
         "the uploaded map is stored once as a standalone object"
     );
     assert!(
@@ -1179,10 +1179,23 @@ async fn accepted_events_and_source_maps_count_once_in_usage() {
         .expect("map deletes");
     let deleted = read().await;
     assert_eq!(
-        deleted.storage.standalone_bytes, before.storage.standalone_bytes,
+        standalone(&deleted),
+        standalone(&before),
         "deleting the map frees its storage"
     );
     deployment.shutdown().await;
+}
+
+/// The standalone bytes `report` says are stored now.
+///
+/// # Panics
+/// Panics when the report has no capacity measurement.
+fn standalone(report: &UsageReport) -> u64 {
+    report
+        .storage
+        .as_ref()
+        .expect("current storage is measured")
+        .standalone_bytes
 }
 
 /// A stored row count.

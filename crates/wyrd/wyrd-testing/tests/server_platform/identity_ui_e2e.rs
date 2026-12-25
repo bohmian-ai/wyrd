@@ -5,7 +5,7 @@
 //! Account (`board_ui_journey`), onboarding (`onboarding_ui_journey`),
 //! the platform console (`platform_ui_journey`),
 //! multi-replica SSO (`production_ui_journey`), direct container identity
-//! (`production_ui_container_journey`), and direct Rust usage verification
+//! (`production_ui_container_journey`), and the Settings usage report
 //! (`usage_ui_journey`). Zero Node BFF or bundled NGINX is started.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +65,8 @@ const SECRETS_CASE: &str =
     "Each owner replaces or renews its own stored secret and keeps its settings";
 /// The password of each board/account tenant's local User, `<service>-human`.
 const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
+/// The password of the usage workspace's local Users.
+const USAGE_PASSWORD: &str = "usage journey human password 2026";
 /// The client-address header trusted ingress supplies.
 const CLIENT_ADDRESS_HEADER: &str = "x-real-ip";
 
@@ -132,6 +134,11 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Registry exact Card links and version bindings",
     "Registry file previews and downloads",
     "Registry Service charts and scoped Verify",
+    "Gateway overview frozen window and independent sections",
+    "Gateway controls independent drafts and principal budgets",
+    "Gateway controls two waves, exact amounts and newer edits",
+    "Gateway pages at every width and theme",
+    "Gateway deployments and negotiated prices",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.
@@ -147,6 +154,8 @@ pub(crate) enum ActiveUiSuite {
     Platform,
     /// Multi-replica Rust SSO and credential journeys (`tests/production-auth.integration.test.ts`).
     ProductionAuth,
+    /// Settings usage report journeys (`tests/usage.integration.test.ts`).
+    Usage,
 }
 
 impl ActiveUiSuite {
@@ -158,6 +167,7 @@ impl ActiveUiSuite {
             Self::Onboarding => "tests/onboarding.integration.test.ts",
             Self::Platform => "tests/platform.integration.test.ts",
             Self::ProductionAuth => "tests/production-auth.integration.test.ts",
+            Self::Usage => "tests/usage.integration.test.ts",
         }
     }
 
@@ -168,6 +178,7 @@ impl ActiveUiSuite {
             Self::Onboarding => "WYRD_UI_ONBOARDING",
             Self::Platform => "WYRD_UI_PLATFORM",
             Self::ProductionAuth => "WYRD_UI_JOURNEY",
+            Self::Usage => "WYRD_UI_USAGE",
         }
     }
 }
@@ -296,6 +307,11 @@ const PLATFORM_CASES: &[&str] = &[
     "an operator hands over, replaces, mails and resends a first administrator's invitation",
     "platform directories page, filter and administer from one bounded read",
     "a shared provider is offered only after its exact revision is tested and turned on",
+    "configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view",
+    "unconfigured telemetry: the page says so and reads nothing more",
+    "a refused telemetry status reads nothing further until access returns",
+    "a visible page refreshes metrics alone, never twice at once and never while hidden",
+    "an operational trace opens and returns with no customer data in any answer or view",
     "platform pages fit the approved studies in both themes and at every width",
 ];
 
@@ -313,6 +329,30 @@ const ONBOARDING_CASES: &[&str] = &[
     "a Google proof without a verified email confirms one by mail and creates the same attempt",
     "a configured challenge refuses a failed token, and the fresh token creates one workspace",
 ];
+
+/// Active usage Chromium cases that read a working deployment.
+const USAGE_AVAILABLE_CASES: &[&str] = &[
+    "available: a usage-only member reads, switches and exports exact usage for each month",
+    "available: a viewer without usage:read sees a refusal, never zero",
+    "available: bytes past 2^53 stay exact in the totals, the table and the export",
+];
+
+/// Active usage Chromium cases that read a deployment without accounting.
+const USAGE_UNAVAILABLE_CASES: &[&str] =
+    &["unavailable: unreadable accounting is a problem, never zero"];
+
+/// Every case of the Identity family, which one `WYRD_UI_FILTER` selects from.
+fn identity_family() -> Vec<&'static str> {
+    [
+        PRODUCTION_AUTH_CASES,
+        ONBOARDING_CASES,
+        PLATFORM_CASES,
+        ACCOUNT_PROVIDER_CASES,
+        USAGE_AVAILABLE_CASES,
+        USAGE_UNAVAILABLE_CASES,
+    ]
+    .concat()
+}
 
 /// Resolve a family-scoped regex `filter` against the full `family_cases`
 /// inventory and return the exact subset of `suite_cases` that must pass in
@@ -1013,11 +1053,7 @@ async fn production_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let mut identity_family = Vec::new();
-    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
-    identity_family.extend_from_slice(ONBOARDING_CASES);
-    identity_family.extend_from_slice(PLATFORM_CASES);
-    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let identity_family = identity_family();
     let selected =
         resolve_family_selection(&identity_family, PRODUCTION_AUTH_CASES, filter.as_deref())
             .expect("production UI case selection is valid");
@@ -1078,18 +1114,61 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
         .to_owned()
 }
 
-/// Direct Rust Usage report journey preserving exact accounting, RBAC refusal,
-/// tenant isolation, and outage semantics until TASK-009 restores Chromium.
+/// Runs the `cases` of the usage suite that `WYRD_UI_FILTER` selects against
+/// `origin`, or none when it selects only another suite's.
+///
+/// # Errors
+/// Returns the launcher's diagnostic when a selected case does not pass.
 ///
 /// # Panics
-/// Panics when seeding, accounting projection, or usage read assertions fail.
+/// Panics when the filter is invalid or matches no Identity case.
+async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<(), String> {
+    let filter = std::env::var("WYRD_UI_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let selected = resolve_family_selection(&identity_family(), cases, filter.as_deref())
+        .expect("usage UI case selection is valid");
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let member = |username: &str| json!({ "username": username, "password": USAGE_PASSWORD });
+    let exact = exact_case_filter(&selected);
+    run_ui_vitest(UiVitestRequest {
+        suite: ActiveUiSuite::Usage,
+        verify_origins: &[origin],
+        fixture: json!({
+            "origin": origin,
+            "tenant": "ui-usage",
+            "otherTenant": "ui-usage-other",
+            "reader": member("ui-usage-reader-human"),
+            "viewer": member("ui-usage-viewer-human"),
+            "largeTenant": "ui-usage-large",
+            "largeReader": member("ui-usage-large-human"),
+        }),
+        filter: Some(&exact),
+        required_cases: &selected,
+    })
+    .await
+    .map(|_| ())
+}
+
+/// The usage report over HTTP and in Chromium: exact accounting of rows the
+/// SDK wrote, refusal without `usage:read`, tenant isolation, and an outage
+/// that never reads as zero.
+///
+/// # Panics
+/// Panics when seeding, accounting projection, a usage read, or a browser case
+/// fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "exercises real Bifrost usage accounting against Postgres"]
 async fn usage_ui_journey() {
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
     use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
     use wyrd_client::{Bifrost, WyrdClient};
+    use wyrd_server_outbox::usage::ScribeUsageEmitter;
+    use wyrd_spec::usage::UsageSource;
 
     let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -1113,31 +1192,45 @@ async fn usage_ui_journey() {
         .expect("admin key")
         .expose_secret()
         .to_owned();
-    let token = access_token(&server, &admin_key).await;
     let host = http_addr.to_string();
-    call(
-        &server,
-        &host,
-        &token,
-        reqwest::Method::PUT,
-        "/v1/tenants/ui-usage/access/roles/usage_reader",
-        json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
-    )
-    .await;
-    let usage_password = "usage journey human password 2026";
-    for (username, role) in [
-        ("ui-usage-viewer-human", "viewer"),
-        ("ui-usage-reader-human", "usage_reader"),
+    let large = srv
+        .seed_tenant("ui-usage-large")
+        .await
+        .expect("tenant seeds");
+    let large_admin = srv
+        .bootstrap_service_in_tenant(large, "ui-usage-large-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let large_key = large_admin.api_key().expect("admin key").expose_secret();
+    let tokens = [
+        ("ui-usage", access_token(&server, &admin_key).await),
+        ("ui-usage-large", access_token(&server, large_key).await),
+    ];
+    for (key, token) in &tokens {
+        call(
+            &server,
+            &host,
+            token,
+            reqwest::Method::PUT,
+            &format!("/v1/tenants/{key}/access/roles/usage_reader"),
+            json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
+        )
+        .await;
+    }
+    for ((key, token), username, role) in [
+        (&tokens[0], "ui-usage-viewer-human", "viewer"),
+        (&tokens[0], "ui-usage-reader-human", "usage_reader"),
+        (&tokens[1], "ui-usage-large-human", "usage_reader"),
     ] {
         call(
             &server,
             &host,
-            &token,
+            token,
             reqwest::Method::POST,
-            "/v1/tenants/ui-usage/principals/users",
+            &format!("/v1/tenants/{key}/principals/users"),
             json!({
                 "username": username,
-                "password": usage_password,
+                "password": USAGE_PASSWORD,
                 "assignments": [{ "role": role, "scope": "all" }],
             }),
         )
@@ -1186,6 +1279,53 @@ async fn usage_ui_journey() {
             .expect("row inserts");
     }
     labels.shutdown().await.expect("writer drains");
+    let pricing = serde_json::from_value(json!({
+        "schema_version": "1",
+        "spec": {
+            "currency": "USD",
+            "base_fee": "12.5",
+            "bifrost_ingress": {
+                "included_bytes": 0,
+                "overage": { "amount": "0.25", "per_bytes": 1_073_741_824_u64 },
+            },
+            "object_storage": { "included_gib_month": "0", "overage_per_gib_month": "0.023" },
+        },
+    }))
+    .expect("the pricing decodes");
+    let operator = srv.operator_pool();
+    let mut conn = operator
+        .begin_platform_audited()
+        .await
+        .expect("an operator connection opens");
+    wyrd_sql::queries::tenant_policies::put_usage_pricing(&mut conn, tenant, &pricing)
+        .await
+        .expect("the operator schedules pricing");
+    conn.commit().await.expect("the pricing commits");
+    srv.backdate_usage_pricing_for_test(tenant, 1)
+        .await
+        .expect("the pricing takes effect");
+    // The first count a double rounds, beside a second source to sum with it.
+    let entry = |source, bytes| UsageEntry {
+        accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+        source,
+        bytes,
+        rows: 1,
+        objects: 0,
+    };
+    ScribeUsageEmitter::new(std::sync::Arc::clone(srv.state().bifrost.scribe_outbox()))
+        .emit(
+            large,
+            uuid::Uuid::now_v7(),
+            &UsageSummary {
+                meter_version: wyrd_spec::usage::USAGE_METER_VERSION,
+                entries: vec![
+                    entry(UsageSource::Traces, 2),
+                    entry(UsageSource::CustomData, 9_007_199_254_740_993),
+                ],
+            },
+        )
+        .await
+        .expect("large usage is recorded");
     srv.project_usage().await.expect("usage is recorded");
 
     let http = reqwest::Client::new();
@@ -1195,7 +1335,7 @@ async fn usage_ui_journey() {
         &origin,
         "ui-usage",
         "ui-usage-reader-human",
-        usage_password,
+        USAGE_PASSWORD,
     )
     .await
     .expect("usage_reader signs in");
@@ -1208,7 +1348,7 @@ async fn usage_ui_journey() {
         &origin,
         "ui-usage",
         "ui-usage-viewer-human",
-        usage_password,
+        USAGE_PASSWORD,
     )
     .await
     .expect("viewer signs in");
@@ -1269,6 +1409,8 @@ async fn usage_ui_journey() {
         .expect("cross-tenant usage reads");
     assert_eq!(cross.status(), reqwest::StatusCode::UNAUTHORIZED);
 
+    let available = run_usage_cases(&origin, USAGE_AVAILABLE_CASES).await;
+
     // 4. Unreadable accounting surfaces unavailable problem (5xx), never zero.
     sqlx::query("DELETE FROM vala.usage_accounting")
         .execute(srv.operator_pool().pool())
@@ -1287,7 +1429,11 @@ async fn usage_ui_journey() {
         unavailable.status()
     );
 
+    let unavailable = run_usage_cases(&origin, USAGE_UNAVAILABLE_CASES).await;
+
     srv.shutdown().await.expect("server shuts down");
+    available.expect("usage UI journey passes");
+    unavailable.expect("unavailable usage UI journey passes");
 }
 
 /// Seed a lightweight workspace, human user, and known personal credentials
@@ -1913,6 +2059,9 @@ async fn board_ui_journey() {
             ..Default::default()
         })
         .with_request_gate_for_test(gate)
+        // Gateway calls dispatch over HTTP, and only to local mocks: a case
+        // deploys its own provider, and no built-in adapter leaves this host.
+        .with_gateway_provider_root_for_test(google_mock.uri().parse().expect("mock url"))
         .start_bound()
         .await
         .expect("account server starts");
@@ -2322,9 +2471,7 @@ async fn board_ui_journey() {
     let mut family_cases = suite_cases.clone();
     family_cases.extend_from_slice(&board_cases);
     if matches!(selection, BoardSuiteSelection::Providers) {
-        family_cases.extend_from_slice(PRODUCTION_AUTH_CASES);
-        family_cases.extend_from_slice(ONBOARDING_CASES);
-        family_cases.extend_from_slice(PLATFORM_CASES);
+        family_cases = identity_family();
     }
     let selected = resolve_family_selection(&family_cases, &suite_cases, user_filter.as_deref())
         .expect("Account UI case selection is valid");
@@ -2507,9 +2654,23 @@ async fn board_ui_journey() {
 /// Serve `POST /age/{what}` on `listener`: move every live platform browser
 /// session's proof (`proof`) or whole lifetime (`session`) into the past, so a
 /// browser meets the server's real five-minute and expiry rules without
-/// waiting for them. Loopback and test-only.
+/// waiting for them. `POST /telemetry/{what}` withdraws (`off`) or gives back
+/// (`on`) every platform grant's telemetry read, so a refusal is the server's
+/// own. Loopback and test-only.
 fn serve_platform_clock(listener: tokio::net::TcpListener, pool: sqlx::PgPool) {
-    let age = move |axum::extract::Path(what): axum::extract::Path<String>| async move {
+    async fn change(pool: sqlx::PgPool, statement: &'static str) -> axum::http::StatusCode {
+        let changed = sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("platform state changes");
+        assert!(
+            changed.rows_affected() > 0,
+            "a platform row exists to change"
+        );
+        axum::http::StatusCode::NO_CONTENT
+    }
+    let sessions = pool.clone();
+    let age = move |axum::extract::Path(what): axum::extract::Path<String>| {
         let statement = match what.as_str() {
             "proof" => {
                 "UPDATE platform.browser_sessions SET fresh_at = fresh_at - interval '6 minutes'"
@@ -2524,20 +2685,295 @@ fn serve_platform_clock(listener: tokio::net::TcpListener, pool: sqlx::PgPool) {
             }
             other => panic!("unknown platform clock step {other:?}"),
         };
-        let aged = sqlx::query(statement)
-            .execute(&pool)
-            .await
-            .expect("platform sessions age");
-        assert!(aged.rows_affected() > 0, "a platform session exists to age");
-        axum::http::StatusCode::NO_CONTENT
+        change(sessions, statement)
     };
-    let app = axum::Router::new().route("/age/{what}", axum::routing::post(age));
+    let telemetry = move |axum::extract::Path(what): axum::extract::Path<String>| {
+        let statement = match what.as_str() {
+            "off" => {
+                "UPDATE platform.principal_grants SET permissions =
+                    (SELECT COALESCE(jsonb_agg(held), '[]'::jsonb)
+                       FROM jsonb_array_elements(permissions) held
+                      WHERE held->>'resource' <> 'platform_telemetry')"
+            }
+            "on" => {
+                "UPDATE platform.principal_grants SET permissions = permissions ||
+                    '[{\"resource\": \"platform_telemetry\", \"action\": \"read\", \"scope\": \"all\"}]'::jsonb"
+            }
+            other => panic!("unknown telemetry grant step {other:?}"),
+        };
+        change(pool, statement)
+    };
+    let app = axum::Router::new()
+        .route("/age/{what}", axum::routing::post(age))
+        .route("/telemetry/{what}", axum::routing::post(telemetry));
     tokio::spawn(async move { axum::serve(listener, app).await });
+}
+
+/// The replicas [`fleet_backend`] answers for.
+const FLEET: [&str; 2] = ["replica-a", "replica-b"];
+
+/// The Prometheus matrix a registered panel query gets from [`FLEET`]: a
+/// slow wave at each step, for the replica the query selects or for both. An
+/// unsuccessful run's outcome names its replica, so a table shows whose
+/// series it holds.
+///
+/// # Panics
+/// Panics when the form is not a range query of a known metric.
+fn fleet_answer(form: &BTreeMap<String, String>) -> Value {
+    const GIB: f64 = 1_073_741_824.0;
+    let query = form["query"].as_str();
+    let [start, end, step] =
+        ["start", "end", "step"].map(|key| form[key].parse::<i64>().expect("whole seconds"));
+    let selected = query
+        .split_once("replica=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(replica, _)| replica);
+    let counted = query.contains("wyrd_verification_active_runs")
+        || query.contains("bifrost_forge_active_tasks");
+    let mut result = Vec::new();
+    let mut add = |labels: Value, size: f64, sway: f64| {
+        let phase = f64::from(u32::try_from(result.len()).expect("few series"));
+        let values: Vec<Value> = (start..=end)
+            .step_by(usize::try_from(step).expect("a positive step"))
+            .map(|at| {
+                let turn = f64::from(u32::try_from(at).expect("a current time")) / 2_400.0;
+                let value = size * (1.0 + sway * (turn + phase).sin());
+                // Runs and tasks are counted whole.
+                let value = if counted { value.round() } else { value };
+                json!([at, value.to_string()])
+            })
+            .collect();
+        result.push(json!({ "metric": labels, "values": values }));
+    };
+    let by_replica = query.contains("by (replica");
+    let replicas = FLEET
+        .iter()
+        .zip([1.0, 0.6])
+        .filter(|(replica, _)| selected.is_none_or(|selected| selected == **replica));
+    // A sum without a replica label covers the selected replicas alone.
+    let whole: f64 = replicas.clone().map(|(_, share)| share).sum();
+    // Series that keep one more label than the replica, by what they count.
+    let dimension: Option<(&str, &[(&str, f64)])> = if query.contains("bifrost_gate_requests_total")
+    {
+        query
+            .contains("operation")
+            .then_some(("operation", &[("write", 42.0), ("query", 13.0)]))
+    } else if query.contains("wyrd_gateway_requests_total") {
+        query
+            .contains("outcome")
+            .then_some(("outcome", &[("succeeded", 21.0), ("failed", 1.5)]))
+    } else {
+        None
+    };
+    if query.contains("bifrost_scribe_active_memtable_bytes") {
+        let peak = if query.contains("max_over_time") {
+            1.6
+        } else {
+            1.0
+        };
+        for (pool, held) in [
+            ("memtable", 1.4),
+            ("immutable_memtable", 0.6),
+            ("staging", 0.3),
+            ("resources", 2.1),
+        ] {
+            add(json!({ "pool": pool }), held * peak * whole * GIB, 0.1);
+        }
+    } else if query.contains("bifrost_gate_rejections_total") {
+        for (reason, count) in [("role_unavailable", 18.0), ("maintenance_failure", 4.0)] {
+            add(json!({ "reason": reason }), count * whole, 0.0);
+        }
+    } else if query.contains("wyrd_gateway_provider_failures_total") {
+        for (class, count) in [("upstream", 28.0), ("rejected", 11.0), ("credential", 3.0)] {
+            add(json!({ "class": class }), count * whole, 0.0);
+        }
+    } else if query.contains("wyrd_verification_run_failures_total") {
+        for (replica, share) in replicas {
+            add(
+                json!({ "outcome": format!("{replica}-errored") }),
+                20.0 * share,
+                0.0,
+            );
+        }
+    } else if query.contains("result=\"refused\"") {
+        add(json!({ "result": "refused" }), 0.4 * whole, 0.9);
+    } else if query.contains("wyrd_verification_run_attempts_total") {
+        add(json!({}), 3.0 * whole, 0.4);
+    } else if query.contains("bifrost_forge_active_tasks") {
+        add(json!({}), 2.0 * whole, 0.5);
+    } else if let (Some((key, parts)), false) = (dimension, by_replica) {
+        for (part, size) in parts {
+            add(json!({ key: part }), size * whole, 0.3);
+        }
+    } else {
+        for (replica, share) in replicas {
+            if let Some((key, parts)) = dimension {
+                for (part, size) in parts {
+                    add(json!({ "replica": replica, key: part }), size * share, 0.3);
+                }
+            } else if query.contains("histogram_quantile") {
+                for (quantile, seconds) in [("0.5", 0.08), ("0.95", 0.42)] {
+                    if query.contains(&format!("\"quantile\", \"{quantile}\"")) {
+                        add(
+                            json!({ "replica": replica, "quantile": quantile }),
+                            seconds * share,
+                            0.3,
+                        );
+                    }
+                }
+            } else {
+                let (size, sway) = if query.contains("(up{") {
+                    (1.0, 0.0)
+                } else if query.contains("kind=\"managed\"") {
+                    (12.0 * GIB, 0.0)
+                } else if query.contains("governed_used") {
+                    (7.0 * GIB * share, 0.15)
+                } else if query.contains("process_resident_memory_bytes") {
+                    (9.0 * GIB * share, 0.1)
+                } else if query.contains("process_cpu_seconds_total") {
+                    (3.2 * share, 0.3)
+                } else if query.contains("wyrd_verification_active_runs") {
+                    (10.0 * share, 0.4)
+                } else if query.contains("requests_total") {
+                    (55.0 * share, 0.3)
+                } else {
+                    panic!("no registered panel asks {query}")
+                };
+                add(json!({ "replica": replica, "role": "all" }), size, sway);
+            }
+        }
+        if query.contains("wyrd_verification_queue_depth") {
+            add(json!({ "status": "queued" }), 6.0, 0.6);
+        }
+    }
+    json!({ "status": "success", "data": { "resultType": "matrix", "result": result } })
+}
+
+/// Serve [`fleet_answer`] as a Prometheus HTTP API and return its base URL.
+///
+/// # Panics
+/// Panics when the loopback listener cannot bind.
+async fn fleet_backend() -> String {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("the metrics backend binds");
+    let address = listener.local_addr().expect("the backend has an address");
+    let app = axum::Router::new().route(
+        "/api/v1/query_range",
+        axum::routing::post(
+            |axum::extract::Form(form): axum::extract::Form<BTreeMap<String, String>>| async move {
+                axum::Json(fleet_answer(&form))
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{address}/")
+}
+
+/// Customer work on `srv` that its own diagnostics record the timing of: six
+/// SQL queries naming a customer value, and an exported application span
+/// carrying it. Returns every value the platform must never show.
+///
+/// # Panics
+/// Panics when the work is refused or the tenant does not hold its span.
+async fn seed_customer_work(srv: &WyrdTestServer) -> Vec<String> {
+    use wyrd_client::bifrost::BifrostOptions;
+    use wyrd_client::config::ClientConfig;
+    use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
+    use wyrd_client::{Bifrost, WyrdClient};
+
+    const TEXT: &str = "zqcustomerprompt5521";
+    const TRACE: &str = "c0570e4a11ce4c0dba5e5ca1ab1e0002";
+    const SPAN: &str = "c0570e4a11ce0002";
+    let server = srv.base_url().expect("bound server has a URL").to_owned();
+    let tenant = srv.data_tenant_id();
+    let key = srv
+        .bootstrap_service_in_tenant(tenant, "diagnostics-customer", &["admin"])
+        .await
+        .expect("the customer service bootstraps")
+        .api_key()
+        .expect("the service has a key")
+        .clone();
+    let token = access_token(&server, key.expose_secret()).await;
+    let started = chrono::Utc::now()
+        .timestamp_nanos_opt()
+        .expect("a current time");
+    reqwest::Client::new()
+        .post(format!("{server}/v1/traces"))
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .json(&json!({ "resourceSpans": [{
+            "resource": { "attributes": [
+                { "key": "service.name", "value": { "stringValue": "customer-app" } }
+            ] },
+            "scopeSpans": [{ "spans": [{
+                "traceId": TRACE,
+                "spanId": SPAN,
+                "name": TEXT,
+                "kind": 2,
+                "startTimeUnixNano": started.to_string(),
+                "endTimeUnixNano": (started + 90_000_000_000).to_string(),
+                "attributes": [{ "key": "prompt", "value": { "stringValue": TEXT } }]
+            }] }]
+        }] }))
+        .send()
+        .await
+        .expect("the trace route answers")
+        .error_for_status()
+        .expect("the customer span is accepted");
+    srv.settle_bifrost_outbox().await.expect("the span settles");
+    let held = srv
+        .retained_span_records(
+            tenant,
+            "name",
+            &format!("encode(trace_id, 'hex') = '{TRACE}'"),
+        )
+        .await
+        .expect("the tenant reads its spans");
+    assert_eq!(held, [[Some(TEXT.to_owned())]], "the tenant holds its span");
+
+    let client = WyrdClient::with_config(ClientConfig {
+        http: HttpConfig {
+            base_url: server,
+            ..HttpConfig::default()
+        },
+        grpc: GrpcConfig {
+            endpoint: srv.grpc_url().expect("bound server has a gRPC URL"),
+            ..GrpcConfig::default()
+        },
+        credential: Some(key.clone()),
+        ..ClientConfig::default()
+    })
+    .expect("the customer client builds");
+    let bifrost = Bifrost::connect_with(&client, BifrostOptions::default())
+        .await
+        .expect("the customer client connects");
+    for _ in 0..6 {
+        bifrost
+            .sql(
+                &format!("SELECT count(*) FROM bifrost.traces.spans WHERE name = '{TEXT}'"),
+                &[],
+            )
+            .await
+            .expect("the customer query answers");
+    }
+    srv.settle_bifrost_outbox()
+        .await
+        .expect("the diagnostics settle");
+    vec![
+        TEXT.to_owned(),
+        "customer-app".to_owned(),
+        TRACE.to_owned(),
+        SPAN.to_owned(),
+        token,
+        key.expose_secret().to_owned(),
+    ]
 }
 
 /// Embedded SPA platform console journey directly against one bound Rust
 /// server, with Mailpit as the relay and one loopback provider standing in for
-/// both the platform OIDC issuer and Google.
+/// both the platform OIDC issuer and Google. That server collects no telemetry;
+/// a second replica of the same deployment keeps its own traces and reads fleet
+/// metrics from [`fleet_backend`].
 ///
 /// # Panics
 /// Panics when provisioning, server binding, or Vitest execution fails.
@@ -2573,12 +3009,28 @@ async fn platform_ui_journey() {
     );
     serve_platform_clock(clock, srv.operator_pool().pool().clone());
     let operator = operator_token(&srv, &origin).await;
+    let observed_http = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let observed_grpc = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let observed_origin = format!("http://{observed_http}");
+    let observed = Box::pin(
+        srv.start_bound_replica(
+            WyrdTestServerBuilder::default()
+                .with_bind_addrs_for_test(observed_http, observed_grpc)
+                .with_public_url_for_test(&observed_origin)
+                .with_server_trace_self_collection_for_test()
+                .with_platform_metrics_for_test(&fleet_backend().await, None),
+        ),
+    )
+    .await
+    .expect("the observed replica starts");
+    let customer = seed_customer_work(&observed).await;
     let fixture = json!({
         "origin": origin,
         "operator": operator,
         "google": google,
         "clock": clock_url,
         "tenant": SSO_TENANT,
+        "observed": { "origin": observed_origin, "customer": customer },
         "mail": {
             "host": smtp_host,
             "port": smtp_port.parse::<u16>().expect("Mailpit SMTP port"),
@@ -2588,11 +3040,7 @@ async fn platform_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let mut identity_family = Vec::new();
-    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
-    identity_family.extend_from_slice(ONBOARDING_CASES);
-    identity_family.extend_from_slice(PLATFORM_CASES);
-    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let identity_family = identity_family();
     let selected = resolve_family_selection(&identity_family, PLATFORM_CASES, filter.as_deref())
         .expect("platform UI case selection is valid");
     let result = if selected.is_empty() {
@@ -2605,13 +3053,17 @@ async fn platform_ui_journey() {
         let exact = exact_case_filter(&selected);
         run_ui_vitest(UiVitestRequest {
             suite: ActiveUiSuite::Platform,
-            verify_origins: &[&origin],
+            verify_origins: &[&origin, &observed_origin],
             fixture,
             filter: Some(&exact),
             required_cases: &selected,
         })
         .await
     };
+    observed
+        .shutdown()
+        .await
+        .expect("the observed replica shuts down");
     srv.shutdown().await.expect("server shuts down");
     result.expect("platform UI journey passes");
 }
@@ -2661,11 +3113,7 @@ async fn onboarding_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let mut identity_family = Vec::new();
-    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
-    identity_family.extend_from_slice(ONBOARDING_CASES);
-    identity_family.extend_from_slice(PLATFORM_CASES);
-    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let identity_family = identity_family();
     let selected = resolve_family_selection(&identity_family, ONBOARDING_CASES, filter.as_deref())
         .expect("onboarding UI case selection is valid");
     let result = if selected.is_empty() {
@@ -3204,10 +3652,7 @@ mod launcher_tests {
 
     #[test]
     fn launcher_resolves_single_file_family_filters_and_rejects_unmatched_or_invalid() {
-        let mut family = Vec::new();
-        family.extend_from_slice(PRODUCTION_AUTH_CASES);
-        family.extend_from_slice(ONBOARDING_CASES);
-        family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+        let family = identity_family();
 
         // Unfiltered onboarding requires all 11 active cases.
         let all_onboarding =

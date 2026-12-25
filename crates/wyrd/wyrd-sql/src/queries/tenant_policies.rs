@@ -398,13 +398,35 @@ pub struct TenantStorageSummaryRow {
     pub bifrost_bytes: i64,
     /// Total physical bytes (`standalone_bytes + bifrost_bytes`).
     pub stored_bytes: i64,
-    /// When the summary was measured.
+    /// When the summary was measured, on PostgreSQL's clock.
     pub measured_at: DateTime<Utc>,
-    /// Exclusive end of the latest reconciled storage hour; `None` when only
-    /// current capacity was measured. The `NOT NULL` column stores `None` as
-    /// `epoch`, which reads map back.
+}
+
+/// One tenant's current storage with how far its storage history is proven,
+/// both as of one statement.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ReportedStorageRow {
+    /// Current physical storage.
+    #[sqlx(flatten)]
+    pub summary: TenantStorageSummaryRow,
+    /// Exclusive end of the storage hours proven and published, cut short by
+    /// any reported gap; `None` when nothing is proven.
     pub reconciled_through: Option<DateTime<Utc>>,
 }
+
+/// One tenant's current storage and proven history as [`ReportedStorageRow`].
+///
+/// The proof is read from `wyrd.storage_coverage`, where a correction or a gap
+/// withdraws it in the statement that reports it. The summary's own
+/// `reconciled_through` is only the value its capacity was measured beside.
+const REPORTED_STORAGE_SQL: &str = "SELECT s.data_tenant_id, s.standalone_bytes, \
+            s.bifrost_bytes, s.stored_bytes, s.measured_at, \
+            CASE WHEN c.verified_through IS NOT NULL THEN \
+                LEAST(c.verified_through, date_trunc('hour', c.uncertain_from, 'UTC')) \
+            END AS reconciled_through \
+       FROM wyrd.tenant_storage_summary s \
+       LEFT JOIN wyrd.storage_coverage c ON c.data_tenant_id = s.data_tenant_id \
+      WHERE s.data_tenant_id = $1";
 
 /// One server's current-period ingress byte total for `wyrd.tenant_ingress_budget_usage`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,7 +580,10 @@ pub async fn read_tenant_ingress_budget_totals(
 }
 
 /// Upserts `summary` into `wyrd.tenant_storage_summary` as the hourly storage
-/// reconciler (its sole writer).
+/// reconciler (its sole writer), beside the storage history proven now.
+///
+/// A measurement older than the stored one changes nothing, so of two
+/// reconcilers racing on one tenant the slower never restores its capacity.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
@@ -571,20 +596,22 @@ pub async fn upsert_tenant_storage_summary(
         "INSERT INTO wyrd.tenant_storage_summary
                 (data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
                  measured_at, reconciled_through)
-         VALUES ($1, $2, $3, $4, $5, COALESCE($6, 'epoch'::timestamptz))
+         VALUES ($1, $2, $3, $4, $5, COALESCE(
+                    (SELECT verified_through FROM wyrd.storage_coverage
+                      WHERE data_tenant_id = $1), 'epoch'::timestamptz))
          ON CONFLICT (data_tenant_id) DO UPDATE SET
              standalone_bytes   = EXCLUDED.standalone_bytes,
              bifrost_bytes      = EXCLUDED.bifrost_bytes,
              stored_bytes       = EXCLUDED.stored_bytes,
              measured_at        = EXCLUDED.measured_at,
-             reconciled_through = EXCLUDED.reconciled_through",
+             reconciled_through = EXCLUDED.reconciled_through
+         WHERE wyrd.tenant_storage_summary.measured_at <= EXCLUDED.measured_at",
     )
     .bind(summary.data_tenant_id)
     .bind(summary.standalone_bytes)
     .bind(summary.bifrost_bytes)
     .bind(summary.stored_bytes)
     .bind(summary.measured_at)
-    .bind(summary.reconciled_through)
     .execute(operator.pool())
     .await?;
     Ok(())
@@ -608,7 +635,7 @@ pub async fn insert_tenant_storage_summary(
         "INSERT INTO wyrd.tenant_storage_summary
                 (data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
                  measured_at, reconciled_through)
-         SELECT p.data_tenant_id, $2, $3, $4, $5, COALESCE($6, 'epoch'::timestamptz)
+         SELECT p.data_tenant_id, $2, $3, $4, $5, 'epoch'::timestamptz
            FROM wyrd.tenant_policies p
           WHERE p.data_tenant_id = $1 AND p.has_budget
          ON CONFLICT (data_tenant_id) DO NOTHING",
@@ -618,32 +645,27 @@ pub async fn insert_tenant_storage_summary(
     .bind(summary.bifrost_bytes)
     .bind(summary.stored_bytes)
     .bind(summary.measured_at)
-    .bind(summary.reconciled_through)
     .execute(operator.pool())
     .await?;
     Ok(())
 }
 
-/// Reads `tenant`'s reconciled storage summary on a tenant-scoped connection.
+/// Reads `tenant`'s current storage and proven storage history in one
+/// statement on a tenant-scoped connection.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the query.
 pub async fn read_tenant_storage_summary(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
-) -> Result<Option<TenantStorageSummaryRow>, Error> {
-    sqlx::query_as::<_, TenantStorageSummaryRow>(
-        "SELECT data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
-                measured_at, NULLIF(reconciled_through, 'epoch') AS reconciled_through
-           FROM wyrd.tenant_storage_summary
-          WHERE data_tenant_id = $1",
-    )
-    .bind(tenant.as_uuid())
-    .fetch_optional(&mut **conn.transaction())
-    .await
+) -> Result<Option<ReportedStorageRow>, Error> {
+    sqlx::query_as::<_, ReportedStorageRow>(REPORTED_STORAGE_SQL)
+        .bind(tenant.as_uuid())
+        .fetch_optional(&mut **conn.transaction())
+        .await
 }
 
-/// Reads `tenant`'s reconciled storage summary on the operator pool.
+/// Reads `tenant`'s current storage summary on the operator pool.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the query.
@@ -654,7 +676,7 @@ pub async fn read_tenant_storage_summary_operator(
 ) -> Result<Option<TenantStorageSummaryRow>, Error> {
     sqlx::query_as::<_, TenantStorageSummaryRow>(
         "SELECT data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
-                measured_at, NULLIF(reconciled_through, 'epoch') AS reconciled_through
+                measured_at
            FROM wyrd.tenant_storage_summary
           WHERE data_tenant_id = $1",
     )
@@ -739,7 +761,8 @@ mod pg_tests {
     use wyrd_dev_fixtures::pg::PgFixture;
 
     use super::{
-        ENTRIES_SQL, MEASUREMENT_PAGE, MEASUREMENT_PAGE_SQL, POLICY_SQL, USAGE_REPORT_SQL,
+        ENTRIES_SQL, MEASUREMENT_PAGE, MEASUREMENT_PAGE_SQL, POLICY_SQL, REPORTED_STORAGE_SQL,
+        USAGE_REPORT_SQL,
     };
 
     /// Tenants seeded so a scan would show; few of them carry a budget.
@@ -1044,11 +1067,22 @@ mod pg_tests {
         .execute(&mut *seed)
         .await
         .expect("storage summary rows seed");
+        sqlx::query(
+            "INSERT INTO wyrd.storage_coverage (data_tenant_id)
+             SELECT t FROM unnest($1::uuid[]) AS t",
+        )
+        .bind(&tenants)
+        .execute(&mut *seed)
+        .await
+        .expect("storage coverage rows seed");
         seed.commit().await.expect("seed commits");
-        sqlx::query("ANALYZE wyrd.tenant_ingress_budget_usage, wyrd.tenant_storage_summary")
-            .execute(&superuser)
-            .await
-            .expect("analyzes");
+        sqlx::query(
+            "ANALYZE wyrd.tenant_ingress_budget_usage, wyrd.tenant_storage_summary,
+                     wyrd.storage_coverage",
+        )
+        .execute(&superuser)
+        .await
+        .expect("analyzes");
 
         let target = tenants[17];
         let (Json(ingress_plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(
@@ -1076,13 +1110,9 @@ mod pg_tests {
             "ingress budget query must use PK index without scan or sort: {ingress_nodes:?}"
         );
 
-        let (Json(storage_plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(
-            "EXPLAIN (FORMAT JSON)
-             SELECT data_tenant_id, standalone_bytes, bifrost_bytes, stored_bytes,
-                    measured_at, reconciled_through
-               FROM wyrd.tenant_storage_summary
-              WHERE data_tenant_id = $1",
-        ))
+        let (Json(storage_plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {REPORTED_STORAGE_SQL}"
+        )))
         .bind(target)
         .fetch_one(fixture.operator_pool().pool())
         .await
@@ -1094,5 +1124,11 @@ mod pg_tests {
                 .all(|node| !node.starts_with("Seq Scan") && !node.starts_with("Sort")),
             "storage summary query must use PK index without scan or sort: {storage_nodes:?}"
         );
+        for index in ["tenant_storage_summary_pkey", "storage_coverage_pkey"] {
+            assert!(
+                storage_nodes.iter().any(|node| node.ends_with(index)),
+                "the report seeks {index}: {storage_nodes:?}"
+            );
+        }
     }
 }

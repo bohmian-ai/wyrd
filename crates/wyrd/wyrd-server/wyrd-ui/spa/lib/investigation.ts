@@ -870,6 +870,69 @@ export function parseQuerySearch(raw: RawSearch): SearchResult<RawSearch> {
   });
 }
 
+/* ── Gateway ───────────────────────────────────────────────────────────── */
+
+export const GATEWAY_TABS = ['overview', 'deployments', 'controls', 'pricing'] as const;
+export type GatewayTab = (typeof GATEWAY_TABS)[number];
+export const GATEWAY_SECTIONS = ['limits', 'budgets', 'fallback', 'capture'] as const;
+export type GatewaySection = (typeof GATEWAY_SECTIONS)[number];
+
+const HOUR_MS = 3_600_000;
+/** The windows Gateway usage is read over, and the bucket each is drawn in. */
+export const GATEWAY_WINDOWS = [
+  { value: '24h', label: '24h', spanMs: 24 * HOUR_MS, bucketMs: HOUR_MS },
+  { value: '7d', label: '7d', spanMs: 7 * 24 * HOUR_MS, bucketMs: 6 * HOUR_MS },
+  { value: '30d', label: '30d', spanMs: 30 * 24 * HOUR_MS, bucketMs: 24 * HOUR_MS },
+] as const;
+export type GatewayWindow = (typeof GATEWAY_WINDOWS)[number];
+
+export interface GatewaySearch extends Partial<UtcRange> {
+  tab?: GatewayTab;
+  /** Overview: the usage shown. Deployments: the deployment open beside the list. */
+  deployment?: string;
+  /** Overview: a page of deployment models. */
+  cursor?: string;
+  /** Controls: the open section. */
+  section?: GatewaySection;
+  /** Pricing: the model whose price history is open. */
+  model?: string;
+  /** Pricing: a page of models, after this one. */
+  after?: string;
+  /** Pricing: a page of price history, before this instant. */
+  before?: string;
+}
+
+/** The usage window ending at the close of the bucket `nowMs` falls in. */
+export function gatewayWindowRange({ spanMs, bucketMs }: GatewayWindow, nowMs = Date.now()): UtcRange {
+  const to = Math.ceil(nowMs / bucketMs) * bucketMs;
+  return { from: new Date(to - spanMs).toISOString(), to: new Date(to).toISOString() };
+}
+
+export function gatewayWindowOf({ from, to }: UtcRange): GatewayWindow | undefined {
+  const span = Date.parse(to) - Date.parse(from);
+  return GATEWAY_WINDOWS.find(({ spanMs }) => spanMs === span);
+}
+
+export function parseGatewaySearch(raw: RawSearch): SearchResult<GatewaySearch> {
+  return attempt(() => {
+    const tab = oneOf(raw, 'tab', GATEWAY_TABS);
+    if (tab === 'deployments') return closed<GatewaySearch>(raw, { tab, deployment: text(raw, 'deployment') });
+    if (tab === 'controls') return closed<GatewaySearch>(raw, { tab, section: oneOf(raw, 'section', GATEWAY_SECTIONS) });
+    if (tab === 'pricing') {
+      const model = text(raw, 'model');
+      const before = text(raw, 'before');
+      if (before !== undefined && model === undefined) refuse('before', 'needs `model`.');
+      if (before !== undefined && parseInstantNanos(before) === null) refuse('before', 'must be an RFC 3339 timestamp.');
+      return closed<GatewaySearch>(raw, { tab, model, before, after: text(raw, 'after') });
+    }
+    const window = range(raw);
+    if (window.from !== undefined && !gatewayWindowOf(window as UtcRange)) {
+      refuse('to', 'must be exactly 24 hours, 7 days or 30 days after `from`.');
+    }
+    return closed<GatewaySearch>(raw, { tab, ...window, deployment: text(raw, 'deployment'), cursor: cursor(raw, 'cursor') });
+  });
+}
+
 export function parseDashboardSearch(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {
   return checked(raw, () => {
     uuid(params, 'dashboardId');
@@ -974,6 +1037,21 @@ export function parseHomeSearch(raw: RawSearch): SearchResult<RawSearch> {
     const dashboard = uuid(raw, 'dashboard');
     if (integer(raw, 'revision', 1) !== undefined && dashboard === undefined) refuse('revision', 'needs `dashboard`.');
   });
+}
+
+/** The month a Usage page shows, the current one when absent, and how it shows its days. */
+export interface UsageSearch {
+  readonly month?: string;
+  readonly view?: 'chart' | 'table';
+}
+
+export function parseUsageSearch(raw: RawSearch): SearchResult<UsageSearch> {
+  return attempt(() =>
+    closed(raw, {
+      month: matching(raw, 'month', /^20\d\d-(?:0[1-9]|1[0-2])$/, 'a month such as 2026-11'),
+      view: oneOf(raw, 'view', ['chart', 'table']),
+    }),
+  );
 }
 
 export function parseShortLinkRoute(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {

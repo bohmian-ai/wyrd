@@ -16,7 +16,7 @@ pub use artifact::StoredObjectRef;
 pub use backend::{MetadataBackend, StorageBackendKind};
 pub use download::{DownloadInitRequest, DownloadInitResponse, DownloadPlan};
 pub use ids::{UploadId, UploadIdParseError};
-pub use objects::{ObjectDetail, ObjectFact, ObjectOrigin, ObjectState};
+pub use objects::{EffectTime, ObjectDetail, ObjectFact, ObjectOrigin, ObjectState};
 pub use protocol::{WireProtocol, WireProtocolParseError};
 pub use upload::{
     AbortResponse, AzureBlockBlobComplete, CompletedPart, HeaderPair, IDEMPOTENCY_KEY_HEADER,

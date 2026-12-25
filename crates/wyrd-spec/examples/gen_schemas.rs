@@ -87,8 +87,9 @@ use wyrd_spec::gateway::{
     GatewayFallbackOverride, GatewayFallbackPolicy, GatewayGovernancePatch,
     GatewayGovernancePolicy, GatewayModelPricing, GatewayOverviewView, GatewayPriceRetired,
     GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayStatusView,
-    GatewayViewQuery, ProviderCredentialInventory, ProviderCredentialView, ProviderCredentialWrite,
-    ProviderDeployment,
+    GatewayUsageModelsRequest, GatewayUsageModelsResponse, GatewayUsageSummaryRequest,
+    GatewayUsageSummaryResponse, GatewayViewQuery, ProviderCredentialInventory,
+    ProviderCredentialView, ProviderCredentialWrite, ProviderDeployment,
 };
 use wyrd_spec::github_connection::{
     GithubConnectResponse, GithubConnectionView, GithubPullRequestReviewRequest,
@@ -118,6 +119,10 @@ use wyrd_spec::observe::{
 use wyrd_spec::operator_connection::{
     CreateOperatorConnectionRequest, OperatorConnectionPage, OperatorConnectionQuery,
     OperatorConnectionView, UpdateOperatorConnectionRequest,
+};
+use wyrd_spec::platform_telemetry::{
+    MetricsQueryRequest, MetricsQueryResponse, ServerTraceDetail, TelemetryStatus,
+    TraceSearchRequest, TraceSearchResponse,
 };
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
@@ -154,7 +159,7 @@ use wyrd_spec::tenant_policy::{
     PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision, TenantResourcesRevision,
     UsagePricingDocument, UsagePricingRevision,
 };
-use wyrd_spec::usage::{UsageQuery, UsageReport};
+use wyrd_spec::usage::{UsageQuery, UsageReport, UsageSummary};
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{
     AlterTableRequest, AuditEvent, AuditOutcome, AuthMethod, BifrostQueryRequest,
@@ -512,6 +517,12 @@ fn contracts() -> Value {
         (SocialProviderView, Spa, Output),
         (TenantListQuery, Spa, Input),
         (TenantListResponse, Spa, Output),
+        (TelemetryStatus, Spa, Output),
+        (MetricsQueryRequest, Spa, Input),
+        (MetricsQueryResponse, Spa, Output),
+        (TraceSearchRequest, Spa, Input),
+        (TraceSearchResponse, Spa, Output),
+        (ServerTraceDetail, Spa, Output),
         (WyrdProblem, Spa, Output),
         // Scoped access administration.
         (AccessSummary, Sdk, Output),
@@ -520,15 +531,15 @@ fn contracts() -> Value {
         (CreateRoleBindingRequest, Sdk, Output),
         (RoleBindingList, Sdk, Output),
         (RoleBindingQuery, Sdk, Output),
-        (RoleList, Sdk, Output),
-        (RoleQuery, Sdk, Input),
+        (RoleList, Both, Output),
+        (RoleQuery, Both, Input),
         (PutRoleRequest, Sdk, Output),
         (GroupList, Sdk, Output),
         (CreateGroupRequest, Sdk, Output),
         (PrincipalPage, Sdk, Output),
         (PrincipalQuery, Sdk, Input),
-        (PrincipalChoicePage, Sdk, Output),
-        (PrincipalChoiceQuery, Sdk, Output),
+        (PrincipalChoicePage, Both, Output),
+        (PrincipalChoiceQuery, Both, Output),
         // Company sign-in, trusted issuers, and data expiration settings.
         (HumanConnectionsResponse, Spa, Output),
         (HumanConnectionView, Spa, Output),
@@ -552,7 +563,7 @@ fn contracts() -> Value {
         (ProviderCredentialWrite, Spa, Input),
         (ProviderCredentialView, Both, Output),
         (ProviderDeployment, Sdk, Input),
-        (GatewayFallbackPolicy, Sdk, Input),
+        (GatewayFallbackPolicy, Both, Input),
         (GatewayFallbackOverride, SchemaOnly, Output),
         (GatewayGovernancePolicy, Sdk, Input),
         (GatewayCapturePolicyWrite, Sdk, Input),
@@ -562,16 +573,20 @@ fn contracts() -> Value {
         (GatewayAttemptSpanFieldsV1, SchemaOnly, Output),
         (GatewayStatusView, Sdk, Output),
         (GatewayViewQuery, Both, Output),
-        (GatewayOverviewView, Sdk, Output),
-        (GatewayDeploymentsView, Sdk, Output),
-        (GatewayControlsView, Sdk, Output),
-        (GatewayPricingView, Sdk, Output),
+        (GatewayOverviewView, Both, Output),
+        (GatewayDeploymentsView, Both, Output),
+        (GatewayControlsView, Both, Output),
+        (GatewayPricingView, Both, Output),
         (ProviderCredentialInventory, Both, Output),
-        (GatewayGovernancePatch, Sdk, Output),
-        (GatewayPriceVersionWrite, Sdk, Output),
-        (GatewayModelPricing, Sdk, Output),
-        (GatewayPriceRetirement, Sdk, Output),
-        (GatewayPriceRetired, Sdk, Output),
+        (GatewayGovernancePatch, Both, Output),
+        (GatewayPriceVersionWrite, Both, Output),
+        (GatewayModelPricing, Both, Output),
+        (GatewayPriceRetirement, Both, Output),
+        (GatewayPriceRetired, Both, Output),
+        (GatewayUsageSummaryRequest, Spa, Input),
+        (GatewayUsageSummaryResponse, Spa, Output),
+        (GatewayUsageModelsRequest, Spa, Input),
+        (GatewayUsageModelsResponse, Spa, Output),
         // Bifrost.
         (BifrostTableEntry, Both, Output),
         (BifrostTableDescription, Both, Output),
@@ -673,8 +688,9 @@ fn contracts() -> Value {
         (GithubPullRequestReviewRequest, Sdk, Output),
         (GithubPullRequestReviewResponse, Sdk, Output),
         // Usage and tenant policy.
-        (UsageQuery, Sdk, Input),
-        (UsageReport, Sdk, Output),
+        (UsageQuery, Both, Input),
+        (UsageReport, Both, Output),
+        (UsageSummary, Spa, Output),
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
         (PutTenantResourcesRequest, Sdk, SplitInput),

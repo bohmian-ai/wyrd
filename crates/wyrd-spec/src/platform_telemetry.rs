@@ -385,8 +385,9 @@ pub enum TraceOrder {
     /// Newest entry span first, by start time then trace id; pages by cursor.
     #[default]
     Newest,
-    /// Longest entry span first, by duration then trace id; one page, with
-    /// no cursor.
+    /// Longest first entry span first: each trace is ranked by the duration
+    /// of its first entry span retained in the window, then trace id. One
+    /// page, with no cursor.
     Slowest,
 }
 
@@ -621,6 +622,7 @@ pub struct MetricSeries {
 /// One sample of a series.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[schemars(rename = "PanelPoint")]
 pub struct MetricPoint {
     /// Sample time in unix seconds.
     pub t: i64,

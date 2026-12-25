@@ -20,6 +20,7 @@ pub mod openai;
 mod policy;
 mod record;
 mod status;
+mod usage_view;
 
 use std::fmt;
 
@@ -58,6 +59,12 @@ pub use status::{
     GatewayCatalogState, GatewayDeploymentHealthView, GatewayModelPriceView,
     GatewayPriceCatalogStatus, GatewayPriceInForce, GatewayPriceSource, GatewayQuotaMeasure,
     GatewayQuotaScope, GatewayQuotaView, GatewayRecordingHealth, GatewayStatusView,
+};
+pub use usage_view::{
+    GATEWAY_USAGE_MODEL_PAGE, GatewayKnownCost, GatewayLatencyBucket, GatewayModelTokens,
+    GatewayModelUsage, GatewayOutcomeBucket, GatewayUsageCounts, GatewayUsageModelsRequest,
+    GatewayUsageModelsResponse, GatewayUsageSection, GatewayUsageSummaryRequest,
+    GatewayUsageSummaryResponse,
 };
 
 use crate::accounting::InvalidDecimal;

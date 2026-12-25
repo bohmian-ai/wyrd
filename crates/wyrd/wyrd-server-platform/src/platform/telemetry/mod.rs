@@ -245,7 +245,8 @@ async fn query_metrics(
     Ok(Json(source.query(&request).await?))
 }
 
-/// Search retained server traces, each once, newest or slowest first.
+/// Search retained server traces, each once, newest first or by the longest
+/// first entry span.
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the caller is unauthorized, a filter,

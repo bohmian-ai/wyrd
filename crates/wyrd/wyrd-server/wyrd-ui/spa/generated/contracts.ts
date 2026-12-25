@@ -33,6 +33,11 @@ export type AccessLevel = "read" | "edit" | "manage";
 export type AccountAuthentication = "password" | "google" | "github" | "sso";
 
 /**
+ * UTC calendar accounting period of a budget or measurement.
+ */
+export type AccountingPeriod = "calendar_day_utc" | "calendar_month_utc";
+
+/**
  * A data-producing step action. Actions read and compute only.
  */
 export type Action = ActionExtract | ActionAgent | ActionCode | ActionApproval;
@@ -1304,6 +1309,15 @@ export interface BrowserSessionsResponse {
    */
   readonly sessions: readonly BrowserSessionView[];
 }
+
+/**
+ * What admission does once a budget's measured use reaches its limit.
+ *
+ * Budgets are optional; an omitted action tracks and reports without
+ * refusing. Only an explicit `reject` refuses new covered work, and
+ * work already accepted always finishes.
+ */
+export type BudgetExhaustionAction = "allow_and_report" | "reject";
 
 /**
  * One server-owned built-in Agent tool.
@@ -2582,6 +2596,11 @@ export interface Crop {
 }
 
 /**
+ * ISO-4217 alphabetic currency code, such as `USD`.
+ */
+export type CurrencyCode = string;
+
+/**
  * Response of `GET /v1/tenants/{tenantKey}/principals/me`: the calling User's safe profile.
  *
  * Derived from the verified caller and current User state. It carries the
@@ -3162,6 +3181,17 @@ export interface DecidePassRatePassRate {
 }
 
 /**
+ * Non-negative decimal amount carried as canonical text.
+ *
+ * The contract layer performs no arithmetic, so the value stays an exact
+ * decimal string rather than a lossy float. Decoding normalizes redundant
+ * leading integer zeros and trailing fractional zeros, so `01.50` and `1.5`
+ * are the same amount and compare equal. Zero is a valid amount; a contract
+ * that needs a positive amount refuses zero itself.
+ */
+export type Decimal = string;
+
+/**
  * One chart declared in a Service Card, versioned with that Card.
  */
 export interface DeclaredChart {
@@ -3198,6 +3228,16 @@ export interface DependsOnAnySucceeded {
    */
   readonly any_succeeded: readonly TaskId[];
 }
+
+/**
+ * Who may invoke a deployment beyond its administrators.
+ *
+ * Neither value permits anonymous inference: every call still needs a
+ * `gateway:invoke` grant of its effective subject. `Open` admits the
+ * unscoped `all` grant; `Granted` admits only a grant naming the deployment
+ * or one of its exact models.
+ */
+export type DeploymentAccess = "open" | "granted";
 
 /**
  * Immutable tenant-scoped notification destination name.
@@ -4317,6 +4357,53 @@ export interface ExternalTool {
 export type Extractor = "pull_request";
 
 /**
+ * Ordered fallback candidates for one scope.
+ */
+export interface FallbackRule {
+  /**
+   * Non-empty, ordered, duplicate-free candidates.
+   */
+  readonly candidates: readonly ModelRef[];
+  /**
+   * Scope the rule applies to.
+   */
+  readonly scope: FallbackScope;
+}
+
+/**
+ * Where one fallback rule applies.
+ */
+export type FallbackScope = "global" | FallbackScopeOperation | FallbackScopeModel;
+
+/**
+ * Calls for one exact requested model.
+ */
+export interface FallbackScopeModel {
+  readonly model: FallbackScopeModelModel;
+}
+
+export interface FallbackScopeModelModel {
+  /**
+   * Requested model the rule applies to.
+   */
+  readonly model: ModelRef;
+}
+
+/**
+ * Calls for one operation.
+ */
+export interface FallbackScopeOperation {
+  readonly operation: FallbackScopeOperationOperation;
+}
+
+export interface FallbackScopeOperationOperation {
+  /**
+   * Operation the rule applies to.
+   */
+  readonly operation: GatewayOperation;
+}
+
+/**
  * The Drift report of one feature.
  */
 export interface FeatureDriftReport {
@@ -4635,6 +4722,11 @@ export interface FrameworkAdapterRef {
 }
 
 /**
+ * Whether a panel's data is current.
+ */
+export type Freshness = "live" | "stale" | "no_data";
+
+/**
  * The frozen identity of one effective activation or reaction.
  *
  * Both are authored inline on a binding and frozen by the canonical digest of
@@ -4656,6 +4748,999 @@ export interface FrozenTargetDigest {
  */
 export interface FrozenTargetUid {
   readonly uid: CardUid;
+}
+
+/**
+ * Spending budget for one subject, target, and period.
+ *
+ * Each provider attempt, including a chargeable failed or fallback attempt,
+ * counts against the budgets whose target matches its actual deployment and
+ * model. An omitted `on_exhaustion` reports without refusing.
+ */
+export interface GatewayBudget {
+  /**
+   * Positive budget amount.
+   */
+  readonly amount: Decimal;
+  /**
+   * Budget currency.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+  /**
+   * Accounting period.
+   */
+  readonly period: AccountingPeriod;
+  /**
+   * Budgeted principal set.
+   */
+  readonly subject: GatewayPolicySubject;
+  /**
+   * Budgeted calls.
+   */
+  readonly target: GatewayPolicyTarget;
+}
+
+/**
+ * Gateway-call payload capture mode.
+ *
+ * Non-content call metadata is recorded to `bifrost.gateway.calls` under
+ * every mode; the mode decides only whether request or response content is
+ * captured with it.
+ */
+export type GatewayCaptureMode = "disabled" | "metadata" | "payload";
+
+/**
+ * Persisted capture policy with its server-assigned version.
+ */
+export interface GatewayCapturePolicy {
+  /**
+   * Capture mode.
+   */
+  readonly mode: GatewayCaptureMode;
+  /**
+   * Selected payload fields.
+   */
+  readonly payload_fields: readonly GatewayPayloadField[];
+  /**
+   * Version that increases only when effective content changes.
+   */
+  readonly version: number;
+}
+
+/**
+ * Freshness of the background price catalog.
+ */
+export type GatewayCatalogState = "current" | "stale" | "unavailable";
+
+/**
+ * `GET /admin/gateway/views/controls`: governance without pricing history,
+ * fallback, capture, and quota state.
+ */
+export interface GatewayControlsView {
+  /**
+   * Spending budgets.
+   */
+  readonly budgets: readonly GatewayBudget[];
+  /**
+   * Capture policy.
+   */
+  readonly capture: GatewayCapturePolicy;
+  /**
+   * The one currency active prices and budgets share, else `USD`.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * One page of deployments a limit can target, ordered by name.
+   */
+  readonly deployments: readonly GatewayDeploymentModels[];
+  /**
+   * Fallback policy.
+   */
+  readonly fallback: GatewayFallbackPolicy;
+  /**
+   * Rate and concurrency limits.
+   */
+  readonly limits: readonly GatewayLimit[];
+  /**
+   * Cursor of the next deployment page, present only when one may exist.
+   */
+  readonly next?: string | null;
+  /**
+   * One quota entry per limit measure and budget, as this replica holds
+   * them.
+   */
+  readonly quotas: readonly GatewayQuotaView[];
+  /**
+   * Unknown-cost admission.
+   */
+  readonly unknown_cost: UnknownCostPolicy;
+}
+
+/**
+ * A deployment's name and the models it lists.
+ */
+export interface GatewayDeploymentModels {
+  /**
+   * Models it lists; null when it serves any model.
+   */
+  readonly models?: readonly ModelId[] | null;
+  /**
+   * Deployment name.
+   */
+  readonly name: ProviderDeploymentName;
+}
+
+/**
+ * One deployment with the state of the credential it names and this
+ * replica's cooldown.
+ */
+export interface GatewayDeploymentState {
+  /**
+   * Whether this replica is cooling the deployment down.
+   */
+  readonly cooling_down: boolean;
+  /**
+   * State of the credential it names; null when it names none or the
+   * credential does not exist.
+   */
+  readonly credential_state?: ProviderCredentialState | null;
+  /**
+   * The stored deployment.
+   */
+  readonly deployment: ProviderDeployment;
+}
+
+/**
+ * `GET /admin/gateway/views/deployments`.
+ */
+export interface GatewayDeploymentsView {
+  /**
+   * One page of deployments, ordered by name.
+   */
+  readonly deployments: readonly GatewayDeploymentState[];
+  /**
+   * The tenant fallback policy, whose rules name deployments.
+   */
+  readonly fallback: GatewayFallbackPolicy;
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
+ * Tenant fallback policy; at most one rule per scope, rules never merge.
+ */
+export interface GatewayFallbackPolicy {
+  /**
+   * Scoped rules.
+   */
+  readonly rules: readonly FallbackRule[];
+}
+
+/**
+ * `PATCH /admin/gateway/governance-policy`: replaces only the named
+ * sections; pricing and omitted sections stay as stored.
+ */
+export interface GatewayGovernancePatch {
+  /**
+   * Replacement budgets.
+   */
+  readonly budgets?: readonly GatewayBudget[] | null;
+  /**
+   * Replacement limits.
+   */
+  readonly limits?: readonly GatewayLimit[] | null;
+  /**
+   * Replacement unknown-cost admission.
+   */
+  readonly unknown_cost?: UnknownCostPolicy | null;
+}
+
+/**
+ * Known cost of one population in one currency.
+ */
+export interface GatewayKnownCost {
+  /**
+   * Exact sum of the priced calls' costs.
+   */
+  readonly amount: Decimal;
+  /**
+   * Currency of `amount`.
+   */
+  readonly currency: CurrencyCode;
+}
+
+/**
+ * Approximate duration of the calls that started in one bucket.
+ */
+export interface GatewayLatencyBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Approximate median seconds; absent when no call started in the bucket.
+   */
+  readonly p50_seconds?: number | null;
+  /**
+   * Approximate 95th percentile seconds; absent when no call started in
+   * the bucket.
+   */
+  readonly p95_seconds?: number | null;
+}
+
+/**
+ * Rate and concurrency limit for one subject and target.
+ */
+export interface GatewayLimit {
+  /**
+   * Maximum concurrently admitted calls.
+   */
+  readonly concurrent_calls?: number | null;
+  /**
+   * Maximum admitted requests per minute.
+   */
+  readonly requests_per_minute?: number | null;
+  /**
+   * Limited principal set.
+   */
+  readonly subject: GatewayLimitSubject;
+  /**
+   * Limited calls.
+   */
+  readonly target: GatewayPolicyTarget;
+  /**
+   * Maximum tokens per minute.
+   */
+  readonly tokens_per_minute?: number | null;
+}
+
+/**
+ * Principal set a limit applies to; limits have no role subject.
+ */
+export type GatewayLimitSubject = "tenant" | GatewayLimitSubjectPrincipal;
+
+/**
+ * One principal.
+ */
+export interface GatewayLimitSubjectPrincipal {
+  readonly principal: GatewayLimitSubjectPrincipalPrincipal;
+}
+
+export interface GatewayLimitSubjectPrincipalPrincipal {
+  /**
+   * Principal identity.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
+ * One immutable pricing version for a model.
+ */
+export interface GatewayModelPricing {
+  /**
+   * Whether the entry is eligible for newly admitted calls.
+   */
+  readonly active: boolean;
+  /**
+   * Pricing currency.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Admission time from which this entry applies.
+   */
+  readonly effective_at: string;
+  /**
+   * Priced model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Non-empty rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+  /**
+   * Immutable version label.
+   */
+  readonly version: string;
+}
+
+/**
+ * The prices one model is valued at now and whether the tenant overrides it.
+ */
+export interface GatewayModelPricingSummary {
+  /**
+   * Adapter of its deployment; null when the deployment no longer exists.
+   */
+  readonly adapter?: ProviderAdapter | null;
+  /**
+   * Price analytics records new calls at.
+   */
+  readonly analytics?: GatewayPriceInForce | null;
+  /**
+   * Price budgets and unknown-cost refusal value new calls at.
+   */
+  readonly enforcement?: GatewayPriceInForce | null;
+  /**
+   * Model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Whether any tenant pricing version of the model is active.
+   */
+  readonly overridden: boolean;
+  /**
+   * When the tenant version `analytics` uses took effect; null for a
+   * catalog price or none.
+   */
+  readonly since?: string | null;
+}
+
+/**
+ * Exact token totals of one model; a dimension no call reported is absent.
+ */
+export interface GatewayModelTokens {
+  /**
+   * Input tokens read from the provider's cache.
+   */
+  readonly cache_read_input_tokens?: Decimal | null;
+  /**
+   * Input tokens, including cached input.
+   */
+  readonly input_tokens?: Decimal | null;
+  /**
+   * Output tokens.
+   */
+  readonly output_tokens?: Decimal | null;
+}
+
+/**
+ * One requested deployment model's usage over the window.
+ */
+export interface GatewayModelUsage {
+  /**
+   * Known cost per currency, in currency order; absent when its read
+   * failed.
+   */
+  readonly costs?: readonly GatewayKnownCost[] | null;
+  /**
+   * The model's calls by outcome.
+   */
+  readonly counts: GatewayUsageCounts;
+  /**
+   * Requested deployment.
+   */
+  readonly deployment: ProviderDeploymentName;
+  /**
+   * Requested model.
+   */
+  readonly model: ModelId;
+  /**
+   * Approximate 95th percentile duration in seconds.
+   */
+  readonly p95_seconds?: number | null;
+  /**
+   * Token totals; absent when their read failed.
+   */
+  readonly tokens?: GatewayModelTokens | null;
+}
+
+/**
+ * Typed capability a caller requests from the gateway.
+ */
+export type GatewayOperation = "chat_completions" | "responses" | "embeddings" | "images" | "audio" | "batches" | "system_one" | "decisions";
+
+/**
+ * Calls that started in one bucket, by outcome.
+ */
+export interface GatewayOutcomeBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Admitted calls that ended without success.
+   */
+  readonly failed: number;
+  /**
+   * Calls refused before any provider attempt.
+   */
+  readonly refused: number;
+  /**
+   * Calls that succeeded.
+   */
+  readonly succeeded: number;
+}
+
+/**
+ * `GET /admin/gateway/views/overview`: what the Overview needs besides its
+ * Bifrost reads.
+ */
+export interface GatewayOverviewView {
+  /**
+   * One page of deployment names, ordered by name.
+   */
+  readonly deployments: readonly ProviderDeploymentName[];
+  /**
+   * Cursor of the next page, present only when one may exist.
+   */
+  readonly next?: string | null;
+  /**
+   * This replica's call metadata recording counts.
+   */
+  readonly recording: GatewayRecordingHealth;
+}
+
+/**
+ * Payload column selected for capture.
+ */
+export type GatewayPayloadField = "request" | "response";
+
+/**
+ * Principal set a budget applies to.
+ */
+export type GatewayPolicySubject = "tenant" | GatewayPolicySubjectPrincipal | GatewayPolicySubjectRole;
+
+/**
+ * One principal.
+ */
+export interface GatewayPolicySubjectPrincipal {
+  readonly principal: GatewayPolicySubjectPrincipalPrincipal;
+}
+
+export interface GatewayPolicySubjectPrincipalPrincipal {
+  /**
+   * Principal identity.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
+ * Every principal holding one role.
+ */
+export interface GatewayPolicySubjectRole {
+  readonly role: GatewayPolicySubjectRoleRole;
+}
+
+export interface GatewayPolicySubjectRoleRole {
+  /**
+   * Role name.
+   */
+  readonly role_name: RoleName;
+}
+
+/**
+ * Calls a limit applies to.
+ */
+export type GatewayPolicyTarget = "all" | GatewayPolicyTargetDeployment | GatewayPolicyTargetModel;
+
+/**
+ * Every model of one deployment.
+ */
+export interface GatewayPolicyTargetDeployment {
+  readonly deployment: GatewayPolicyTargetDeploymentDeployment;
+}
+
+export interface GatewayPolicyTargetDeploymentDeployment {
+  /**
+   * Deployment name.
+   */
+  readonly deployment: ProviderDeploymentName;
+}
+
+/**
+ * One exact model.
+ */
+export interface GatewayPolicyTargetModel {
+  readonly model: GatewayPolicyTargetModelModel;
+}
+
+export interface GatewayPolicyTargetModelModel {
+  /**
+   * Model identity.
+   */
+  readonly model: ModelRef;
+}
+
+/**
+ * Source, revision, and age of the active price catalog.
+ */
+export interface GatewayPriceCatalogStatus {
+  /**
+   * When the revision in force was fetched.
+   */
+  readonly fetched_at?: string | null;
+  /**
+   * When this replica last attempted a refresh.
+   */
+  readonly last_attempt_at?: string | null;
+  /**
+   * Closed reason the last attempt failed, or null after success.
+   */
+  readonly last_error?: string | null;
+  /**
+   * Background refresh interval in seconds.
+   */
+  readonly refresh_interval_seconds: number;
+  /**
+   * Content revision in force for analytics, or null when none loaded.
+   */
+  readonly revision?: string | null;
+  /**
+   * Catalog source name, `genai-prices`.
+   */
+  readonly source: string;
+  /**
+   * Freshness of the revision in force.
+   */
+  readonly state: GatewayCatalogState;
+}
+
+/**
+ * One page of a model's retained pricing versions, newest first.
+ */
+export interface GatewayPriceHistory {
+  /**
+   * `before` of the next page, present only when one may exist.
+   */
+  readonly next_before?: string | null;
+  /**
+   * The model's prices now.
+   */
+  readonly summary: GatewayModelPricingSummary;
+  /**
+   * Versions ordered by `effective_at`, newest first.
+   */
+  readonly versions: readonly GatewayModelPricing[];
+}
+
+/**
+ * The price one valuation uses for a model now.
+ */
+export interface GatewayPriceInForce {
+  /**
+   * Price currency.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+  /**
+   * Tenant override or catalog.
+   */
+  readonly source: GatewayPriceSource;
+  /**
+   * Pricing version calls record: the tenant version, or
+   * `catalog:<revision>`.
+   */
+  readonly version: string;
+}
+
+/**
+ * Price for one provider billing dimension.
+ */
+export interface GatewayPriceRate {
+  /**
+   * Open provider billing dimension, such as `input_tokens`.
+   */
+  readonly dimension: string;
+  /**
+   * Lowest call input-token count this rate applies from, for tiered
+   * prices whose rate changes for every token once the input crosses a
+   * threshold. Of a dimension's rates, the one with the greatest threshold
+   * not above the call's `input_tokens` applies; absent means zero. A
+   * tiered dimension is unpriced when input usage is unknown.
+   */
+  readonly min_input_tokens?: number | null;
+  /**
+   * Non-negative price per unit.
+   */
+  readonly price: Decimal;
+  /**
+   * Billing unit, such as `1m_tokens`.
+   */
+  readonly unit: string;
+}
+
+/**
+ * Outcome of a retirement.
+ */
+export interface GatewayPriceRetired {
+  /**
+   * Versions that were active and are now retired.
+   */
+  readonly retired: number;
+}
+
+/**
+ * `POST /admin/gateway/model-prices/retire`: stops every tenant pricing
+ * version of one model; versions are retained.
+ */
+export interface GatewayPriceRetirement {
+  /**
+   * Model whose versions stop.
+   */
+  readonly model: ModelRef;
+}
+
+/**
+ * Where a price in force comes from.
+ */
+export type GatewayPriceSource = "tenant" | "catalog";
+
+/**
+ * `POST /admin/gateway/model-prices`: a new active tenant pricing version
+ * for one model. The server names it `tenant-<YYYY-MM-DD>`, adding `-2`,
+ * `-3`, ... when the label is taken; earlier versions are kept.
+ */
+export interface GatewayPriceVersionWrite {
+  /**
+   * Pricing currency; must match active prices and budgets.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Admission time from which it applies.
+   */
+  readonly effective_at: string;
+  /**
+   * Priced model.
+   */
+  readonly model: ModelRef;
+  /**
+   * Non-empty rates.
+   */
+  readonly rates: readonly GatewayPriceRate[];
+}
+
+/**
+ * `GET /admin/gateway/views/pricing`.
+ */
+export interface GatewayPricingView {
+  /**
+   * Background price catalog state.
+   */
+  readonly catalog: GatewayPriceCatalogStatus;
+  /**
+   * The one currency active prices and budgets share, else `USD`.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Catalog revision the monetary policy pinned for enforcement.
+   */
+  readonly enforcement_catalog_revision?: string | null;
+  /**
+   * The requested model's history page; null when none was requested.
+   */
+  readonly history?: GatewayPriceHistory | null;
+  /**
+   * One page of the models the tenant prices or lists on a deployment,
+   * ordered by deployment then model.
+   */
+  readonly models: readonly GatewayModelPricingSummary[];
+  /**
+   * Cursor of the next page, `<deployment>/<model>`, present only when one
+   * may exist.
+   */
+  readonly next?: string | null;
+}
+
+/**
+ * The quantity a quota entry measures.
+ */
+export type GatewayQuotaMeasure = "requests_per_minute" | "tokens_per_minute" | "concurrent_calls" | "spend";
+
+/**
+ * Which configured policy a quota entry reports.
+ */
+export type GatewayQuotaScope = GatewayQuotaScopeLimit | GatewayQuotaScopeBudget;
+
+/**
+ * A spending budget.
+ */
+export interface GatewayQuotaScopeBudget {
+  readonly budget: GatewayQuotaScopeBudgetBudget;
+}
+
+export interface GatewayQuotaScopeBudgetBudget {
+  /**
+   * Accounting period.
+   */
+  readonly period: AccountingPeriod;
+  /**
+   * Budgeted principals.
+   */
+  readonly subject: GatewayPolicySubject;
+  /**
+   * Budgeted calls.
+   */
+  readonly target: GatewayPolicyTarget;
+}
+
+/**
+ * A rate or concurrency limit.
+ */
+export interface GatewayQuotaScopeLimit {
+  readonly limit: GatewayQuotaScopeLimitLimit;
+}
+
+export interface GatewayQuotaScopeLimitLimit {
+  /**
+   * Limited principals.
+   */
+  readonly subject: GatewayLimitSubject;
+  /**
+   * Limited calls.
+   */
+  readonly target: GatewayPolicyTarget;
+}
+
+/**
+ * Configured limit, consumption, remaining allowance, and reset of one
+ * quota, with the refusal a covered call meets once it is exhausted.
+ */
+export interface GatewayQuotaView {
+  /**
+   * Always true: replicas see each other's usage only after refresh.
+   */
+  readonly approximate: boolean;
+  /**
+   * Current consumption, or null when this replica holds no usable view.
+   */
+  readonly consumed?: Decimal | null;
+  /**
+   * Budget currency; null for limits.
+   */
+  readonly currency?: CurrencyCode | null;
+  /**
+   * Configured limit.
+   */
+  readonly limit: Decimal;
+  /**
+   * Measured quantity.
+   */
+  readonly measure: GatewayQuotaMeasure;
+  /**
+   * When the shared view of other replicas was last refreshed, or null
+   * when it is not loaded; consumption older than 30 seconds is refused
+   * by enforcement as unhealthy.
+   */
+  readonly refreshed_at?: string | null;
+  /**
+   * Stable error code a covered call is refused with when exhausted, or
+   * null for a budget that reports spend past its amount without
+   * refusing.
+   */
+  readonly refusal_code?: string | null;
+  /**
+   * Limit minus consumption floored at zero, or null when unknown.
+   */
+  readonly remaining?: Decimal | null;
+  /**
+   * When the window or period resets; null for concurrency.
+   */
+  readonly resets_at?: string | null;
+  /**
+   * Configured policy.
+   */
+  readonly scope: GatewayQuotaScope;
+}
+
+/**
+ * One replica's call metadata recording counts for the tenant since start.
+ */
+export interface GatewayRecordingHealth {
+  /**
+   * Call rows lost before staging, or shed by a full outbox.
+   */
+  readonly dropped: number;
+  /**
+   * Closed reason of the last loss.
+   */
+  readonly last_drop_reason?: string | null;
+  /**
+   * When a row was last lost.
+   */
+  readonly last_dropped_at?: string | null;
+  /**
+   * When a row was last staged.
+   */
+  readonly last_staged_at?: string | null;
+  /**
+   * Call rows staged for Bifrost.
+   */
+  readonly staged: number;
+}
+
+/**
+ * Calls of one population by outcome.
+ */
+export interface GatewayUsageCounts {
+  /**
+   * Admitted calls that ended without success.
+   */
+  readonly failed: number;
+  /**
+   * Calls refused before any provider attempt.
+   */
+  readonly refused: number;
+  /**
+   * Every recorded call.
+   */
+  readonly requests: number;
+  /**
+   * Calls that succeeded or reported usage but have no usable price.
+   */
+  readonly unpriced: number;
+}
+
+/**
+ * Request body for `POST /admin/gateway/usage/models`.
+ */
+export interface GatewayUsageModelsRequest {
+  /**
+   * The `next` or `previous` cursor of a page over the same workspace,
+   * window, and deployment.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Only calls that requested this deployment.
+   */
+  readonly deployment?: ProviderDeploymentName | null;
+  /**
+   * Inclusive UTC start of the calls' start times.
+   */
+  readonly from: string;
+  /**
+   * Exclusive UTC end of the calls' start times; the window is exactly 24
+   * hours, 7 days, or 30 days.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /admin/gateway/usage/models`: up to
+ * [`GATEWAY_USAGE_MODEL_PAGE`] models in deployment then model order.
+ */
+export interface GatewayUsageModelsResponse {
+  /**
+   * Why every shown model's costs are absent, when their read failed.
+   */
+  readonly costs_problem?: WyrdProblem | null;
+  /**
+   * The page's models.
+   */
+  readonly models: readonly GatewayModelUsage[];
+  /**
+   * Cursor of the following page, if more models exist.
+   */
+  readonly next?: string | null;
+  /**
+   * Cursor of the preceding page, if this page continued one.
+   */
+  readonly previous?: string | null;
+  /**
+   * Why every shown model's tokens are absent, when their read failed.
+   */
+  readonly tokens_problem?: WyrdProblem | null;
+}
+
+/**
+ * One independently computed part of a Gateway usage window.
+ */
+export type GatewayUsageSection = "counts" | "costs" | "totals" | "outcomes" | "latency" | "unpriced";
+
+/**
+ * Request body for `POST /admin/gateway/usage/summary`.
+ *
+ * The window is exactly 24 hours, 7 days, or 30 days, bucketed by one hour,
+ * six hours, or one day from its start. The `unpriced` section instead
+ * starts at a UTC calendar month and ends within it.
+ */
+export interface GatewayUsageSummaryRequest {
+  /**
+   * Only calls that requested this deployment.
+   */
+  readonly deployment?: ProviderDeploymentName | null;
+  /**
+   * Inclusive UTC start of the calls' start times.
+   */
+  readonly from: string;
+  /**
+   * The section to compute.
+   */
+  readonly section: GatewayUsageSection;
+  /**
+   * Exclusive UTC end of the calls' start times.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /admin/gateway/usage/summary`, tagged by section.
+ */
+export type GatewayUsageSummaryResponse = GatewayUsageSummaryResponseCounts | GatewayUsageSummaryResponseCosts | GatewayUsageSummaryResponseTotals | GatewayUsageSummaryResponseOutcomes | GatewayUsageSummaryResponseLatency | GatewayUsageSummaryResponseUnpriced;
+
+/**
+ * Known cost per currency over the window.
+ */
+export interface GatewayUsageSummaryResponseCosts {
+  /**
+   * One entry per currency, in currency order.
+   */
+  readonly costs: readonly GatewayKnownCost[];
+  readonly section: "costs";
+}
+
+/**
+ * Calls by outcome over the window.
+ */
+export interface GatewayUsageSummaryResponseCounts {
+  /**
+   * The window's calls.
+   */
+  readonly counts: GatewayUsageCounts;
+  readonly section: "counts";
+}
+
+/**
+ * Approximate duration percentiles per bucket.
+ */
+export interface GatewayUsageSummaryResponseLatency {
+  /**
+   * Every bucket of the window, absent values where no call started.
+   */
+  readonly buckets: readonly GatewayLatencyBucket[];
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  readonly section: "latency";
+}
+
+/**
+ * Calls per bucket by outcome.
+ */
+export interface GatewayUsageSummaryResponseOutcomes {
+  /**
+   * Every bucket of the window, zero where no call started.
+   */
+  readonly buckets: readonly GatewayOutcomeBucket[];
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  readonly section: "outcomes";
+}
+
+/**
+ * Counts and known costs of the same calls.
+ */
+export interface GatewayUsageSummaryResponseTotals {
+  /**
+   * One entry per currency, in currency order.
+   */
+  readonly costs: readonly GatewayKnownCost[];
+  /**
+   * The window's calls.
+   */
+  readonly counts: GatewayUsageCounts;
+  readonly section: "totals";
+}
+
+/**
+ * Unpriced calls of the month to date.
+ */
+export interface GatewayUsageSummaryResponseUnpriced {
+  /**
+   * Calls that succeeded or reported usage but have no usable price.
+   */
+  readonly calls: number;
+  readonly section: "unpriced";
 }
 
 /**
@@ -6243,6 +7328,12 @@ export interface Metadata {
 }
 
 /**
+ * The registered fleet metric panels. Each names fixed server-owned queries
+ * over the series Wyrd already emits; no request supplies a query.
+ */
+export type MetricPanel = "fleet_replicas" | "fleet_requests" | "managed_memory" | "managed_memory_capacity" | "memory_pressure" | "memory_pools" | "memory_pool_peaks" | "process_memory" | "process_cpu" | "verification_work" | "verification_duration" | "verification_attempts" | "verification_failures" | "bifrost_requests" | "bifrost_requests_by_replica" | "bifrost_duration" | "bifrost_publication" | "bifrost_maintenance" | "bifrost_refusals" | "gateway_requests" | "gateway_requests_by_replica" | "gateway_duration" | "gateway_failures";
+
+/**
  * One recorded metric sample, as reads return it.
  *
  * A [`RunSummary`] carries the latest point of each series: the largest
@@ -6270,6 +7361,78 @@ export interface MetricPoint {
    */
   readonly value: number;
 }
+
+/**
+ * One series of a panel.
+ */
+export interface MetricSeries {
+  /**
+   * The panel's closed dimensions and their bounded values; every other
+   * backend label is discarded.
+   */
+  readonly labels: Readonly<Record<string, string>>;
+  /**
+   * Samples at the actual step; a missing sample is absent, never zero.
+   */
+  readonly points: readonly PanelPoint[];
+}
+
+/**
+ * Unit of a panel's values.
+ */
+export type MetricUnit = "bytes" | "seconds" | "per_second" | "count" | "cores" | "up";
+
+/**
+ * `POST /platform/telemetry/metrics/query`: every panel a view shows, over
+ * one shared range and resolution, authorized and audited once.
+ */
+export interface MetricsQueryRequest {
+  /**
+   * Range start; defaults to one hour before `to`.
+   */
+  readonly from?: string | null;
+  /**
+   * The panel reads, 1 to [`METRICS_MAX_PANELS`], each panel and replica
+   * at most once; answers come back in this order.
+   */
+  readonly panels: readonly PanelRead[];
+  /**
+   * Requested resolution in seconds; the server raises it to fit.
+   */
+  readonly step_seconds?: number | null;
+  /**
+   * Range end; defaults to now.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * Answer of a metrics query: the served window and one answer per panel
+ * read, in request order.
+ */
+export interface MetricsQueryResponse {
+  /**
+   * Actual range start, aligned to the step.
+   */
+  readonly from: string;
+  /**
+   * One answer per panel read.
+   */
+  readonly panels: readonly PanelAnswer[];
+  /**
+   * Actual step, raised to fit the point bound.
+   */
+  readonly step_seconds: number;
+  /**
+   * Actual range end, aligned to the step.
+   */
+  readonly to: string;
+}
+
+/**
+ * Provider-native gateway model identifier: 1..=255 UTF-8 bytes without control characters.
+ */
+export type ModelId = string;
 
 /**
  * Framework interface tag for a Model spec.
@@ -6346,6 +7509,25 @@ export interface ModelInterfaceTorch {
 export interface ModelInterfaceXgboost {
   readonly kind: "Xgboost";
   readonly meta: XgboostMeta;
+}
+
+/**
+ * One exact model addressed through one named deployment.
+ *
+ * Typed surfaces carry the pair; the OpenAI-compatible `model` string is the
+ * canonical `<deployment>/<model>` address, split on the first `/` so a
+ * provider-native model identifier may itself contain slashes. The model
+ * half is sent upstream unchanged.
+ */
+export interface ModelRef {
+  /**
+   * Deployment that serves the call.
+   */
+  readonly deployment: ProviderDeploymentName;
+  /**
+   * Provider-native model identifier.
+   */
+  readonly model: ModelId;
 }
 
 /**
@@ -8064,6 +9246,20 @@ export interface OpenedText {
 }
 
 /**
+ * One operation a reusable role grants, without an object selection.
+ */
+export interface Operation {
+  /**
+   * Action the operation performs.
+   */
+  readonly action: Action2;
+  /**
+   * Resource the operation acts on.
+   */
+  readonly resource: Resource;
+}
+
+/**
  * HTTP reaction execution limits.
  */
 export interface OperatorBudget {
@@ -8347,6 +9543,24 @@ export interface PandasMeta {
 }
 
 /**
+ * One panel read's answer: its series, or the problem that kept them.
+ */
+export interface PanelAnswer {
+  /**
+   * The series, or the safe problem in their place.
+   */
+  readonly outcome: PanelOutcome;
+  /**
+   * The panel answered.
+   */
+  readonly panel: MetricPanel;
+  /**
+   * The replica the panel was read for, when only one.
+   */
+  readonly replica?: string | null;
+}
+
+/**
  * The read-only chart one panel shows.
  *
  * Panels are limited to the shared chart forms. A dashboard cannot embed
@@ -8414,6 +9628,81 @@ export interface PanelLayout {
    * Row.
    */
   readonly y: number;
+}
+
+/**
+ * A panel read's series, or why the backend gave none; one failed panel
+ * never fails the others.
+ */
+export type PanelOutcome = PanelOutcomeSeries | PanelOutcomeProblem;
+
+/**
+ * `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` for this panel: the
+ * backend was busy, slow, failing or out of bounds.
+ */
+export interface PanelOutcomeProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * The panel's closed series.
+ */
+export interface PanelOutcomeSeries {
+  readonly series: PanelSeries;
+}
+
+/**
+ * One sample of a series.
+ */
+export interface PanelPoint {
+  /**
+   * Sample time in unix seconds.
+   */
+  readonly t: number;
+  /**
+   * Sample value.
+   */
+  readonly v: number;
+}
+
+/**
+ * One registered panel, over every replica or only one.
+ */
+export interface PanelRead {
+  /**
+   * The panel.
+   */
+  readonly panel: MetricPanel;
+  /**
+   * Only this server-generated replica.
+   */
+  readonly replica?: string | null;
+}
+
+/**
+ * One panel's closed series over the response's window.
+ */
+export interface PanelSeries {
+  /**
+   * Whether the data is current.
+   */
+  readonly freshness: Freshness;
+  /**
+   * Latest sample time across the series, when any.
+   */
+  readonly latest_sample?: string | null;
+  /**
+   * The series.
+   */
+  readonly series: readonly MetricSeries[];
+  /**
+   * Whether series beyond the bound were omitted.
+   */
+  readonly truncated: boolean;
+  /**
+   * Unit of every value.
+   */
+  readonly unit: MetricUnit;
 }
 
 /**
@@ -9182,6 +10471,59 @@ export interface PreviewMedia {
 }
 
 /**
+ * One assignable principal as a choice list shows it.
+ */
+export interface PrincipalChoice {
+  /**
+   * Whether the principal is a User or a Service account.
+   */
+  readonly kind: PrincipalKindTag;
+  /**
+   * Display name, else account name, else email, else the id.
+   */
+  readonly label: string;
+  /**
+   * Principal id.
+   */
+  readonly principal_id: PrincipalId;
+}
+
+/**
+ * Response of `GET /v1/tenants/{tenantKey}/principals/choices`.
+ */
+export interface PrincipalChoicePage {
+  /**
+   * Choices ordered by id.
+   */
+  readonly choices: readonly PrincipalChoice[];
+  /**
+   * Cursor for the next page, present only when one may exist.
+   */
+  readonly next: PrincipalId | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/principals/choices`: keyset paging, or exactly the
+ * listed ids.
+ */
+export interface PrincipalChoiceQuery {
+  /**
+   * Last `principal_id` of the previous page.
+   */
+  readonly after?: PrincipalId | null;
+  /**
+   * Comma-separated principal ids to resolve, at most 200; when present
+   * the page holds exactly those that are assignable and `after` is
+   * ignored.
+   */
+  readonly ids?: string | null;
+  /**
+   * Page size between 1 and 200; default 200.
+   */
+  readonly limit?: number | null;
+}
+
+/**
  * Stable principal id on auth wire contracts.
  */
 export type PrincipalId = string;
@@ -9347,6 +10689,97 @@ export interface ProofStatusResponse {
    */
   readonly status: ProofStatus;
 }
+
+/**
+ * Upstream protocol family a deployment speaks.
+ *
+ * The built-in variants use Skald's typed provider protocols and authenticate
+ * with a credential of their reserved provider identity. `OpenAiCompatible`
+ * uses the standard OpenAI routes under `base_url` with a credential of any
+ * non-reserved provider identity.
+ */
+export type ProviderAdapter = "openai" | "anthropic" | "gemini" | ProviderAdapterVertex | "jev" | ProviderAdapterOpenaiCompatible;
+
+/**
+ * Standard OpenAI-compatible routes under a tenant base URL.
+ */
+export interface ProviderAdapterOpenaiCompatible {
+  readonly openai_compatible: ProviderAdapterOpenaiCompatibleOpenaiCompatible;
+}
+
+export interface ProviderAdapterOpenaiCompatibleOpenaiCompatible {
+  /**
+   * Absolute base URL whose standard OpenAI routes the deployment uses.
+   */
+  readonly base_url: AbsoluteUrl;
+}
+
+/**
+ * Google Vertex GenerateContent protocol.
+ */
+export interface ProviderAdapterVertex {
+  readonly vertex: ProviderAdapterVertexVertex;
+}
+
+export interface ProviderAdapterVertexVertex {
+  /**
+   * Google Cloud location, such as `us-central1`.
+   */
+  readonly location: VertexLocation;
+  /**
+   * Google Cloud project identifier.
+   */
+  readonly project: VertexLocation;
+}
+
+/**
+ * Authentication the gateway presents to an upstream provider.
+ *
+ * Unrelated to the caller's Wyrd access token, which is never forwarded. The
+ * header value is built from the referenced tenant credential at call time.
+ */
+export type ProviderAuth = "none" | ProviderAuthBearer | ProviderAuthApiKeyHeader;
+
+/**
+ * A named API-key header carrying the credential.
+ */
+export interface ProviderAuthApiKeyHeader {
+  readonly api_key_header: ProviderAuthApiKeyHeaderApiKeyHeader;
+}
+
+export interface ProviderAuthApiKeyHeaderApiKeyHeader {
+  /**
+   * Tenant credential supplying the header value.
+   */
+  readonly credential: ProviderCredentialName;
+  /**
+   * Validated non-reserved HTTP field name.
+   */
+  readonly header: ProviderAuthHeader;
+}
+
+/**
+ * `Authorization: Bearer <credential>`.
+ */
+export interface ProviderAuthBearer {
+  readonly bearer: ProviderAuthBearerBearer;
+}
+
+export interface ProviderAuthBearerBearer {
+  /**
+   * Tenant credential supplying the bearer value.
+   */
+  readonly credential: ProviderCredentialName;
+}
+
+/**
+ * HTTP field name for an upstream API-key header.
+ *
+ * Stored lowercase. Authorization, proxy, host, forwarding, connection,
+ * framing, cookie, and Wyrd-owned headers are rejected so a tenant cannot
+ * forward or forge security-sensitive upstream headers.
+ */
+export type ProviderAuthHeader = string;
 
 /**
  * `GET /admin/gateway/views/credentials`.
@@ -9541,6 +10974,42 @@ export interface ProviderCredentialWriteSourceManagedSecretManagedSecret {
    * generated schema.
    */
   readonly secret: SecretBearer;
+}
+
+/**
+ * One named tenant inference target.
+ *
+ * Callers address it as `<name>/<model>`; the name selects exactly this
+ * adapter and credential binding. The same shape is the `PUT` body and the
+ * redacted read view because it carries no secret material.
+ */
+export interface ProviderDeployment {
+  /**
+   * Who may invoke the deployment.
+   */
+  readonly access: DeploymentAccess;
+  /**
+   * Upstream protocol family.
+   */
+  readonly adapter: ProviderAdapter;
+  /**
+   * Upstream authentication.
+   */
+  readonly auth: ProviderAuth;
+  /**
+   * Operations narrowing what the adapter serves; absent permits every
+   * adapter-supported operation. Never inferred by probing.
+   */
+  readonly capabilities?: readonly GatewayOperation[] | null;
+  /**
+   * Models callers may address; absent applies no Wyrd allowlist, which
+   * promises neither upstream entitlement nor model existence.
+   */
+  readonly models?: readonly ModelId[] | null;
+  /**
+   * Tenant-unique deployment name, the first segment of every address.
+   */
+  readonly name: ProviderDeploymentName;
 }
 
 /**
@@ -11089,6 +12558,78 @@ export interface ReviewInspectionUnavailable {
 export type RoleBindingId = string;
 
 /**
+ * One page of the tenant's roles, ordered by name.
+ */
+export interface RoleList {
+  /**
+   * Pass as `after` for the next page; `null` on the last page.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * At most [`ROLE_PAGE_SIZE`] roles, ordered by name.
+   */
+  readonly roles: readonly RoleView[];
+}
+
+/**
+ * RBAC role identifier.
+ */
+export type RoleName = string;
+
+/**
+ * Which roles `GET /v1/tenants/{tenantKey}/access/roles` returns: a name-ordered page, a page
+ * of names starting with `q`, or exactly the role `name`.
+ */
+export interface RoleQuery {
+  /**
+   * The previous page's `next_cursor`, issued for the same `q`; the first
+   * page when absent.
+   */
+  readonly after?: string | null;
+  /**
+   * Exactly the role with this name, or none; excludes `q` and `after`.
+   */
+  readonly name?: string | null;
+  /**
+   * Only roles whose name starts with this text, compared literally and
+   * case-insensitively.
+   */
+  readonly q?: string | null;
+}
+
+/**
+ * One role: a reusable operation bundle.
+ */
+export interface RoleView {
+  /**
+   * Built-in roles are read-only.
+   */
+  readonly builtin: boolean;
+  /**
+   * One-line summary: server-set for a built-in role, administrator-set
+   * for a custom role; `null` when it has none.
+   */
+  readonly description: string | null;
+  /**
+   * Role id.
+   */
+  readonly id: string;
+  /**
+   * Distinct Users and Service accounts holding the role at any scope,
+   * directly or through a Group, each counted once.
+   */
+  readonly member_count: number;
+  /**
+   * Role name.
+   */
+  readonly name: string;
+  /**
+   * Operations the role grants at a binding's scope.
+   */
+  readonly operations: readonly Operation[];
+}
+
+/**
  * One explicit named action.
  */
 export interface RumAction {
@@ -12445,6 +13986,129 @@ export interface SelectAnalyticsHomeRequest {
 }
 
 /**
+ * One safe self-collected server span as platform reads return it.
+ */
+export interface ServerSpan {
+  /**
+   * Duration in nanoseconds.
+   */
+  readonly duration_ns: number;
+  /**
+   * Server end time.
+   */
+  readonly end_time: string;
+  /**
+   * Stable Wyrd error code, when the operation recorded one.
+   */
+  readonly error_code?: string | null;
+  /**
+   * Closed HTTP method of a request-edge span.
+   */
+  readonly http_method?: string | null;
+  /**
+   * Registered numeric HTTP status of a request-edge span.
+   */
+  readonly http_status_code?: number | null;
+  /**
+   * Registered static operation name.
+   */
+  readonly operation: string;
+  /**
+   * Closed outcome.
+   */
+  readonly outcome: SpanOutcome;
+  /**
+   * Parent span, when one was recorded. It may name a span the projection
+   * omitted or that is not retained; such a parent is reported missing.
+   */
+  readonly parent_span_id?: SpanId | null;
+  /**
+   * Server-generated replica identity.
+   */
+  readonly replica: string;
+  /**
+   * Closed server role of the replica.
+   */
+  readonly role: string;
+  /**
+   * Opaque span identifier, lowercase hex.
+   */
+  readonly span_id: SpanId;
+  /**
+   * Server start time.
+   */
+  readonly start_time: string;
+  /**
+   * The operation's subsystem.
+   */
+  readonly subsystem: Subsystem;
+  /**
+   * Opaque trace identifier, lowercase hex.
+   */
+  readonly trace_id: TraceId;
+  /**
+   * Server build version.
+   */
+  readonly version: string;
+}
+
+/**
+ * `GET /platform/telemetry/traces/{trace_id}`: one trace's safe server spans.
+ */
+export interface ServerTraceDetail {
+  /**
+   * What this page cannot show.
+   */
+  readonly coverage: TraceCoverage;
+  /**
+   * Continuation, present only when more spans follow.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Spans ordered by start time then span id.
+   */
+  readonly spans: readonly ServerSpan[];
+  /**
+   * The trace.
+   */
+  readonly trace_id: TraceId;
+}
+
+/**
+ * One server trace as a search returns it: its earliest retained span.
+ */
+export interface ServerTraceSummary {
+  /**
+   * Duration of that span in nanoseconds.
+   */
+  readonly duration_ns: number;
+  /**
+   * Operation of the trace's earliest retained span.
+   */
+  readonly operation: string;
+  /**
+   * Outcome of that span.
+   */
+  readonly outcome: SpanOutcome;
+  /**
+   * Replica that recorded that span.
+   */
+  readonly replica: string;
+  /**
+   * Start of that span.
+   */
+  readonly start_time: string;
+  /**
+   * That operation's subsystem.
+   */
+  readonly subsystem: Subsystem;
+  /**
+   * Opaque trace identifier.
+   */
+  readonly trace_id: TraceId;
+}
+
+/**
  * Alias-bound service component.
  */
 export interface ServiceComponent {
@@ -13375,9 +15039,21 @@ export interface SourceAnchor {
 }
 
 /**
+ * Availability of one telemetry source.
+ */
+export type SourceState = "unconfigured" | "available" | "unavailable";
+
+/**
  * Group source reference: verifiers.<name>.inputs.<slot> or verifiers.<name>.requirements.<requirement>.outcome, selecting one whole slot or requirement outcome per source execution.
  */
 export type SourceText = string;
+
+export type SpanId = string;
+
+/**
+ * Closed outcome category of one server span.
+ */
+export type SpanOutcome = "ok" | "error";
 
 /**
  * One typed Wyrd Card spec variant.
@@ -13666,6 +15342,11 @@ export interface StoredArtifactEntry {
 }
 
 /**
+ * The Wyrd subsystem a registered server operation belongs to.
+ */
+export type Subsystem = "http" | "verification" | "gateway" | "bifrost" | "otlp";
+
+/**
  * A suggested replacement of exactly one retained source range.
  */
 export interface SuggestedEdit {
@@ -13827,6 +15508,25 @@ export type TaskId = string;
  * Closed Wyrd ML task taxonomy.
  */
 export type TaskType = "BinaryClassification" | "MultiClassClassification" | "Regression" | "Clustering" | "AnomalyDetection" | "Forecasting" | "Generation" | "Other";
+
+/**
+ * `GET /platform/telemetry/status`: safe configuration and health only,
+ * without backend addresses or secrets.
+ */
+export interface TelemetryStatus {
+  /**
+   * The Prometheus-compatible metrics backend.
+   */
+  readonly metrics: SourceState;
+  /**
+   * Documented scrape interval the panels assume.
+   */
+  readonly scrape_interval_seconds: number;
+  /**
+   * Self-collected server traces.
+   */
+  readonly traces: TraceCollectionStatus;
+}
 
 /**
  * The tenant default retention: the body of
@@ -14136,12 +15836,64 @@ export type TorchSaveFormat = "Safetensors" | "Pickle";
  */
 export type TorchSaveFormat2 = "Safetensors" | "Pickle";
 
+/**
+ * Self-collected trace health on the answering replica. Counters are
+ * process-local and reset at restart; they cannot prove zero historical loss.
+ */
+export interface TraceCollectionStatus {
+  /**
+   * Records dropped since start: full producer, oversize, unattached.
+   */
+  readonly dropped: number;
+  /**
+   * Days spans stay visible.
+   */
+  readonly retention_days: number;
+  /**
+   * The operator sample ratio in `[0, 1]`.
+   */
+  readonly sample_ratio: number;
+  /**
+   * Safe records staged since start.
+   */
+  readonly staged: number;
+  /**
+   * Whether self-collection is enabled and its writer attached.
+   */
+  readonly state: SourceState;
+  /**
+   * The operator trace verbosity directive.
+   */
+  readonly trace_filter: string;
+}
+
+/**
+ * What a trace-detail page could not show.
+ */
+export interface TraceCoverage {
+  /**
+   * Spans on this page whose parent is not among the retained server spans
+   * of the trace: a client parent, an omitted span, or one not retained.
+   * The server view is incomplete there; nothing fills the gap.
+   */
+  readonly missing_parents: number;
+  /**
+   * Whether further pages follow.
+   */
+  readonly paged: boolean;
+}
+
 export type TraceId = string;
 
 /**
  * Closed correlated log scope supported by the Trace detail screen.
  */
 export type TraceLogScope = "trace" | "span";
+
+/**
+ * The order of a trace search.
+ */
+export type TraceOrder = "newest" | "slowest";
 
 /**
  * Originating Observe Traces/Spans search context preserved by a Trace link.
@@ -14189,6 +15941,74 @@ export interface TraceOriginState {
  * Originating Observe signal tab for a shared Trace detail link.
  */
 export type TraceOriginTab = "traces" | "spans";
+
+/**
+ * `POST /platform/telemetry/traces/search`: bounded safe filters only.
+ */
+export interface TraceSearchRequest {
+  /**
+   * Continuation from a previous page; only a newest-first search has one.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Window start; defaults to fifteen minutes before `to`.
+   */
+  readonly from?: string | null;
+  /**
+   * Page size, 1–200; defaults to 100.
+   */
+  readonly limit?: number | null;
+  /**
+   * Only traces whose earliest span lasted at least this long.
+   */
+  readonly min_duration_ms?: number | null;
+  /**
+   * Only traces whose earliest span is this registered operation.
+   */
+  readonly operation?: string | null;
+  /**
+   * Newest first when absent.
+   */
+  readonly order?: TraceOrder | null;
+  /**
+   * Only traces whose earliest span had this outcome.
+   */
+  readonly outcome?: SpanOutcome | null;
+  /**
+   * Only traces recorded by this replica.
+   */
+  readonly replica?: string | null;
+  /**
+   * Only traces whose earliest span is in this subsystem.
+   */
+  readonly subsystem?: Subsystem | null;
+  /**
+   * Window end; defaults to now.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * Answer of a trace search, in the requested order.
+ */
+export interface TraceSearchResponse {
+  /**
+   * Window actually searched.
+   */
+  readonly from: string;
+  /**
+   * Continuation, present only when more traces may match.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Window actually searched.
+   */
+  readonly to: string;
+  /**
+   * Matching traces.
+   */
+  readonly traces: readonly ServerTraceSummary[];
+}
 
 /**
  * Closed navigation state for a shared Trace detail view.
@@ -14616,6 +16436,11 @@ export interface TypedInputSlotTrace {
 }
 
 /**
+ * Admission of a call whose cost cannot be bounded.
+ */
+export type UnknownCostPolicy = "reject" | "allow_unpriced";
+
+/**
  * Save one new revision on top of `base_revision`.
  */
 export interface UpdateAnalyticsAssetRequest {
@@ -14697,6 +16522,363 @@ export interface UpdateOperatorConnectionRequestSlack {
    * Replacement workspace ID.
    */
   readonly workspace_id?: string | null;
+}
+
+/**
+ * Accepted ingress of one source in one bucket.
+ */
+export interface UsageBucket {
+  /**
+   * Exact logical bytes accepted.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * Opaque objects accepted; meter version 1 counts none, since object
+   * content is retained storage, not ingress.
+   */
+  readonly objects: number | bigint;
+  /**
+   * Rows accepted.
+   */
+  readonly rows: number | bigint;
+  /**
+   * Category the data was accepted under.
+   */
+  readonly source: UsageSource;
+  /**
+   * UTC start of the hour or day the data was accepted in.
+   */
+  readonly start: string;
+}
+
+/**
+ * Estimated charges of one UTC calendar month under the pricing revision
+ * pinned to it.
+ *
+ * The revision in effect at the month's start prices the whole month; a
+ * later pricing change applies from the next month, so a month is never
+ * repriced or prorated. Amounts are exact sums of exact per-category
+ * charges, rendered with at most 12 fractional digits (longer fractions
+ * truncate), in `currency`; formatting them for display is the reader's.
+ * An unpriced category contributes a known zero. A category whose usage is
+ * unknown, such as ingress of a month that began before accounting or
+ * retained history, is `None`, and so is `total_amount`: an incomplete sum
+ * is never a claimed total.
+ */
+export interface UsageEstimate {
+  /**
+   * The monthly base fee.
+   */
+  readonly base_amount: Decimal;
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Charge for accepted Bifrost ingress above the included bytes; `None`
+   * when the month's ingress is not completely measured.
+   */
+  readonly ingress_amount?: Decimal | null;
+  /**
+   * The pricing revision the month is priced under.
+   */
+  readonly pricing_revision: UsagePricingRevisionId;
+  /**
+   * Whether an amount may still grow, as the report's totals may.
+   */
+  readonly provisional: boolean;
+  /**
+   * Charge for standalone object storage-time above the included
+   * GiB-months; `None` when it is not completely measured.
+   */
+  readonly storage_amount?: Decimal | null;
+  /**
+   * The base fee plus both charges; `None` while either is unknown.
+   */
+  readonly total_amount?: Decimal | null;
+}
+
+/**
+ * How current the recorded totals are.
+ *
+ * Accounting is eventual: accepted data is counted after it is staged and
+ * published, and the background projector records it within about a minute
+ * after that. `last_projected_at` is not proof that all earlier intake is
+ * counted; a backlog means some hours may still grow.
+ */
+export interface UsageFreshness {
+  /**
+   * When the latest delivery of this tenant's usage was recorded; `None`
+   * when none has been.
+   */
+  readonly last_projected_at?: string | null;
+  /**
+   * When the oldest pending summary was published; `None` without backlog.
+   */
+  readonly oldest_pending_at?: string | null;
+  /**
+   * Published summaries not yet recorded in the usage table.
+   */
+  readonly pending_summaries: number;
+}
+
+/**
+ * Period a usage read groups its buckets by, in UTC.
+ */
+export type UsageGranularity = "hour" | "day";
+
+/**
+ * Server-minted identity of one immutable tenant resource-pricing
+ * revision.
+ *
+ * A usage estimate names the one revision pinned for its UTC calendar
+ * month. Distinct from the document's `schema_version` and from Gateway
+ * model-price versions.
+ */
+export type UsagePricingRevisionId = string;
+
+/**
+ * Query of one tenant usage read or export.
+ *
+ * `from` and `to` bound a half-open UTC range; `from` rounds down and `to`
+ * up to the granularity's boundary, so a partial bucket is included whole.
+ * An hourly range covers at most [`MAX_HOURLY_RANGE_DAYS`] days and a daily
+ * one [`MAX_DAILY_RANGE_DAYS`].
+ */
+export interface UsageQuery {
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  /**
+   * Bucket period; daily when omitted.
+   */
+  readonly granularity?: UsageGranularity;
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One tenant's accepted ingress over a range, with its storage now.
+ *
+ * Totals are sums of recorded hourly deltas. Hours before
+ * `accounting_start` or `retained_from` are unavailable, never zero. A
+ * `provisional` report may still grow as late deltas land in their original
+ * hours. Retained physical storage is reported apart in `storage`; ingress
+ * is counted from accepted logical values, never inferred from stored file
+ * sizes, and accrued standalone storage over the range in
+ * `storage_period`. Core imposes no commercial cap.
+ */
+export interface UsageReport {
+  /**
+   * Instant this deployment began counting; earlier intake is unavailable.
+   */
+  readonly accounting_start: string;
+  /**
+   * Nonzero buckets in start, then source order.
+   */
+  readonly buckets: readonly UsageBucket[];
+  /**
+   * Estimated charges when the range is exactly one UTC calendar month
+   * with a pricing revision in effect at its start; `None` otherwise.
+   */
+  readonly estimate?: UsageEstimate | null;
+  /**
+   * Recording freshness.
+   */
+  readonly freshness: UsageFreshness;
+  /**
+   * Inclusive start of the reported range.
+   */
+  readonly from: string;
+  /**
+   * Bucket period of `buckets`.
+   */
+  readonly granularity: UsageGranularity;
+  /**
+   * Meter version every reported count was computed under.
+   */
+  readonly meter_version: number;
+  /**
+   * Whether the totals may still grow.
+   */
+  readonly provisional: boolean;
+  /**
+   * Earliest hour the configured history retention still serves.
+   */
+  readonly retained_from: string;
+  /**
+   * Storage the tenant's objects occupy now, independent of the range;
+   * `None` until it is first measured, which is unknown rather than zero.
+   */
+  readonly storage?: UsageStorage | null;
+  /**
+   * Standalone object storage accrued over the range.
+   */
+  readonly storage_period: UsageStoragePeriod;
+  /**
+   * Exclusive end of the reported range.
+   */
+  readonly to: string;
+  /**
+   * Exact logical bytes accepted in the range across every source.
+   */
+  readonly total_bytes: number | bigint;
+  /**
+   * Every source's range total, in [`UsageSource::ALL`] order.
+   */
+  readonly totals: readonly UsageSourceTotal[];
+}
+
+/**
+ * Closed, low-cardinality category one usage count is attributed to.
+ *
+ * The category derives from the trusted identity of the table the data was
+ * accepted into, never from caller-supplied attributes.
+ */
+export type UsageSource = "traces" | "logs" | "metrics" | "verification" | "gateway" | "custom_data" | "other_managed";
+
+/**
+ * Accepted ingress of one source across the whole range.
+ */
+export interface UsageSourceTotal {
+  /**
+   * Exact logical bytes accepted in the range.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * Opaque objects accepted in the range; meter version 1 counts none.
+   */
+  readonly objects: number | bigint;
+  /**
+   * Rows accepted in the range.
+   */
+  readonly rows: number | bigint;
+  /**
+   * The category.
+   */
+  readonly source: UsageSource;
+}
+
+/**
+ * What one tenant's objects occupy in storage now, across every period.
+ *
+ * Measured by listing object storage each hour. Reported apart from ingress:
+ * compression and compaction change it while accepted ingress never
+ * changes, and neither is inferred from the other. It says nothing about
+ * what was stored earlier; [`UsageStoragePeriod`] measures that.
+ */
+export interface UsageStorage {
+  /**
+   * The instant storage was listed at.
+   */
+  readonly measured_at: string;
+  /**
+   * Whether the measure may still change: objects written or deleted since
+   * `measured_at` appear in the next measurement.
+   */
+  readonly provisional: boolean;
+  /**
+   * Bytes of stored standalone objects only: Card, File, source-map, and
+   * Gateway capture content, the measure object capacity limits. Bifrost
+   * files are excluded; their storage is included in ingress.
+   */
+  readonly standalone_bytes: number | bigint;
+  /**
+   * Bytes of every stored object: Bifrost data and metadata files and
+   * standalone objects alike.
+   */
+  readonly stored_bytes: number | bigint;
+}
+
+/**
+ * Standalone object storage accrued over a range, the measure storage-time
+ * pricing rates.
+ *
+ * Accrual comes only from confirmed object lifetimes in hours proven
+ * complete, never from a size sampled later. When `complete` is false an hour
+ * is missing, so the measure is a partial sum and the storage charge is
+ * withheld.
+ *
+ * Each completed object counts its size for the part of its stored
+ * lifetime inside the range, so an object deleted inside the range counts
+ * until its deletion and one stored before the range counts from its
+ * start.
+ */
+export interface UsageStoragePeriod {
+  /**
+   * Whether every due hour of the range is proven. Zero with `complete` is
+   * a measured zero; without it the range's storage time is unknown.
+   */
+  readonly complete: boolean;
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  /**
+   * Exclusive end of the last hour measured: `to`, or the last hour proven
+   * so far; `from` when none is.
+   */
+  readonly measured_through: string;
+  /**
+   * Whether accrual may still change, because hours of the range are not
+   * measured yet.
+   */
+  readonly provisional: boolean;
+  /**
+   * Exact byte-microseconds standalone objects occupied from `from`
+   * through `measured_through`, as an integer decimal.
+   */
+  readonly standalone_byte_microseconds: Decimal;
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One tenant's accepted ingress this UTC month by source, with its current
+ * storage: the bounded summary an overview shows.
+ *
+ * It carries no buckets, storage time, or estimate; [`UsageReport`] does.
+ * Hours before `accounting_start` are unavailable, never zero.
+ */
+export interface UsageSummary {
+  /**
+   * Instant this deployment began counting; earlier intake is unavailable.
+   */
+  readonly accounting_start: string;
+  /**
+   * Start of the current UTC calendar month.
+   */
+  readonly from: string;
+  /**
+   * Meter version every reported count was computed under.
+   */
+  readonly meter_version: number;
+  /**
+   * Whether the totals may still grow; true until the month ends.
+   */
+  readonly provisional: boolean;
+  /**
+   * Storage the tenant's objects occupy now; `None` until it is first
+   * measured, which is unknown rather than zero.
+   */
+  readonly storage?: UsageStorage | null;
+  /**
+   * Exclusive end of the current UTC calendar month.
+   */
+  readonly to: string;
+  /**
+   * Exact logical bytes accepted this month across every source.
+   */
+  readonly total_bytes: number | bigint;
+  /**
+   * Every source's total this month, in [`UsageSource::ALL`] order.
+   */
+  readonly totals: readonly UsageSourceTotal[];
 }
 
 /**
@@ -15749,6 +17931,11 @@ export interface VersionBumpPrePre {
  * Authored version on the card-declaration path. Either a full semver triple pin (e.g. "1.4.2", "1.4.2-rc.1+meta") or a bare partial scope (e.g. "1", "1.0"). Range comparators (^, ~, *, >=, ...) are rejected on this path.
  */
 export type VersionSpec = string;
+
+/**
+ * Google Cloud project or location segment used by the Vertex adapter.
+ */
+export type VertexLocation = string;
 
 /**
  * How a chart draws its result columns.

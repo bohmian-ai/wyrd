@@ -43,7 +43,7 @@ impl ScheduledQueryCaller {
         caller: Caller,
         cancellation: CancellationToken,
     ) -> Result<Self, WyrdError> {
-        let context = super::service::oracle_context(&caller)?;
+        let context = caller.query_context(None)?;
         let runner = AuthorizedQueryRunner::new(Arc::clone(&state.bifrost), context, cancellation);
         Ok(Self {
             state,

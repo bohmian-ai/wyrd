@@ -38,9 +38,10 @@ use wyrd_spec::gateway::{
     GatewayDeploymentsView, GatewayFallbackPolicy, GatewayGovernancePatch, GatewayGovernancePolicy,
     GatewayModelPricing, GatewayOperation, GatewayOverviewView, GatewayPriceRetired,
     GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayStatusView,
-    GatewayUsageAmount, GatewayViewQuery, ModelRef, ProviderCredentialInventory,
-    ProviderCredentialView, ProviderCredentialWrite, ProviderDeployment,
-    ProviderDeploymentsApplied, ProviderDeploymentsApply,
+    GatewayUsageAmount, GatewayUsageModelsRequest, GatewayUsageModelsResponse,
+    GatewayUsageSummaryRequest, GatewayUsageSummaryResponse, GatewayViewQuery, ModelRef,
+    ProviderCredentialInventory, ProviderCredentialView, ProviderCredentialWrite,
+    ProviderDeployment, ProviderDeploymentsApplied, ProviderDeploymentsApply,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_storage::StorageError;
@@ -93,6 +94,8 @@ pub fn gateway_router(state: GatewayState) -> OpenApiRouter<()> {
         .routes(routes!(controls_view))
         .routes(routes!(pricing_view))
         .routes(routes!(credential_inventory))
+        .routes(routes!(usage_summary))
+        .routes(routes!(usage_models))
         .with_state(state)
 }
 
@@ -856,6 +859,76 @@ pub async fn get_governance(
     Ok(Json(
         GatewayAdministration::new(&state)
             .governance(&caller)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/gateway/usage/summary",
+    request_body = GatewayUsageSummaryRequest,
+    responses(
+        (status = 200, body = GatewayUsageSummaryResponse),
+        (status = 400, description = "Unsupported window or section (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission or a read grant on recorded calls required (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Recorded calls or token verification unavailable (WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary`.
+///
+/// One independently computed section of recorded usage over one window.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for an invalid body, and
+/// authentication, permission, or query errors.
+#[tracing::instrument(skip_all, fields(operation = "gateway.usage.summary"))]
+pub async fn usage_summary(
+    State(state): State<GatewayState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<GatewayUsageSummaryRequest>, JsonRejection>,
+) -> GatewayResult<Json<GatewayUsageSummaryResponse>> {
+    let request = body(request)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .usage_summary(&caller, &request)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/gateway/usage/models",
+    request_body = GatewayUsageModelsRequest,
+    responses(
+        (status = 200, body = GatewayUsageModelsResponse),
+        (status = 400, description = "Unsupported window or foreign cursor (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission or a read grant on recorded calls required (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_VALA_403_QUERY_FORBIDDEN)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Recorded calls or token verification unavailable (WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/usage/models`.
+///
+/// One page of requested deployment models with their recorded usage.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for an invalid body, and
+/// authentication, permission, or query errors.
+#[tracing::instrument(skip_all, fields(operation = "gateway.usage.models"))]
+pub async fn usage_models(
+    State(state): State<GatewayState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    request: Result<Json<GatewayUsageModelsRequest>, JsonRejection>,
+) -> GatewayResult<Json<GatewayUsageModelsResponse>> {
+    let request = body(request)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .usage_models(&caller, &request)
             .await?,
     ))
 }

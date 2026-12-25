@@ -19,6 +19,7 @@ import { CACHE_TIERS } from './query';
 
 export const PLATFORM_HOME = '/platform/ui';
 export const PLATFORM_LOGIN = `${PLATFORM_HOME}/login`;
+export const PLATFORM_PERFORMANCE = `${PLATFORM_HOME}/performance`;
 
 /** Rows in one directory page. */
 export const DIRECTORY_PAGE = 50;
@@ -31,6 +32,7 @@ export const platformKeys = {
   admins: ['platform', 'admins'],
   providers: ['platform', 'providers'],
   mail: ['platform', 'mail'],
+  telemetry: ['platform', 'telemetry'],
 } as const;
 
 export const platformMethodsOptions = queryOptions({

@@ -71,3 +71,63 @@ suites, and Round-3 bounded-read & batch-lookup `EXPLAIN` tests. Merged cleanly
 with `16ecbca42d` and reverified `codegen:check`, `ui:check`, `docs:check`,
 `fmt:check`, `wyrd-sql` migration/plan tests, and clippy. Evidence is recorded
 in [TASK-012-bindings.md](tasks/TASK-012-bindings.md).
+
+## TASK-022 · Diagnostics
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `12c2c5d17d19597b8a66e0f653ebfb1c30c8251b` (code `e63c18a0af`,
+base `3124666cad05c2c74c2790c9741f32a884bbf7b9`) after closing all four Round-1
+findings (`F-022-01`–`F-022-04`). Verified with `fmt:check`, `codegen:check`,
+`ui:check`, `docs:check`, `check:deps`, `check:tenant-isolation`, clippy
+`-D warnings`, `platform_telemetry` (4/4), telemetry unit tests (15/15),
+`test:identity:ui` (15/15 platform incl. Diagnostics 197 & 251), and
+`test:board:ui`. Merged cleanly with `deb0346c38` (`TASK-012`) and reverified
+`codegen:check`, `ui:check`, `ui:build:spa`, `docs:check`, `fmt:check`,
+`check:deps`, and `check:tenant-isolation`. Evidence is recorded in
+[TASK-022-diagnostics.md](tasks/TASK-022-diagnostics.md).
+
+## TASK-026 · Usage
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `d9fce5184cc01dcc906f83cdacabc466a9e7b0d2` (code `5cf4ff9b67`,
+test closure `21baad81b9`, base `576cc7bd400311849399010beb42a27482bddd1a`)
+after closing all nine Round-1 findings (`FIND-026-01`–`FIND-026-09`). Verified
+with `fmt:check`, `codegen:check`, `ui:check`, `check:deps`,
+`check:tenant-isolation`, clippy `-D warnings`, 1,064 library tests, 26
+normal-lane metering journeys, 14 `wyrd-sql`, 59 server journeys, CLI/MCP/SDK
+usage journeys, and 4/4 Chromium usage cases. Merged cleanly with `79bc0a7c46`
+and reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
+`check:deps`, `check:tenant-isolation`, clippy, and `pg_openapi_contract`.
+Evidence is recorded in [TASK-026-usage.md](tasks/TASK-026-usage.md).
+
+## TASK-023 · Gateway
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `a4e72b8916d49f47e39fbbafc58ca792ebd73020` (code
+`c089c83b86e6a98e78d6c86c09f9dc077169f11a`, base
+`576cc7bd400311849399010beb42a27482bddd1a`) after closing all Round-1–3
+findings (`F-01`–`F-07`) and landing PR `#264` (`8ed9fcd660`) authorizing
+`kind` in `GET /principals/choices`. Verified with `fmt:check`, `codegen:check`,
+`ui:check`, `check:deps`, `check:tenant-isolation`, clippy `-D warnings` on
+affected crates, `principal_directory` EXPLAIN/no-sort tests,
+`pg_principal_roles::principal_choices_page_and_resolve_referenced_ids`,
+Gateway server journeys, and Board UI Gateway cases (`2462`, `2582` GW slice).
+Merged cleanly with `5d612893f3` and reverified `codegen:check`, `ui:check`,
+`ui:build:spa`, `fmt:check`, clippy on touched crates, and
+`pg_openapi_contract`. Evidence is recorded in
+[TASK-023-gateway.md](tasks/TASK-023-gateway.md).
+
+## TASK-013 · Registry
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `8de9043314b92e2bdf2c503026b751dee598a1e1` (base
+`deb0346c38`, Round-1 `ea4a0324d7`) after closing all three Round-1 findings
+(Service Verification list URL/Back restoration, ServiceCharts Open in Query
+handoff with broader-scope disclosure, real Chromium download byte/header
+checks) and updating `acceptance.md` row 114 to match the current
+`CardFilePreview` 200 `content: null` contract. Verified with `ui:check`,
+`codegen:check`, `fmt:check`, filtered `test:board:ui` (3/3 Registry cases),
+and `git diff --check`. Merged cleanly with `6e290899e5` and reverified
+`codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`, and clippy on
+touched crates. Evidence is recorded in
+[TASK-013-registry.md](tasks/TASK-013-registry.md).

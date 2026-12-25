@@ -530,7 +530,6 @@ mod pg_tests {
                 bifrost_bytes: 0,
                 stored_bytes: bytes,
                 measured_at: now,
-                reconciled_through: None,
             };
             tenant_policies::insert_tenant_storage_summary(operator, &summary)
                 .await
@@ -574,7 +573,6 @@ mod pg_tests {
         insert(1).await;
         let kept = stored().await.expect("the budget is measured");
         assert_eq!(kept.standalone_bytes, 900, "an existing summary is kept");
-        assert_eq!(kept.reconciled_through, None, "no history was reconciled");
         let listed = list().await;
         assert!(!listed.contains(&budgeted), "{listed:?}");
     }
@@ -755,7 +753,6 @@ mod pg_tests {
                 bifrost_bytes: 300,
                 stored_bytes: 1_200,
                 measured_at: now,
-                reconciled_through: Some(now),
             },
         )
         .await

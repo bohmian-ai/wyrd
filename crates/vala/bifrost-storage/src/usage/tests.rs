@@ -177,7 +177,7 @@ fn timestamps_and_rows_meter_with_version() {
     assert_eq!(
         summary.entries,
         vec![UsageEntry {
-            hour_start_micros: TEN,
+            accepted_at_micros: TEN,
             source: UsageSource::CustomData,
             bytes: 24,
             rows: 3,
@@ -441,10 +441,12 @@ fn every_namespace_meters_under_a_closed_source() {
     }
 }
 
-/// Rows split by their own ingestion hour, never by event time.
+/// Rows keep the instant each was accepted at, never their event time or a
+/// rounded hour, so a price change inside an hour separates them; rows of one
+/// submission share one entry.
 #[test]
-fn a_generation_splits_by_ingestion_hour() {
-    let hour = 3_600_000_000;
+fn a_generation_splits_by_acceptance_instant() {
+    let minute = 60_000_000;
     let summary = meter_rows(
         tenant(),
         &dataset(),
@@ -453,17 +455,20 @@ fn a_generation_splits_by_ingestion_hour() {
                 Field::new("s", DataType::Utf8, false),
                 Arc::new(StringArray::from(vec!["a", "bb", "ccc"])) as ArrayRef,
             )],
-            &[TEN + hour - 1, TEN + hour, TEN + 2 * hour + 5],
+            &[TEN + 10 * minute, TEN + 10 * minute, TEN + 50 * minute],
         )],
     )
     .expect("metered")
     .expect("metered table");
-    let hours: Vec<(i64, u64)> = summary
+    let accepted: Vec<(i64, u64)> = summary
         .entries
         .iter()
-        .map(|entry| (entry.hour_start_micros, entry.bytes))
+        .map(|entry| (entry.accepted_at_micros, entry.bytes))
         .collect();
-    assert_eq!(hours, vec![(TEN, 1), (TEN + hour, 2), (TEN + 2 * hour, 3)]);
+    assert_eq!(
+        accepted,
+        vec![(TEN + 10 * minute, 3), (TEN + 50 * minute, 3)]
+    );
 }
 
 /// The object inventory is storage bookkeeping, never ingress: neither its
@@ -504,8 +509,8 @@ fn object_inventory_rows_add_no_ingress() {
 /// Combining adds matching keys and refuses mixed meter versions.
 #[test]
 fn summaries_combine_by_key_and_never_mix_versions() {
-    let entry = |hour, source, bytes| UsageEntry {
-        hour_start_micros: hour,
+    let entry = |accepted_at, source, bytes| UsageEntry {
+        accepted_at_micros: accepted_at,
         source,
         bytes,
         rows: 1,
@@ -520,6 +525,7 @@ fn summaries_combine_by_key_and_never_mix_versions() {
         entries: vec![
             entry(TEN, UsageSource::Logs, 7),
             entry(TEN, UsageSource::Traces, 1),
+            entry(TEN + 1, UsageSource::Logs, 5),
         ],
     };
     let combined = UsageSummary::combine([&left, &right]).expect("same version");
@@ -531,8 +537,9 @@ fn summaries_combine_by_key_and_never_mix_versions() {
                 rows: 2,
                 ..entry(TEN, UsageSource::Logs, 12)
             },
+            entry(TEN + 1, UsageSource::Logs, 5),
         ],
-        "entries sort by hour, then source declaration order"
+        "only one instant's entries add up, sorted by instant, then source"
     );
     let other = UsageSummary {
         meter_version: 2,

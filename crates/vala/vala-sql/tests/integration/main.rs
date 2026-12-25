@@ -16,4 +16,5 @@ mod pg_schema_usage;
 mod pg_scribe_batch_commits;
 mod pg_stream_identity;
 mod pg_table_expiration;
+mod pg_tenant_removal;
 mod pg_usage_custody;

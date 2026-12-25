@@ -135,6 +135,14 @@ pub const STILL_AVAILABLE: &[(Method, &str)] = &[
     ),
 ];
 
+/// The one operation that asks the policy itself, inside its own deadline.
+///
+/// Direct verification bounds every wait from the request's arrival, a cold
+/// policy read included, and answers its own timeout. Asking here first would
+/// wait outside that deadline. Its owner refuses everything this layer would,
+/// for every caller, before it looks up what the request names.
+const ADMITS_ITSELF: (Method, &str) = (Method::POST, "verification/execute");
+
 /// The authenticated tenant routes' authorization handles and policy cache.
 pub type SeatLimit = (AuthHandles, Arc<TenantPolicies>);
 
@@ -144,7 +152,8 @@ pub type SeatLimit = (AuthHandles, Arc<TenantPolicies>);
 ///
 /// Reads, cleanup and everything in [`STILL_AVAILABLE`] pass without reading
 /// the policy unless the deployment sells plans. Everything else answers from
-/// the policy cache, so a cached tenant costs no SQL. Layered inside authentication and the tenant route check.
+/// the policy cache, so a cached tenant costs no SQL. [`ADMITS_ITSELF`] alone
+/// passes unasked. Layered inside authentication and the tenant route check.
 pub async fn require_seats(
     State((handles, policies)): State<SeatLimit>,
     request: Request<Body>,
@@ -154,6 +163,9 @@ pub async fn require_seats(
         .extensions()
         .get::<MatchedPath>()
         .and_then(|path| tenant_resource(path.as_str()));
+    if (request.method(), route) == (&ADMITS_ITSELF.0, Some(ADMITS_ITSELF.1)) {
+        return next.run(request).await;
+    }
     let kept = matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS | Method::DELETE

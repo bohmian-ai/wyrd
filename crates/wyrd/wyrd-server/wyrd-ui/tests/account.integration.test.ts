@@ -2779,7 +2779,7 @@ test('Notifications reads one page however many destinations it holds', async ()
       await link('Secrets').click();
       await page.getByRole('heading', { name: 'Secrets', exact: true }).first().waitFor();
       await recorder.waitForSettled();
-      const warm = await enter('warm', count, () => link('Integrations').click(), listed);
+      const warm = await enter('warm', count, () => link('Notifications').click(), listed);
       expect(warm.destinations, `warm ${count}`).toEqual([]);
       measured.push([cold, warm].map(({ sessionCount, productCount }) => ({ sessionCount, productCount })));
     }

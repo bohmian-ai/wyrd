@@ -216,6 +216,25 @@ async fn new_work(
         .collect()
 }
 
+/// Asserts that `jwt` is refused a direct execution for nonpayment alike whether
+/// the Verifier it names exists, as `judged` does, or not.
+///
+/// # Panics
+/// Panics when either answer is anything else.
+async fn execution_reveals_no_target(srv: &WyrdTestServer, jwt: &str, judged: &Value) {
+    let mut missing = judged.clone();
+    missing["verifier_card_uid"] = json!(Uuid::now_v7());
+    for body in [judged.clone(), missing] {
+        let uri = "/v1/tenants/test-tenant-1/verification/execute";
+        let (status, body) = tenant(srv, jwt, Method::POST, uri, Some(body)).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::PAYMENT_REQUIRED, UNPAID),
+            "{body}"
+        );
+    }
+}
+
 /// Every boundary of [`new_work`] with its ordinary success.
 fn admitted() -> Vec<(&'static str, StatusCode, String)> {
     let ok = |name| (name, StatusCode::OK, String::new());
@@ -559,7 +578,8 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
 /// for review and administrators keep only that status; a checkout begun before
 /// takes no payment from then on. Plan limits, retention and data are untouched
 /// throughout. Only a new subscription reopens the workspace: here one paid for
-/// a minute before the deadline that Wyrd learns of after it.
+/// a minute before the deadline that Wyrd learns of after it. While closed and
+/// under review a direct execution is refused before its Verifier is looked up.
 ///
 /// # Panics
 /// Panics when a date moves, access is wider or narrower than its stage, or
@@ -583,6 +603,7 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     let operations = json!({ "operations": [{ "resource": "usage", "action": "read" }] });
     let kept = answered(&srv, &admin, Method::PUT, role, Some(operations)).await;
     assert!(kept.is_success(), "the role to clean up: {kept}");
+    let (_, judged) = judgeable(&srv).await;
 
     renewed(&srv, &simulator, &admin).await;
     let waiting = reconciled(&srv, &admin, |_| true).await;
@@ -638,6 +659,9 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert_eq!(seen, turned_away);
     let refusal = counted_over_grpc(&srv, &member, spans).await;
     assert_eq!(refusal, Err(UNPAID.to_owned()));
+    for jwt in [&member, &admin] {
+        execution_reveals_no_target(&srv, jwt, &judged).await;
+    }
     let admitted = counted_over_grpc(&srv, &admin, spans).await;
     assert_eq!(admitted, streamed, "an administrator reads the same rows");
     let list = "operator_connections.list";
@@ -727,6 +751,7 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert!(review.offers.is_empty());
     let shut = || counted(&srv, &admin, spans);
     assert_eq!(within_propagation(&turned_away, shut).await, turned_away);
+    execution_reveals_no_target(&srv, &admin, &judged).await;
     let portal = format!("{SUBSCRIPTION}/portal");
     let (code_, body) = tenant(&srv, &admin, Method::POST, &portal, None).await;
     assert_eq!((code_, code(&body)), (StatusCode::PAYMENT_REQUIRED, UNPAID));

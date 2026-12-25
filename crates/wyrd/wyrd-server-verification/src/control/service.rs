@@ -654,7 +654,9 @@ impl<'a> VerificationControl<'a> {
     /// Evaluates `verifier:run` on the requested Verifier UID, then resolves
     /// both Cards in the caller's tenant; an unknown, inactive, or
     /// foreign-tenant Card is not found, and a Window (drift) Verifier is
-    /// refused because only its schedule judges a window. The engine runs
+    /// refused because only its schedule judges a window. A workspace whose
+    /// policy refuses all new work is refused before either lookup, whatever the
+    /// target. The engine runs
     /// the hosted blocks as the caller, executed by the tenant SYSTEM
     /// principal, under one deadline: the Deployment `verify_timeout` after
     /// the request's `arrival`, bounding the target lookup, every capacity
@@ -730,9 +732,9 @@ impl<'a> VerificationControl<'a> {
     ///
     /// # Errors
     /// The returned result carries every refusal [`execute`](Self::execute)
-    /// documents: subject admission and staging capacity before the target
-    /// loads, then target, environment, engine, deadline, and staging
-    /// failures, each paired with its outcome label.
+    /// documents: the workspace's own standing before the target loads, then
+    /// target, permission, staging capacity, budget, engine, deadline, and
+    /// staging failures, each paired with its outcome label.
     async fn run_direct(
         &self,
         caller: &Caller,
@@ -764,6 +766,17 @@ impl<'a> VerificationControl<'a> {
         );
         if let Err(error) = environment_tag(&request) {
             return ("refused", Err(error));
+        }
+        // A cold policy read spends the same arrival deadline.
+        let admit = |resources| {
+            tokio::time::timeout_at(deadline, self.state.admit(caller.data_tenant_id, resources))
+        };
+        // Before the target resolves: a workspace refused all new work learns
+        // nothing about which Cards exist.
+        match telemetry.phase(Phase::Admit, admit(&[])).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return ("refused", Err(error)),
+            Err(_) => return timed_out(),
         }
         // The exact Verifier's family scopes `verifier:run`, so the target
         // resolves first: a warm hit is memory only, a miss one statement.
@@ -813,16 +826,7 @@ impl<'a> VerificationControl<'a> {
             Err(error) => return ("refused", Err(error)),
         };
         // Results and pinned inputs are Bifrost rows staged on the outbox.
-        // A cold policy read spends the same arrival deadline.
-        match tokio::time::timeout_at(
-            deadline,
-            self.state.admit(
-                caller.data_tenant_id,
-                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
-            ),
-        )
-        .await
-        {
+        match admit(&[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress]).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return ("refused", Err(error)),
             Err(_) => return timed_out(),

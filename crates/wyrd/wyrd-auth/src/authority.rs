@@ -90,8 +90,8 @@ enum KeyState {
 #[derive(Debug, Default)]
 pub struct TenantAuthority {
     revision: i64,
-    /// Whether the tenant's lifecycle admits its credentials; see
-    /// [`Self::fenced`].
+    /// Whether tokens the tenant already holds still work: false only while it
+    /// is being deleted; see [`Self::fenced`].
     admitted: bool,
     /// When this snapshot was compiled. A token issued in or after this
     /// second may name an account or credential committed after the load.
@@ -312,9 +312,12 @@ impl TenantAuthority {
     }
 
     /// This snapshot as a token may be authorized against it: unchanged for a
-    /// live tenant, and naming no account or credential for one that is
-    /// suspended, being deleted or gone, so a token minted before that is
-    /// refused from memory like one of a removed account.
+    /// tenant in use, and naming no account or credential for one being
+    /// deleted, so a token minted before that is refused from memory like one
+    /// of a removed account. A finished removal left no account to name.
+    ///
+    /// Suspension does not fence: it refuses every new exchange, and a token
+    /// minted before it stays valid until it expires.
     fn fenced(self) -> Self {
         if self.admitted {
             return self;

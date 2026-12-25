@@ -12,12 +12,12 @@ use sqlx::types::{Json, Uuid};
 use crate::TenantConn;
 
 /// Reads, in one statement, everything one tenant's authority compiles
-/// from: whether the tenant is live, the committed revision, every binding with its role's operations,
-/// group memberships, live Users and Services, and every stored API key,
+/// from: whether no deletion fences the tenant, the committed revision, every
+/// binding with its role's operations, group memberships, live Users and Services, and every stored API key,
 /// revoked ones included, with its ceiling.
 const AUTHORITY_STATE_SQL: &str = r"
 SELECT
-  platform.tenant_admits_credentials(wyrd.current_tenant()) AS admitted,
+  NOT platform.tenant_is_deleting(wyrd.current_tenant()) AS admitted,
   COALESCE((SELECT revision FROM wyrd.auth_authorization_revisions), 0) AS revision,
   COALESCE((
     SELECT jsonb_agg(jsonb_build_object(

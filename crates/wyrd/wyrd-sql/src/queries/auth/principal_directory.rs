@@ -143,33 +143,63 @@ const ACCESS_COUNTS_SQL: &str = r"
                    AND status <> 'deleted'
                ) principals";
 
-/// A keyset page of assignable principals' ids, kinds and labels, or exactly the
-/// listed ids; no Roles, identities or counts. Each branch takes its own page in
-/// index order, so a page never reads every account.
-const PRINCIPAL_CHOICES_SQL: &str = r"
-        SELECT id, kind, COALESCE(display_name, name, email, id::text) AS label
-          FROM (
-                (SELECT u.id, 'user'::text AS kind, u.display_name, u.username AS name, u.email
-                   FROM wyrd.auth_users u
-                  WHERE u.data_tenant_id = wyrd.current_tenant()
-                    AND u.status <> 'deleted'
-                    AND ($1::uuid[] IS NULL OR u.id = ANY($1))
-                    AND ($2::uuid IS NULL OR u.id > $2)
-                  ORDER BY u.data_tenant_id, u.id
-                  LIMIT $3)
+/// The ids, kinds and label columns of assignable principals in the bound
+/// workspace, restricted in each table by `$rows` over the account `a`; no
+/// Roles, identities or counts.
+macro_rules! principal_choices_union {
+    ($rows:literal) => {
+        concat!(
+            r"
+                (SELECT a.id, 'user'::text AS kind, a.display_name, a.username AS name, a.email
+                   FROM wyrd.auth_users a
+                  WHERE a.data_tenant_id = wyrd.current_tenant()
+                    AND a.status <> 'deleted'
+                    AND ",
+            $rows,
+            r")
                 UNION ALL
-                (SELECT s.id, 'service'::text, NULL::text, s.name, NULL::text
-                   FROM wyrd.auth_service_accounts s
-                  WHERE s.data_tenant_id = wyrd.current_tenant()
-                    AND s.principal_kind = 'service'
-                    AND s.status <> 'deleted'
-                    AND ($1::uuid[] IS NULL OR s.id = ANY($1))
-                    AND ($2::uuid IS NULL OR s.id > $2)
-                  ORDER BY s.data_tenant_id, s.id
-                  LIMIT $3)
+                (SELECT a.id, 'service'::text, NULL::text, a.name, NULL::text
+                   FROM wyrd.auth_service_accounts a
+                  WHERE a.data_tenant_id = wyrd.current_tenant()
+                    AND a.principal_kind = 'service'
+                    AND a.status <> 'deleted'
+                    AND ",
+            $rows,
+            ")"
+        )
+    };
+}
+
+/// A keyset page of principal choices. Each table takes its own page in index
+/// order, so a page never reads every account.
+const PRINCIPAL_CHOICES_SQL: &str = concat!(
+    r"
+        SELECT id, kind, COALESCE(display_name, name, email, id::text) AS label
+          FROM (",
+    principal_choices_union!(
+        r"($1::uuid IS NULL OR a.id > $1)
+                  ORDER BY a.data_tenant_id, a.id
+                  LIMIT $2"
+    ),
+    r"
                ) principals
          ORDER BY id
-         LIMIT $3";
+         LIMIT $2"
+);
+
+/// The principal choices among the listed ids, in the order listed. Each id is
+/// looked up in turn, so the order needs no sort.
+const NAMED_PRINCIPAL_CHOICES_SQL: &str = concat!(
+    r"
+        SELECT id, kind, COALESCE(display_name, name, email, id::text) AS label
+          FROM unnest($1::uuid[]) WITH ORDINALITY AS named (named_id, position)
+         CROSS JOIN LATERAL (",
+    principal_choices_union!("a.id = named.named_id"),
+    r"
+               ) principals
+         ORDER BY position
+         LIMIT $2"
+);
 
 /// One assignable principal's scalar columns, without its Roles or sign-in
 /// issuer, which [`principal_assignments`] and [`first_identity_issuers`]
@@ -314,9 +344,9 @@ pub struct PrincipalChoiceRow {
 /// in one statement.
 ///
 /// With `ids`, only those principals are returned, so a caller resolves
-/// every principal it already references in one batch; otherwise the page
-/// starts after `after`. Deleted principals, the tenant administrator and
-/// the `system` writer are never returned.
+/// every principal it already references in one batch. Either way the page
+/// starts after `after`, when given. Deleted principals, the tenant
+/// administrator and the `system` writer are never returned.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the query.
@@ -326,12 +356,16 @@ pub async fn list_principal_choices(
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<PrincipalChoiceRow>, sqlx::Error> {
-    sqlx::query_as::<_, PrincipalChoiceRow>(PRINCIPAL_CHOICES_SQL)
-        .bind(ids)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(&mut **conn.transaction())
-        .await
+    let query = if let Some(ids) = ids {
+        let mut ids = ids.to_vec();
+        ids.retain(|id| after.is_none_or(|after| *id > after));
+        ids.sort_unstable();
+        ids.dedup();
+        sqlx::query_as(NAMED_PRINCIPAL_CHOICES_SQL).bind(ids)
+    } else {
+        sqlx::query_as(PRINCIPAL_CHOICES_SQL).bind(after)
+    };
+    query.bind(limit).fetch_all(&mut **conn.transaction()).await
 }
 
 /// The distinct `(role, scope)` pairs each of `ids` holds, directly or
@@ -401,7 +435,10 @@ mod pg_tests {
     use sqlx::types::{Json, Uuid};
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{FIRST_ISSUERS_SQL, PRINCIPAL_ASSIGNMENTS_SQL, PRINCIPAL_CHOICES_SQL};
+    use super::{
+        FIRST_ISSUERS_SQL, NAMED_PRINCIPAL_CHOICES_SQL, PRINCIPAL_ASSIGNMENTS_SQL,
+        PRINCIPAL_CHOICES_SQL, TenantConn, list_principal_choices,
+    };
 
     /// Every node of `plan`, parents before children.
     fn nodes(plan: &Value) -> Vec<&Value> {
@@ -425,17 +462,17 @@ mod pg_tests {
 
     /// Under the tenant policy, with 20,000 analyzed Users and as many
     /// Service accounts beside another workspace's, the first page of
-    /// choices, a later page and a full batch of 200 referenced ids each read
-    /// both tables only through their workspace-and-id index, visiting no more
-    /// rows of either than one page holds, whether kept or filtered out.
-    ///
-    /// Pages come in index order without a sort. A batch may sort what it
-    /// looked up, which is at most the 200 ids a caller may name.
+    /// choices and a later page read both tables only through their
+    /// workspace-and-id index, and a full batch of 200 referenced ids only
+    /// through their primary key. None sorts, or visits more rows of either
+    /// table than one page holds, whether kept or filtered out. A batch named
+    /// out of order and twice over still returns each User and Service account
+    /// once, ordered by id and after any given position.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or
-    /// a plan reads a table another way or past its page, sorts a page, or
-    /// returns another number of rows.
+    /// a plan reads a table another way or past its page, sorts, or returns
+    /// other rows.
     #[tokio::test]
     async fn principal_choices_read_only_their_page() {
         let fixture = PgFixture::start().await.expect("fixture starts");
@@ -475,56 +512,79 @@ mod pg_tests {
             .await
             .expect("analyze");
 
-        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
-        let users: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM wyrd.auth_users ORDER BY id")
-            .fetch_all(&mut **conn.transaction())
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
             .await
-            .expect("users list");
-        let referenced: Vec<Uuid> = users.iter().copied().step_by(100).take(200).collect();
-        let middle = referenced.get(100);
-        for (ids, after, limit, returned) in [
-            (None, None, 101_i64, 101.0),
-            (None, middle, 101, 101.0),
-            (Some(&referenced), None, 201, 200.0),
+            .expect("tenant connection");
+        let mut referenced: Vec<Uuid> = sqlx::query_scalar(
+            "(SELECT id FROM wyrd.auth_users LIMIT 100)
+             UNION ALL
+             (SELECT id FROM wyrd.auth_service_accounts WHERE principal_kind = 'service' LIMIT 100)",
+        )
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .expect("accounts list");
+        let twice = [referenced.as_slice(), &referenced].concat();
+        referenced.sort_unstable();
+        for (after, expected) in [
+            (None, referenced.as_slice()),
+            (Some(referenced[99]), &referenced[100..]),
         ] {
-            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
-                "EXPLAIN (ANALYZE, FORMAT JSON) {PRINCIPAL_CHOICES_SQL}"
-            )))
-            .bind(ids)
-            .bind(after)
-            .bind(limit)
-            .fetch_one(&mut **conn.transaction())
-            .await
-            .expect("choices explain");
+            let named = list_principal_choices(&mut conn, Some(&twice), after, 201)
+                .await
+                .expect("the batch resolves");
+            assert_eq!(
+                named.iter().map(|choice| choice.id).collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        let middle = Uuid::from_u128(u128::MAX / 2);
+        let by_workspace = [
+            "auth_users_data_tenant_id_id_key",
+            "auth_service_accounts_data_tenant_id_id_key",
+        ];
+        let by_id = ["auth_users_pkey", "auth_service_accounts_pkey"];
+        let (page, batch) = (PRINCIPAL_CHOICES_SQL, NAMED_PRINCIPAL_CHOICES_SQL);
+        for (sql, ids, after, limit, returned, expected) in [
+            (page, None, None, 101_i64, 101.0, by_workspace),
+            (page, None, Some(middle), 101, 101.0, by_workspace),
+            (batch, Some(&referenced), None, 201, 200.0, by_id),
+        ] {
+            let explain = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE, FORMAT JSON) {sql}"
+            )));
+            let explain = match ids {
+                Some(ids) => explain.bind(ids),
+                None => explain.bind(after),
+            };
+            let (Json(plan),): (Json<Value>,) = explain
+                .bind(limit)
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("choices explain");
             let number = |node: &Value, field: &str| node[field].as_f64().unwrap_or_default();
             assert_eq!(
                 number(&plan[0]["Plan"], "Actual Rows"),
                 returned,
                 "{plan:#}"
             );
-            let (mut indexes, mut sorted) = (Vec::new(), false);
+            let mut indexes = Vec::new();
             for node in nodes(&plan) {
                 let kind = node["Node Type"].as_str().expect("node type");
-                sorted |= kind.contains("Sort");
+                assert!(!kind.contains("Sort"), "{plan:#}");
                 if node["Relation Name"].is_null() {
                     continue;
                 }
-                indexes.push(node["Index Name"].as_str());
+                indexes.push(node["Index Name"].as_str().unwrap_or(kind));
+                // Rows are averaged per loop and rounded, so a loop counts as one at least.
                 let visited = number(node, "Actual Loops")
                     * (number(node, "Actual Rows")
                         + number(node, "Rows Removed by Filter")
-                        + number(node, "Rows Removed by Index Recheck"));
+                        + number(node, "Rows Removed by Index Recheck"))
+                    .max(1.0);
                 assert!(visited <= 201.0, "{kind} visited {visited}: {plan:#}");
             }
-            assert_eq!(
-                indexes,
-                [
-                    Some("auth_users_data_tenant_id_id_key"),
-                    Some("auth_service_accounts_data_tenant_id_id_key"),
-                ],
-                "{plan:#}"
-            );
-            assert!(ids.is_some() || !sorted, "a page is sorted: {plan:#}");
+            assert_eq!(indexes, expected, "{plan:#}");
         }
     }
 
@@ -614,7 +674,7 @@ mod pg_tests {
 mod tests {
     use super::{
         ACCESS_COUNTS_SQL, ASSIGNABLE_PRINCIPAL_BY_ID_SQL, COUNT_ASSIGNABLE_PRINCIPALS_SQL,
-        LIST_ASSIGNABLE_PRINCIPALS_SQL, PRINCIPAL_CHOICES_SQL,
+        LIST_ASSIGNABLE_PRINCIPALS_SQL, NAMED_PRINCIPAL_CHOICES_SQL, PRINCIPAL_CHOICES_SQL,
     };
 
     /// Neither lookup, listing nor counting reaches deleted principals, the tenant
@@ -631,6 +691,7 @@ mod tests {
             LIST_ASSIGNABLE_PRINCIPALS_SQL,
             COUNT_ASSIGNABLE_PRINCIPALS_SQL,
             PRINCIPAL_CHOICES_SQL,
+            NAMED_PRINCIPAL_CHOICES_SQL,
             ACCESS_COUNTS_SQL,
         ] {
             assert_eq!(sql.matches("status <> 'deleted'").count(), 2);

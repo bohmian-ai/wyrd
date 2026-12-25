@@ -1,8 +1,10 @@
 /** The platform console's frame: grouped navigation, the signed-in administrator, breadcrumb and status line. */
-import { createContext, use, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, use, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, useLocation } from '@tanstack/react-router';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
+  Activity,
   AtSign,
   Building2,
   ChevronRight,
@@ -20,7 +22,7 @@ import type { PlatformBrowserSessionView } from '@spa/generated/contracts';
 import { Button, FOCUS, ProblemNotice, WyrdLogo, cn } from '@spa/components/ui/core';
 import { readDesktop, subscribeDesktop } from '@spa/components/WorkspaceShell';
 import { initials } from '@spa/lib/format';
-import { PLATFORM_HOME } from '@spa/lib/platform';
+import { PLATFORM_HOME, PLATFORM_PERFORMANCE } from '@spa/lib/platform';
 import { shownProblem } from '@spa/lib/problems';
 import { isDarkTheme, toggleTheme } from '@spa/lib/theme';
 
@@ -42,6 +44,7 @@ const GROUPS: readonly { readonly label?: string; readonly pages: readonly Page[
       { path: `${PLATFORM_HOME}/mail`, label: 'Mail', icon: AtSign },
     ],
   },
+  { label: 'Operations', pages: [{ path: PLATFORM_PERFORMANCE, label: 'Performance', icon: Activity }] },
 ];
 
 type Viewer = { readonly session: PlatformBrowserSessionView; readonly signOut: () => void };
@@ -52,6 +55,16 @@ export function useViewer(): Viewer {
   const viewer = use(ViewerContext);
   if (!viewer) throw new Error('useViewer needs the platform console around it');
   return viewer;
+}
+
+/** Places in the frame a page can fill: after the breadcrumb, or at the right of the status line. */
+type Slot = 'header' | 'footer';
+const SlotsContext = createContext<Readonly<Record<Slot, HTMLElement | null>>>({ header: null, footer: null });
+
+/** Show `children` in the frame's header or status line while the page is mounted. */
+export function ShellSlot({ at, children }: { at: Slot; children: ReactNode }) {
+  const slot = use(SlotsContext)[at];
+  return slot && createPortal(children, slot);
 }
 
 export function PlatformShell({
@@ -69,6 +82,9 @@ export function PlatformShell({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [dark, setDark] = useState(isDarkTheme);
   const toggleRef = useRef<HTMLButtonElement>(null);
+  const [header, setHeader] = useState<HTMLElement | null>(null);
+  const [footer, setFooter] = useState<HTMLElement | null>(null);
+  const slots = useMemo(() => ({ header, footer }), [header, footer]);
   const here = pathname.replace(/\/+$/, '');
   const current = GROUPS.flatMap((group) => group.pages).find((page) => page.path === here);
 
@@ -91,24 +107,28 @@ export function PlatformShell({
           <div key={group.label ?? 'home'} className="mb-4">
             {group.label && <h2 className="m-0 mb-1 px-3 text-[13px] font-semibold text-[var(--muted)]">{group.label}</h2>}
             <ul className="m-0 grid list-none gap-0.5 p-0">
-              {group.pages.map(({ path, label, icon: Icon }) => (
-                <li key={path}>
-                  <Link
-                    to={path}
-                    activeOptions={{ exact: true }}
-                    aria-current={path === here ? 'page' : undefined}
-                    onClick={() => setDrawerOpen(false)}
-                    className={cn(
-                      'flex h-[37px] items-center gap-2.5 rounded-md px-3 text-[14px] font-medium text-[var(--text)] no-underline hover:bg-[var(--declare-soft)] hover:text-[var(--declare)]',
-                      FOCUS,
-                      path === here && 'bg-[var(--declare-soft)] font-semibold text-[var(--declare)]',
-                    )}
-                  >
-                    <Icon size={16} aria-hidden="true" className="shrink-0" />
-                    {label}
-                  </Link>
-                </li>
-              ))}
+              {group.pages.map(({ path, label, icon: Icon }) => {
+                // A page opened from another keeps that one marked; every page is under the home page.
+                const active = path === here || (path !== PLATFORM_HOME && here.startsWith(`${path}/`));
+                return (
+                  <li key={path}>
+                    <Link
+                      to={path}
+                      activeOptions={{ exact: true }}
+                      aria-current={path === here ? 'page' : active ? 'true' : undefined}
+                      onClick={() => setDrawerOpen(false)}
+                      className={cn(
+                        'flex h-[37px] items-center gap-2.5 rounded-md px-3 text-[14px] font-medium text-[var(--text)] no-underline hover:bg-[var(--declare-soft)] hover:text-[var(--declare)]',
+                        FOCUS,
+                        active && 'bg-[var(--declare-soft)] font-semibold text-[var(--declare)]',
+                      )}
+                    >
+                      <Icon size={16} aria-hidden="true" className="shrink-0" />
+                      {label}
+                    </Link>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         ))}
@@ -180,20 +200,23 @@ export function PlatformShell({
           >
             <PanelLeft size={17} aria-hidden="true" />
           </Button>
-          <nav aria-label="Breadcrumb">
-            <ol className="m-0 flex list-none items-center gap-2 p-0 text-[14px]">
-              <li className="text-[var(--muted)]">Platform admin</li>
-              {current && (
+          {current && (
+            <nav aria-label="Breadcrumb">
+              <ol className="m-0 flex list-none items-center gap-2 p-0 text-[14px]">
+                <li className="text-[var(--muted)]">Platform admin</li>
                 <li aria-current="page" className="flex items-center gap-2 font-semibold">
                   <ChevronRight size={14} aria-hidden="true" className="text-[var(--muted)]" />
                   {current.label}
                 </li>
-              )}
-            </ol>
-          </nav>
+              </ol>
+            </nav>
+          )}
+          <div ref={setHeader} className="flex min-w-0 flex-1 items-center justify-end gap-4" />
         </header>
         <main className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
-          <ViewerContext value={{ session, signOut: onSignOut }}>{children}</ViewerContext>
+          <SlotsContext value={slots}>
+            <ViewerContext value={{ session, signOut: onSignOut }}>{children}</ViewerContext>
+          </SlotsContext>
         </main>
         <footer
           aria-label="Status bar"
@@ -201,6 +224,7 @@ export function PlatformShell({
         >
           <ShieldCheck size={14} aria-hidden="true" />
           Platform admin
+          <span ref={setFooter} className="ml-auto truncate" />
         </footer>
       </div>
     </div>

@@ -484,8 +484,8 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 
 | Original line and case | Server | First task | Required observations | Completed browser proof |
 | --- | --- | --- | --- | --- |
-| 197 · `configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view` | Telemetry | 008 | Initial and changed range each read status, metrics and traces once. Replica and Back read only scoped metrics and preserve trace rows. | Open |
-| 251 · `unconfigured telemetry: the page says so and reads nothing more` | Telemetry | 008 | Show unconfigured state after status. No metrics, traces or polling across refresh interval, replica change or Back. | Open |
+| 197 · `configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view` | Telemetry | 008 | Initial and changed range each read status, metrics and traces once. Replica and Back read only scoped metrics and preserve trace rows. | PASS (TASK-022) — `tests/platform.integration.test.ts` (`configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view`) via `mise run test:identity:ui` |
+| 251 · `unconfigured telemetry: the page says so and reads nothing more` | Telemetry | 008 | Show unconfigured state after status. No metrics, traces or polling across refresh interval, replica change or Back. | PASS (TASK-022) — `tests/platform.integration.test.ts` (`unconfigured telemetry: the page says so and reads nothing more`) via `mise run test:identity:ui` |
 
 ### `app/lib/spike.integration.test.ts`
 

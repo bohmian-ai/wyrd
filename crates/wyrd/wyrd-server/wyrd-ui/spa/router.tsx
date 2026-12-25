@@ -39,6 +39,7 @@ import {
   type VerifySearch,
 } from './lib/investigation';
 import { parseDirectorySearch } from './features/platform/directory-search';
+import { parsePerformanceSearch, parseServerTraceSearch } from './features/platform/performance-search';
 import { selectedSessionQueryOptions } from './lib/queries';
 import { isValidTenantKey, type SessionController } from './lib/session';
 import { presetRange, type UtcRange } from './lib/time';
@@ -528,6 +529,14 @@ export function createSpaRouter(controller: SessionController) {
     }),
     createRoute(platformPage('/providers', () => import('./features/platform/ProvidersPage'))),
     createRoute(platformPage('/mail', () => import('./features/platform/MailPage'))),
+    createRoute({
+      ...platformPage('/performance', () => import('./features/platform/PerformancePage')),
+      validateSearch: parsePerformanceSearch,
+    }),
+    createRoute({
+      ...platformPage('/performance/traces/$traceId', () => import('./features/platform/ServerTracePage')),
+      validateSearch: parseServerTraceSearch,
+    }),
   ];
 
   const routeTree = rootRoute.addChildren([

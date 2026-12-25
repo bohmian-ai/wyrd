@@ -41,6 +41,10 @@ use super::query::{ServerJourneyError, client_for};
 /// stored diagnostics or a platform response.
 const TENANT_SECRET: &str = "zqtenantsecret7319";
 
+/// Trace and span id of a span a tenant's own application exported.
+const CUSTOMER_TRACE: &str = "c0570e4a11ce4c0dba5e5ca1ab1e0001";
+const CUSTOMER_SPAN: &str = "c0570e4a11ce0001";
+
 /// Longest a journey waits for the outbox to make a diagnostic readable.
 const VISIBLE_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -180,9 +184,11 @@ async fn await_trace(
 /// trace that a platform administrator reads with no tenant credential.
 ///
 /// The tenant injects a recognizable value through SQL, a table name, a URL
-/// path and query, baggage, trace state and a fake service name. Neither the
-/// stored rows nor any platform response carries it; every stored span is a
-/// catalog operation of `wyrd-server`. Reading diagnostics stages no
+/// path and query, baggage, trace state and a fake service name, and exports a
+/// span of its own application carrying it. Neither the stored rows nor any
+/// platform response carries it; every stored span is a catalog operation of
+/// `wyrd-server`, and the tenant's exported trace does not exist to the
+/// platform. Reading diagnostics stages no
 /// diagnostic of the read itself, while the read's audit decisions remain.
 ///
 /// # Errors
@@ -250,8 +256,52 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             .await?;
     }
 
+    // The tenant's own application exports a span, which stays the tenant's.
+    let started = Utc::now().timestamp_nanos_opt().ok_or("a current time")?;
+    http.post(format!("{base}/v1/traces"))
+        .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
+        .json(&json!({ "resourceSpans": [{
+            "resource": { "attributes": [
+                { "key": "service.name", "value": { "stringValue": "customer-app" } }
+            ] },
+            "scopeSpans": [{ "spans": [{
+                "traceId": CUSTOMER_TRACE,
+                "spanId": CUSTOMER_SPAN,
+                "name": TENANT_SECRET,
+                "kind": 2,
+                "startTimeUnixNano": started.to_string(),
+                "endTimeUnixNano": (started + 1_000_000).to_string(),
+                "attributes": [
+                    { "key": "customer.prompt", "value": { "stringValue": TENANT_SECRET } }
+                ]
+            }] }]
+        }] }))
+        .send()
+        .await?
+        .error_for_status()?;
+    server.settle_bifrost_outbox().await?;
+    let exported = server
+        .retained_span_records(
+            tenant,
+            "name",
+            &format!("encode(trace_id, 'hex') = '{CUSTOMER_TRACE}'"),
+        )
+        .await?;
+    assert_eq!(
+        exported,
+        [[Some(TENANT_SECRET.to_owned())]],
+        "the tenant holds the span it exported"
+    );
+
     let root = server.initialize_platform_root().await?;
     let platform = Platform::connect_with(&client_for(&server, &root)?).await?;
+    let unknown = platform
+        .server_trace(&TraceId::from_hex(CUSTOMER_TRACE)?, None)
+        .await;
+    assert!(
+        matches!(unknown, Err(WyrdError::NotFound { .. })),
+        "a tenant's exported trace is unknown to the platform: {unknown:?}"
+    );
     let status = platform.telemetry_status().await?;
     assert_eq!(status.traces.state, SourceState::Available);
     assert_eq!(status.metrics, SourceState::Unconfigured);
@@ -549,6 +599,8 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         for private in [
             TENANT_SECRET,
             "customer-app",
+            CUSTOMER_TRACE,
+            CUSTOMER_SPAN,
             tenant_token.as_str(),
             key.expose_secret(),
         ] {
@@ -676,6 +728,17 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         );
         slowest.push(page.traces);
     }
+    let checkpoint = telemetry.checkpoint()?;
+    platform.server_trace(&caller_trace, None).await?;
+    let (_, trace) = finished_request(&telemetry, &checkpoint, "read_trace").await?;
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|span| span.name == "bifrost.oracle.query")
+            .count(),
+        1,
+        "one selected trace, one Bifrost statement"
+    );
     let (all, five) = (&slowest[0], &slowest[1]);
     assert_eq!(five[..], all[..5], "a limit keeps the five slowest");
     assert!(
@@ -1059,9 +1122,10 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
     );
 
     // Each telemetry route checks the live grant the platform session
-    // resolved and stages its decision with no SQL of its own: no
-    // authorization-only `set_config`, `BEGIN` or `COMMIT` runs under any
-    // handler, while the session's grant is still read on every request.
+    // resolved and stages its decision with no SQL of its own: neither a
+    // product read nor an authorization transaction runs under any handler,
+    // while the session's grant is still read on every request. Status and
+    // metrics reach no Bifrost table; a trace read is one statement.
     let (_, telemetry) = shared_process_telemetry_for_test()?;
     for handler in [
         "telemetry_status",
@@ -1092,15 +1156,18 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
             }
         }
         let (root, trace) = finished_request(&telemetry, &checkpoint, handler).await?;
-        let authorization: Vec<String> = statements_under(&root, &trace, "wyrd.diagnostic")
-            .into_iter()
-            .filter(|sql| {
-                sql.contains("set_config") || sql.contains("BEGIN") || sql.contains("COMMIT")
-            })
-            .collect();
+        let statements = statements_under(&root, &trace, "wyrd.diagnostic");
         assert!(
-            authorization.is_empty(),
-            "{handler} runs no authorization transaction: {authorization:?}"
+            statements.is_empty(),
+            "{handler} runs no SQL of its own: {statements:?}"
+        );
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|span| span.name == "bifrost.oracle.query")
+                .count(),
+            usize::from(matches!(handler, "search_traces" | "read_trace")),
+            "only a trace read is a Bifrost statement: {handler}"
         );
         let grant_reads = trace
             .iter()

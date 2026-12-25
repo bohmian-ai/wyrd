@@ -621,6 +621,7 @@ pub struct MetricSeries {
 /// One sample of a series.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[schemars(rename = "PanelPoint")]
 pub struct MetricPoint {
     /// Sample time in unix seconds.
     pub t: i64,

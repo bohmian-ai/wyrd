@@ -4520,6 +4520,11 @@ export interface FrameworkAdapterRef {
 }
 
 /**
+ * Whether a panel's data is current.
+ */
+export type Freshness = "live" | "stale" | "no_data";
+
+/**
  * A frozen reference to one effective Trigger or Operator.
  *
  * A referenced Card is frozen by its exact UID; an inline body, which has no
@@ -6148,6 +6153,12 @@ export interface Metadata {
 }
 
 /**
+ * The registered fleet metric panels. Each names fixed server-owned queries
+ * over the series Wyrd already emits; no request supplies a query.
+ */
+export type MetricPanel = "fleet_replicas" | "fleet_requests" | "managed_memory" | "managed_memory_capacity" | "memory_pressure" | "memory_pools" | "memory_pool_peaks" | "process_memory" | "process_cpu" | "verification_work" | "verification_duration" | "verification_attempts" | "verification_failures" | "bifrost_requests" | "bifrost_requests_by_replica" | "bifrost_duration" | "bifrost_publication" | "bifrost_maintenance" | "bifrost_refusals" | "gateway_requests" | "gateway_requests_by_replica" | "gateway_duration" | "gateway_failures";
+
+/**
  * One recorded metric sample, as reads return it.
  *
  * A [`RunSummary`] carries the latest point of each series: the largest
@@ -6175,6 +6186,26 @@ export interface MetricPoint {
    */
   readonly value: number;
 }
+
+/**
+ * One series of a panel.
+ */
+export interface MetricSeries {
+  /**
+   * The panel's closed dimensions and their bounded values; every other
+   * backend label is discarded.
+   */
+  readonly labels: Readonly<Record<string, string>>;
+  /**
+   * Samples at the actual step; a missing sample is absent, never zero.
+   */
+  readonly points: readonly PanelPoint[];
+}
+
+/**
+ * Unit of a panel's values.
+ */
+export type MetricUnit = "bytes" | "seconds" | "per_second" | "count" | "cores" | "up";
 
 /**
  * Metrics vendor connection. Discriminated by `vendor`.
@@ -6234,6 +6265,53 @@ export interface MetricsConnectionPrometheus {
    */
   readonly endpoint: string;
   readonly vendor: "prometheus";
+}
+
+/**
+ * `POST /platform/telemetry/metrics/query`: every panel a view shows, over
+ * one shared range and resolution, authorized and audited once.
+ */
+export interface MetricsQueryRequest {
+  /**
+   * Range start; defaults to one hour before `to`.
+   */
+  readonly from?: string | null;
+  /**
+   * The panel reads, 1 to [`METRICS_MAX_PANELS`], each panel and replica
+   * at most once; answers come back in this order.
+   */
+  readonly panels: readonly PanelRead[];
+  /**
+   * Requested resolution in seconds; the server raises it to fit.
+   */
+  readonly step_seconds?: number | null;
+  /**
+   * Range end; defaults to now.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * Answer of a metrics query: the served window and one answer per panel
+ * read, in request order.
+ */
+export interface MetricsQueryResponse {
+  /**
+   * Actual range start, aligned to the step.
+   */
+  readonly from: string;
+  /**
+   * One answer per panel read.
+   */
+  readonly panels: readonly PanelAnswer[];
+  /**
+   * Actual step, raised to fit the point bound.
+   */
+  readonly step_seconds: number;
+  /**
+   * Actual range end, aligned to the step.
+   */
+  readonly to: string;
 }
 
 /**
@@ -8370,6 +8448,24 @@ export interface PandasMeta {
 }
 
 /**
+ * One panel read's answer: its series, or the problem that kept them.
+ */
+export interface PanelAnswer {
+  /**
+   * The series, or the safe problem in their place.
+   */
+  readonly outcome: PanelOutcome;
+  /**
+   * The panel answered.
+   */
+  readonly panel: MetricPanel;
+  /**
+   * The replica the panel was read for, when only one.
+   */
+  readonly replica?: string | null;
+}
+
+/**
  * The read-only chart one panel shows.
  *
  * Panels are limited to the shared chart forms. A dashboard cannot embed
@@ -8437,6 +8533,81 @@ export interface PanelLayout {
    * Row.
    */
   readonly y: number;
+}
+
+/**
+ * A panel read's series, or why the backend gave none; one failed panel
+ * never fails the others.
+ */
+export type PanelOutcome = PanelOutcomeSeries | PanelOutcomeProblem;
+
+/**
+ * `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` for this panel: the
+ * backend was busy, slow, failing or out of bounds.
+ */
+export interface PanelOutcomeProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * The panel's closed series.
+ */
+export interface PanelOutcomeSeries {
+  readonly series: PanelSeries;
+}
+
+/**
+ * One sample of a series.
+ */
+export interface PanelPoint {
+  /**
+   * Sample time in unix seconds.
+   */
+  readonly t: number;
+  /**
+   * Sample value.
+   */
+  readonly v: number;
+}
+
+/**
+ * One registered panel, over every replica or only one.
+ */
+export interface PanelRead {
+  /**
+   * The panel.
+   */
+  readonly panel: MetricPanel;
+  /**
+   * Only this server-generated replica.
+   */
+  readonly replica?: string | null;
+}
+
+/**
+ * One panel's closed series over the response's window.
+ */
+export interface PanelSeries {
+  /**
+   * Whether the data is current.
+   */
+  readonly freshness: Freshness;
+  /**
+   * Latest sample time across the series, when any.
+   */
+  readonly latest_sample?: string | null;
+  /**
+   * The series.
+   */
+  readonly series: readonly MetricSeries[];
+  /**
+   * Whether series beyond the bound were omitted.
+   */
+  readonly truncated: boolean;
+  /**
+   * Unit of every value.
+   */
+  readonly unit: MetricUnit;
 }
 
 /**
@@ -12534,6 +12705,129 @@ export interface SelectAnalyticsHomeRequest {
 }
 
 /**
+ * One safe self-collected server span as platform reads return it.
+ */
+export interface ServerSpan {
+  /**
+   * Duration in nanoseconds.
+   */
+  readonly duration_ns: number;
+  /**
+   * Server end time.
+   */
+  readonly end_time: string;
+  /**
+   * Stable Wyrd error code, when the operation recorded one.
+   */
+  readonly error_code?: string | null;
+  /**
+   * Closed HTTP method of a request-edge span.
+   */
+  readonly http_method?: string | null;
+  /**
+   * Registered numeric HTTP status of a request-edge span.
+   */
+  readonly http_status_code?: number | null;
+  /**
+   * Registered static operation name.
+   */
+  readonly operation: string;
+  /**
+   * Closed outcome.
+   */
+  readonly outcome: SpanOutcome;
+  /**
+   * Parent span, when one was recorded. It may name a span the projection
+   * omitted or that is not retained; such a parent is reported missing.
+   */
+  readonly parent_span_id?: SpanId | null;
+  /**
+   * Server-generated replica identity.
+   */
+  readonly replica: string;
+  /**
+   * Closed server role of the replica.
+   */
+  readonly role: string;
+  /**
+   * Opaque span identifier, lowercase hex.
+   */
+  readonly span_id: SpanId;
+  /**
+   * Server start time.
+   */
+  readonly start_time: string;
+  /**
+   * The operation's subsystem.
+   */
+  readonly subsystem: Subsystem;
+  /**
+   * Opaque trace identifier, lowercase hex.
+   */
+  readonly trace_id: TraceId;
+  /**
+   * Server build version.
+   */
+  readonly version: string;
+}
+
+/**
+ * `GET /platform/telemetry/traces/{trace_id}`: one trace's safe server spans.
+ */
+export interface ServerTraceDetail {
+  /**
+   * What this page cannot show.
+   */
+  readonly coverage: TraceCoverage;
+  /**
+   * Continuation, present only when more spans follow.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Spans ordered by start time then span id.
+   */
+  readonly spans: readonly ServerSpan[];
+  /**
+   * The trace.
+   */
+  readonly trace_id: TraceId;
+}
+
+/**
+ * One server trace as a search returns it: its earliest retained span.
+ */
+export interface ServerTraceSummary {
+  /**
+   * Duration of that span in nanoseconds.
+   */
+  readonly duration_ns: number;
+  /**
+   * Operation of the trace's earliest retained span.
+   */
+  readonly operation: string;
+  /**
+   * Outcome of that span.
+   */
+  readonly outcome: SpanOutcome;
+  /**
+   * Replica that recorded that span.
+   */
+  readonly replica: string;
+  /**
+   * Start of that span.
+   */
+  readonly start_time: string;
+  /**
+   * That operation's subsystem.
+   */
+  readonly subsystem: Subsystem;
+  /**
+   * Opaque trace identifier.
+   */
+  readonly trace_id: TraceId;
+}
+
+/**
  * Alias-bound service component.
  */
 export interface ServiceComponent {
@@ -13630,9 +13924,21 @@ export interface SourceSpec {
 }
 
 /**
+ * Availability of one telemetry source.
+ */
+export type SourceState = "unconfigured" | "available" | "unavailable";
+
+/**
  * Group source reference: verifiers.<name>.inputs.<slot> or verifiers.<name>.requirements.<requirement>.outcome, selecting one whole slot or requirement outcome per source execution.
  */
 export type SourceText = string;
+
+export type SpanId = string;
+
+/**
+ * Closed outcome category of one server span.
+ */
+export type SpanOutcome = "ok" | "error";
 
 /**
  * One typed Wyrd Card spec variant.
@@ -13985,6 +14291,11 @@ export interface StepResult {
 export type StepStatus = "succeeded" | "failed" | "skipped";
 
 /**
+ * The Wyrd subsystem a registered server operation belongs to.
+ */
+export type Subsystem = "http" | "verification" | "gateway" | "bifrost" | "otlp";
+
+/**
  * A suggested replacement of exactly one retained source range.
  */
 export interface SuggestedEdit {
@@ -14103,6 +14414,25 @@ export type TaskId = string;
  * Closed Wyrd ML task taxonomy.
  */
 export type TaskType = "BinaryClassification" | "MultiClassClassification" | "Regression" | "Clustering" | "AnomalyDetection" | "Forecasting" | "Generation" | "Other";
+
+/**
+ * `GET /platform/telemetry/status`: safe configuration and health only,
+ * without backend addresses or secrets.
+ */
+export interface TelemetryStatus {
+  /**
+   * The Prometheus-compatible metrics backend.
+   */
+  readonly metrics: SourceState;
+  /**
+   * Documented scrape interval the panels assume.
+   */
+  readonly scrape_interval_seconds: number;
+  /**
+   * Self-collected server traces.
+   */
+  readonly traces: TraceCollectionStatus;
+}
 
 /**
  * The tenant default retention: the body of
@@ -14365,6 +14695,37 @@ export type TorchSaveFormat = "Safetensors" | "Pickle";
 export type TorchSaveFormat2 = "Safetensors" | "Pickle";
 
 /**
+ * Self-collected trace health on the answering replica. Counters are
+ * process-local and reset at restart; they cannot prove zero historical loss.
+ */
+export interface TraceCollectionStatus {
+  /**
+   * Records dropped since start: full producer, oversize, unattached.
+   */
+  readonly dropped: number;
+  /**
+   * Days spans stay visible.
+   */
+  readonly retention_days: number;
+  /**
+   * The operator sample ratio in `[0, 1]`.
+   */
+  readonly sample_ratio: number;
+  /**
+   * Safe records staged since start.
+   */
+  readonly staged: number;
+  /**
+   * Whether self-collection is enabled and its writer attached.
+   */
+  readonly state: SourceState;
+  /**
+   * The operator trace verbosity directive.
+   */
+  readonly trace_filter: string;
+}
+
+/**
  * Trace vendor connection. Discriminated by `vendor`.
  *
  * No `OtlpHttp` variant: OTLP (OpenTelemetry Protocol) is an
@@ -14419,12 +14780,33 @@ export interface TraceConnectionTempo {
   readonly vendor: "tempo";
 }
 
+/**
+ * What a trace-detail page could not show.
+ */
+export interface TraceCoverage {
+  /**
+   * Spans on this page whose parent is not among the retained server spans
+   * of the trace: a client parent, an omitted span, or one not retained.
+   * The server view is incomplete there; nothing fills the gap.
+   */
+  readonly missing_parents: number;
+  /**
+   * Whether further pages follow.
+   */
+  readonly paged: boolean;
+}
+
 export type TraceId = string;
 
 /**
  * Closed correlated log scope supported by the Trace detail screen.
  */
 export type TraceLogScope = "trace" | "span";
+
+/**
+ * The order of a trace search.
+ */
+export type TraceOrder = "newest" | "slowest";
 
 /**
  * Originating Observe Traces/Spans search context preserved by a Trace link.
@@ -14472,6 +14854,74 @@ export interface TraceOriginState {
  * Originating Observe signal tab for a shared Trace detail link.
  */
 export type TraceOriginTab = "traces" | "spans";
+
+/**
+ * `POST /platform/telemetry/traces/search`: bounded safe filters only.
+ */
+export interface TraceSearchRequest {
+  /**
+   * Continuation from a previous page; only a newest-first search has one.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Window start; defaults to fifteen minutes before `to`.
+   */
+  readonly from?: string | null;
+  /**
+   * Page size, 1–200; defaults to 100.
+   */
+  readonly limit?: number | null;
+  /**
+   * Only traces whose earliest span lasted at least this long.
+   */
+  readonly min_duration_ms?: number | null;
+  /**
+   * Only traces whose earliest span is this registered operation.
+   */
+  readonly operation?: string | null;
+  /**
+   * Newest first when absent.
+   */
+  readonly order?: TraceOrder | null;
+  /**
+   * Only traces whose earliest span had this outcome.
+   */
+  readonly outcome?: SpanOutcome | null;
+  /**
+   * Only traces recorded by this replica.
+   */
+  readonly replica?: string | null;
+  /**
+   * Only traces whose earliest span is in this subsystem.
+   */
+  readonly subsystem?: Subsystem | null;
+  /**
+   * Window end; defaults to now.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * Answer of a trace search, in the requested order.
+ */
+export interface TraceSearchResponse {
+  /**
+   * Window actually searched.
+   */
+  readonly from: string;
+  /**
+   * Continuation, present only when more traces may match.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Window actually searched.
+   */
+  readonly to: string;
+  /**
+   * Matching traces.
+   */
+  readonly traces: readonly ServerTraceSummary[];
+}
 
 /**
  * Closed navigation state for a shared Trace detail view.

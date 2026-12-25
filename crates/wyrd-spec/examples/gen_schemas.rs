@@ -125,6 +125,10 @@ use wyrd_spec::operator_connection::{
     CreateOperatorConnectionRequest, OperatorConnectionPage, OperatorConnectionQuery,
     OperatorConnectionView, UpdateOperatorConnectionRequest,
 };
+use wyrd_spec::platform_telemetry::{
+    MetricsQueryRequest, MetricsQueryResponse, ServerTraceDetail, TelemetryStatus,
+    TraceSearchRequest, TraceSearchResponse,
+};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardFilePreview,
@@ -531,6 +535,12 @@ fn contracts() -> Value {
         (SocialProviderView, Spa, Output),
         (TenantListQuery, Spa, Input),
         (TenantListResponse, Spa, Output),
+        (TelemetryStatus, Spa, Output),
+        (MetricsQueryRequest, Spa, Input),
+        (MetricsQueryResponse, Spa, Output),
+        (TraceSearchRequest, Spa, Input),
+        (TraceSearchResponse, Spa, Output),
+        (ServerTraceDetail, Spa, Output),
         (WyrdProblem, Spa, Output),
         // Scoped access administration.
         (AccessSummary, Sdk, Output),

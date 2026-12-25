@@ -404,6 +404,66 @@ async fn artifacts_and_run_cards_round_trip() {
     uids.sort();
     assert_eq!(uids, ["data-b", "model-a"]);
 
+    // Pairing `(run_id, run_started_at)` prevents a superseded attempt of one
+    // Run whose `run_started_at` happens to equal another requested Run's start
+    // from leaking stale `run_cards` rows, and an empty input yields valid SQL.
+    let other_run = Uuid::from_u128(2);
+    let stale_op = Operation {
+        run_id: run,
+        experiment_uid: EXPERIMENT,
+        started_at: at(10),
+        sequence: 3,
+    };
+    let stale_row = RunCardRow {
+        card_uid: "stale-attempt-card".to_owned(),
+        card_kind: "Model".to_owned(),
+        card_name: "stale-attempt-card".to_owned(),
+        card_version: "1.0.0".to_owned(),
+        recorded_at: at(10),
+    };
+    warehouse.hold(
+        RunCardsTable::NAME,
+        3,
+        stale_op.run_cards(&[stale_row]).expect("stale row builds"),
+    );
+    let other_op = Operation {
+        run_id: other_run,
+        experiment_uid: EXPERIMENT,
+        started_at: at(10),
+        sequence: 4,
+    };
+    let other_row = RunCardRow {
+        card_uid: "other-run-card".to_owned(),
+        card_kind: "Model".to_owned(),
+        card_name: "other-run-card".to_owned(),
+        card_version: "1.0.0".to_owned(),
+        recorded_at: at(10),
+    };
+    warehouse.hold(
+        RunCardsTable::NAME,
+        4,
+        other_op.run_cards(&[other_row]).expect("other row builds"),
+    );
+
+    let paired_batches = warehouse
+        .answer(&HistoryReader::run_cards_sql(&[
+            (run, at(0)),
+            (other_run, at(10)),
+        ]))
+        .await;
+    let mut paired_uids = Vec::new();
+    for batch in &paired_batches {
+        for row in 0..batch.num_rows() {
+            paired_uids.push(required(batch, "card_uid", row).expect("card_uid"));
+        }
+    }
+    paired_uids.sort();
+    assert_eq!(paired_uids, ["data-b", "model-a", "other-run-card"]);
+
+    let empty_batches = warehouse.answer(&HistoryReader::run_cards_sql(&[])).await;
+    let empty_rows: usize = empty_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(empty_rows, 0);
+
     let artifact_batches = warehouse
         .answer(&HistoryReader::artifacts_sql(run, at(0)))
         .await;

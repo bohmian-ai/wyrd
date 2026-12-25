@@ -83,8 +83,12 @@ export default function PerformancePage() {
 
   // Another replica's answer still holds the fleet, so its rows stay while this replica's lines are read.
   const [kept, setKept] = useState<{ readonly view: string; readonly answer: MetricsQueryResponse }>();
-  if (metrics.data && metrics.data !== kept?.answer) setKept({ view, answer: metrics.data });
-  const known = isWithdrawn(metrics.error) ? undefined : (metrics.data ?? kept?.answer);
+  // One permission covers every telemetry read, so a refusal of any withdraws what all of them showed.
+  const refused = [status, metrics, traces].find(({ error }) => isWithdrawn(error));
+  if (refused ? kept : metrics.data && metrics.data !== kept?.answer) {
+    setKept(refused || !metrics.data ? undefined : { view, answer: metrics.data });
+  }
+  const known = metrics.data ?? kept?.answer;
   const answer = metrics.data ?? (kept?.view === view ? known : undefined);
   const replicas = replicaNames(panelSeries(panelOutcome(known, 'fleet_replicas', undefined)));
   const fleet = panelSeries(panelOutcome(answer, 'fleet_replicas', undefined));
@@ -93,6 +97,15 @@ export default function PerformancePage() {
     if (leftAt?.view === view) root.current?.closest('main')?.scrollTo({ top: leftAt.top });
     leftAt = undefined;
   }, []);
+
+  if (refused) {
+    return (
+      <div className="mx-auto w-full max-w-[1500px] px-4 pt-[22px] pb-6 sm:px-[30px]">
+        <h1 className="m-0 mb-4 text-[24px] font-semibold tracking-[-0.035em]">Performance</h1>
+        <ReadProblem read={refused} />
+      </div>
+    );
+  }
 
   const change = (patch: PerformanceSearch) =>
     void navigate({ to: PLATFORM_PERFORMANCE, search: { ...search, ...patch } as never, resetScroll: false });

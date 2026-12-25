@@ -929,8 +929,26 @@ test('a refused telemetry status reads nothing further until access returns', as
   const { context, page, requests } = await visitor();
   try {
     await signIn(page, JORDAN, fixture.observed.origin);
+    await page.clock.install();
     await page.goto(`${PERFORMANCE}?section=bifrost`);
     await samples(page).waitFor();
+    await settled(requests);
+
+    // Withdrawn while the page is open: the next refresh is refused, everything it showed goes, and it stops asking.
+    await telemetryAccess('off');
+    requests.length = 0;
+    await page.clock.runFor(REFRESH_MS);
+    await page.getByRole('button', { name: 'Retry' }).waitFor();
+    expect(await page.getByRole('table').count(), 'metrics and traces leave together').toBe(0);
+    await page.clock.runFor(3 * REFRESH_MS);
+    await settled(requests);
+    expect(telemetryCalls(requests)).toMatchObject({ status: 0, metrics: 1, traces: 0 });
+    await telemetryAccess('on');
+    await page.getByRole('button', { name: 'Retry' }).click();
+    await samples(page).waitFor();
+    await settled(requests);
+
+    // Withdrawn before a view is entered: its status is refused and nothing follows.
     await telemetryAccess('off');
     requests.length = 0;
     const refused = page.waitForResponse((response) => response.url().endsWith('/platform/telemetry/status'));

@@ -34,7 +34,7 @@ keeps its own traces and reads metrics from a loopback Prometheus stand-in.
 | --- | --- |
 | 1 · Status first, two waves, three requests | `configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view` holds the status answer and sees nothing else sent, then holds metrics and trace search to see both in flight. Overview sends no trace search. `performance.test.ts` pins every view to one batch of at most 16 distinct reads |
 | 1 · Unconfigured | `unconfigured telemetry: the page says so and reads nothing more`: one status read, then none across three refresh intervals, a replica in the address and Back |
-| 1 · Refusal | `a refused telemetry status reads nothing further until access returns`: the grant is withdrawn in PostgreSQL, so the 403 is the server's own |
+| 1 · Refusal | `a refused telemetry status reads nothing further until access returns`: the grant is withdrawn in PostgreSQL, so the 403 is the server's own. On an open page the next refresh is refused, metrics and traces leave together and polling ends |
 | 1 · Server cost | `platform_telemetry::fleet_metrics_are_safe_and_reauthorized_on_every_read` finds no SQL under any of the four handlers, one Bifrost query under a trace search or trace read, and none under status or metrics. `tenant_work_reads_back_as_a_safe_platform_trace` counts one for a selected trace that exists. The four concurrent backend calls are pinned by the existing `wyrd-server-platform` metrics tests |
 | 2 · Replica and Back | The configured case sees one metrics request each way, with the fleet rows and the five slowest traces unchanged |
 | 2 · Refresh | `a visible page refreshes metrics alone, never twice at once and never while hidden` |

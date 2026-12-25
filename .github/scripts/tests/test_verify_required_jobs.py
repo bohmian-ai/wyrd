@@ -1903,6 +1903,49 @@ def assert_route_expectations(
             )
 
 
+def test_shell_function_expansion_respects_quoting_escaping_and_chaining() -> None:
+    import runpy
+
+    selector = runpy.run_path(str(SCRIPTS / "select-ci.py"))
+    split = selector["_split_shell_commands"]
+
+    # Double-quoted `$1` expands for chained (`&&` / `;`) invocations.
+    chained = (
+        "sdk_phase() {\n"
+        '  cargo nextest run -p wyrd-testing --test server_transport -E "test(=startup::$1)"\n'
+        "}\n"
+        "sdk_phase write && sdk_phase verify; sdk_phase restart\n"
+    )
+    cmds = split(chained)
+    filters = [cmd[cmd.index("-E") + 1] for cmd in cmds if "-E" in cmd]
+    assert filters == [
+        "test(=startup::write)",
+        "test(=startup::verify)",
+        "test(=startup::restart)",
+    ], filters
+
+    # Single-quoted `'$1'` and escaped `\$1` must NOT expand to the call-site argument.
+    single_quoted = (
+        "sdk_phase() {\n"
+        "  cargo nextest run -E 'test(=startup::$1)'\n"
+        "}\n"
+        "sdk_phase write\n"
+    )
+    sq_cmds = split(single_quoted)
+    sq_filters = [cmd[cmd.index("-E") + 1] for cmd in sq_cmds if "-E" in cmd]
+    assert sq_filters == ["test(=startup::$1)"], sq_filters
+
+    escaped = (
+        "sdk_phase() {\n"
+        '  cargo nextest run -E "test(=startup::\\$1)"\n'
+        "}\n"
+        "sdk_phase write\n"
+    )
+    esc_cmds = split(escaped)
+    esc_filters = [cmd[cmd.index("-E") + 1] for cmd in esc_cmds if "-E" in cmd]
+    assert esc_filters == ["test(=startup::$1)"], esc_filters
+
+
 if __name__ == "__main__":
     tests: dict[str, Callable[[], None]] = {
         name: fn for name, fn in globals().items() if name.startswith("test_")

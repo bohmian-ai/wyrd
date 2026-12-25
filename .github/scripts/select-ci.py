@@ -619,51 +619,82 @@ def _load_mise_tasks(root: str) -> dict[str, dict]:
         return tomllib.load(manifest).get("tasks", {})
 
 
-def _expand_shell_functions(script: str) -> str:
-    """Inline simple shell functions that take positional arguments (`$1`, `$2`, ...).
+def _substitute_shell_positional(body: str, args: list[str]) -> str:
+    """Substitute unescaped `$N` / `${N}` in `body`, respecting single quotes and escapes."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    length = len(body)
+    while i < length:
+        ch = body[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\":
+            # Preserve escaped characters literally without expanding; in double quotes
+            # POSIX unescapes `\$` to literal `$` while Python shlex leaves `\$` intact.
+            if i + 1 < length:
+                nxt = body[i + 1]
+                if in_double and nxt == "$":
+                    out.append("$")
+                else:
+                    out.append(ch)
+                    out.append(nxt)
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$":
+            match = re.match(r"\$(?:\{([1-9][0-9]*)\}|([1-9]))(?![0-9A-Za-z_])", body[i:])
+            if match:
+                idx = int(match.group(1) or match.group(2))
+                val = args[idx - 1] if idx <= len(args) else ""
+                if in_double:
+                    out.append(val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$"))
+                else:
+                    out.append(shlex.quote(val))
+                i += match.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
-    Removes uninvoked parameterized bodies so helper wrappers like `sdk_phase`
-    contribute their concrete call-site filters rather than literal `$1`.
-    """
-    func_pattern = re.compile(
-        r"^([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{\n(.*?)\n\}\s*$",
-        re.MULTILINE | re.DOTALL,
-    )
-    functions: dict[str, str] = {}
 
-    def _collect(match: re.Match[str]) -> str:
-        name, body = match.group(1), match.group(2)
-        if re.search(r"\$[1-9]\b|\$\{[1-9]\}", body):
-            functions[name] = body
-            return ""
-        return match.group(0)
+def _split_shell_commands(
+    script: str, *, _functions: dict[str, str] | None = None
+) -> list[list[str]]:
+    """Split a shell snippet into tokenized commands, unwrapping `bash -lc` and functions."""
+    functions: dict[str, str] = {} if _functions is None else dict(_functions)
+    if _functions is None:
+        func_pattern = re.compile(
+            r"^([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{\n(.*?)\n\}\s*$",
+            re.MULTILINE | re.DOTALL,
+        )
 
-    stripped = func_pattern.sub(_collect, script)
-    if not functions:
-        return script
+        def _collect(match: re.Match[str]) -> str:
+            name, body = match.group(1), match.group(2)
+            if re.search(r"\$[1-9]\b|\$\{[1-9][0-9]*\}", body):
+                functions[name] = body
+                return ""
+            return match.group(0)
 
-    expanded_lines: list[str] = []
-    for line in stripped.splitlines():
-        s = line.strip()
-        matched = False
-        if s and not s.startswith("#"):
-            try:
-                toks = shlex.split(s, comments=True)
-            except ValueError:
-                toks = []
-            if toks and toks[0] in functions:
-                body = functions[toks[0]]
-                for idx, arg in enumerate(toks[1:], start=1):
-                    body = body.replace(f"${{{idx}}}", arg).replace(f"${idx}", arg)
-                expanded_lines.append(body)
-                matched = True
-        if not matched:
-            expanded_lines.append(line)
-    return "\n".join(expanded_lines)
+        script = func_pattern.sub(_collect, script)
 
-
-def _split_shell_commands(script: str) -> list[list[str]]:
-    """Split a shell snippet into tokenized commands, unwrapping `bash -lc` strings."""
     cleaned = script.replace("\\\n", " ")
     lines: list[str] = []
     buf: list[str] = []
@@ -729,17 +760,17 @@ def _split_shell_commands(script: str) -> list[list[str]]:
                     commands.append(cur)
                     cur = []
                 tok = tok[1:]
-            trailing_parens = 0
-            while tok.endswith(")") and len(tok) > 1 and "(" not in tok:
+            trailing_sep = False
+            while tok.endswith((")", ";")) and len(tok) > 1 and "(" not in tok:
                 tok = tok[:-1]
-                trailing_parens += 1
+                trailing_sep = True
             if tok in ("&&", "||", ";", "|", "(", ")"):
                 if cur:
                     commands.append(cur)
                     cur = []
             else:
                 cur.append(tok)
-            if trailing_parens:
+            if trailing_sep:
                 if cur:
                     commands.append(cur)
                     cur = []
@@ -748,6 +779,11 @@ def _split_shell_commands(script: str) -> list[list[str]]:
 
     expanded: list[list[str]] = []
     for cmd in commands:
+        if cmd and cmd[0] in functions:
+            inlined = _substitute_shell_positional(functions[cmd[0]], cmd[1:])
+            remaining = {k: v for k, v in functions.items() if k != cmd[0]}
+            expanded.extend(_split_shell_commands(inlined, _functions=remaining))
+            continue
         expanded.append(cmd)
         for index, tok in enumerate(cmd):
             if (
@@ -756,7 +792,7 @@ def _split_shell_commands(script: str) -> list[list[str]]:
                 and cmd[index - 1] in ("bash", "sh")
                 and index + 1 < len(cmd)
             ):
-                expanded.extend(_split_shell_commands(cmd[index + 1]))
+                expanded.extend(_split_shell_commands(cmd[index + 1], _functions=functions))
     return expanded
 
 
@@ -985,8 +1021,7 @@ def _extract_command_metadata(
             before = (len(targets), len(features), len(filters))
             if script_path is not None and script_path not in seen_scripts:
                 seen_scripts.add(script_path)
-                expanded_script = _expand_shell_functions(script_path.read_text(encoding="utf-8"))
-                for inner_cmd in _split_shell_commands(expanded_script):
+                for inner_cmd in _split_shell_commands(script_path.read_text(encoding="utf-8")):
                     _extract_command_metadata(
                         inner_cmd,
                         targets,

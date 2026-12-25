@@ -25,7 +25,7 @@ while not (rows := Bifrost().sql(FAILED_SINCE, params).to_arrow().to_pylist()):
 execution = verify.Execution.connect(rows[0]["execution_id"])
 print("verdict: failed")
 
-# Each Operator run is a dispatch on the execution, delivered on its own.
+# Each reaction is a dispatch on the execution, delivered on its own.
 while any(d["status"] not in ("delivered", "failed") for d in execution.status()["dispatches"]):
     if time.monotonic() > deadline:
         raise TimeoutError("a dispatch is still pending")

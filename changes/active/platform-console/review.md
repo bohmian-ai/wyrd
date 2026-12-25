@@ -57,3 +57,31 @@ tests (including `StatementCapture` and 20k-row `EXPLAIN`), `platform_admin_e2e`
 10/10 platform cases). Merged cleanly with `017a22a37a` (`TASK-020`) and
 reverified `codegen:check`, `ui:check`, `docs:check`, and `fmt:check`. Evidence
 is recorded in [TASK-021-platform.md](tasks/TASK-021-platform.md).
+
+## TASK-012 · Bindings
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `ebb5c749b7dedff36d672730347f6a9dd110f30d` (code `eb1e1f5ca8`,
+base `576cc7bd400311849399010beb42a27482bddd1a`) after closing all seven Round-1
+findings (`F-01`–`F-07`) and landing PR `#265` (`16ecbca42d`) authorizing the
+`verifier_executions_by_binding` index replacement under `STORE-1`. Verified
+with all 11 static checks, 274 server journeys (including shipped-binary
+promotion), 295 `wyrd-sql` tests, 1,663 unit tests, Rust/Python/TS/CLI SDK
+suites, and Round-3 bounded-read & batch-lookup `EXPLAIN` tests. Merged cleanly
+with `16ecbca42d` and reverified `codegen:check`, `ui:check`, `docs:check`,
+`fmt:check`, `wyrd-sql` migration/plan tests, and clippy. Evidence is recorded
+in [TASK-012-bindings.md](tasks/TASK-012-bindings.md).
+
+## TASK-022 · Diagnostics
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `12c2c5d17d19597b8a66e0f653ebfb1c30c8251b` (code `e63c18a0af`,
+base `3124666cad05c2c74c2790c9741f32a884bbf7b9`) after closing all four Round-1
+findings (`F-022-01`–`F-022-04`). Verified with `fmt:check`, `codegen:check`,
+`ui:check`, `docs:check`, `check:deps`, `check:tenant-isolation`, clippy
+`-D warnings`, `platform_telemetry` (4/4), telemetry unit tests (15/15),
+`test:identity:ui` (15/15 platform incl. Diagnostics 197 & 251), and
+`test:board:ui`. Merged cleanly with `deb0346c38` (`TASK-012`) and reverified
+`codegen:check`, `ui:check`, `ui:build:spa`, `docs:check`, `fmt:check`,
+`check:deps`, and `check:tenant-isolation`. Evidence is recorded in
+[TASK-022-diagnostics.md](tasks/TASK-022-diagnostics.md).

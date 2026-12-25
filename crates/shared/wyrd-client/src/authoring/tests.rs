@@ -650,13 +650,16 @@ fn offline_edits_preserve_snapshots() {
         "a canonically different definition still conflicts"
     );
 
-    let mut audit = Audit::new("release-audit", "1.0.0");
-    audit
-        .add_evidence_ref(Artifact::new("company-sharing-policy", "1.0.0").artifact_kind("file"))
-        .add_evidence_ref(policy());
+    let bundle = Service::new("release-bundle", "1.0.0").components([
+        Component::new(
+            "stated",
+            Artifact::new("company-sharing-policy", "1.0.0").artifact_kind("file"),
+        ),
+        Component::new("local", policy()),
+    ]);
     assert!(
         matches!(
-            CardDefinition::from(audit).declaration(),
+            CardDefinition::from(bundle).declaration(),
             Err(WyrdError::SpecDuplicateSubmission { .. })
         ),
         "a local and a spec-only Artifact of one identity conflict"
@@ -1061,11 +1064,6 @@ fn declarations_match_file_authored_tree() {
     );
 }
 
-/// A sibling `daily` 1.0.0 Trigger firing on `cron`.
-fn daily(cron: &str) -> Trigger {
-    Trigger::new("daily", "1.0.0").kind("schedule").cron(cron)
-}
-
 /// The declaration of a Verifier with a `report` input whose one Agent step
 /// makes `call`.
 ///
@@ -1086,70 +1084,23 @@ impl Verifier {
     }
 }
 
-/// Replacing a Trigger, a component, or a workspace destination leaves
+/// Replacing an activation, a component, or a workspace destination leaves
 /// exactly the dependencies of the current values: an edited definition
-/// declares and publishes what the same definition built directly does,
-/// while two current conflicting definitions still refuse.
+/// declares and publishes what the same definition built directly does.
 ///
 /// # Panics
 /// Panics when an edited value differs from its direct construction, an
-/// obsolete Trigger or Artifact is declared or published, a still-mounted
-/// Artifact is dropped, or the current conflict is admitted.
+/// obsolete Card or Artifact is declared or published, or a still-mounted
+/// Artifact is dropped.
 #[test]
 fn replacements_keep_only_current_dependencies() {
-    let verifier = Verifier::new("checked", "1.0.0");
-    let declare = |binding: Binding| {
-        reviewer()
-            .verified_by([binding])
-            .card_definition()
-            .declaration()
-    };
-    let direct = Binding::new(verifier.clone()).runs_on(daily("0 6 * * *"));
-    let edited = Binding::new(verifier.clone())
-        .runs_on(daily("0 0 * * *"))
-        .runs_on(daily("0 6 * * *"));
-    assert_eq!(edited, direct, "replacement equals direct construction");
-    let declaration = declare(edited).expect("only the current Trigger is declared");
-    assert_eq!(declaration, declare(direct).expect("valid graph"));
-    let triggers: Vec<&Value> = declaration
-        .input
-        .as_ref()
-        .expect("an ordinary graph")
-        .submissions
-        .iter()
-        .filter(|submission| submission.kind == CardKind::Trigger)
-        .map(|submission| &submission.spec)
-        .collect();
+    let checked = || Binding::new(Verifier::new("checked", "1.0.0"));
     assert_eq!(
-        triggers,
-        [&json!({"kind": "schedule", "cron": "0 6 * * *"})]
-    );
-    let registered = Binding::new(verifier.clone())
-        .runs_on(daily("0 0 * * *"))
-        .runs_on(daily("0 6 * * *").card_ref().expect("a versioned Trigger"));
-    assert!(
-        declare(registered)
-            .expect("valid graph")
-            .input
-            .as_ref()
-            .expect("an ordinary graph")
-            .submissions
-            .iter()
-            .all(|submission| submission.kind != CardKind::Trigger),
-        "a registered Trigger replaces the sibling submission",
-    );
-
-    let first = Binding::new(verifier.clone()).runs_on(daily("0 0 * * *"));
-    let second = Binding::new(Verifier::new("other", "1.0.0")).runs_on(daily("0 6 * * *"));
-    assert!(
-        matches!(
-            reviewer()
-                .verified_by([first, second])
-                .card_definition()
-                .declaration(),
-            Err(WyrdError::SpecDuplicateSubmission { .. })
-        ),
-        "two current definitions of daily 1.0.0 still conflict",
+        checked()
+            .runs_on(Trigger::schedule("0 0 * * *").tz("Europe/Paris"))
+            .runs_on(Trigger::schedule("0 6 * * *")),
+        checked().runs_on(Trigger::schedule("0 6 * * *")),
+        "a replaced activation leaves nothing behind"
     );
 
     let mut replaced = Service::new("finance-release", "1.0.0");
@@ -1228,11 +1179,11 @@ fn replacements_keep_only_current_dependencies() {
     let payload = Artifact::from_path("payload", "1.0.0", "payload.json")
         .schema_ref(schema("old-schema"))
         .schema_ref(schema("payload-schema"));
-    let mut audit = Audit::new("payload-audit", "1.0.0");
-    audit
-        .add_evidence_ref(payload.clone())
-        .add_evidence_ref(schema("payload-schema"));
-    let mut declaration = CardDefinition::from(&audit)
+    let bundle = Service::new("payload-bundle", "1.0.0").components([
+        Component::new("payload", payload.clone()),
+        Component::new("schema", schema("payload-schema")),
+    ]);
+    let mut declaration = CardDefinition::from(&bundle)
         .declaration()
         .expect("valid graph");
     let order: Vec<&str> = declaration
@@ -1275,15 +1226,17 @@ fn replacements_keep_only_current_dependencies() {
             .as_ref()
             .expect("an ordinary graph")
             .submissions[0]
-            .spec["evidence_refs"]
+            .spec["components"]
             .as_array()
-            .expect("evidence")
+            .expect("components")
             .iter()
-            .all(|evidence| evidence.get("sibling").is_none()),
+            .all(|component| component["card"].get("sibling").is_none()),
         "the graph references its published Artifacts by exact identity"
     );
-    let unresolved = Audit::new("payload-audit", "1.0.0")
-        .evidence_refs([payload.clone().schema_ref("./missing-schema.yaml")]);
+    let unresolved = Service::new("payload-bundle", "1.0.0").components([Component::new(
+        "payload",
+        payload.clone().schema_ref("./missing-schema.yaml"),
+    )]);
     let refused = unresolved
         .validate()
         .expect_err("a local Artifact's path reference is unresolved");
@@ -1291,13 +1244,6 @@ fn replacements_keep_only_current_dependencies() {
         refuses(&refused, "unresolved path reference"),
         "{refused:?}"
     );
-}
-
-impl Agent {
-    /// This Agent as a root definition.
-    fn card_definition(self) -> CardDefinition {
-        CardDefinition::from(self)
-    }
 }
 
 /// Canonical object forms of sub-values are kept exactly as authored: equal

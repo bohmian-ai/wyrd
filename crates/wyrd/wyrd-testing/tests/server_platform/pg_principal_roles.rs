@@ -2258,13 +2258,30 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
 /// Every concrete built-in operation can be discovered separately.
 ///
 /// # Panics
-/// Panics if a named read or an operation used by a built-in role is missing.
+/// Panics if a named operation or one used by a built-in role is missing, or a
+/// retired operation is offered.
 #[tokio::test]
 async fn console_permission_catalog() {
     let seen = Box::pin(permission_catalog()).await;
-    for key in ["cards:read", "executions:read", "audit:read"] {
+    for key in [
+        "cards:read",
+        "executions:read",
+        "audit:read",
+        "destinations:read",
+        "destinations:write",
+        "destinations:invoke",
+        "connections:read",
+        "connections:write",
+        "connections:use",
+    ] {
         assert!(seen.contains(key), "missing {key}");
     }
+    assert!(
+        !seen
+            .iter()
+            .any(|key| key.starts_with("operators:") || key.starts_with("triggers:")),
+        "a retired operation is offered: {seen:?}"
+    );
     for role in wyrd_runtime::builtin_roles::BUILTIN_ROLES {
         for op in role.operations {
             if op.resource == wyrd_spec::auth::Resource::Wildcard {

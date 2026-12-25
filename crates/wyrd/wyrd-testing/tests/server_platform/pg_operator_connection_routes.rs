@@ -3,10 +3,12 @@
 //! Drives `/v1/tenants/{tenantKey}/operator-connections` against the in-process server and the
 //! repository-managed Postgres: create for every provider, redacted list and
 //! read, PATCH preserve/replace semantics, disable and re-enable, conflicts,
-//! `operators:read` versus `operators:write` separation with audited
+//! `connections:read` versus `connections:write` separation with audited
 //! decisions, tenant isolation, malformed typed IDs, and a missing or
 //! unreachable `[kms]` refusing only credential writes. Row inspection proves
 //! only the common envelope reaches Postgres.
+
+use std::collections::BTreeMap;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
@@ -310,11 +312,11 @@ async fn renewal_keeps_revocation_and_refuses_without_authority() {
 
     custom_role(
         &server,
-        "operators_reader",
-        json!([{ "resource": "operators", "action": "read" }]),
+        "connections_reader",
+        json!([{ "resource": "connections", "action": "read" }]),
     )
     .await;
-    let (reader_id, reader) = user(&server, "oc-renew-reader", &["operators_reader"]).await;
+    let (reader_id, reader) = user(&server, "oc-renew-reader", &["connections_reader"]).await;
     let (status, problem) = call(&server, &reader, Method::POST, &renew, None).await;
     assert_eq!(
         (status, problem["code"].as_str()),
@@ -325,7 +327,7 @@ async fn renewal_keeps_revocation_and_refuses_without_authority() {
     );
     assert_eq!(
         decisions(&server, reader_id, "operator_connection.renew_encryption").await,
-        vec![("operators:write".to_owned(), "denied".to_owned())]
+        vec![("connections:write".to_owned(), "denied".to_owned())]
     );
     let other = server
         .seed_tenant("oc-renew-other")
@@ -723,7 +725,7 @@ async fn admin_manages_redacted_encrypted_connections() {
     }
 }
 
-/// `operators:read` reads but cannot write, a role without either is denied
+/// `connections:read` reads but cannot write, a role without either is denied
 /// both, every decision is audited, and another tenant's administrator sees
 /// none of the connections.
 ///
@@ -750,11 +752,11 @@ async fn read_write_separation_and_tenant_isolation() {
 
     custom_role(
         &server,
-        "operators_reader",
-        json!([{ "resource": "operators", "action": "read" }]),
+        "connections_reader",
+        json!([{ "resource": "connections", "action": "read" }]),
     )
     .await;
-    let (reader_id, reader) = user(&server, "oc-reader", &["operators_reader"]).await;
+    let (reader_id, reader) = user(&server, "oc-reader", &["connections_reader"]).await;
     assert_eq!(
         call(&server, &reader, Method::GET, &path, None).await.0,
         StatusCode::OK
@@ -769,11 +771,11 @@ async fn read_write_separation_and_tenant_isolation() {
     );
     assert_eq!(
         decisions(&server, reader_id, "operator_connection.disable").await,
-        vec![("operators:write".to_owned(), "denied".to_owned())]
+        vec![("connections:write".to_owned(), "denied".to_owned())]
     );
     assert_eq!(
         decisions(&server, reader_id, "operator_connection.read").await,
-        vec![("operators:read".to_owned(), "allowed".to_owned())]
+        vec![("connections:read".to_owned(), "allowed".to_owned())]
     );
 
     custom_role(
@@ -932,21 +934,35 @@ async fn missing_key_refuses_only_credential_writes() {
     }
 }
 
-/// Register one Operator Card named `name` with `spec` as `jwt`.
+/// Declare the Agent `name` whose one binding sends `reaction` on failure, as
+/// `jwt`.
 ///
 /// # Panics
 /// Panics when the request cannot be built or the route fails to respond.
-async fn register_operator(
+async fn declare_reaction(
     server: &WyrdTestServer,
     jwt: &str,
     name: &str,
-    spec: Value,
+    reaction: Value,
 ) -> (StatusCode, Value) {
-    let body = json!({ "submissions": [{
-        "apiVersion": "wyrd/v1", "kind": "Operator",
-        "metadata": { "name": name, "version": "1.0.0" },
-        "spec": spec, "artifacts": []
-    }] });
+    let body = json!({ "submissions": [
+        { "apiVersion": "wyrd/v1", "kind": "Verifier",
+          "metadata": { "name": "oc-check", "version": "1.0.0" },
+          "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
+              "id": "answered", "statement": "There is an answer.",
+              "check": { "kind": "assert", "path": "inputs.answer", "operator": "is_not_null" } }] },
+          "artifacts": [] },
+        { "apiVersion": "wyrd/v1", "kind": "Agent",
+          "metadata": { "name": name, "version": "1.0.0" },
+          "spec": {
+              "prompt": { "provider": "openai", "model": "gpt-4o",
+                          "messages": [{ "role": "user", "content": "hello" }] },
+              "execution_route": { "kind": "native" },
+              "verified_by": [{
+                  "verifier": { "sibling": { "kind": "Verifier", "name": "oc-check", "version": "1.0.0" } },
+                  "on_failure": [reaction] }] },
+          "artifacts": [] },
+    ] });
     let request = Request::builder()
         .method(Method::POST)
         .uri("/v1/tenants/test-tenant-1/cards")
@@ -963,66 +979,54 @@ async fn register_operator(
     .await
 }
 
-/// Registration binds an Operator to an active connection of its provider
-/// whose HTTP origin and auth scheme match, and refuses a missing name, a
-/// mismatched origin or scheme, and a disabled connection with one code.
+/// A binding reacts only through an active connection or destination: an
+/// HTTP reaction needs a connection whose origin and auth scheme match, a
+/// destination reaction needs an active destination, and each mismatch is
+/// refused with its stable code.
 ///
 /// # Panics
-/// Panics when an accepted registration is refused or a mismatch is accepted.
+/// Panics when an accepted declaration is refused or a mismatch is accepted.
 #[tokio::test(flavor = "current_thread")]
 async fn registration_binds_exact_connection_authority() {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
     let (_, jwt) = user(&server, "oc-registrar", &["admin"]).await;
-    let mut slack_id = String::new();
-    for body in creates() {
-        let (status, view) = call(
-            &server,
-            &jwt,
-            Method::POST,
-            "/v1/tenants/test-tenant-1/operator-connections",
-            Some(&body),
+    let connections = create_connections(&server, &jwt).await;
+    server
+        .seed_destination(
+            "ops-alerts",
+            &json!({ "kind": "slack", "connection": "ops-slack",
+                     "channel_id": "C0123456789", "text": "verification failed" }),
         )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{view}");
-        if view["provider"] == "slack" {
-            slack_id = view["connection_id"].as_str().expect("id").to_owned();
-        }
-    }
-    let slack = |connection: &str| {
-        json!({ "kind": "notify", "channel": { "kind": "slack", "connection": connection,
-                "channel_id": "C0123456789", "text": "verification failed" } })
-    };
+        .await
+        .expect("destination stores");
     let http = |url: &str, auth: Value| json!({ "kind": "http", "method": "post", "url": url, "auth": auth });
     let header_scheme =
         json!({ "scheme": "header", "name": "x-api-key", "connection": "ops-hooks" });
-    let accepted = [
-        ("oc-slack", slack("ops-slack")),
-        (
-            "oc-pager",
-            json!({ "kind": "notify", "channel": { "kind": "pager_duty",
-                    "connection": "ops-pagerduty", "route": "retention",
-                    "severity": "warning", "summary": "verification failed" } }),
-        ),
-        (
-            "oc-http",
-            http(
-                "https://hooks.example.com/v1/{{subject_uid}}",
-                header_scheme.clone(),
-            ),
-        ),
-    ];
-    for (name, spec) in accepted {
-        let (status, body) = register_operator(&server, &jwt, name, spec).await;
+    let matching = http(
+        "https://hooks.example.com/v1/{{subject_uid}}",
+        header_scheme.clone(),
+    );
+    let alerts = |name: &str| json!({ "kind": "destination", "destination": name });
+    for (name, reaction) in [
+        ("oc-destination", alerts("ops-alerts")),
+        ("oc-http", matching.clone()),
+    ] {
+        let (status, body) = declare_reaction(&server, &jwt, name, reaction).await;
         assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
     }
-    let refused = [
-        ("oc-missing", slack("no-such-connection")),
-        ("oc-wrong-provider", slack("ops-pagerduty")),
+    let unavailable = "WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE";
+    for (name, reaction, code) in [
+        (
+            "oc-missing",
+            alerts("no-such-destination"),
+            "WYRD_SPEC_400_DESTINATION_UNAVAILABLE",
+        ),
         (
             "oc-wrong-origin",
             http("https://hooks.example.com:8443/v1", header_scheme),
+            unavailable,
         ),
         (
             "oc-wrong-scheme",
@@ -1030,16 +1034,13 @@ async fn registration_binds_exact_connection_authority() {
                 "https://hooks.example.com/v1",
                 json!({ "scheme": "bearer", "connection": "ops-hooks" }),
             ),
+            unavailable,
         ),
-    ];
-    for (name, spec) in refused {
-        let (status, problem) = register_operator(&server, &jwt, name, spec).await;
+    ] {
+        let (status, problem) = declare_reaction(&server, &jwt, name, reaction).await;
         assert_eq!(
             (status, problem["code"].as_str()),
-            (
-                StatusCode::BAD_REQUEST,
-                Some("WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE")
-            ),
+            (StatusCode::BAD_REQUEST, Some(code)),
             "{name}: {problem}"
         );
     }
@@ -1047,19 +1048,98 @@ async fn registration_binds_exact_connection_authority() {
         &server,
         &jwt,
         Method::DELETE,
-        &format!("/v1/tenants/test-tenant-1/operator-connections/{slack_id}"),
+        &format!(
+            "/v1/tenants/test-tenant-1/operator-connections/{}",
+            connections["http"]
+        ),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, problem) =
-        register_operator(&server, &jwt, "oc-disabled", slack("ops-slack")).await;
+    let (status, problem) = declare_reaction(&server, &jwt, "oc-disabled", matching).await;
     assert_eq!(
         (status, problem["code"].as_str()),
-        (
-            StatusCode::BAD_REQUEST,
-            Some("WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE")
-        ),
+        (StatusCode::BAD_REQUEST, Some(unavailable)),
         "{problem}"
     );
+}
+
+/// Create every [`creates`] connection as `jwt`; returns their IDs by
+/// provider.
+///
+/// # Panics
+/// Panics when a create is refused.
+async fn create_connections(server: &WyrdTestServer, jwt: &str) -> BTreeMap<String, String> {
+    let mut ids = BTreeMap::new();
+    for body in creates() {
+        let (status, view) = call(
+            server,
+            jwt,
+            Method::POST,
+            "/v1/tenants/test-tenant-1/operator-connections",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{view}");
+        let text = |field: &str| view[field].as_str().expect("text field").to_owned();
+        ids.insert(text("provider"), text("connection_id"));
+    }
+    ids
+}
+
+/// A connection grant reaches only the connection it names: its holder reads
+/// and disables that one and cannot list or touch another.
+///
+/// # Panics
+/// Panics when a scoped grant reaches another connection, or a covered
+/// operation is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn connection_grants_reach_one_connection() {
+    use wyrd_spec::auth::PermissionScope;
+
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let (_, admin) = user(&server, "oc-admin", &["admin"]).await;
+    let connections = create_connections(&server, &admin).await;
+    let http = connections["http"].as_str();
+    let slack = connections["slack"].as_str();
+    custom_role(
+        &server,
+        "connection_reader",
+        json!([{ "resource": "connections", "action": "read" }]),
+    )
+    .await;
+    custom_role(
+        &server,
+        "connection_keeper",
+        json!([{ "resource": "connections", "action": "write" }]),
+    )
+    .await;
+    let scope = PermissionScope::Connection(http.parse().expect("connection id"));
+    let keeper = server
+        .bootstrap_user("oc-scoped", &[])
+        .await
+        .expect("user bootstraps");
+    for role in ["connection_reader", "connection_keeper"] {
+        server
+            .grant_role_at(&keeper, role, &scope)
+            .await
+            .expect("scoped role grants");
+    }
+    let Bootstrap::User { jwt: scoped, .. } = keeper else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let at = |id: &str| format!("/v1/tenants/test-tenant-1/operator-connections/{id}");
+    let list = "/v1/tenants/test-tenant-1/operator-connections".to_owned();
+    for (method, path, expected) in [
+        (Method::GET, at(http), StatusCode::OK),
+        (Method::GET, at(slack), StatusCode::FORBIDDEN),
+        (Method::GET, list, StatusCode::FORBIDDEN),
+        (Method::DELETE, at(slack), StatusCode::FORBIDDEN),
+        (Method::DELETE, at(http), StatusCode::OK),
+    ] {
+        let (status, body) = call(&server, &scoped, method.clone(), &path, None).await;
+        assert_eq!(status, expected, "{method} {path}: {body}");
+    }
 }

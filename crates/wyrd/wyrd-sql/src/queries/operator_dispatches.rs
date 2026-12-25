@@ -19,11 +19,16 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::Error as SqlxError;
 use sqlx::types::{Json, Uuid};
+use wyrd_runtime::AcceptedAuthority;
+use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::ids::{CardUid, ExecutionId, IdError, OperatorDispatchId};
-use wyrd_spec::verification::{FrozenTarget, VerificationError};
+use wyrd_spec::card::operator::NotifyChannel;
+use wyrd_spec::ids::{CardUid, DestinationId, ExecutionId, IdError, OperatorDispatchId};
+use wyrd_spec::verification::VerificationError;
 
-use crate::queries::verifier_executions::{LeaseToken, RetryOutcome, Settlement, settlement};
+use crate::queries::verifier_executions::{
+    ExecutionOrigin, LeaseToken, RetryOutcome, Settlement, settlement,
+};
 use crate::{OperatorPool, TenantConn};
 
 /// Fail every dispatch that can no longer be attempted.
@@ -73,8 +78,9 @@ const CLAIM_SQL: &str = r"
       FROM candidate, wyrd.verifier_executions e
      WHERE d.dispatch_id = candidate.dispatch_id
        AND e.execution_id = d.execution_id
-    RETURNING d.dispatch_id, d.execution_id, e.owner_card_uid, d.operator_uid,
-              d.operator_digest, d.failure_context, d.attempts,
+    RETURNING d.dispatch_id, d.execution_id, e.owner_card_uid, e.origin,
+              e.sub_principal_id, e.authority, d.operator_digest, d.channel,
+              d.destination_id, d.failure_context, d.attempts,
               GREATEST(0, floor(extract(epoch FROM
                   d.created_at + ($4::bigint * INTERVAL '1 millisecond') - statement_timestamp()
               ) * 1000))::bigint AS remaining_ms
@@ -170,6 +176,16 @@ pub struct DispatchLease {
     pub token: LeaseToken,
 }
 
+/// The non-secret destination target one dispatch froze when it was created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenDestination {
+    /// The destination it came from.
+    pub destination_id: DestinationId,
+    /// Connection, routing, and message templates, any binding override
+    /// already applied.
+    pub channel: NotifyChannel,
+}
+
 /// A dispatch claimed for one delivery attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimedDispatch {
@@ -177,10 +193,21 @@ pub struct ClaimedDispatch {
     pub lease: DispatchLease,
     /// The failed execution.
     pub execution_id: ExecutionId,
-    /// Owner Card whose binding configured the Operator.
-    pub owner_card_uid: Option<CardUid>,
-    /// The frozen Operator identity.
-    pub operator: FrozenTarget,
+    /// Owner Card whose binding declared the reaction.
+    pub owner_card_uid: CardUid,
+    /// What created the failed execution; decides how its subject's current
+    /// authority is resolved.
+    pub origin: ExecutionOrigin,
+    /// The principal the execution served.
+    pub subject: PrincipalId,
+    /// The authority the execution was accepted under; an attempt never
+    /// exceeds it.
+    pub authority: AcceptedAuthority,
+    /// Canonical digest of the authored reaction.
+    pub reaction: String,
+    /// The frozen target of a destination reaction; absent for an HTTP
+    /// request, which the owner Card carries.
+    pub destination: Option<FrozenDestination>,
     /// The frozen failure context as stored.
     pub failure_context: Value,
     /// This attempt's number, starting at 1.
@@ -353,10 +380,18 @@ struct ClaimRow {
     execution_id: Uuid,
     /// Owner Card.
     owner_card_uid: Option<Uuid>,
-    /// Operator Card UID.
-    operator_uid: Option<Uuid>,
-    /// Inline Operator digest.
+    /// Stored execution origin.
+    origin: String,
+    /// Principal the execution served.
+    sub_principal_id: Uuid,
+    /// Accepted execution authority.
+    authority: Option<Json<AcceptedAuthority>>,
+    /// Reaction digest.
     operator_digest: Option<String>,
+    /// Frozen destination channel.
+    channel: Option<Json<NotifyChannel>>,
+    /// Destination the channel came from.
+    destination_id: Option<Uuid>,
     /// Frozen failure context.
     failure_context: Json<Value>,
     /// Attempt number.
@@ -372,14 +407,14 @@ impl ClaimRow {
     /// Returns [`SqlxError::Decode`] for malformed identities.
     fn into_claimed(self, token: LeaseToken) -> Result<ClaimedDispatch, SqlxError> {
         let decode = |error: IdError| SqlxError::Decode(Box::new(error));
-        let operator = match (self.operator_uid, self.operator_digest) {
-            (Some(uid), None) => FrozenTarget::Uid(CardUid::from_uuid(uid).map_err(decode)?),
-            (None, Some(digest)) => FrozenTarget::Digest(digest),
-            _ => {
-                return Err(SqlxError::Decode(
-                    "dispatch Operator identity is malformed".into(),
-                ));
-            }
+        let malformed = || SqlxError::Decode("dispatch identity is malformed".into());
+        let destination = match (self.destination_id, self.channel) {
+            (Some(id), Some(Json(channel))) => Some(FrozenDestination {
+                destination_id: DestinationId::new(id).map_err(decode)?,
+                channel,
+            }),
+            (None, None) => None,
+            _ => return Err(malformed()),
         };
         Ok(ClaimedDispatch {
             lease: DispatchLease {
@@ -387,12 +422,13 @@ impl ClaimRow {
                 token,
             },
             execution_id: ExecutionId::new(self.execution_id).map_err(decode)?,
-            owner_card_uid: self
-                .owner_card_uid
-                .map(CardUid::from_uuid)
-                .transpose()
+            owner_card_uid: CardUid::from_uuid(self.owner_card_uid.ok_or_else(malformed)?)
                 .map_err(decode)?,
-            operator,
+            origin: ExecutionOrigin::parse(&self.origin)?,
+            subject: PrincipalId::new(self.sub_principal_id),
+            authority: self.authority.ok_or_else(malformed)?.0,
+            reaction: self.operator_digest.ok_or_else(malformed)?,
+            destination,
             failure_context: self.failure_context.0,
             attempt: self.attempts,
             remaining: Duration::from_millis(u64::try_from(self.remaining_ms).unwrap_or(0)),

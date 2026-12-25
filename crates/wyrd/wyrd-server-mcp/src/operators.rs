@@ -2,7 +2,7 @@
 //!
 //! Typed projections of the same [`OperatorConnectionControl`] operations
 //! HTTP serves. Reads are advertised to every caller; the three writes appear
-//! only to a caller holding `operators:write`, and the operation authorizes
+//! only to a caller holding `connections:write`, and the operation authorizes
 //! and audits that permission again when a write is named directly. Write
 //! arguments are decoded by the HTTP body decoder, which reports only a
 //! position, so no secret value is ever echoed.
@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use wyrd_runtime::Permission;
+use wyrd_runtime::{Action, Resource};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::OperatorConnectionId;
 use wyrd_spec::operator_connection::{
@@ -94,19 +94,19 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
             "List Operator connections",
             "List this tenant's Operator provider connections as redacted metadata: ID, \
              provider, name, status, and nonsecret config. Secrets are never returned. Requires \
-             operators:read.",
+             connections:read.",
             true,
         ),
         tool::<IdArgs, OperatorConnectionView>(
             GET,
             "Read an Operator connection",
-            "Read one Operator connection's redacted metadata by ID. Requires operators:read.",
+            "Read one Operator connection's redacted metadata by ID. Requires connections:read.",
             true,
         ),
     ]
 }
 
-/// The write tools shown only to a caller holding `operators:write`.
+/// The write tools shown only to a caller holding `connections:write`.
 #[must_use]
 pub(super) fn write_descriptors() -> Vec<Tool> {
     vec![
@@ -115,7 +115,7 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
             "Create an Operator connection",
             "Create one provider-tagged Slack, PagerDuty, or HTTP connection from the HTTP \
              create body under `request`. The secret is encrypted at rest and never returned. \
-             Requires operators:write.",
+             Requires connections:write.",
             false,
         ),
         tool::<UpdateArgs, OperatorConnectionView>(
@@ -123,25 +123,26 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
             "Update an Operator connection",
             "Patch one connection: omitted fields are preserved, a supplied secret replaces the \
              stored one, and status disables or re-enables it. Provider and name never change. \
-             Requires operators:write.",
+             Requires connections:write.",
             false,
         ),
         tool::<IdArgs, OperatorConnectionView>(
             DISABLE,
             "Disable an Operator connection",
             "Disable one connection; it is kept and can be re-enabled with \
-             operator_connections.update. Requires operators:write.",
+             operator_connections.update. Requires connections:write.",
             false,
         ),
     ]
 }
 
-/// Whether this caller's token carries `operators:write`.
+/// Whether this caller's token carries `connections:write` on any connection;
+/// each call is then decided on the connection it names.
 pub(super) fn may_manage(caller: &Caller) -> bool {
     caller
         .principal
         .effective_permissions
-        .contains(&Permission::operators_write())
+        .covers_operation(&Resource::Connections, &Action::Write)
 }
 
 /// Decode secret-bearing tool arguments without echoing any value.

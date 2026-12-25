@@ -20,9 +20,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_ai::cards::{CardKind, CardRef as RegisteredRef, CardSelector, Cards};
 use wyrd_ai::state::{DeclareOptions, WyrdState};
 use wyrd_ai::verify::{
-    Action, Agent, Artifact, ArtifactFile, Audit, Binding, CardDefinition, CardRef, Check,
-    CodeSource, Component, Data, Experiment, InputSlot, Inputs, LocalArtifact, Mcp, Model,
-    OpenAiChatOptions, Operator, Requirement, Service, Step, Trigger, Verifier, openai_chat,
+    Action, Agent, Artifact, ArtifactFile, Binding, CardDefinition, CardRef, Check, CodeSource,
+    Component, Data, Experiment, InputSlot, Inputs, LocalArtifact, Mcp, Model, OpenAiChatOptions,
+    Reaction, Requirement, Service, Step, Trigger, Verifier, openai_chat,
 };
 use wyrd_ai::{
     AgentRunConfigSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_OVERFLOW,
@@ -990,11 +990,14 @@ async fn local_artifacts_reuse_and_keep_versions() {
     let payload = Artifact::from_path("payload", "1.0.0", &source).schema_ref(
         Artifact::from_path("payload-schema", "1.0.0", &schema).artifact_kind("schema"),
     );
-    let audit = cards
-        .declare(&Audit::new("payload-audit", "1.0.0").evidence_refs([payload]))
+    let bundle = cards
+        .declare(
+            &Service::new("payload-bundle", "1.0.0")
+                .components([Component::new("payload", payload)]),
+        )
         .await
         .expect("the nested schema publishes before its payload");
-    assert_eq!(declared_kinds(&audit), [CardKind::Audit], "{audit:#?}");
+    assert_eq!(declared_kinds(&bundle), [CardKind::Service], "{bundle:#?}");
     let registered_schema = cards
         .get(CardSelector::exact(card_ref(
             CardKind::Artifact,
@@ -1350,8 +1353,8 @@ fn assert_authors(card: impl Into<CardDefinition>, kind: &CardKind, expected: Va
 /// methods alike: every named kind and the generic kinds, all 56 comparison
 /// operators in assert, each, and trace, every Action and Check, every input
 /// slot including bare schemas and group sources, refusal of slot-level
-/// `required`, `bind_input` on an Action and a Check, Service components, and a binding's Trigger and both
-/// Operator lists in each linking form. Nothing here contacts a server.
+/// `required`, `bind_input` on an Action and a Check, Service components, and a binding's
+/// activation and both reaction lists. Nothing here contacts a server.
 ///
 /// # Panics
 /// Panics when an authored value differs from its canonical form, the
@@ -1407,25 +1410,8 @@ fn public_paths_author_every_native_family() {
         &CardKind::Mcp,
         json!({"transport": "http", "url": "https://files.example/mcp", "scopes": ["read"]}),
     );
-    assert_authors(
-        Audit::new("authored", "1.0.0").description("Quarterly review"),
-        &CardKind::Audit,
-        json!({"description": "Quarterly review"}),
-    );
-    assert_authors(
-        Trigger::new("authored", "1.0.0")
-            .kind("schedule")
-            .cron("0 0 * * *"),
-        &CardKind::Trigger,
-        json!({"kind": "schedule", "cron": "0 0 * * *"}),
-    );
     let pager =
         json!({"kind": "http", "method": "post", "url": "https://hooks.example.com/release"});
-    assert_authors(
-        Operator::new("authored", "1.0.0").action(pager.clone()),
-        &CardKind::Operator,
-        pager.clone(),
-    );
     let prompt = openai_chat(
         "gpt-4o",
         OpenAiChatOptions {
@@ -1668,25 +1654,18 @@ fn public_paths_author_every_native_family() {
         .validate()
         .expect("shared validation accepts the drift Verifier");
 
-    let mut binding = Binding::new(Verifier::new("checked", "1.0.0")).runs_on(
-        Trigger::new("daily", "1.0.0")
-            .kind("schedule")
-            .cron("0 0 * * *"),
-    );
+    let mut binding = Binding::new(Verifier::new("checked", "1.0.0"))
+        .runs_on(Trigger::schedule("0 0 * * *").tz("Europe/Paris"));
     binding
-        .add_on_failure(Operator::new("page", "1.0.0").action(pager.clone()))
-        .add_on_failure(pager.clone())
-        .add_on_verdict_change(CardRef::operator("notify", "1.0.0"));
+        .add_on_failure(Reaction::http("post", "https://hooks.example.com/release"))
+        .add_on_verdict_change(Reaction::destination("ops-alerts").message("Release changed."));
     let mut agent = policy_judge("bound", "1.0.0");
     agent.add_verified_by(binding);
     let bound_binding = json!({
         "verifier": {"sibling": {"kind": "Verifier", "name": "checked", "version": "1.0.0"}},
-        "runs_on": {"sibling": {"kind": "Trigger", "name": "daily", "version": "1.0.0"}},
-        "on_failure": [
-            {"sibling": {"kind": "Operator", "name": "page", "version": "1.0.0"}},
-            pager,
-        ],
-        "on_verdict_change": [{"kind": "Operator", "name": "notify", "version": "1.0.0"}],
+        "runs_on": {"kind": "schedule", "cron": "0 0 * * *", "tz": "Europe/Paris"},
+        "on_failure": [pager],
+        "on_verdict_change": [{"kind": "destination", "destination": "ops-alerts", "message": "Release changed."}],
     });
     let mut expected_agent = policy_judge("bound", "1.0.0").spec();
     expected_agent["verified_by"] = json!([bound_binding]);
@@ -1705,15 +1684,7 @@ fn public_paths_author_every_native_family() {
         .map(|submission| submission.kind.clone())
         .collect();
     declared.sort_by_key(CardKind::wire_name);
-    assert_eq!(
-        declared,
-        [
-            CardKind::Agent,
-            CardKind::Operator,
-            CardKind::Trigger,
-            CardKind::Verifier
-        ]
-    );
+    assert_eq!(declared, [CardKind::Agent, CardKind::Verifier]);
 
     let mut component = Component::new("judge", CardRef::agent("judge", "1.0.0"))
         .source(json!({"path": "services/judge", "kind": "python"}))
@@ -2061,7 +2032,7 @@ mod pg_tests {
     /// Definitions of every Card kind register through `Cards::declare`: the
     /// spec-only kinds alone, and a Service whose Agent holds an inline Prompt
     /// (registered by the server as a Prompt Card the Agent references exactly)
-    /// and binds a Verifier run by a Trigger that pages an Operator.
+    /// and binds a Verifier to an activation that reacts to a failure.
     ///
     /// # Panics
     /// Panics when a declaration fails or a kind goes unregistered.
@@ -2094,9 +2065,6 @@ mod pg_tests {
         Mcp::new("authored-mcp", None)
             .transport("http")
             .url("https://files.example/mcp")
-            .into(),
-        Audit::new("authored-audit", None)
-            .description("Quarterly review")
             .into(),
         Artifact::new("authored-artifact", None)
             .artifact_kind("document")
@@ -2136,12 +2104,8 @@ mod pg_tests {
                 }),
             ),
         ));
-        let mut binding = Binding::new(checks).runs_on(
-            Trigger::new("authored-trigger", None)
-                .kind("schedule")
-                .cron("0 0 * * *"),
-        );
-        binding.add_on_failure(Operator::new("authored-operator", None).action(pager));
+        let mut binding = Binding::new(checks).runs_on(Trigger::schedule("0 0 * * *"));
+        binding.add_on_failure(pager);
         let writer = Agent::new("authored-agent", None)
             .prompt(prompt)
             .execution_route(json!({"kind": "wyrd_gateway", "deployment": "openai"}));
@@ -2172,10 +2136,7 @@ mod pg_tests {
             CardKind::Agent,
             CardKind::Mcp,
             CardKind::Service,
-            CardKind::Audit,
             CardKind::Verifier,
-            CardKind::Trigger,
-            CardKind::Operator,
         ];
         every.sort_by_key(CardKind::wire_name);
         assert_eq!(kinds, every, "every Card kind registers");

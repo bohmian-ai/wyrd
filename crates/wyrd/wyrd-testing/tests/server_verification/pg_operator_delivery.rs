@@ -2,9 +2,10 @@
 //! runtime, and local mock providers.
 //!
 //! A tenant administrator creates Slack, PagerDuty, and HTTP connections and
-//! registers Operator Cards over HTTP; a scheduled binding's failed Drift
-//! verdict fans out one dispatch per Operator, and the Operator worker
-//! delivers each to a `wiremock` provider. Retry eligibility is PostgreSQL's,
+//! declares a Service whose scheduled binding reacts through notification
+//! destinations and inline HTTP requests; a failed Drift verdict fans out one
+//! dispatch per reaction, and the Operator worker delivers each to a
+//! `wiremock` provider. Retry eligibility is PostgreSQL's,
 //! so a test that needs a retry to come due moves the dispatch row itself.
 
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 use wyrd_kms::{KmsConfig, WyrdKms};
+use wyrd_runtime::builtin_roles::BUILTIN_ROLES;
 use wyrd_server::state::AppState;
 use wyrd_server_auth::operators::OperatorSecrets;
 use wyrd_server_verification::engines::EngineOutcome;
@@ -30,16 +32,20 @@ use wyrd_server_verification::operators::ProviderEndpoints;
 use wyrd_server_verification::runner::EngineScript;
 use wyrd_server_verification::{CapabilityCrash, RuntimeLimits, VerificationRuntime};
 use wyrd_spec::DataTenantId;
+use wyrd_spec::auth::{Action, PrincipalId, Resource};
 use wyrd_spec::card::drift::DriftMethod;
+use wyrd_spec::card::operator::Reaction;
 use wyrd_spec::card::verifier::Check;
-use wyrd_spec::ids::{CardUid, ExecutionId, FeatureName};
+use wyrd_spec::envelope::SpecHash;
+use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, FeatureName};
+use wyrd_spec::operator_connection::OperatorConnectionStatus;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
     ExecutedOutcome, ExecutedRequirement, RequirementDetail, RequirementOutcome, RequirementResult,
 };
-use wyrd_spec::verification::{
-    DriftReport, DriftVerdict, FeatureDriftReport, FrozenTarget, VerificationVerdict,
-};
+use wyrd_spec::verification::{DriftReport, DriftVerdict, FeatureDriftReport, VerificationVerdict};
+use wyrd_sql::queries::auth::advance_authorization_revision;
+use wyrd_sql::queries::destinations::{find_destinations, update_destination};
 use wyrd_testing::kms::{TransitFixture, transit_config};
 use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::VerificationFixture;
@@ -62,8 +68,8 @@ const HOOK_KEY: &str = "hook-delivery-header-key";
 /// One dispatch's durable delivery state.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 struct DispatchRow {
-    /// Operator Card the dispatch delivers.
-    operator_uid: Uuid,
+    /// Digest of the authored reaction the dispatch delivers.
+    operator_digest: String,
     /// Dispatch identity, also the PagerDuty dedup key and Idempotency-Key.
     dispatch_id: Uuid,
     /// Stored status.
@@ -74,6 +80,26 @@ struct DispatchRow {
     error_code: Option<String>,
     /// Seconds from the settling update to the next eligible attempt.
     delay: Option<f64>,
+}
+
+/// One authored reaction and the digest its dispatch carries.
+struct Attached {
+    /// The reaction as a binding declares it.
+    reaction: Value,
+    /// Its canonical digest.
+    digest: String,
+}
+
+impl Attached {
+    /// The authored `reaction` with its canonical digest.
+    ///
+    /// # Panics
+    /// Panics when `reaction` is not a reaction.
+    fn new(reaction: Value) -> Self {
+        let typed: Reaction = serde_json::from_value(reaction.clone()).expect("reaction parses");
+        let digest = SpecHash::of(&typed).expect("reaction hashes").to_string();
+        Self { reaction, digest }
+    }
 }
 
 /// A bound server, its seeded tenant, an administrator, and mock providers.
@@ -231,50 +257,68 @@ impl Delivery {
         )
     }
 
-    /// Register an Operator Card named `name` and return its UID.
+    /// The reaction sending `action`: an HTTP request inline, or a
+    /// notification through a new destination called `name`.
     ///
     /// # Panics
-    /// Panics when registration is refused.
-    async fn operator(&self, name: &str, spec: Value) -> CardUid {
+    /// Panics when the destination cannot be stored or the action is
+    /// malformed.
+    async fn reaction(&self, name: &str, action: Value) -> Attached {
+        if action["kind"] == "http" {
+            return Attached::new(action);
+        }
+        self.seed
+            .destination(name, &action["channel"])
+            .await
+            .expect("destination stores");
+        Attached::new(json!({ "kind": "destination", "destination": name }))
+    }
+
+    /// Declare the Service `name` as the administrator with a daily binding
+    /// of the Verifier that sends `reactions` on failure, activate its
+    /// runtime account, and make the binding due; returns the Service.
+    ///
+    /// # Panics
+    /// Panics when the declaration is refused or seeding fails.
+    async fn fail_binding(&self, name: &str, reactions: &[&Attached]) -> CardUid {
+        let on_failure: Vec<&Value> = reactions
+            .iter()
+            .map(|attached| &attached.reaction)
+            .collect();
         let body = json!({ "submissions": [{
-            "apiVersion": "wyrd/v1", "kind": "Operator",
+            "apiVersion": "wyrd/v1", "kind": "Service",
             "metadata": { "name": name, "version": "1.0.0" },
-            "spec": spec, "artifacts": []
+            "spec": { "verified_by": [{
+                "verifier": { "kind": "Verifier", "name": "drift", "version": "1.0.0" },
+                "runs_on": { "kind": "schedule", "cron": "0 2 * * *" },
+                "on_failure": on_failure,
+            }] },
+            "artifacts": []
         }] });
         let (status, body) = self
             .call(Method::POST, "/v1/tenants/test-tenant-1/cards", Some(&body))
             .await;
         assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
-        serde_json::from_value(body["outcomes"][0]["card_ref"]["uid"].clone()).expect("uid")
-    }
-
-    /// Bind the Verifier to a new owner Service named `name` dispatching
-    /// `operators` and make it due; returns the owner.
-    ///
-    /// # Panics
-    /// Panics when seeding fails.
-    async fn fail_binding(&self, name: &str, operators: &[&CardUid]) -> CardUid {
-        let (owner, principal) = self.seed.service(name).await.expect("owner registers");
-        let binding = self
+        let owner: CardUid =
+            serde_json::from_value(body["outcomes"][0]["card_ref"]["uid"].clone()).expect("uid");
+        let account = self
             .seed
-            .bind_schedule(
-                &owner,
-                &owner,
-                &self.verifier,
-                "0 2 * * *",
-                operators
-                    .iter()
-                    .map(|uid| FrozenTarget::Uid((*uid).clone()))
-                    .collect(),
-            )
+            .runtime_account(name)
             .await
-            .expect("binding projects");
+            .expect("runtime account seeds");
         self.seed
-            .activate(principal, &owner)
+            .activate(account, &owner)
             .await
             .expect("owner activates");
+        let binding: Uuid = sqlx::query_scalar(
+            "SELECT binding_id FROM wyrd.verification_bindings WHERE owner_card_uid = $1",
+        )
+        .bind(owner.as_uuid())
+        .fetch_one(&self.assertion)
+        .await
+        .expect("one binding projects");
         self.seed
-            .make_binding_due(binding)
+            .make_binding_due(BindingId::new(binding).expect("binding id"))
             .await
             .expect("binding is due");
         owner
@@ -301,7 +345,7 @@ impl Delivery {
     }
 
     /// Seed a second tenant named `name` whose Drift Verifier binding is due
-    /// and dispatches one unauthenticated HTTP Operator to the mock `/quick`.
+    /// and sends one unauthenticated HTTP request to the mock `/quick`.
     ///
     /// # Panics
     /// Panics when the tenant or its binding cannot be seeded.
@@ -320,31 +364,15 @@ impl Delivery {
             .await
             .expect("second tenant provisions");
         let verifier = seed.drift_verifier("drift").await.expect("verifier seeds");
-        let quick = seed
-            .operator(
-                "quick",
-                &json!({ "kind": "http", "method": "post",
-                         "url": format!("{}/quick", self.mock.uri()) }),
-            )
-            .await
-            .expect("operator seeds");
-        let (owner, principal) = seed.service("quiet").await.expect("owner seeds");
-        let binding = seed
-            .bind_schedule(
-                &owner,
-                &owner,
+        let owner = seed
+            .reacting_service(
+                "quiet",
                 &verifier,
-                "0 2 * * *",
-                vec![FrozenTarget::Uid(quick)],
+                &[json!({ "kind": "http", "method": "post",
+                          "url": format!("{}/quick", self.mock.uri()) })],
             )
             .await
-            .expect("binding projects");
-        seed.activate(principal, &owner)
-            .await
-            .expect("owner activates");
-        seed.make_binding_due(binding)
-            .await
-            .expect("binding is due");
+            .expect("owner seeds");
         QuietTenant {
             tenant,
             seed,
@@ -446,13 +474,13 @@ impl Delivery {
         Running { stop, task }
     }
 
-    /// Every dispatch of the execution `run`, keyed by its Operator Card UID.
+    /// Every dispatch of the execution `run`, keyed by its reaction digest.
     ///
     /// # Panics
     /// Panics when the dispatch table cannot be read.
-    async fn dispatches(&self, run: ExecutionId) -> BTreeMap<Uuid, DispatchRow> {
+    async fn dispatches(&self, run: ExecutionId) -> BTreeMap<String, DispatchRow> {
         let rows: Vec<DispatchRow> = sqlx::query_as(
-            "SELECT operator_uid, dispatch_id, status, attempts, \
+            "SELECT operator_digest, dispatch_id, status, attempts, \
                     last_error->>'code' AS error_code, \
                     EXTRACT(EPOCH FROM next_attempt_at - updated_at)::float8 AS delay \
                FROM wyrd.operator_dispatches WHERE execution_id = $1",
@@ -462,7 +490,7 @@ impl Delivery {
         .await
         .expect("dispatches read");
         rows.into_iter()
-            .map(|row| (row.operator_uid, row))
+            .map(|row| (row.operator_digest.clone(), row))
             .collect()
     }
 
@@ -475,7 +503,7 @@ impl Delivery {
         run: ExecutionId,
         count: usize,
         done: impl Fn(&DispatchRow) -> bool,
-    ) -> BTreeMap<Uuid, DispatchRow> {
+    ) -> BTreeMap<String, DispatchRow> {
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
             let rows = self.dispatches(run).await;
@@ -503,6 +531,50 @@ impl Delivery {
         .execute(&self.assertion)
         .await
         .expect("retries come due");
+    }
+
+    /// What each dispatch of `run` froze of its destination, keyed by reaction
+    /// digest: the effective channel, destination name and revision, and whose
+    /// message it carries.
+    ///
+    /// # Panics
+    /// Panics when the read fails or a dispatch froze no destination.
+    async fn provenance(&self, run: ExecutionId) -> BTreeMap<String, (Value, String, i64, String)> {
+        let rows: Vec<(String, Value, String, i64, String)> = sqlx::query_as(
+            "SELECT operator_digest, channel, destination_name, destination_revision, \
+                    message_source \
+               FROM wyrd.operator_dispatches WHERE execution_id = $1",
+        )
+        .bind(run.as_uuid())
+        .fetch_all(&self.assertion)
+        .await
+        .expect("dispatch provenance reads");
+        rows.into_iter()
+            .map(|(digest, channel, name, revision, source)| {
+                (digest, (channel, name, revision, source))
+            })
+            .collect()
+    }
+
+    /// Every request the mock ever received, on any route, in arrival order:
+    /// method, URL and body.
+    ///
+    /// # Panics
+    /// Panics when request recording is disabled.
+    async fn ledger(&self) -> Vec<(String, String, Vec<u8>)> {
+        self.mock
+            .received_requests()
+            .await
+            .expect("requests are recorded")
+            .into_iter()
+            .map(|request| {
+                (
+                    request.method.to_string(),
+                    request.url.to_string(),
+                    request.body,
+                )
+            })
+            .collect()
     }
 
     /// Bodies of every request the mock received at `route`.
@@ -623,13 +695,13 @@ fn passed_outcome() -> ExecutedOutcome {
     }
 }
 
-/// A Slack Operator posting to `channel_id`.
+/// A Slack notification posting to `channel_id`.
 fn slack(channel_id: &str) -> Value {
     json!({ "kind": "notify", "channel": { "kind": "slack", "connection": "ops-slack",
             "channel_id": channel_id, "text": "{{verifier_ref}} failed {{subject_ref}}" } })
 }
 
-/// An HTTP Operator posting to `route` on the mock origin.
+/// An HTTP reaction posting to `route` on the mock origin.
 fn hook(origin: &str, route: &str) -> Value {
     json!({ "kind": "http", "method": "post", "url": format!("{origin}{route}"),
             "auth": { "scheme": "header", "name": "x-api-key", "connection": "ops-hooks" },
@@ -703,10 +775,10 @@ async fn failed_verdict_fans_out_to_every_provider_independently() {
         .mount(&delivery.mock)
         .await;
 
-    let posted = delivery.operator("posted", slack("C0123456789")).await;
-    let gone = delivery.operator("gone", slack("CGONE")).await;
+    let posted = delivery.reaction("posted", slack("C0123456789")).await;
+    let gone = delivery.reaction("gone", slack("CGONE")).await;
     let paged = delivery
-        .operator(
+        .reaction(
             "paged",
             json!({ "kind": "notify", "channel": { "kind": "pager_duty",
                     "connection": "ops-pagerduty", "route": "retention",
@@ -714,13 +786,13 @@ async fn failed_verdict_fans_out_to_every_provider_independently() {
         )
         .await;
     let hooked = delivery
-        .operator("hooked", hook(&origin, "/hook/{{subject_uid}}"))
+        .reaction("hooked", hook(&origin, "/hook/{{subject_uid}}"))
         .await;
     let limited = delivery
-        .operator("limited", hook(&origin, "/hook/limited"))
+        .reaction("limited", hook(&origin, "/hook/limited"))
         .await;
     let moved = delivery
-        .operator("moved", hook(&origin, "/hook/moved"))
+        .reaction("moved", hook(&origin, "/hook/moved"))
         .await;
     let owner = delivery
         .fail_binding(
@@ -742,8 +814,8 @@ async fn failed_verdict_fans_out_to_every_provider_independently() {
         .await;
     running.stop().await;
 
-    let settled = |uid: &CardUid| {
-        let row = &rows[&uid.as_uuid()];
+    let settled = |uid: &Attached| {
+        let row = &rows[&uid.digest];
         (row.status.as_str(), row.attempts, row.error_code.as_deref())
     };
     assert_eq!(settled(&posted), ("delivered", 1, None));
@@ -755,7 +827,7 @@ async fn failed_verdict_fans_out_to_every_provider_independently() {
         ("retrying", 1, Some("provider_transient"))
     );
     assert_eq!(settled(&moved), ("failed", 1, Some("destination_rejected")));
-    let wait = rows[&limited.as_uuid()].delay.expect("retry is scheduled");
+    let wait = rows[&limited.digest].delay.expect("retry is scheduled");
     assert!(
         (89.0..=91.0).contains(&wait),
         "Retry-After 90s over the 30s backoff: {wait}"
@@ -784,7 +856,7 @@ async fn failed_verdict_fans_out_to_every_provider_independently() {
     assert_eq!(page["event_action"], "trigger");
     assert_eq!(
         page["dedup_key"],
-        rows[&paged.as_uuid()].dispatch_id.to_string(),
+        rows[&paged.digest].dispatch_id.to_string(),
         "an unauthored dedup key is the stable dispatch ID"
     );
     assert_eq!(page["payload"]["custom_details"]["wyrd_route"], "retention");
@@ -807,7 +879,7 @@ async fn failed_verdict_fans_out_to_every_provider_independently() {
             .headers
             .get("idempotency-key")
             .and_then(|v| v.to_str().ok()),
-        Some(rows[&hooked.as_uuid()].dispatch_id.to_string().as_str())
+        Some(rows[&hooked.digest].dispatch_id.to_string().as_str())
     );
     let hook_body: Value = hook_request.body_json().expect("hook JSON");
     assert_eq!(hook_body["verdict"], "failed");
@@ -855,7 +927,7 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
         .mount(&delivery.mock)
         .await;
     let posted = delivery
-        .operator(
+        .reaction(
             "posted",
             json!({ "kind": "notify", "channel": { "kind": "slack", "connection": "ops-slack",
                     "channel_id": "C0123456789",
@@ -868,7 +940,7 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
         .mount(&delivery.mock)
         .await;
     let sibling = delivery
-        .operator(
+        .reaction(
             "sibling",
             json!({"kind":"http","method":"post","url":format!("{}/sibling",delivery.mock.uri())}),
         )
@@ -887,9 +959,9 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
         })
         .await;
     first.stop().await;
-    let success = &rows[&sibling.as_uuid()];
+    let success = &rows[&sibling.digest];
     assert_eq!(success.status, "delivered");
-    let row = &rows[&posted.as_uuid()];
+    let row = &rows[&posted.digest];
     assert_eq!(row.status, "retrying");
     assert_eq!(
         (row.attempts, row.error_code.as_deref()),
@@ -957,10 +1029,10 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
         envelope, rotated,
         "the runner left the stored credential unchanged"
     );
-    assert_eq!(rows[&posted.as_uuid()].attempts, 2);
-    assert_eq!(rows[&posted.as_uuid()].dispatch_id, row.dispatch_id);
-    assert_eq!(rows[&sibling.as_uuid()].dispatch_id, success.dispatch_id);
-    assert_eq!(rows[&sibling.as_uuid()].attempts, 1);
+    assert_eq!(rows[&posted.digest].attempts, 2);
+    assert_eq!(rows[&posted.digest].dispatch_id, row.dispatch_id);
+    assert_eq!(rows[&sibling.digest].dispatch_id, success.dispatch_id);
+    assert_eq!(rows[&sibling.digest].attempts, 1);
     assert_eq!(delivery.requests("/sibling").await.len(), 1);
     let posts = delivery.requests("/slack").await;
     for post in &posts {
@@ -1010,7 +1082,7 @@ async fn racing_rotations_keep_the_first_commit_and_deliver_it() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
         .mount(&delivery.mock)
         .await;
-    let posted = delivery.operator("posted", slack("C0123456789")).await;
+    let posted = delivery.reaction("posted", slack("C0123456789")).await;
     let (_, list) = delivery
         .call(
             Method::GET,
@@ -1109,7 +1181,7 @@ async fn renewed_encryption_keeps_the_credential_and_delivers_it() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
         .mount(&delivery.mock)
         .await;
-    let posted = delivery.operator("posted", slack("C0123456789")).await;
+    let posted = delivery.reaction("posted", slack("C0123456789")).await;
     let (_, list) = delivery
         .call(
             Method::GET,
@@ -1213,7 +1285,7 @@ async fn slow_endpoint_exhausts_the_budget_and_shutdown_releases() {
         .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(5)))
         .mount(&delivery.mock)
         .await;
-    let slow = delivery.operator("slow", hook(&origin, "/hook/slow")).await;
+    let slow = delivery.reaction("slow", hook(&origin, "/hook/slow")).await;
     delivery.fail_binding("owner", &[&slow]).await;
     let limits = RuntimeLimits {
         operator_attempt_timeout: Duration::from_millis(500),
@@ -1241,7 +1313,7 @@ async fn slow_endpoint_exhausts_the_budget_and_shutdown_releases() {
                 row.status == "retrying" && row.attempts == attempt
             })
             .await;
-        let row = &rows[&slow.as_uuid()];
+        let row = &rows[&slow.digest];
         assert_eq!(row.error_code.as_deref(), Some("attempt_timed_out"));
         delays.push(row.delay.expect("retry is scheduled").round());
         delivery.make_retries_due(run).await;
@@ -1251,7 +1323,7 @@ async fn slow_endpoint_exhausts_the_budget_and_shutdown_releases() {
         .wait_dispatches(run, 1, |row| row.status == "failed")
         .await;
     running.stop().await;
-    assert_eq!(rows[&slow.as_uuid()].attempts, 3);
+    assert_eq!(rows[&slow.digest].attempts, 3);
     assert_eq!(
         delivery.seed.executions().await.expect("executions read"),
         vec![run]
@@ -1267,7 +1339,7 @@ async fn slow_endpoint_exhausts_the_budget_and_shutdown_releases() {
     );
 
     let parked = delivery
-        .operator("parked", hook(&origin, "/hook/parked"))
+        .reaction("parked", hook(&origin, "/hook/parked"))
         .await;
     delivery.fail_binding("parker", &[&parked]).await;
     let draining = RuntimeLimits {
@@ -1288,7 +1360,7 @@ async fn slow_endpoint_exhausts_the_budget_and_shutdown_releases() {
         .await;
     running.stop().await;
     let rows = delivery.dispatches(run).await;
-    let row = &rows[&parked.as_uuid()];
+    let row = &rows[&parked.digest];
     assert_eq!(
         (row.status.as_str(), row.attempts),
         ("pending", 0),
@@ -1306,7 +1378,7 @@ async fn slow_endpoint_exhausts_the_budget_and_shutdown_releases() {
         .wait_dispatches(run, 1, |row| row.status == "delivered")
         .await;
     resumed.stop().await;
-    let row = &rows[&parked.as_uuid()];
+    let row = &rows[&parked.digest];
     assert_eq!(
         (row.dispatch_id, row.attempts),
         (parked_id, 1),
@@ -1345,10 +1417,11 @@ async fn revoked_connection_fails_closed_and_key_outage_retries() {
         .respond_with(ResponseTemplate::new(204))
         .mount(&delivery.mock)
         .await;
-    let revoked = delivery.operator("revoked", slack("C0123456789")).await;
+    let revoked = delivery.reaction("revoked", slack("C0123456789")).await;
     let hooked = delivery
-        .operator("hooked", hook(&origin, "/hook/outage"))
+        .reaction("hooked", hook(&origin, "/hook/outage"))
         .await;
+    delivery.fail_binding("owner", &[&revoked, &hooked]).await;
     let (_, list) = delivery
         .call(
             Method::GET,
@@ -1372,7 +1445,6 @@ async fn revoked_connection_fails_closed_and_key_outage_retries() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    delivery.fail_binding("owner", &[&revoked, &hooked]).await;
 
     let outage = OperatorSecrets::new(Some(Arc::new(
         WyrdKms::new(&transit_config(&unreachable_endpoint(), "ops", &[]), false)
@@ -1391,8 +1463,8 @@ async fn revoked_connection_fails_closed_and_key_outage_retries() {
         })
         .await;
     running.stop().await;
-    let settled = |uid: &CardUid| {
-        let row = &rows[&uid.as_uuid()];
+    let settled = |uid: &Attached| {
+        let row = &rows[&uid.digest];
         (row.status.as_str(), row.error_code.as_deref())
     };
     assert_eq!(
@@ -1432,7 +1504,7 @@ async fn production_schedule_retries_within_the_delivery_deadline() {
         .mount(&delivery.mock)
         .await;
     let flaky = delivery
-        .operator("flaky", hook(&origin, "/hook/flaky"))
+        .reaction("flaky", hook(&origin, "/hook/flaky"))
         .await;
     delivery.fail_binding("owner", &[&flaky]).await;
     let limits = Delivery::limits();
@@ -1468,7 +1540,7 @@ async fn production_schedule_retries_within_the_delivery_deadline() {
     let rows = delivery
         .wait_dispatches(run, 1, |row| row.status == "retrying" && row.attempts == 1)
         .await;
-    let row = &rows[&flaky.as_uuid()];
+    let row = &rows[&flaky.digest];
     assert_eq!(row.error_code.as_deref(), Some("provider_transient"));
     assert_eq!(row.delay.expect("retry is scheduled").round(), 30.0);
 
@@ -1476,7 +1548,7 @@ async fn production_schedule_retries_within_the_delivery_deadline() {
     let rows = delivery
         .wait_dispatches(run, 1, |row| row.status == "retrying" && row.attempts == 2)
         .await;
-    let clipped = rows[&flaky.as_uuid()].delay.expect("retry is scheduled");
+    let clipped = rows[&flaky.digest].delay.expect("retry is scheduled");
     assert!(
         (5.0..=10.5).contains(&clipped),
         "the two-minute backoff is clipped to the deadline: {clipped}"
@@ -1487,7 +1559,7 @@ async fn production_schedule_retries_within_the_delivery_deadline() {
         .wait_dispatches(run, 1, |row| row.status == "failed")
         .await;
     running.stop().await;
-    let row = &rows[&flaky.as_uuid()];
+    let row = &rows[&flaky.digest];
     assert_eq!(
         (row.attempts, row.error_code.as_deref()),
         (2, Some("deadline_exceeded"))
@@ -1523,7 +1595,7 @@ async fn ambiguous_pagerduty_retry_reuses_the_dedup_key() {
         .mount(&delivery.mock)
         .await;
     let paged = delivery
-        .operator(
+        .reaction(
             "paged",
             json!({ "kind": "notify", "channel": { "kind": "pager_duty",
                     "connection": "ops-pagerduty", "route": "retention",
@@ -1546,7 +1618,7 @@ async fn ambiguous_pagerduty_retry_reuses_the_dedup_key() {
         .wait_dispatches(run, 1, |row| row.status == "retrying")
         .await;
     assert_eq!(
-        rows[&paged.as_uuid()].error_code.as_deref(),
+        rows[&paged.digest].error_code.as_deref(),
         Some("attempt_timed_out")
     );
     let before = delivery.seed.execution(run).await.expect("execution reads");
@@ -1556,8 +1628,8 @@ async fn ambiguous_pagerduty_retry_reuses_the_dedup_key() {
         .wait_dispatches(run, 1, |row| row.status == "delivered")
         .await;
     running.stop().await;
-    let dispatch_id = rows[&paged.as_uuid()].dispatch_id.to_string();
-    assert_eq!(rows[&paged.as_uuid()].attempts, 2);
+    let dispatch_id = rows[&paged.digest].dispatch_id.to_string();
+    assert_eq!(rows[&paged.digest].attempts, 2);
 
     let keys: Vec<Value> = delivery
         .requests("/pagerduty")
@@ -1599,8 +1671,268 @@ async fn ambiguous_pagerduty_retry_reuses_the_dedup_key() {
     );
 }
 
+/// A retry sends what its dispatch froze: after the provider fails, both
+/// destinations are edited to another channel and message, and the second
+/// attempts still post the original channel and rendered message under the
+/// same dispatch IDs, with the stored destination identity, revision and
+/// message source unchanged. A run that fails after the edit uses the new
+/// target and revision. A binding's own message is recorded as the binding's
+/// and outlives the edit of the destination's.
+///
+/// # Panics
+/// Panics when a retry follows the edited destination, a dispatch is
+/// replaced or its frozen provenance changes, or a later run keeps the old
+/// target.
+#[tokio::test]
+async fn retry_delivers_the_frozen_destination_after_an_edit() {
+    let delivery = Delivery::start().await;
+    Mock::given(method("POST"))
+        .and(path("/slack"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&delivery.mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/slack"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .mount(&delivery.mock)
+        .await;
+    let channel = |id: &str, text: &str| {
+        json!({ "kind": "slack", "connection": "ops-slack", "channel_id": id,
+                "text": format!("{text} {{{{execution_id}}}}") })
+    };
+    let posted = delivery
+        .reaction(
+            "alerts",
+            json!({ "kind": "notify", "channel": channel("CBEFORE", "before") }),
+        )
+        .await;
+    delivery
+        .reaction(
+            "pages",
+            json!({ "kind": "notify", "channel": channel("PBEFORE", "before") }),
+        )
+        .await;
+    let overridden = Attached::new(json!({ "kind": "destination", "destination": "pages",
+        "message": "bound {{execution_id}}" }));
+    delivery
+        .fail_binding("owner", &[&posted, &overridden])
+        .await;
+    let running = delivery.spawn(
+        delivery.server.state(),
+        &Delivery::limits(),
+        &failing_script(2),
+        &CapabilityCrash::default(),
+    );
+    let run = delivery.new_run(&[]).await;
+    let first = delivery
+        .wait_dispatches(run, 2, |row| row.status == "retrying")
+        .await;
+    let frozen = delivery.provenance(run).await;
+    let from = |id: &str, text: &str, name: &str, revision: i64, source: &str| {
+        (
+            channel(id, text),
+            name.to_owned(),
+            revision,
+            source.to_owned(),
+        )
+    };
+    assert_eq!(
+        frozen,
+        BTreeMap::from([
+            (
+                posted.digest.clone(),
+                from("CBEFORE", "before", "alerts", 1, "destination")
+            ),
+            (
+                overridden.digest.clone(),
+                from("PBEFORE", "bound", "pages", 1, "binding")
+            ),
+        ])
+    );
+
+    let tenant = delivery.server.data_tenant_id();
+    let mut conn = delivery
+        .server
+        .tenant_conn_for(tenant)
+        .await
+        .expect("tenant connection opens");
+    for (name, id) in [("alerts", "CAFTER"), ("pages", "PAFTER")] {
+        let stored = find_destinations(&mut conn, &[name])
+            .await
+            .expect("destination reads")
+            .pop()
+            .expect("destination exists");
+        update_destination(
+            &mut conn,
+            &stored,
+            &serde_json::from_value(channel(id, "after")).expect("channel parses"),
+            OperatorConnectionStatus::Active,
+            PrincipalId::new(Uuid::now_v7()),
+        )
+        .await
+        .expect("destination updates")
+        .expect("the observed revision is current");
+    }
+    conn.commit().await.expect("edit commits");
+
+    delivery.make_retries_due(run).await;
+    let retried = delivery
+        .wait_dispatches(run, 2, |row| row.status == "delivered")
+        .await;
+    for reaction in [&posted, &overridden] {
+        assert_eq!(
+            (
+                retried[&reaction.digest].dispatch_id,
+                retried[&reaction.digest].attempts
+            ),
+            (first[&reaction.digest].dispatch_id, 2)
+        );
+    }
+    assert_eq!(
+        delivery.provenance(run).await,
+        frozen,
+        "neither the edit nor the retry rewrites what the dispatch froze"
+    );
+    delivery
+        .fail_binding("later", &[&posted, &overridden])
+        .await;
+    let later = delivery.new_run(&[run]).await;
+    delivery
+        .wait_dispatches(later, 2, |row| row.status == "delivered")
+        .await;
+    assert_eq!(
+        delivery.provenance(later).await,
+        BTreeMap::from([
+            (
+                posted.digest.clone(),
+                from("CAFTER", "after", "alerts", 2, "destination")
+            ),
+            (
+                overridden.digest.clone(),
+                from("PAFTER", "bound", "pages", 2, "binding")
+            ),
+        ])
+    );
+    running.stop().await;
+
+    let mut posts: Vec<(String, String)> = delivery
+        .requests("/slack")
+        .await
+        .iter()
+        .map(|post| {
+            let body = post.body_json::<Value>().expect("slack JSON");
+            let text = |field: &str| body[field].as_str().expect("slack text").to_owned();
+            (text("channel"), text("text"))
+        })
+        .collect();
+    posts.sort();
+    let post = |id: &str, text: String| (id.to_owned(), text);
+    assert_eq!(
+        posts,
+        vec![
+            post("CAFTER", format!("after {later}")),
+            post("CBEFORE", format!("before {run}")),
+            post("CBEFORE", format!("before {run}")),
+            post("PAFTER", format!("bound {later}")),
+            post("PBEFORE", format!("bound {run}")),
+            post("PBEFORE", format!("bound {run}")),
+        ]
+    );
+}
+
+/// Authority is resolved again for every attempt: once the owner loses
+/// `destinations:invoke` alone, keeping every other operation its Role
+/// carried, both the notification and the HTTP request that were waiting to
+/// retry fail `authority_refused`, and no provider request of any kind is
+/// sent.
+///
+/// # Panics
+/// Panics when a revoked owner's retry sends any provider request or settles
+/// differently.
+#[tokio::test]
+async fn revoked_owner_stops_the_retry_before_the_provider() {
+    let delivery = Delivery::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&delivery.mock)
+        .await;
+    let origin = delivery.mock.uri();
+    let posted = delivery.reaction("alerts", slack("C0123456789")).await;
+    let hooked = delivery.reaction("hook", hook(&origin, "/hook/down")).await;
+    delivery.fail_binding("owner", &[&posted, &hooked]).await;
+    let running = delivery.spawn(
+        delivery.server.state(),
+        &Delivery::limits(),
+        &failing_script(1),
+        &CapabilityCrash::default(),
+    );
+    let run = delivery.new_run(&[]).await;
+    delivery
+        .wait_dispatches(run, 2, |row| row.status == "retrying")
+        .await;
+
+    let sent = delivery.ledger().await;
+    assert_eq!(sent.len(), 2, "each provider was tried once: {sent:?}");
+    let account = delivery
+        .seed
+        .runtime_account("owner")
+        .await
+        .expect("runtime account reads");
+    let kept: Vec<_> = BUILTIN_ROLES
+        .iter()
+        .find(|role| role.name == "workload")
+        .expect("the workload Role is built in")
+        .operations
+        .iter()
+        .filter(|held| (&held.resource, &held.action) != (&Resource::Destinations, &Action::Invoke))
+        .collect();
+    delivery
+        .server
+        .seed_role("workload_silent", &kept)
+        .await
+        .expect("the narrowed Role seeds");
+    let mut conn = delivery
+        .server
+        .tenant_conn_for(delivery.server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let narrowed = sqlx::query(
+        "UPDATE wyrd.auth_role_bindings \
+            SET role_id = (SELECT id FROM wyrd.auth_roles WHERE name = 'workload_silent') \
+          WHERE service_account_id = $1",
+    )
+    .bind(account.as_uuid())
+    .execute(&mut **conn.transaction())
+    .await
+    .expect("the invoke grant is revoked");
+    assert_eq!(narrowed.rows_affected(), 1, "one Role carried it");
+    advance_authorization_revision(&mut conn)
+        .await
+        .expect("the revocation is announced");
+    conn.commit().await.expect("revocation commits");
+    delivery.make_retries_due(run).await;
+    let rows = delivery
+        .wait_dispatches(run, 2, |row| row.status == "failed")
+        .await;
+    running.stop().await;
+
+    for reaction in [&posted, &hooked] {
+        assert_eq!(
+            rows[&reaction.digest].error_code.as_deref(),
+            Some("authority_refused")
+        );
+    }
+    assert_eq!(
+        delivery.ledger().await,
+        sent,
+        "the refused retry sends nothing anywhere"
+    );
+}
+
 /// Connection authority is resolved per attempt inside the dispatch's tenant:
-/// an Operator naming a connection that exists only in another tenant, and
+/// a reaction naming a connection that exists only in another tenant, and
 /// one naming no connection at all, each fail `connection_unavailable` at
 /// delivery time without a provider call.
 ///
@@ -1633,26 +1965,27 @@ async fn foreign_or_missing_connection_fails_at_delivery() {
             &foreign_jwt,
             Method::POST,
             "/v1/tenants/operator-foreign/operator-connections",
-            Some(&json!({ "provider": "slack", "name": "ops-elsewhere",
-                          "workspace_id": "T0002", "bot_token": SLACK_TOKEN })),
+            Some(&json!({ "provider": "http", "name": "ops-elsewhere",
+                          "origin": delivery.mock.uri(),
+                          "auth": { "scheme": "bearer", "token": HOOK_KEY } })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
-    let channel = |connection: &str| {
-        json!({ "kind": "notify", "channel": { "kind": "slack", "connection": connection,
-                "channel_id": "C0123456789", "text": "{{verifier_ref}} failed" } })
+    let hook_on = |connection: &str| {
+        Attached::new(json!({ "kind": "http", "method": "post",
+            "url": format!("{}/hook/{connection}", delivery.mock.uri()),
+            "auth": { "scheme": "bearer", "connection": connection } }))
     };
-    let foreign = delivery
+    let (foreign, missing) = (hook_on("ops-elsewhere"), hook_on("ops-missing"));
+    delivery
         .seed
-        .operator("foreign", &channel("ops-elsewhere"))
+        .reacting_service(
+            "owner",
+            &delivery.verifier,
+            &[foreign.reaction.clone(), missing.reaction.clone()],
+        )
         .await
-        .expect("operator seeds");
-    let missing = delivery
-        .seed
-        .operator("missing", &channel("ops-missing"))
-        .await
-        .expect("operator seeds");
-    delivery.fail_binding("owner", &[&foreign, &missing]).await;
+        .expect("owner seeds");
     let running = delivery.spawn(
         delivery.server.state(),
         &Delivery::limits(),
@@ -1667,7 +2000,7 @@ async fn foreign_or_missing_connection_fails_at_delivery() {
         .await;
     running.stop().await;
     for uid in [&foreign, &missing] {
-        let row = &rows[&uid.as_uuid()];
+        let row = &rows[&uid.digest];
         assert_eq!(
             (row.status.as_str(), row.error_code.as_deref()),
             ("failed", Some("connection_unavailable")),
@@ -1783,13 +2116,7 @@ async fn copied_or_altered_envelopes_fail_closed_at_delivery() {
         "hooks-altered",
         "hooks-intact",
     ] {
-        operators.push(
-            delivery
-                .seed
-                .operator(name, &hook_on(name))
-                .await
-                .expect("operator seeds"),
-        );
+        operators.push(delivery.reaction(name, hook_on(name)).await);
     }
     delivery
         .fail_binding("owner", &operators.iter().collect::<Vec<_>>())
@@ -1810,7 +2137,7 @@ async fn copied_or_altered_envelopes_fail_closed_at_delivery() {
     let settled: Vec<(&str, Option<&str>)> = operators
         .iter()
         .map(|uid| {
-            let row = &rows[&uid.as_uuid()];
+            let row = &rows[&uid.digest];
             (row.status.as_str(), row.error_code.as_deref())
         })
         .collect();
@@ -1859,7 +2186,7 @@ async fn drift_counts_render_into_the_slack_message() {
         .mount(&delivery.mock)
         .await;
     let posted = delivery
-        .operator(
+        .reaction(
             "counted",
             json!({ "kind": "notify", "channel": { "kind": "slack", "connection": "ops-slack",
                     "channel_id": "C0123456789",
@@ -1955,7 +2282,7 @@ fn live_env(name: &str) -> String {
 async fn live_smoke(connection: Value, spec: Value) {
     let delivery = Delivery::boot().await;
     delivery.connect(&[connection]).await;
-    let operator = delivery.operator("live", spec).await;
+    let operator = delivery.reaction("live", spec).await;
     delivery.fail_binding("owner", &[&operator]).await;
     let running = delivery.spawn_to(
         delivery.server.state(),
@@ -1997,16 +2324,10 @@ async fn operator_permits_cap_each_tenant_without_starving_another() {
         .respond_with(ResponseTemplate::new(204))
         .mount(&delivery.mock)
         .await;
-    let unauthenticated = |route: &str| json!({ "kind": "http", "method": "post", "url": format!("{origin}{route}") });
     let mut busy = Vec::new();
     for index in 0..6 {
-        busy.push(
-            delivery
-                .seed
-                .operator(&format!("slow-{index}"), &unauthenticated("/slow"))
-                .await
-                .expect("operator seeds"),
-        );
+        busy.push(Attached::new(json!({ "kind": "http", "method": "post",
+            "url": format!("{origin}/slow?index={index}") })));
     }
     delivery
         .fail_binding("busy", &busy.iter().collect::<Vec<_>>())
@@ -2110,16 +2431,8 @@ async fn verifiers_progress_while_operator_deliveries_are_capped() {
         .await;
     let mut slow = Vec::new();
     for index in 0..6 {
-        slow.push(
-            delivery
-                .seed
-                .operator(
-                    &format!("slow-{index}"),
-                    &json!({ "kind": "http", "method": "post", "url": format!("{origin}/slow") }),
-                )
-                .await
-                .expect("operator seeds"),
-        );
+        slow.push(Attached::new(json!({ "kind": "http", "method": "post",
+            "url": format!("{origin}/slow?index={index}") })));
     }
     let busy_owner = delivery
         .fail_binding("busy", &slow.iter().collect::<Vec<_>>())

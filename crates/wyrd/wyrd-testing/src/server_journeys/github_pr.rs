@@ -34,13 +34,9 @@ pub const UNSELECTED: u64 = 4343;
 /// The connected installation.
 pub const INSTALLATION: u64 = 101;
 
-/// The Repository binding two queued review Verifiers to pull requests:
-/// `a-review` through an inline Trigger, `z-review` through the referenced
-/// [`ON_PULL_REQUEST`] Trigger Card.
-pub const POLICY: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.0\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n    - verifier: ./z-review.yaml\n      runs_on: ./on-pull-request.yaml\n";
-
-/// A referenced `pull_request` Trigger Card.
-pub const ON_PULL_REQUEST: &str = "apiVersion: wyrd/v1\nkind: Trigger\nmetadata:\n  name: on-pull-request\n  version: 1.0.0\nspec:\n  description: Every ready pull request.\n  kind: pull_request\n";
+/// The Repository binding the queued review Verifiers `a-review` and
+/// `z-review` to pull requests.
+pub const POLICY: &str = "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.0\nspec:\n  repository_id: \"4242\"\n  verified_by:\n    - verifier: ./a-review.yaml\n      runs_on: {kind: pull_request}\n    - verifier: ./z-review.yaml\n      runs_on: {kind: pull_request}\n";
 
 /// An exact queued Verifier named `name`.
 #[must_use]
@@ -201,7 +197,6 @@ impl Deployment {
             &[
                 ("a-review.yaml", review_verifier("a-review")),
                 ("z-review.yaml", review_verifier("z-review")),
-                ("on-pull-request.yaml", ON_PULL_REQUEST.to_owned()),
             ],
             policy,
             key,
@@ -442,16 +437,15 @@ impl Deployment {
         Ok(generations)
     }
 
-    /// The frozen Verifier name and version, the admitting Repository version,
-    /// and whether the Trigger is a referenced Card of every execution of PR
-    /// `number`.
+    /// The frozen Verifier name and version and the admitting Repository
+    /// version of every execution of PR `number`.
     ///
     /// # Panics
     /// Panics when the read fails.
-    pub async fn frozen(&self, number: u64) -> Vec<(String, String, String, bool)> {
+    pub async fn frozen(&self, number: u64) -> Vec<(String, String, String)> {
         let mut conn = self.conn().await;
         let rows = sqlx::query_as(
-            "SELECT v.name, v.version, o.version, e.trigger_uid IS NOT NULL
+            "SELECT v.name, v.version, o.version
                FROM wyrd.verifier_executions e
                JOIN wyrd.cards v ON v.card_uid = e.verifier_card_uid
                JOIN wyrd.cards o ON o.card_uid = e.owner_card_uid

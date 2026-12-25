@@ -17,13 +17,30 @@ pub(super) async fn mcp_call(
     operation: &str,
     arguments: &Value,
 ) -> Value {
+    mcp_tool(server, jwt, "wyrd.write", operation, arguments).await
+}
+
+/// Call one on-demand `operation` through the discovery tool `tool`,
+/// `wyrd.read` or `wyrd.write`, of `/mcp` as `jwt` and return its JSON-RPC
+/// answer.
+///
+/// # Panics
+/// Panics when the request cannot be built, the transport does not answer
+/// `200 OK`, or the answer is not JSON.
+pub(super) async fn mcp_tool(
+    server: &WyrdTestServer,
+    jwt: &str,
+    tool: &str,
+    operation: &str,
+    arguments: &Value,
+) -> Value {
     let version = "2026-07-28";
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "wyrd.write",
+            "name": tool,
             "arguments": {"operation": operation, "arguments": arguments},
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": version,
@@ -40,7 +57,7 @@ pub(super) async fn mcp_call(
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header("mcp-protocol-version", version)
         .header("mcp-method", "tools/call")
-        .header("mcp-name", "wyrd.write")
+        .header("mcp-name", tool)
         .body(Body::from(body.to_string()))
         .expect("MCP request builds");
     let response = server

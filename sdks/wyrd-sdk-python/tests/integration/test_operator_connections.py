@@ -66,7 +66,7 @@ def test_reader_cannot_disable_a_connection(
     wyrd_server: WyrdTestServer, connections: OperatorConnections, slack: str
 ) -> None:
     reader = OperatorConnections(
-        WyrdClient(credential=wyrd_server.scoped_api_key("operator_reader", ["operators:read"]))
+        WyrdClient(credential=wyrd_server.scoped_api_key("operator_reader", ["connections:read"]))
     )
 
     assert reader.get(slack) == connections.get(slack)

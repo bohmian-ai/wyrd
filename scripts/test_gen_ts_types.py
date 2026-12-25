@@ -129,7 +129,6 @@ def test_both_audiences_and_sdk_export_parity() -> None:
         "RunArtifact",
         "MetricPoint",
         "RegisteredCard",
-        "RegisteredUntypedCard",
         "TypedCardKind",
         "BifrostTableDescription",
     ):
@@ -191,7 +190,6 @@ def test_card_specialization_matches_rust_typed_kinds() -> None:
         nodes = gen_ts_types.lower(bundle, audience=audience)
         for kind in expected_kinds:
             assert f"Registered{kind}Card" in nodes, f"{audience}: Registered{kind}Card"
-        assert "RegisteredUntypedCard" in nodes
         assert "RegisteredCard" in nodes
         typed_union = gen_ts_types.TypeScript().expr(nodes["TypedCardKind"][1])
         assert typed_union == " | ".join(json.dumps(k) for k in expected_kinds)

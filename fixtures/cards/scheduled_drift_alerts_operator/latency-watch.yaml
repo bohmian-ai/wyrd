@@ -6,6 +6,13 @@ metadata:
 spec:
   verified_by:
     - verifier: ./latency-shift.yaml
-      runs_on: ./daily.yaml
+      runs_on: {kind: schedule, cron: "0 0 * * *"}
       on_failure:
-        - ./alert-on-call.yaml
+        # Page the on-call hook. The origin comes from the connection.
+        - kind: http
+          method: post
+          url: /hooks/latency-shift
+          auth: {scheme: bearer, connection: on-call-hooks}
+          body:
+            execution_id: "{{execution_id}}"
+            summary: "{{summary}}"

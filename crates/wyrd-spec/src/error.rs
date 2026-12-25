@@ -2194,27 +2194,13 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
-    /// A `runs_on` or `on_failure` reference names the wrong Card kind.
-    #[error("[WYRD_SPEC_400_INVALID_BINDING_REF_KIND] {message}")]
-    #[wyrd_error(
-        code = "WYRD_SPEC_400_INVALID_BINDING_REF_KIND",
-        status = 400,
-        title = "Invalid verification binding reference kind",
-        remediation = "Set runs_on to a Trigger CardRef or inline TriggerSpec, and each on_failure entry to an Operator CardRef or inline OperatorSpec."
-    )]
-    SpecInvalidBindingRefKind {
-        /// Human-readable error message.
-        message: String,
-        /// Structured detail payload.
-        details: serde_json::Value,
-    },
-    /// One binding lists the same Operator identity more than once.
+    /// One binding lists the same reaction more than once.
     #[error("[WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR] {message}")]
     #[wyrd_error(
         code = "WYRD_SPEC_400_DUPLICATE_BINDING_OPERATOR",
         status = 400,
-        title = "Duplicate binding Operator",
-        remediation = "Remove the duplicate on_failure Operator from this binding."
+        title = "Duplicate binding reaction",
+        remediation = "Remove the repeated destination or HTTP request from this on_failure or on_verdict_change list."
     )]
     SpecDuplicateBindingOperator {
         /// Human-readable error message.
@@ -2592,12 +2578,12 @@ pub enum WyrdError {
         /// refused work.
         details: Value,
     },
-    /// An Operator template, URL origin, or header violates the Operator contract.
+    /// A reaction or destination template, URL origin, or header is invalid.
     #[error("[WYRD_SPEC_400_INVALID_OPERATOR] {message}")]
     #[wyrd_error(
         code = "WYRD_SPEC_400_INVALID_OPERATOR",
         status = 400,
-        title = "Invalid Operator",
+        title = "Invalid reaction",
         remediation = "Reference only failure-context fields in {{field}} templates, keep the URL origin literal https, and do not author server-owned headers."
     )]
     SpecInvalidOperator {
@@ -2606,15 +2592,29 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: Value,
     },
-    /// An Operator names a connection that is missing, disabled, of another provider, or of incompatible authority.
+    /// A reaction or destination names a connection that is missing, disabled, of another provider, or of incompatible authority.
     #[error("[WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE] {message}")]
     #[wyrd_error(
         code = "WYRD_SPEC_400_OPERATOR_CONNECTION_UNAVAILABLE",
         status = 400,
         title = "Operator connection unavailable",
-        remediation = "Create or re-enable an active connection of the Operator's provider with this name in the tenant, whose HTTP origin and auth scheme match the Operator."
+        remediation = "Create or re-enable an active connection of this provider with this name in the tenant, whose HTTP origin and auth scheme match the reaction."
     )]
     SpecOperatorConnectionUnavailable {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A binding names a workspace destination that is missing or disabled.
+    #[error("[WYRD_SPEC_400_DESTINATION_UNAVAILABLE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_SPEC_400_DESTINATION_UNAVAILABLE",
+        status = 400,
+        title = "Notification destination unavailable",
+        remediation = "Name an enabled notification destination that exists in this workspace, or ask a workspace administrator to create or enable it."
+    )]
+    SpecDestinationUnavailable {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -2888,13 +2888,13 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: Value,
     },
-    /// A binding's effective Trigger activation cannot run its Verifier.
+    /// A binding's activation cannot run its Verifier.
     #[error("[WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH] {message}")]
     #[wyrd_error(
         code = "WYRD_SPEC_400_TRIGGER_ACTIVATION_MISMATCH",
         status = 400,
-        title = "Trigger activation does not match Verifier",
-        remediation = "Attach a schedule Trigger only to a Verifier whose samples slots declare the recorded features it judges; attach a group_end Trigger only to a Verifier with source inputs, reacting through on_verdict_change; use the pull_request Trigger exactly on Repository bindings; supply other evidence through verify or submit."
+        title = "Activation does not match Verifier",
+        remediation = "Set a schedule runs_on only for a Verifier whose samples slots declare the recorded features it judges; set group_end only for a Verifier with source inputs, reacting through on_verdict_change; use pull_request only on Repository bindings; supply other evidence through verify or submit."
     )]
     SpecTriggerActivationMismatch {
         /// Human-readable error message.
@@ -2908,7 +2908,7 @@ pub enum WyrdError {
         code = "WYRD_SPEC_400_INVALID_SERVICE_COMPONENT_KIND",
         status = 400,
         title = "Invalid Service component kind",
-        remediation = "Move Verifier, Trigger, Operator, Audit, and Source cards out of Service.components; attach a Verifier with verified_by."
+        remediation = "Move the Verifier out of Service.components and attach it with verified_by."
     )]
     SpecInvalidServiceComponentKind {
         /// Human-readable error message.
@@ -4679,7 +4679,6 @@ impl WyrdError {
             | Self::SpecDuplicateVerificationBinding { message, details }
             | Self::SpecDuplicateSubmission { message, details }
             | Self::SpecInvalidVerifierRefKind { message, details }
-            | Self::SpecInvalidBindingRefKind { message, details }
             | Self::SpecDuplicateBindingOperator { message, details }
             | Self::VerificationBindingNotFound { message, details }
             | Self::VerificationExecutionNotFound { message, details }
@@ -4708,6 +4707,7 @@ impl WyrdError {
             | Self::VerificationWrongTarget { message, details }
             | Self::SpecInvalidOperator { message, details }
             | Self::SpecOperatorConnectionUnavailable { message, details }
+            | Self::SpecDestinationUnavailable { message, details }
             | Self::OperatorConnectionNotFound { message, details }
             | Self::OperatorConnectionConflict { message, details }
             | Self::OperatorConnectionInvalid { message, details }

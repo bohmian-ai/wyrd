@@ -14,7 +14,7 @@ use super::{
 /// Generate a named Card type: its struct, `new`, the shared Card methods,
 /// and its conversions into a [`CardDefinition`] and a sibling reference.
 macro_rules! card_kind {
-    ($(#[$doc:meta])* $ty:ident => $kind:ident $(, flatten = $flatten:literal)?) => {
+    ($(#[$doc:meta])* $ty:ident => $kind:ident) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq)]
         pub struct $ty {
@@ -26,7 +26,7 @@ macro_rules! card_kind {
             #[doc = concat!("An empty ", stringify!($kind), " Card named `name` at `version`, or with no version for the server to select; nothing is validated until its graph is.")]
             pub fn new<'v>(name: impl Into<String>, version: impl Into<Option<&'v str>>) -> Self {
                 Self {
-                    card: Card::new(CardKind::$kind, name, version.into())$(.flattening($flatten))?,
+                    card: Card::new(CardKind::$kind, name, version.into()),
                 }
             }
         }
@@ -171,44 +171,6 @@ fields!(Mcp [card.spec] {
 });
 
 card_kind!(
-    /// An Audit Card: subjects, policies, and evidence.
-    Audit => Audit
-);
-
-fields!(Audit [card.spec] {
-    one description: Value = "description";
-    list subject_refs, add_subject_ref: FieldValue = "subject_refs";
-    list policy_refs, add_policy_ref: FieldValue = "policy_refs";
-    list evidence_refs, add_evidence_ref: FieldValue = "evidence_refs";
-    map details, add_detail: Value = "details";
-});
-
-card_kind!(
-    /// A Trigger Card: when a binding's Verifier runs.
-    Trigger => Trigger
-);
-
-fields!(Trigger [card.spec] {
-    one description: Value = "description";
-    one kind: Value = "kind";
-    one cron: Value = "cron";
-    one tz: Value = "tz";
-    one after: Value = "after";
-});
-
-card_kind!(
-    /// An Operator Card: what runs when a binding's Verifier fails or
-    /// changes verdict.
-    Operator => Operator, flatten = "action"
-);
-
-fields!(Operator [card.spec] {
-    one description: Value = "description";
-    one action: Value = "action";
-    one budget: Value = "budget";
-});
-
-card_kind!(
     /// An Artifact Card: a local file or directory published before the graph
     /// that references it, or an Artifact defined only by its spec, which is
     /// declared in its graph like any sibling Card.
@@ -325,8 +287,112 @@ impl From<Table> for FieldValue {
     }
 }
 
+/// When a binding's Verifier runs, authored inline on its `runs_on`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trigger {
+    /// The activation's fields.
+    body: Body,
+}
+
+impl Trigger {
+    /// An activation of `kind`.
+    fn of(kind: &str) -> Self {
+        Self {
+            body: Body::new([("kind", FieldValue::from(kind))]),
+        }
+    }
+
+    /// Run on each occurrence of the five-field `cron` expression, in UTC
+    /// unless [`Trigger::tz`] names a zone.
+    pub fn schedule(cron: impl Into<String>) -> Self {
+        let mut trigger = Self::of("schedule");
+        trigger.body.set("cron", FieldValue::from(cron.into()));
+        trigger
+    }
+
+    /// Run once per group, the duration `after`, such as `30m`, past its
+    /// latest acknowledged evidence.
+    pub fn group_end(after: impl Into<String>) -> Self {
+        let mut trigger = Self::of("group_end");
+        trigger.body.set("after", FieldValue::from(after.into()));
+        trigger
+    }
+
+    /// Run on each eligible pull request event of the owning Repository.
+    #[must_use]
+    pub fn pull_request() -> Self {
+        Self::of("pull_request")
+    }
+}
+
+fields!(Trigger [body] {
+    one description: Value = "description";
+    one tz: Value = "tz";
+});
+
+impl From<Trigger> for FieldValue {
+    /// The canonical activation object.
+    fn from(trigger: Trigger) -> Self {
+        trigger.body.into_field()
+    }
+}
+
+/// What a binding does when its Verifier fails or a group changes verdict,
+/// authored inline on `on_failure` or `on_verdict_change`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reaction {
+    /// The reaction's fields.
+    body: Body,
+}
+
+impl Reaction {
+    /// Send through the workspace notification destination `name`, with its
+    /// default message unless [`Reaction::message`] sets one.
+    pub fn destination(name: impl Into<String>) -> Self {
+        Self {
+            body: Body::new([
+                ("kind", FieldValue::from("destination")),
+                ("destination", FieldValue::from(name.into())),
+            ]),
+        }
+    }
+
+    /// Send an HTTP request to `url` with `method`, such as `post`. A `url`
+    /// beginning with `/` is sent to the origin of the connection
+    /// [`Reaction::auth`] names.
+    pub fn http(method: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            body: Body::new([
+                ("kind", FieldValue::from("http")),
+                ("method", FieldValue::from(method.into())),
+                ("url", FieldValue::from(url.into())),
+            ]),
+        }
+    }
+}
+
+fields!(Reaction [body] {
+    one message: Value = "message";
+    one description: Value = "description";
+    map headers, add_header: Value = "headers";
+    one body: Value = "body";
+    one auth: Value = "auth";
+    one timeout_seconds: Value = "timeout_seconds";
+    one expect_status: Value = "expect_status";
+    one budget: Value = "budget";
+});
+
+canonical_object!(Trigger, Reaction);
+
+impl From<Reaction> for FieldValue {
+    /// The canonical reaction object.
+    fn from(reaction: Reaction) -> Self {
+        reaction.body.into_field()
+    }
+}
+
 /// One verification binding: the Verifier to run, when it runs, and the
-/// Operators that react to its verdicts.
+/// reactions to its verdicts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Binding {
     /// The binding's fields.
@@ -344,20 +410,20 @@ impl Binding {
 }
 
 fields!(Binding [body] {
-    one runs_on: FieldValue = "runs_on";
-    list on_failure, add_on_failure: FieldValue = "on_failure";
-    list on_verdict_change, add_on_verdict_change: FieldValue = "on_verdict_change";
+    one runs_on: Trigger = "runs_on";
+    list on_failure, add_on_failure: Reaction = "on_failure";
+    list on_verdict_change, add_on_verdict_change: Reaction = "on_verdict_change";
 });
 
 impl From<Verifier> for Binding {
-    /// Bind the Verifier with no trigger or Operators.
+    /// Bind the Verifier with no activation or reactions.
     fn from(verifier: Verifier) -> Self {
         Self::new(verifier)
     }
 }
 
 impl From<CardRef> for Binding {
-    /// Bind the registered Verifier with no trigger or Operators.
+    /// Bind the registered Verifier with no activation or reactions.
     fn from(verifier: CardRef) -> Self {
         Self::new(verifier)
     }

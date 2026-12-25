@@ -6,14 +6,11 @@
 
 use crate::card::agent::AgentSpec;
 use crate::card::artifact::ArtifactSpec;
-use crate::card::audit::AuditSpec;
 use crate::card::data::{DataInterface, DataSpec, SplitStrategy};
 use crate::card::drift::{DriftSignal, DriftSpec};
 use crate::card::experiment::ExperimentSpec;
 use crate::card::model::ModelSpec;
-use crate::card::operator::OperatorSpec;
 use crate::card::service::ServiceSpec;
-use crate::card::trigger::TriggerSpec;
 use crate::card::verifier::{
     Action, AgentCall, Check, CodeCall, CodeSource, Requirement, VerificationBinding, VerifierSpec,
     WorkspaceSource,
@@ -38,11 +35,6 @@ pub enum SlotValue<'a> {
     InlineablePrompt(&'a mut InlineableRef<Prompt>),
     /// An inlineable Agent spec slot.
     InlineableAgent(&'a mut InlineableRef<AgentSpec>),
-    /// An inlineable Trigger spec slot (`verified_by[..].runs_on`).
-    InlineableTrigger(&'a mut InlineableRef<TriggerSpec>),
-    /// An inlineable Operator spec slot (`verified_by[..].on_failure[..]` or
-    /// `verified_by[..].on_verdict_change[..]`).
-    InlineableOperator(&'a mut InlineableRef<OperatorSpec>),
 }
 
 impl SlotValue<'_> {
@@ -56,8 +48,6 @@ impl SlotValue<'_> {
             Self::Durable(reference) => reference.as_card_ref(),
             Self::InlineablePrompt(reference) => reference.as_card_ref(),
             Self::InlineableAgent(reference) => reference.as_card_ref(),
-            Self::InlineableTrigger(reference) => reference.as_card_ref(),
-            Self::InlineableOperator(reference) => reference.as_card_ref(),
         }
     }
 
@@ -68,8 +58,6 @@ impl SlotValue<'_> {
             Self::Durable(reference) => reference.as_sibling(),
             Self::InlineablePrompt(reference) => reference.as_sibling(),
             Self::InlineableAgent(reference) => reference.as_sibling(),
-            Self::InlineableTrigger(reference) => reference.as_sibling(),
-            Self::InlineableOperator(reference) => reference.as_sibling(),
         }
     }
 
@@ -81,8 +69,6 @@ impl SlotValue<'_> {
             Self::Durable(reference) => reference.target(),
             Self::InlineablePrompt(reference) => reference.target(),
             Self::InlineableAgent(reference) => reference.target(),
-            Self::InlineableTrigger(reference) => reference.target(),
-            Self::InlineableOperator(reference) => reference.target(),
         }
     }
 
@@ -97,8 +83,6 @@ impl SlotValue<'_> {
             }
             Self::InlineablePrompt(reference) => bind_inlineable_sibling(reference, card_ref),
             Self::InlineableAgent(reference) => bind_inlineable_sibling(reference, card_ref),
-            Self::InlineableTrigger(reference) => bind_inlineable_sibling(reference, card_ref),
-            Self::InlineableOperator(reference) => bind_inlineable_sibling(reference, card_ref),
         }
     }
 
@@ -108,9 +92,7 @@ impl SlotValue<'_> {
         match self {
             Self::Durable(Ref::Sibling { sibling: current })
             | Self::InlineablePrompt(InlineableRef::Sibling { sibling: current })
-            | Self::InlineableAgent(InlineableRef::Sibling { sibling: current })
-            | Self::InlineableTrigger(InlineableRef::Sibling { sibling: current })
-            | Self::InlineableOperator(InlineableRef::Sibling { sibling: current }) => {
+            | Self::InlineableAgent(InlineableRef::Sibling { sibling: current }) => {
                 *current = sibling;
             }
             _ => {}
@@ -124,8 +106,6 @@ impl SlotValue<'_> {
             Self::Durable(reference) => reference.as_card_ref_mut(),
             Self::InlineablePrompt(reference) => reference.as_card_ref_mut(),
             Self::InlineableAgent(reference) => reference.as_card_ref_mut(),
-            Self::InlineableTrigger(reference) => reference.as_card_ref_mut(),
-            Self::InlineableOperator(reference) => reference.as_card_ref_mut(),
         }
     }
 
@@ -143,8 +123,6 @@ impl SlotValue<'_> {
             }
             Self::InlineablePrompt(reference) => set_inlineable_sibling(reference, sibling),
             Self::InlineableAgent(reference) => set_inlineable_sibling(reference, sibling),
-            Self::InlineableTrigger(reference) => set_inlineable_sibling(reference, sibling),
-            Self::InlineableOperator(reference) => set_inlineable_sibling(reference, sibling),
         }
     }
 
@@ -154,9 +132,7 @@ impl SlotValue<'_> {
         match self {
             Self::Durable(Ref::Path(path))
             | Self::InlineablePrompt(InlineableRef::Path(path))
-            | Self::InlineableAgent(InlineableRef::Path(path))
-            | Self::InlineableTrigger(InlineableRef::Path(path))
-            | Self::InlineableOperator(InlineableRef::Path(path)) => Some(path),
+            | Self::InlineableAgent(InlineableRef::Path(path)) => Some(path),
             _ => None,
         }
     }
@@ -192,19 +168,13 @@ impl ReferenceSlotVisitor {
             Spec::Data(data) => data.visit(&mut f),
             Spec::Model(model) => model.visit(&mut f),
             Spec::Experiment(experiment) => experiment.visit(&mut f),
-            Spec::Prompt(_)
-            | Spec::Mcp(_)
-            | Spec::Policy(_)
-            | Spec::Trigger(_)
-            | Spec::Source(_)
-            | Spec::Operator(_) => {}
+            Spec::Prompt(_) | Spec::Mcp(_) => {}
             Spec::Agent(agent) => agent.visit(&mut f),
             Spec::Verifier(verifier) => verifier.visit(&mut f),
             Spec::Service(service) => service.visit(&mut f),
             Spec::Repository(repository) => {
                 visit_verified_by(&mut repository.verified_by, "spec.verified_by", &mut f);
             }
-            Spec::Audit(audit) => audit.visit(&mut f),
             Spec::Artifact(artifact) => artifact.visit(&mut f),
         }
     }
@@ -432,32 +402,6 @@ impl Visit for ServiceSpec {
     }
 }
 
-impl Visit for AuditSpec {
-    fn visit<F>(&mut self, f: &mut F)
-    where
-        F: FnMut(SlotEntry<'_>),
-    {
-        for (i, card_ref) in self.subject_refs.iter_mut().enumerate() {
-            f(SlotEntry {
-                path: format!("spec.subject_refs[{i}]"),
-                value: SlotValue::Durable(card_ref),
-            });
-        }
-        for (i, card_ref) in self.policy_refs.iter_mut().enumerate() {
-            f(SlotEntry {
-                path: format!("spec.policy_refs[{i}]"),
-                value: SlotValue::Durable(card_ref),
-            });
-        }
-        for (i, card_ref) in self.evidence_refs.iter_mut().enumerate() {
-            f(SlotEntry {
-                path: format!("spec.evidence_refs[{i}]"),
-                value: SlotValue::Durable(card_ref),
-            });
-        }
-    }
-}
-
 impl Visit for ArtifactSpec {
     fn visit<F>(&mut self, f: &mut F)
     where
@@ -474,10 +418,8 @@ impl Visit for ArtifactSpec {
 
 /// Visit one verification-binding list using the exact owning field path.
 ///
-/// Each binding yields its Verifier reference, its `runs_on` Trigger slot when
-/// one is authored, and
-/// every `on_failure` and `on_verdict_change` Operator slot. Inline Triggers and Operators carry no
-/// references of their own.
+/// A binding yields only its Verifier reference; its activation is inline and
+/// its reactions name workspace destinations, not Cards.
 fn visit_verified_by<F>(bindings: &mut [VerificationBinding], path: &str, f: &mut F)
 where
     F: FnMut(SlotEntry<'_>),
@@ -487,20 +429,6 @@ where
             path: format!("{path}[{index}].verifier"),
             value: SlotValue::Durable(&mut binding.verifier),
         });
-        if let Some(runs_on) = &mut binding.runs_on {
-            f(SlotEntry {
-                path: format!("{path}[{index}].runs_on"),
-                value: SlotValue::InlineableTrigger(runs_on),
-            });
-        }
-        for (list, operators) in binding.operator_lists_mut() {
-            for (operator_index, operator) in operators.iter_mut().enumerate() {
-                f(SlotEntry {
-                    path: format!("{path}[{index}].{list}[{operator_index}]"),
-                    value: SlotValue::InlineableOperator(operator),
-                });
-            }
-        }
     }
 }
 
@@ -554,7 +482,6 @@ mod blocks_tests {
                 SlotValue::Durable(_) => "durable",
                 SlotValue::InlineablePrompt(_) => "prompt",
                 SlotValue::InlineableAgent(_) => "agent",
-                SlotValue::InlineableTrigger(_) | SlotValue::InlineableOperator(_) => "other",
             };
             paths.push(format!("{kind} {}", entry.path));
         });
@@ -581,7 +508,6 @@ mod completeness_tests {
     use super::{ReferenceSlotVisitor, SlotValue};
     use crate::card::agent::{AgentRunConfigSpec, AgentSpec};
     use crate::card::artifact::ArtifactSpec;
-    use crate::card::audit::AuditSpec;
     use crate::card::data::{
         ColorMode, DataInterface, DataSchema, DataSpec, DataSplit, DataStats, ImageFormat,
         ImageMeta, PandasMeta, ParquetCompression, SplitStrategy, TextMeta,
@@ -594,9 +520,7 @@ mod completeness_tests {
     use crate::card::field::FieldSpec;
     use crate::card::mcp::{McpSpec, McpTransport, McpUrl};
     use crate::card::model::{ModelInterface, ModelSignature, ModelSpec, SklearnMeta, TaskType};
-    use crate::card::operator::OperatorSpec;
     use crate::card::service::{ServiceComponent, ServiceSpec};
-    use crate::card::trigger::{TriggerActivation, TriggerSpec};
     use crate::card::verifier::{
         AgentCall, Check, Decide, DriftCheck, Reference, Requirement, VerificationBinding,
         VerifierSpec,
@@ -775,37 +699,18 @@ mod completeness_tests {
         }
     }
 
-    /// An inline notify Operator, which carries no reference slots.
+    /// Build one binding with an activation and reactions, none of which is a
+    /// reference slot.
     ///
     /// # Panics
-    /// Panics when the fixed notify body stops decoding as an Operator.
-    fn notify_operator() -> OperatorSpec {
-        serde_json::from_value(json!({
-            "kind": "notify",
-            "channel": {
-                "kind": "pager_duty",
-                "connection": "pagerduty",
-                "route": "team-a",
-                "severity": "critical",
-                "summary": "verification failed",
-            },
-        }))
-        .expect("fixture notify Operator decodes")
-    }
-
-    /// Build one binding with a referenced Trigger, referenced and inline
-    /// failure Operators, and a verdict-change Operator so every
-    /// `verified_by` slot shape and Operator list is visited.
+    /// Panics when the binding fixture fails to decode.
     fn binding(verifier: &str) -> VerificationBinding {
-        VerificationBinding {
-            verifier: Ref::Ref(card_ref(CardKind::Verifier, verifier)),
-            runs_on: Some(InlineableRef::Ref(card_ref(CardKind::Trigger, "hourly"))),
-            on_failure: vec![
-                InlineableRef::Ref(card_ref(CardKind::Operator, "page")),
-                InlineableRef::Inline(Box::new(notify_operator())),
-            ],
-            on_verdict_change: vec![InlineableRef::Ref(card_ref(CardKind::Operator, "escalate"))],
-        }
+        serde_json::from_value(json!({
+            "verifier": card_ref(CardKind::Verifier, verifier),
+            "runs_on": {"kind": "schedule", "cron": "0 * * * *"},
+            "on_failure": [{"kind": "destination", "destination": "oncall"}],
+        }))
+        .expect("fixture binding decodes")
     }
 
     /// Project a visited spec into `(path, slot shape)` pairs in visit order.
@@ -816,8 +721,6 @@ mod completeness_tests {
                 SlotValue::Durable(_) => "durable",
                 SlotValue::InlineablePrompt(_) => "inlineable_prompt",
                 SlotValue::InlineableAgent(_) => "inlineable_agent",
-                SlotValue::InlineableTrigger(_) => "inlineable_trigger",
-                SlotValue::InlineableOperator(_) => "inlineable_operator",
             };
             paths.push((entry.path, kind));
         });
@@ -850,12 +753,6 @@ mod completeness_tests {
             schema_ref: Some(Ref::Ref(card_ref(CardKind::Data, "schema"))),
             ..ArtifactSpec::default()
         };
-        let mut audit = AuditSpec {
-            subject_refs: vec![Ref::Ref(card_ref(CardKind::Model, "subject"))],
-            policy_refs: vec![Ref::Ref(card_ref(CardKind::Policy, "policy"))],
-            evidence_refs: vec![Ref::Ref(card_ref(CardKind::Artifact, "evidence"))],
-            ..AuditSpec::default()
-        };
         let mut mcp = McpSpec {
             description: None,
             transport: McpTransport::Http,
@@ -874,14 +771,6 @@ mod completeness_tests {
             }],
             ..ServiceSpec::default()
         };
-        let mut trigger = TriggerSpec {
-            description: None,
-            activation: TriggerActivation::Schedule {
-                cron: "0 * * * *".to_owned(),
-                tz: None,
-            },
-        };
-        let mut operator = notify_operator();
         let mut drift = drift_verifier();
         let mut check = agent_verifier();
         let mut image = image;
@@ -900,14 +789,11 @@ mod completeness_tests {
             Spec::Verifier(drift.clone()),
             Spec::Service(service.clone()),
             Spec::Mcp(mcp.clone()),
-            Spec::Audit(audit.clone()),
             Spec::Artifact(artifact.clone()),
-            Spec::Trigger(trigger.clone()),
-            Spec::Operator(operator.clone()),
         ] {
             count += visit_paths(spec).len();
         }
-        assert_eq!(count, 23);
+        assert_eq!(count, 16);
         assert!(visit_paths(Spec::Service(service.clone())).contains(&(
             "spec.components[0].verified_by[0].verifier".to_owned(),
             "durable"
@@ -925,12 +811,12 @@ mod completeness_tests {
             &mut agent,
         );
         let _ = (&mut check, &mut drift, &mut service, &mut mcp);
-        let _ = (&mut audit, &mut artifact, &mut trigger, &mut operator);
+        let _ = &mut artifact;
     }
 
     /// Pin the exact path and slot shape of every reference the visitor yields,
     /// including Verifier implementation payloads and each `verified_by`
-    /// binding's `verifier`, `runs_on`, and `on_failure` slots.
+    /// binding's `verifier` slot.
     #[test]
     fn visitor_covers_every_slot_in_the_migration_table() {
         let expected = vec![
@@ -967,18 +853,7 @@ mod completeness_tests {
             )]
         );
 
-        let binding_slots = |prefix: &str| {
-            vec![
-                (format!("{prefix}[0].verifier"), "durable"),
-                (format!("{prefix}[0].runs_on"), "inlineable_trigger"),
-                (format!("{prefix}[0].on_failure[0]"), "inlineable_operator"),
-                (format!("{prefix}[0].on_failure[1]"), "inlineable_operator"),
-                (
-                    format!("{prefix}[0].on_verdict_change[0]"),
-                    "inlineable_operator",
-                ),
-            ]
-        };
+        let binding_slot = |prefix: &str| (format!("{prefix}[0].verifier"), "durable");
         let service = ServiceSpec {
             components: vec![ServiceComponent {
                 alias: "model".to_owned(),
@@ -992,8 +867,8 @@ mod completeness_tests {
             ..ServiceSpec::default()
         };
         let mut expected = vec![("spec.components[0].ref".to_owned(), "durable")];
-        expected.extend(binding_slots("spec.components[0].verified_by"));
-        expected.extend(binding_slots("spec.verified_by"));
+        expected.push(binding_slot("spec.components[0].verified_by"));
+        expected.push(binding_slot("spec.verified_by"));
         assert_eq!(visit_paths(Spec::Service(service)), expected);
 
         let agent = AgentSpec {
@@ -1001,7 +876,7 @@ mod completeness_tests {
             ..agent()
         };
         let mut expected = vec![("spec.prompt".to_owned(), "inlineable_prompt")];
-        expected.extend(binding_slots("spec.verified_by"));
+        expected.push(binding_slot("spec.verified_by"));
         assert_eq!(visit_paths(Spec::Agent(agent)), expected);
     }
 }

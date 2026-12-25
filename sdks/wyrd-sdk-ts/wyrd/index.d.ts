@@ -229,6 +229,22 @@ export declare class NativeAuthored {
    */
   static binding(verifier: NativeValue): NativeAuthored
   /**
+   * Run on each occurrence of the five-field `cron` expression, in UTC
+   * unless `tz` is set.
+   */
+  static triggerSchedule(cron: string): NativeAuthored
+  /**
+   * Run once per group, the duration `after` past its latest acknowledged
+   * evidence.
+   */
+  static triggerGroupEnd(after: string): NativeAuthored
+  /** Run on each eligible pull request event of the owning Repository. */
+  static triggerPullRequest(): NativeAuthored
+  /** Send through the workspace notification destination `name`. */
+  static reactionDestination(name: string): NativeAuthored
+  /** Send an HTTP request to `url` with `method`. */
+  static reactionHttp(method: string, url: string): NativeAuthored
+  /**
    * The step `id` running `action`: an `Action` or its canonical object.
    *
    * # Errors

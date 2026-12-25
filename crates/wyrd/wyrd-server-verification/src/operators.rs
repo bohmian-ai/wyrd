@@ -1,14 +1,15 @@
 //! The generic Operator worker: claim, resolve, deliver, settle.
 //!
 //! [`OperatorWorker`] takes an execution permit before it claims a due
-//! `wyrd.operator_dispatches` row, resolves the frozen Operator (a Card UID or
-//! an inline body digest on the owner Card), re-checks its connection
-//! authority, decrypts the latest credential for this attempt only, and hands
-//! the action to [`OperatorDelivery`]. Each dispatch settles on its own fenced
+//! `wyrd.operator_dispatches` row, resolves the frozen action (the channel the
+//! dispatch copied from its destination, or the HTTP request its digest names
+//! on the owner Card), re-authorizes the execution's subject, re-checks the
+//! destination and connection, decrypts the latest credential for this attempt
+//! only, and hands the action to [`OperatorDelivery`]. Each dispatch settles on its own fenced
 //! lease — delivered, retried with the server backoff, failed, or released on
-//! shutdown — so one Operator's failure never blocks a sibling or touches the
-//! Verifier result. Claims and settlements are engine mechanics, not
-//! authorization decisions, so none of them writes audit.
+//! shutdown — so one reaction's failure never blocks a sibling or touches the
+//! Verifier result. Each attempt's authorization decision is audited; claims
+//! and settlements are engine mechanics and write no audit.
 //!
 //! HTTP credentials are attached only to the request built from a client
 //! already screened and pinned to that effective URL.
@@ -27,22 +28,22 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use wyrd_auth_oidc::{ScreenError, ScreenedHttp};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::SecretBearer;
+use wyrd_spec::auth::{Permission, SecretBearer};
 use wyrd_spec::card::operator::{
-    HttpAuth, HttpMethod, MAX_ATTEMPT_SECONDS, NotifyChannel, OperatorAction,
-    OperatorFailureContext, OperatorSpec, operator_url_origin,
+    HttpAction, HttpAuth, HttpMethod, MAX_ATTEMPT_SECONDS, NotifyChannel, OperatorAction,
+    OperatorFailureContext, Reaction, operator_url_origin,
 };
 use wyrd_spec::card::verifier::VerificationBinding;
-use wyrd_spec::envelope::Spec;
+use wyrd_spec::envelope::{Spec, SpecHash};
 use wyrd_spec::operator_connection::{
     ConnectionSecret, HttpsOrigin, OperatorConnectionConfig, OperatorConnectionStatus,
 };
-use wyrd_spec::reference::InlineableRef;
-use wyrd_spec::verification::{FrozenTarget, VerificationError};
+use wyrd_spec::verification::VerificationError;
 use wyrd_sql::queries::cards::get_card_by_uid;
+use wyrd_sql::queries::destinations::get_destination;
 use wyrd_sql::queries::operator_connections::find_connection;
 use wyrd_sql::queries::operator_dispatches::{ClaimedDispatch, OperatorDispatchQueue};
-use wyrd_sql::queries::verifier_executions::RetryOutcome;
+use wyrd_sql::queries::verifier_executions::{ExecutionOrigin, RetryOutcome};
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -51,13 +52,26 @@ use super::RuntimeLimits;
 use super::claims::{ClaimLoop, LeasedWork, settled};
 use super::health::RuntimeCapability;
 use super::permits::OperatorPermits;
+use crate::authority::{AuthorityRefusal, BackgroundAuthority};
 use wyrd_kms::KmsError;
 use wyrd_server_auth::operators::OperatorSecrets;
+use wyrd_server_auth::{AuthHandles, Caller, audit};
+use wyrd_server_outbox::ScribeOutbox;
 
 mod pager_duty;
 mod slack;
 
-/// The frozen Operator no longer resolves to a supported Operator body.
+/// Audited operation name of one delivery attempt.
+const DELIVER: &str = "verification.reaction.deliver";
+
+/// The execution's subject may no longer use the destination, or may no longer
+/// send HTTP reactions.
+pub const AUTHORITY_REFUSED: &str = "authority_refused";
+/// The subject's current authority could not be read this attempt.
+pub const AUTHORITY_UNAVAILABLE: &str = "authority_unavailable";
+/// The destination the dispatch froze is missing or disabled.
+pub const DESTINATION_UNAVAILABLE: &str = "destination_unavailable";
+/// The frozen HTTP reaction no longer resolves on its owner Card.
 pub const OPERATOR_UNAVAILABLE: &str = "operator_unavailable";
 /// The named connection is missing, disabled, of another provider, or of
 /// another authority; deliberately one code for all four.
@@ -159,6 +173,12 @@ pub struct OperatorWorker {
     /// Shared claim loop owning Operator execution capacity (separate from
     /// the Verifier pool), admission, and drain.
     claims: ClaimLoop,
+    /// Resolver of the subject's authority as it is at each attempt.
+    authority: BackgroundAuthority,
+    /// Permission checker each attempt is authorized with.
+    auth: AuthHandles,
+    /// Outbox each attempt's authorization decision is staged on.
+    outbox: Arc<ScribeOutbox>,
     /// Credential owner that opens stored connection secrets.
     secrets: OperatorSecrets,
     /// Provider wire adapters.
@@ -168,11 +188,14 @@ pub struct OperatorWorker {
 }
 
 impl OperatorWorker {
-    /// Build a worker over the Wyrd Postgres owner and the operator pool.
+    /// Build a worker over the Wyrd Postgres owner and the operator pool that
+    /// authorizes attempts with `auth` under what `authority` resolves and
+    /// stages each decision on `outbox`.
     #[must_use]
     pub fn new(
         postgres: WyrdPostgres,
         operator: OperatorPool,
+        (authority, auth, outbox): (BackgroundAuthority, AuthHandles, Arc<ScribeOutbox>),
         secrets: OperatorSecrets,
         delivery: OperatorDelivery,
         limits: RuntimeLimits,
@@ -195,6 +218,9 @@ impl OperatorWorker {
                 limits.operator_deadline,
                 limits.operator_lease,
             ),
+            authority,
+            auth,
+            outbox,
             secrets,
             delivery,
             limits,
@@ -237,73 +263,155 @@ impl OperatorWorker {
         else {
             return Attempt::terminal(INVALID_REQUEST, "the frozen failure context is malformed");
         };
-        let spec = match self.resolve(tenant, dispatch).await {
-            Ok(spec) => spec,
+        let action = match self.resolve(tenant, dispatch).await {
+            Ok(action) => action,
             Err(attempt) => return attempt,
         };
-        let (secret, origin) = match self.credential(tenant, &spec).await {
+        let (secret, origin) = match self.credential(tenant, &action).await {
             Ok(Some((secret, origin))) => (Some(secret), origin),
             Ok(None) => (None, None),
             Err(attempt) => return attempt,
         };
         self.delivery
-            .send(&spec, secret.as_ref(), origin.as_ref(), &context, timeout)
+            .send(&action, secret.as_ref(), origin.as_ref(), &context, timeout)
             .await
     }
 
-    /// Load the frozen Operator body: a Card by UID, or the owner Card's
-    /// inline `on_failure` body whose canonical digest was frozen.
+    /// The action this attempt may deliver: authorize the subject, then take
+    /// the channel the dispatch froze, or the HTTP request its digest names on
+    /// the immutable owner Card.
+    ///
+    /// A frozen channel is sent as it was frozen, whatever the destination
+    /// says now; the destination itself must still exist and be active.
     ///
     /// # Errors
-    /// Returns a retry for a transient registry failure and a terminal
+    /// Returns [`Self::authorize`]'s attempt; a retry for a transient registry
+    /// failure; and a terminal [`DESTINATION_UNAVAILABLE`] or
     /// [`OPERATOR_UNAVAILABLE`] when nothing matches.
     async fn resolve(
         &self,
         tenant: DataTenantId,
         dispatch: &ClaimedDispatch,
-    ) -> Result<OperatorSpec, Attempt> {
+    ) -> Result<OperatorAction, Attempt> {
+        let registry_down =
+            || Attempt::retry(CREDENTIAL_STORE_UNAVAILABLE, "the registry is unavailable");
+        let mut conn = self
+            .postgres
+            .tenant_conn(tenant)
+            .await
+            .map_err(|_| registry_down())?;
+        self.authorize(&mut conn, dispatch).await?;
+        if let Some(frozen) = &dispatch.destination {
+            return get_destination(&mut conn, frozen.destination_id)
+                .await
+                .map_err(|_| registry_down())?
+                .filter(|stored| stored.status == OperatorConnectionStatus::Active)
+                .map(|_| OperatorAction::Notify {
+                    channel: frozen.channel.clone(),
+                })
+                .ok_or_else(|| {
+                    Attempt::terminal(
+                        DESTINATION_UNAVAILABLE,
+                        "the notification destination is missing or disabled",
+                    )
+                });
+        }
         let unavailable = || {
             Attempt::terminal(
                 OPERATOR_UNAVAILABLE,
-                "the frozen Operator no longer resolves",
+                "the frozen HTTP reaction no longer resolves",
             )
         };
-        let card_uid = match &dispatch.operator {
-            FrozenTarget::Uid(uid) => uid,
-            FrozenTarget::Digest(_) => dispatch.owner_card_uid.as_ref().ok_or_else(unavailable)?,
-        };
-        let mut conn = self.postgres.tenant_conn(tenant).await.map_err(|_| {
-            Attempt::retry(CREDENTIAL_STORE_UNAVAILABLE, "the registry is unavailable")
-        })?;
-        let card = get_card_by_uid(&mut conn, card_uid)
+        let card = get_card_by_uid(&mut conn, &dispatch.owner_card_uid)
             .await
             .map_err(|error| {
                 if error.status() >= 500 {
-                    Attempt::retry(CREDENTIAL_STORE_UNAVAILABLE, "the registry is unavailable")
+                    registry_down()
                 } else {
                     unavailable()
                 }
             })?;
-        drop(conn);
-        match (&dispatch.operator, card.spec) {
-            (FrozenTarget::Uid(_), Spec::Operator(spec)) => Ok(spec),
-            (FrozenTarget::Digest(digest), owner) => inline_operators(&owner)
-                .find(|body| {
-                    Spec::Operator((*body).clone())
-                        .canonical_hash()
-                        .is_ok_and(|hash| hash.to_string() == *digest)
-                })
-                .cloned()
-                .ok_or_else(unavailable),
-            _ => Err(unavailable()),
-        }
+        http_reaction(&card.spec, &dispatch.reaction)
+            .map(OperatorAction::Http)
+            .ok_or_else(unavailable)
+    }
+
+    /// Require that the execution's subject may still send this reaction, and
+    /// audit the decision.
+    ///
+    /// The subject's current grants are resolved on `conn` as they were at
+    /// acceptance, then restricted by the authority the execution froze: a
+    /// revoked grant stops the next attempt and a newer one widens nothing.
+    /// A destination needs `destinations:invoke` on itself, an HTTP reaction
+    /// `destinations:invoke` for the workspace.
+    ///
+    /// # Errors
+    /// Returns a terminal [`AUTHORITY_REFUSED`] when the subject is inactive
+    /// or lacks the permission, and a retry [`AUTHORITY_UNAVAILABLE`] when
+    /// its authority cannot be read.
+    async fn authorize(
+        &self,
+        conn: &mut TenantConn<'_>,
+        dispatch: &ClaimedDispatch,
+    ) -> Result<(), Attempt> {
+        let refused = || {
+            Attempt::terminal(
+                AUTHORITY_REFUSED,
+                "the subject may no longer send this reaction",
+            )
+        };
+        let resolved = match dispatch.origin {
+            ExecutionOrigin::Schedule | ExecutionOrigin::Group => {
+                self.authority
+                    .resolve(conn, dispatch.subject, &dispatch.owner_card_uid)
+                    .await
+            }
+            ExecutionOrigin::Manual | ExecutionOrigin::PullRequest => {
+                self.authority.accountable(conn, dispatch.subject).await
+            }
+        };
+        let current = match resolved {
+            Ok(Ok(current)) => current,
+            Ok(Err(AuthorityRefusal::Rejected(_))) => return Err(refused()),
+            Ok(Err(AuthorityRefusal::Unavailable)) | Err(_) => {
+                return Err(Attempt::retry(
+                    AUTHORITY_UNAVAILABLE,
+                    "the subject's authority is unavailable",
+                ));
+            }
+        };
+        let mut caller =
+            Caller::accepted(current.authority(), current.attribution().act_principal_id);
+        caller.principal.effective_permissions = caller
+            .principal
+            .effective_permissions
+            .restricted_by(Arc::new(dispatch.authority.ceiling().clone()));
+        let (required, resource) = match &dispatch.destination {
+            Some(frozen) => (
+                Permission::destination(frozen.destination_id, wyrd_spec::auth::Action::Invoke),
+                format!("destination:{}", frozen.destination_id),
+            ),
+            None => (
+                Permission::destinations_invoke(),
+                format!("operator.dispatch:{}", dispatch.lease.dispatch_id),
+            ),
+        };
+        audit::authorize(
+            &self.auth,
+            &self.outbox,
+            &caller,
+            &required,
+            DELIVER,
+            &resource,
+        )
+        .map_err(|_| refused())
     }
 
     /// Re-check the connection authority and decrypt the latest credential.
     ///
     /// Returns the credential with the connection's stored `http` origin
     /// (`None` for other providers), read fresh for this attempt so a
-    /// path-only URL follows the connection. Returns `None` for an Operator
+    /// path-only URL follows the connection. Returns `None` for an action
     /// that names no connection. The same
     /// predicate registration used runs before decryption, so a disabled,
     /// renamed-provider, or re-pointed connection fails closed here.
@@ -315,9 +423,9 @@ impl OperatorWorker {
     async fn credential(
         &self,
         tenant: DataTenantId,
-        spec: &OperatorSpec,
+        action: &OperatorAction,
     ) -> Result<Option<(ConnectionSecret, Option<HttpsOrigin>)>, Attempt> {
-        let Some((provider, name)) = spec.connection() else {
+        let Some((provider, name)) = action.connection() else {
             return Ok(None);
         };
         let store_down = || {
@@ -337,7 +445,7 @@ impl OperatorWorker {
         drop(conn);
         let Some(stored) = stored.filter(|stored| {
             stored.view.status == OperatorConnectionStatus::Active
-                && spec.matches_authority(&stored.view.config)
+                && action.matches_authority(&stored.view.config)
         }) else {
             return Err(Attempt::terminal(
                 CONNECTION_UNAVAILABLE,
@@ -535,13 +643,13 @@ impl OperatorDelivery {
     /// Never fails: every failure is classified into an [`Attempt`].
     pub async fn send(
         &self,
-        spec: &OperatorSpec,
+        action: &OperatorAction,
         secret: Option<&ConnectionSecret>,
         origin: Option<&HttpsOrigin>,
         context: &OperatorFailureContext,
         timeout: Duration,
     ) -> Attempt {
-        match (&spec.action, secret) {
+        match (action, secret) {
             (
                 OperatorAction::Notify {
                     channel:
@@ -580,7 +688,7 @@ impl OperatorDelivery {
                 }
             }
             (
-                OperatorAction::Http {
+                OperatorAction::Http(HttpAction {
                     method,
                     url,
                     headers,
@@ -588,7 +696,8 @@ impl OperatorDelivery {
                     auth,
                     timeout_seconds,
                     expect_status,
-                },
+                    ..
+                }),
                 secret,
             ) if auth.is_some() == secret.is_some() => {
                 let timeout = timeout_seconds.map_or(timeout, |seconds| {
@@ -894,27 +1003,26 @@ fn credential_attached() {
 #[cfg(not(test))]
 const fn credential_attached() {}
 
-/// Every inline Operator body in `owner`'s verification bindings.
-fn inline_operators(owner: &Spec) -> impl Iterator<Item = &OperatorSpec> {
-    let bindings: Vec<&VerificationBinding> = match owner {
-        Spec::Agent(agent) => agent.verified_by.iter().collect(),
-        Spec::Service(service) => service
-            .verified_by
-            .iter()
-            .chain(
-                service
-                    .components
-                    .iter()
-                    .flat_map(|component| &component.verified_by),
-            )
-            .collect(),
-        _ => Vec::new(),
+/// The HTTP reaction of `owner`'s bindings whose canonical digest is `digest`.
+fn http_reaction(owner: &Spec, digest: &str) -> Option<HttpAction> {
+    let (own, components): (&[VerificationBinding], &[_]) = match owner {
+        Spec::Agent(agent) => (&agent.verified_by, &[]),
+        Spec::Service(service) => (&service.verified_by, &service.components),
+        _ => return None,
     };
-    bindings
-        .into_iter()
-        .flat_map(|binding| &binding.on_failure)
-        .filter_map(|operator| match operator {
-            InlineableRef::Inline(body) => Some(&**body),
+    own.iter()
+        .chain(
+            components
+                .iter()
+                .flat_map(|component| &component.verified_by),
+        )
+        .flat_map(VerificationBinding::reactions)
+        .find_map(|(_, reaction)| match reaction {
+            Reaction::Http(action)
+                if SpecHash::of(reaction).is_ok_and(|hash| hash.to_string() == digest) =>
+            {
+                Some(action.clone())
+            }
             _ => None,
         })
 }
@@ -1128,7 +1236,7 @@ mod tests {
     ///
     /// # Panics
     /// Panics when the fixture spec does not parse.
-    fn hook(url: &str) -> OperatorSpec {
+    fn hook(url: &str) -> OperatorAction {
         serde_json::from_value(serde_json::json!({
             "kind": "http", "method": "post", "url": url,
             "auth": { "scheme": "header", "name": "x-api-key", "connection": "hooks" },

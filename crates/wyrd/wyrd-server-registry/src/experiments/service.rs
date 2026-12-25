@@ -59,6 +59,7 @@ use super::history::{
     Operation, OrderBy, RecordedMetric, RecordedRun, Revision, RunCardRow, RunHistory, Selection,
     SeriesPredicate, SortKey, StoredFile,
 };
+use crate::cards::resolve::ReactionResources;
 use crate::cards::service as cards;
 use crate::state::RegistryState;
 use wyrd_server_auth::Caller;
@@ -472,7 +473,14 @@ impl<'a> Tracking<'a> {
         }))
         .map_err(|error| WyrdError::internal(format!("Experiment declaration: {error}")))?;
         let declaration = format!("experiment-run-start-{key}");
-        let declared = cards::declare_card(self.state, self.caller, &declaration, request).await?;
+        let declared = cards::declare_card(
+            self.state,
+            self.caller,
+            &declaration,
+            request,
+            ReactionResources::default(),
+        )
+        .await?;
         let uid = declared
             .root
             .uid

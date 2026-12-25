@@ -13,7 +13,7 @@ These are direct answers to the questions engineers ask before adopting Wyrd. Ea
 
 No. Wyrd returns a verdict; your application decides what to do with it. In the [finance API](/understand/how-verification-works/#one-verification-end-to-end), the handler releases a report only when `result.passed` is true and holds it otherwise. If the handler ignored the verdict, nothing would stop the release.
 
-Enforcement lives in your code because the right response depends on the action: hold a report, rewrite a reply, ask a person, or log and continue. Executions a binding's Trigger creates can also notify through an [Operator](/understand/how-verification-works/#operators), which reports a failure but does not undo anything.
+Enforcement lives in your code because the right response depends on the action: hold a report, rewrite a reply, ask a person, or log and continue. Executions the server starts for a binding can also send a [reaction](/understand/how-verification-works/#reactions), which reports a failure but does not undo anything.
 
 ## When should I use verify, submit, or a schedule?
 

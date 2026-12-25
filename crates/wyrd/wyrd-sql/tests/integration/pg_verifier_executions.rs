@@ -244,7 +244,7 @@ async fn register_verifier(
 }
 
 /// Project one owner-level daily-at-02:00-UTC binding of `verifier` on
-/// `owner` with `operators`.
+/// `owner` with one HTTP reaction per digest in `reactions`.
 ///
 /// # Panics
 /// Panics when the projection fails.
@@ -252,7 +252,7 @@ async fn bind(
     conn: &mut TenantConn<'_>,
     owner: &CardUid,
     verifier: &CardUid,
-    operators: Vec<FrozenTarget>,
+    reactions: Vec<&str>,
 ) -> BindingId {
     project_bindings(
         conn,
@@ -262,8 +262,8 @@ async fn bind(
             subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
             card_uid: owner.clone(),
             verifier_card_uid: verifier.clone(),
-            trigger: FrozenTarget::Digest("sha256:trigger".to_owned()),
-            operators,
+            trigger_digest: "sha256:trigger".to_owned(),
+            reactions: reactions.into_iter().map(str::to_owned).collect(),
             activation: BindingActivation::Schedule {
                 cron: "0 2 * * *".to_owned(),
                 tz: None,
@@ -660,8 +660,7 @@ async fn scheduled_and_submitted_executions_freeze_their_inputs() {
         .expect("tenant connection opens");
     let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
-    let operator = FrozenTarget::Uid(uid());
-    let binding = bind(&mut conn, &owner, &verifier, vec![operator.clone()]).await;
+    let binding = bind(&mut conn, &owner, &verifier, vec!["sha256:pager"]).await;
 
     let bound = scheduled(&queue, &mut conn, binding).await;
     let mut direct_request = request(&verifier, &owner);
@@ -1847,7 +1846,7 @@ async fn retries_back_off_then_exhaust_to_errored() {
         .expect("tenant connection opens");
     let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
-    let binding = bind(&mut conn, &owner, &verifier, vec![FrozenTarget::Uid(uid())]).await;
+    let binding = bind(&mut conn, &owner, &verifier, vec!["sha256:pager"]).await;
     let execution = scheduled(&queue, &mut conn, binding).await;
 
     for (attempt, delay) in [(1, 30), (2, 60)] {
@@ -1940,7 +1939,7 @@ async fn terminal_failures_and_expired_final_attempts_carry_no_verdict() {
         .expect("tenant connection opens");
     let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
-    let binding = bind(&mut conn, &owner, &verifier, vec![FrozenTarget::Uid(uid())]).await;
+    let binding = bind(&mut conn, &owner, &verifier, vec!["sha256:pager"]).await;
     let error = engine_error();
 
     for (terminal, expected) in [
@@ -2030,7 +2029,7 @@ async fn terminal_failures_and_expired_final_attempts_carry_no_verdict() {
 }
 
 /// A failed binding execution creates one pending dispatch per distinct frozen
-/// Operator, exactly once across settlement retries; passed binding executions and
+/// reaction, exactly once across settlement retries; passed binding executions and
 /// failed direct executions create none. The status projection lists dispatch
 /// delivery state and never exposes a verdict.
 ///
@@ -2048,15 +2047,8 @@ async fn failed_binding_runs_dispatch_each_distinct_operator_once() {
         .expect("tenant connection opens");
     let (owner, _) = declare_service(&mut conn, &actor, "svc").await;
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
-    let pager = FrozenTarget::Uid(uid());
-    let inline = FrozenTarget::Digest("sha256:operator".to_owned());
-    let binding = bind(
-        &mut conn,
-        &owner,
-        &verifier,
-        vec![pager.clone(), inline.clone(), pager.clone()],
-    )
-    .await;
+    let (pager, inline) = ("sha256:pager", "sha256:operator");
+    let binding = bind(&mut conn, &owner, &verifier, vec![pager, inline, pager]).await;
     let direct = submission(
         fixture.data_tenant_id(),
         authority(&actor),
@@ -2113,7 +2105,7 @@ async fn failed_binding_runs_dispatch_each_distinct_operator_once() {
         .map(|dispatch| dispatch.operator.clone())
         .collect();
     operators.sort_by_key(|operator| format!("{operator:?}"));
-    let mut expected = vec![pager, inline];
+    let mut expected = [pager, inline].map(|digest| FrozenTarget::Digest(digest.to_owned()));
     expected.sort_by_key(|operator| format!("{operator:?}"));
     assert_eq!(operators, expected);
     assert!(failed.state.dispatches.iter().all(|dispatch| {
@@ -2312,7 +2304,7 @@ async fn queue_state_is_tenant_isolated() {
         .expect("tenant connection opens");
     let (owner, principal) = declare_service(&mut conn, &actor, "svc").await;
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
-    let binding = bind(&mut conn, &owner, &verifier, vec![FrozenTarget::Uid(uid())]).await;
+    let binding = bind(&mut conn, &owner, &verifier, vec!["sha256:pager"]).await;
     record_machine_authentication(&mut conn, principal, &owner)
         .await
         .expect("owner activates");
@@ -2457,7 +2449,8 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
         .binding_status(&mut conn, ready)
         .await
         .expect("status reads")
-        .expect("binding exists");
+        .expect("binding exists")
+        .status;
     assert!(!dormant.active);
     assert_eq!(dormant.next_run_at, None);
     assert_eq!(dormant.last_activated_at, None);
@@ -2467,15 +2460,18 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
     record_machine_authentication(&mut conn, principal, &owner)
         .await
         .expect("owner activates");
-    let mut latest = None;
-    for _ in 0..2 {
-        latest = Some(scheduled(&queue, &mut conn, ready).await);
-    }
+    let earlier = scheduled(&queue, &mut conn, ready).await;
+    let later = scheduled(&queue, &mut conn, ready).await;
+    assert!(
+        earlier.as_uuid() < later.as_uuid(),
+        "identities are minted in order"
+    );
     let status = queue
         .binding_status(&mut conn, ready)
         .await
         .expect("status reads")
-        .expect("binding exists");
+        .expect("binding exists")
+        .status;
     assert_eq!(status.binding_id, ready);
     assert_eq!(status.owner_card_uid, owner);
     assert_eq!(status.card_uid, owner);
@@ -2489,20 +2485,43 @@ async fn binding_status_reports_activity_readiness_and_latest_run() {
             .is_some_and(|at| at >= activated_after),
         "the exchange is stamped by the database clock"
     );
-    assert_eq!(status.last_execution_id, latest);
+    assert_eq!(status.last_execution_id, Some(later));
+    // A server whose clock lags mints a lower identity for a later admission,
+    // so admission time decides and identity only breaks a tie.
+    for (admitted_later, latest) in [("1 minute", earlier), ("0", later)] {
+        sqlx::query(
+            "UPDATE wyrd.verifier_executions e SET created_at = l.created_at + $3::text::interval
+               FROM wyrd.verifier_executions l WHERE e.execution_id = $1 AND l.execution_id = $2",
+        )
+        .bind(earlier.as_uuid())
+        .bind(later.as_uuid())
+        .bind(admitted_later)
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("admission time is arranged");
+        let reread = queue
+            .binding_status(&mut conn, ready)
+            .await
+            .expect("status reads")
+            .expect("binding exists")
+            .status;
+        assert_eq!(reread.last_execution_id, Some(latest), "{admitted_later}");
+    }
 
     let psi_status = queue
         .binding_status(&mut conn, unready)
         .await
         .expect("status reads")
-        .expect("binding exists");
+        .expect("binding exists")
+        .status;
     assert_eq!(psi_status.readiness, VerifierReadiness::BaselineNotReady);
     age_activity(&mut conn, principal, Duration::days(2)).await;
     let lapsed = queue
         .binding_status(&mut conn, ready)
         .await
         .expect("status reads")
-        .expect("binding exists");
+        .expect("binding exists")
+        .status;
     assert!(
         !lapsed.active,
         "activity lapses after the inactivity window"
@@ -2534,7 +2553,7 @@ async fn database_clock_owns_verifier_queue_deadlines() {
         .expect("tenant connection opens");
     let (owner, principal) = declare_service(&mut conn, &actor, "svc").await;
     let verifier = register_verifier(&mut conn, &actor, "drift", custom_drift()).await;
-    let binding = bind(&mut conn, &owner, &verifier, vec![FrozenTarget::Uid(uid())]).await;
+    let binding = bind(&mut conn, &owner, &verifier, vec!["sha256:pager"]).await;
 
     let before_enqueue = database_now(&mut conn).await;
     let execution = scheduled(&queue, &mut conn, binding).await;
@@ -2674,7 +2693,7 @@ async fn database_clock_owns_verifier_queue_deadlines() {
     assert_eq!(tick.due_at, due);
 }
 
-/// Settle one failed binding execution of `verifier` on `owner` with two Operators
+/// Settle one failed binding execution of `verifier` on `owner` with two reactions
 /// and return the execution.
 ///
 /// # Panics
@@ -2690,10 +2709,7 @@ async fn failed_execution_with_two_dispatches(
         conn,
         &owner,
         &verifier,
-        vec![
-            FrozenTarget::Uid(uid()),
-            FrozenTarget::Digest("sha256:operator".to_owned()),
-        ],
+        vec!["sha256:pager", "sha256:operator"],
     )
     .await;
     let execution = scheduled(queue, conn, binding).await;
@@ -3059,13 +3075,12 @@ async fn group_snapshots_are_idempotent_and_react_in_settlement_order() {
         )]),
         order_by: None,
     };
-    let operator = FrozenTarget::Digest("sha256:operator".to_owned());
     let lasting = |verifier: &CardUid, after: &str| NewBinding {
         subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
         card_uid: owner.clone(),
         verifier_card_uid: verifier.clone(),
-        trigger: FrozenTarget::Digest(format!("sha256:{after}")),
-        operators: Vec::new(),
+        trigger_digest: format!("sha256:{after}"),
+        reactions: Vec::new(),
         activation: BindingActivation::GroupEnd(GroupEndSettings {
             after: TriggerDuration::parse(after).expect("accepted duration"),
             ..settings.clone()
@@ -3080,8 +3095,8 @@ async fn group_snapshots_are_idempotent_and_react_in_settlement_order() {
                 subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
                 card_uid: owner.clone(),
                 verifier_card_uid: verifier.clone(),
-                trigger: FrozenTarget::Digest("sha256:trigger".to_owned()),
-                operators: vec![operator],
+                trigger_digest: "sha256:trigger".to_owned(),
+                reactions: vec!["sha256:operator".to_owned()],
                 activation: BindingActivation::GroupEnd(settings.clone()),
             },
             lasting(&yearly, "365d"),
@@ -3740,10 +3755,7 @@ async fn a_batch_completes_many_executions_like_complete() {
         &mut conn,
         &owner,
         &verifier,
-        vec![
-            FrozenTarget::Uid(uid()),
-            FrozenTarget::Digest("sha256:operator".to_owned()),
-        ],
+        vec!["sha256:pager", "sha256:operator"],
     )
     .await;
     let failed = scheduled(&queue, &mut conn, binding).await;
@@ -3893,8 +3905,8 @@ async fn group_end(
             subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
             card_uid: owner.clone(),
             verifier_card_uid: judge,
-            trigger: FrozenTarget::Digest("sha256:trigger".to_owned()),
-            operators: Vec::new(),
+            trigger_digest: "sha256:trigger".to_owned(),
+            reactions: Vec::new(),
             activation: BindingActivation::GroupEnd(GroupEndSettings {
                 after: TriggerDuration::parse("1h").expect("valid duration"),
                 sources: BTreeMap::from([(
@@ -4349,8 +4361,8 @@ async fn repository_with_bindings(
                     subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
                     card_uid: repository.clone(),
                     verifier_card_uid: verifier,
-                    trigger: FrozenTarget::Digest("sha256:pull-request".to_owned()),
-                    operators: Vec::new(),
+                    trigger_digest: "sha256:pull-request".to_owned(),
+                    reactions: Vec::new(),
                     activation: BindingActivation::PullRequest,
                 }],
             )

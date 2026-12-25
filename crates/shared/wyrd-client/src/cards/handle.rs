@@ -1095,22 +1095,6 @@ mod tests {
                 CardKind::Service,
                 serde_json::json!({"description": "churn remediation"}),
             ),
-            (
-                CardKind::Trigger,
-                serde_json::json!({"kind": "schedule", "cron": "*/5 * * * *", "tz": "UTC"}),
-            ),
-            (
-                CardKind::Operator,
-                serde_json::json!({
-                    "kind": "notify",
-                    "channel": {
-                        "kind": "slack",
-                        "connection": "ops-slack",
-                        "channel_id": "C0123456789",
-                        "text": "drift"
-                    }
-                }),
-            ),
         ];
         specs
             .into_iter()
@@ -1182,8 +1166,6 @@ mod tests {
                     | (CardKind::Agent, Spec::Agent(_))
                     | (CardKind::Verifier, Spec::Verifier(_))
                     | (CardKind::Service, Spec::Service(_))
-                    | (CardKind::Trigger, Spec::Trigger(_))
-                    | (CardKind::Operator, Spec::Operator(_))
             );
             assert!(typed, "{kind:?} projects its own typed spec");
             let baseline = card

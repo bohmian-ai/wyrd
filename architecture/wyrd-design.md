@@ -1426,7 +1426,7 @@ second currency); `POST /admin/gateway/model-prices/retire` deactivates one
 model's versions, which are retained. A full governance `PUT` writes pricing in
 one set-based statement, so its cost does not grow with retained history.
 `GET /principals/choices` (`service_accounts:write`) pages assignable principals
-as id and label only, or resolves up to 200 `ids` in one batch, for subject
+as id, kind and label only, or resolves up to 200 `ids` in one batch, for subject
 pickers. `bifrost.gateway.calls` carries `requested_deployment`, the requested
 model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
 other deployments' files; a warehouse holding the older built-in schema is

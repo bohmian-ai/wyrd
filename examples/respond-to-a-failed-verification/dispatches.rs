@@ -1,6 +1,6 @@
 //! The Failures guide in Rust: wait for the schedule to fail the current
 //! window of `latency-budget` on `checkout-alerts`, then print how each of
-//! its Operator dispatches was delivered.
+//! its reactions was delivered.
 
 use std::error::Error;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -61,7 +61,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let execution = Execution::connect(failed.execution_id).await?;
     println!("verdict: failed");
 
-    // Each Operator run is a dispatch on the execution, delivered on its own.
+    // Each reaction is a dispatch on the execution, delivered on its own.
     loop {
         let statuses: Vec<&str> = execution
             .status()

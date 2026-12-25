@@ -422,7 +422,7 @@ test("input that does not fit its slot fails locally", async ({ state }) => {
 
 test("caller without the verifier grant is refused", async ({ server, assistant }) => {
   const keys = [
-    server.scopedApiKey("operators_only", ["operators:invoke"]),
+    server.scopedApiKey("operators_only", ["destinations:invoke"]),
     server.scopedApiKey("other_verifier", [
       {
         resource: "verifier",

@@ -64,7 +64,7 @@ test("other tenant sees nothing", async ({ server, slack }) => {
 
 test("reader cannot disable a connection", async ({ server, connections, slack }) => {
   const reader = await OperatorConnections.connect({
-    client: WyrdClient.connect({ credential: server.scopedApiKey("operator_reader", ["operators:read"]) }),
+    client: WyrdClient.connect({ credential: server.scopedApiKey("operator_reader", ["connections:read"]) }),
   });
 
   expect(await reader.get(slack)).toEqual(await connections.get(slack));

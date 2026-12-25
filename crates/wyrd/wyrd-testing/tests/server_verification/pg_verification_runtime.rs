@@ -62,8 +62,8 @@ use wyrd_spec::verification::{
 };
 use wyrd_sql::queries::drift_baselines::DriftBaselineQueue;
 use wyrd_sql::queries::verification::{
-    BindingActivation, BindingActivity, FrozenTarget, InactivityTimeout, NewBinding,
-    binding_activity, project_bindings, record_machine_authentication,
+    BindingActivation, BindingActivity, InactivityTimeout, NewBinding, binding_activity,
+    project_bindings, record_machine_authentication,
 };
 use wyrd_sql::queries::verifier_executions::{
     GroupActivity, ScheduleOutcome, ScheduleTick, TerminalStatus, VerifierExecutionQueue,
@@ -239,6 +239,94 @@ impl Harness {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Declare `version` of the Service `name` through the Card route, its
+    /// one Agent component verified by the harness Verifier daily and by
+    /// `weekly-drift` weekly; returns the Service and the Agent.
+    ///
+    /// # Panics
+    /// Panics when the author cannot sign in or the declaration is refused.
+    async fn declare_scheduled_agent(&self, name: &str, version: &str) -> (CardUid, CardUid) {
+        let wyrd_testing::Bootstrap::User { jwt, .. } = self
+            .server
+            .bootstrap_user(&format!("author-{version}"), &["editor"])
+            .await
+            .expect("author bootstraps")
+        else {
+            panic!("user bootstrap returned a machine principal");
+        };
+        let scheduled = |verifier: &str, cron: &str| {
+            serde_json::json!({
+                "verifier": { "kind": "Verifier", "name": verifier, "version": "1.0.0" },
+                "runs_on": { "kind": "schedule", "cron": cron }
+            })
+        };
+        let sibling = |kind: &str| {
+            serde_json::json!({ "sibling": {
+                "kind": kind, "name": format!("{name}-{kind}").to_lowercase(), "version": version
+            } })
+        };
+        let submission = |kind: &str, name: &str, spec: serde_json::Value| {
+            serde_json::json!({
+                "apiVersion": "wyrd/v1", "kind": kind, "spec": spec, "artifacts": [],
+                "metadata": { "name": name.to_lowercase(), "version": version }
+            })
+        };
+        let body = serde_json::json!({ "submissions": [
+            submission("Service", name, serde_json::json!({ "components": [{
+                "alias": "agent",
+                "ref": sibling("Agent"),
+                "verified_by": [
+                    scheduled("drift", "0 2 * * *"),
+                    scheduled("weekly-drift", "30 4 * * 1"),
+                ]
+            }] })),
+            submission("Agent", &format!("{name}-agent"), serde_json::json!({
+                "prompt": sibling("Prompt"), "execution_route": { "kind": "native" }
+            })),
+            submission("Prompt", &format!("{name}-prompt"), serde_json::json!({
+                "provider": "openai", "model": "gpt-4o",
+                "messages": [{ "role": "user", "content": "hello" }]
+            })),
+        ] });
+        let response = self
+            .server
+            .oneshot_authenticated(
+                &jwt,
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/tenants/test-tenant-1/cards")
+                    .header("content-type", "application/json")
+                    .header("Idempotency-Key", Uuid::now_v7().to_string())
+                    .body(axum::body::Body::from(body.to_string()))
+                    .expect("declaration builds"),
+            )
+            .await
+            .expect("declaration responds");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("receipt reads");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes).expect("receipt is JSON");
+        let uid = |kind: &str| -> CardUid {
+            receipt["outcomes"]
+                .as_array()
+                .and_then(|outcomes| {
+                    outcomes
+                        .iter()
+                        .find(|outcome| outcome["card_ref"]["kind"] == kind)
+                })
+                .and_then(|outcome| serde_json::from_value(outcome["card_ref"]["uid"].clone()).ok())
+                .expect("the receipt names the Card")
+        };
+        (uid("Service"), uid("Agent"))
     }
 
     /// Bring `binding`'s schedule cursor due in the database.
@@ -3373,9 +3461,11 @@ async fn shutdown_drains_runs_that_finish_within_the_grace() {
     );
 }
 
-/// Concurrent runtimes ticking the same due occurrence, and a runtime
-/// restarted after them, create exactly one run, accepted for the binding
-/// owner with SYSTEM as actor, and health is not degraded.
+/// Concurrent runtimes ticking the same due occurrences of an Agent declared
+/// with two schedules in each of two Service versions, and a runtime
+/// restarted after them, create exactly one run per binding, naming that
+/// binding, its owner version, the Agent it judges and the due occurrence,
+/// accepted for the owner with SYSTEM as actor, and health is not degraded.
 ///
 /// # Panics
 /// Panics when a duplicate run is created, the scheduler is not composed, or
@@ -3383,22 +3473,59 @@ async fn shutdown_drains_runs_that_finish_within_the_grace() {
 #[tokio::test]
 async fn schedulers_create_one_run_per_occurrence_across_ticks_and_restart() {
     let harness = Harness::start().await;
-    let (owner, principal) = harness
-        .seed
-        .service("owner")
-        .await
-        .expect("owner registers");
-    let binding = harness
-        .seed
-        .bind_schedule(&owner, &owner, &harness.verifier, "0 2 * * *", Vec::new())
-        .await
-        .expect("binding projects");
     harness
         .seed
-        .activate(principal, &owner)
+        .drift_verifier("weekly-drift")
         .await
-        .expect("owner activates");
-    harness.make_due(binding).await;
+        .expect("second Verifier registers");
+    let principal = harness
+        .seed
+        .runtime_account("owner")
+        .await
+        .expect("runtime account seeds");
+    let mut due = Vec::new();
+    for version in ["1.0.0", "2.0.0"] {
+        let (owner, agent) = harness.declare_scheduled_agent("owner", version).await;
+        harness
+            .seed
+            .activate(principal, &owner)
+            .await
+            .expect("owner version activates");
+        let bindings: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT binding_id, schedule_cron FROM wyrd.verification_bindings \
+              WHERE owner_card_uid = $1 AND card_uid = $2 ORDER BY schedule_cron",
+        )
+        .bind(owner.as_uuid())
+        .bind(agent.as_uuid())
+        .fetch_all(&harness.assertion)
+        .await
+        .expect("declared bindings read");
+        assert_eq!(
+            bindings.iter().map(|(_, cron)| cron).collect::<Vec<_>>(),
+            ["0 2 * * *", "30 4 * * 1"],
+            "both declared schedules are projected"
+        );
+        for (binding, _) in bindings {
+            harness
+                .make_due(BindingId::new(binding).expect("a binding ID"))
+                .await;
+            let occurrence: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+                "SELECT next_run_at FROM wyrd.verification_bindings WHERE binding_id = $1",
+            )
+            .bind(binding)
+            .fetch_one(&harness.assertion)
+            .await
+            .expect("the due occurrence reads");
+            due.push((
+                binding,
+                owner.as_uuid(),
+                agent.as_uuid(),
+                occurrence,
+                principal.as_uuid(),
+                harness.seed.system_principal(),
+            ));
+        }
+    }
     let runtime = || {
         VerificationRuntime::builder(harness.server.state().verification_state())
             .limits(Harness::limits())
@@ -3415,11 +3542,12 @@ async fn schedulers_create_one_run_per_occurrence_across_ticks_and_restart() {
         .executions()
         .await
         .expect("executions read")
-        .is_empty()
+        .len()
+        < due.len()
     {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the occurrence was never scheduled"
+            "an occurrence was never scheduled"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -3431,17 +3559,20 @@ async fn schedulers_create_one_run_per_occurrence_across_ticks_and_restart() {
     let restarted = RunningRuntime::spawn(runtime());
     tokio::time::sleep(Duration::from_millis(300)).await;
     restarted.stop().await;
-    let runs = harness.seed.executions().await.expect("executions read");
-    assert_eq!(runs.len(), 1, "one run per occurrence");
-    let pair: (Uuid, Uuid) =
-        sqlx::query_as("SELECT sub_principal_id, act_principal_id FROM wyrd.verifier_executions")
-            .fetch_one(&harness.assertion)
-            .await
-            .expect("the run's pair reads");
+    let mut runs: Vec<(Uuid, Uuid, Uuid, chrono::DateTime<chrono::Utc>, Uuid, Uuid)> =
+        sqlx::query_as(
+            "SELECT binding_id, owner_card_uid, card_uid, window_end, sub_principal_id, \
+                    act_principal_id \
+             FROM wyrd.verifier_executions",
+        )
+        .fetch_all(&harness.assertion)
+        .await
+        .expect("runs read");
+    runs.sort_unstable();
+    due.sort_unstable();
     assert_eq!(
-        pair,
-        (principal.as_uuid(), harness.seed.system_principal()),
-        "a scheduled run serves its owner with SYSTEM as actor"
+        runs, due,
+        "one run per binding, owner version and occurrence, serving the owner with SYSTEM as actor"
     );
 }
 
@@ -7270,8 +7401,8 @@ async fn accepted_origins_run_without_local_notification() {
             subject_occurrence_key: OWNER_OCCURRENCE_KEY.to_owned(),
             card_uid: grouper.clone(),
             verifier_card_uid: drift.clone(),
-            trigger: FrozenTarget::Digest("sha256:trigger".to_owned()),
-            operators: Vec::new(),
+            trigger_digest: "sha256:trigger".to_owned(),
+            reactions: Vec::new(),
             activation: BindingActivation::GroupEnd(GroupEndSettings {
                 after: TriggerDuration::parse("1h").expect("valid duration"),
                 sources: BTreeMap::from([(

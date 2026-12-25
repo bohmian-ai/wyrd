@@ -42,6 +42,7 @@ use wyrd_server_verification::groups::GroupPoller;
 use wyrd_server_verification::inputs::InputResolver;
 use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
 use wyrd_server_verification::scheduler::{GroupHandoff, VerificationScheduler};
+use wyrd_server_verification::{RuntimeLimits, VerificationRuntime};
 use wyrd_spec::card::verifier::Check;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, GroupId, SlotName};
 use wyrd_spec::registry::DeclarationReceipt;
@@ -465,6 +466,61 @@ impl Support {
         value.clone()
     }
 
+    /// Run the real verification runtime until the group execution `outcome`
+    /// created completes, and prove Bifrost retains exactly one result for it,
+    /// the one its status read serves.
+    ///
+    /// # Panics
+    /// Panics when `outcome` created nothing, the runtime does not compose or
+    /// drain, the execution does not complete within [`VISIBLE`], or it
+    /// retains any other number of results.
+    async fn retains_one_result(&self, outcome: &GroupHandoff) {
+        let GroupHandoff::Enqueued(execution) = outcome else {
+            panic!("the pass did not create a group execution: {outcome:?}");
+        };
+        let runtime = VerificationRuntime::builder(self.server.state().verification_state())
+            .limits(RuntimeLimits {
+                poll_interval: Duration::from_millis(50),
+                ..RuntimeLimits::default()
+            })
+            .build()
+            .expect("the runtime composes");
+        let stop = CancellationToken::new();
+        let running = tokio::spawn(runtime.run(stop.clone()));
+        let deadline = tokio::time::Instant::now() + VISIBLE;
+        let read = loop {
+            self.server.flush_bifrost().await.expect("Bifrost flushes");
+            let read = self.execution(*execution).await;
+            if read["status"] == "completed" && !read["result"].is_null() {
+                break read;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the group execution never completed: {read}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        stop.cancel();
+        running.await.expect("the runtime drains");
+        self.server.flush_bifrost().await.expect("Bifrost flushes");
+        let retained = self
+            .server
+            .retained_records(
+                self.server.data_tenant_id(),
+                format!(
+                    "SELECT CAST(result_id AS VARCHAR) FROM bifrost.verification.results \
+                      WHERE CAST(execution_id AS VARCHAR) = '{execution}'"
+                ),
+            )
+            .await
+            .expect("retained results read");
+        assert_eq!(
+            retained,
+            [[read["result_id"].as_str().map(str::to_owned)]],
+            "one group execution retains one result: {read}"
+        );
+    }
+
     /// The group snapshot of the group execution `outcome` created, read
     /// once its selector record, staged after the handoff commits, is
     /// published.
@@ -857,7 +913,8 @@ async fn incomplete_snapshots_retry_then_error() {
 /// a later ACK moves the one due time; a full capacity pool and a pass with
 /// nothing due issue no Bifrost read, which a query fault armed before them
 /// and consumed only by the next real read observes; a handoff consumes the
-/// row; two claimers never take one group; a source item Scribe
+/// row, and the running group execution it creates retains exactly one result
+/// whose identity the execution reads back; two claimers never take one group; a source item Scribe
 /// acknowledges while a handoff holds its group waits on that row lock and
 /// leaves fresh pending work; a pass hands off at most 32 groups of a
 /// tenant; the scheduler's own run schedules a real cron occurrence that
@@ -929,6 +986,7 @@ async fn pending_groups_debounce_and_stop_after_handoff() {
         support.pending("debounce").await.is_none(),
         "the handoff consumes it"
     );
+    support.retains_one_result(&handed[0]).await;
     support.turn("debounce", "three", None).await;
     support
         .server

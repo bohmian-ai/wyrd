@@ -1,10 +1,12 @@
 //! Typed side-effect templates dispatched after a failed verification.
 //!
-//! An Operator names its credential authority by a tenant-scoped connection
-//! name, never a secret or an environment variable. Its text, URL, header, and
-//! JSON-body templates may reference only the fields of the bounded
-//! [`OperatorFailureContext`] through `{{field}}` placeholders; registration
-//! rejects any other field through [`OperatorSpec::validate`].
+//! A binding declares [`Reaction`]s; delivery executes the resolved
+//! [`OperatorAction`]. Both name their credential authority by a tenant-scoped
+//! connection name, never a secret or an environment variable. Text, URL,
+//! header, and JSON-body templates may reference only the fields of the bounded
+//! [`OperatorFailureContext`] through `{{field}}` placeholders; declaration
+//! rejects any other field through [`Reaction::validate`] and
+//! [`NotifyChannel::validate`].
 
 use std::collections::BTreeMap;
 
@@ -15,7 +17,7 @@ use serde_json::Value;
 use crate::card::verifier::{InputSlot, VerifierSpec};
 use crate::error::WyrdError;
 use crate::ids::{
-    BindingId, CardUid, ConnectionName, ExecutionId, GroupId, OperatorDispatchId,
+    BindingId, CardUid, ConnectionName, DestinationName, ExecutionId, GroupId, OperatorDispatchId,
     VerificationResultId,
 };
 use crate::operator_connection::{
@@ -25,13 +27,13 @@ use crate::verification::VerificationVerdict;
 
 /// Server ceiling on one external delivery attempt, in seconds.
 ///
-/// An authored `timeout_seconds` is clipped to this value; a Card cannot raise it.
+/// An authored `timeout_seconds` is clipped to this value; an author cannot raise it.
 pub const MAX_ATTEMPT_SECONDS: u32 = 30;
 
 /// Maximum length, in characters, of the failure-context result summary.
 pub const MAX_SUMMARY_CHARS: usize = 512;
 
-/// Authored request headers the server owns and an Operator may never set.
+/// Authored request headers the server owns and a reaction may never set.
 ///
 /// Compared case-insensitively. `Idempotency-Key` carries the dispatch ID and
 /// the rest are transport or credential headers.
@@ -44,239 +46,238 @@ pub const FORBIDDEN_HTTP_HEADERS: [&str; 6] = [
     "idempotency-key",
 ];
 
-/// A server-owned side-effect template.
+/// One authored entry of a binding's `on_failure` or `on_verdict_change` list.
+///
+/// Each reaction is dispatched independently. A `destination` reaction names a
+/// workspace destination, whose connection, routing, and default message live
+/// outside the Card; an `http` reaction carries its complete request inline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-pub struct OperatorSpec {
-    /// Optional human-readable purpose.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// The single action performed when this operator fires.
-    ///
-    /// Flattened so that an inline `on_failure` mapping and a referenced
-    /// Operator Card's `spec` share one wire shape.
-    #[serde(flatten)]
-    pub action: OperatorAction,
-    /// Optional execution limits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget: Option<OperatorBudget>,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Reaction {
+    /// Send a message through a workspace notification destination.
+    Destination(DestinationReaction),
+    /// Perform an HTTP request.
+    Http(HttpAction),
 }
 
-impl OperatorSpec {
-    /// Validate the connection-independent shape of this Operator.
+/// A binding's use of one workspace notification destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DestinationReaction {
+    /// Name of the workspace destination.
+    pub destination: DestinationName,
+    /// Message template used instead of the destination's default: the Slack
+    /// text or the PagerDuty summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl Reaction {
+    /// Validate the parts of this reaction the Card itself carries.
     ///
-    /// Checks every `{{field}}` template against the closed failure-context
-    /// field set. With `verifier`, the Operator is attached to a binding of
-    /// that exact Verifier, so a `drift.*` field is refused unless it has
-    /// exactly one drift check; without it (a standalone Operator Card) every
-    /// known field is allowed. It also requires a literal `https` (or loopback `http`) URL origin
-    /// with templates confined to its path and query, or a `/`-prefixed
-    /// path-only URL whose origin comes from the named `auth` connection at
-    /// delivery, refuses server-owned
-    /// headers, and refuses a custom auth header that is itself forbidden.
-    /// Connection existence and authority are checked by the server, which
-    /// owns the tenant's connections.
+    /// An `http` reaction is validated whole. A `destination` reaction has
+    /// only its message override checked here; the server validates the
+    /// stored destination it resolves to with [`NotifyChannel::validate`].
     ///
     /// # Errors
     /// Returns [`WyrdError::SpecInvalidOperator`] naming `field` and the first
-    /// violation found, including a path-only URL without a named connection.
+    /// violation found.
     pub fn validate(&self, field: &str, verifier: Option<&VerifierSpec>) -> Result<(), WyrdError> {
-        let invalid = |at: &str, reason: String| WyrdError::SpecInvalidOperator {
-            message: format!("{field}{at}: {reason}"),
-            details: serde_json::json!({ "field": format!("{field}{at}"), "reason": reason }),
-        };
-        let lookup = |name: &str| field_applies(name, verifier).then(String::new);
-        let template = |at: &str, value: &str| {
-            render_template(value, lookup).map_err(|reason| invalid(at, reason))
-        };
-        match &self.action {
-            OperatorAction::Notify {
-                channel:
-                    NotifyChannel::Slack {
-                        channel_id, text, ..
-                    },
-            } => {
-                if channel_id.trim().is_empty() {
-                    return Err(invalid(
-                        ".channel.channel_id",
-                        "must not be empty".to_owned(),
-                    ));
-                }
-                template(".channel.text", text).map(drop)
-            }
-            OperatorAction::Notify {
-                channel:
-                    NotifyChannel::PagerDuty {
-                        route,
-                        summary,
-                        dedup_key,
-                        ..
-                    },
-            } => {
-                if route.trim().is_empty() {
-                    return Err(invalid(".channel.route", "must not be empty".to_owned()));
-                }
-                template(".channel.summary", summary)?;
-                dedup_key
-                    .as_deref()
-                    .map_or(Ok(()), |key| template(".channel.dedup_key", key).map(drop))
-            }
-            OperatorAction::Http {
-                url,
-                headers,
-                body,
-                auth,
-                expect_status,
-                ..
-            } => {
-                template(".url", url)?;
-                if !url.starts_with('/') {
-                    operator_url_origin(url).map_err(|reason| invalid(".url", reason))?;
-                } else if auth.is_none() {
-                    return Err(invalid(
-                        ".url",
-                        "a path-only URL requires auth naming an http connection".to_owned(),
-                    ));
-                }
-                for (name, value) in headers {
-                    let at = format!(".headers.{name}");
-                    check_header_name(name).map_err(|reason| invalid(&at, reason))?;
-                    template(&at, value)?;
-                }
-                if let Some(HttpAuth::Header { name, .. }) = auth {
-                    check_header_name(name).map_err(|reason| invalid(".auth.name", reason))?;
-                    if headers.keys().any(|h| h.eq_ignore_ascii_case(name)) {
-                        return Err(invalid(
-                            ".auth.name",
-                            format!("header {name} is also authored in headers"),
-                        ));
-                    }
-                }
-                if let Some(body) = body {
-                    check_body_templates(body, &lookup)
-                        .map_err(|reason| invalid(".body", reason))?;
-                }
-                match expect_status {
-                    Some(status) if !(100..=599).contains(status) => Err(invalid(
-                        ".expect_status",
-                        format!("{status} is not an HTTP status"),
-                    )),
-                    _ => Ok(()),
-                }
-            }
+        match self {
+            Self::Destination(reaction) => match reaction.message.as_deref() {
+                Some(message) => check_template(field, ".message", message, verifier),
+                None => Ok(()),
+            },
+            Self::Http(action) => action.validate(field, verifier),
         }
     }
 }
 
-impl OperatorSpec {
-    /// The provider and name of the connection this Operator's credential
-    /// authority names, or `None` for unauthenticated HTTP.
-    #[must_use]
-    pub fn connection(&self) -> Option<(OperatorProvider, &ConnectionName)> {
-        match &self.action {
-            OperatorAction::Notify {
-                channel: NotifyChannel::Slack { connection, .. },
-            } => Some((OperatorProvider::Slack, connection)),
-            OperatorAction::Notify {
-                channel: NotifyChannel::PagerDuty { connection, .. },
-            } => Some((OperatorProvider::PagerDuty, connection)),
-            OperatorAction::Http {
-                auth: Some(auth), ..
-            } => Some((OperatorProvider::Http, auth.connection())),
-            OperatorAction::Http { auth: None, .. } => None,
-        }
-    }
-
-    /// Whether the stored connection authority `config` authorizes this
-    /// Operator.
-    ///
-    /// The one compatibility predicate registration and every delivery
-    /// attempt share. Slack and PagerDuty need only the matching provider; an
-    /// authenticated HTTP Operator additionally needs its literal URL origin
-    /// to equal the connection origin (a path-only URL takes the connection
-    /// origin and so always agrees) and its auth scheme (and custom header
-    /// name, case-insensitively) to equal the stored scheme.
-    #[must_use]
-    pub fn matches_authority(&self, config: &OperatorConnectionConfig) -> bool {
-        match (&self.action, config) {
-            (
-                OperatorAction::Notify {
-                    channel: NotifyChannel::Slack { .. },
-                },
-                OperatorConnectionConfig::Slack { .. },
-            )
-            | (
-                OperatorAction::Notify {
-                    channel: NotifyChannel::PagerDuty { .. },
-                },
-                OperatorConnectionConfig::PagerDuty {},
-            ) => true,
-            (
-                OperatorAction::Http {
-                    url,
-                    auth: Some(auth),
-                    ..
-                },
-                OperatorConnectionConfig::Http {
-                    origin,
-                    auth: scheme,
-                },
-            ) => {
-                let same_scheme = match (auth, scheme) {
-                    (HttpAuth::Bearer { .. }, HttpAuthScheme::Bearer)
-                    | (HttpAuth::Basic { .. }, HttpAuthScheme::Basic) => true,
-                    (HttpAuth::Header { name, .. }, HttpAuthScheme::Header { name: stored }) => {
-                        name.eq_ignore_ascii_case(stored)
-                    }
-                    _ => false,
-                };
-                same_scheme
-                    && (url.starts_with('/')
-                        || operator_url_origin(url).is_ok_and(|url| url == *origin))
-            }
-            _ => false,
-        }
-    }
-}
-
-/// The closed set of actions an Operator can perform.
+/// The resolved, non-secret action one dispatch delivers.
+///
+/// Frozen when the dispatch is created, so later destination edits never
+/// change a pending delivery or its retries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperatorAction {
     /// Send a typed notification.
     Notify {
-        /// Notification destination and payload.
+        /// Notification target and payload.
         channel: NotifyChannel,
     },
     /// Perform an HTTP request.
-    Http {
-        /// HTTP method.
-        method: HttpMethod,
-        /// URL template; its origin is literal and `{{field}}` placeholders may
-        /// appear only in the path and query. A template beginning with `/` is
-        /// path-only and is sent to the origin stored on the `auth`
-        /// connection, read at each attempt; it requires `auth`.
-        url: String,
-        /// Optional request headers; values are templates.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        headers: BTreeMap<String, String>,
-        /// Optional structured JSON body; string values are templates.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        body: Option<Value>,
-        /// Credential authority; omitted for an unauthenticated request.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        auth: Option<HttpAuth>,
-        /// Optional request timeout, clipped to [`MAX_ATTEMPT_SECONDS`].
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        timeout_seconds: Option<u32>,
-        /// Optional expected response status; any 2xx is accepted when omitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        expect_status: Option<u16>,
-    },
+    Http(HttpAction),
 }
 
-/// Typed notification destinations.
+impl OperatorAction {
+    /// The provider and name of the connection this action's credential
+    /// authority names, or `None` for unauthenticated HTTP.
+    #[must_use]
+    pub fn connection(&self) -> Option<(OperatorProvider, &ConnectionName)> {
+        match self {
+            Self::Notify { channel } => Some(channel.connection()),
+            Self::Http(action) => action.connection(),
+        }
+    }
+
+    /// Whether the stored connection authority `config` authorizes this
+    /// action.
+    ///
+    /// The one compatibility predicate declaration and every delivery attempt
+    /// share. Slack and PagerDuty need only the matching provider; an
+    /// authenticated HTTP action defers to [`HttpAction::matches_authority`].
+    #[must_use]
+    pub fn matches_authority(&self, config: &OperatorConnectionConfig) -> bool {
+        match self {
+            Self::Notify { channel } => channel.connection().0 == config.provider(),
+            Self::Http(action) => action.matches_authority(config),
+        }
+    }
+}
+
+/// One HTTP request sent when a verification reaction fires.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct HttpAction {
+    /// Optional human-readable purpose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// HTTP method.
+    pub method: HttpMethod,
+    /// URL template; its origin is literal and `{{field}}` placeholders may
+    /// appear only in the path and query. A template beginning with `/` is
+    /// path-only and is sent to the origin stored on the `auth` connection,
+    /// read at each attempt; it requires `auth`.
+    pub url: String,
+    /// Optional request headers; values are templates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Optional structured JSON body; string values are templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+    /// Credential authority; omitted for an unauthenticated request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<HttpAuth>,
+    /// Optional request timeout, clipped to [`MAX_ATTEMPT_SECONDS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u32>,
+    /// Optional expected response status; any 2xx is accepted when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_status: Option<u16>,
+    /// Optional execution limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<OperatorBudget>,
+}
+
+impl HttpAction {
+    /// Validate the connection-independent shape of this request.
+    ///
+    /// Checks every `{{field}}` template against the closed failure-context
+    /// field set; with `verifier`, a field that Verifier cannot supply is
+    /// refused too. It also requires a literal `https` (or loopback `http`)
+    /// URL origin with templates confined to its path and query, or a
+    /// `/`-prefixed path-only URL whose origin comes from the named `auth`
+    /// connection at delivery, refuses server-owned headers, and refuses a
+    /// custom auth header that is itself forbidden. Connection existence and
+    /// authority are checked by the server, which owns the tenant's
+    /// connections.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::SpecInvalidOperator`] naming `field` and the first
+    /// violation found, including a path-only URL without a named connection.
+    pub fn validate(&self, field: &str, verifier: Option<&VerifierSpec>) -> Result<(), WyrdError> {
+        let invalid = |at: &str, reason: String| invalid_operator(field, at, reason);
+        let template = |at: &str, value: &str| check_template(field, at, value, verifier);
+        template(".url", &self.url)?;
+        if !self.url.starts_with('/') {
+            operator_url_origin(&self.url).map_err(|reason| invalid(".url", reason))?;
+        } else if self.auth.is_none() {
+            return Err(invalid(
+                ".url",
+                "a path-only URL requires auth naming an http connection".to_owned(),
+            ));
+        }
+        for (name, value) in &self.headers {
+            let at = format!(".headers.{name}");
+            check_header_name(name).map_err(|reason| invalid(&at, reason))?;
+            template(&at, value)?;
+        }
+        if let Some(HttpAuth::Header { name, .. }) = &self.auth {
+            check_header_name(name).map_err(|reason| invalid(".auth.name", reason))?;
+            if self.headers.keys().any(|h| h.eq_ignore_ascii_case(name)) {
+                return Err(invalid(
+                    ".auth.name",
+                    format!("header {name} is also authored in headers"),
+                ));
+            }
+        }
+        if let Some(body) = &self.body {
+            check_body_templates(body, &|name| {
+                field_applies(name, verifier).then(String::new)
+            })
+            .map_err(|reason| invalid(".body", reason))?;
+        }
+        match self.expect_status {
+            Some(status) if !(100..=599).contains(&status) => Err(invalid(
+                ".expect_status",
+                format!("{status} is not an HTTP status"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The `http` connection this request authenticates with, or `None` when
+    /// it is unauthenticated.
+    #[must_use]
+    pub fn connection(&self) -> Option<(OperatorProvider, &ConnectionName)> {
+        self.auth
+            .as_ref()
+            .map(|auth| (OperatorProvider::Http, auth.connection()))
+    }
+
+    /// Whether the stored connection authority `config` authorizes this
+    /// request's credential.
+    ///
+    /// The literal URL origin must equal the connection origin (a path-only
+    /// URL takes the connection origin and so always agrees) and the auth
+    /// scheme (and custom header name, case-insensitively) must equal the
+    /// stored scheme. An unauthenticated request names no connection and
+    /// matches none.
+    #[must_use]
+    pub fn matches_authority(&self, config: &OperatorConnectionConfig) -> bool {
+        let (
+            Some(auth),
+            OperatorConnectionConfig::Http {
+                origin,
+                auth: scheme,
+            },
+        ) = (&self.auth, config)
+        else {
+            return false;
+        };
+        let same_scheme = match (auth, scheme) {
+            (HttpAuth::Bearer { .. }, HttpAuthScheme::Bearer)
+            | (HttpAuth::Basic { .. }, HttpAuthScheme::Basic) => true,
+            (HttpAuth::Header { name, .. }, HttpAuthScheme::Header { name: stored }) => {
+                name.eq_ignore_ascii_case(stored)
+            }
+            _ => false,
+        };
+        same_scheme
+            && (self.url.starts_with('/')
+                || operator_url_origin(&self.url).is_ok_and(|url| url == *origin))
+    }
+}
+
+/// Typed notification target: a connection, non-secret routing, and message
+/// templates.
+///
+/// A workspace destination stores one as its configuration; a dispatch freezes
+/// the effective one, with any binding message override applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -307,6 +308,56 @@ pub enum NotifyChannel {
     },
 }
 
+impl NotifyChannel {
+    /// The provider and connection name this target sends through.
+    #[must_use]
+    pub const fn connection(&self) -> (OperatorProvider, &ConnectionName) {
+        match self {
+            Self::Slack { connection, .. } => (OperatorProvider::Slack, connection),
+            Self::PagerDuty { connection, .. } => (OperatorProvider::PagerDuty, connection),
+        }
+    }
+
+    /// Validate this target's routing and templates.
+    ///
+    /// With `verifier`, a template field that Verifier cannot supply is
+    /// refused. With `message`, that override is checked in place of the
+    /// default message, exactly as delivery would use it.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::SpecInvalidOperator`] naming `field` when the
+    /// Slack channel or PagerDuty route is blank, or a template is malformed
+    /// or uses an unknown or inapplicable field.
+    pub fn validate(
+        &self,
+        field: &str,
+        verifier: Option<&VerifierSpec>,
+        message: Option<&str>,
+    ) -> Result<(), WyrdError> {
+        let (routing_at, routing, message_at, default) = match self {
+            Self::Slack {
+                channel_id, text, ..
+            } => (".channel_id", channel_id, ".text", text),
+            Self::PagerDuty { route, summary, .. } => (".route", route, ".summary", summary),
+        };
+        if routing.trim().is_empty() {
+            return Err(invalid_operator(
+                field,
+                routing_at,
+                "must not be empty".to_owned(),
+            ));
+        }
+        check_template(field, message_at, message.unwrap_or(default), verifier)?;
+        match self {
+            Self::PagerDuty {
+                dedup_key: Some(key),
+                ..
+            } => check_template(field, ".dedup_key", key, verifier),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// PagerDuty Events API v2 severities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -322,7 +373,7 @@ pub enum PagerDutySeverity {
     Info,
 }
 
-/// HTTP methods supported by an HTTP Operator action.
+/// HTTP methods supported by an HTTP reaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -378,7 +429,7 @@ impl HttpAuth {
     }
 }
 
-/// Operator execution limits.
+/// HTTP reaction execution limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -391,7 +442,7 @@ pub struct OperatorBudget {
     pub max_tool_calls: Option<u32>,
 }
 
-/// The bounded, immutable context every Operator invocation renders from.
+/// The bounded, immutable context every reaction renders from.
 ///
 /// Frozen on the dispatch row when a failed binding-created run, or a group
 /// execution whose verdict changed, settles, so every retry renders the same
@@ -409,7 +460,7 @@ pub struct OperatorFailureContext {
     pub execution_id: ExecutionId,
     /// The execution's canonical result.
     pub result_id: VerificationResultId,
-    /// The binding that configured this Operator.
+    /// The binding that configured this reaction.
     pub binding_id: BindingId,
     /// Exact Verifier Card UID.
     pub verifier_card_uid: CardUid,
@@ -491,8 +542,8 @@ impl DriftCounts {
     }
 }
 
-/// Whether template field `name` may be used by an Operator bound to
-/// `verifier`; every field applies to a standalone Operator (`None`).
+/// Whether template field `name` may be used by a reaction bound to
+/// `verifier`; every known field applies when no Verifier is known (`None`).
 ///
 /// `drift.*` fields apply only to a Verifier with exactly one drift check, so
 /// counts are never guessed across several checks; `group.*` fields apply
@@ -598,7 +649,7 @@ pub fn render_template(
     Ok(out)
 }
 
-/// The literal origin of an HTTP Operator URL template.
+/// The literal origin of an HTTP reaction URL template.
 ///
 /// The origin (scheme, host, port) precedes any placeholder, so registration
 /// can compare it with a connection's stored authority before any rendering.
@@ -616,6 +667,31 @@ pub fn operator_url_origin(url: &str) -> Result<HttpsOrigin, String> {
         return Err("templates may appear only in the URL path and query".to_owned());
     }
     HttpsOrigin::parse(origin).map_err(|error| error.to_string())
+}
+
+/// The refusal of one invalid reaction or destination field.
+fn invalid_operator(field: &str, at: &str, reason: String) -> WyrdError {
+    WyrdError::SpecInvalidOperator {
+        message: format!("{field}{at}: {reason}"),
+        details: serde_json::json!({ "field": format!("{field}{at}"), "reason": reason }),
+    }
+}
+
+/// Check one template's grammar and that every field applies to `verifier`.
+///
+/// # Errors
+/// Returns [`WyrdError::SpecInvalidOperator`] naming `field` and `at`.
+fn check_template(
+    field: &str,
+    at: &str,
+    template: &str,
+    verifier: Option<&VerifierSpec>,
+) -> Result<(), WyrdError> {
+    render_template(template, |name| {
+        field_applies(name, verifier).then(String::new)
+    })
+    .map(drop)
+    .map_err(|reason| invalid_operator(field, at, reason))
 }
 
 /// Refuse an empty, malformed, or server-owned header name.
@@ -659,16 +735,11 @@ mod tests {
 
     use super::*;
 
-    /// Parse one Operator spec from JSON.
+    /// Build an HTTP action with `url`, `headers`, and `auth`.
     ///
     /// # Panics
-    /// Panics when the fixture is not a valid Operator spec.
-    fn spec(value: Value) -> OperatorSpec {
-        serde_json::from_value(value).expect("test_setup: operator spec parses")
-    }
-
-    /// Build an HTTP Operator with `url`, `headers`, and `auth`.
-    fn http(url: &str, headers: Value, auth: Value) -> OperatorSpec {
+    /// Panics when the fixture is not a valid HTTP reaction.
+    fn http(url: &str, headers: Value, auth: Value) -> HttpAction {
         let mut value = serde_json::json!({
             "kind": "http", "method": "post", "url": url, "headers": headers,
             "body": { "text": "{{ summary }}", "ids": ["{{execution_id}}"] }
@@ -676,7 +747,10 @@ mod tests {
         if !auth.is_null() {
             value["auth"] = auth;
         }
-        spec(value)
+        match serde_json::from_value(value).expect("test_setup: reaction parses") {
+            Reaction::Http(action) => action,
+            Reaction::Destination(_) => panic!("test_setup: an http reaction"),
+        }
     }
 
     /// Known fields render; unknown and unterminated placeholders are refused.
@@ -692,8 +766,8 @@ mod tests {
     }
 
     /// Drift fields render from the frozen counts and apply only to a
-    /// binding whose Verifier has exactly one drift check; a standalone
-    /// Operator accepts every known field, and removed fields are unknown.
+    /// binding whose Verifier has exactly one drift check; without a
+    /// Verifier every known field is accepted, and removed fields are unknown.
     #[test]
     fn drift_fields_need_exactly_one_drift_check() {
         let counts = DriftCounts {
@@ -752,30 +826,43 @@ mod tests {
         }
     }
 
-    /// Slack, PagerDuty, and HTTP Operators validate; each violation is refused.
+    /// Destination targets, message overrides, and HTTP reactions validate; each
+    /// violation and the retired inline `notify` form are refused.
     #[test]
     fn validate_refuses_each_shape_violation() {
-        let slack = spec(serde_json::json!({
-            "kind": "notify",
-            "channel": { "kind": "slack", "connection": "ops-slack", "channel_id": "C1", "text": "{{verifier_ref}} failed" }
-        }));
-        assert!(slack.validate("spec", None).is_ok());
-        let bad_slack = spec(serde_json::json!({
-            "kind": "notify",
-            "channel": { "kind": "slack", "connection": "ops-slack", "channel_id": "C1", "text": "{{env.TOKEN}}" }
+        let channel = |value: Value| -> NotifyChannel {
+            serde_json::from_value(value).expect("test_setup: channel parses")
+        };
+        let slack = channel(serde_json::json!({
+            "kind": "slack", "connection": "ops-slack", "channel_id": "C1", "text": "{{env.TOKEN}}"
         }));
         assert_eq!(
-            bad_slack
-                .validate("spec", None)
+            slack
+                .validate("destination", None, None)
                 .expect_err("unknown field")
                 .code(),
             "WYRD_SPEC_400_INVALID_OPERATOR"
         );
-        let pager = spec(serde_json::json!({
-            "kind": "notify",
-            "channel": { "kind": "pager_duty", "connection": "pagerduty", "route": "team-a", "severity": "error", "summary": "{{summary}}" }
+        assert!(
+            slack
+                .validate("destination", None, Some("{{verifier_ref}} failed"))
+                .is_ok(),
+            "an override replaces the default message"
+        );
+        let pager = channel(serde_json::json!({
+            "kind": "pager_duty", "connection": "pagerduty", "route": " ", "severity": "error", "summary": "{{summary}}"
         }));
-        assert!(pager.validate("spec", None).is_ok());
+        assert!(pager.validate("destination", None, None).is_err());
+        let retired: Result<Reaction, _> = serde_json::from_value(serde_json::json!({
+            "kind": "notify",
+            "channel": { "kind": "slack", "connection": "ops-slack", "channel_id": "C1", "text": "failed" }
+        }));
+        assert!(retired.is_err(), "a binding names a destination instead");
+        let reaction: Reaction = serde_json::from_value(serde_json::json!({
+            "kind": "destination", "destination": "oncall", "message": "{{env.TOKEN}}"
+        }))
+        .expect("test_setup: reaction parses");
+        assert!(reaction.validate("spec", None).is_err());
 
         let auth =
             serde_json::json!({ "scheme": "header", "name": "X-Api-Key", "connection": "hooks" });

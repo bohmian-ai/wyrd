@@ -46,3 +46,20 @@ during verification were documentation and skill instructions only.
   [Forge writes](../../../crates/vala/bifrost-forge/src/forge/managed/vortex/writer.rs#L85)
   and [Oracle scans](../../../crates/vala/bifrost-execution/src/vortex_scan.rs#L864)
   use the same [registered session](../../../crates/vala/bifrost-storage/src/vortex/mod.rs#L310-L331).
+
+## Task reviews
+
+### TASK-001 — Direct execution (`PASS`)
+
+- **Base:** `verification-engine` (`3bf017a56b`) · **Reviewer:** Codex `gpt-6.3-astra` medium (read-only)
+- **Covered:** REQ-001, REQ-002, REQ-007, REQ-010 (all 4 acceptance items).
+- **Evidence:** `dev:test -- vala-verify 'test(/^engine::/)'` (4/4), focused `server_verification` journeys (`pg_direct_execution::*` 5/5 + `pg_verification_routes` direct refusal/deadline/ingress 5/5), `dev:lint -- vala-verify`, `dev:lint -- wyrd-server-verification`, `cargo check --locked -p wyrd-server-verification --tests`, `cargo fmt --all -- --check`. Diagnostic `VerificationControl::execute` future size = `5360` bytes (`dev:test`).
+- **Hot-path waits (moved/added, all matched to sanctioned bases):**
+  - PostgreSQL target resolution (`VerifierCardCache::resolve_direct`): existing sanctioned read-through lookup on cache miss, shared across concurrent callers (including failures) with zero warm SQL statements.
+  - PostgreSQL ingress policy: existing sanctioned cold policy read, bounded by the arrival deadline.
+  - Scribe (`ScribeRecording`): nonblocking two-item reservation and synchronous staging into the existing asynchronous outbox; zero acknowledgement wait.
+  - Object storage / Vault: zero added or moved waits; existing scoped executor operations unchanged.
+  - Locks: zero synchronous locks held across `.await`.
+- **Benchmarks:** Explicitly excluded by approved `spec.md` (`REQ-010`, *"No new baseline, verification benchmark or repository-wide gate here"*) and maintainer instruction for this change packet.
+- **Remediation closed before PASS:** shared in-flight failed target lookups without caching errors (`cache.rs`), generic `ExecutionResources::scope<F, T>` (`engine.rs`, `direct.rs`, `blocks.rs`, `runner.rs`, `pg_gateway_tests.rs`), physical evidence payload assertions (`pg_direct_execution.rs`), and `MemoryResources::new` `# Panics` rustdoc (`engine/tests.rs`).
+- **Limits:** Pre-existing `ui:build:spa` (`pnpm-workspace.yaml`) and 3 `citation_precision` failures in `vala-verify::blocks::engine::tests` are unrelated; local trunk commit on `verification-engine` only (CI/PR/merge approval remain separate).

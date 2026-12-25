@@ -490,7 +490,6 @@ impl BifrostAppender {
                 row_block_size: None,
                 compression_preset: None,
                 parallel_encode: false,
-                shared_onpair_parsers: None,
                 two_layer_compact: true,
             },
         )?;

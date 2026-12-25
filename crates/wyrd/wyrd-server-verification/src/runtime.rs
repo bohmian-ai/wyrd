@@ -26,6 +26,7 @@ use wyrd_server_foundation::EngineWorker;
 use wyrd_server_outbox::ScribeOutbox;
 
 use crate::cache::VerifierCardCache;
+use crate::control::service::{HostedEngine, ScribeRecording};
 use crate::hosted::blocks::HostedBlocks;
 use crate::submissions::{SubmissionOutbox, SubmissionSink};
 
@@ -43,14 +44,16 @@ use crate::runner::VerifierRunner;
 use crate::scheduler::VerificationScheduler;
 
 /// The process's verification capabilities shared by request handlers and
-/// the runtime: hosted Verifier blocks, the acknowledged-submission queue
+/// the runtime: the one verification engine over the hosted Verifier
+/// blocks, the acknowledged-submission queue
 /// writer with its resolved-target cache, Operator connection keys, and
 /// runtime liveness.
 pub struct Verification {
     /// Liveness of the composed runtime capabilities, read by readiness.
     pub health: Arc<VerificationHealth>,
-    /// Hosted Verifier blocks; `None` where this process runs no Verifier.
-    blocks: Option<Arc<HostedBlocks>>,
+    /// The process's one verification engine, which holds the hosted
+    /// Verifier blocks; `None` where this process runs no Verifier.
+    engine: Option<HostedEngine>,
     /// Queue writer of submissions whose inputs Scribe acknowledged; its
     /// sink owns the resolved verification target cache.
     submissions: Arc<SubmissionOutbox>,
@@ -60,9 +63,9 @@ pub struct Verification {
 }
 
 impl Verification {
-    /// Capabilities over `postgres`, recording admission-time cancellations
-    /// on `scribe`, hosting `blocks`, and closing queued executions
-    /// `execution_timeout` after admission.
+    /// Capabilities over `postgres`, recording direct executions and
+    /// admission-time cancellations on `scribe`, hosting `blocks`, and
+    /// closing queued executions `execution_timeout` after admission.
     ///
     /// # Panics
     /// Panics when called outside a Tokio runtime, because the submission
@@ -76,16 +79,27 @@ impl Verification {
     ) -> Self {
         Self {
             health: Arc::default(),
-            blocks: blocks.map(Arc::new),
+            engine: blocks.map(|blocks| {
+                HostedEngine::new(Arc::new(blocks), ScribeRecording::new(Arc::clone(&scribe)))
+            }),
             submissions: SubmissionSink::outbox(postgres, scribe),
             execution_timeout,
         }
     }
 
+    /// The process's verification engine, when this process runs Verifiers.
+    #[must_use]
+    pub(crate) const fn engine(&self) -> Option<&HostedEngine> {
+        self.engine.as_ref()
+    }
+
     /// The hosted Verifier blocks, when this process runs Verifiers.
     #[must_use]
     pub const fn blocks(&self) -> Option<&Arc<HostedBlocks>> {
-        self.blocks.as_ref()
+        match &self.engine {
+            Some(engine) => Some(engine.resources()),
+            None => None,
+        }
     }
 
     /// The acknowledged-submission queue writer.
@@ -114,7 +128,7 @@ impl Verification {
         postgres: &wyrd_sql::WyrdPostgres,
         shutdown: CancellationToken,
     ) -> Option<EngineWorker> {
-        self.blocks.as_ref()?;
+        self.engine.as_ref()?;
         let postgres = postgres.clone();
         let targets = self.verifier_cards();
         Some((
@@ -127,7 +141,7 @@ impl Verification {
     /// see [`HostedBlocks::shutdown`]. Returns whether everything settled,
     /// trivially when no blocks are hosted.
     pub async fn close_hosted(&self, deadline: tokio::time::Instant) -> bool {
-        match &self.blocks {
+        match self.blocks() {
             Some(blocks) => blocks.shutdown(deadline).await,
             None => true,
         }

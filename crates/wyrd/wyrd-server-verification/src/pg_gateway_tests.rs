@@ -485,7 +485,7 @@ async fn critical_pressure_cancels_the_execution_a_model_call_belongs_to() {
                 .await
                 .map_err(|error| EngineError::Busy(error.to_string()))
             });
-            crate::hosted::blocks::as_one_operation(&state, tenant, None, call).await
+            crate::hosted::blocks::as_one_operation(&state, tenant, call).await
         }
     });
     dispatched.recv().await.expect("the call dispatches");

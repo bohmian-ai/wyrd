@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use vala_verify::InMemoryTraceSource;
 use vala_verify::blocks::{
     ActionExecutor, AgentExecutor, BlockClock, BlockError, CallInput, CallValue, CheckExecutor,
-    Checkpoints, DriftChecks, EngineError, EvidenceReader, VerificationEngine,
+    Checkpoints, DriftChecks, EngineError, EvidenceReader, VerificationGraph,
 };
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
@@ -1998,7 +1998,7 @@ fn agent_engine(
     model: &Arc<dyn Provider>,
     sandbox: &Arc<Sandbox>,
     recorded: Vec<InvocationRecord>,
-) -> VerificationEngine {
+) -> VerificationGraph {
     let limits = saturable();
     let evidence = Arc::new(
         TenantEvidence::new(
@@ -2031,7 +2031,7 @@ fn agent_engine(
         ))
         .with_evidence(evidence as Arc<dyn EvidenceReader>),
     );
-    VerificationEngine::new(
+    VerificationGraph::new(
         Arc::clone(&agent) as Arc<dyn ActionExecutor>,
         agent as Arc<dyn CheckExecutor>,
         Arc::new(InMemoryTraceSource::new()),

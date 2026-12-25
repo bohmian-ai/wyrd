@@ -1,7 +1,10 @@
 //! The Verifier engine.
 //!
-//! [`blocks`] runs building-block Verifier specs: steps, requirements,
-//! checks, and the `decide` rule, producing one verification result.
+//! [`VerificationEngine`] is the one process handle: it admits, executes and
+//! records each direct request over the host's [`ExecutionResources`] and
+//! [`VerificationRecording`]. [`blocks`] runs one execution's
+//! building-block Verifier spec: steps, requirements, checks, and the
+//! `decide` rule, producing one verification result.
 //!
 //! ## Engine boundary
 //!
@@ -13,18 +16,24 @@
 //!
 //! ## Public surface
 //!
-//! - `blocks` - the engine, its executor seams and drift evidence.
+//! - [`VerificationEngine`] - the process engine and its host contracts.
+//! - `blocks` - the execution graph, its executor seams and drift evidence.
 //! - `operators` - runtime semantics for the `ComparisonOperator` catalog.
 //! - `trace_source` - `TraceSource` trait plus in-memory impl.
 
 mod assertion;
 pub mod blocks;
+mod engine;
 pub mod error;
 mod jsonpath;
 pub mod operators;
 pub mod trace_source;
 mod walk;
 
+pub use engine::{
+    DirectError, DirectRecord, DirectTarget, ExecutionResources, VerificationEngine,
+    VerificationRecording,
+};
 pub use error::ExecError;
 pub use operators::{OperatorVerdict, evaluate_operator};
 pub use trace_source::{InMemoryTraceSource, TraceSource, TraceUnavailable};

@@ -715,9 +715,9 @@ impl RunState {
     /// into `store`.
     pub fn restore(
         &self,
-        engine: vala_verify::blocks::VerificationEngine,
+        engine: vala_verify::blocks::VerificationGraph,
         store: Arc<dyn vala_verify::blocks::Checkpoints>,
-    ) -> vala_verify::blocks::VerificationEngine {
+    ) -> vala_verify::blocks::VerificationGraph {
         engine.with_checkpoints(store, &self.writer.lock().state)
     }
 

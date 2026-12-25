@@ -1,6 +1,6 @@
 //! The Verifier driver: data preparation, then judgments, then one verdict.
 //!
-//! [`VerificationEngine::run`] walks the stages [`VerifierSpec::plan`]
+//! [`VerificationGraph::run`] walks the stages [`VerifierSpec::plan`]
 //! derives from references and `depends_on`. Within a stage, every runnable
 //! step's action runs concurrently under the engine's concurrency bound;
 //! after the stage's actions settle, their step requirements are judged, so a
@@ -240,7 +240,7 @@ pub enum EngineError {
     #[error("the verification input is too large: {0}")]
     InputTooLarge(String),
     /// The host cannot read the evidence metadata admission needs now, or,
-    /// on an engine built [`VerificationEngine::with_unlanded_traces_deferred`],
+    /// on an engine built [`VerificationGraph::with_unlanded_traces_deferred`],
     /// a declared trace has not landed yet. No verdict exists, so the whole
     /// execution may run again later.
     #[error("the verification evidence cannot be admitted now: {0}")]
@@ -260,12 +260,12 @@ pub enum EngineError {
     },
 }
 
-/// The engine of one Verifier execution, composed from injected capabilities.
+/// The graph of one Verifier execution, composed from injected capabilities.
 ///
 /// Built per execution with executors that carry the accepted caller
 /// authority. Cloning shares the same executors and concurrency bound.
 #[derive(Clone)]
-pub struct VerificationEngine {
+pub struct VerificationGraph {
     /// Runs step actions.
     actions: Arc<dyn ActionExecutor>,
     /// Runs Agent and code checks.
@@ -372,7 +372,7 @@ type TraceReads = Arc<
     >,
 >;
 
-impl VerificationEngine {
+impl VerificationGraph {
     /// An engine running at most `concurrency` blocks at once, with no
     /// scheduled drift evidence.
     ///

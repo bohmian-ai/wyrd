@@ -4,13 +4,13 @@
 //! sandbox pool and one set of workspaces charged to the process ledgers
 //! only while in use, model-call permits for each [`ExecutionMode`], the
 //! direct execution permits, and the Deployment limits — and builds one
-//! [`VerificationEngine`] per execution. Direct and queued executions share
+//! [`VerificationGraph`] per execution. Direct and queued executions share
 //! the pool and workspaces; nothing is reserved for either, and a deployment
 //! that needs direct work isolated runs it on its own `direct` target.
-//! Each engine's executors are bound to that execution's accepted caller and
+//! Each graph's executors are bound to that execution's accepted caller and
 //! pinned evidence, so interleaved executions never share authority,
 //! evidence, or a workspace. Direct verification and the queued runner both
-//! build their engine here, which keeps one execution path for every caller.
+//! build their graph here, which keeps one execution path for every caller.
 //!
 //! The engine records every block's run interval on the execution's
 //! [`BlockClock`], so `wyrd_verification_verifier_seconds` holds the
@@ -30,7 +30,7 @@ use tokio::time::Instant;
 use vala_verify::blocks::{
     ActionExecutor, ActionOutput, AgentCardResolver, AgentExecutor, AgentToolset, BlockCall,
     BlockClock, BlockError, CallInput, CheckExecutor, CheckOutput, DriftChecks, EvidenceReader,
-    PromptCardResolver, ToolSession, VerificationEngine,
+    PromptCardResolver, ToolSession, VerificationGraph,
 };
 use vala_verify::{TraceSource, TraceUnavailable};
 use wyrd_spec::auth::CardPermissionScope;
@@ -99,7 +99,7 @@ pub struct Execution<'a> {
     /// The Card and application Run model calls are attributed to.
     pub subject: GatewayCallContext,
     /// Whether a not-yet-landed trace stops the attempt so the queue can
-    /// retry it ([`VerificationEngine::with_unlanded_traces_deferred`]),
+    /// retry it ([`VerificationGraph::with_unlanded_traces_deferred`]),
     /// rather than judging the trace check inconclusive.
     pub defer_unlanded_traces: bool,
     /// The resolved drift evidence of a scheduled window.
@@ -210,11 +210,11 @@ impl HostedBlocks {
         &self.limits
     }
 
-    /// Build the engine of one execution over `state`, with the model-call
+    /// Build the graph of one execution over `state`, with the model-call
     /// permits of `execution.mode`.
     ///
     /// Setup binds the execution once: its evidence reader, which admits the
-    /// evidence the engine run pins before any block runs, its code executor,
+    /// evidence the graph run pins before any block runs, its code executor,
     /// and an [`ExecutionBinding`] holding the accepted caller, Verifier,
     /// attribution, route overrides, and hosted capacity. The Agent executor,
     /// its registry, built-in tools, gateway caller, and the trace reader are
@@ -226,11 +226,7 @@ impl HostedBlocks {
     /// of its mode's model-call permits while it goes through the in-process
     /// gateway as that caller, attributed to `execution.subject`. Every
     /// block's run interval is recorded on `execution.clock`.
-    pub fn engine(
-        &self,
-        state: &VerificationState,
-        execution: Execution<'_>,
-    ) -> VerificationEngine {
+    pub fn engine(&self, state: &VerificationState, execution: Execution<'_>) -> VerificationGraph {
         let caller = execution.caller;
         let evidence = TenantEvidence::new(
             state.clone(),
@@ -267,7 +263,7 @@ impl HostedBlocks {
             binding: Arc::clone(&binding),
             agent: OnceLock::new(),
         });
-        let engine = VerificationEngine::new(
+        let engine = VerificationGraph::new(
             Arc::clone(&blocks) as Arc<dyn ActionExecutor>,
             blocks,
             binding,
@@ -337,42 +333,57 @@ struct ExecutionBinding {
 /// admissions all join it: their bytes count as the execution's, and under
 /// critical pressure the execution is cancelled as a whole.
 ///
-/// With `admit_by`, the execution starts only once process pressure admits
-/// new Verification work of `tenant`, waiting no later than `admit_by`; a
-/// queued execution passes the current instant, so it defers at once
-/// rather than reading its inputs into a paused process. Without it the
-/// execution starts unconditionally and its nested owners bound their own
-/// admission waits.
+/// The execution starts unconditionally and its nested owners bound their
+/// own admission waits; [`as_admitted_operation`] waits for pressure first.
+/// `run`'s output is returned untouched.
 ///
 /// Pressure choosing the execution as its victim cancels it through
 /// [`cancellable`], which refuses the running block, so the engine itself
 /// ends the attempt as a capacity refusal.
-///
-/// # Errors
-/// Returns `run`'s error, or [`EngineError::Busy`] when pressure did not
-/// admit the execution by `admit_by`.
-pub async fn as_one_operation<T>(
+pub async fn as_one_operation<F: Future>(
     state: &VerificationState,
     tenant: wyrd_spec::ids::DataTenantId,
-    admit_by: Option<tokio::time::Instant>,
-    run: impl Future<Output = Result<T, vala_verify::blocks::EngineError>>,
-) -> Result<T, vala_verify::blocks::EngineError> {
+    run: F,
+) -> F::Output {
     let victim = Some(tokio_util::sync::CancellationToken::new());
-    let workloads = state.resources.workloads();
-    let operation = match admit_by {
-        None => workloads.begin(Workload::Verification, Some(tenant), victim),
-        Some(deadline) => tokio::time::timeout_at(
-            deadline,
-            workloads.admit(Workload::Verification, Some(tenant), victim),
-        )
-        .await
-        .map_err(|_| {
-            vala_verify::blocks::EngineError::Busy(
-                "process memory pressure pauses new executions".to_owned(),
-            )
-        })?,
-    };
+    let operation = state
+        .resources
+        .workloads()
+        .begin(Workload::Verification, Some(tenant), victim);
     operation.scope(run).await
+}
+
+/// Runs `run` as [`as_one_operation`] does, but only once process pressure
+/// admits new Verification work of `tenant`, waiting no later than
+/// `admit_by`.
+///
+/// A queued execution passes the current instant, so it defers at once
+/// rather than reading its inputs into a paused process.
+///
+/// # Errors
+/// Returns [`EngineError::Busy`](vala_verify::blocks::EngineError::Busy)
+/// when pressure did not admit the execution by `admit_by`.
+pub async fn as_admitted_operation<F: Future>(
+    state: &VerificationState,
+    tenant: wyrd_spec::ids::DataTenantId,
+    admit_by: Instant,
+    run: F,
+) -> Result<F::Output, vala_verify::blocks::EngineError> {
+    let victim = Some(tokio_util::sync::CancellationToken::new());
+    let operation = tokio::time::timeout_at(
+        admit_by,
+        state
+            .resources
+            .workloads()
+            .admit(Workload::Verification, Some(tenant), victim),
+    )
+    .await
+    .map_err(|_| {
+        vala_verify::blocks::EngineError::Busy(
+            "process memory pressure pauses new executions".to_owned(),
+        )
+    })?;
+    Ok(operation.scope(run).await)
 }
 
 /// Run one block of the current execution, refused as
@@ -653,7 +664,7 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
         let telemetry = ExecutionTelemetry::start(ExecutionMode::Direct, None);
         let blocks = Arc::new(Slow);
-        let engine = VerificationEngine::new(
+        let engine = VerificationGraph::new(
             Arc::clone(&blocks) as Arc<dyn ActionExecutor>,
             blocks,
             Arc::new(vala_verify::InMemoryTraceSource::new()),
@@ -718,7 +729,7 @@ mod tests {
         let before = timing::snapshot();
         let telemetry = ExecutionTelemetry::start(ExecutionMode::Direct, None);
         let blocks = Arc::new(Slow);
-        let engine = VerificationEngine::new(
+        let engine = VerificationGraph::new(
             Arc::clone(&blocks) as Arc<dyn ActionExecutor>,
             blocks,
             Arc::new(vala_verify::InMemoryTraceSource::new()),
@@ -996,7 +1007,7 @@ mod pg_tests {
             let output = payload(bytes);
             let action = Arc::new(Prebuilt(Mutex::new(Some(output.clone()))));
             let (outcome, allocated) = CountingAllocator::measure(|| {
-                let engine = VerificationEngine::new(
+                let engine = VerificationGraph::new(
                     Arc::clone(&action) as Arc<dyn ActionExecutor>,
                     action,
                     Arc::new(InMemoryTraceSource::new()),

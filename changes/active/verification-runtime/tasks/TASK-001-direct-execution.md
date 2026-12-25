@@ -1,7 +1,7 @@
 ---
 id: TASK-001
 kind: implementation
-status: proposed
+status: done
 spec: SPEC-verification-runtime
 spec_revision: 1
 requirements: [REQ-001, REQ-002, REQ-007, REQ-010]

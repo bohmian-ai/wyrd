@@ -379,8 +379,8 @@ fn engine(
     script: &Arc<Script>,
     traces: InMemoryTraceSource,
     concurrency: usize,
-) -> VerificationEngine {
-    VerificationEngine::new(
+) -> VerificationGraph {
+    VerificationGraph::new(
         Arc::clone(script) as Arc<dyn ActionExecutor>,
         Arc::clone(script) as Arc<dyn CheckExecutor>,
         Arc::new(traces),
@@ -400,7 +400,7 @@ fn engine(
 /// # Panics
 /// Panics when `inputs` is not an object or a key is not a valid slot name.
 async fn run(
-    engine: &VerificationEngine,
+    engine: &VerificationGraph,
     spec: &Arc<VerifierSpec>,
     inputs: Value,
 ) -> Result<Retained<ExecutedOutcome>, EngineError> {
@@ -3276,7 +3276,7 @@ async fn trace_checks_share_one_attempt_read() {
         ..CountingTraces::default()
     });
     let script = Arc::new(Script::default());
-    let engine = VerificationEngine::new(
+    let engine = VerificationGraph::new(
         Arc::clone(&script) as Arc<dyn ActionExecutor>,
         Arc::clone(&script) as Arc<dyn CheckExecutor>,
         Arc::clone(&traces) as Arc<dyn TraceSource>,
@@ -3322,7 +3322,7 @@ async fn unlanded_traces_defer_only_a_deferring_engine() {
     let late = TraceId::from_hex("1af7651916cd43dd8448eb211c80319c").expect("trace");
     let script = Arc::new(Script::default());
     let engine = |traces: Arc<dyn TraceSource>| {
-        VerificationEngine::new(
+        VerificationGraph::new(
             Arc::clone(&script) as Arc<dyn ActionExecutor>,
             Arc::clone(&script) as Arc<dyn CheckExecutor>,
             traces,

@@ -746,19 +746,16 @@ impl VerifierRunner {
         if !run.claimed_before {
             return Ok((0, ExecutionState::fresh()));
         }
-        let recovered = crate::hosted::blocks::as_one_operation(
+        let recovered = crate::hosted::blocks::as_admitted_operation(
             &self.state,
             tenant,
-            Some(tokio::time::Instant::now()),
+            tokio::time::Instant::now(),
             async {
-                let recovered = async {
-                    let query = self
-                        .reader(tenant, system, served)
-                        .await
-                        .map_err(|error| StateError::Unavailable(error.to_string()))?;
-                    RunState::accepted(execution_id, &InputResolver::new(&query, None)).await
-                };
-                Ok(recovered.await)
+                let query = self
+                    .reader(tenant, system, served)
+                    .await
+                    .map_err(|error| StateError::Unavailable(error.to_string()))?;
+                RunState::accepted(execution_id, &InputResolver::new(&query, None)).await
             },
         )
         .await;
@@ -818,11 +815,11 @@ impl VerifierRunner {
         };
         // The whole attempt, input reads included, is one operation that
         // pressure admits now or defers.
-        let engine = Box::pin(crate::hosted::blocks::as_one_operation(
+        let engine = Box::pin(crate::hosted::blocks::as_admitted_operation(
             &self.state,
             tenant,
-            Some(tokio::time::Instant::now()),
-            async { Ok(engine.await) },
+            tokio::time::Instant::now(),
+            engine,
         ));
         let outcome = tokio::time::timeout_at(
             state.deadline(),

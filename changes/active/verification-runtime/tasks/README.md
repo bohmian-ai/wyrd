@@ -77,13 +77,17 @@ selections, simulated successful journeys or missing services.
   Use `check:deps` for changed edges and `lint:workspace:governance` for
   new manifests and moved Rust files. For evaluation and history inspect
   `-e normal,build,dev` separately and run the moved tests in isolation.
-- **Moved hot paths** — Apply REQ-007 to the changed calls only. Compare
-  optimized calls with direct calls to the same concrete implementation
-  for every listed cost. Report enclosing future sizes in bytes for
-  diagnosis. Account for each PostgreSQL, Scribe, object storage and
-  Vault wait against its authorized purpose. No added wait, read wave,
-  statement or request. Keep generic work at host calls, heavyweight logic
-  concrete and locks outside awaits. Keep shared charges with buffers.
+- **Moved hot paths** — Apply REQ-007 to the changed calls only. Perform
+  this check via source/type-level audit (comparing monomorphized calls
+  against direct calls to the same concrete implementation for every listed
+  cost) and, when reporting enclosing future sizes in bytes, measure
+  `std::mem::size_of_val` in `dev:test` on the existing workspace target.
+  Do not run `--release` / `--profile release*` builds, benchmarks, or
+  throwaway `/tmp` Cargo projects. Account for each PostgreSQL, Scribe,
+  object storage and Vault wait against its authorized purpose. No added
+  wait, read wave, statement or request. Keep generic work at host calls,
+  heavyweight logic concrete and locks outside awaits. Keep shared charges
+  with buffers.
 - **Every merge** — REQ-010 applies throughout. Update Rust consumers
   and fixtures with each move. Add every operation to both the hosted and
   in-memory implementations with its first consumer. No stubs. Remove

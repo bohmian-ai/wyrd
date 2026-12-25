@@ -6,16 +6,14 @@
 //! authorization, audit, tenancy, idempotency, and error mapping have exactly
 //! one implementation.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::Utc;
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument as _;
-use vala_verify::blocks::{DriftChecks, EngineError};
-use wyrd_runtime::outbox::{OutboxFull, Reservation};
+use vala_verify::DirectError;
+use wyrd_runtime::outbox::OutboxFull;
 use wyrd_runtime::permission::Action;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_runtime::{AcceptedAuthority, Permission};
@@ -31,7 +29,7 @@ use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::{SpanId, TraceId};
 use wyrd_spec::verification::execution::{
     EnqueueVerificationResponse, EvidencePlanRequest, EvidencePlanResponse, EvidenceUpload,
-    ExecutedOutcome, GithubDelivery, GithubDeliveryStatus, OutcomeDetails, VerificationDetails,
+    GithubDelivery, GithubDeliveryStatus, OutcomeDetails, VerificationDetails,
     VerificationExecutionState, VerificationRequest, VerificationResult,
 };
 use wyrd_spec::verification::report::{
@@ -50,11 +48,11 @@ use wyrd_sql::queries::verifier_executions::{
 use crate::cache::{Db, Target};
 use crate::domain_state::VerificationState;
 use crate::github_delivery::GithubDeliveries;
-use crate::hosted::blocks::{Execution, HostedBlocks};
+use crate::hosted::blocks::HostedBlocks;
 use crate::inputs::InputResolver;
 use crate::results::{InputRecord, ResultPayloadBuilder, ResultPayloadError, ResultRun};
 use crate::submissions::{AdmissionReply, Queued};
-use crate::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
+use crate::telemetry::{ExecutionMode, ExecutionTelemetry};
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::SystemReadAuthority;
 use wyrd_server_auth::audit;
@@ -64,17 +62,20 @@ use wyrd_server_foundation::registry_db_error;
 use wyrd_server_github::presentation::{inspect, retained_extraction};
 use wyrd_server_http::middleware::edge_timeout::EdgeTimer;
 use wyrd_server_http::middleware::metrics::RequestArrival;
-use wyrd_server_outbox::GatewayCallContext;
-use wyrd_server_outbox::{ScribeSink, ScribeWrite};
+use wyrd_server_outbox::ScribeWrite;
 use wyrd_server_registry::storage::inventory::ObjectInventory;
 use wyrd_server_registry::storage::routes::minting_storage_caller;
 
 mod approvals;
+mod direct;
 mod evidence;
 mod feedback;
 mod inspection;
 
+pub(crate) use direct::{HostedEngine, ScribeRecording};
 pub(crate) use inspection::{InputDownload, Presented};
+
+use direct::DirectCall;
 
 /// Audit operation of a binding status read.
 const GET_BINDING: &str = "verification.binding.read";
@@ -679,281 +680,28 @@ impl<'a> VerificationControl<'a> {
         self.state.settings.role.require_direct(EXECUTE)?;
         let arrived = arrival.map_or_else(std::time::Instant::now, RequestArrival::instant);
         let telemetry = ExecutionTelemetry::start(ExecutionMode::Direct, Some(arrived));
-        let (label, result) = self
-            .run_direct(
-                caller,
-                request,
-                edge_timer,
-                &telemetry,
-                tokio::time::Instant::from_std(arrived),
-            )
-            .await;
+        let call = DirectCall {
+            control: self,
+            caller,
+            edge_timer,
+            telemetry: &telemetry,
+        };
+        let admitted = match self.state.verification.engine() {
+            None => Err(DirectError::Unavailable(Self::unavailable())),
+            Some(engine) => environment_tag(&request)
+                .map(|()| engine)
+                .map_err(DirectError::Refused),
+        };
+        let result = match admitted {
+            Ok(engine) => engine.execute(&call, request, arrived.into()).await,
+            Err(error) => Err(error),
+        };
+        let label = result
+            .as_ref()
+            .map_or_else(DirectError::outcome, |_| "completed");
         tracing::Span::current().record("outcome", label);
         telemetry.finish(label, label != "completed");
-        result
-    }
-
-    /// The body of [`execute`](Self::execute), timed by `telemetry`: admit,
-    /// load, run the engine, and stage, all within `verify_timeout` of
-    /// `arrived`. Returns the outcome label the
-    /// profile is emitted under beside the result; a request refused before
-    /// the engine ran is `refused`, or `unavailable` when this process hosts
-    /// no Verifier blocks.
-    ///
-    /// # Errors
-    /// The returned result carries every refusal [`execute`](Self::execute)
-    /// documents: subject admission and staging capacity before the target
-    /// loads, then target, environment, engine, deadline, and staging
-    /// failures, each paired with its outcome label.
-    async fn run_direct(
-        &self,
-        caller: &Caller,
-        mut request: VerificationRequest,
-        edge_timer: Option<&EdgeTimer>,
-        telemetry: &ExecutionTelemetry,
-        arrived: tokio::time::Instant,
-    ) -> (&'static str, Result<VerificationResult, WyrdError>) {
-        let blocks = match self.blocks() {
-            Ok(blocks) => blocks,
-            Err(error) => return ("unavailable", Err(error)),
-        };
-        let timeout = blocks.limits().verify_timeout;
-        let deadline = arrived + timeout;
-        let timed_out = || {
-            (
-                "timed_out",
-                Err(WyrdError::VerificationExecutionTimedOut {
-                    message: "the Verifier exceeded the direct execution deadline".to_owned(),
-                    details: serde_json::json!({ "deadline_seconds": timeout.as_secs() }),
-                }),
-            )
-        };
-        let execution_id = ExecutionId::new_v7();
-        tracing::Span::current().record("execution_id", tracing::field::display(execution_id));
-        let resource = format!(
-            "verifier:{}/subject:{}/execution:{execution_id}",
-            request.verifier_card_uid, request.card_uid
-        );
-        if let Err(error) = environment_tag(&request) {
-            return ("refused", Err(error));
-        }
-        // The exact Verifier's family scopes `verifier:run`, so the target
-        // resolves first: a warm hit is memory only, a miss one statement.
-        let target = match tokio::time::timeout_at(
-            deadline,
-            telemetry.phase(
-                Phase::Load,
-                self.resolve(caller, &request)
-                    .instrument(tracing::debug_span!("verification.load")),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(target)) => target,
-            // As enqueue does, a target that does not resolve reveals its
-            // reason only to a caller holding run authority somewhere; any
-            // other caller is refused exactly as at a registered target.
-            Ok(Err(error)) => {
-                let admitted = self.authorize_verifier(
-                    caller,
-                    Permission::verifier_run_any(),
-                    EXECUTE,
-                    &resource,
-                );
-                return ("refused", Err(admitted.err().unwrap_or(error)));
-            }
-            Err(_) => return timed_out(),
-        };
-        let verifier_scope =
-            CardPermissionScope::exact(&target.verifier, request.verifier_card_uid.clone());
-        let admitted = telemetry.time(Phase::Admit, || {
-            self.authorize_verifier(
-                caller,
-                Permission::verifier_run(verifier_scope.clone()),
-                EXECUTE,
-                &resource,
-            )?;
-            // The inputs and result rows, reserved before any work is done.
-            self.state
-                .bifrost
-                .scribe_outbox()
-                .reserve(2)
-                .map_err(staging_full)
-        });
-        let staged = match admitted {
-            Ok(staged) => staged,
-            Err(error) => return ("refused", Err(error)),
-        };
-        // Results and pinned inputs are Bifrost rows staged on the outbox.
-        // A cold policy read spends the same arrival deadline.
-        match tokio::time::timeout_at(
-            deadline,
-            self.state.admit(
-                caller.data_tenant_id,
-                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
-            ),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return ("refused", Err(error)),
-            Err(_) => return timed_out(),
-        }
-        let Some(_admitted) = blocks.admit_direct() else {
-            return (
-                "unavailable",
-                Err(WyrdError::ServiceUnavailable {
-                    message: "every direct verification execution slot is in use".to_owned(),
-                    details: serde_json::json!({ "reason": "direct_executions" }),
-                }),
-            );
-        };
-        if let Some(edge_timer) = edge_timer {
-            edge_timer.hand_off();
-        }
-        let Some(system) = target.system_principal else {
-            return (
-                "errored",
-                Err(WyrdError::internal(
-                    "the tenant has no active SYSTEM principal to execute the Verifier",
-                )),
-            );
-        };
-        let executor = caller.clone().executed_by_system(system);
-        let started_at = Utc::now();
-        // The Verifier's own `limits.timeout_seconds` only lowers the
-        // deadline fixed at arrival.
-        let deadline = target
-            .spec
-            .limits
-            .as_ref()
-            .and_then(|limits| limits.timeout_seconds)
-            .map(|seconds| std::time::Duration::from_secs(u64::from(seconds)))
-            .map_or(deadline, |limit| deadline.min(arrived + limit));
-        let owner = wyrd_runtime::owning_root(&caller.principal, &caller.delegation_chain);
-        let engine = telemetry.time(Phase::Setup, || {
-            blocks.engine(
-                self.state,
-                Execution {
-                    caller: &executor,
-                    verifier: &verifier_scope,
-                    routes: &request.execution_route_overrides,
-                    subject: GatewayCallContext {
-                        workload_card_uid: owner.cloned(),
-                        subject_card_uid: Some(request.card_uid.clone()),
-                        run_id: request.run_id.clone(),
-                        deployment_environment: request.deployment_environment.clone(),
-                    },
-                    defer_unlanded_traces: false,
-                    drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
-                    clock: telemetry.clock(),
-                    envelopes: telemetry.envelopes(),
-                    execution: None,
-                    mode: ExecutionMode::Direct,
-                    pull_request: None,
-                },
-            )
-        });
-        let ran = telemetry
-            .phase(
-                Phase::Engine,
-                crate::hosted::blocks::as_one_operation(
-                    self.state,
-                    caller.data_tenant_id,
-                    None,
-                    engine.run(
-                        Arc::clone(&target.spec),
-                        std::mem::take(&mut request.inputs),
-                        deadline,
-                    ),
-                ),
-            )
-            .instrument(tracing::debug_span!("verification.engine"))
-            .await;
-        let retained = match ran {
-            Ok(outcome) => outcome,
-            Err(EngineError::DeadlineExceeded) => return timed_out(),
-            // A capacity wait bounded by the deadline that ends with it is
-            // the deadline's expiry, not a refusal the caller should retry.
-            Err(EngineError::Busy(_)) if tokio::time::Instant::now() >= deadline => {
-                return timed_out();
-            }
-            Err(EngineError::Plan(error)) => return ("errored", Err(error)),
-            Err(EngineError::Busy(reason)) => {
-                return (
-                    "unavailable",
-                    Err(WyrdError::ServiceUnavailable {
-                        message: "the verification runtime has no capacity for this Verifier now"
-                            .to_owned(),
-                        details: serde_json::json!({ "reason": reason }),
-                    }),
-                );
-            }
-            Err(EngineError::InputInvalid(reason)) => {
-                return (
-                    "refused",
-                    Err(WyrdError::VerificationInputInvalid {
-                        message: reason.clone(),
-                        details: serde_json::json!({ "reason": reason }),
-                    }),
-                );
-            }
-            Err(EngineError::InputTooLarge(reason)) => {
-                return (
-                    "refused",
-                    Err(WyrdError::VerificationInputTooLarge {
-                        message: reason.clone(),
-                        details: serde_json::json!({ "reason": reason }),
-                    }),
-                );
-            }
-            Err(EngineError::DefinitionUnavailable(reason)) => {
-                return ("errored", Err(WyrdError::registry_card_not_found(reason)));
-            }
-            Err(EngineError::EvidenceUnavailable(reason)) => {
-                return (
-                    "unavailable",
-                    Err(WyrdError::ServiceUnavailable {
-                        message: "the verification evidence cannot be admitted now".to_owned(),
-                        details: serde_json::json!({ "reason": reason }),
-                    }),
-                );
-            }
-            Err(error) => return ("errored", Err(WyrdError::internal(error.to_string()))),
-        };
-        // Keep the step buffers admitted through staging and compaction.
-        let mut outcome = retained.value;
-        // The engine returned the one evidence copy it ran on. The caller's
-        // declarations become the input record; the slots the engine added,
-        // which no Verifier declares, stay with the outcome, whose output
-        // record keeps each one's exact original. The compact result
-        // carries no evidence.
-        let (declared, added) = std::mem::take(&mut outcome.evidence)
-            .into_iter()
-            .partition(|(slot, _)| target.spec.inputs.contains_key(slot));
-        (request.inputs, outcome.evidence) = (declared, added);
-        telemetry.time(Phase::Stage, || {
-            Self::stage_direct(
-                &staged,
-                caller,
-                execution_id,
-                &request,
-                &target,
-                &outcome,
-                started_at,
-            );
-        });
-        (
-            "completed",
-            Ok(VerificationResult {
-                execution_id,
-                run_id: request.run_id.clone(),
-                verifier: target.verifier.clone(),
-                subject: target.subject.clone(),
-                outcome: outcome.compact(),
-                deployment_environment: request.deployment_environment.clone(),
-            }),
-        )
+        result.map_err(WyrdError::from)
     }
 
     /// Stage one background execution and return its identity.
@@ -1129,78 +877,6 @@ impl<'a> VerificationControl<'a> {
         }
     }
 
-    /// Stage a completed direct execution's inputs and result on the Scribe
-    /// outbox.
-    ///
-    /// Both rows are staged on the slots `staged` reserved before the
-    /// execution ran. The payload mints its own result identity, spans
-    /// `started_at` to now, and correlates with the execution through
-    /// `execution_id`. Its rows name the subject
-    /// as `subject_card_uid` and the exact Verifier as `verifier_card_uid`, are
-    /// attributed to the caller, carry the caller's application Run, group,
-    /// and authenticated owner Service, and have no binding or Trigger. The inputs row never queues work. The
-    /// verdict is already decided, so an unbuildable payload is logged and
-    /// not recorded.
-    fn stage_direct(
-        staged: &Reservation<ScribeSink>,
-        caller: &Caller,
-        execution_id: ExecutionId,
-        request: &VerificationRequest,
-        target: &Target,
-        outcome: &ExecutedOutcome,
-        started_at: chrono::DateTime<Utc>,
-    ) {
-        let verifier_version = target.verifier.version.to_string();
-        let subject = CardPermissionScope::exact(&target.subject, request.card_uid.clone());
-        let builder = ResultPayloadBuilder::new(
-            ResultRun {
-                execution_id,
-                run_id: request.run_id.as_ref(),
-                verifier_version: &verifier_version,
-                card_uid: &request.card_uid,
-                subject: Some(&subject),
-                owner_card_uid: wyrd_runtime::owning_root(
-                    &caller.principal,
-                    &caller.delegation_chain,
-                ),
-                group_id: request.group_id.as_ref(),
-                deployment_environment: request.deployment_environment.as_deref(),
-                binding_id: None,
-                trigger: None,
-                window: None,
-            },
-            &request.verifier_card_uid,
-            started_at,
-            Utc::now(),
-        );
-        let built = builder
-            .inputs(InputRecord::Direct(&request.inputs))
-            .and_then(|row| Ok((row, builder.build(outcome)?)));
-        match built {
-            Ok((row, payload)) => {
-                staged.stage(
-                    caller.data_tenant_id,
-                    ScribeWrite::ExecutionInputs {
-                        row,
-                        attribution: caller.attribution(),
-                        queued: None,
-                    },
-                );
-                staged.stage(
-                    caller.data_tenant_id,
-                    ScribeWrite::Result {
-                        payload,
-                        attribution: caller.attribution(),
-                        acked: std::sync::Mutex::new(None),
-                    },
-                );
-            }
-            Err(error) => {
-                tracing::warn!(%execution_id, %error, "the direct result cannot be encoded; it is not recorded");
-            }
-        }
-    }
-
     /// Resolve a direct execution's target through
     /// [`VerifierCardCache::resolve_direct`](crate::cache::VerifierCardCache::resolve_direct).
     ///
@@ -1247,7 +923,6 @@ impl<'a> VerificationControl<'a> {
                 },
             )
             .await
-            .map_err(registry_db_error)?
     }
 
     /// The process's hosted Verifier blocks.

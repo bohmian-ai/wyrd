@@ -11,6 +11,7 @@
 //! and [`Mode`]. A direct entry exists only for a target its caller admitted
 //! on the miss that read it, so a direct hit needs no admission and a queued
 //! entry never answers a direct lookup.
+//! Concurrent direct misses of one target share one read.
 //! Entries are never shared across tenants and are bounded by total bytes
 //! with least-recently-used eviction, because every Wyrd-owned buffer is
 //! bounded. Refusals are never cached, so a Card registered after one is seen
@@ -36,10 +37,13 @@ use lru::LruCache;
 use sqlx::PgConnection;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use wyrd_runtime::flights::Flights;
 use wyrd_runtime::principal::PrincipalId;
+use wyrd_server_foundation::registry_db_error;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::verifier::VerifierSpec;
 use wyrd_spec::envelope::Spec;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::VerifierReadiness;
@@ -183,6 +187,9 @@ struct Entries {
 pub struct VerifierCardCache {
     /// Entries behind one short synchronous lock; no await happens under it.
     entries: Mutex<Entries>,
+    /// Direct reads in flight, by key and the generation each began under,
+    /// so a miss after an invalidation never joins a read from before it.
+    loads: Flights<(TargetKey, Option<u64>), Result<Arc<Target>, WyrdError>>,
     /// Byte ceiling, [`CACHE_BYTES`] in production.
     capacity: usize,
 }
@@ -204,6 +211,7 @@ impl VerifierCardCache {
                 generation: 0,
                 live: false,
             }),
+            loads: Flights::default(),
             capacity,
         }
     }
@@ -243,26 +251,41 @@ impl VerifierCardCache {
     /// Resolve `verifier` on `subject` in `tenant` for direct verification.
     ///
     /// A direct hit is returned with no IO and no admission: it was admitted
-    /// when it was read. A miss reads the target as [`Self::resolve`] does and
-    /// passes the database's answer to `admit`, which returns the target it
-    /// admits for direct execution or the caller's refusal; only an admitted
-    /// target is cached, under [`Mode::Direct`].
+    /// when it was read. Concurrent misses share one read, which reads the
+    /// target as [`Self::resolve`] does and passes the database's answer to
+    /// `admit`, which returns the target it admits for direct execution or
+    /// the refusal; only an admitted target is cached, under
+    /// [`Mode::Direct`].
+    ///
+    /// A read's failure or refusal answers every call that shared it and is
+    /// never kept: the next call after it reads again.
     ///
     /// # Errors
-    /// Returns [`SqlError::Connect`] when no connection is available and
-    /// [`SqlError::Query`] when the read fails or its readiness does not
-    /// decode. A refusal from `admit` is `Ok(Err(_))`.
-    pub(crate) async fn resolve_direct<E>(
+    /// Returns the retryable registry unavailability when no connection is
+    /// available, the read fails, or its readiness does not decode, and
+    /// `admit`'s refusal.
+    pub(crate) async fn resolve_direct(
         &self,
         postgres: &WyrdPostgres,
         tenant: DataTenantId,
         verifier: &CardUid,
         subject: &CardUid,
-        admit: impl FnOnce(Result<Target, EnqueueRefusal>) -> Result<Target, E>,
-    ) -> Result<Result<Arc<Target>, E>, SqlError> {
-        let db = Db::Pool(postgres);
-        self.load(db, tenant, verifier, subject, Mode::Direct, admit)
-            .await
+        admit: impl FnOnce(Result<Target, EnqueueRefusal>) -> Result<Target, WyrdError> + Send,
+    ) -> Result<Arc<Target>, WyrdError> {
+        let key = (tenant, verifier.as_uuid(), subject.as_uuid(), Mode::Direct);
+        if let Some(target) = self.cached(&key) {
+            return Ok(target);
+        }
+        // Boxed: only a miss allocates, and the read is too large a future
+        // to hold inline in every caller. The read checks the cache again,
+        // which an ended flight filled.
+        Box::pin(self.loads.share((key, self.fill_generation()), async {
+            let db = Db::Pool(postgres);
+            self.load(db, tenant, verifier, subject, Mode::Direct, admit)
+                .await
+                .map_err(registry_db_error)?
+        }))
+        .await
     }
 
     /// The target cached for `mode`, or the one `db` reads and `admit`

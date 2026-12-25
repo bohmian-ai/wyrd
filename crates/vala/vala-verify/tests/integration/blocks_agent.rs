@@ -1241,7 +1241,7 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
         .expect("Verifier");
         spec.validate().expect("valid Verifier");
         let executor = Arc::new(executor(vec![answer(outcome, &citations)]));
-        let engine = vala_verify::blocks::VerificationEngine::new(
+        let engine = vala_verify::blocks::VerificationGraph::new(
             Arc::clone(&executor) as Arc<dyn ActionExecutor>,
             executor as Arc<dyn CheckExecutor>,
             Arc::new(vala_verify::InMemoryTraceSource::new()),
@@ -2815,7 +2815,7 @@ async fn busy_tool_ends_the_agent_step_before_a_pending_sibling() {
     }))
     .expect("Verifier");
     spec.validate().expect("valid Verifier");
-    let engine = vala_verify::blocks::VerificationEngine::new(
+    let engine = vala_verify::blocks::VerificationGraph::new(
         Arc::clone(&executor) as Arc<dyn ActionExecutor>,
         executor as Arc<dyn CheckExecutor>,
         Arc::new(vala_verify::InMemoryTraceSource::new()),
@@ -2900,7 +2900,7 @@ async fn run_document(
         serde_json::from_value(spec).expect("Verifier");
     spec.validate().expect("valid Verifier");
     let executor = Arc::new(executor);
-    let mut engine = vala_verify::blocks::VerificationEngine::new(
+    let mut engine = vala_verify::blocks::VerificationGraph::new(
         Arc::clone(&executor) as Arc<dyn ActionExecutor>,
         executor as Arc<dyn CheckExecutor>,
         Arc::new(vala_verify::InMemoryTraceSource::new()),

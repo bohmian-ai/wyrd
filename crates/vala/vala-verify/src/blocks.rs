@@ -54,7 +54,7 @@ mod scope;
 
 pub use drift::DriftChecks;
 pub use engine::{
-    BLOCK_DURATION_SECONDS, BlockClock, Decisions, EngineError, VerificationEngine, conform,
+    BLOCK_DURATION_SECONDS, BlockClock, Decisions, EngineError, VerificationGraph, conform,
 };
 
 /// Where a block sits in the Verifier, which fixes what it may read and do.

@@ -133,7 +133,7 @@ pub trait EvidenceReader: Send + Sync {
     /// that file, every file beneath that directory on `/` boundaries, or
     /// with `None` every file, in path order.
     ///
-    /// [`VerificationEngine::run`](super::VerificationEngine::run) calls it
+    /// [`VerificationGraph::run`](super::VerificationGraph::run) calls it
     /// for each fixed workspace attachment before admission. The default
     /// mounts no Artifact files.
     ///
@@ -158,7 +158,7 @@ pub trait EvidenceReader: Send + Sync {
     /// citations keeps an [`Arc::downgrade`] view, so the engine moves the
     /// evidence uncopied into its outcome once every block has settled.
     ///
-    /// [`VerificationEngine::run`](super::VerificationEngine::run) calls it
+    /// [`VerificationGraph::run`](super::VerificationGraph::run) calls it
     /// once, after its own slot validation, for checks only the host can
     /// make, such as a registered Artifact file's format and size or a
     /// combined input-file bound. The default admits everything.
@@ -178,7 +178,7 @@ pub trait EvidenceReader: Send + Sync {
     /// The exact sources this execution's tools read beyond its pinned
     /// evidence, each under the slot their issued references name.
     ///
-    /// [`VerificationEngine::run`](super::VerificationEngine::run) adds them
+    /// [`VerificationGraph::run`](super::VerificationGraph::run) adds them
     /// to the outcome's evidence once every block has settled, so a
     /// recorded citation of one keeps naming the exact original. The
     /// default reads none.

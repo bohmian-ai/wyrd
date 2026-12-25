@@ -115,6 +115,9 @@ use boot_priming::BootPrimingSetup;
 pub use boot_priming::HeldBootRead;
 pub(crate) use boot_priming::test_catalog;
 
+mod scribe_outbox;
+use scribe_outbox::ScribeOutboxSetup;
+
 /// Retained authorization history: the durable home of every decision.
 const AUDIT_LOG: &str = "bifrost.system.audit_log";
 
@@ -502,8 +505,8 @@ pub struct WyrdTestServerBuilder {
     scribe_admission: Option<AdmissionConfig>,
     /// One immutable lowerable limits snapshot shared by the test server's ingest owners.
     scribe_ingest_limits: IngestLimits,
-    /// Optional `scribe.outbox_capacity` the bound server's Scribe outbox admits.
-    scribe_outbox_capacity: Option<usize>,
+    /// Bounds of the bound server's Scribe outbox, defaults where unset.
+    scribe_outbox: ScribeOutboxSetup,
     /// Explicit Scribe worker counts; omitted ones derive from effective CPU.
     scribe_workers: ScribeWorkerOverrides,
     /// Optional `bifrost.resources.effective_cpu` cap on the injected CPU.
@@ -716,7 +719,7 @@ impl Default for WyrdTestServerBuilder {
             wal_sync_delay: Duration::ZERO,
             scribe_admission: None,
             scribe_ingest_limits: IngestLimits::default(),
-            scribe_outbox_capacity: None,
+            scribe_outbox: ScribeOutboxSetup::default(),
             scribe_workers: ScribeWorkerOverrides::default(),
             effective_cpu_cap: None,
             scribe_geometry_for_test: None,
@@ -5675,29 +5678,6 @@ impl WyrdTestServerBuilder {
         self
     }
 
-    /// Minimum `scribe.outbox_capacity` a server boots with, forwarded from
-    /// [`wyrd_server_bifrost::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY`].
-    pub const MIN_SCRIBE_OUTBOX_CAPACITY: usize =
-        wyrd_server_bifrost::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY;
-
-    /// Lowers `scribe.outbox_capacity` so a journey can fill the production
-    /// Scribe outbox bound with a handful of calls.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `capacity` is below
-    /// [`ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY`](wyrd_server_bifrost::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY),
-    /// which configuration validation refuses because boot could not finish.
-    #[must_use]
-    pub const fn with_scribe_outbox_capacity_for_test(mut self, capacity: usize) -> Self {
-        assert!(
-            capacity >= wyrd_server_bifrost::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY,
-            "scribe.outbox_capacity is below the minimum a server boots with"
-        );
-        self.scribe_outbox_capacity = Some(capacity);
-        self
-    }
-
     /// Sets `scribe.persistence_cpu_threads`, which also sizes the staging
     /// workers and the publication claim budget, so a journey can pin that
     /// budget instead of inheriting the host's parallelism.
@@ -6072,9 +6052,7 @@ impl WyrdTestServerBuilder {
         bifrost_config.scribe.ingress_cpu_threads = self.scribe_workers.ingress_cpu_threads;
         bifrost_config.scribe.persistence_cpu_threads = self.scribe_workers.persistence_cpu_threads;
         bifrost_config.scribe.ingest_request_bytes = self.scribe_ingest_limits.max_frame_bytes;
-        if let Some(capacity) = self.scribe_outbox_capacity {
-            bifrost_config.scribe.outbox_capacity = capacity;
-        }
+        self.scribe_outbox.apply(&mut bifrost_config.scribe);
         bifrost_config.storage = self.bifrost_storage_io;
         if let Some(oracle) = self.oracle_runtime.clone() {
             bifrost_config.oracle = oracle;

@@ -1,10 +1,11 @@
 //! Verification execution, approvals, citation index, deferred evidence,
-//! durable verifier work, hosted artifacts/compaction/files, and operator
+//! direct execution, durable verifier work, hosted artifacts/compaction/files, and operator
 //! delivery server journeys.
 
 mod pg_approvals;
 mod pg_citation_index;
 mod pg_deferred_evidence;
+mod pg_direct_execution;
 mod pg_durable_verifier_work;
 mod pg_hosted_artifacts;
 mod pg_hosted_compaction;

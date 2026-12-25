@@ -47,6 +47,7 @@ export default function PlatformLayout() {
     conceal();
     told.current = heard;
     const next = createSessionQueryClient({
+      sharedPermissions: [platformKeys.telemetry],
       onUnauthenticated: () => {
         if (live.current !== next) return;
         if (seen.current && !told.current) announcePlatform({ kind: 'session-changed' });

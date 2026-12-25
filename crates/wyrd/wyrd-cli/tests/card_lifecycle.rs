@@ -1560,6 +1560,7 @@ mod pg_tests {
         // Record a completed inventory object whose path escapes its Card; a
         // read refuses it rather than serving a path outside the Card.
         let (acked_tx, acked_rx) = tokio::sync::oneshot::channel();
+        let recorded_at = chrono::Utc::now();
         let fact = wyrd_spec::storage::ObjectFact {
             storage_path: original_storage_path
                 .trim_start_matches("wyrd://")
@@ -1570,7 +1571,9 @@ mod pg_tests {
             card_uid: Some(uid.parse().expect("the Card uid parses")),
             relative_path: Some("../escape".to_owned()),
             state: ObjectState::Completed,
-            recorded_at: chrono::Utc::now(),
+            recorded_at,
+            recorder_id: uuid::Uuid::now_v7(),
+            began_at: recorded_at,
             detail: wyrd_spec::storage::ObjectDetail {
                 sha256: Some(
                     base64::engine::general_purpose::STANDARD

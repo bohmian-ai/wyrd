@@ -16,7 +16,8 @@ function hours(span: number): UsageQuery {
   return { from: new Date(now - span * 3_600_000).toISOString(), to: new Date(now).toISOString(), granularity: "hour" };
 }
 
-test("an administrator reads a provisional report of every source", async ({ server: _ }) => {
+test("an administrator reads a provisional report of every source", async ({ server }) => {
+  server.projectUsage();
   const report = await (await Usage.connect()).read(hours(2));
 
   expect(report).toMatchObject({ meter_version: 1, granularity: "hour", provisional: true });
@@ -30,6 +31,7 @@ test("an administrator reads a provisional report of every source", async ({ ser
     "other_managed",
   ]);
   expect(report.total_bytes).toBe(report.totals.reduce((sum, total) => sum + total.bytes, 0));
+  if (report.storage == null) throw new Error("current storage is measured");
   expect(report.storage.stored_bytes).toBeGreaterThanOrEqual(report.storage.standalone_bytes);
   expect(report.storage.provisional).toBe(true);
   expect(report.storage_period.provisional).toBe(true);
@@ -55,7 +57,8 @@ test("a member holding only usage:read reads the report but never the rows behin
   const admins = await (await Usage.connect()).read(hours(2));
 
   expect(report.totals).toEqual(admins.totals);
-  expect(report.storage.standalone_bytes).toBe(admins.storage.standalone_bytes);
+  expect(report.storage?.standalone_bytes).toBeTypeOf("number");
+  expect(report.storage?.standalone_bytes).toBe(admins.storage?.standalone_bytes);
   const bifrost = await Bifrost.connect({ client });
   for (const table of ["bifrost.system.usage_hourly", "bifrost.storage.objects"]) {
     await expect(bifrost.sql(`SELECT count(*) FROM ${table}`)).rejects.toMatchObject({
@@ -165,7 +168,7 @@ test("a priced month is estimated exactly under its pinned revision, never with 
 
   // Written fifteen months earlier, the revision prices a month older than the
   // retained ingress and storage history: its metered charges and total are
-  // unknown, never zero.
+  // unknown, never zero, and without proven storage hours it is never final.
   server.projectUsage();
   server.backdateUsagePricing(tenant, 15);
   const old = await usage.read(month(-14));
@@ -177,7 +180,7 @@ test("a priced month is estimated exactly under its pinned revision, never with 
     ingress_amount: null,
     storage_amount: null,
     total_amount: null,
-    provisional: false,
+    provisional: true,
   });
   expect((await usage.read(hours(2))).estimate).toBeNull();
 });

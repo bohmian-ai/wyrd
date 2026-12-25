@@ -715,6 +715,64 @@ function Exceptions({ exceptions }: { readonly exceptions: Detail['exceptions'] 
   );
 }
 
+/** The dockable panel beside or under a trace, naming its span above the fields the caller shows. */
+export function InspectorFrame({
+  summary,
+  kind,
+  layout,
+  share,
+  onFlipDock,
+  children,
+}: {
+  readonly summary: TraceSpanSummary | undefined;
+  /** What to call the span, instead of its recorded kind. */
+  readonly kind?: string;
+  readonly layout: Dock | 'stacked';
+  /** Percent of the work area this takes while docked. */
+  readonly share: number;
+  readonly onFlipDock: () => void;
+  readonly children: ReactNode;
+}) {
+  const below = layout === 'bottom';
+  const DockIcon = below ? PanelRight : PanelBottom;
+  const actions = layout !== 'stacked' && (
+    <Button
+      type="button"
+      size="xs"
+      variant="ghost"
+      aria-label={below ? 'Dock right' : 'Dock below'}
+      title={below ? 'Dock right' : 'Dock below'}
+      onClick={onFlipDock}
+      className="ml-auto w-7 shrink-0 px-0"
+    >
+      <DockIcon size={16} aria-hidden="true" />
+    </Button>
+  );
+
+  return (
+    <aside
+      aria-label="Span inspector"
+      style={{ '--dock': `${share}%` } as CSSProperties}
+      className={cn(
+        'min-w-0 overflow-x-hidden overflow-y-auto bg-[color-mix(in_srgb,var(--bg)_77%,var(--nav-surface))]',
+        layout === 'stacked' ? 'border-t border-[var(--border)]' : 'shrink-0 grow-0 basis-[var(--dock)]',
+        layout === 'right' && 'min-w-[355px]',
+        below && 'min-h-[226px]',
+      )}
+    >
+      {summary ? (
+        <SpanHeader summary={summary} kind={kind ?? spanKind(summary)} color={serviceColor(summary.service_name)} below={below} actions={actions} />
+      ) : (
+        <div className="flex min-h-[44px] items-center px-[19px] pt-2 text-[14px] font-semibold">
+          Span
+          {actions}
+        </div>
+      )}
+      {children}
+    </aside>
+  );
+}
+
 export function SpanInspector({
   tenant,
   viewer,
@@ -771,40 +829,8 @@ export function SpanInspector({
     if (selection.logScope) onUpdate({ logScope: undefined, log: undefined });
   }
 
-  const DockIcon = below ? PanelRight : PanelBottom;
-  const actions = layout !== 'stacked' && (
-    <Button
-      type="button"
-      size="xs"
-      variant="ghost"
-      aria-label={below ? 'Dock right' : 'Dock below'}
-      title={below ? 'Dock right' : 'Dock below'}
-      onClick={onFlipDock}
-      className="ml-auto w-7 shrink-0 px-0"
-    >
-      <DockIcon size={16} aria-hidden="true" />
-    </Button>
-  );
-
   return (
-    <aside
-      aria-label="Span inspector"
-      style={{ '--dock': `${share}%` } as CSSProperties}
-      className={cn(
-        'min-w-0 overflow-x-hidden overflow-y-auto bg-[color-mix(in_srgb,var(--bg)_77%,var(--nav-surface))]',
-        layout === 'stacked' ? 'border-t border-[var(--border)]' : 'shrink-0 grow-0 basis-[var(--dock)]',
-        layout === 'right' && 'min-w-[355px]',
-        below && 'min-h-[226px]',
-      )}
-    >
-      {summary ? (
-        <SpanHeader summary={summary} color={serviceColor(summary.service_name)} below={below} actions={actions} />
-      ) : (
-        <div className="flex min-h-[44px] items-center px-[19px] pt-2 text-[14px] font-semibold">
-          Span
-          {actions}
-        </div>
-      )}
+    <InspectorFrame summary={summary} layout={layout} share={share} onFlipDock={onFlipDock}>
       <Tabs
         aria-label="Span fields"
         value={tab}
@@ -869,18 +895,20 @@ export function SpanInspector({
           </ReadState>
         )}
       </div>
-    </aside>
+    </InspectorFrame>
   );
 }
 
 /** Stacked lines beside the plot; one compact row under it. */
 function SpanHeader({
   summary,
+  kind,
   color,
   below,
   actions,
 }: {
   readonly summary: TraceSpanSummary;
+  readonly kind: string;
   readonly color: string;
   readonly below: boolean;
   readonly actions: ReactNode;
@@ -905,7 +933,7 @@ function SpanHeader({
   );
   const facts = (
     <span className="inline-flex flex-wrap items-center gap-x-[13px] gap-y-1">
-      <span>{spanKind(summary)}</span>
+      <span>{kind}</span>
       <b className="font-semibold tabular-nums">{fmtSpanTime(summary.duration_ms)}</b>
       <SpanStatusMark span={summary} />
     </span>

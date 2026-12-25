@@ -582,6 +582,8 @@ pub struct PrincipalPage {
 pub struct PrincipalChoice {
     /// Principal id.
     pub principal_id: PrincipalId,
+    /// Whether the principal is a User or a Service account.
+    pub kind: PrincipalKindTag,
     /// Display name, else account name, else email, else the id.
     pub label: String,
 }

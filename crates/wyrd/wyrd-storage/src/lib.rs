@@ -33,7 +33,10 @@ pub use error::{AzureError, ConfigParseError, GcsError, LocalError, S3Error, Sto
 pub use handle::{StorageHandle, StorageHealthError};
 pub use local::LocalSigner;
 pub use plan::{PlanError, PlannedUpload, plan_upload};
-pub use recorded::{ObjectAcks, ObjectRecorder, ObjectScope, PendingObject, RecordedObjectStore};
+pub use recorded::{
+    ObjectAck, ObjectAcks, ObjectCoverage, ObjectRecorder, ObjectScope, PendingObject,
+    RecordedObjectStore,
+};
 pub use service::StorageCaller;
 pub use settings::{BackendConfig, StorageSettings};
 pub use signer::{BackendSigner, CompletePayload, HeadInfo, MultipartInit, UploadPlanReplayInput};

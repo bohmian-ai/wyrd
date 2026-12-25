@@ -60,9 +60,9 @@ class UsageStorage(TypedDict):
 
     ``stored_bytes`` counts every stored object, Bifrost files included;
     ``standalone_bytes`` only Card, File, source-map, and Gateway capture
-    content. Both are measured at ``measured_at`` and are ``provisional``:
-    object effects reach the inventory eventually. Storage never derives
-    ingress, nor ingress it.
+    content. Both are listed at ``measured_at``, hourly, and are
+    ``provisional``: later writes and deletes appear in the next listing.
+    Storage never derives ingress, nor ingress it.
     """
 
     stored_bytes: int
@@ -77,6 +77,7 @@ UsageStoragePeriod = TypedDict(
         "to": str,
         "measured_through": str,
         "standalone_byte_microseconds": str,
+        "complete": bool,
         "provisional": bool,
     },
 )
@@ -84,8 +85,9 @@ UsageStoragePeriod = TypedDict(
 
 ``standalone_byte_microseconds`` is an exact integer decimal string: each
 completed standalone object's size times the part of its stored lifetime
-inside the range, through ``measured_through``. ``provisional`` is true
-while the range has not ended.
+inside the range, through ``measured_through``. ``complete`` is false while
+a due hour is unproven, which makes the measure a partial sum rather than a
+measured zero. ``provisional`` is true while accrual may still change.
 """
 
 class UsageEstimate(TypedDict):
@@ -122,7 +124,7 @@ UsageReport = TypedDict(
         "total_bytes": int,
         "provisional": bool,
         "freshness": UsageFreshness,
-        "storage": UsageStorage,
+        "storage": UsageStorage | None,
         "storage_period": UsageStoragePeriod,
         "estimate": UsageEstimate | None,
     },
@@ -132,7 +134,8 @@ UsageReport = TypedDict(
 ``buckets`` lists nonzero buckets in start, then source order; ``totals``
 lists every source. Intake before ``accounting_start`` or before
 ``retained_from`` is not counted. ``provisional`` is true while the totals
-may still grow. ``storage`` reports retained storage apart from ingress and
+may still grow. ``storage`` reports retained storage apart from ingress,
+``None`` before its first measurement, and
 ``storage_period`` the standalone storage accrued over the range.
 ``estimate`` is present only for a range of exactly one UTC calendar month
 with pricing in effect at its start.

@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { TraceSpanSummary } from '@spa/generated/contracts';
-import { defaultSpanId } from './TracePage';
+import { defaultSpanId } from './TraceWorkbench';
 
 const span = (id: string, parent: string | null, over: Partial<TraceSpanSummary> = {}) =>
   ({ span_id: id, parent_span_id: parent, status_code: 1, matched: false, ...over }) as TraceSpanSummary;

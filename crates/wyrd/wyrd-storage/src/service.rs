@@ -19,7 +19,7 @@ use wyrd_spec::ids::{CardUid, TenantSlug};
 use wyrd_spec::registry::StoredArtifactEntry;
 use wyrd_spec::storage::{
     AbortResponse, AzureBlockBlobComplete, DownloadInitRequest, DownloadInitResponse, DownloadPlan,
-    MultipartComplete, ObjectDetail, ObjectState, PartUrlResponse, StorageBackendKind,
+    EffectTime, MultipartComplete, ObjectDetail, ObjectState, PartUrlResponse, StorageBackendKind,
     StoredObjectRef, UploadCompleteRequest, UploadCompleteResponse, UploadId, UploadIdParseError,
     UploadInitRequest, UploadInitResponse, UploadPlan, WireProtocol,
 };
@@ -29,7 +29,7 @@ use wyrd_sql::{TenantConn, WyrdPostgres};
 use crate::StorageHandle;
 use crate::error::StorageError;
 use crate::plan::{MAX_OBJECT_SIZE_BYTES, PlannedUpload, plan_upload};
-use crate::recorded::ObjectAcks;
+use crate::recorded::{ObjectAcks, PendingObject};
 use crate::signer::{CompletePayload, HeadInfo, MultipartInit, UploadPlanReplayInput};
 use crate::tenant_path::{self, TenantPathError, ValidatedPath};
 
@@ -686,8 +686,8 @@ struct Completion {
 ///
 /// The inventory fact is reserved before the backend commit, so a full
 /// inventory refuses the completion before anything changes, and staged
-/// once the completion is durable, stamped with its commit instant so a
-/// replay stages the identical intake fact. The returned acknowledgement is
+/// once the completion is durable, stamped with the session's creation and
+/// commit instants so a replay on any server stages the identical intake fact. The returned acknowledgement is
 /// the caller's to wait for.
 ///
 /// # Errors
@@ -704,8 +704,9 @@ async fn finish_upload(
 ) -> Result<(UploadCompleteResponse, ObjectAcks), WyrdError> {
     let pending = state
         .storage
-        .reserve_fact(&validated)
-        .map_err(map_storage_error)?;
+        .reserve_fact(&validated, ObjectState::Completed)
+        .map_err(map_storage_error)?
+        .map(PendingObject::held);
     if !completion.replay {
         complete_backend_upload(
             state,
@@ -720,6 +721,8 @@ async fn finish_upload(
     let head = verified_object_head(state, caller, upload_uuid, &validated, &row).await?;
     verify_object_head(state, caller, upload_uuid, &validated, &row, &head).await?;
 
+    // An upload is no managed object until its completion commits.
+    let pending = pending.map(|pending| pending.begin(ObjectState::Completed));
     let mut conn = state.storage_tenant_conn(caller.data_tenant_id).await?;
     let completed_at = persist_completed_upload(&mut conn, upload_uuid, &row).await?;
     conn.commit().await.map_err(|error| map_sql_error(&error))?;
@@ -745,7 +748,10 @@ async fn finish_upload(
                 content_type: stored.content_type.clone(),
                 sse_marker: stored.sse_marker.clone(),
                 intake_id: Some(upload_id),
-                recorded_at: Some(completed_at),
+                time: EffectTime::Database {
+                    began_at: row.created_at,
+                    recorded_at: completed_at,
+                },
             },
         ));
     }
@@ -803,7 +809,7 @@ pub async fn put_file(
         upload_id: Some(upload_id.to_string()),
         sha256: Some(digest.clone()),
         intake_id: Some(upload_id.to_string()),
-        recorded_at: Some(created_at),
+        time: EffectTime::At(created_at),
         ..ObjectDetail::default()
     };
     storage

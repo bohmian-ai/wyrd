@@ -10,11 +10,14 @@
 import type {
   AccessCounts,
   AccessSummary,
+  AgentSpec,
   AnalyticsAsset,
   AnalyticsAssetList,
   AnalyticsExecution,
   AnalyticsHome,
   ApprovalReceipt,
+  ArtifactInventoryResponse,
+  ArtifactSpec,
   BifrostTableDescription,
   BifrostTableEntry,
   BrowserLoginRequest,
@@ -24,7 +27,10 @@ import type {
   BrowserSessionsResponse,
   BrowserSessionView,
   CancelExecutionResponse,
+  CardFilePreview,
+  CardFilePreviewRequest,
   CardInventoryResponse,
+  CardKind,
   CodeReviewReport,
   Confidence,
   ConfigureMailRelayRequest,
@@ -48,6 +54,7 @@ import type {
   CredentialListResponse,
   CurrentUserProfile,
   DashboardExecution,
+  DataSpec,
   DecideApprovalRequest,
   DiscoveryPage,
   DiscoveryQuery,
@@ -67,9 +74,22 @@ import type {
   ExecutionPageQuery,
   ExecutionPublicationTextResponse,
   ExecutionReviewAssociationResponse,
+  ExperimentSpec,
   Finding,
   FindingFeedbackPage,
   FindingFeedbackQuery,
+  GatewayControlsView,
+  GatewayDeploymentsView,
+  GatewayFallbackPolicy,
+  GatewayGovernancePatch,
+  GatewayOverviewView,
+  GatewayPriceRetirement,
+  GatewayPriceVersionWrite,
+  GatewayPricingView,
+  GatewayUsageModelsRequest,
+  GatewayUsageModelsResponse,
+  GatewayUsageSummaryRequest,
+  GatewayUsageSummaryResponse,
   GatewayViewQuery,
   GetCardResponse,
   HomeServicesRequest,
@@ -82,6 +102,8 @@ import type {
   IssuedUserInvitations,
   JsonValue,
   ListAnalyticsAssetsQuery,
+  ListCardsRequest,
+  ListCardsResponse,
   LoginInitResponse,
   LoginMethodsQuery,
   LoginMethodsResponse,
@@ -92,6 +114,8 @@ import type {
   MailSettings,
   MailTestRequest,
   MailTestResponse,
+  McpSpec,
+  ModelSpec,
   ObserveAttributeKeysRequest,
   ObserveAttributeKeysResponse,
   ObserveFacetValuesRequest,
@@ -129,6 +153,8 @@ import type {
   PasswordResetCodeRequest,
   PasswordResetRequest,
   PasswordSignupRequest,
+  MetricsQueryRequest,
+  MetricsQueryResponse,
   PermissionCatalog,
   PlatformBrowserSessionView,
   PlatformCallbackRequest,
@@ -138,8 +164,11 @@ import type {
   PlatformPrincipalListResponse,
   PlatformPrincipalQuery,
   PlatformSignInMethods,
+  PrincipalChoicePage,
+  PrincipalChoiceQuery,
   PrincipalPage,
   PrincipalQuery,
+  PromptSpec,
   ProofStatusResponse,
   ProviderCredentialInventory,
   ProviderCredentialView,
@@ -151,9 +180,12 @@ import type {
   PutTableExpirationRequest,
   RegisterPlatformAdminRequest,
   RegisterPlatformAdminResponse,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
   Remediation,
   ReplaceOwnerInvitationRequest,
   ReplaceTrustedIssuerSecretRequest,
+  RepositorySpec,
   ReservedTenant,
   ReserveTenantRequest,
   ResolvedShortLink,
@@ -164,6 +196,7 @@ import type {
   RumExplorer,
   RumExplorerQuery,
   SelectAnalyticsHomeRequest,
+  ServiceSpec,
   SetPlatformPasswordRequest,
   SetPlatformPrincipalStatusRequest,
   SetTenantStatusRequest,
@@ -180,13 +213,18 @@ import type {
   SocialProviderTestResponse,
   SocialProviderView,
   SourceAnchor,
+  Spec,
   SuggestedEdit,
   TableExpirationList,
   TableExpirationListQuery,
   TableExpirationView,
   TenantDefaultRetention,
+  ServerTraceDetail,
+  TelemetryStatus,
   TenantListQuery,
   TenantListResponse,
+  TraceSearchRequest,
+  TraceSearchResponse,
   TraceSpanDetailResponse,
   TraceSpansPageRequest,
   TraceSpansPageResponse,
@@ -195,6 +233,8 @@ import type {
   TrustedIssuerView,
   UpdateAnalyticsAssetRequest,
   UpdateOperatorConnectionRequest,
+  UsageQuery,
+  UsageReport,
   UserInvitationList,
   VerificationDetails,
   VerificationExecutionState,
@@ -237,14 +277,30 @@ async function readResponseText(response: Response): Promise<string> {
 }
 
 /**
+ * `JSON.parse` keeping each integer a double cannot hold as an exact `bigint`.
+ * The browser hands the reviver the literal it read; one that does not cannot
+ * read such a reply, which is refused rather than shown rounded.
+ */
+function parseExactIntegers(text: string): unknown {
+  const exact = (_key: string, value: unknown, literal?: { readonly source?: string }) => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || Number.isSafeInteger(value)) return value;
+    if (!literal?.source || !/^-?\d+$/.test(literal.source)) throw new SyntaxError('an integer is not exact');
+    return BigInt(literal.source);
+  };
+  return JSON.parse(text, exact as (key: string, value: unknown) => unknown);
+}
+
+/**
  * Execute one same-origin fetch, surfacing abort, network failure, server
  * problems, unexpected 2xx status codes, and malformed JSON bodies distinctly.
+ * `exactIntegers` decodes a contract whose counts the generated types declare
+ * as `number | bigint`.
  */
 async function sendSameOrigin(
   method: RequestMethod,
   path: string,
   expectedStatus: number,
-  options: { body?: unknown; signal?: AbortSignal; expectEmpty?: boolean; createOnly?: boolean } = {},
+  options: { body?: unknown; signal?: AbortSignal; expectEmpty?: boolean; exactIntegers?: boolean; createOnly?: boolean } = {},
 ): Promise<unknown> {
   let response: Response;
   try {
@@ -291,7 +347,7 @@ async function sendSameOrigin(
   const rawText = await readResponseText(response);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = options.exactIntegers ? parseExactIntegers(rawText) : JSON.parse(rawText);
   } catch {
     throw new SpaHttpError(response.status, localFailureDisplay('malformed'), 'malformed', null);
   }
@@ -1338,6 +1394,17 @@ export async function deleteAnalyticsHome(
   await sendSameOrigin('DELETE', tenantApi(tenantKey, '/analytics/home'), 204, { signal, expectEmpty: true });
 }
 
+/** `GET /v1/tenants/{tenantKey}/usage` (200). */
+export async function getUsage(tenantKey: string, query: UsageQuery, signal?: AbortSignal): Promise<UsageReport> {
+  const qs = encodeQuery([
+    ['from', query.from],
+    ['to', query.to],
+    ['granularity', query.granularity],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/usage${qs}`), 200, { signal, exactIntegers: true }), 200);
+  return raw as unknown as UsageReport;
+}
+
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */
 export async function listAnalyticsAssets(
   tenantKey: string,
@@ -1503,10 +1570,19 @@ export async function describeBifrostTable(
   return raw as unknown as BifrostTableDescription;
 }
 
-/** Narrow a fetched `Card` envelope to `VerifierSpec` inside the single HTTP decode boundary. */
-export function narrowVerifierSpec(card: GetCardResponse['card']): VerifierSpec | null {
-  if (card.kind !== 'Verifier' || !isRecord(card.spec)) return null;
-  return card.spec as unknown as VerifierSpec;
+/** The spec of a fetched `Card` when it is of `kind`, narrowed inside the single HTTP decode boundary. */
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Agent'): AgentSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Artifact'): ArtifactSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Data'): DataSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Experiment'): ExperimentSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Mcp'): McpSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Model'): ModelSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Prompt'): PromptSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Repository'): RepositorySpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Service'): ServiceSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: 'Verifier'): VerifierSpec | null;
+export function narrowSpec(card: GetCardResponse['card'], kind: CardKind): Spec | null {
+  return card.kind === kind ? card.spec : null;
 }
 
 const SEVERITIES: readonly unknown[] = ['critical', 'high', 'medium', 'low'] satisfies Severity[];
@@ -1646,6 +1722,108 @@ export async function getCardInventory(
   return raw as unknown as CardInventoryResponse;
 }
 
+/** `GET /v1/tenants/{tenantKey}/cards/by-ref` (200): the version named exactly, prereleases included. */
+export async function getCardByRef(
+  tenantKey: string,
+  kind: CardKind,
+  name: string,
+  version: string,
+  signal?: AbortSignal,
+): Promise<GetCardResponse> {
+  const qs = encodeQuery([
+    ['kind', kind],
+    ['name', name],
+    ['version', version],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/cards/by-ref${qs}`), 200, { signal }),
+    200,
+  );
+  if (!isRecord(raw.card)) malformed(200);
+  return raw as unknown as GetCardResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/cards` (200). */
+export async function listCards(
+  tenantKey: string,
+  query: ListCardsRequest,
+  signal?: AbortSignal,
+): Promise<ListCardsResponse> {
+  const qs = encodeQuery([
+    ['kind', query.kind],
+    ['name', query.name],
+    ['status', query.status],
+    ['filter', query.filter],
+    ['include_prerelease', query.include_prerelease],
+    ['order', query.order],
+    ['limit', query.limit],
+    ['cursor', query.cursor],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/cards${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as ListCardsResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/cards/related` (200): one page of at most 50 related Cards. */
+export async function postRelatedCards(
+  tenantKey: string,
+  body: RelatedCardsRequest,
+  signal?: AbortSignal,
+): Promise<RelatedCardsResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/cards/related'), 200, { body, signal }),
+    200,
+  );
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as RelatedCardsResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/cards/{cardUid}/artifacts` (200): the stored files of one Card version. */
+export async function listCardFiles(
+  tenantKey: string,
+  cardUid: string,
+  signal?: AbortSignal,
+): Promise<ArtifactInventoryResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/cards/${encodeURIComponent(cardUid)}/artifacts`), 200, {
+      signal,
+    }),
+    200,
+  );
+  if (!Array.isArray(raw.artifacts)) malformed(200);
+  return raw as unknown as ArtifactInventoryResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/cards/preview` (200). Content is null, with limitations, for a file it cannot show. */
+export async function postCardFilePreview(
+  tenantKey: string,
+  body: CardFilePreviewRequest,
+  signal?: AbortSignal,
+): Promise<CardFilePreview> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/cards/preview'), 200, { body, signal }),
+    200,
+  );
+  if (typeof raw.sha256 !== 'string' || !Array.isArray(raw.limitations)) malformed(200);
+  return raw as unknown as CardFilePreview;
+}
+
+/** `POST /v1/tenants/{tenantKey}/cards/download/init` (200): a short-lived URL for one stored file. */
+export async function postCardFileDownload(
+  tenantKey: string,
+  cardUid: string,
+  relativePath: string,
+): Promise<DownloadInitResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/cards/download/init'), 200, {
+      body: { card_uid: cardUid, relative_path: relativePath },
+    }),
+    200,
+  );
+  if (!isRecord(raw.plan) || typeof raw.plan.get_url !== 'string') malformed(200);
+  return raw as unknown as DownloadInitResponse;
+}
+
 /** `POST /v1/tenants/{tenantKey}/short-links` (201). */
 export async function postCreateShortLink(
   tenantKey: string,
@@ -1674,6 +1852,114 @@ export async function getShortLink(
   );
   if (typeof raw.link_id !== 'string' || typeof raw.route_kind !== 'string') malformed(200);
   return raw as unknown as ResolvedShortLink;
+}
+
+/* ── Gateway administration ────────────────────────────────────────────── */
+
+/** `GET /v1/tenants/{tenantKey}/admin/gateway/views/{view}` (200), whose `list` is one page of what it shows. */
+async function getGatewayView(
+  tenantKey: string,
+  view: 'overview' | 'deployments' | 'controls' | 'pricing',
+  list: 'deployments' | 'models',
+  query: GatewayViewQuery,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const qs = encodeQuery([
+    ['after', query.after],
+    ['model', query.model],
+    ['before', query.before],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/admin/gateway/views/${view}${qs}`), 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw[list])) malformed(200);
+  return raw;
+}
+
+export async function getGatewayOverviewView(tenantKey: string, query: GatewayViewQuery, signal?: AbortSignal) {
+  return (await getGatewayView(tenantKey, 'overview', 'deployments', query, signal)) as unknown as GatewayOverviewView;
+}
+
+export async function getGatewayDeploymentsView(tenantKey: string, query: GatewayViewQuery, signal?: AbortSignal) {
+  return (await getGatewayView(tenantKey, 'deployments', 'deployments', query, signal)) as unknown as GatewayDeploymentsView;
+}
+
+export async function getGatewayControlsView(tenantKey: string, query: GatewayViewQuery, signal?: AbortSignal) {
+  return (await getGatewayView(tenantKey, 'controls', 'deployments', query, signal)) as unknown as GatewayControlsView;
+}
+
+export async function getGatewayPricingView(tenantKey: string, query: GatewayViewQuery, signal?: AbortSignal) {
+  return (await getGatewayView(tenantKey, 'pricing', 'models', query, signal)) as unknown as GatewayPricingView;
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary` (200). */
+export async function postGatewayUsageSummary(
+  tenantKey: string,
+  body: GatewayUsageSummaryRequest,
+  signal?: AbortSignal,
+): Promise<GatewayUsageSummaryResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/usage/summary'), 200, { body, signal }),
+    200,
+  );
+  if (raw.section !== body.section) malformed(200);
+  return raw as unknown as GatewayUsageSummaryResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/usage/models` (200). */
+export async function postGatewayUsageModels(
+  tenantKey: string,
+  body: GatewayUsageModelsRequest,
+  signal?: AbortSignal,
+): Promise<GatewayUsageModelsResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/usage/models'), 200, { body, signal }),
+    200,
+  );
+  if (!Array.isArray(raw.models)) malformed(200);
+  return raw as unknown as GatewayUsageModelsResponse;
+}
+
+/** `PATCH /v1/tenants/{tenantKey}/admin/gateway/governance-policy` (200): replaces only the sections `body` names. */
+export async function patchGatewayGovernance(tenantKey: string, body: GatewayGovernancePatch): Promise<void> {
+  await sendSameOrigin('PATCH', tenantApi(tenantKey, '/admin/gateway/governance-policy'), 200, { body });
+}
+
+/** `PUT /v1/tenants/{tenantKey}/admin/gateway/fallback-policy` (200). */
+export async function putGatewayFallback(tenantKey: string, body: GatewayFallbackPolicy): Promise<void> {
+  await sendSameOrigin('PUT', tenantApi(tenantKey, '/admin/gateway/fallback-policy'), 200, { body });
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices` (201). */
+export async function postGatewayModelPrice(tenantKey: string, body: GatewayPriceVersionWrite): Promise<void> {
+  await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/model-prices'), 201, { body });
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices/retire` (200). */
+export async function postGatewayPriceRetirement(tenantKey: string, body: GatewayPriceRetirement): Promise<void> {
+  await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/model-prices/retire'), 200, { body });
+}
+
+/* ── Principals and roles to choose from ───────────────────────────────── */
+
+/** `GET /v1/tenants/{tenantKey}/principals/choices` (200). */
+export async function getPrincipalChoices(
+  tenantKey: string,
+  query: PrincipalChoiceQuery,
+  signal?: AbortSignal,
+): Promise<PrincipalChoicePage> {
+  const qs = encodeQuery([
+    ['after', query.after],
+    ['ids', query.ids],
+    ['limit', query.limit],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/principals/choices${qs}`), 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw.choices)) malformed(200);
+  return raw as unknown as PrincipalChoicePage;
 }
 
 /* ── Platform console ───────────────────────────────────────────────────── */
@@ -1780,6 +2066,48 @@ export async function getPlatformOverview(signal?: AbortSignal): Promise<Platfor
   if (typeof raw.active_workspaces !== 'number' || typeof raw.mail_relay_configured !== 'boolean') malformed(200);
   decodeLoginSettings(raw.login_settings);
   return raw as unknown as PlatformOverview;
+}
+
+const PLATFORM_TELEMETRY = '/platform/telemetry';
+
+/** `GET /platform/telemetry/status` (200). */
+export async function getTelemetryStatus(signal?: AbortSignal): Promise<TelemetryStatus> {
+  const raw = expectObject(await sendSameOrigin('GET', `${PLATFORM_TELEMETRY}/status`, 200, { signal }), 200);
+  if (typeof raw.metrics !== 'string' || !isRecord(raw.traces) || typeof raw.traces.state !== 'string') malformed(200);
+  return raw as unknown as TelemetryStatus;
+}
+
+/** `POST /platform/telemetry/metrics/query` (200): one answer per requested panel, in request order. */
+export async function postMetricsQuery(body: MetricsQueryRequest, signal?: AbortSignal): Promise<MetricsQueryResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', `${PLATFORM_TELEMETRY}/metrics/query`, 200, { body, signal }), 200);
+  if (
+    typeof raw.from !== 'string' ||
+    typeof raw.to !== 'string' ||
+    typeof raw.step_seconds !== 'number' ||
+    !Array.isArray(raw.panels) ||
+    !raw.panels.every((panel) => isRecord(panel) && isRecord(panel.outcome))
+  ) {
+    malformed(200);
+  }
+  return raw as unknown as MetricsQueryResponse;
+}
+
+/** `POST /platform/telemetry/traces/search` (200). */
+export async function postServerTraceSearch(body: TraceSearchRequest, signal?: AbortSignal): Promise<TraceSearchResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', `${PLATFORM_TELEMETRY}/traces/search`, 200, { body, signal }), 200);
+  if (typeof raw.from !== 'string' || typeof raw.to !== 'string' || !Array.isArray(raw.traces)) malformed(200);
+  return raw as unknown as TraceSearchResponse;
+}
+
+/** `GET /platform/telemetry/traces/{traceId}` (200): one page of its server spans. */
+export async function getServerTrace(traceId: string, cursor?: string, signal?: AbortSignal): Promise<ServerTraceDetail> {
+  const page = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+  const raw = expectObject(
+    await sendSameOrigin('GET', `${PLATFORM_TELEMETRY}/traces/${encodeURIComponent(traceId)}${page}`, 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw.spans) || !isRecord(raw.coverage)) malformed(200);
+  return raw as unknown as ServerTraceDetail;
 }
 
 /** `PUT /platform/login-settings` (200). */

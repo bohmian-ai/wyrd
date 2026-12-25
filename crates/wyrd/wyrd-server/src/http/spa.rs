@@ -97,6 +97,7 @@ impl SpaAssets {
                 "/t/{tenantKey}/settings/gateway",
                 get(serve_tenant_document),
             )
+            .route("/t/{tenantKey}/settings/usage", get(serve_tenant_document))
             .route("/t/{tenantKey}/verify", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/verify/executions/{executionId}",
@@ -109,6 +110,7 @@ impl SpaAssets {
                 get(serve_tenant_resource_document),
             )
             .route("/t/{tenantKey}/cards", get(serve_tenant_document))
+            .route("/t/{tenantKey}/cards/detail", get(serve_tenant_document))
             .route("/t/{tenantKey}/query", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/dashboards/{dashboardId}",
@@ -705,6 +707,7 @@ mod tests {
         // and /platform, /platform/ui, and registered /platform/ui/* sub-pages serve HTML.
         for path in [
             "/t/assets/settings/account",
+            "/t/acme/settings/usage",
             "/t/v1/login",
             "/t/acme/pulls",
             "/t/acme/settings/people",

@@ -2795,7 +2795,8 @@ export interface DashboardExecution {
   readonly dashboard?: AssetRevisionRef | null;
   /**
    * The Service family dashboard's execution an unsaved execution asked
-   * for with `family`, absent when the family has none.
+   * for with `family`, absent when the family has none. A Service preset
+   * always answers it: without an `asset`, its panels are the starters.
    */
   readonly family?: DashboardExecution | null;
   /**
@@ -2834,7 +2835,19 @@ export interface DashboardPanel {
  * Named built-in dashboard presets executed by Rust without sending raw SQL
  * from the browser.
  */
-export type DashboardPreset = "home_starters";
+export type DashboardPreset = "home_starters" | DashboardPresetService;
+
+/**
+ * The charts of one exact Service version: those the version declares, in
+ * order and with their declared names as panel ids, then as `family` the
+ * Service family's latest saved dashboard, or four starter charts when
+ * the family has saved none. Every scan reads the family's population:
+ * rows recorded under the Service name, across its versions. The range
+ * defaults to the last 24 hours.
+ */
+export interface DashboardPresetService {
+  readonly service: ServiceScope;
+}
 
 /**
  * One dashboard-level scalar variable whose selection binds every panel
@@ -8161,6 +8174,10 @@ export interface PreviewMedia {
  * One assignable principal as a choice list shows it.
  */
 export interface PrincipalChoice {
+  /**
+   * Whether the principal is a User or a Service account.
+   */
+  readonly kind: PrincipalKindTag;
   /**
    * Display name, else account name, else email, else the id.
    */
@@ -14344,9 +14361,10 @@ export interface UsageReport {
    */
   readonly retained_from: string;
   /**
-   * Storage the tenant's objects occupy now, independent of the range.
+   * Storage the tenant's objects occupy now, independent of the range;
+   * `None` until it is first measured, which is unknown rather than zero.
    */
-  readonly storage: UsageStorage;
+  readonly storage?: UsageStorage | null;
   /**
    * Standalone object storage accrued over the range.
    */
@@ -14398,19 +14416,19 @@ export interface UsageSourceTotal {
 /**
  * What one tenant's objects occupy in storage now, across every period.
  *
- * Measured from the object inventory: each physical object's latest
- * recorded state, summed when completed. Reported apart from ingress:
+ * Measured by listing object storage each hour. Reported apart from ingress:
  * compression and compaction change it while accepted ingress never
- * changes, and neither is inferred from the other.
+ * changes, and neither is inferred from the other. It says nothing about
+ * what was stored earlier; [`UsageStoragePeriod`] measures that.
  */
 export interface UsageStorage {
   /**
-   * The instant the inventory was measured at.
+   * The instant storage was listed at.
    */
   readonly measured_at: string;
   /**
-   * Whether the measure may still change: object effects reach the
-   * inventory eventually, so a measure taken now may miss the latest.
+   * Whether the measure may still change: objects written or deleted since
+   * `measured_at` appear in the next measurement.
    */
   readonly provisional: boolean;
   /**
@@ -14430,6 +14448,11 @@ export interface UsageStorage {
  * Standalone object storage accrued over a range, the measure storage-time
  * pricing rates.
  *
+ * Accrual comes only from confirmed object lifetimes in hours proven
+ * complete, never from a size sampled later. When `complete` is false an hour
+ * is missing, so the measure is a partial sum and the storage charge is
+ * withheld.
+ *
  * Each completed object counts its size for the part of its stored
  * lifetime inside the range, so an object deleted inside the range counts
  * until its deletion and one stored before the range counts from its
@@ -14437,16 +14460,22 @@ export interface UsageStorage {
  */
 export interface UsageStoragePeriod {
   /**
+   * Whether every due hour of the range is proven. Zero with `complete` is
+   * a measured zero; without it the range's storage time is unknown.
+   */
+  readonly complete: boolean;
+  /**
    * Inclusive start of the range.
    */
   readonly from: string;
   /**
-   * The instant accrual is measured through: `to`, or the measurement
-   * time when the range has not ended.
+   * Exclusive end of the last hour measured: `to`, or the last hour proven
+   * so far; `from` when none is.
    */
   readonly measured_through: string;
   /**
-   * Whether accrual may still grow, because the range has not ended.
+   * Whether accrual may still change, because hours of the range are not
+   * measured yet.
    */
   readonly provisional: boolean;
   /**

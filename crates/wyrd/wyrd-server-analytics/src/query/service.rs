@@ -1,11 +1,11 @@
 //! Auth-bound adapters from Gate transports and typed plans into retained Oracle.
 
-use bifrost_oracle::oracle::{AuthorizedQueryContext, OracleQueryStream};
+use bifrost_oracle::oracle::OracleQueryStream;
 use wyrd_runtime::{Action, Permission, PermissionDenyReason, PermissionVerdict, Resource};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{
-    AuditOutcome, AuthMethod, BifrostQueryRequest, CancelRunningQueryResponse, RunningQuerySummary,
+    AuditOutcome, BifrostQueryRequest, CancelRunningQueryResponse, RunningQuerySummary,
     ValidatePredicateRequest, ValidatePredicateResponse,
 };
 use wyrd_spec::vala::error::BifrostError;
@@ -161,63 +161,6 @@ impl<'a> QueryAuthority<'a> {
     }
 }
 
-/// Converts the authenticated server caller into Oracle's exact context.
-///
-/// The verified delegation chain and any SYSTEM executor travel with the
-/// effective principal so both local and forwarded execution build the same
-/// attributed read decision. When the inbound request continued a caller's W3C
-/// trace, its `trace_id` travels on the context as well.
-///
-/// The system owner is never a token caller's tenant: its diagnostic spans
-/// are read only through the platform telemetry routes, so a caller naming it
-/// is refused here.
-///
-/// # Errors
-///
-/// Returns the tenant invariant error if the principal and extractor tenant
-/// disagree or name the system owner.
-pub fn oracle_context(caller: &Caller) -> Result<AuthorizedQueryContext, WyrdError> {
-    oracle_context_with_trace(caller, None)
-}
-
-/// Converts the authenticated server caller into Oracle's exact context,
-/// preferring the active continued span's `trace_id` and falling back to an
-/// explicit inbound `traceparent` `trace_id` when supplied.
-///
-/// The system owner is never a token caller's tenant: its diagnostic spans
-/// are read only through the platform telemetry routes, so a caller naming it
-/// is refused here.
-///
-/// # Errors
-///
-/// Returns the tenant invariant error if the principal and extractor tenant
-/// disagree or name the system owner.
-fn oracle_context_with_trace(
-    caller: &Caller,
-    fallback_trace_id: Option<String>,
-) -> Result<AuthorizedQueryContext, WyrdError> {
-    if caller.data_tenant_id == wyrd_spec::DataTenantId::SYSTEM_OWNER {
-        return Err(wyrd_spec::vala::error::BifrostError::QueryTenantInvariant.into());
-    }
-    let trace_id = wyrd_telemetry::continued_context()
-        .map(|context| context.trace_id)
-        .or(fallback_trace_id);
-    AuthorizedQueryContext::try_new(
-        caller.principal.clone(),
-        caller.data_tenant_id,
-        caller.request_id.clone(),
-        trace_id,
-        AuthMethod::Jwt,
-        Permission::bifrost_query_read(),
-    )
-    .map(|context| {
-        context
-            .with_delegation_chain(caller.delegation_chain.clone())
-            .executed_by(caller.executed_by)
-    })
-    .map_err(Into::into)
-}
-
 /// Atomically claims any armed test-tier query stream fault and its paired state.
 #[cfg(any(test, feature = "test-support"))]
 fn claim_query_fault(state: &AnalyticsState) -> Option<wyrd_server_bifrost::ArmedQueryStreamFault> {
@@ -298,7 +241,7 @@ pub async fn stream_scoped_query(
     let authority = QueryAuthority::new(&state, &caller, "vala.query.sync", "vala.query");
     authority.admit_capability()?;
     let stream_authority = if state.bifrost.gate().has_query_dispatch() {
-        admit_stream_authority(&state, &caller).await?
+        state.auth.admit_stream(&caller).await?
     } else {
         None
     };
@@ -328,7 +271,7 @@ pub async fn stream_query_http(
     let authority = QueryAuthority::new(&state, &caller, "vala.query.sync", "vala.query");
     authority.admit_capability()?;
     let stream_authority = if state.bifrost.gate().has_query_dispatch() {
-        admit_stream_authority(&state, &caller).await?
+        state.auth.admit_stream(&caller).await?
     } else {
         None
     };
@@ -342,35 +285,6 @@ pub async fn stream_query_http(
     )
     .await?;
     revalidated_http_with_authority(&state, stream_authority, stream).await
-}
-
-/// Admits the caller's live [`StreamAuthority`] before Gate dispatch so any
-/// subject, delegation-actor, or credential change occurring during dispatch is
-/// detected before protected output is released.
-///
-/// Work executed by SYSTEM (`caller.executed_by.is_some()`) keeps its frozen
-/// accepted authority and returns `Ok(None)`.
-///
-/// # Errors
-///
-/// [`WyrdError::AuthorizationUnavailable`] or
-/// [`WyrdError::PermissionUnauthenticated`] when the caller's authority is
-/// unusable or no longer matches current authority.
-async fn admit_stream_authority(
-    state: &AnalyticsState,
-    caller: &Caller,
-) -> Result<Option<wyrd_auth::authority::StreamAuthority>, WyrdError> {
-    if caller.executed_by.is_some() {
-        return Ok(None);
-    }
-    let admitted = wyrd_auth::authority::StreamAuthority::admit(
-        std::sync::Arc::clone(&state.auth.authority),
-        state.postgres.wyrd().clone(),
-        caller.principal.clone(),
-        caller.delegation_chain.clone(),
-    )
-    .await?;
-    Ok(Some(admitted))
 }
 
 /// Dispatches an already-admitted query through Gate after `EdgeTimer` handoff.
@@ -387,7 +301,9 @@ async fn dispatch_admitted_query(
     population: Option<wyrd_spec::analytics::ResolvedPopulation>,
     fallback_trace_id: Option<String>,
 ) -> Result<OracleQueryStream, WyrdError> {
-    let context = oracle_context_with_trace(caller, fallback_trace_id)?.scoped_to(population);
+    let context = caller
+        .query_context(fallback_trace_id)?
+        .scoped_to(population);
     if let Some(edge_timer) = edge_timer {
         edge_timer.hand_off();
     }
@@ -431,7 +347,7 @@ async fn revalidated(
     caller: Caller,
     stream: OracleQueryStream,
 ) -> Result<OracleQueryStream, WyrdError> {
-    let stream_authority = admit_stream_authority(state, &caller).await?;
+    let stream_authority = state.auth.admit_stream(&caller).await?;
     revalidated_with_authority(stream_authority, stream).await
 }
 
@@ -506,7 +422,7 @@ async fn revalidated_http(
     caller: Caller,
     stream: OracleQueryStream,
 ) -> Result<HttpQueryStream, WyrdError> {
-    let stream_authority = admit_stream_authority(state, &caller).await?;
+    let stream_authority = state.auth.admit_stream(&caller).await?;
     revalidated_http_with_authority(state, stream_authority, stream).await
 }
 

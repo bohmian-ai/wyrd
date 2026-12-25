@@ -1404,7 +1404,7 @@ pub struct ExecuteDashboardRequest {
 
 /// Named built-in dashboard presets executed by Rust without sending raw SQL
 /// from the browser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DashboardPreset {
@@ -1412,6 +1412,13 @@ pub enum DashboardPreset {
     /// and selected verification completions by verdict across the authorized
     /// population.
     HomeStarters,
+    /// The charts of one exact Service version: those the version declares, in
+    /// order and with their declared names as panel ids, then as `family` the
+    /// Service family's latest saved dashboard, or four starter charts when
+    /// the family has saved none. Every scan reads the family's population:
+    /// rows recorded under the Service name, across its versions. The range
+    /// defaults to the last 24 hours.
+    Service(ServiceScope),
 }
 
 /// Execute one unsaved dashboard definition's panels, or one named Rust-owned
@@ -1565,7 +1572,8 @@ pub struct DashboardExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset: Option<Box<AnalyticsAsset>>,
     /// The Service family dashboard's execution an unsaved execution asked
-    /// for with `family`, absent when the family has none.
+    /// for with `family`, absent when the family has none. A Service preset
+    /// always answers it: without an `asset`, its panels are the starters.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `DashboardExecution`; the field still references it by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]

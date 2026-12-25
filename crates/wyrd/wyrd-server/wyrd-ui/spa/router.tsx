@@ -473,6 +473,46 @@ export function createSpaRouter(controller: SessionController) {
     component: () => accountEntry.render({ controller }),
   });
 
+  const peopleEntry = createGuardedLoader(() => import('./routes/tenant/PeoplePage'), getRouter);
+  const tenantPeopleRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/people',
+    validateSearch: (search: Record<string, unknown>) => ({
+      tab: search.tab === 'invitations' ? ('invitations' as const) : undefined,
+      q: optionalText(search.q),
+      role: optionalText(search.role),
+      after: optionalText(search.after),
+      person: optionalText(search.person),
+    }),
+    beforeLoad: peopleEntry.guard,
+    component: () => peopleEntry.render({}),
+  });
+
+  const rolesEntry = createGuardedLoader(() => import('./routes/tenant/RolesPage'), getRouter);
+  const tenantRolesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/roles',
+    validateSearch: (search: Record<string, unknown>) => ({
+      q: optionalText(search.q),
+      after: optionalText(search.after),
+      open: optionalText(search.open),
+    }),
+    beforeLoad: rolesEntry.guard,
+    component: () => rolesEntry.render({}),
+  });
+
+  const serviceAccountsEntry = createGuardedLoader(() => import('./routes/tenant/ServiceAccountsPage'), getRouter);
+  const tenantServiceAccountsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/service-accounts',
+    validateSearch: (search: Record<string, unknown>) => ({
+      after: optionalText(search.after),
+      account: optionalText(search.account),
+    }),
+    beforeLoad: serviceAccountsEntry.guard,
+    component: () => serviceAccountsEntry.render({}),
+  });
+
   const gatewayEntry = createGuardedLoader(() => import('./features/gateway/GatewayPage'), getRouter);
   const tenantGatewayRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -635,6 +675,9 @@ export function createSpaRouter(controller: SessionController) {
       tenantHomeRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
+      tenantPeopleRoute,
+      tenantRolesRoute,
+      tenantServiceAccountsRoute,
       tenantGatewayRoute,
       tenantSignInRoute,
       tenantSecretsRoute,

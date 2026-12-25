@@ -6,11 +6,11 @@
  * be read says so and never looks empty. No read returns a stored value, and a
  * submitted one lives only in its open dialog.
  */
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { KeyRound, Plus } from 'lucide-react';
-import { PasswordInput, ReadFailed, Refused } from '@spa/components/settings/controls';
+import { ChangeDialog, PasswordInput, ReadFailed } from '@spa/components/settings/controls';
 import { Facts, InspectorHeading, InspectorLayout, InspectorSection, PageBand } from '@spa/components/settings/inspector';
 import {
   Button,
@@ -18,7 +18,6 @@ import {
   Field,
   Input,
   LINK,
-  Modal,
   Notice,
   SelectMenu,
   StatusBadge,
@@ -48,7 +47,6 @@ import {
   putTrustedIssuerSecret,
 } from '@spa/lib/http';
 import { issuerHost } from '@spa/lib/account';
-import { shownProblem } from '@spa/lib/problems';
 import { currentData } from '@spa/lib/query';
 import {
   humanConnectionsQueryOptions,
@@ -208,47 +206,6 @@ function useOwnerChanged(): (owner: Owner) => void {
 }
 
 /** The dialog frame every credential change shares: its problem, its fields, and one submit. */
-function ChangeDialog({
-  title,
-  action,
-  danger,
-  pending,
-  error,
-  onSubmit,
-  onClose,
-  children,
-}: {
-  title: string;
-  action: string;
-  danger?: boolean;
-  pending: boolean;
-  error: unknown;
-  onSubmit: (form: FormData) => void;
-  onClose: () => void;
-  children: ReactNode;
-}) {
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!pending) onSubmit(new FormData(event.currentTarget));
-  }
-  return (
-    <Modal open onOpenChange={(open) => !open && !pending && onClose()} title={title}>
-      <form onSubmit={submit} className="grid gap-4 text-[14px]">
-        {error != null && <Refused problem={shownProblem(error)} />}
-        {children}
-        <div className="flex justify-end gap-2">
-          <Button type="button" disabled={pending} onClick={onClose}>
-            Cancel
-          </Button>
-          <Button type="submit" variant={danger ? 'danger' : 'primary'} disabled={pending}>
-            {pending ? 'Saving…' : action}
-          </Button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
 /** Names every Gateway deployment a change to this key reaches. */
 function Impact({ secret, effect }: { secret: Secret; effect: string }) {
   if (!secret.deployments?.length) return null;

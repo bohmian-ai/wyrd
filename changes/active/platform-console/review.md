@@ -131,3 +131,18 @@ and `git diff --check`. Merged cleanly with `6e290899e5` and reverified
 `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`, and clippy on
 touched crates. Evidence is recorded in
 [TASK-013-registry.md](tasks/TASK-013-registry.md).
+
+## TASK-019 · Access
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `bf4d45ca82c3be4e814d427f31f05d07c65ca640` (base
+`deb0346c38`, Round-1 `bc95c86650`) after closing all three Round-1 findings
+(atomic `If-None-Match: *` create-only role creation with 409 race test,
+paginated role pickers beyond 50 roles, and audit-read independence matrix).
+Verified with `pg_principal_roles` (30), `pg_openapi_contract`, `ui:check`,
+`codegen:check`, `fmt:check`, clippy on touched crates, filtered Board UI, and
+filtered Identity UI. Merged cleanly with `e08e54fa16` and ran the combined
+019+020+023 Board 2582 integration cases per `tasks/README.md` alongside
+`codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`, and clippy on
+touched crates. Evidence is recorded in
+[TASK-019-access.md](tasks/TASK-019-access.md).

@@ -2040,6 +2040,35 @@ def test_shell_function_expansion_respects_quoting_escaping_and_chaining() -> No
     assert no_cloud_plan.plan_digest != base_plan.plan_digest
     assert reworded_plan.plan_digest == base_plan.plan_digest
 
+    # Python jobs retain extension build features (`testing`) and changing them changes plan_digest.
+    import tomllib
+
+    py_jobs = [job for job in base_plan.jobs if "python" in job.name]
+    assert py_jobs and all("testing" in job.features for job in py_jobs), [
+        (job.name, job.features) for job in py_jobs
+    ]
+    orig_toml_load = tomllib.load
+
+    def swapped_py_feature(fh: Any) -> Any:
+        data = orig_toml_load(fh)
+        task = data["tasks"]["py:build:testing"]
+        assert "--features testing" in task["run"]
+        task["run"] = task["run"].replace("--features testing", "--features python")
+        return data
+
+    with patch.object(tomllib, "load", swapped_py_feature):
+        py_mut_plan = make_full_plan()
+    assert py_mut_plan.plan_digest != base_plan.plan_digest
+
+    # Positional `"$@"` / `"${@}"` stay separate args; `"$*"` / `"${*}"` join into one arg;
+    # named-only substitution preserves positional `$@` / `$*`.
+    subst = selector["_substitute_shell_vars"]
+    assert split('f() {\n  echo "$@"\n}\nf a b') == [["echo", "a", "b"]]
+    assert split('f() {\n  echo "${@}"\n}\nf a b') == [["echo", "a", "b"]]
+    assert split('f() {\n  echo "$*"\n}\nf a b') == [["echo", "a b"]]
+    assert split('f() {\n  echo "${*}"\n}\nf a b') == [["echo", "a b"]]
+    assert subst('cmd "$x" "$@" "$*"', variables={"x": "v"}) == 'cmd "v" "$@" "$*"'
+
 
 if __name__ == "__main__":
     tests: dict[str, Callable[[], None]] = {

@@ -652,24 +652,40 @@ def _substitute_shell_vars(
             i += 1
             continue
         if ch == '"':
-            if not in_double and body[i : i + 4] in ('"$@"', '"$*"'):
-                out.append(" ".join(shlex.quote(a) for a in pos_args))
-                i += 4
-                continue
+            if not in_double and args is not None:
+                if body[i : i + 4] == '"$@"':
+                    out.append(" ".join(shlex.quote(a) for a in pos_args))
+                    i += 4
+                    continue
+                if body[i : i + 6] == '"${@}"':
+                    out.append(" ".join(shlex.quote(a) for a in pos_args))
+                    i += 6
+                    continue
+                if body[i : i + 4] == '"$*"':
+                    joined = " ".join(pos_args).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+                    out.append(f'"{joined}"')
+                    i += 4
+                    continue
+                if body[i : i + 6] == '"${*}"':
+                    joined = " ".join(pos_args).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+                    out.append(f'"{joined}"')
+                    i += 6
+                    continue
             in_double = not in_double
             out.append(ch)
             i += 1
             continue
         if ch == "$":
-            if body[i : i + 2] in ("$@", "$*"):
-                out.append(" ".join(shlex.quote(a) for a in pos_args))
-                i += 2
-                continue
-            if body[i : i + 4] in ("${@}", "${*}"):
-                out.append(" ".join(shlex.quote(a) for a in pos_args))
-                i += 4
-                continue
             if args is not None:
+                if body[i : i + 2] in ("$@", "$*") or body[i : i + 4] in ("${@}", "${*}"):
+                    step = 4 if body[i + 1 : i + 2] == "{" else 2
+                    if in_double:
+                        joined = " ".join(pos_args).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+                        out.append(joined)
+                    else:
+                        out.append(" ".join(shlex.quote(a) for a in pos_args))
+                    i += step
+                    continue
                 pos_match = re.match(r"\$(?:\{([1-9][0-9]*)\}|([1-9]))", body[i:])
                 if pos_match:
                     idx = int(pos_match.group(1) or pos_match.group(2))
@@ -1159,6 +1175,8 @@ def _extract_command_metadata(
                 )
         else:
             _add_unique(targets, script_rel)
+            # Capture forwarded Cargo feature/target flags (e.g. install_dev_extension.py --features testing).
+            _extract_cargo_flags(tokens, index + 2, targets, features, filters)
         return
     if (tok == "bash" and index + 1 < len(tokens) and tokens[index + 1].endswith(".sh")) or (
         tok.endswith(".sh") and not tok.startswith(".github/scripts/")

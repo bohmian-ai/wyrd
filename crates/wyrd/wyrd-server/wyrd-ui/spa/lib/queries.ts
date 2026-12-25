@@ -24,6 +24,8 @@ import type {
   CurrentUserProfile,
   DashboardDefinition,
   DashboardExecution,
+  DestinationPage,
+  DestinationView,
   DiscoveryPage,
   ExecuteAnalyticsRequest,
   ExecuteDashboardDefinitionRequest,
@@ -43,6 +45,7 @@ import type {
   GatewayUsageSummaryRequest,
   GatewayViewQuery,
   GetCardResponse,
+  GithubConnectionView,
   HomeServicesRequest,
   HomeServicesResponse,
   HumanConnectionsResponse,
@@ -51,6 +54,8 @@ import type {
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
   LoginMethodsResponse,
   LoginPolicyView,
   ObserveAttributeKeysRequest,
@@ -90,6 +95,8 @@ import type {
   Publication,
   PublicationPage,
   PublicationSelector,
+  PullRequestReviewMembersRequest,
+  PullRequestReviewMembersResponse,
   RelatedCardsRequest,
   RelatedCardsResponse,
   ResolvedShortLink,
@@ -97,6 +104,8 @@ import type {
   RoleQuery,
   RumExplorer,
   RumExplorerQuery,
+  SearchPullRequestReviewsRequest,
+  SearchPullRequestReviewsResponse,
   SignupProofResponse,
   TableExpirationList,
   TenantDefaultRetention,
@@ -104,6 +113,7 @@ import type {
   TraceSpansPageResponse,
   TrustedIssuerPage,
   StoredObjectPage,
+  SubscriptionStatus,
   UsageQuery,
   UsageReport,
   UserInvitationList,
@@ -144,10 +154,12 @@ import {
   getExecutionPublicationText,
   getExecutionReview,
   getExecutionState,
+  getDestination,
   getGatewayControlsView,
   getGatewayDeploymentsView,
   getGatewayOverviewView,
   getGatewayPricingView,
+  getGithubConnection,
   getHumanConnections,
   getLoginMethods,
   getLoginPolicy,
@@ -157,15 +169,18 @@ import {
   getRumExplorer,
   getShortLink,
   getTraceSpanDetail,
+  getSubscription,
   getUsage,
   listStoredObjects,
   listAnalyticsAssets,
   listBifrostTables,
+  listDestinations,
   listInvitations,
   listOperatorConnections,
   listPrincipalCredentials,
   listPrincipals,
   listProviderCredentials,
+  listRepositories,
   listRoles,
   listTableExpirations,
   listTrustedIssuers,
@@ -190,6 +205,8 @@ import {
   postObserveSpansSearch,
   postObserveTracesSearch,
   postObserveTracesSummary,
+  postReviewMembers,
+  postReviewSearch,
   postTraceSpansPage,
   postVerifySearch,
   postVerifySummary,
@@ -289,6 +306,12 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'secrets', owner, after ?? ''] as const,
   providerCredential: (tenantKey: string, viewerId: string, name: string) =>
     ['tenant', tenantKey, viewerId, 'secrets', 'provider', { name }] as const,
+  /** Every cached destination page and detail. */
+  destinationsPrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'destinations'] as const,
+  destinations: (tenantKey: string, viewerId: string, after: string | null) =>
+    ['tenant', tenantKey, viewerId, 'destinations', 'page', after ?? ''] as const,
+  destination: (tenantKey: string, viewerId: string, id: string) =>
+    ['tenant', tenantKey, viewerId, 'destinations', 'one', id] as const,
   /** Every cached page of table expirations. */
   tableExpirationsPrefix: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'expiration', 'tables'] as const,
@@ -304,6 +327,16 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'verify', 'search', req] as const,
   verifySummary: (tenantKey: string, viewerId: string, req: VerifySummaryRequest) =>
     ['tenant', tenantKey, viewerId, 'verify', 'summary', req] as const,
+  reviewSearch: (tenantKey: string, viewerId: string, req: SearchPullRequestReviewsRequest) =>
+    ['tenant', tenantKey, viewerId, 'reviews', 'search', req] as const,
+  reviewMembers: (tenantKey: string, viewerId: string, req: PullRequestReviewMembersRequest) =>
+    ['tenant', tenantKey, viewerId, 'reviews', 'members', req] as const,
+  githubConnection: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'integrations', 'github'] as const,
+  /** Every cached repository list; connecting GitHub or declaring a Card changes them all. */
+  repositoriesPrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'repositories'] as const,
+  repositories: (tenantKey: string, viewerId: string, query: ListRepositoriesRequest) =>
+    ['tenant', tenantKey, viewerId, 'repositories', query] as const,
   executionState: (tenantKey: string, viewerId: string, executionId: string, resultId: string | null) =>
     ['tenant', tenantKey, viewerId, 'execution', executionId, 'state', resultId ?? ''] as const,
   executionDetails: (tenantKey: string, viewerId: string, executionId: string, resultId: string | null) =>
@@ -327,6 +360,9 @@ export const queryKeys = {
     resultId: string | null,
     query: FindingFeedbackQuery,
   ) => ['tenant', tenantKey, viewerId, 'execution', executionId, 'feedback', resultId ?? '', query] as const,
+  /** Every cached page of feedback on one execution's report. */
+  executionFeedbackPrefix: (tenantKey: string, viewerId: string, executionId: string) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'feedback'] as const,
   executionInputSlot: (tenantKey: string, viewerId: string, executionId: string, slot: string) =>
     ['tenant', tenantKey, viewerId, 'execution', executionId, 'input', slot] as const,
   executionGroupMembers: (tenantKey: string, viewerId: string, executionId: string, query: ExecutionGroupMembersQuery) =>
@@ -411,6 +447,7 @@ export const queryKeys = {
   /** Every cached month of one workspace's usage. */
   usagePrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'usage'] as const,
   storedObjects: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'storage', 'objects'] as const,
+  subscription: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'subscription'] as const,
   usage: (tenantKey: string, viewerId: string, query: UsageQuery) => ['tenant', tenantKey, viewerId, 'usage', query] as const,
   homeSelection: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'home', 'selection'] as const,
@@ -634,6 +671,27 @@ export function operatorConnectionsQueryOptions(tenantKey: string, viewerId: str
   });
 }
 
+/** Rows one page of notification destinations lists. */
+const DESTINATION_PAGE_LIMIT = 50;
+
+/** One page of notification destinations, each with its whole configuration. */
+export function destinationsQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
+  return queryOptions({
+    queryKey: queryKeys.destinations(tenantKey, viewerId, after),
+    queryFn: ({ signal }): Promise<DestinationPage> => listDestinations(tenantKey, { limit: DESTINATION_PAGE_LIMIT, after }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One notification destination, for a link to one beyond the listed page. */
+export function destinationQueryOptions(tenantKey: string, viewerId: string, id: string) {
+  return queryOptions({
+    queryKey: queryKeys.destination(tenantKey, viewerId, id),
+    queryFn: ({ signal }): Promise<DestinationView> => getDestination(tenantKey, id, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
 /** One page of the trusted issuers that hold a client secret. */
 export function trustedIssuersQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
   return queryOptions({
@@ -765,6 +823,45 @@ export function verifySearchQueryOptions(tenantKey: string, viewerId: string, re
     queryKey: queryKeys.verifySearch(tenantKey, viewerId, req),
     queryFn: ({ signal }): Promise<VerifySearchResponse> => postVerifySearch(tenantKey, req, signal),
     ...CACHE_TIERS.analytical,
+  });
+}
+
+/** One page of pull request reviews, newest first. */
+export function reviewSearchQueryOptions(tenantKey: string, viewerId: string, req: SearchPullRequestReviewsRequest) {
+  return queryOptions({
+    queryKey: queryKeys.reviewSearch(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<SearchPullRequestReviewsResponse> => postReviewSearch(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** One page of the Verifiers one exact review admitted or refused. */
+export function reviewMembersQueryOptions(tenantKey: string, viewerId: string, req: PullRequestReviewMembersRequest) {
+  return queryOptions({
+    queryKey: queryKeys.reviewMembers(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<PullRequestReviewMembersResponse> => postReviewMembers(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** The workspace's GitHub installation. It changes on GitHub, so it stays fresh only briefly. */
+export function githubConnectionQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.githubConnection(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<GithubConnectionView> => getGithubConnection(tenantKey, signal),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** Declared and reachable repositories, paged by the server. */
+export function repositoriesQueryOptions(tenantKey: string, viewerId: string, query: ListRepositoriesRequest) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.repositories(tenantKey, viewerId, query),
+    queryFn: ({ pageParam, signal }): Promise<ListRepositoriesResponse> =>
+      listRepositories(tenantKey, { ...query, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.progress,
   });
 }
 
@@ -1394,6 +1491,16 @@ export function storedObjectsQueryOptions(tenantKey: string, viewerId: string) {
     getNextPageParam: (last) => last.next_cursor ?? undefined,
     staleTime: 0,
     gcTime: 0,
+  });
+}
+
+/** The workspace's subscription; read again every five seconds while a payment is waiting to be confirmed. */
+export function subscriptionQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.subscription(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<SubscriptionStatus> => getSubscription(tenantKey, signal),
+    refetchInterval: (query) => (query.state.data?.pending ? 5_000 : false),
+    ...CACHE_TIERS.settings,
   });
 }
 

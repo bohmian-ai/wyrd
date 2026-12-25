@@ -34,6 +34,7 @@ import type { UsageSearch } from '@spa/lib/investigation';
 import { problemGuidance, shownProblem } from '@spa/lib/problems';
 import { usageQueryOptions } from '@spa/lib/queries';
 import { ManageStorage } from './ManageStorage';
+import { SubscriptionSection } from './SubscriptionSection';
 import { useTenantSession } from './TenantLayout';
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -209,7 +210,8 @@ export default function UsagePage({ search }: { readonly search: UsageSearch }) 
           )
         }
       />
-      <div className="@container p-4 sm:px-6">
+      <div className="@container grid grid-cols-1 gap-4 p-4 sm:px-6">
+        {session.hosted_billing && <SubscriptionSection session={session} />}
         {report ? (
           <Report
             report={report}

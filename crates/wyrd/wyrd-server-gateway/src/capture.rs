@@ -270,6 +270,7 @@ pub fn call_capture_from_facts(facts: CallFacts) -> Result<CallCapture, CaptureD
         request,
         response,
         objects,
+        awaited: None,
         payload_drop,
         spans,
         attribution: facts.attribution,

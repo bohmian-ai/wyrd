@@ -384,6 +384,14 @@ uuid7_id_type!(
 );
 
 uuid7_id_type!(
+    /// Server-minted identity of one subscription change.
+    ///
+    /// Reserved before the billing authority is asked to charge, and reused by
+    /// every retry, so one change is charged and applied once.
+    SubscriptionOperationId
+);
+
+uuid7_id_type!(
     /// Durable identity of one projected verification binding.
     ///
     /// A binding is an inline `verified_by` entry on a Service, one of its
@@ -461,6 +469,14 @@ uuid7_id_type!(
     /// Bindings name a destination by its immutable name; declaration pins
     /// this ID, and grants and dispatch provenance address it.
     DestinationId
+);
+
+uuid7_id_type!(
+    /// Durable identity of one notification destination test send.
+    ///
+    /// The server mints it before sending; it is the PagerDuty dedup key of
+    /// the test event and the batch identity of the retained test record.
+    DestinationTestId
 );
 
 uuid7_id_type!(

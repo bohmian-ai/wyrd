@@ -37,11 +37,13 @@ import {
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
+  Link2,
   ListChecks,
   LogOut,
   Moon,
   PanelLeft,
   PanelTop,
+  Plug,
   ScrollText,
   Search,
   Server,
@@ -116,10 +118,11 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     id: 'review',
     label: 'Review',
     suffix: '/pulls',
+    owns: ['/pulls', '/repositories'],
     icon: GitPullRequest,
     sections: [
       { label: 'Pull requests', suffix: '/pulls', icon: GitPullRequest },
-      { label: 'Repositories', suffix: '/cards', icon: GitBranch, search: { kind: 'Repository' } },
+      { label: 'Repositories', suffix: '/repositories', icon: GitBranch },
     ],
   },
   {
@@ -174,7 +177,9 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
       { label: 'Service accounts', suffix: '/settings/service-accounts', icon: Server, scope: 'Workspace' },
       { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace', divided: true },
       { label: 'Secrets', suffix: '/settings/secrets', icon: KeyRound, scope: 'Workspace' },
+      { label: 'Integrations', suffix: '/settings/integrations/notifications', icon: Link2, scope: 'Workspace', divided: true },
       { label: 'Data expiration', suffix: '/settings/expiration', icon: Clock, scope: 'Workspace', divided: true },
+      { label: 'Integrations', suffix: '/settings/integrations', icon: Plug, scope: 'Workspace' },
       { label: 'Usage', suffix: '/settings/usage', icon: Activity, scope: 'Workspace' },
     ],
   },
@@ -191,7 +196,7 @@ function productAt(path: string): RailProduct | undefined {
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
   if (product?.id === 'gateway') return product.sections.find((section) => section.tab === (tab ?? 'overview'));
-  if (product?.id === 'settings') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
+  if (product?.id === 'settings' || product?.id === 'review') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
   if (product?.id !== 'observe') return product?.sections[0];
   if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');
@@ -277,9 +282,13 @@ export function WorkspaceShell({
   /** The list a page showing one of its records goes back to. */
   const parent = path.startsWith('/dashboards/')
     ? { label: 'Dashboards', suffix: '/dashboards' }
-    : path === '/cards/detail'
-      ? { label: 'Cards', suffix: '/cards' }
-      : null;
+    : path.startsWith('/pulls/')
+      ? { label: 'Pull requests', suffix: '/pulls' }
+      : path.startsWith('/repositories/')
+        ? { label: 'Repositories', suffix: '/repositories' }
+        : path === '/cards/detail'
+          ? { label: 'Cards', suffix: '/cards' }
+          : null;
   const traceId = under(path, '/observe/traces') ? path.split('/')[3] : undefined;
 
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, () => true);

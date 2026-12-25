@@ -75,6 +75,7 @@ use wyrd_server_platform::platform::builtins::BuiltinTables;
 pub use wyrd_server_verification::RuntimeLimits;
 /// The hosted Verifier limits [`WyrdTestServerBuilder::with_verification_limits_for_test`] takes.
 pub use wyrd_server_verification::hosted::HostedLimits;
+use wyrd_server_verification::operators::ProviderEndpoints;
 /// The execution lane a journey selects hosted capacity by.
 pub use wyrd_server_verification::telemetry::ExecutionMode;
 /// Reserved Scribe outbox slots a journey holds to fill the server's
@@ -545,6 +546,8 @@ pub struct WyrdTestServerBuilder {
     bind_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     /// The loopback GitHub this server's App is configured against.
     github: Option<crate::github::GithubAppMock>,
+    /// The loopback billing authority; `None` configures none.
+    billing: Option<crate::billing::BillingSimulator>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
     /// Optional test-only request delay and cancellation observer.
@@ -583,6 +586,8 @@ pub struct WyrdTestServerBuilder {
     /// Built-in provider base URLs of an attached HTTP gateway engine; `None`
     /// keeps the default engine that dispatches nothing.
     gateway_endpoints: Option<BuiltinEndpoints>,
+    /// Mock Slack and PagerDuty endpoints; `None` keeps the public ones.
+    provider_endpoints: Option<ProviderEndpoints>,
     /// Address and token variable the declared test Vault backend uses.
     ///
     /// `None` keeps the unreachable default address and the default token
@@ -731,6 +736,7 @@ impl Default for WyrdTestServerBuilder {
             telemetry: None,
             bind_addrs: None,
             github: None,
+            billing: None,
             social: None,
             trusted_ingress: None,
             request_gate: None,
@@ -749,6 +755,7 @@ impl Default for WyrdTestServerBuilder {
             omit_token_verifier: false,
             limits: None,
             gateway_endpoints: None,
+            provider_endpoints: None,
             gateway_vault_backend: None,
             gateway_price_catalog: None,
             stalled_drain_for_test: None,
@@ -1098,10 +1105,9 @@ impl WyrdTestServer {
             builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
         }
         on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-                .await?
-                .bind()
-                .await
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }
@@ -1181,10 +1187,9 @@ impl WyrdTestServer {
         let storage = Arc::clone(&self.inner.state.storage);
         let storage_root = self.inner.storage_root.clone();
         on_shared_runtime(move || async move {
-            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-                .await?
-                .bind()
-                .await
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }
@@ -2278,18 +2283,20 @@ impl WyrdTestServer {
     /// principal is the fixed [`AUDIT_INSPECTION_PRINCIPAL`], which is what lets
     /// a retained read exclude the decisions inspection itself commits. It
     /// reads every parent's managed verification rows, so inspection sees the
-    /// whole tenant's retained evidence.
+    /// whole tenant's retained evidence. `kind` is `User` for tables a caller
+    /// may query and `System` for the ones only Wyrd reads.
     ///
     /// # Errors
     /// Returns the tenant invariant error when the principal and tenant disagree.
     fn audit_inspection_context(
         &self,
         tenant: DataTenantId,
+        kind: wyrd_runtime::PrincipalKind,
     ) -> Result<bifrost_oracle::oracle::AuthorizedQueryContext, WyrdTestServerError> {
         let permission = Permission::bifrost_query_read();
         let principal = wyrd_runtime::Principal::new(
             PrincipalId::new(AUDIT_INSPECTION_PRINCIPAL),
-            wyrd_runtime::PrincipalKind::User,
+            kind,
             tenant,
             wyrd_runtime::permission::PermissionSet::from_iter([
                 permission.clone(),
@@ -2423,13 +2430,41 @@ impl WyrdTestServer {
         tenant: DataTenantId,
         sql: String,
     ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
+        self.retained_records_as(tenant, wyrd_runtime::PrincipalKind::User, sql)
+            .await
+    }
+
+    /// [`Self::retained_records`] for a table only Wyrd itself reads, such as
+    /// `bifrost.system.destination_tests`.
+    ///
+    /// # Errors
+    /// Same as [`Self::retained_records`].
+    pub async fn retained_system_records(
+        &self,
+        tenant: DataTenantId,
+        sql: String,
+    ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
+        self.retained_records_as(tenant, wyrd_runtime::PrincipalKind::System, sql)
+            .await
+    }
+
+    /// Runs `sql` as an inspection principal of `kind`.
+    ///
+    /// # Errors
+    /// Same as [`Self::retained_records`].
+    async fn retained_records_as(
+        &self,
+        tenant: DataTenantId,
+        kind: wyrd_runtime::PrincipalKind,
+        sql: String,
+    ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
         use bifrost_oracle::oracle::QueryIpcDecoder;
         use futures_util::StreamExt as _;
         use wyrd_spec::vala::api::QueryStreamFrame;
         use wyrd_spec::vala::error::BifrostError;
 
         let audit = |error: &dyn std::fmt::Display| WyrdTestServerError::Audit(error.to_string());
-        let context = self.audit_inspection_context(tenant)?;
+        let context = self.audit_inspection_context(tenant, kind)?;
         let stream = self
             .inner
             .state
@@ -2506,7 +2541,7 @@ impl WyrdTestServer {
         use wyrd_spec::error::WyrdError;
         use wyrd_spec::vala::error::BifrostError;
 
-        let context = self.audit_inspection_context(tenant)?;
+        let context = self.audit_inspection_context(tenant, wyrd_runtime::PrincipalKind::User)?;
         let outcome = AuthorizedQueryRunner::new(
             Arc::clone(&self.inner.state.bifrost),
             context,
@@ -5354,6 +5389,16 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Send Slack and PagerDuty notifications to local mock providers.
+    ///
+    /// Notification tests and dispatched reactions share the endpoints, as
+    /// they share the delivery owner in production.
+    #[must_use]
+    pub fn with_provider_endpoints_for_test(mut self, endpoints: ProviderEndpoints) -> Self {
+        self.provider_endpoints = Some(endpoints);
+        self
+    }
+
     /// Dispatch gateway calls over HTTP with every built-in adapter rooted at
     /// one local mock upstream `root`.
     ///
@@ -5440,6 +5485,14 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_github_app_for_test(mut self, mock: &crate::github::GithubAppMock) -> Self {
         self.github = Some(mock.clone());
+        self
+    }
+
+    /// Configure the deployment's billing authority as `simulator`; without it
+    /// the server sells no plans, as an ordinary install.
+    #[must_use]
+    pub fn with_billing_for_test(mut self, simulator: &crate::billing::BillingSimulator) -> Self {
+        self.billing = Some(simulator.clone());
         self
     }
 
@@ -6338,6 +6391,9 @@ impl WyrdTestServerBuilder {
                 ..mock.server_config()
             };
         }
+        if let Some(simulator) = &self.billing {
+            config.billing = simulator.server_config();
+        }
         if let Some(public_url) = self
             .public_url
             .clone()
@@ -6470,6 +6526,7 @@ impl WyrdTestServerBuilder {
                     mcp_context_probe: self.mcp_context_probe,
                     omit_token_verifier: self.omit_token_verifier,
                     hold_verification_runner: !self.verification_runtime,
+                    provider_endpoints: self.provider_endpoints.take(),
                 },
             },
         ))

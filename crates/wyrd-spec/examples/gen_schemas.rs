@@ -76,6 +76,10 @@ use wyrd_spec::card::service::{
 };
 use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
+use wyrd_spec::destination::{
+    CreateDestinationRequest, DestinationPage, DestinationQuery, DestinationTestRequest,
+    DestinationTestResult, UpdateDestinationRequest,
+};
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::experiment::{
@@ -157,6 +161,9 @@ use wyrd_spec::storage::{
     UploadCompleteRequest, UploadCompleteResponse, UploadInitRequest, UploadInitResponse,
     UploadPlan, VerificationGuarantee, WireProtocol,
 };
+use wyrd_spec::subscription::{
+    StartSubscriptionRequest, StartSubscriptionResponse, SubscriptionStatus,
+};
 use wyrd_spec::tenant_policy::{
     OperatorResourcesView, PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision,
     TenantResourcesRevision, UsagePricingDocument, UsagePricingRevision,
@@ -192,6 +199,11 @@ use wyrd_spec::verification::feedback::{
     SaveFindingFeedbackRequest,
 };
 use wyrd_spec::verification::report::{CodeReviewReport, ReviewInspection};
+use wyrd_spec::verification::review::{
+    PullRequestReview, PullRequestReviewMember, PullRequestReviewMembersRequest,
+    PullRequestReviewMembersResponse, ReviewAdmission, ReviewExecution, ReviewScope,
+    ReviewedPullRequest, SearchPullRequestReviewsRequest, SearchPullRequestReviewsResponse,
+};
 use wyrd_spec::verification::search::{
     ExecutionDriftHistoryResponse, ExecutionDriftPoint, ExecutionDriftQuery,
     ExecutionGroupMemberItem, ExecutionGroupMemberPage, ExecutionGroupMembersQuery,
@@ -439,8 +451,8 @@ fn contracts() -> Value {
         (CardLookupResponse, Both, Output),
         (RelatedCardsRequest, Both, Input),
         (RelatedCardsResponse, Both, Output),
-        (ListRepositoriesRequest, Sdk, Input),
-        (ListRepositoriesResponse, Sdk, Output),
+        (ListRepositoriesRequest, Both, Input),
+        (ListRepositoriesResponse, Both, Output),
         (ListVersionsResponse, SchemaOnly, Output),
         (CardLocator, SchemaOnly, Output),
         (ArtifactInventoryResponse, Both, Output),
@@ -572,7 +584,7 @@ fn contracts() -> Value {
         (GatewayFallbackPolicy, Both, Input),
         (GatewayFallbackOverride, SchemaOnly, Output),
         (GatewayGovernancePolicy, Sdk, Input),
-        (GatewayCapturePolicyWrite, Sdk, Input),
+        (GatewayCapturePolicyWrite, Both, Input),
         (GatewayCapturePolicy, Sdk, Output),
         (GatewayAccountingEntryV1, SchemaOnly, Output),
         (GatewayCallPayloadV1, SchemaOnly, Output),
@@ -684,13 +696,30 @@ fn contracts() -> Value {
         (ExecutionDriftHistoryResponse, Spa, Output),
         (ExecutionReviewAssociationResponse, Spa, Output),
         (ExecutionPublicationTextResponse, Spa, Output),
+        // Retained pull request reviews (SPA).
+        (ReviewedPullRequest, Spa, Output),
+        (ReviewScope, Spa, Input),
+        (SearchPullRequestReviewsRequest, Spa, Input),
+        (PullRequestReview, Spa, Output),
+        (SearchPullRequestReviewsResponse, Spa, Output),
+        (PullRequestReviewMembersRequest, Spa, Input),
+        (ReviewAdmission, Spa, Output),
+        (ReviewExecution, Spa, Output),
+        (PullRequestReviewMember, Spa, Output),
+        (PullRequestReviewMembersResponse, Spa, Output),
         (CreateOperatorConnectionRequest, Sdk, Input),
         (UpdateOperatorConnectionRequest, Both, Input),
         (OperatorConnectionView, Both, Output),
         (OperatorConnectionQuery, Spa, Input),
         (OperatorConnectionPage, Spa, Output),
-        (GithubConnectResponse, Sdk, Output),
-        (GithubConnectionView, Sdk, Output),
+        (CreateDestinationRequest, Spa, Input),
+        (UpdateDestinationRequest, Spa, Input),
+        (DestinationQuery, Spa, Input),
+        (DestinationPage, Spa, Output),
+        (DestinationTestRequest, Spa, Input),
+        (DestinationTestResult, Spa, Output),
+        (GithubConnectResponse, Both, Output),
+        (GithubConnectionView, Both, Output),
         (GithubPullRequestReviewRequest, Sdk, Output),
         (GithubPullRequestReviewResponse, Sdk, Output),
         // Usage and tenant policy.
@@ -702,6 +731,9 @@ fn contracts() -> Value {
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
         (OperatorResourcesView, Spa, Output),
+        (StartSubscriptionRequest, Spa, Input),
+        (StartSubscriptionResponse, Spa, Output),
+        (SubscriptionStatus, Spa, Output),
         (PutTenantResourcesRequest, Both, SplitInput),
         (TenantResourcesRevision, Sdk, Output),
         (UsagePricingDocument, Sdk, SplitInput),
@@ -1143,6 +1175,7 @@ fn sample_fixtures() -> Value {
         username: Some("alice".to_owned()),
         credential: BrowserCredential::Password,
         permissions: vec!["cards:read".to_owned()],
+        hosted_billing: false,
         expires_at,
     };
     let sso_session = BrowserSessionView {
@@ -1154,6 +1187,7 @@ fn sample_fixtures() -> Value {
         username: None,
         credential: BrowserCredential::Sso,
         permissions: vec!["cards:read".to_owned()],
+        hosted_billing: false,
         expires_at,
     };
     let sessions = BrowserSessionsResponse {

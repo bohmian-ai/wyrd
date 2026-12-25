@@ -31,6 +31,8 @@ mod pg_query_compile;
 mod pg_storage_coverage;
 /// Cross-tenant stored-secret maintenance slots.
 mod pg_stored_secrets;
+/// Subscription operations: who settles one and what it grants.
+mod pg_subscriptions;
 /// Tenant resource policy lifecycle, refresh claims, member limit and pricing.
 mod pg_tenant_policies;
 mod pg_tenant_slug;

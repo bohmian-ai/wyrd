@@ -5,6 +5,7 @@
 //! gateway calls and attempt spans without depending on `wyrd-gateway` or the
 //! gateway invocation owner.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::{Arc, LazyLock};
@@ -18,8 +19,11 @@ use bifrost_oracle::tables::DomainTable;
 use bifrost_oracle::tables::gateway::{CallsTable, REQUEST_PAYLOAD, RESPONSE_PAYLOAD};
 use bifrost_oracle::tables::signal::correlation_fields;
 use chrono::{DateTime, Utc};
+use futures_util::FutureExt as _;
+use futures_util::future::Shared;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 use wyrd_queue::variant::VariantColumnBuilder;
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::DataTenantId;
@@ -220,6 +224,53 @@ impl PayloadObjects {
     }
 }
 
+/// A staged record's objects, stored by its producer after the outbox admitted
+/// the record.
+///
+/// Dropping it unstored, on failure, cancellation or a shed record, leaves the
+/// objects out of the row.
+#[derive(Debug)]
+pub struct DeferredObjects {
+    /// The bytes to store.
+    objects: PayloadObjects,
+    /// Tenant the record belongs to.
+    tenant: DataTenantId,
+    /// The call whose content the objects are.
+    call_id: GatewayCallId,
+    /// The pair the objects are inventoried under.
+    attribution: Attribution,
+    /// Tells the staged record its objects are stored.
+    stored: oneshot::Sender<()>,
+}
+
+impl DeferredObjects {
+    /// Writes and verifies every object through `storage`, then lets the
+    /// staged row reference them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CaptureDrop::Storage`] when any object cannot be stored or
+    /// verified; the row is then recorded without its payload.
+    pub async fn persist(self, storage: &StorageHandle) -> Result<(), CaptureDrop> {
+        self.objects
+            .persist(storage, self.tenant, &self.call_id, self.attribution)
+            .await?;
+        // The record is gone only when the outbox already lost it.
+        let _ = self.stored.send(());
+        Ok(())
+    }
+}
+
+/// What a staged record knows of its [`DeferredObjects`].
+#[derive(Debug)]
+pub struct AwaitedObjects {
+    /// Bytes the objects hold, accounted until the record is written.
+    bytes: usize,
+    /// Resolves once the objects are stored, or failed when they never will
+    /// be.
+    stored: Shared<oneshot::Receiver<()>>,
+}
+
 /// One call's validated analytical record: its row and attempt spans.
 #[derive(Debug)]
 pub struct CallCapture {
@@ -235,8 +286,12 @@ pub struct CallCapture {
     pub request: Option<ArrayRef>,
     /// The selected response payload encoded as a one-row Variant column.
     pub response: Option<ArrayRef>,
-    /// Bytes of every object the row references, persisted before delivery.
+    /// Bytes of every object the row references, until
+    /// [`Self::defer_objects`] hands them over.
     pub objects: PayloadObjects,
+    /// The objects the row waits for before it is delivered; `None` when it
+    /// references none.
+    pub awaited: Option<AwaitedObjects>,
     /// Why the selected payload was left out of a row still recorded.
     pub payload_drop: Option<CaptureDrop>,
     /// One span's admitted-adapter provider and fields per attempt, in
@@ -305,7 +360,8 @@ impl CallCapture {
     /// its byte limit.
     #[must_use]
     pub fn content_bytes(&self) -> usize {
-        self.payload_bytes() + self.objects.bytes()
+        let awaited = self.awaited.as_ref().map_or(0, |objects| objects.bytes);
+        self.payload_bytes() + self.objects.bytes() + awaited
     }
 
     /// Encoded bytes of both selected payloads.
@@ -341,7 +397,47 @@ impl CallCapture {
         self.payload_bytes() + scalars.0 + correlation + 4 * size_of::<i32>()
     }
 
+    /// Takes the objects out for the producer to store once the record is
+    /// staged, or `None` when the row references none. The record is not
+    /// delivered until they are stored or given up.
+    pub fn defer_objects(&mut self) -> Option<DeferredObjects> {
+        let objects = std::mem::take(&mut self.objects);
+        if objects.objects.is_empty() {
+            return None;
+        }
+        let (stored, settled) = oneshot::channel();
+        self.awaited = Some(AwaitedObjects {
+            bytes: objects.bytes(),
+            stored: settled.shared(),
+        });
+        Some(DeferredObjects {
+            objects,
+            tenant: self.tenant,
+            call_id: self.payload.call_id,
+            attribution: self.attribution,
+            stored,
+        })
+    }
+
+    /// Resolves once every awaited object is stored or given up, or `None`
+    /// when the record awaits none.
+    #[must_use]
+    pub fn objects_settled(&self) -> Option<Shared<oneshot::Receiver<()>>> {
+        self.awaited.as_ref().map(|objects| objects.stored.clone())
+    }
+
+    /// Whether the row must leave its payload out because an awaited object
+    /// is not known to be stored.
+    fn objects_lost(&self) -> bool {
+        self.awaited
+            .as_ref()
+            .is_some_and(|objects| !matches!(objects.stored.peek(), Some(Ok(()))))
+    }
+
     /// Builds one `bifrost.gateway.calls` batch holding one row per capture.
+    ///
+    /// A capture whose awaited objects were not stored keeps its metadata,
+    /// with both payload columns and every object reference left out.
     ///
     /// # Errors
     ///
@@ -355,7 +451,13 @@ impl CallCapture {
             .map_err(|_| CaptureDrop::Projection)?;
         let payloads = captures
             .iter()
-            .map(|capture| &capture.payload)
+            .map(|capture| {
+                let mut payload = Cow::Borrowed(&capture.payload);
+                if capture.objects_lost() {
+                    payload.to_mut().payload_object_refs.clear();
+                }
+                payload
+            })
             .collect::<Vec<_>>();
         decoder
             .serialize(&payloads)
@@ -375,7 +477,12 @@ impl CallCapture {
         let payload = |pick: fn(&Self) -> Option<&ArrayRef>| {
             let rows = captures
                 .iter()
-                .map(|capture| pick(capture).unwrap_or(&NULL_PAYLOAD).as_ref())
+                .map(|capture| {
+                    pick(capture)
+                        .filter(|_| !capture.objects_lost())
+                        .unwrap_or(&NULL_PAYLOAD)
+                        .as_ref()
+                })
                 .collect::<Vec<_>>();
             arrow::compute::concat(&rows).map_err(|_| CaptureDrop::Projection)
         };
@@ -568,26 +675,6 @@ impl CallCapture {
         self.payload.payload_object_refs.clear();
         self.custody = None;
         self.payload_drop.get_or_insert(drop);
-    }
-
-    /// Writes and verifies every object the row references through `storage`,
-    /// then releases their bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CaptureDrop::Storage`] when any object cannot be stored or
-    /// verified.
-    pub async fn persist(&mut self, storage: &StorageHandle) -> Result<(), CaptureDrop> {
-        self.objects
-            .persist(
-                storage,
-                self.tenant,
-                &self.payload.call_id,
-                self.attribution,
-            )
-            .await?;
-        self.objects = PayloadObjects::default();
-        Ok(())
     }
 }
 

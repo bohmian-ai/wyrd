@@ -15,6 +15,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_sql::TenantConn;
 
 use crate::platform::telemetry::PlatformTelemetry;
+use crate::tenant_policy::Subscriptions;
 
 /// Shared handles for the platform domain.
 ///
@@ -49,6 +50,9 @@ pub struct PlatformStateInner {
     pub gateway_state: GatewayState,
     /// Platform fleet metrics and server diagnostic reads.
     pub platform_telemetry: Arc<PlatformTelemetry>,
+    /// The deployment's billing authority; `None` when not configured, which
+    /// mounts no subscription route.
+    pub subscriptions: Option<Arc<Subscriptions>>,
 }
 
 impl PlatformState {
@@ -373,6 +377,7 @@ pub(crate) mod test_support {
             tenant_policies,
             gateway_state,
             platform_telemetry: Arc::new(PlatformTelemetry::default()),
+            subscriptions: None,
         }
     }
 

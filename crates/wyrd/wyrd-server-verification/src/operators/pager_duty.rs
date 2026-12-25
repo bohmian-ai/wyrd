@@ -7,6 +7,7 @@
 use serde_json::Value;
 use wyrd_spec::auth::SecretBearer;
 use wyrd_spec::card::operator::{OperatorFailureContext, PagerDutySeverity};
+use wyrd_spec::ids::DestinationTestId;
 
 use super::{Attempt, INVALID_REQUEST};
 
@@ -54,4 +55,29 @@ pub(super) fn event(
             },
         },
     }))
+}
+
+/// The `trigger` event of one notification test, routed exactly as a delivery
+/// to `route` would be.
+///
+/// It is a real event that may open an incident and page someone. The test id
+/// is its dedup key, so it never joins another incident, and it names no
+/// execution, binding, or Card.
+pub(super) fn test_event(
+    routing_key: &SecretBearer,
+    route: &str,
+    severity: PagerDutySeverity,
+    test_id: DestinationTestId,
+) -> Value {
+    serde_json::json!({
+        "routing_key": routing_key.expose(),
+        "event_action": "trigger",
+        "dedup_key": test_id,
+        "payload": {
+            "summary": super::test_send::TEST_MESSAGE,
+            "source": "wyrd",
+            "severity": severity,
+            "custom_details": { "wyrd_route": route, "wyrd_test": true },
+        },
+    })
 }

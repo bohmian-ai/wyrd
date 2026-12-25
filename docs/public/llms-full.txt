@@ -7034,6 +7034,8 @@ wyrd github connect
 
 Within 5 minutes, open `authorization_url` in a browser where you are signed in to the Wyrd web app as the same account. GitHub asks you to choose the repositories to install the App on, then to authorize the App. The browser ends on the connection's JSON with `"state":"active"`.
 
+In the web app, **Settings**, then **Integrations**, then **Connect GitHub** begins the same connection and shows the repositories it reaches.
+
 You can also start from GitHub: install the App from `https://github.com/apps/<slug>` while signed in to the Wyrd web app. Either way, Wyrd connects only after GitHub confirms the installation and that your GitHub account can reach it.
 
 ## 4. Check the connection
@@ -9497,6 +9499,15 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_DATA_400_UNKNOWN_DATA_TYPE` | 400 | Unknown DataCard data type | Pass a supported data object, path, or explicit DataInterface. |
 | `WYRD_DATA_400_VALIDATION` | 400 | DataCard validation failed | Fix the DataCard schema, artifact, stats, or interface metadata. |
 
+## WYRD_DESTINATION
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_DESTINATION_404_NOT_FOUND` | 404 | Notification destination not found | List GET /v1/tenants/`{tenantKey}`/destinations in the same workspace and retry with one of those destination IDs. |
+| `WYRD_DESTINATION_409_CONFLICT` | 409 | Notification destination conflict | For a create, choose another name or PATCH the existing destination; for an edit or a test, read the destination again and retry with its current revision. |
+| `WYRD_DESTINATION_409_IN_USE` | 409 | Notification destination in use | Remove the binding reference before deleting, or PATCH the destination to `disabled` to stop its deliveries. |
+| `WYRD_DESTINATION_429_TEST_ATTEMPTS` | 429 | Too many notification tests | Wait `details.retry_after_seconds`, then send the test again. |
+
 ## WYRD_DRIFT
 
 | Code | Status | Title | Fix |
@@ -9527,7 +9538,6 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_GATEWAY_409_RESOURCE_CONFLICT` | 409 | Gateway resource conflicts with its current state | A revoked credential cannot be replaced, a credential referenced by a deployment cannot be deleted, a pricing version's content is immutable, and an identical batch creation still pending cannot be repeated. Use a new name or version, remove the referencing deployment first, or vary the batch metadata. |
 | `WYRD_GATEWAY_422_COST_UNBOUNDED` | 422 | Gateway call cost cannot be bounded | A rejecting budget covers the call or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count. |
 | `WYRD_GATEWAY_429_BUDGET_EXCEEDED` | 429 | Gateway budget exceeded | Wait for the next budget period, request a smaller bounded call, or ask a tenant administrator to raise the budget. |
-| `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` | 429 | Gateway capture staging is full | Nothing of the refused call was charged or sent upstream: retry the identical call after `details.retry_after_seconds`, or lower the request rate. |
 | `WYRD_GATEWAY_429_LIMIT_EXCEEDED` | 429 | Gateway limit exceeded | Retry after `details.retry_after_seconds`, reduce concurrency, or ask a tenant administrator to raise the limit. |
 | `WYRD_GATEWAY_502_UPSTREAM_UNAVAILABLE` | 502 | Gateway upstream unavailable | Retry with backoff. If failures persist, a tenant administrator should check the deployment's provider, credential, and fallback configuration. |
 | `WYRD_GATEWAY_504_DEADLINE_EXCEEDED` | 504 | Gateway deadline exceeded | Retry with a longer deadline or a smaller request. |

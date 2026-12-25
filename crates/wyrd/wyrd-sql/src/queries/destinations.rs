@@ -14,6 +14,7 @@ use sqlx::types::{Json, Uuid};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::card::operator::NotifyChannel;
+use wyrd_spec::destination::DestinationView;
 use wyrd_spec::ids::{DestinationId, DestinationName};
 use wyrd_spec::operator_connection::OperatorConnectionStatus;
 
@@ -52,6 +53,22 @@ const GET_SQL: &str = concat!(
     " FROM wyrd.destinations WHERE destination_id = $1"
 );
 
+/// The tenant's destinations in name order, resuming after the name `$1` and
+/// stopping after `$2` rows (all when `NULL`), on the tenant name unique
+/// index. The name itself resumes, so removing that destination between pages
+/// skips nothing.
+const LIST_SQL: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM wyrd.destinations
+      WHERE $1::text IS NULL OR name > $1
+      ORDER BY name
+      LIMIT $2"
+);
+
+/// Remove one destination no Card version references.
+const DELETE_SQL: &str = "DELETE FROM wyrd.destinations WHERE destination_id = $1";
+
 /// Replace one destination's channel and status at the exact revision read.
 const UPDATE_SQL: &str = concat!(
     "UPDATE wyrd.destinations
@@ -75,6 +92,20 @@ pub struct StoredDestination {
     pub status: OperatorConnectionStatus,
     /// Advances by one on every change.
     pub revision: i64,
+}
+
+impl From<StoredDestination> for DestinationView {
+    /// The destination as management returns it; every stored field is
+    /// non-secret.
+    fn from(stored: StoredDestination) -> Self {
+        Self {
+            destination_id: stored.destination_id,
+            name: stored.name,
+            channel: stored.channel,
+            status: stored.status,
+            revision: stored.revision,
+        }
+    }
 }
 
 /// Insert an active destination; `Ok(None)` when the tenant already has one
@@ -139,6 +170,66 @@ pub async fn get_destination(
         .fetch_optional(&mut **conn.transaction())
         .await?;
     row.map(DestinationRow::into_stored).transpose()
+}
+
+/// List the tenant's destinations in name order, resuming after the name
+/// `after` and stopping after `limit` rows, or every one without a `limit`.
+///
+/// # Errors
+/// Returns the database error when the read fails, or a decode error.
+pub async fn list_destinations(
+    conn: &mut TenantConn<'_>,
+    after: Option<&DestinationName>,
+    limit: Option<i64>,
+) -> Result<Vec<StoredDestination>, SqlxError> {
+    let rows: Vec<DestinationRow> = sqlx::query_as(LIST_SQL)
+        .bind(after.map(DestinationName::as_str))
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await?;
+    rows.into_iter().map(DestinationRow::into_stored).collect()
+}
+
+/// What removing one destination did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationRemoval {
+    /// The destination is gone.
+    Removed,
+    /// The tenant has no such destination.
+    Missing,
+    /// A Card version still references it. Nothing changed, and the caller's
+    /// transaction is aborted and can only roll back.
+    Referenced,
+}
+
+/// Remove one destination.
+///
+/// Dispatches keep the target they froze, but a pending one is no longer
+/// delivered.
+///
+/// # Errors
+/// Returns the database error when the delete fails for any reason other than
+/// a remaining reference.
+pub async fn delete_destination(
+    conn: &mut TenantConn<'_>,
+    destination_id: DestinationId,
+) -> Result<DestinationRemoval, SqlxError> {
+    match sqlx::query(DELETE_SQL)
+        .bind(destination_id.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+    {
+        Ok(done) if done.rows_affected() == 0 => Ok(DestinationRemoval::Missing),
+        Ok(_) => Ok(DestinationRemoval::Removed),
+        // PostgreSQL 18 reports a refused RESTRICT as 23001, earlier
+        // versions as the general foreign-key violation 23503.
+        Err(SqlxError::Database(error))
+            if matches!(error.code().as_deref(), Some("23001" | "23503")) =>
+        {
+            Ok(DestinationRemoval::Referenced)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Replace `observed`'s channel and status, advancing its revision.
@@ -213,20 +304,21 @@ mod pg_tests {
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use sqlx::types::Json;
-    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes};
 
-    use super::FIND_SQL;
+    use super::{FIND_SQL, GET_SQL, LIST_SQL};
     use crate::queries::operator_connections::pg_tests::assert_seeks_names;
 
     /// Under the tenant policy, with 20,000 analyzed destinations of another
     /// tenant and 300 of this one, reading one or fifty destinations by name
-    /// seeks the tenant name key: no sequential scan and no sort.
+    /// seeks the tenant name key, and a page, first or continued, reads it in
+    /// order. Reading one by ID seeks the primary key. None scans or sorts.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
     /// plan scans or sorts the destinations.
     #[tokio::test]
-    async fn named_destinations_seek_the_tenant_name_key() {
+    async fn destination_reads_seek_a_tenant_key() {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let neighbor = fixture
             .seed_additional_tenant("destination-plan-neighbor")
@@ -281,6 +373,32 @@ mod pg_tests {
                     .await
                     .expect("named read explains");
             assert_seeks_names(&plan, "destinations_data_tenant_id_name_key");
+        }
+        let (id,): (uuid::Uuid,) =
+            sqlx::query_as("SELECT destination_id FROM wyrd.destinations WHERE name = 'alerts-1'")
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("a seeded destination");
+        let (Json(plan),): (Json<Value>,) =
+            sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {GET_SQL}")))
+                .bind(id)
+                .fetch_one(&mut **conn.transaction())
+                .await
+                .expect("destination read explains");
+        assert_eq!(plan_indexes(&plan, true), ["destinations_pkey"], "{plan}");
+        for after in [None, Some("alerts-200")] {
+            let (Json(plan),): (Json<Value>,) =
+                sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {LIST_SQL}")))
+                    .bind(after)
+                    .bind(101_i64)
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("destination page explains");
+            assert_eq!(
+                plan_indexes(&plan, true),
+                ["destinations_data_tenant_id_name_key"],
+                "{plan}"
+            );
         }
     }
 }

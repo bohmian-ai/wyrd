@@ -43,6 +43,7 @@ import type {
   ContactVerifyRequest,
   Coverage,
   CreateAnalyticsAssetRequest,
+  CreateDestinationRequest,
   CreateRoleBindingRequest,
   CreateServicePrincipalRequest,
   CreateServicePrincipalResponse,
@@ -56,6 +57,12 @@ import type {
   DashboardExecution,
   DataSpec,
   DecideApprovalRequest,
+  DestinationId,
+  DestinationPage,
+  DestinationQuery,
+  DestinationTestRequest,
+  DestinationTestResult,
+  DestinationView,
   DiscoveryPage,
   DiscoveryQuery,
   DiscoveryRequest,
@@ -76,11 +83,13 @@ import type {
   ExecutionReviewAssociationResponse,
   ExperimentSpec,
   Finding,
+  FindingFeedback,
   FindingFeedbackPage,
   FindingFeedbackQuery,
   GatewayControlsView,
   GatewayDeploymentsView,
   GatewayFallbackPolicy,
+  GatewayCapturePolicyWrite,
   GatewayGovernancePatch,
   GatewayOverviewView,
   GatewayPriceRetirement,
@@ -92,6 +101,8 @@ import type {
   GatewayUsageSummaryResponse,
   GatewayViewQuery,
   GetCardResponse,
+  GithubConnectionView,
+  GithubConnectResponse,
   HomeServicesRequest,
   HomeServicesResponse,
   HumanConnectionsResponse,
@@ -104,6 +115,8 @@ import type {
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
   LoginInitResponse,
   LoginMethodsQuery,
   LoginMethodsResponse,
@@ -177,6 +190,8 @@ import type {
   Publication,
   PublicationPage,
   PublicationSelector,
+  PullRequestReviewMembersRequest,
+  PullRequestReviewMembersResponse,
   PutRoleRequest,
   PutTableExpirationRequest,
   PutTenantResourcesRequest,
@@ -197,6 +212,9 @@ import type {
   RoleView,
   RumExplorer,
   RumExplorerQuery,
+  SaveFindingFeedbackRequest,
+  SearchPullRequestReviewsRequest,
+  SearchPullRequestReviewsResponse,
   SelectAnalyticsHomeRequest,
   ServiceSpec,
   SetPlatformPasswordRequest,
@@ -208,6 +226,9 @@ import type {
   SignupCompleteRequest,
   SignupCompleteResponse,
   SignupProofResponse,
+  StartSubscriptionRequest,
+  StartSubscriptionResponse,
+  SubscriptionStatus,
   SignupVerifyRequest,
   SocialProvider,
   SocialProvidersResponse,
@@ -234,6 +255,7 @@ import type {
   TrustedIssuerQuery,
   TrustedIssuerView,
   UpdateAnalyticsAssetRequest,
+  UpdateDestinationRequest,
   UpdateOperatorConnectionRequest,
   StoredObjectPage,
   StoredObjectQuery,
@@ -1009,6 +1031,99 @@ export async function getExecutionFeedback(
   return raw as unknown as FindingFeedbackPage;
 }
 
+/** `PUT /v1/tenants/{tenantKey}/verification/executions/{executionId}/feedback` (200): the caller's own assessment. */
+export async function putExecutionFeedback(
+  tenantKey: string,
+  executionId: string,
+  body: SaveFindingFeedbackRequest,
+): Promise<FindingFeedback> {
+  const raw = expectObject(
+    await sendSameOrigin(
+      'PUT',
+      tenantApi(tenantKey, `/verification/executions/${encodeURIComponent(executionId)}/feedback`),
+      200,
+      { body },
+    ),
+    200,
+  );
+  if (typeof raw.revision !== 'number') malformed(200);
+  return raw as unknown as FindingFeedback;
+}
+
+/** `POST /v1/tenants/{tenantKey}/verification/reviews/search` (200): one page of pull request reviews, newest first. */
+export async function postReviewSearch(
+  tenantKey: string,
+  body: SearchPullRequestReviewsRequest,
+  signal?: AbortSignal,
+): Promise<SearchPullRequestReviewsResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/verification/reviews/search'), 200, { body, signal }),
+    200,
+  );
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchPullRequestReviewsResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/verification/reviews/members` (200): one page of one exact review's Verifiers. */
+export async function postReviewMembers(
+  tenantKey: string,
+  body: PullRequestReviewMembersRequest,
+  signal?: AbortSignal,
+): Promise<PullRequestReviewMembersResponse> {
+  const raw = expectObject(
+    await sendSameOrigin('POST', tenantApi(tenantKey, '/verification/reviews/members'), 200, { body, signal }),
+    200,
+  );
+  if (!isRecord(raw.review) || !Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as PullRequestReviewMembersResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/integrations/github` (200). */
+export async function getGithubConnection(tenantKey: string, signal?: AbortSignal): Promise<GithubConnectionView> {
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, '/integrations/github'), 200, { signal }),
+    200,
+  );
+  if (typeof raw.state !== 'string' || !isRecord(raw.app) || !Array.isArray(raw.repositories)) malformed(200);
+  return raw as unknown as GithubConnectionView;
+}
+
+/** `POST /v1/tenants/{tenantKey}/integrations/github/connect` (201): where GitHub continues the installation. */
+export async function postGithubConnect(tenantKey: string): Promise<GithubConnectResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/integrations/github/connect'), 201, { body: {} }), 201);
+  if (typeof raw.authorization_url !== 'string' || !URL.canParse(raw.authorization_url)) malformed(201);
+  return raw as unknown as GithubConnectResponse;
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/integrations/github` (200): releases the installation and answers with the connection left. */
+export async function deleteGithubConnection(tenantKey: string): Promise<GithubConnectionView> {
+  const raw = expectObject(await sendSameOrigin('DELETE', tenantApi(tenantKey, '/integrations/github'), 200), 200);
+  if (typeof raw.state !== 'string') malformed(200);
+  return raw as unknown as GithubConnectionView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/cards/repositories` (200): declared and reachable repositories with their readiness. */
+export async function listRepositories(
+  tenantKey: string,
+  query: ListRepositoriesRequest,
+  signal?: AbortSignal,
+): Promise<ListRepositoriesResponse> {
+  const qs = encodeQuery([
+    ['query', query.query],
+    ['show', query.show],
+    ['repository_id', query.repository_id],
+    ['reachable', query.reachable],
+    ['limit', query.limit],
+    ['cursor', query.cursor],
+  ]);
+  const raw = expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, `/cards/repositories${qs}`), 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw.items) || typeof raw.total !== 'number') malformed(200);
+  return raw as unknown as ListRepositoriesResponse;
+}
+
 /** `GET /v1/tenants/{tenantKey}/verification/executions/{executionId}/publications/{stepId}/{name}/text` (200). */
 export async function getExecutionPublicationText(
   tenantKey: string,
@@ -1429,6 +1544,20 @@ export async function listStoredObjects(tenantKey: string, query: StoredObjectQu
 /** `DELETE /v1/tenants/{tenantKey}/storage/files/{uploadId}` (204). */
 export async function deleteStoredFile(tenantKey: string, uploadId: string): Promise<void> {
   await sendSameOrigin('DELETE', tenantApi(tenantKey, `/storage/files/${encodeURIComponent(uploadId)}`), 204, { expectEmpty: true });
+}
+
+/** `GET /v1/tenants/{tenantKey}/tenant/subscription` (200): only where the session says the deployment sells plans. */
+export async function getSubscription(tenantKey: string, signal?: AbortSignal): Promise<SubscriptionStatus> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/tenant/subscription'), 200, { signal }), 200);
+  if (!Array.isArray(raw.plans)) malformed(200);
+  return raw as unknown as SubscriptionStatus;
+}
+
+/** `POST /v1/tenants/{tenantKey}/tenant/subscription` (201): the same request again continues the same change. */
+export async function postSubscription(tenantKey: string, body: StartSubscriptionRequest): Promise<StartSubscriptionResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/tenant/subscription'), 201, { body }), 201);
+  if (typeof raw.checkout_url !== 'string') malformed(201);
+  return raw as unknown as StartSubscriptionResponse;
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */
@@ -1957,6 +2086,11 @@ export async function putGatewayFallback(tenantKey: string, body: GatewayFallbac
   await sendSameOrigin('PUT', tenantApi(tenantKey, '/admin/gateway/fallback-policy'), 200, { body });
 }
 
+/** `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy` (200). */
+export async function putGatewayCapture(tenantKey: string, body: GatewayCapturePolicyWrite): Promise<void> {
+  await sendSameOrigin('PUT', tenantApi(tenantKey, '/admin/gateway/capture-policy'), 200, { body });
+}
+
 /** `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices` (201). */
 export async function postGatewayModelPrice(tenantKey: string, body: GatewayPriceVersionWrite): Promise<void> {
   await sendSameOrigin('POST', tenantApi(tenantKey, '/admin/gateway/model-prices'), 201, { body });
@@ -2393,6 +2527,54 @@ export async function patchOperatorConnection(
 ): Promise<OperatorConnectionView> {
   const path = tenantApi(tenantKey, `/operator-connections/${encodeURIComponent(id)}`);
   return decodeOperatorConnection(await sendSameOrigin('PATCH', path, 200, { body }), 200);
+}
+
+function destinationPath(tenantKey: string, id: DestinationId): string {
+  return tenantApi(tenantKey, `/destinations/${encodeURIComponent(id)}`);
+}
+
+function decodeDestination(value: unknown, status: number): DestinationView {
+  const raw = expectObject(value, status);
+  if (typeof raw.destination_id !== 'string' || !isRecord(raw.channel)) malformed(status);
+  return raw as unknown as DestinationView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/destinations` (200): one page in name order. */
+export async function listDestinations(tenantKey: string, query: DestinationQuery, signal?: AbortSignal): Promise<DestinationPage> {
+  const qs = encodeQuery([
+    ['limit', query.limit],
+    ['after', query.after],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/destinations${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.destinations)) malformed(200);
+  return raw as unknown as DestinationPage;
+}
+
+/** `GET /v1/tenants/{tenantKey}/destinations/{destinationId}` (200). */
+export async function getDestination(tenantKey: string, id: DestinationId, signal?: AbortSignal): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('GET', destinationPath(tenantKey, id), 200, { signal }), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/destinations` (201). */
+export async function postDestination(tenantKey: string, body: CreateDestinationRequest): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('POST', tenantApi(tenantKey, '/destinations'), 201, { body }), 201);
+}
+
+/** `PATCH /v1/tenants/{tenantKey}/destinations/{destinationId}` (200): omitted fields are preserved. */
+export async function patchDestination(tenantKey: string, id: DestinationId, body: UpdateDestinationRequest): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('PATCH', destinationPath(tenantKey, id), 200, { body }), 200);
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/destinations/{destinationId}` (204). */
+export async function deleteDestination(tenantKey: string, id: DestinationId): Promise<void> {
+  await sendSameOrigin('DELETE', destinationPath(tenantKey, id), 204, { expectEmpty: true });
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-tests` (200): sends one real, marked message and saves nothing. */
+export async function postDestinationTest(tenantKey: string, body: DestinationTestRequest): Promise<DestinationTestResult> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-tests'), 200, { body }), 200);
+  if (typeof raw.outcome !== 'string') malformed(200);
+  return raw as unknown as DestinationTestResult;
 }
 
 /** `POST /v1/tenants/{tenantKey}/operator-connections/{connectionId}/renew-encryption` (200). */

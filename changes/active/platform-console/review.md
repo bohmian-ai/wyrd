@@ -85,3 +85,17 @@ findings (`F-022-01`–`F-022-04`). Verified with `fmt:check`, `codegen:check`,
 `codegen:check`, `ui:check`, `ui:build:spa`, `docs:check`, `fmt:check`,
 `check:deps`, and `check:tenant-isolation`. Evidence is recorded in
 [TASK-022-diagnostics.md](tasks/TASK-022-diagnostics.md).
+
+## TASK-026 · Usage
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `d9fce5184cc01dcc906f83cdacabc466a9e7b0d2` (code `5cf4ff9b67`,
+test closure `21baad81b9`, base `576cc7bd400311849399010beb42a27482bddd1a`)
+after closing all nine Round-1 findings (`FIND-026-01`–`FIND-026-09`). Verified
+with `fmt:check`, `codegen:check`, `ui:check`, `check:deps`,
+`check:tenant-isolation`, clippy `-D warnings`, 1,064 library tests, 26
+normal-lane metering journeys, 14 `wyrd-sql`, 59 server journeys, CLI/MCP/SDK
+usage journeys, and 4/4 Chromium usage cases. Merged cleanly with `79bc0a7c46`
+and reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
+`check:deps`, `check:tenant-isolation`, clippy, and `pg_openapi_contract`.
+Evidence is recorded in [TASK-026-usage.md](tasks/TASK-026-usage.md).

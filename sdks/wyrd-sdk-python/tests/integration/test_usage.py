@@ -58,6 +58,7 @@ def hours(span: int) -> UsageQuery:
 
 
 def test_admin_reads_a_provisional_report_of_every_source(wyrd_server: WyrdTestServer) -> None:
+    wyrd_server.project_usage()
     report = Usage().read(hours(2))
 
     assert report["meter_version"] == 1
@@ -65,6 +66,7 @@ def test_admin_reads_a_provisional_report_of_every_source(wyrd_server: WyrdTestS
     assert report["provisional"] is True
     assert [total["source"] for total in report["totals"]] == SOURCES
     assert report["total_bytes"] == sum(total["bytes"] for total in report["totals"])
+    assert report["storage"] is not None, "current storage is measured"
     assert report["storage"]["stored_bytes"] >= report["storage"]["standalone_bytes"] >= 0
     assert report["storage"]["provisional"] is True
     assert report["storage_period"]["provisional"] is True

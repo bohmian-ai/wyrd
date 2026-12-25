@@ -552,7 +552,6 @@ impl TenantPolicies {
             bifrost_bytes: 0,
             stored_bytes: signed,
             measured_at: now,
-            reconciled_through: Some(now),
         };
         upsert_tenant_storage_summary(&operator, &summary)
             .await

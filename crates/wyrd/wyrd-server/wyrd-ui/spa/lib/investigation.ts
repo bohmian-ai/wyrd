@@ -884,6 +884,21 @@ export function parseHomeSearch(raw: RawSearch): SearchResult<RawSearch> {
   });
 }
 
+/** The month a Usage page shows, the current one when absent, and how it shows its days. */
+export interface UsageSearch {
+  readonly month?: string;
+  readonly view?: 'chart' | 'table';
+}
+
+export function parseUsageSearch(raw: RawSearch): SearchResult<UsageSearch> {
+  return attempt(() =>
+    closed(raw, {
+      month: matching(raw, 'month', /^20\d\d-(?:0[1-9]|1[0-2])$/, 'a month such as 2026-11'),
+      view: oneOf(raw, 'view', ['chart', 'table']),
+    }),
+  );
+}
+
 export function parseShortLinkRoute(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {
   return checked(raw, () => {
     matching(params, 'linkId', LINK_ID, 'a link identifier created by Wyrd');

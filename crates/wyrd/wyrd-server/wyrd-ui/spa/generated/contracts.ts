@@ -2459,6 +2459,11 @@ export interface CredentialRef {
 }
 
 /**
+ * ISO-4217 alphabetic currency code, such as `USD`.
+ */
+export type CurrencyCode = string;
+
+/**
  * Response of `GET /v1/tenants/{tenantKey}/principals/me`: the calling User's safe profile.
  *
  * Derived from the verified caller and current User state. It carries the
@@ -3024,6 +3029,17 @@ export interface DecidePassRatePassRate {
    */
   readonly threshold: number;
 }
+
+/**
+ * Non-negative decimal amount carried as canonical text.
+ *
+ * The contract layer performs no arithmetic, so the value stays an exact
+ * decimal string rather than a lossy float. Decoding normalizes redundant
+ * leading integer zeros and trailing fractional zeros, so `01.50` and `1.5`
+ * are the same amount and compare equal. Zero is a valid amount; a contract
+ * that needs a positive amount refuses zero itself.
+ */
+export type Decimal = string;
 
 /**
  * One chart declared in a Service Card, versioned with that Card.
@@ -14690,6 +14706,363 @@ export interface UpdateOperatorConnectionRequestSlack {
    * Replacement workspace ID.
    */
   readonly workspace_id?: string | null;
+}
+
+/**
+ * Accepted ingress of one source in one bucket.
+ */
+export interface UsageBucket {
+  /**
+   * Exact logical bytes accepted.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * Opaque objects accepted; meter version 1 counts none, since object
+   * content is retained storage, not ingress.
+   */
+  readonly objects: number | bigint;
+  /**
+   * Rows accepted.
+   */
+  readonly rows: number | bigint;
+  /**
+   * Category the data was accepted under.
+   */
+  readonly source: UsageSource;
+  /**
+   * UTC start of the hour or day the data was accepted in.
+   */
+  readonly start: string;
+}
+
+/**
+ * Estimated charges of one UTC calendar month under the pricing revision
+ * pinned to it.
+ *
+ * The revision in effect at the month's start prices the whole month; a
+ * later pricing change applies from the next month, so a month is never
+ * repriced or prorated. Amounts are exact sums of exact per-category
+ * charges, rendered with at most 12 fractional digits (longer fractions
+ * truncate), in `currency`; formatting them for display is the reader's.
+ * An unpriced category contributes a known zero. A category whose usage is
+ * unknown, such as ingress of a month that began before accounting or
+ * retained history, is `None`, and so is `total_amount`: an incomplete sum
+ * is never a claimed total.
+ */
+export interface UsageEstimate {
+  /**
+   * The monthly base fee.
+   */
+  readonly base_amount: Decimal;
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Charge for accepted Bifrost ingress above the included bytes; `None`
+   * when the month's ingress is not completely measured.
+   */
+  readonly ingress_amount?: Decimal | null;
+  /**
+   * The pricing revision the month is priced under.
+   */
+  readonly pricing_revision: UsagePricingRevisionId;
+  /**
+   * Whether an amount may still grow, as the report's totals may.
+   */
+  readonly provisional: boolean;
+  /**
+   * Charge for standalone object storage-time above the included
+   * GiB-months; `None` when it is not completely measured.
+   */
+  readonly storage_amount?: Decimal | null;
+  /**
+   * The base fee plus both charges; `None` while either is unknown.
+   */
+  readonly total_amount?: Decimal | null;
+}
+
+/**
+ * How current the recorded totals are.
+ *
+ * Accounting is eventual: accepted data is counted after it is staged and
+ * published, and the background projector records it within about a minute
+ * after that. `last_projected_at` is not proof that all earlier intake is
+ * counted; a backlog means some hours may still grow.
+ */
+export interface UsageFreshness {
+  /**
+   * When the latest delivery of this tenant's usage was recorded; `None`
+   * when none has been.
+   */
+  readonly last_projected_at?: string | null;
+  /**
+   * When the oldest pending summary was published; `None` without backlog.
+   */
+  readonly oldest_pending_at?: string | null;
+  /**
+   * Published summaries not yet recorded in the usage table.
+   */
+  readonly pending_summaries: number;
+}
+
+/**
+ * Period a usage read groups its buckets by, in UTC.
+ */
+export type UsageGranularity = "hour" | "day";
+
+/**
+ * Server-minted identity of one immutable tenant resource-pricing
+ * revision.
+ *
+ * A usage estimate names the one revision pinned for its UTC calendar
+ * month. Distinct from the document's `schema_version` and from Gateway
+ * model-price versions.
+ */
+export type UsagePricingRevisionId = string;
+
+/**
+ * Query of one tenant usage read or export.
+ *
+ * `from` and `to` bound a half-open UTC range; `from` rounds down and `to`
+ * up to the granularity's boundary, so a partial bucket is included whole.
+ * An hourly range covers at most [`MAX_HOURLY_RANGE_DAYS`] days and a daily
+ * one [`MAX_DAILY_RANGE_DAYS`].
+ */
+export interface UsageQuery {
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  /**
+   * Bucket period; daily when omitted.
+   */
+  readonly granularity?: UsageGranularity;
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One tenant's accepted ingress over a range, with its storage now.
+ *
+ * Totals are sums of recorded hourly deltas. Hours before
+ * `accounting_start` or `retained_from` are unavailable, never zero. A
+ * `provisional` report may still grow as late deltas land in their original
+ * hours. Retained physical storage is reported apart in `storage`; ingress
+ * is counted from accepted logical values, never inferred from stored file
+ * sizes, and accrued standalone storage over the range in
+ * `storage_period`. Core imposes no commercial cap.
+ */
+export interface UsageReport {
+  /**
+   * Instant this deployment began counting; earlier intake is unavailable.
+   */
+  readonly accounting_start: string;
+  /**
+   * Nonzero buckets in start, then source order.
+   */
+  readonly buckets: readonly UsageBucket[];
+  /**
+   * Estimated charges when the range is exactly one UTC calendar month
+   * with a pricing revision in effect at its start; `None` otherwise.
+   */
+  readonly estimate?: UsageEstimate | null;
+  /**
+   * Recording freshness.
+   */
+  readonly freshness: UsageFreshness;
+  /**
+   * Inclusive start of the reported range.
+   */
+  readonly from: string;
+  /**
+   * Bucket period of `buckets`.
+   */
+  readonly granularity: UsageGranularity;
+  /**
+   * Meter version every reported count was computed under.
+   */
+  readonly meter_version: number;
+  /**
+   * Whether the totals may still grow.
+   */
+  readonly provisional: boolean;
+  /**
+   * Earliest hour the configured history retention still serves.
+   */
+  readonly retained_from: string;
+  /**
+   * Storage the tenant's objects occupy now, independent of the range;
+   * `None` until it is first measured, which is unknown rather than zero.
+   */
+  readonly storage?: UsageStorage | null;
+  /**
+   * Standalone object storage accrued over the range.
+   */
+  readonly storage_period: UsageStoragePeriod;
+  /**
+   * Exclusive end of the reported range.
+   */
+  readonly to: string;
+  /**
+   * Exact logical bytes accepted in the range across every source.
+   */
+  readonly total_bytes: number | bigint;
+  /**
+   * Every source's range total, in [`UsageSource::ALL`] order.
+   */
+  readonly totals: readonly UsageSourceTotal[];
+}
+
+/**
+ * Closed, low-cardinality category one usage count is attributed to.
+ *
+ * The category derives from the trusted identity of the table the data was
+ * accepted into, never from caller-supplied attributes.
+ */
+export type UsageSource = "traces" | "logs" | "metrics" | "verification" | "gateway" | "custom_data" | "other_managed";
+
+/**
+ * Accepted ingress of one source across the whole range.
+ */
+export interface UsageSourceTotal {
+  /**
+   * Exact logical bytes accepted in the range.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * Opaque objects accepted in the range; meter version 1 counts none.
+   */
+  readonly objects: number | bigint;
+  /**
+   * Rows accepted in the range.
+   */
+  readonly rows: number | bigint;
+  /**
+   * The category.
+   */
+  readonly source: UsageSource;
+}
+
+/**
+ * What one tenant's objects occupy in storage now, across every period.
+ *
+ * Measured by listing object storage each hour. Reported apart from ingress:
+ * compression and compaction change it while accepted ingress never
+ * changes, and neither is inferred from the other. It says nothing about
+ * what was stored earlier; [`UsageStoragePeriod`] measures that.
+ */
+export interface UsageStorage {
+  /**
+   * The instant storage was listed at.
+   */
+  readonly measured_at: string;
+  /**
+   * Whether the measure may still change: objects written or deleted since
+   * `measured_at` appear in the next measurement.
+   */
+  readonly provisional: boolean;
+  /**
+   * Bytes of stored standalone objects only: Card, File, source-map, and
+   * Gateway capture content, the measure object capacity limits. Bifrost
+   * files are excluded; their storage is included in ingress.
+   */
+  readonly standalone_bytes: number | bigint;
+  /**
+   * Bytes of every stored object: Bifrost data and metadata files and
+   * standalone objects alike.
+   */
+  readonly stored_bytes: number | bigint;
+}
+
+/**
+ * Standalone object storage accrued over a range, the measure storage-time
+ * pricing rates.
+ *
+ * Accrual comes only from confirmed object lifetimes in hours proven
+ * complete, never from a size sampled later. When `complete` is false an hour
+ * is missing, so the measure is a partial sum and the storage charge is
+ * withheld.
+ *
+ * Each completed object counts its size for the part of its stored
+ * lifetime inside the range, so an object deleted inside the range counts
+ * until its deletion and one stored before the range counts from its
+ * start.
+ */
+export interface UsageStoragePeriod {
+  /**
+   * Whether every due hour of the range is proven. Zero with `complete` is
+   * a measured zero; without it the range's storage time is unknown.
+   */
+  readonly complete: boolean;
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  /**
+   * Exclusive end of the last hour measured: `to`, or the last hour proven
+   * so far; `from` when none is.
+   */
+  readonly measured_through: string;
+  /**
+   * Whether accrual may still change, because hours of the range are not
+   * measured yet.
+   */
+  readonly provisional: boolean;
+  /**
+   * Exact byte-microseconds standalone objects occupied from `from`
+   * through `measured_through`, as an integer decimal.
+   */
+  readonly standalone_byte_microseconds: Decimal;
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One tenant's accepted ingress this UTC month by source, with its current
+ * storage: the bounded summary an overview shows.
+ *
+ * It carries no buckets, storage time, or estimate; [`UsageReport`] does.
+ * Hours before `accounting_start` are unavailable, never zero.
+ */
+export interface UsageSummary {
+  /**
+   * Instant this deployment began counting; earlier intake is unavailable.
+   */
+  readonly accounting_start: string;
+  /**
+   * Start of the current UTC calendar month.
+   */
+  readonly from: string;
+  /**
+   * Meter version every reported count was computed under.
+   */
+  readonly meter_version: number;
+  /**
+   * Whether the totals may still grow; true until the month ends.
+   */
+  readonly provisional: boolean;
+  /**
+   * Storage the tenant's objects occupy now; `None` until it is first
+   * measured, which is unknown rather than zero.
+   */
+  readonly storage?: UsageStorage | null;
+  /**
+   * Exclusive end of the current UTC calendar month.
+   */
+  readonly to: string;
+  /**
+   * Exact logical bytes accepted this month across every source.
+   */
+  readonly total_bytes: number | bigint;
+  /**
+   * Every source's total this month, in [`UsageSource::ALL`] order.
+   */
+  readonly totals: readonly UsageSourceTotal[];
 }
 
 /**

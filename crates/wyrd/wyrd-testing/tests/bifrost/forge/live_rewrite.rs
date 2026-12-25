@@ -2326,7 +2326,7 @@ async fn compaction_target_registers_describes_and_steers_forge_rewrites() {
 /// nothing until the default one-hour interval has passed since its first
 /// commit, after which it dispatches the rewrite. The committed rewrite
 /// replaces the promoted inputs and the public read returns exactly the
-/// acknowledged rows.
+/// acknowledged rows, whose accepted ingress none of it changes.
 ///
 /// # Panics
 ///
@@ -2408,6 +2408,29 @@ async fn property_less_public_table_is_compacted_by_default() {
         .advance(chrono::Duration::days(1))
         .expect("the written partition closes");
     drain_forge_backlog(&cluster, &observer, &[tenant]).await;
+    let ingress = async || {
+        let now = chrono::Utc::now();
+        wyrd_client::usage::Usage::connect_with(&client)
+            .await
+            .expect("usage connects")
+            .read(&wyrd_client::usage::UsageQuery {
+                from: now - chrono::Duration::days(1),
+                to: now,
+                granularity: wyrd_client::usage::UsageGranularity::Day,
+            })
+            .await
+            .expect("the tenant reads its usage")
+            .totals
+            .into_iter()
+            .find(|total| total.source == wyrd_client::usage::UsageSource::CustomData)
+            .expect("custom data is always listed")
+    };
+    let accepted = ingress().await;
+    assert_eq!(
+        (accepted.bytes, accepted.rows),
+        (16 * 8, 16),
+        "accepted rows count once at their logical size"
+    );
     let promoted = live_cut(&cluster, &table.binding).await;
     assert!(
         rewrite_targets(&cluster, &table.binding).await.is_empty(),
@@ -2424,6 +2447,12 @@ async fn property_less_public_table_is_compacted_by_default() {
         "the rewrite outputs replaced the promoted inputs"
     );
     assert_public_rows(&client, &table, &expected, "after default compaction").await;
+    server.flush_bifrost().await.expect("every row publishes");
+    assert_eq!(
+        ingress().await,
+        accepted,
+        "promotion, compaction and reads add no accepted ingress"
+    );
 }
 
 /// Waits until the pod's Forge worker readiness bit reads `expected`.

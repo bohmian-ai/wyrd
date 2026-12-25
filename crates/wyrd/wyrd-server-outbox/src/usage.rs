@@ -115,7 +115,7 @@ fn rows(
         )),
         Arc::new(
             TimestampMicrosecondArray::from_iter_values(
-                summary.entries.iter().map(|entry| entry.hour_start_micros),
+                summary.entries.iter().map(|entry| entry.accepted_at_micros),
             )
             .with_timezone(wyrd_spec::vala::api::UTC_TIME_ZONE),
         ),
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn a_summary_encodes_one_row_per_key() {
         let entry = |source, bytes| UsageEntry {
-            hour_start_micros: 1_764_000_000_000_000,
+            accepted_at_micros: 1_764_000_000_000_000,
             source,
             bytes,
             rows: 2,
@@ -246,7 +246,7 @@ mod tests {
         let summary = UsageSummary {
             meter_version: USAGE_METER_VERSION,
             entries: vec![UsageEntry {
-                hour_start_micros: 1_764_000_000_000_000,
+                accepted_at_micros: 1_764_000_000_000_000,
                 source: UsageSource::Traces,
                 bytes: 40,
                 rows: 2,

@@ -1,61 +1,97 @@
-//! Hourly physical storage metering and reconciliation.
+//! Hourly storage-time metering and current capacity.
 //!
 //! [`StorageReconciler`] is the sole writer of `wyrd.tenant_storage_summary`
-//! and `bifrost.system.storage_hourly`:
-//! - Standalone objects (`<tenant_uuid>/{cards,evidence,rum}/...`) are
-//!   reconciled directly against object storage so any create or delete lost
-//!   by `RecordedObjectStore`'s in-memory outbox on crash heals within one
-//!   hour.
-//! - Bifrost physical files (`tenants/<tenant_uuid>/...`) are summed from
-//!   `vala.file_list` / catalog metadata for operational visibility only,
-//!   never counted toward standalone charges or `object_storage` budgets.
+//! and `bifrost.system.storage_hourly`, and keeps two measures apart:
+//! - Storage time comes only from recorded effects. Each closed UTC hour
+//!   that every registered producer covers is integrated from the previous
+//!   hour's balance and the effects inside it, then published whole. An hour
+//!   nobody can prove is never published as proven, and a listing never
+//!   fills it in: after a gap a complete listing sets a new baseline, and
+//!   metering resumes at the next hour.
+//! - Current capacity (`<tenant_uuid>/{cards,evidence,rum}/...`) is listed
+//!   from object storage each pass, so budgets heal within the hour from any
+//!   effect whose record was lost.
+//!
+//! Bifrost physical files (`tenants/<tenant_uuid>/...`) are summed from
+//! `vala.file_list` for operational visibility only, never counted toward
+//! standalone charges or `object_storage` budgets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow::array::{
-    ArrayRef, BooleanArray, Decimal128Array, Int64Array, RecordBatch, StringArray,
+    ArrayRef, AsArray as _, BooleanArray, Decimal128Array, Int64Array, RecordBatch, StringArray,
     TimestampMicrosecondArray,
 };
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Decimal128Type, Int64Type, Schema, TimestampMicrosecondType};
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::storage::ObjectsTable;
 use bifrost_oracle::tables::{DomainTable as _, StorageHourlyTable};
 use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use wyrd_runtime::principal::PrincipalId;
+use wyrd_server_auth::SystemReadAuthority;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::storage::ObjectOrigin;
+use wyrd_spec::error::WyrdError;
+use wyrd_spec::storage::{ObjectOrigin, ObjectState};
 use wyrd_sql::OperatorPool;
+use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::storage::admin::coverage::{self, StorageCoverageRow};
 use wyrd_sql::queries::tenant_policies::{
     TenantStorageSummaryRow, budget_measurement_page, insert_tenant_storage_summary,
     list_reconcilable_tenants, upsert_tenant_storage_summary,
 };
+use wyrd_storage::ObjectAcks;
 
 use crate::state::RegistryState;
+use crate::storage::inventory::{ObjectInventory, at_micros, cell, instant, malformed};
+use crate::storage::lifetimes::{Balance, Effect, HOUR, ORDER_BOUND, OriginHour, StorageHours};
 use wyrd_server_outbox::ScribeWrite;
 
-/// Cadence of the background storage metering and reconciliation pass.
-const INTERVAL: Duration = Duration::from_secs(3_600);
+/// How long after each UTC hour closes its storage is metered, so every
+/// producer has covered the boundary.
+const CLOSE_DELAY: TimeDelta = TimeDelta::seconds(60);
 
-/// Microseconds in one UTC hour.
-const HOUR_MICROS: i128 = 3_600_000_000;
+/// Longest a producer may stay silent before its server counts as lost.
+const SILENCE: Duration = Duration::from_secs(600);
 
-/// Longest one `storage_hourly` Scribe emission waits for acknowledgement.
+/// Most hours one pass integrates; a longer backlog continues next pass.
+const MAX_HOURS: i32 = 24 * 7;
+
+/// How far behind the last pass a late fact's arrival is looked for. Scribe
+/// stamps an arrival before the row is readable, so the window overlaps.
+const ARRIVAL_LAG: TimeDelta = TimeDelta::minutes(10);
+
+/// Longest one Scribe emission waits for acknowledgement.
 const SEND_BUDGET: Duration = Duration::from_secs(30);
+
+/// Baseline corrections staged before waiting for their acknowledgements.
+const CORRECTION_CHUNK: usize = 256;
 
 /// Namespace UUID for deterministic `bifrost.system.storage_hourly` batch ids.
 const STORAGE_HOURLY_NAMESPACE: Uuid = Uuid::from_u128(0x019a_7c2e_4f81_7b00_9c3d_6e2a_1f84_0b52);
 
-/// Deterministic batch id for `(tenant, hour_start)`.
-#[must_use]
-pub fn storage_hourly_batch_id(tenant: DataTenantId, hour_start_micros: i64) -> Uuid {
+/// Deterministic batch id of `tenant`'s publication `revision`, so a retry
+/// after a lost acknowledgement is the same delivery.
+fn publication_id(tenant: DataTenantId, revision: i64) -> Uuid {
     let mut name = Vec::with_capacity(24);
     name.extend_from_slice(tenant.as_uuid().as_bytes());
-    name.extend_from_slice(&hour_start_micros.to_be_bytes());
+    name.extend_from_slice(&revision.to_be_bytes());
     Uuid::new_v5(&STORAGE_HOURLY_NAMESPACE, &name)
 }
+
+/// The UTC hour `at` falls in.
+fn floor_hour(at: DateTime<Utc>) -> DateTime<Utc> {
+    at.duration_trunc(HOUR).unwrap_or(at)
+}
+
+/// One published hour: each origin's measure, and whether it is proven.
+type PublishedHour = (BTreeMap<ObjectOrigin, OriginHour>, bool);
 
 /// Scheduled hourly storage metering and reconciliation worker.
 pub struct StorageReconciler {
@@ -73,22 +109,21 @@ impl StorageReconciler {
     }
 
     /// Runs [`Self::measure_unmeasured_budgets`] once, then [`Self::tick`]
-    /// every [`INTERVAL`], until `shutdown`.
+    /// [`CLOSE_DELAY`] after each UTC hour closes, until `shutdown`.
     pub async fn run(self, shutdown: CancellationToken) {
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = self.measure_unmeasured_budgets() => {}
         }
         loop {
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                _ = ticks.tick() => {}
-            }
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                _ = self.tick() => {}
+            let now = Utc::now();
+            let next = floor_hour(now - CLOSE_DELAY) + HOUR + CLOSE_DELAY;
+            let pass = async {
+                tokio::time::sleep((next - now).to_std().unwrap_or_default()).await;
+                self.tick().await
+            };
+            if shutdown.run_until_cancelled(pass).await.is_none() {
+                return;
             }
         }
     }
@@ -127,25 +162,28 @@ impl StorageReconciler {
     /// # Errors
     /// Returns a diagnostic string when storage listing or SQL fails.
     async fn measure_capacity(&self, tenant: DataTenantId) -> Result<(), String> {
-        let now = Utc::now();
-        let by_origin = self
-            .state
-            .storage
-            .list_tenant_standalone_usage(tenant)
-            .await
-            .map_err(|error| error.to_string())?;
-        let standalone_bytes = by_origin.values().map(|(bytes, _)| *bytes).sum();
-        let (bifrost_bytes, _) = self.bifrost_file_bytes(tenant).await?;
-        let summary = summary_row(tenant, standalone_bytes, bifrost_bytes, now, None);
+        let summary = self.measure(tenant).await?;
         insert_tenant_storage_summary(&self.operator, &summary)
             .await
             .map_err(|error| error.to_string())
     }
 
-    /// Reconciles every active non-system tenant for the most recently
-    /// completed UTC hour (`[current_hour - 1h, current_hour)`), returning how
-    /// many tenants succeeded.
+    /// Meters every closed, covered hour of every active non-system tenant
+    /// and refreshes its capacity, returning how many tenants succeeded.
+    ///
+    /// Producers silent past [`SILENCE`] are declared lost first, so their
+    /// gap is recorded before any hour beyond it is considered. Every API
+    /// replica runs the pass; the coverage row's revision lets only one of
+    /// them publish a given hour.
     pub async fn tick(&self) -> usize {
+        match coverage::expire_storage_producers(&self.operator, SILENCE).await {
+            Ok(0) => {}
+            Ok(tenants) => tracing::warn!(tenants, "a storage producer was lost"),
+            Err(error) => {
+                tracing::warn!(%error, "storage reconciler could not expire producers");
+                return 0;
+            }
+        }
         let tenants = match list_reconcilable_tenants(&self.operator).await {
             Ok(tenants) => tenants,
             Err(error) => {
@@ -153,12 +191,9 @@ impl StorageReconciler {
                 return 0;
             }
         };
-        let now = Utc::now();
-        let current_hour = now.duration_trunc(TimeDelta::hours(1)).unwrap_or(now);
-        let completed_hour = current_hour - TimeDelta::hours(1);
         let mut succeeded = 0;
         for tenant in tenants {
-            match self.reconcile_tenant(tenant, completed_hour, now).await {
+            match self.reconcile_tenant(tenant).await {
                 Ok(()) => succeeded += 1,
                 Err(error) => {
                     tracing::warn!(%tenant, %error, "storage reconciliation failed for tenant");
@@ -168,61 +203,341 @@ impl StorageReconciler {
         succeeded
     }
 
-    /// Reconciles one `tenant` at `hour_start` (measured at `now`):
-    /// lists standalone objects under `<tenant>/`, sums operational Bifrost
-    /// file bytes from `vala.file_list`, emits `bifrost.system.storage_hourly`,
-    /// and upserts `wyrd.tenant_storage_summary`.
+    /// Meters `tenant`'s due hours, then lists its current capacity and
+    /// upserts `wyrd.tenant_storage_summary` with both.
+    ///
+    /// Capacity is refreshed even when metering fails, since budgets depend
+    /// only on it. A pass that loses to a newer one changes neither.
     ///
     /// # Errors
-    /// Returns a diagnostic string when storage listing, SQL, or Scribe fails.
-    pub async fn reconcile_tenant(
-        &self,
-        tenant: DataTenantId,
-        hour_start: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Result<(), String> {
-        let mut by_origin: BTreeMap<ObjectOrigin, (u64, u64)> = self
+    /// Returns a diagnostic string when metering, storage listing, or SQL
+    /// fails.
+    pub async fn reconcile_tenant(&self, tenant: DataTenantId) -> Result<(), String> {
+        let metered = self.meter(tenant).await;
+        let summary = self.measure(tenant).await?;
+        upsert_tenant_storage_summary(&self.operator, &summary)
+            .await
+            .map_err(|error| error.to_string())?;
+        metered
+    }
+
+    /// `tenant`'s stored bytes as listed now, stamped with PostgreSQL's clock
+    /// from before the listing, so a summary is never newer than what it
+    /// counted and two servers' summaries compare on one clock.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when storage listing or SQL fails.
+    async fn measure(&self, tenant: DataTenantId) -> Result<TenantStorageSummaryRow, String> {
+        let measured_at = self.coverage(tenant).await?.read_at;
+        let by_origin = self
             .state
             .storage
             .list_tenant_standalone_usage(tenant)
             .await
             .map_err(|error| error.to_string())?;
+        let standalone: u64 = by_origin.values().map(|(bytes, _)| *bytes).sum();
+        let (bifrost, _) = self.bifrost_file_bytes(tenant).await?;
+        let column = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        Ok(TenantStorageSummaryRow {
+            data_tenant_id: tenant.as_uuid(),
+            standalone_bytes: column(standalone),
+            bifrost_bytes: column(bifrost),
+            stored_bytes: column(standalone.saturating_add(bifrost)),
+            measured_at,
+        })
+    }
 
-        let standalone_bytes: u64 = by_origin.values().map(|(bytes, _)| *bytes).sum();
+    /// `tenant`'s coverage row.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when SQL fails.
+    async fn coverage(&self, tenant: DataTenantId) -> Result<StorageCoverageRow, String> {
+        coverage::storage_coverage(&self.operator, tenant.as_uuid())
+            .await
+            .map_err(|error| error.to_string())
+    }
 
-        // Operational Bifrost physical bytes from vala.file_list (never billed
-        // or counted toward object_storage capacity budgets).
-        let (bifrost_bytes, bifrost_count) = self.bifrost_file_bytes(tenant).await?;
-        if bifrost_bytes > 0 || bifrost_count > 0 {
-            by_origin.insert(ObjectOrigin::BifrostData, (bifrost_bytes, bifrost_count));
+    /// Publishes every hour of `tenant` that became provable, then starts a
+    /// new baseline when its coverage has ended.
+    ///
+    /// Hours advance to the last whole hour every producer covers and no gap
+    /// cuts short. A fact that arrived late reopens the hours from its own
+    /// on; they are integrated again and republished only when they differ.
+    /// Once a gap ends the interval, the closed hours past it are published
+    /// as unproven, so a slower reducer's older revision cannot fill them.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when a read, the publication, or SQL
+    /// fails; the hours stay due.
+    async fn meter(&self, tenant: DataTenantId) -> Result<(), String> {
+        let row = self.coverage(tenant).await?;
+        let Some(frontier) = row.frontier else {
+            return Err("no storage producer is registered".to_owned());
+        };
+        let reads = StorageReads::resolve(&self.state, tenant).await?;
+        let mut standing = Standing {
+            revision: row.revision,
+            gap: row.uncertain_from,
+        };
+        let limit = floor_hour(row.uncertain_from.map_or(frontier, |gap| gap.min(frontier)));
+        if let (Some(covered_from), Some(verified), Some(seen)) = (
+            row.covered_from,
+            row.verified_through,
+            row.facts_seen_through,
+        ) {
+            // The hour before the baseline is included, because its later
+            // part decides the opening balance.
+            let late = reads
+                .inventory()
+                .earliest_late_effect(tenant, seen - ARRIVAL_LAG, covered_from - HOUR, verified)
+                .await
+                .map_err(|error| error.to_string())?;
+            let from = late
+                .map_or(verified, |late| floor_hour(late).min(verified))
+                .min(limit)
+                .max(covered_from);
+            let until = limit.max(from).min(from + HOUR * MAX_HOURS);
+            let gap = row.uncertain_from.is_some_and(|gap| gap <= frontier);
+            let end = if limit > until {
+                until
+            } else if gap {
+                floor_hour(frontier).max(verified)
+            } else {
+                until.max(verified)
+            };
+            if end > from {
+                let due = DueHours {
+                    covered_from,
+                    from,
+                    until,
+                    end,
+                };
+                let Some(committed) = self.publish_hours(tenant, &reads, &row, due).await? else {
+                    return Ok(());
+                };
+                standing = committed;
+            }
+            if limit > until || !gap {
+                return Ok(());
+            }
         }
+        self.begin_baseline(tenant, &reads, standing).await
+    }
 
-        let hour_end = hour_start + TimeDelta::hours(1);
-        let completed = hour_end <= now;
-        let reconciled_through = if completed { hour_end } else { hour_start };
-
-        // Emit a complete replacement snapshot across all origins for
-        // `hour_start` into `bifrost.system.storage_hourly`. Each pass uses a
-        // fresh UUIDv7 batch id so multiple passes within the same hour (e.g.
-        // after a pod restart or storage mutation) never hit Scribe's
-        // BatchConflict; emitting every origin ensures disappeared origins
-        // overwrite their prior charge with zero. Only completed intervals
-        // (`hour_end <= now`) are marked `reconciled = true` and advance
-        // `reconciled_through` to `hour_end`.
-        let rows = encode_storage_hourly(hour_start, &by_origin, completed)?;
-        let delivery_id = Uuid::now_v7();
-        self.emit_storage_hourly(tenant, delivery_id, rows).await?;
-
-        let summary = summary_row(
-            tenant,
-            standalone_bytes,
-            bifrost_bytes,
-            now,
-            Some(reconciled_through),
-        );
-        upsert_tenant_storage_summary(&self.operator, &summary)
+    /// Integrates `tenant`'s `due` hours and publishes them as one revision,
+    /// starting at the first that differs from what is published. Returns what
+    /// its result stands at, or `None` when a newer revision took over.
+    ///
+    /// The revision is claimed before the rows are sent and committed after
+    /// Scribe accepts them, so a stale reducer moves nothing forward and an
+    /// interrupted one is replaced whole by the next revision. An hour that
+    /// was withdrawn is therefore sent again even when it reads the same,
+    /// because the revision that withdrew it may still be on its way.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when a read, the publication, or SQL
+    /// fails.
+    async fn publish_hours(
+        &self,
+        tenant: DataTenantId,
+        reads: &StorageReads<'_>,
+        row: &StorageCoverageRow,
+        mut due: DueHours,
+    ) -> Result<Option<Standing>, String> {
+        let hours = loop {
+            let hours = reads
+                .integrate(tenant, &due)
+                .await
+                .map_err(|error| format!("integrate storage hours: {error}"))?;
+            match hours.ambiguous_from {
+                // The conflict reaches into hours published before its second
+                // effect was recorded, so those are withdrawn too.
+                Some(at) if at < due.from && due.from > due.covered_from => {
+                    due.from = floor_hour(at).max(due.covered_from);
+                }
+                _ => break hours,
+            }
+        };
+        let proven_until = hours
+            .ambiguous_from
+            .map_or(due.until, |at| floor_hour(at).min(due.until))
+            .max(due.from);
+        if let Some(at) = hours.ambiguous_from {
+            tracing::warn!(%tenant, %at, "storage effects have no provable order");
+        }
+        let published = reads
+            .published(tenant, due.from, due.end)
             .await
             .map_err(|error| error.to_string())?;
+        let mut integrated = hours.hours.into_iter();
+        let mut start = due.from;
+        let mut measured = Vec::new();
+        while start < due.end {
+            let hour = match integrated.next() {
+                Some(hour) if start < proven_until => (hour, true),
+                _ => (BTreeMap::new(), false),
+            };
+            let settled = row
+                .verified_through
+                .is_some_and(|verified| start < verified)
+                || !hour.1;
+            if !(measured.is_empty() && settled && published.get(&start) == Some(&hour)) {
+                measured.push((start, hour));
+            }
+            start += HOUR;
+        }
+        let mut revision = row.revision;
+        if let Some((first, _)) = measured.first() {
+            let claimed = coverage::claim_storage_revision(
+                &self.operator,
+                tenant.as_uuid(),
+                row.revision,
+                *first,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let Some(claimed) = claimed else {
+                return Ok(None);
+            };
+            revision = claimed;
+            let bifrost = self.bifrost_file_bytes(tenant).await?;
+            let rows = encode_storage_hourly(&measured, bifrost, revision)?;
+            self.emit_storage_hourly(tenant, publication_id(tenant, revision), rows)
+                .await?;
+        }
+        let committed = coverage::commit_storage_hours(
+            &self.operator,
+            tenant.as_uuid(),
+            revision,
+            proven_until,
+            row.read_at,
+            hours.ambiguous_from,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let gap = row.uncertain_from.into_iter().chain(hours.ambiguous_from);
+        Ok(committed.then_some(Standing {
+            revision,
+            gap: gap.min(),
+        }))
+    }
+
+    /// Starts a new proven interval for `tenant` at the next hour.
+    ///
+    /// A complete listing taken now corrects the inventory: a listed object
+    /// it lacks, or lists at another size, is recorded as observed now, and
+    /// one it still holds is recorded deleted now. An object whose last
+    /// effects have no provable order is recorded as listed either way, which
+    /// settles it. Objects with an effect since the listing began are left to
+    /// that effect, and a file whose upload never completed is not storage.
+    /// Nothing before the new interval is ever charged, so an observation's
+    /// true start is irrelevant.
+    ///
+    /// Only the coverage row the caller's hours are `standing` at may start the
+    /// interval. Another reducer's leaves the gap to it, and one a producer has
+    /// widened since still holds hours no revision withdrew, so the next pass
+    /// withdraws them first.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when the listing, the inventory, or SQL
+    /// fails, an object may still be stored on a backend this server cannot
+    /// list, or a correction is not acknowledged; the gap stays open.
+    async fn begin_baseline(
+        &self,
+        tenant: DataTenantId,
+        reads: &StorageReads<'_>,
+        standing: Standing,
+    ) -> Result<(), String> {
+        let row = self.coverage(tenant).await?;
+        let found = Standing {
+            revision: row.revision,
+            gap: row.uncertain_from,
+        };
+        if found != standing {
+            return Ok(());
+        }
+        let observed_at = row.read_at;
+        // ponytail: holds every object of the tenant in memory; merge two
+        // ordered streams once a tenant's object count makes that matter.
+        let mut listed = self
+            .state
+            .storage
+            .list_tenant_standalone_objects(tenant)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut known = reads
+            .inventory()
+            .latest_effects(tenant, observed_at + HOUR, observed_at + HOUR, None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut corrections = Vec::new();
+        Effect::sort(&mut known);
+        for object in known.chunk_by(|a, b| a.object() == b.object()) {
+            let Some(last) = object.last() else {
+                continue;
+            };
+            let unordered = Effect::first_unordered(object, object.len() - 1).is_some();
+            if last.backend != self.state.storage.backend() {
+                if unordered || last.state == ObjectState::Completed {
+                    return Err(format!("objects remain on the {} backend", last.backend));
+                }
+                continue;
+            }
+            let found = listed.remove(&last.path).map(|(_, size)| size);
+            // Another server's clock may trail the listing's start.
+            if last.recorded_at >= observed_at - TimeDelta::seconds(5) {
+                continue;
+            }
+            let recorded = (last.state == ObjectState::Completed)
+                .then(|| u64::try_from(last.size_bytes).unwrap_or(0));
+            if unordered || found != recorded {
+                corrections.push((last.path.clone(), found));
+            }
+        }
+        let unrecorded: Vec<String> = listed.keys().cloned().collect();
+        for chunk in unrecorded.chunks(CORRECTION_CHUNK) {
+            let unfinished =
+                coverage::unfinished_upload_paths(&self.operator, tenant.as_uuid(), chunk)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            for path in unfinished {
+                listed.remove(&path);
+            }
+        }
+        corrections.extend(
+            listed
+                .into_iter()
+                .map(|(path, (_, size))| (path, Some(size))),
+        );
+        if !corrections.is_empty() {
+            tracing::info!(%tenant, corrections = corrections.len(), "storage baseline corrected the inventory");
+        }
+        for chunk in corrections.chunks(CORRECTION_CHUNK) {
+            let mut acks = ObjectAcks::default();
+            for (path, size) in chunk {
+                let state = size.map_or(ObjectState::Deleted, |_| ObjectState::Completed);
+                acks.push(
+                    self.state
+                        .storage
+                        .record_observed(path, state, size.unwrap_or(0), observed_at)
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+            acks.wait(SEND_BUDGET)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let begun = coverage::begin_storage_coverage(
+            &self.operator,
+            tenant.as_uuid(),
+            &row,
+            floor_hour(observed_at) + HOUR,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if !begun {
+            tracing::info!(%tenant, "a newer storage gap superseded this baseline");
+        }
         Ok(())
     }
 
@@ -247,111 +562,312 @@ impl StorageReconciler {
         ))
     }
 
-    /// Emits `rows` into `bifrost.system.storage_hourly` through the process
-    /// Scribe outbox and awaits Scribe's group-commit acknowledgement.
+    /// Sends `rows` to `bifrost.system.storage_hourly` through the process
+    /// Scribe outbox and waits until Scribe accepts them.
+    ///
+    /// A send whose acknowledgement does not arrive in time is repeated once
+    /// under the same `delivery`, which Scribe absorbs if the first landed.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when the outbox is full, Scribe refuses
+    /// the rows, or neither send is acknowledged; the outcome is then unknown
+    /// and the next revision replaces the rows.
     async fn emit_storage_hourly(
         &self,
         tenant: DataTenantId,
-        delivery_id: Uuid,
+        delivery: Uuid,
         rows: RecordBatch,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + SEND_BUDGET;
         let outbox = self.state.bifrost.scribe_outbox();
-        let slot = outbox
-            .reserve_until(1, deadline.into_std())
-            .await
-            .map_err(|full| {
-                format!(
-                    "storage_hourly outbox full ({}/{} {})",
-                    full.admitted, full.limit, full.unit
-                )
-            })?;
-        let (sender, acked) = oneshot::channel();
-        slot.stage(
-            tenant,
-            ScribeWrite::StorageHourly {
-                delivery: delivery_id,
-                rows,
-                acked: Mutex::new(Some(sender)),
-            },
-        );
-        match tokio::time::timeout_at(deadline, acked).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err("storage_hourly acknowledgement channel dropped".to_owned()),
-            Err(_) => Err("storage_hourly timed out awaiting Scribe acknowledgement".to_owned()),
+        for _ in 0..2 {
+            let deadline = Instant::now() + SEND_BUDGET;
+            let slot = outbox
+                .reserve_until(1, deadline.into_std())
+                .await
+                .map_err(|full| {
+                    format!(
+                        "storage_hourly outbox full ({}/{} {})",
+                        full.admitted, full.limit, full.unit
+                    )
+                })?;
+            let (sender, acked) = oneshot::channel();
+            slot.stage(
+                tenant,
+                ScribeWrite::StorageHourly {
+                    delivery,
+                    rows: rows.clone(),
+                    acked: Mutex::new(Some(sender)),
+                },
+            );
+            match tokio::time::timeout_at(deadline, acked).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(_)) => return Err("Scribe refused the storage hours".to_owned()),
+                Err(_) => {}
+            }
         }
+        Err("storage hours were not acknowledged".to_owned())
     }
 }
 
-/// `tenant`'s summary of bytes measured at `measured_at`, saturating at the
-/// column's range.
-fn summary_row(
-    tenant: DataTenantId,
-    standalone_bytes: u64,
-    bifrost_bytes: u64,
-    measured_at: DateTime<Utc>,
-    reconciled_through: Option<DateTime<Utc>>,
-) -> TenantStorageSummaryRow {
-    let column = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
-    TenantStorageSummaryRow {
-        data_tenant_id: tenant.as_uuid(),
-        standalone_bytes: column(standalone_bytes),
-        bifrost_bytes: column(bifrost_bytes),
-        stored_bytes: column(standalone_bytes.saturating_add(bifrost_bytes)),
-        measured_at,
-        reconciled_through,
+/// The coverage one pass settled: the revision its hours stand at, and the gap
+/// they are withdrawn from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Standing {
+    /// The latest revision claimed.
+    revision: i64,
+    /// First instant that cannot be proven.
+    gap: Option<DateTime<Utc>>,
+}
+
+/// The hours one publication covers: integrated up to `until`, then stated as
+/// unproven up to `end`.
+struct DueHours {
+    /// Start of the proven interval, whose opening balance comes from the
+    /// inventory rather than an hour before.
+    covered_from: DateTime<Utc>,
+    /// Start of the first hour.
+    from: DateTime<Utc>,
+    /// Exclusive end of the hours that can be proven, at least `from`.
+    until: DateTime<Utc>,
+    /// Exclusive end of the last hour, at least `until`.
+    end: DateTime<Utc>,
+}
+
+/// One tenant's reads of its inventory and published hours, under one SYSTEM
+/// authority granted both tables.
+struct StorageReads<'s> {
+    /// The server whose query plane the reads use.
+    state: &'s RegistryState,
+    /// The resolved authority.
+    authority: SystemReadAuthority,
+}
+
+impl<'s> StorageReads<'s> {
+    /// Resolves `tenant`'s SYSTEM authority over both tables.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when the principal or a table cannot be
+    /// read.
+    async fn resolve(state: &'s RegistryState, tenant: DataTenantId) -> Result<Self, String> {
+        let mut conn = state
+            .registry_tenant_conn(tenant)
+            .await
+            .map_err(|error| error.to_string())?;
+        let system = system_principal_id(&mut conn)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(PrincipalId::new);
+        conn.commit().await.map_err(|error| error.to_string())?;
+        let tables = [
+            TableRef::new(BifrostNamespace::Storage, ObjectsTable::NAME),
+            TableRef::new(BifrostNamespace::Audit, StorageHourlyTable::NAME),
+        ];
+        let authority =
+            SystemReadAuthority::resolve(&state.bifrost, &state.postgres, tenant, system, &tables)
+                .await
+                .map_err(|error| error.to_string())?;
+        Ok(Self { state, authority })
+    }
+
+    /// The object inventory under this authority.
+    fn inventory(&self) -> ObjectInventory<'s> {
+        ObjectInventory::new(self.state).reading_with(self.authority.for_statement())
+    }
+
+    /// Integrates `due`'s provable hours from their opening balance: the
+    /// inventory's at a baseline, else the closing balance of the hour before.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when a read fails, the hour before is not
+    /// published as proven, or the effects do not fit the balance.
+    async fn integrate(
+        &self,
+        tenant: DataTenantId,
+        due: &DueHours,
+    ) -> Result<StorageHours, String> {
+        let count = usize::try_from((due.until - due.from).num_hours()).unwrap_or(0);
+        if count == 0 {
+            return StorageHours::integrate(due.from, 0, None, Vec::new());
+        }
+        let opens = due.from == due.covered_from;
+        let inventory = self.inventory();
+        let mut effects = inventory
+            .effects(tenant, due.from, due.until)
+            .await
+            .map_err(|error| error.to_string())?;
+        let changed: Vec<String> = effects
+            .iter()
+            .map(|effect| effect.path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // An effect confirmed before these hours may have been applied after
+        // one of theirs that was already issued.
+        let issued = effects.iter().map(|effect| effect.began_at).min();
+        let since = issued.map_or(due.from, |issued| issued - ORDER_BOUND);
+        let paths = (!opens).then_some(changed.as_slice());
+        let held = inventory
+            .latest_effects(tenant, due.from, since, paths)
+            .await
+            .map_err(|error| error.to_string())?;
+        effects.extend(held);
+        let opening = if opens {
+            None
+        } else {
+            let before = due.from - HOUR;
+            let (hour, proven) = self
+                .published(tenant, before, due.from)
+                .await
+                .map_err(|error| error.to_string())?
+                .remove(&before)
+                .ok_or("the hour before is not published")?;
+            if !proven {
+                return Err("the hour before is not proven".to_owned());
+            }
+            let closing = hour.into_iter();
+            Some(
+                closing
+                    .map(|(origin, hour)| (origin, hour.closing))
+                    .collect(),
+            )
+        };
+        StorageHours::integrate(due.from, count, opening, effects)
+    }
+
+    /// The standalone measures of `tenant`'s hours in `[from, to)` as last
+    /// published. An hour [`StorageHourlyTable::latest_hours_sql`] does not
+    /// call whole is absent, so it is published again.
+    ///
+    /// # Errors
+    /// Returns the query's own error, and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when a row is malformed.
+    async fn published(
+        &self,
+        tenant: DataTenantId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<BTreeMap<DateTime<Utc>, PublishedHour>, WyrdError> {
+        if from >= to {
+            return Ok(BTreeMap::new());
+        }
+        let sql = format!(
+            "{} SELECT hour_start, reconciled, origins, end_of_hour_bytes, object_counts, \
+             byte_microseconds FROM hours",
+            StorageHourlyTable::latest_hours_sql()
+        );
+        let batches = self
+            .inventory()
+            .query(tenant, sql, vec![instant(from), instant(to)])
+            .await?;
+        let mut hours = BTreeMap::new();
+        for batch in &batches {
+            let list = |name: &'static str| {
+                batch
+                    .column_by_name(name)
+                    .and_then(|column| column.as_list_opt::<i32>())
+                    .ok_or_else(|| malformed(name))
+            };
+            let (origins, bytes) = (list("origins")?, list("end_of_hour_bytes")?);
+            let (objects, time) = (list("object_counts")?, list("byte_microseconds")?);
+            let reconciled = batch
+                .column_by_name("reconciled")
+                .and_then(|column| column.as_boolean_opt())
+                .ok_or_else(|| malformed("reconciled"))?;
+            for row in 0..batch.num_rows() {
+                let start = at_micros(cell::<TimestampMicrosecondType>(batch, "hour_start", row)?)?;
+                let (origins, time) = (origins.value(row), time.value(row));
+                let (bytes, objects) = (bytes.value(row), objects.value(row));
+                let count = |list: &'static str, values: &ArrayRef| {
+                    values
+                        .as_primitive_opt::<Int64Type>()
+                        .map(|values| values.values().clone())
+                        .ok_or_else(|| malformed(list))
+                };
+                let time = time
+                    .as_primitive_opt::<Decimal128Type>()
+                    .ok_or_else(|| malformed("byte_microseconds"))?;
+                let mut measures = origins
+                    .as_string_opt::<i32>()
+                    .ok_or_else(|| malformed("origins"))?
+                    .iter()
+                    .zip(count("end_of_hour_bytes", &bytes)?.iter())
+                    .zip(count("object_counts", &objects)?.iter())
+                    .zip(time.values())
+                    .map(|(((origin, &bytes), &objects), &byte_microseconds)| {
+                        let origin = origin
+                            .and_then(ObjectOrigin::parse)
+                            .ok_or_else(|| malformed("origin"))?;
+                        let measure = OriginHour {
+                            closing: Balance { bytes, objects },
+                            byte_microseconds,
+                        };
+                        Ok((origin, measure))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, WyrdError>>()?;
+                measures
+                    .retain(|origin, hour| !origin.is_bifrost() && *hour != OriginHour::default());
+                hours.insert(start, (measures, reconciled.value(row)));
+            }
+        }
+        Ok(hours)
     }
 }
 
-/// Encodes one reconciled hour into `bifrost.system.storage_hourly` rows.
+/// Encodes `hours` as one complete publication of `revision`: a row for
+/// every [`ObjectOrigin::ALL`] variant of each hour, zeros included, so an
+/// origin that emptied replaces its earlier charge and an idle hour still
+/// records its coverage. `bifrost` is the Bifrost file size and count sampled
+/// now, which accrues no byte time.
 ///
-/// Emits a complete replacement across every [`ObjectOrigin::ALL`] variant
-/// (zero for any absent origin) so a subsequent pass after deletions replaces
-/// disappeared origins' prior charges and empty tenants still record
-/// reconciled-hour coverage.
+/// # Errors
+/// Returns a diagnostic string when a value does not fit its column.
 fn encode_storage_hourly(
-    hour_start: DateTime<Utc>,
-    by_origin: &BTreeMap<ObjectOrigin, (u64, u64)>,
-    reconciled: bool,
+    hours: &[(DateTime<Utc>, PublishedHour)],
+    bifrost: (u64, u64),
+    revision: i64,
 ) -> Result<RecordBatch, String> {
-    let entries: Vec<(ObjectOrigin, u64, u64)> = ObjectOrigin::ALL
-        .into_iter()
-        .map(|origin| {
-            let (bytes, count) = by_origin.get(&origin).copied().unwrap_or((0, 0));
-            (origin, bytes, count)
+    let sampled = OriginHour {
+        closing: Balance {
+            bytes: i64::try_from(bifrost.0).unwrap_or(i64::MAX),
+            objects: i64::try_from(bifrost.1).unwrap_or(i64::MAX),
+        },
+        byte_microseconds: 0,
+    };
+    let rows: Vec<(i64, ObjectOrigin, OriginHour, bool)> = hours
+        .iter()
+        .flat_map(|(start, (measures, proven))| {
+            ObjectOrigin::ALL.into_iter().map(move |origin| {
+                let measure = if origin == ObjectOrigin::BifrostData {
+                    sampled
+                } else {
+                    measures.get(&origin).copied().unwrap_or_default()
+                };
+                (start.timestamp_micros(), origin, measure, *proven)
+            })
         })
         .collect();
-    let hour_micros = hour_start.timestamp_micros();
-    let byte_micros: Vec<i128> = entries
-        .iter()
-        .map(|(_, bytes, _)| i128::from(*bytes).saturating_mul(HOUR_MICROS))
-        .collect();
+    let int64 = |value: fn(&OriginHour) -> i64| -> ArrayRef {
+        Arc::new(Int64Array::from_iter_values(
+            rows.iter().map(|row| value(&row.2)),
+        ))
+    };
     let columns: Vec<ArrayRef> = vec![
         Arc::new(
-            TimestampMicrosecondArray::from_iter_values(entries.iter().map(|_| hour_micros))
+            TimestampMicrosecondArray::from_iter_values(rows.iter().map(|row| row.0))
                 .with_timezone(wyrd_spec::vala::api::UTC_TIME_ZONE),
         ),
         Arc::new(StringArray::from_iter_values(
-            entries.iter().map(|(origin, _, _)| origin.as_str()),
+            rows.iter().map(|row| row.1.as_str()),
         )),
-        Arc::new(Int64Array::from_iter_values(
-            entries
-                .iter()
-                .map(|(_, bytes, _)| i64::try_from(*bytes).unwrap_or(i64::MAX)),
-        )),
+        int64(|hour| hour.closing.bytes),
         Arc::new(
-            Decimal128Array::from_iter_values(byte_micros)
+            Decimal128Array::from_iter_values(rows.iter().map(|row| row.2.byte_microseconds))
                 .with_precision_and_scale(38, 0)
                 .map_err(|error| error.to_string())?,
         ),
-        Arc::new(Int64Array::from_iter_values(
-            entries
-                .iter()
-                .map(|(_, _, count)| i64::try_from(*count).unwrap_or(i64::MAX)),
-        )),
-        Arc::new(BooleanArray::from_iter(
-            entries.iter().map(|_| Some(reconciled)),
-        )),
+        int64(|hour| hour.closing.objects),
+        Arc::new(BooleanArray::from_iter(rows.iter().map(|row| Some(row.3)))),
+        Arc::new(Int64Array::from_iter_values(rows.iter().map(|_| revision))),
     ];
     RecordBatch::try_new(
         Arc::new(Schema::new(StorageHourlyTable::arrow_fields())),

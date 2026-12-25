@@ -185,6 +185,8 @@ import type {
   TrustedIssuerView,
   UpdateAnalyticsAssetRequest,
   UpdateOperatorConnectionRequest,
+  UsageQuery,
+  UsageReport,
   VerificationDetails,
   VerificationExecutionState,
   VerifierSpec,
@@ -226,14 +228,30 @@ async function readResponseText(response: Response): Promise<string> {
 }
 
 /**
+ * `JSON.parse` keeping each integer a double cannot hold as an exact `bigint`.
+ * The browser hands the reviver the literal it read; one that does not cannot
+ * read such a reply, which is refused rather than shown rounded.
+ */
+function parseExactIntegers(text: string): unknown {
+  const exact = (_key: string, value: unknown, literal?: { readonly source?: string }) => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || Number.isSafeInteger(value)) return value;
+    if (!literal?.source || !/^-?\d+$/.test(literal.source)) throw new SyntaxError('an integer is not exact');
+    return BigInt(literal.source);
+  };
+  return JSON.parse(text, exact as (key: string, value: unknown) => unknown);
+}
+
+/**
  * Execute one same-origin fetch, surfacing abort, network failure, server
  * problems, unexpected 2xx status codes, and malformed JSON bodies distinctly.
+ * `exactIntegers` decodes a contract whose counts the generated types declare
+ * as `number | bigint`.
  */
 async function sendSameOrigin(
   method: RequestMethod,
   path: string,
   expectedStatus: number,
-  options: { body?: unknown; signal?: AbortSignal; expectEmpty?: boolean } = {},
+  options: { body?: unknown; signal?: AbortSignal; expectEmpty?: boolean; exactIntegers?: boolean } = {},
 ): Promise<unknown> {
   let response: Response;
   try {
@@ -279,7 +297,7 @@ async function sendSameOrigin(
   const rawText = await readResponseText(response);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = options.exactIntegers ? parseExactIntegers(rawText) : JSON.parse(rawText);
   } catch {
     throw new SpaHttpError(response.status, localFailureDisplay('malformed'), 'malformed', null);
   }
@@ -1324,6 +1342,17 @@ export async function deleteAnalyticsHome(
   signal?: AbortSignal,
 ): Promise<void> {
   await sendSameOrigin('DELETE', tenantApi(tenantKey, '/analytics/home'), 204, { signal, expectEmpty: true });
+}
+
+/** `GET /v1/tenants/{tenantKey}/usage` (200). */
+export async function getUsage(tenantKey: string, query: UsageQuery, signal?: AbortSignal): Promise<UsageReport> {
+  const qs = encodeQuery([
+    ['from', query.from],
+    ['to', query.to],
+    ['granularity', query.granularity],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/usage${qs}`), 200, { signal, exactIntegers: true }), 200);
+  return raw as unknown as UsageReport;
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */

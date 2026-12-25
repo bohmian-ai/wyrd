@@ -163,6 +163,7 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
       { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace' },
       { label: 'Secrets', suffix: '/settings/secrets', icon: KeyRound, scope: 'Workspace' },
       { label: 'Data expiration', suffix: '/settings/expiration', icon: Clock, scope: 'Workspace', divided: true },
+      { label: 'Usage', suffix: '/settings/usage', icon: Activity, scope: 'Workspace' },
     ],
   },
 ];

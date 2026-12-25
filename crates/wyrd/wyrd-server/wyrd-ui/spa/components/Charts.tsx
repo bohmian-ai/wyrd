@@ -695,6 +695,7 @@ export function TimelineChart({
   colors = TIMELINE_COLORS,
   timeAxis = true,
   legend = true,
+  partial,
 }: TimePlotProps & {
   /** Series colors as `var(--token)` references. */
   readonly colors?: readonly string[];
@@ -702,6 +703,8 @@ export function TimelineChart({
   readonly timeAxis?: boolean;
   /** Off when the caller names the series beside its own heading. */
   readonly legend?: boolean;
+  /** Whether the caller hides some series, so a stack's sum is not called the total. */
+  readonly partial?: boolean;
 }) {
   if (!hasSamples(plot)) return <PlotEmpty height={height} />;
   return (
@@ -726,6 +729,7 @@ export function TimelineChart({
         ariaLabel={ariaLabel}
         timeZone={timeZone ?? readTimeZoneMode()}
         timeAxis={timeAxis}
+        partial={partial}
         syncKey={syncKey}
         onBrush={onBrush}
       />

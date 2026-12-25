@@ -171,7 +171,7 @@ const under = (path: string, prefix: string) => path === prefix || path.startsWi
 
 /** The product owning a workspace-relative path. Products are listed so Gateway claims its path before Settings. */
 function productAt(path: string): RailProduct | undefined {
-  if (path === '' || path === '/') return RAIL_PRODUCTS[0];
+  if (path === '' || path === '/' || under(path, '/getting-started')) return RAIL_PRODUCTS[0];
   return RAIL_PRODUCTS.find((product) => product.id !== 'home' && (product.owns ?? [product.suffix]).some((prefix) => under(path, prefix)));
 }
 
@@ -198,6 +198,7 @@ function sidebarGroups(product: RailProduct): { product: RailProduct; heading: s
 function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
   if (!product) return 'Shared link';
   if (under(path, '/verify/executions')) return 'Execution';
+  if (under(path, '/getting-started')) return 'Getting started';
   return section?.crumb ?? section?.label;
 }
 
@@ -635,6 +636,14 @@ export function WorkspaceShell({
                     </li>
                   ) : (
                     <li className={cn('min-w-0 truncate', !traceId && 'text-[var(--muted)]')}>{product && !onHome ? product.label : tenantName}</li>
+                  )}
+                  {under(path, '/getting-started') && (
+                    <li className="hidden shrink-0 items-center gap-[7px] text-[var(--muted)] sm:flex">
+                      <ChevronRight size={16} aria-hidden="true" />
+                      <Link to={base} className={cn('rounded-sm text-[var(--muted)] no-underline hover:text-[var(--declare)]', FOCUS)}>
+                        Home
+                      </Link>
+                    </li>
                   )}
                   {section?.scope === 'Workspace' && (
                     <li className="hidden shrink-0 items-center gap-[7px] text-[var(--muted)] sm:flex">

@@ -10,6 +10,7 @@ import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
   CircleCheck,
@@ -26,9 +27,11 @@ import { OutcomeCard, Sparkline, fmtClock, type TimePlot } from '@spa/components
 import { ShareDialog } from '@spa/components/ShareDialog';
 import {
   Button,
+  CONTROL,
   EmptyState,
   FOCUS,
   Input,
+  LINK,
   Modal,
   Notice,
   ProblemNotice,
@@ -76,7 +79,7 @@ import {
   type TimeZoneMode,
   type UtcRange,
 } from '@spa/lib/time';
-import { TopBarActions, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { TopBarActions, useRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
 
 const HOME_RANGE_MS = 6 * 60 * 60_000;
 const FAILURE_LIMIT = 10;
@@ -91,6 +94,13 @@ const LOADING = 'm-0 p-4 text-[13px] text-[var(--muted)]';
 /** Top bar buttons show only their icon until the bar has room for words. */
 const BAR_BUTTON = 'w-7 px-0 min-[1400px]:w-auto min-[1400px]:px-2';
 const BAR_LABEL = 'sr-only min-[1400px]:not-sr-only';
+
+/** Getting started, reopened at the guide this tab last showed. */
+function useGuidesHref(): string {
+  const { tenant } = useTenantSession();
+  const open = useRecent().find((entry) => entry.key === 'getting-started');
+  return open?.href ?? `/t/${encodeURIComponent(tenant)}/getting-started`;
+}
 
 /** The one dashboard shown on Home, resolved before anything about it runs. */
 type HomeView =
@@ -253,6 +263,7 @@ export default function HomePage({
     else if (view.asset.definition.kind === 'dashboard') editHome(view.asset.definition.spec);
   }
 
+  const guides = useGuidesHref();
   const shareReason = !range
     ? 'This link has no valid range.'
     : view.state === 'dashboard' || view.state === 'starters'
@@ -266,6 +277,10 @@ export default function HomePage({
           {range && <CheckedAt range={range} timeZone={timeZone} />}
           {own && (
             <>
+              <Link to={guides as never} title="Getting started" className={cn(CONTROL, 'h-7 gap-1.5 text-[13px]', BAR_BUTTON, 'justify-center')}>
+                <BookOpen size={14} aria-hidden="true" />
+                <span className={BAR_LABEL}>Getting started</span>
+              </Link>
               <Button type="button" size="xs" title="Select dashboard" className={BAR_BUTTON} onClick={() => setPicking(true)}>
                 <LayoutDashboard size={14} aria-hidden="true" />
                 <span className={BAR_LABEL}>Select dashboard</span>
@@ -1044,6 +1059,7 @@ function RegisteredCards({ timeZone }: { readonly timeZone: TimeZoneMode }) {
   const session = useTenantSession();
   const registry = `/t/${encodeURIComponent(session.tenant)}/cards`;
   const query = useQuery(cardInventoryQueryOptions(session.tenant, session.principal_id));
+  const guides = useGuidesHref();
 
   let body: ReactNode;
   if (query.isError) {
@@ -1051,7 +1067,17 @@ function RegisteredCards({ timeZone }: { readonly timeZone: TimeZoneMode }) {
   } else if (query.isPending) {
     body = <p className={LOADING}>Loading registered Cards…</p>;
   } else if (query.data.counts.length === 0) {
-    body = <EmptyState title="No registered Cards" description="Registered versions you can read appear here." />;
+    body = (
+      <EmptyState
+        title="No registered Cards"
+        description="Registered versions you can read appear here."
+        action={
+          <Link to={guides as never} className={LINK}>
+            Getting started
+          </Link>
+        }
+      />
+    );
   } else {
     const { counts, recent } = query.data;
     body = (

@@ -38,6 +38,7 @@ import {
   type SearchResult,
   type VerifySearch,
 } from './lib/investigation';
+import { parseGuideSearch } from './features/guides/guide-search';
 import { parseDirectorySearch } from './features/platform/directory-search';
 import { selectedSessionQueryOptions } from './lib/queries';
 import { isValidTenantKey, type SessionController } from './lib/session';
@@ -307,6 +308,15 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
+  const guidesEntry = createGuardedLoader(() => import('./features/guides/GuidesPage'), getRouter);
+  const tenantGuidesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/getting-started',
+    validateSearch: parseGuideSearch,
+    beforeLoad: guidesEntry.guard,
+    component: () => guidesEntry.render({}),
+  });
+
   const verifyEntry = createGuardedLoader(() => import('./features/verify/VerifyPage'), getRouter);
   const tenantVerifyRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -547,6 +557,7 @@ export function createSpaRouter(controller: SessionController) {
     tenantContactVerifyRoute,
     tenantLayoutRoute.addChildren([
       tenantHomeRoute,
+      tenantGuidesRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
       tenantSignInRoute,

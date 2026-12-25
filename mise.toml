@@ -1805,6 +1805,17 @@ description = "Run every docs example's Rust program against a real server, on o
 depends = ["build:server"]
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc \"mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-rust-examples -P journey --run-ignored=all\""
 
+[tasks."test:quickstarts"]
+description = "Run the console's downloadable starter in clean Python, TypeScript and Rust environments against a real server, on one Postgres lifecycle"
+depends = ["py:setup", "ts:build:dev", "build:server"]
+run = """
+set -eu
+cargo build --locked -p wyrd-cli --bin wyrd
+rm -rf target/quickstarts/wheels
+uv run --directory sdks/wyrd-sdk-python maturin build --out "$PWD/target/quickstarts/wheels"
+scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_quickstarts.py'
+"""
+
 [tasks."check:examples"]
 hide = true
 description = "Build all example binaries"
@@ -2377,7 +2388,7 @@ depends = ["test:bifrost:gate"]
 [tasks."gate:rust:journeys"]
 hide = true
 description = "Gate shard: the identity, embedded SPA identity and board, Rust SDK, installed-CLI local development, docs example, and KMS Vault journeys"
-depends = ["test:identity:journey", "test:identity:ui", "test:board:ui", "test:rust-sdk:journey", "test:local-dev:journey", "test:examples", "test:kms:vault"]
+depends = ["test:identity:journey", "test:identity:ui", "test:board:ui", "test:rust-sdk:journey", "test:local-dev:journey", "test:quickstarts", "test:examples", "test:kms:vault"]
 
 [tasks."gate:storage"]
 hide = true

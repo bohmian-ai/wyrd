@@ -110,7 +110,7 @@ export function Button({
 }
 
 /** Copy `text` to the clipboard and report outcome on the button. */
-export function CopyButton({ text, label = 'Copy', className = CONTROL }: { text: string | (() => string); label?: string; className?: string }) {
+export function CopyButton({ text, label = 'Copy', className = CONTROL }: { text: string | (() => string); label?: ReactNode; className?: string }) {
   const [said, setSaid] = useState<string>();
   async function copy() {
     setSaid(await navigator.clipboard.writeText(typeof text === 'string' ? text : text()).then(() => 'Copied', () => 'Copy refused'));

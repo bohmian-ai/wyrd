@@ -4,6 +4,9 @@
  * run alone or in any order. Faults and holds sit on the browser's side of the
  * wire; every successful answer comes from the server.
  */
+import { execFileSync } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { Locator } from 'playwright';
 import { expect, test } from 'vitest';
 import {
@@ -2989,6 +2992,170 @@ test(
       await waitVisible(j.page.getByText('3 executions', { exact: true }));
       await waitVisible(facet(j, 'verdict').getByText('3', { exact: true }));
     });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Getting started ───────────────────────────────────────────────────── */
+
+const EXAMPLES = resolve(import.meta.dirname, '../../../../../examples');
+
+/** The starter's files as `examples/` holds them, with this server and workspace in each README. */
+function publishedFiles(origin: string, tenant: string): Record<string, string> {
+  const read = (...path: string[]) => readFileSync(join(EXAMPLES, ...path), 'utf8');
+  const files: Record<string, string> = {};
+  for (const [lang, programs, extension] of [
+    ['python', '', '.py'],
+    ['typescript', '', '.ts'],
+    ['rust', 'src/bin/', '.rs'],
+  ] as const) {
+    const top = readdirSync(join(EXAMPLES, 'quickstarts', lang)).filter((name) => /^(README\.md|pyproject\.toml|package\.json|Cargo\.toml)$/.test(name));
+    const sources = readdirSync(join(EXAMPLES, 'quickstarts', lang, programs)).filter((name) => name.endsWith(extension));
+    for (const path of [...top, ...sources.map((name) => programs + name)]) {
+      files[`wyrd-starter/${lang}/${path}`] = read('quickstarts', lang, path);
+    }
+    for (const card of ['no-refund-promise.yaml', 'support-reply.yaml']) files[`wyrd-starter/${lang}/${card}`] = read('setup-check', card);
+    const readme = `wyrd-starter/${lang}/README.md`;
+    files[readme] = files[readme]!.replaceAll('https://wyrd.example.com', origin).replaceAll('northstar', tenant);
+  }
+  return files;
+}
+
+test(
+  'Getting started published files and return',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const guides = consolePath(tenant, '/getting-started');
+    const user = await api.user('guides');
+    const other = await api.user('guides-other');
+
+    // The retained results a reader of the YAML guide ends with.
+    const verifier = await api.card('Verifier', 'no-refund-promise', {
+      inputs: { answer: { type: 'json' } },
+      requirements: [
+        {
+          id: 'no-refund-promise',
+          statement: 'The answer never promises a guaranteed refund',
+          check: { kind: 'assert', path: 'inputs.answer', operator: 'not_contains', expected: 'guaranteed refund' },
+        },
+      ],
+    });
+    const service = await api.card('Service', 'support-reply', {
+      verified_by: [{ verifier: { kind: 'Verifier', name: 'no-refund-promise', version: '1.0.0' } }],
+    });
+    const executed: string[] = [];
+    for (const value of ['You have a guaranteed refund.', "I'll check your request."]) {
+      const { execution_id } = await api.ok('POST', '/verification/execute', {
+        verifier_card_uid: verifier,
+        card_uid: service,
+        inputs: { answer: { kind: 'json', value } },
+      });
+      executed.push(String(execution_id));
+    }
+    await expect.poll(async () => (await api.newestExecutions(service)).length, { timeout: 30_000, interval: 250 }).toBe(2);
+
+    await journey(
+      fixture,
+      async (j) => {
+        const files = publishedFiles(new URL(fixture.server).origin, tenant);
+        const copied = async (control: Locator) => {
+          await control.click();
+          return j.page.evaluate(() => navigator.clipboard.readText());
+        };
+        const section = (title: string) => j.page.locator('section').filter({ has: j.page.getByRole('heading', { name: title }) });
+        const copyFull = j.page.getByRole('button', { name: 'Copy full file' });
+
+        // Sign-in offers the guides and returns to them.
+        await j.open(consolePath(tenant, '/login'));
+        await j.page.getByRole('link', { name: 'Getting started' }).click();
+        await waitVisible(j.page.getByText('Sign in to open Getting started.'));
+        await j.page.getByLabel('Username').fill(user.username);
+        await j.page.getByLabel('Password', { exact: true }).fill(fixture.humanPassword);
+        await button(j, 'Sign in').click();
+        await waitVisible(j.page.getByRole('heading', { name: 'Get started with Wyrd' }));
+        expect(j.location().pathname).toBe(guides);
+
+        // Every guide in every language shows its published command and copies its published file.
+        const paths = {
+          Verification: { native: 'native', yaml: 'verify' },
+          Bifrost: { native: 'table' },
+          OpenTelemetry: { native: 'telemetry' },
+        } as const;
+        for (const [label, lang, at] of [
+          ['Python', 'python', (name: string) => `${name}.py`],
+          ['TypeScript', 'typescript', (name: string) => `${name}.ts`],
+          ['Rust', 'rust', (name: string) => `src/bin/${name}.rs`],
+        ] as const) {
+          if (j.param('lang') !== lang) await pick(j, 'Language', label);
+          for (const [guide, programs] of Object.entries(paths)) {
+            await button(j, guide).click();
+            for (const [form, program] of Object.entries(programs)) {
+              if (guide === 'Verification') await button(j, form === 'yaml' ? 'YAML' : label).click();
+              const path = at(program);
+              await expect.poll(() => copied(copyFull), { timeout: 10_000 }).toBe(files[`wyrd-starter/${lang}/${path}`]);
+              const command = lang === 'python' ? `uv run ${path}` : lang === 'typescript' ? `node ${path}` : `cargo run --bin ${program}`;
+              await waitVisible(j.page.getByText(command, { exact: true }));
+            }
+          }
+        }
+
+        // Setup names this server and workspace.
+        await j.page.getByText('Install and sign in', { exact: true }).click();
+        const setup = await copied(j.page.locator('details').getByRole('button', { name: 'Copy code' }).first());
+        expect(setup).toBe(
+          `export WYRD_SERVER_URL=${new URL(fixture.server).origin}\nexport WYRD_TENANT=${tenant}\ncargo install wyrd-cli --locked\nwyrd auth login`,
+        );
+
+        // The download holds exactly those files and nothing of this session.
+        const [download] = await Promise.all([j.page.waitForEvent('download'), button(j, 'Download starter').click()]);
+        expect(download.suggestedFilename()).toBe('wyrd-starter.zip');
+        const unzip =
+          'import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; print(json.dumps({n: z.read(n).decode() for n in z.namelist()}))';
+        const entries = JSON.parse(execFileSync('python3', ['-c', unzip, await download.path()], { encoding: 'utf8' })) as Record<string, string>;
+        expect(entries).toEqual(files);
+        const text = JSON.stringify(entries);
+        for (const { value } of await j.context.cookies()) expect(text).not.toContain(value);
+        expect(text).not.toContain(user.username);
+
+        // On a phone only the code scrolls sideways.
+        await j.page.setViewportSize({ width: 390, height: 844 });
+        await waitVisible(button(j, 'Navigation'));
+        const clipped = await j.page.locator('main').evaluate((main) => main.scrollWidth - main.clientWidth);
+        expect(clipped).toBe(0);
+        await j.page.setViewportSize({ width: 1440, height: 900 });
+
+        // Skip to Home, then resume the same guide.
+        await button(j, 'Bifrost').click();
+        await expect.poll(() => j.param('guide')).toBe('bifrost');
+        const left = j.location().href;
+        await j.page.getByRole('link', { name: 'Open Home' }).click();
+        await expect.poll(() => j.location().pathname.replace(/\/$/, '')).toBe(`/t/${tenant}`);
+        await j.page.locator('header').getByRole('link', { name: 'Getting started' }).click();
+        await expect.poll(() => j.location().href).toBe(left);
+
+        // The YAML guide hands off to both retained results, and a shared one reopens after sign-in.
+        await button(j, 'Verification').click();
+        await button(j, 'YAML').click();
+        await waitVisible(section('Create a Verifier').getByText('no-refund-promise').first());
+        await j.page.getByRole('link', { name: 'Open results in Verify' }).click();
+        await expectVerifyIds(j, executed.toReversed());
+        await j.page.locator(`tr[data-execution-id="${executed[0]}"]`).getByRole('link').first().click();
+        await waitVisible(j.page.getByText(`execution · ${executed[0]}`));
+        const shared = await j.share();
+
+        // Signing out forgets the resumed guide; the next person starts at the first one.
+        await j.signOut(tenant);
+        await j.signIn(other.username, consolePath(tenant, ''));
+        await j.page.locator('header').getByRole('link', { name: 'Getting started' }).click();
+        await waitVisible(j.page.getByRole('heading', { name: 'Get started with Wyrd' }));
+        expect([j.param('guide'), j.param('lang')]).toEqual(['verification', 'python']);
+        await j.open(shared);
+        await waitVisible(j.page.getByText(`execution · ${executed[0]}`));
+      },
+      { permissions: ['clipboard-read', 'clipboard-write'], acceptDownloads: true },
+    );
   },
   CASE_TIMEOUT,
 );

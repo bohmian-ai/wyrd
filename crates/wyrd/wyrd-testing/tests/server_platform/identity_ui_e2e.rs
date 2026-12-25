@@ -129,6 +129,7 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Metrics lifecycle cross-tab logout and Back",
     "Investigation transport retries and cancellation",
     "Verify budgets independent support and probe sensitivity",
+    "Getting started published files and return",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.

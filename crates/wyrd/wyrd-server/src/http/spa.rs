@@ -66,6 +66,7 @@ impl SpaAssets {
             .route("/platform/ui", get(serve_root_document))
             .route("/platform/ui/{*path}", get(serve_platform_ui_document))
             .route("/t/{tenantKey}", get(serve_tenant_document))
+            .route("/t/{tenantKey}/getting-started", get(serve_tenant_document))
             .route("/t/{tenantKey}/login", get(serve_tenant_document))
             .route("/t/{tenantKey}/signup", get(serve_tenant_document))
             .route("/t/{tenantKey}/reset", get(serve_tenant_document))
@@ -701,6 +702,7 @@ mod tests {
             "/t/assets/settings/account",
             "/t/v1/login",
             "/t/acme/pulls",
+            "/t/acme/getting-started",
             "/t/acme/settings/sign-in",
             "/t/acme/settings/secrets",
             "/t/acme/settings/expiration",

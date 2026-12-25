@@ -15,11 +15,13 @@ import {
   Sun,
   type LucideIcon,
 } from 'lucide-react';
+import type { UseQueryResult } from '@tanstack/react-query';
 import type { PlatformBrowserSessionView } from '@spa/generated/contracts';
-import { Button, FOCUS, WyrdLogo, cn } from '@spa/components/ui/core';
+import { Button, FOCUS, ProblemNotice, WyrdLogo, cn } from '@spa/components/ui/core';
 import { readDesktop, subscribeDesktop } from '@spa/components/WorkspaceShell';
 import { initials } from '@spa/lib/format';
 import { PLATFORM_HOME } from '@spa/lib/platform';
+import { shownProblem } from '@spa/lib/problems';
 import { isDarkTheme, toggleTheme } from '@spa/lib/theme';
 
 type Page = { readonly path: string; readonly label: string; readonly icon: LucideIcon };
@@ -227,6 +229,22 @@ export function PlatformPage({
         {action}
       </header>
       {children}
+    </div>
+  );
+}
+
+/** What a read needs to say that it failed and to be tried again. */
+export type Read = Pick<UseQueryResult, 'error' | 'isFetching' | 'refetch'>;
+
+/** Why a read failed once its automatic retries ran out, with the administrator's own retry. */
+export function ReadProblem({ read }: { read: Read }) {
+  if (!read.error) return null;
+  return (
+    <div className="mb-5 grid justify-items-start gap-3">
+      <ProblemNotice problem={shownProblem(read.error)} />
+      <Button type="button" disabled={read.isFetching} onClick={() => void read.refetch()}>
+        Retry
+      </Button>
     </div>
   );
 }

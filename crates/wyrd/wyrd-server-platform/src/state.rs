@@ -514,6 +514,18 @@ pub(crate) mod test_support {
             (output, Self(statements))
         }
 
+        /// Every statement the work itself issued, whatever it reads.
+        ///
+        /// Only the `COMMIT` of the permission decision that admits the
+        /// caller is left out, so a read or write of any table is counted.
+        pub(crate) fn product(&self) -> Vec<&str> {
+            self.0
+                .iter()
+                .map(String::as_str)
+                .filter(|text| *text != "COMMIT")
+                .collect()
+        }
+
         /// The statements naming any of `tables`.
         pub(crate) fn naming(&self, tables: &[&str]) -> Vec<&str> {
             self.0

@@ -12,7 +12,7 @@ import { DIRECTORY_PAGE, platformAdminsOptions, platformKeys, platformMethodsOpt
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { useSend } from './confirm';
 import { Access, DecisionDialog, Directory, Emblem, Facts, Lifecycle, useDirectorySearch, type Decision } from './directory';
-import { PlatformPage, useViewer } from './PlatformShell';
+import { PlatformPage, ReadProblem, useViewer } from './PlatformShell';
 
 const STATUSES = ['active', 'suspended'] as const;
 
@@ -92,8 +92,7 @@ export default function AdminsPage() {
         noun="admins"
         headings={['Administrator', 'Sign-in method']}
         statuses={STATUSES}
-        loading={page.isFetching}
-        problem={page.error && shownProblem(page.error)}
+        read={page}
         next={page.data?.next}
         rows={page.data?.principals.map((admin) => ({
           id: admin.principal_id,
@@ -243,6 +242,8 @@ function AddDrawer({ onClose, onAdded }: { onClose: () => void; onAdded: (name: 
         <p role="status" className="m-0 text-[14px] text-[var(--muted)]">
           Loading sign-in methods…
         </p>
+      ) : methods.isError ? (
+        <ReadProblem read={methods} />
       ) : (
         <form onSubmit={add} noValidate className="grid gap-4">
           <Field label="Name" hint={by === 'password' ? 'They sign in with this name.' : undefined} error={checked && nameProblem}>

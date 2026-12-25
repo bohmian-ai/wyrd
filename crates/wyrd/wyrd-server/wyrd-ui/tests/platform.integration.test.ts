@@ -138,11 +138,14 @@ test('a platform operator signs in to the console and navigates it by route data
     const sidebar = page.getByRole('navigation', { name: 'Platform' });
     expect(await sidebar.getByRole('link').allInnerTexts()).toEqual(['Overview', 'Workspaces', 'Admins', 'Sign-in providers', 'Mail']);
     for (const [label, path, read] of [
-      ['Workspaces', '/tenants', 'GET /platform/tenants?limit=50'],
-      ['Admins', '/admins', 'GET /platform/admins?limit=50&include_deleted=false'],
-      ['Sign-in providers', '/providers', 'GET /platform/social/providers'],
-      ['Mail', '/mail', 'GET /platform/mail'],
-      ['Overview', '', 'GET /platform/overview'],
+      ['Workspaces', '/tenants', ['GET /platform/tenants?limit=50']],
+      ['Admins', '/admins', ['GET /platform/admins?limit=50&include_deleted=false']],
+      ['Sign-in providers', '/providers', ['GET /platform/social/providers']],
+      ['Mail', '/mail', ['GET /platform/mail']],
+      // Already read in this session and changed by nothing since.
+      ['Overview', '', []],
+      ['Sign-in providers', '/providers', []],
+      ['Mail', '/mail', []],
     ] as const) {
       requests.length = 0;
       await sidebar.getByRole('link', { name: label }).click();
@@ -150,9 +153,9 @@ test('a platform operator signs in to the console and navigates it by route data
       await heading(page, label);
       await page.waitForLoadState('networkidle');
       expect(await sidebar.getByRole('link', { name: label }).getAttribute('aria-current')).toBe('page');
-      expect(platformCalls(requests), `${label} costs one read`).toEqual([read]);
+      expect(platformCalls(requests), `${label} reads only what is not already fresh`).toEqual(read);
     }
-    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByText('Overview').waitFor();
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByText('Mail').waitFor();
 
     // Platform identity opens no workspace, and its cookie never travels to one.
     requests.length = 0;
@@ -304,22 +307,122 @@ test('a platform SSO administrator confirms only as themselves and only while th
     await confirm.getByRole('button', { name: 'Waiting for SSO…' }).waitFor();
     await confirm.getByRole('button', { name: 'Cancel' }).click();
     await confirm.waitFor({ state: 'detached' });
+    expect(platformCalls(requests).at(-1)).toBe('DELETE /platform/browser/oidc/reauth');
     requests.length = 0;
     const closed = popup.waitForEvent('close');
+    const late = context.waitForEvent('response', (response) => response.url().endsWith('/oidc/callback'));
     release();
     await closed;
     await page.waitForLoadState('networkidle');
     expect(platformCalls(requests), 'a late return resumes nothing').toEqual(['POST /platform/browser/oidc/callback']);
+    expect((await late).status(), 'a cancelled confirmation is refused by the server').toBe(401);
     expect(await drafted(page)).toBe(String(before + 3));
     expect(await storedLimit()).toBe(before);
     await context.unroute(`${provider.issuer}/authorize**`);
 
-    // The same administrator, freshly proven while the change is still pending.
-    await age('proof');
+    // The proof was never reset, so the late return must not have refreshed it: the next change asks again.
     await page.getByRole('button', { name: 'Save settings' }).click();
+    await confirm.waitFor();
+    expect(await storedLimit()).toBe(before);
+    // The same administrator, freshly proven while the change is still pending.
     await sso.click();
     await page.getByText('Settings saved').waitFor();
     expect(await storedLimit()).toBe(before + 3);
+  } finally {
+    await context.close();
+  }
+}, journeyTimeout);
+
+test('a platform session that ended hides the console, whatever finds out', async () => {
+  const { context, page } = await visitor();
+  const ended = `${CONSOLE}/login?ended=true`;
+  const confirm = dialog(page, 'Confirm and save settings');
+  try {
+    const before = await storedLimit();
+
+    // A save finds out.
+    await signIn(page);
+    await age('session');
+    await draftLimit(page, before + 4);
+    await page.waitForURL(ended);
+
+    // A confirmation finds out: the password was right, and still nothing is kept.
+    await signIn(page);
+    await age('proof');
+    await draftLimit(page, before + 4);
+    await confirm.waitFor();
+    await age('session');
+    await confirm.getByLabel('Platform password').fill(JORDAN.password);
+    await confirm.getByRole('button', { name: 'Confirm and save' }).click();
+    await page.waitForURL(ended);
+    expect(await storedLimit()).toBe(before);
+  } finally {
+    await context.close();
+  }
+}, journeyTimeout);
+
+test('Back restores a live platform console and never one whose session ended elsewhere', async () => {
+  // Only full Chromium keeps pages for Back, and only without Playwright's own switch against it.
+  const full = await chromium.launch({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] });
+  try {
+    const context = await full.newContext(browserContext);
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    await signIn(page);
+    // What is on the page as the browser freezes it and as it hands it back, after the console's own handling.
+    await page.evaluate(() => {
+      for (const type of ['pagehide', 'pageshow'] as const) {
+        window.addEventListener(type, ({ persisted }) => {
+          const seen = JSON.parse(sessionStorage.getItem('transitions') ?? '[]') as unknown[];
+          const shown = document.querySelector('nav') !== null;
+          sessionStorage.setItem('transitions', JSON.stringify([...seen, [type, { persisted, shown }]]));
+        });
+      }
+    });
+    const transitions = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('transitions') ?? '[]') as unknown[]);
+    const restored = [
+      ['pagehide', { persisted: true, shown: false }],
+      ['pageshow', { persisted: true, shown: false }],
+    ];
+    /** Leave the console and come back to the page the browser kept. */
+    const awayAndBack = async (meanwhile: () => Promise<void>) => {
+      await page.evaluate(() => sessionStorage.removeItem('transitions'));
+      await page.goto(`${fixture.origin}/readyz`);
+      await meanwhile();
+      // `goBack` waits for a load that a restored page never has.
+      await page.evaluate(() => history.back());
+    };
+
+    await awayAndBack(async () => {});
+    await expect.poll(transitions).toEqual(restored);
+    await heading(page, 'Overview');
+
+    await awayAndBack(async () => {
+      const signedOut = await context.request.post(`${fixture.origin}/platform/browser/logout`, { headers: { origin: fixture.origin } });
+      expect(signedOut.status()).toBe(204);
+    });
+    await expect.poll(() => page.evaluate(() => window.location.href)).toBe(`${CONSOLE}/login?ended=true`);
+    // The third is the console leaving for sign-in.
+    expect((await transitions()).slice(0, 2)).toEqual(restored);
+  } finally {
+    await full.close();
+  }
+}, journeyTimeout);
+
+test('a platform read that keeps failing offers a retry', async () => {
+  const { context, page, requests } = await visitor();
+  try {
+    await signIn(page);
+    await page.route('**/platform/mail', (route) => route.abort());
+    requests.length = 0;
+    await page.getByRole('navigation', { name: 'Platform' }).getByRole('link', { name: 'Mail' }).click();
+    const retry = page.getByRole('button', { name: 'Retry' });
+    await retry.waitFor();
+    expect(platformCalls(requests), 'one read and two automatic retries').toEqual(Array(3).fill('GET /platform/mail'));
+    await page.unroute('**/platform/mail');
+    await retry.click();
+    await page.getByRole('heading', { level: 2, name: 'SMTP relay' }).waitFor();
+    expect(await retry.count()).toBe(0);
   } finally {
     await context.close();
   }
@@ -445,7 +548,8 @@ test("an operator hands over, replaces, mails and resends a first administrator'
     expect(await accept(revoked, 'elm')).toBe(`/t/elm-${run}/signup`);
 
     await page.getByRole('navigation', { name: 'Platform' }).getByRole('link', { name: 'Mail' }).click();
-    // The relay replaced from outside this page is shown before it is tested.
+    // The relay was replaced from outside this window, which a reload shows.
+    await page.reload();
     await page.getByText(String(fixture.mail.port), { exact: true }).waitFor();
     await page.getByLabel('Recipient').fill(`relay-${run}@example.test`);
     await page.getByRole('button', { name: 'Send test email' }).click();
@@ -588,20 +692,24 @@ test('a shared provider is offered only after its exact revision is tested and t
     await page.getByRole('button', { name: 'Test sign-in' }).click();
     await (await opening).close();
     await context.unroute(`${provider.issuer}/authorize**`);
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    await page.waitForLoadState('networkidle');
+    await page.getByText('Finish signing in, then return to this window.').waitFor();
     expect(await state()).toContain('Untested');
 
     opening = context.waitForEvent('page');
     await page.getByRole('button', { name: 'Test sign-in' }).click();
     const popup = await opening;
     await popup.getByText('sign-in test passed').waitFor();
-    await popup.close();
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    // The server's own page tells the console; nobody returns to it or closes anything.
     await expect.poll(state).toContain('Tested · off');
+    await popup.close();
     await turnOn.click();
     await dialog(page, 'Turn on Google?').getByRole('button', { name: 'Turn on' }).click();
     await expect.poll(state).toContain('Enabled');
+    // The overview read before these changes counts the provider now.
+    const nav = page.getByRole('navigation', { name: 'Platform' });
+    await nav.getByRole('link', { name: 'Overview' }).click();
+    await page.getByText('1 of 2 enabled').waitFor();
+    await nav.getByRole('link', { name: 'Sign-in providers' }).click();
 
     // A replacement goes offline at once and starts untested.
     await page.getByRole('button', { name: 'Replace client' }).click();

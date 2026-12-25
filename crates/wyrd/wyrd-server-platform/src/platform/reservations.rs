@@ -91,18 +91,26 @@ async fn reserve_tenant(
     }
     let recipient = owner_email(&request.owner_email)?;
     let provisioning = directory(&state)?;
-    let tenant_id = provisioning
+    let claim = provisioning
         .claim(&caller, &request.slug, display_name)
         .await
         .map_err(provision_error)?;
     // As in headless creation, the acquisition result is handed on so the
     // owner can retire the row its claim already committed.
-    let conn = state.postgres.tenant_conn(tenant_id).await;
+    let conn = state.postgres.tenant_conn(claim.tenant_id).await;
     let (invitation, code) = provisioning
-        .reserve(&caller, tenant_id, recipient, conn)
+        .reserve(&caller, claim, recipient, conn)
         .await
         .map_err(provision_error)?;
-    let reserved = deliver(&state, &origin, tenant_id, request.slug, invitation, &code).await?;
+    let reserved = deliver(
+        &state,
+        &origin,
+        claim.tenant_id,
+        request.slug,
+        invitation,
+        &code,
+    )
+    .await?;
     Ok(no_store(StatusCode::CREATED, Json(reserved)))
 }
 

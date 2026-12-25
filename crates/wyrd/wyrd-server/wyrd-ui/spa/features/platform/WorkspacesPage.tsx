@@ -38,7 +38,10 @@ export default function WorkspacesPage() {
   const [issued, setIssued] = useState<Issued | null>(null);
   const [decision, setDecision] = useState<Decision | null>(null);
   const [notice, setNotice] = useState('');
-  const refresh = () => client.invalidateQueries({ queryKey: platformKeys.tenants });
+  const refresh = () => {
+    void client.invalidateQueries({ queryKey: platformKeys.tenants });
+    void client.invalidateQueries({ queryKey: platformKeys.overview });
+  };
 
   function status(tenant: ProvisionedTenant, to: 'active' | 'suspended') {
     const suspend = to === 'suspended';
@@ -99,8 +102,7 @@ export default function WorkspacesPage() {
         noun="workspaces"
         headings={['Workspace', 'Key']}
         statuses={STATUSES}
-        loading={page.isFetching}
-        problem={page.error && shownProblem(page.error)}
+        read={page}
         next={page.data?.next}
         rows={page.data?.tenants.map((tenant) => ({
           id: tenant.id,
@@ -121,7 +123,7 @@ export default function WorkspacesPage() {
                 onReplaced={(reserved) => {
                   setNotice('');
                   setIssued({ name: tenant.display_name, reserved });
-                  void refresh();
+                  refresh();
                 }}
               />
             )
@@ -134,7 +136,7 @@ export default function WorkspacesPage() {
           onClose={() => setDecision(null)}
           onDone={() => {
             setDecision(null);
-            void refresh();
+            refresh();
           }}
         />
       )}
@@ -144,7 +146,7 @@ export default function WorkspacesPage() {
           onReserved={(created) => {
             setCreating(false);
             setIssued(created);
-            void refresh();
+            refresh();
           }}
         />
       )}
@@ -156,7 +158,7 @@ export default function WorkspacesPage() {
             const done = await send(replacement(issued.name), () => postOwnerInvitation(issued.reserved.id, {}));
             if (!done) return;
             setIssued({ ...issued, reserved: done.sent });
-            void refresh();
+            refresh();
           }}
         />
       )}

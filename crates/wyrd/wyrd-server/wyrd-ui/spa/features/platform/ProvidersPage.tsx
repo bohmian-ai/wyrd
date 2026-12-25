@@ -2,9 +2,10 @@
  * The shared Google and GitHub clients workspaces sign in with. A saved client
  * is a new untested revision: it is offered only after a real sign-in proves
  * that exact revision and an administrator turns it on. The page never infers
- * success from the test window; it re-reads the server's state.
+ * success from the test window: the server's own page signals that a test
+ * passed, and the console then re-reads the server's state.
  */
-import { useEffect, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, Circle, CircleCheck, Lock } from 'lucide-react';
 import type { SocialProviderView, SocialProvidersResponse } from '@spa/generated/contracts';
@@ -16,7 +17,7 @@ import { platformKeys, socialProvidersOptions } from '@spa/lib/platform';
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { useSend } from './confirm';
 import { DecisionDialog, type Decision } from './directory';
-import { Card, Line, PlatformPage } from './PlatformShell';
+import { Card, Line, PlatformPage, ReadProblem } from './PlatformShell';
 
 const STATE = {
   untested: ['warn', 'Untested'],
@@ -36,11 +37,12 @@ export default function ProvidersPage() {
     client.setQueryData(platformKeys.providers, (seen: SocialProvidersResponse | undefined) =>
       seen && { ...seen, providers: seen.providers.map((each) => (each.provider === view.provider ? view : each)) },
     );
+    void client.invalidateQueries({ queryKey: platformKeys.overview });
   }
 
   return (
     <PlatformPage title="Sign-in providers" description="Google and GitHub sign-in for workspace users across this deployment.">
-      {providers.error && <ProblemNotice problem={shownProblem(providers.error)} />}
+      <ReadProblem read={providers} />
       {providers.isPending && (
         <p role="status" className="m-0 text-[14px] text-[var(--muted)]">
           Loading sign-in providers…
@@ -83,39 +85,43 @@ export default function ProvidersPage() {
 
 function Provider({ view, apply }: { view: SocialProviderView; apply: (view: SocialProviderView) => void }) {
   const client = useQueryClient();
+  const send = useSend();
   const name = PROVIDERS[view.provider];
   const [editing, setEditing] = useState(false);
   const [decision, setDecision] = useState<Decision | null>(null);
-  /** The revision whose test window is open. */
+  /** The revision last sent to its test window. */
   const [testing, setTesting] = useState<number | null>(null);
   const [problem, setProblem] = useState<ShownProblem | null>(null);
   const { state } = view;
   const revision = view.revision ?? null;
   const tested = state === 'tested' || state === 'enabled';
 
-  // The test finishes in another window, on the provider's callback; only the server knows how it went.
-  useEffect(() => {
-    if (testing === null) return;
-    if (revision !== testing || tested) return setTesting(null);
-    const reread = () => void client.invalidateQueries({ queryKey: platformKeys.providers });
-    window.addEventListener('focus', reread);
-    return () => window.removeEventListener('focus', reread);
-  }, [testing, revision, tested, client]);
+  /** Open the provider's sign-in in a window of its own; answers whether the browser allowed one. */
+  async function begin(expected_revision: number): Promise<boolean> {
+    // Opened inside the click, before any await, or the browser blocks it.
+    const popup = window.open('', '_blank', 'popup,width=520,height=680');
+    if (!popup) return false;
+    try {
+      popup.location.href = (await postSocialProviderTest(view.provider, { expected_revision })).authorization_url;
+      return true;
+    } catch (cause) {
+      popup.close();
+      throw cause;
+    }
+  }
 
   async function test() {
     if (revision === null) return;
     setProblem(null);
-    // Opened inside the click, before any await, or the browser blocks it.
-    const popup = window.open('', '_blank', 'popup,width=520,height=680');
-    if (!popup) {
-      return setProblem({ title: 'The sign-in window was blocked', remediation: 'Allow pop-ups for this site and try again.' });
-    }
     try {
-      const begun = await postSocialProviderTest(view.provider, { expected_revision: revision });
-      popup.location.href = begun.authorization_url;
-      if (!tested) setTesting(revision);
+      const done = await send(
+        { title: 'Confirm and test sign-in', effect: `This opens ${name} in a new window to test revision ${revision}.` },
+        () => begin(revision),
+      );
+      if (!done) return;
+      if (done.sent) setTesting(revision);
+      else setProblem({ title: 'The sign-in window was blocked', remediation: 'Allow pop-ups for this site and try again.' });
     } catch (cause) {
-      popup.close();
       setProblem(shownProblem(cause));
       void client.invalidateQueries({ queryKey: platformKeys.providers });
     }
@@ -183,7 +189,7 @@ function Provider({ view, apply }: { view: SocialProviderView; apply: (view: Soc
                   ? 'Sign-in succeeded. Turn this revision on when you are ready.'
                   : `Sign in with ${name} in a new window to verify this revision before enabling it.`}
           </p>
-          {testing !== null && (
+          {testing === revision && !tested && (
             <p role="status" className="m-0 text-[13px] text-[var(--muted)]">
               Finish signing in, then return to this window.
             </p>

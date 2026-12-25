@@ -1192,8 +1192,7 @@ mod pg_tests {
         .expect("principals seed");
     }
 
-    /// One administrator request and the statements naming
-    /// `platform.principals`.
+    /// One administrator request and how many statements it issued.
     async fn page(
         state: &PlatformState,
         permissions: &[Permission],
@@ -1205,7 +1204,7 @@ mod pg_tests {
             Ok(Query(query)),
         ))
         .await;
-        let reads = log.naming(&["platform.principals"]).len();
+        let reads = log.product().len();
         (
             result.map(|Json(page)| page).map_err(|error| error.0),
             reads,

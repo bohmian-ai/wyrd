@@ -36,7 +36,7 @@ export const platformKeys = {
 export const platformMethodsOptions = queryOptions({
   queryKey: platformKeys.methods,
   queryFn: ({ signal }) => getPlatformMethods(signal),
-  staleTime: 0,
+  ...CACHE_TIERS.settings,
 });
 
 export const platformSessionOptions = queryOptions({
@@ -48,7 +48,7 @@ export const platformSessionOptions = queryOptions({
 export const platformOverviewOptions = queryOptions({
   queryKey: platformKeys.overview,
   queryFn: ({ signal }) => getPlatformOverview(signal),
-  staleTime: 0,
+  ...CACHE_TIERS.progress,
 });
 
 export const platformTenantsOptions = (query: TenantListQuery) =>
@@ -68,13 +68,13 @@ export const platformAdminsOptions = (query: PlatformPrincipalQuery) =>
 export const socialProvidersOptions = queryOptions({
   queryKey: platformKeys.providers,
   queryFn: ({ signal }) => getSocialProviders(signal),
-  staleTime: 0,
+  ...CACHE_TIERS.settings,
 });
 
 export const mailSettingsOptions = queryOptions({
   queryKey: platformKeys.mail,
   queryFn: ({ signal }) => getMailSettings(signal),
-  staleTime: 0,
+  ...CACHE_TIERS.settings,
 });
 
 /** Whether the server wants the administrator to prove who they are again before this change. */
@@ -88,6 +88,8 @@ export function needsConfirmation(cause: unknown): boolean {
  */
 export type PlatformMessage =
   | { readonly kind: 'session-changed' }
+  /** Sent by the server's own page once a shared provider's sign-in test passed. */
+  | { readonly kind: 'provider-tested' }
   | { readonly kind: 'proof'; readonly state: string; readonly accepted: boolean };
 
 /** This window's one end of the channel: posting through it never reaches this window's own listeners. */

@@ -10,7 +10,7 @@ import { emailError } from '@spa/lib/onboarding';
 import { mailSettingsOptions, platformKeys } from '@spa/lib/platform';
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { useSend } from './confirm';
-import { Card, Line, PlatformPage } from './PlatformShell';
+import { Card, Line, PlatformPage, ReadProblem } from './PlatformShell';
 import { Stored } from './ProvidersPage';
 
 const SECURITY = {
@@ -27,7 +27,7 @@ export default function MailPage() {
 
   return (
     <PlatformPage title="Mail" description="Application email for invitations, sign-up codes and password resets.">
-      {mail.error && <ProblemNotice problem={shownProblem(mail.error)} />}
+      <ReadProblem read={mail} />
       {mail.isPending && (
         <p role="status" className="m-0 text-[14px] text-[var(--muted)]">
           Loading mail settings…
@@ -69,6 +69,7 @@ export default function MailPage() {
           onClose={() => setEditing(false)}
           onSaved={(saved) => {
             client.setQueryData(platformKeys.mail, saved);
+            void client.invalidateQueries({ queryKey: platformKeys.overview });
             setEditing(false);
           }}
         />
@@ -78,6 +79,7 @@ export default function MailPage() {
 }
 
 function TestCard() {
+  const confirmed = useSend();
   const [recipient, setRecipient] = useState('');
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -92,7 +94,11 @@ function TestCard() {
     setAnswer(null);
     setProblem(null);
     try {
-      setAnswer(await postMailTest({ recipient: recipient.trim() }));
+      const to = recipient.trim();
+      const done = await confirmed({ title: 'Confirm and send test email', effect: `This sends a test email to ${to}.` }, () =>
+        postMailTest({ recipient: to }),
+      );
+      if (done) setAnswer(done.sent);
     } catch (cause) {
       setProblem(shownProblem(cause));
     } finally {

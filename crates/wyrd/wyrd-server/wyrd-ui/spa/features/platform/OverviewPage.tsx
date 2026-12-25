@@ -10,7 +10,7 @@ import { putLoginSettings } from '@spa/lib/http';
 import { PLATFORM_HOME, platformKeys, platformOverviewOptions } from '@spa/lib/platform';
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { useSend } from './confirm';
-import { Card, PlatformPage } from './PlatformShell';
+import { Card, PlatformPage, ReadProblem } from './PlatformShell';
 
 const SETTINGS = {
   signup: ['Allow new workspaces', 'People can create a workspace from the sign-in page.'],
@@ -27,7 +27,7 @@ export default function OverviewPage() {
 
   return (
     <PlatformPage title="Overview" description="Deployment-wide access and configuration">
-      {overview.error && <ProblemNotice problem={shownProblem(overview.error)} />}
+      <ReadProblem read={overview} />
       {overview.isPending && (
         <p role="status" className="m-0 text-[14px] text-[var(--muted)]">
           Loading overview…

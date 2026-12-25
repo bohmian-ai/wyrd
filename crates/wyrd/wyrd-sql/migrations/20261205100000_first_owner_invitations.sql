@@ -6,6 +6,13 @@
 -- the workspace is reserved for. Consuming that invitation creates the
 -- administrator and activates the workspace in one transaction.
 
+-- The attempt now creating the workspace, renewed by every claim of its key.
+-- Initializing, reserving, promoting and failing the workspace all name it, so
+-- an attempt that stalled past the reclaim window changes nothing once another
+-- took over. NULL for a workspace claimed before attempts were recorded.
+ALTER TABLE platform.tenants
+    ADD COLUMN creation_attempt_id UUID;
+
 -- The creation attempt a pending or accepted reservation belongs to. NULL for
 -- a workspace created headlessly or by public signup, and until a
 -- reservation's initialization finishes.
@@ -22,6 +29,34 @@ ALTER TABLE wyrd.auth_user_invitations
 CREATE UNIQUE INDEX auth_user_invitations_owner_attempt
     ON wyrd.auth_user_invitations (data_tenant_id, owner_attempt_id)
     WHERE owner_attempt_id IS NOT NULL;
+
+-- Whether `p_attempt` still owns the creation of the current tenant, holding
+-- the workspace for it until the calling tenant transaction ends.
+--
+-- A tenant session never reads the directory, so this narrow operator-session
+-- function answers for the one question. The shared row lock makes a claim that
+-- would take the workspace over wait for the writes this transaction makes.
+CREATE FUNCTION platform.hold_creation_attempt(p_attempt uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, platform
+AS $$
+DECLARE
+    prior text := coalesce(current_setting('app.operator', true), '');
+    held boolean;
+BEGIN
+    PERFORM set_config('app.operator', 'on', true);
+    PERFORM 1 FROM platform.tenants t
+      WHERE t.data_tenant_id = wyrd.current_tenant()
+        AND t.creation_attempt_id = p_attempt
+        AND t.status = 'provisioning'
+        FOR SHARE;
+    held := FOUND;
+    PERFORM set_config('app.operator', prior, true);
+    RETURN held;
+END;
+$$;
 
 -- Activate the current tenant's reservation for `p_attempt`, once, inside the
 -- transaction that consumed its first-owner invitation.

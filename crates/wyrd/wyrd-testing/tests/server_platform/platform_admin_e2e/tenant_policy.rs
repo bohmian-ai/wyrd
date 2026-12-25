@@ -1045,11 +1045,15 @@ async fn policy_reads_return_one_revision_while_retention_changes() {
 }
 
 /// A superuser transaction bound to `tenant` holding `table` exclusively, so
-/// a policy read blocks when it reaches that table.
+/// a statement blocks when it reaches that table.
 ///
 /// # Panics
 /// Panics when the transaction or lock fails.
-async fn locked<'a>(pool: &'a PgPool, tenant: DataTenantId, table: &str) -> TenantConn<'a> {
+pub(super) async fn locked<'a>(
+    pool: &'a PgPool,
+    tenant: DataTenantId,
+    table: &str,
+) -> TenantConn<'a> {
     let mut conn = TenantConn::acquire(pool, tenant)
         .await
         .expect("the writer opens");
@@ -1066,7 +1070,7 @@ async fn locked<'a>(pool: &'a PgPool, tenant: DataTenantId, table: &str) -> Tena
 ///
 /// # Panics
 /// Panics when none does within 30 seconds.
-async fn blocked_on(pool: &PgPool, pattern: &str) {
+pub(super) async fn blocked_on(pool: &PgPool, pattern: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let waiting: i64 = sqlx::query_scalar(

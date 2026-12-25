@@ -16,6 +16,7 @@ use sqlx::types::{Json, Uuid};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{InvitationDelivery, ScopedRoleAssignment, Sha256Hex};
 
+use crate::queries::platform::provisioning::TenantClaim;
 use crate::row_types::platform::TenantRow;
 use crate::{OperatorPool, SqlError, TenantConn};
 
@@ -58,19 +59,19 @@ pub struct OwnerLink<'a> {
     pub issuer: Uuid,
 }
 
-/// Reserve the initialized `provisioning` tenant `tenant` for `attempt` and
-/// record its first-administrator invitation for `recipient`, granting
-/// `assignments` and expiring twenty-four hours after creation.
+/// Reserve the initialized `provisioning` tenant `claim` owns and record its
+/// first-administrator invitation for `recipient`, granting `assignments` and
+/// expiring twenty-four hours after creation.
 ///
-/// Returns `None`, writing nothing, when the tenant left `provisioning` or is
-/// already reserved. The caller commits.
+/// Returns `None`, writing nothing, when another attempt has claimed the
+/// tenant, it left `provisioning` or it is already reserved. The caller
+/// commits.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when a write fails.
 pub async fn reserve_for_owner(
     conn: &mut TenantConn<'_>,
-    tenant: DataTenantId,
-    attempt: Uuid,
+    claim: TenantClaim,
     recipient: &str,
     assignments: &[ScopedRoleAssignment],
     link: OwnerLink<'_>,
@@ -80,7 +81,7 @@ pub async fn reserve_for_owner(
              UPDATE platform.tenants
                 SET owner_attempt_id = $2, updated_at = statement_timestamp()
               WHERE data_tenant_id = $1 AND status = 'provisioning'
-                AND owner_attempt_id IS NULL
+                AND creation_attempt_id = $2 AND owner_attempt_id IS NULL
              RETURNING data_tenant_id
          )
          INSERT INTO wyrd.auth_user_invitations
@@ -91,8 +92,8 @@ pub async fn reserve_for_owner(
            FROM reserved
          RETURNING recipient, created_at, expires_at",
     )
-    .bind(tenant.as_uuid())
-    .bind(attempt)
+    .bind(claim.tenant_id.as_uuid())
+    .bind(claim.attempt)
     .bind(Uuid::now_v7())
     .bind(link.code_hash.as_bytes().as_slice())
     .bind(link.issuer)
@@ -291,10 +292,11 @@ const LIST_TENANTS_SQL: &str = "
 /// case, and `status` those in that lifecycle state. Both apply before the
 /// limit, so a page is full whenever enough tenants match.
 ///
-/// Unlike [`list_active_tenant_ids`](crate::queries::platform::tenants::list_active_tenant_ids), which exists for background sweeps, this
-/// is the administrative view: every lifecycle state is included because an
-/// operator's first question about a tenant is usually why it is not active.
-/// Soft-deleted rows stay hidden.
+/// Unlike
+/// [`list_active_tenant_ids`](crate::queries::platform::tenants::list_active_tenant_ids),
+/// which exists for background sweeps, this is the administrative view: every
+/// lifecycle state is included because an operator's first question about a
+/// tenant is usually why it is not active. Soft-deleted rows stay hidden.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when Postgres rejects the directory read.
@@ -321,23 +323,9 @@ mod pg_tests {
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use sqlx::types::{Json, Uuid};
-    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes};
 
     use super::LIST_TENANTS_SQL;
-
-    /// The node types of `plan` and every relation it scans sequentially.
-    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
-        let (mut types, mut scans) = (Vec::new(), Vec::new());
-        let mut nodes = vec![&plan[0]["Plan"]];
-        while let Some(node) = nodes.pop() {
-            types.push(node["Node Type"].clone());
-            if node["Node Type"] == "Seq Scan" {
-                scans.push(node["Relation Name"].clone());
-            }
-            nodes.extend(node["Plans"].as_array().into_iter().flatten());
-        }
-        (types, scans)
-    }
 
     /// On the operator session, with 20,000 analyzed live and 2,000 deleted
     /// tenants and an invitation for each, a directory page, first or
@@ -416,9 +404,12 @@ mod pg_tests {
             .fetch_one(&mut *conn)
             .await
             .expect("tenant page explains");
-            let (types, scans) = shape(&plan);
-            assert!(scans.is_empty(), "{plan}");
-            assert!(!types.contains(&Value::from("Sort")), "{plan}");
+            let mut expected = vec![
+                "auth_user_invitations_owner_attempt",
+                "tenants_live_newest_first",
+            ];
+            expected.extend(after.map(|_| "tenants_pkey"));
+            assert_eq!(plan_indexes(&plan, true), expected, "{plan}");
         }
     }
 }

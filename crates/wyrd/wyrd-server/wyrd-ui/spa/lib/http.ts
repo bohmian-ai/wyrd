@@ -1715,6 +1715,11 @@ export async function postPlatformOidcReauth(): Promise<LoginInitResponse> {
   return decodeLoginInit(await sendSameOrigin('POST', `${PLATFORM_SESSION}/oidc/reauth`, 200));
 }
 
+/** `DELETE /platform/browser/oidc/reauth` (204). */
+export async function deletePlatformOidcReauth(): Promise<void> {
+  await sendSameOrigin('DELETE', `${PLATFORM_SESSION}/oidc/reauth`, 204, { expectEmpty: true });
+}
+
 /** `POST /platform/browser/oidc/callback` (200). */
 export async function postPlatformOidcCallback(body: PlatformCallbackRequest): Promise<PlatformBrowserSessionView> {
   return decodePlatformSession(await sendSameOrigin('POST', `${PLATFORM_SESSION}/oidc/callback`, 200, { body }));

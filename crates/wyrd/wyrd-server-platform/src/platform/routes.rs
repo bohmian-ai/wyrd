@@ -240,8 +240,8 @@ pub(crate) fn not_configured() -> WyrdErrorResponse {
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the caller is a browser session, the human
-/// administrator is invalid, the caller is unauthorized, the slug is taken, the platform plane is
-/// unconfigured, or provisioning fails.
+/// administrator is invalid, the caller is unauthorized, the slug is taken,
+/// the platform plane is unconfigured, or provisioning fails.
 #[utoipa::path(
     post,
     path = "/platform/tenants",
@@ -280,14 +280,14 @@ async fn create_tenant(
     // acquired here, at the boundary that owns pool composition, and the
     // acquisition result is handed on so provisioning can retire the row it
     // already committed if the tenant boundary is unreachable.
-    let tenant_id = provisioning
+    let claim = provisioning
         .claim(&caller, &request.slug, &request.display_name)
         .await
         .map_err(provision_error)?;
-    let conn = state.postgres.tenant_conn(tenant_id).await;
+    let conn = state.postgres.tenant_conn(claim.tenant_id).await;
 
     provisioning
-        .provision(&caller, tenant_id, request, human_admin, conn)
+        .provision(&caller, claim, request, human_admin, conn)
         .await
         .map(Json)
         .map_err(provision_error)
@@ -337,8 +337,8 @@ pub(crate) fn provision_error(error: ProvisionError) -> WyrdErrorResponse {
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the query is malformed, its limit is
-/// outside 1–200 or its search text is too long, the caller is unauthorized, the platform plane is
-/// unconfigured, or the read fails.
+/// outside 1–200 or its search text is too long, the caller is unauthorized,
+/// the platform plane is unconfigured, or the read fails.
 #[utoipa::path(
     get,
     path = "/platform/tenants",
@@ -517,7 +517,7 @@ mod pg_tests {
         .expect("tenants seed");
     }
 
-    /// One directory request and the statements naming `platform.tenants`.
+    /// One directory request and how many statements it issued.
     async fn page(
         state: &PlatformState,
         permissions: &[Permission],
@@ -529,7 +529,7 @@ mod pg_tests {
             Ok(Query(query)),
         ))
         .await;
-        let reads = log.naming(&["platform.tenants"]).len();
+        let reads = log.product().len();
         (
             result.map(|Json(page)| page).map_err(|error| error.0),
             reads,
@@ -560,7 +560,7 @@ mod pg_tests {
 
         let (before, log) = StatementLog::capture(owner.count_active(&caller)).await;
         let before = before.expect("small count");
-        assert_eq!(log.naming(&["platform.tenants"]).len(), 1, "{:?}", log.0);
+        assert_eq!(log.product().len(), 1, "{:?}", log.0);
 
         let (one, reads) = page(&state, &read, plain(Some(1), None)).await;
         let one = one.expect("one-tenant page");
@@ -569,7 +569,7 @@ mod pg_tests {
         seed(&fixture, 60).await;
         let (after, log) = StatementLog::capture(owner.count_active(&caller)).await;
         assert_eq!(after.expect("large count"), before + 60);
-        assert_eq!(log.naming(&["platform.tenants"]).len(), 1, "{:?}", log.0);
+        assert_eq!(log.product().len(), 1, "{:?}", log.0);
 
         let (all, reads) = page(&state, &read, plain(None, None)).await;
         let all = all.expect("complete directory");

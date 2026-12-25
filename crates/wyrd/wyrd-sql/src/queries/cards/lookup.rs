@@ -463,7 +463,7 @@ pub(super) mod pg_tests {
     use tracing::field::{Field, Visit};
     use tracing_subscriber::layer::{Context, SubscriberExt as _};
     use uuid::Uuid;
-    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_nodes};
     use wyrd_spec::auth::CardPermissionScope;
     use wyrd_spec::envelope::CardKind;
     use wyrd_spec::ids::{CardName, CardUid};
@@ -1049,17 +1049,6 @@ pub(super) mod pg_tests {
         }
     }
 
-    /// Every plan node of `plan`, depth first.
-    pub(crate) fn nodes(plan: &Value) -> Vec<&Value> {
-        let mut all = Vec::new();
-        let mut stack = vec![&plan[0]["Plan"]];
-        while let Some(node) = stack.pop() {
-            all.push(node);
-            stack.extend(node["Plans"].as_array().into_iter().flatten());
-        }
-        all
-    }
-
     /// Over a tenant of 20,000 analyzed Cards, a lookup of refs and UIDs
     /// probes `cards_identity_unique` and the primary key and never scans
     /// the table.
@@ -1095,7 +1084,7 @@ pub(super) mod pg_tests {
                 .fetch_one(&mut **conn.transaction())
                 .await
                 .expect("lookup explains");
-        let nodes = nodes(&plan);
+        let nodes = plan_nodes(&plan);
         assert!(
             !nodes
                 .iter()
@@ -1119,7 +1108,7 @@ pub(super) mod pg_tests {
     /// # Panics
     /// Panics when the plan scans either table sequentially.
     fn probed_indexes(plan: &Value) -> Vec<&str> {
-        let nodes = nodes(plan);
+        let nodes = plan_nodes(plan);
         assert!(
             !nodes.iter().any(|node| node["Node Type"] == "Seq Scan"
                 && (node["Relation Name"] == "cards"
@@ -1244,11 +1233,13 @@ pub(super) mod pg_tests {
                 let indexes = probed_indexes(&plan);
                 assert!(indexes.contains(&"cards_identity_unique"), "{plan}");
                 assert!(
-                    !nodes(&plan).iter().any(|node| node["Node Type"] == "Sort"
-                        || node["Node Type"] == "Incremental Sort"),
+                    !plan_nodes(&plan)
+                        .iter()
+                        .any(|node| node["Node Type"] == "Sort"
+                            || node["Node Type"] == "Incremental Sort"),
                     "{plan}"
                 );
-                let edges: Vec<&Value> = nodes(&plan)
+                let edges: Vec<&Value> = plan_nodes(&plan)
                     .into_iter()
                     .filter(|node| node["Relation Name"] == "card_relationships")
                     .collect();

@@ -5,17 +5,18 @@
  * administrator and the pending change, collect proof through that
  * administrator's own method, and send the same change again.
  *
- * Exactly one change is pending at a time. Cancelling forgets it, so a sign-in
- * window that finishes later has nothing to resume.
+ * Exactly one change is pending at a time. Cancelling forgets it and withdraws
+ * the sign-in the server is waiting for, so a sign-in window that finishes later
+ * neither resumes the change nor counts as fresh proof for another one.
  */
 import { createContext, use, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { PlatformBrowserSessionView } from '@spa/generated/contracts';
 import { PasswordInput } from '@spa/components/settings/controls';
 import { Button, Field, Modal } from '@spa/components/ui/core';
 import { initials } from '@spa/lib/format';
-import { getPlatformSession, postPlatformOidcReauth, postPlatformPasswordReauth } from '@spa/lib/http';
+import { deletePlatformOidcReauth, getPlatformSession, postPlatformOidcReauth, postPlatformPasswordReauth } from '@spa/lib/http';
 import { needsConfirmation, onPlatformMessage } from '@spa/lib/platform';
-import { SpaHttpError, problemGuidance, shownProblem } from '@spa/lib/problems';
+import { isEnded, problemGuidance, shownProblem } from '@spa/lib/problems';
 
 /** A pending change in the administrator's words. */
 export type Change = {
@@ -56,7 +57,16 @@ export function ConfirmProvider({
 }) {
   const [pending, setPending] = useState<Pending | null>(null);
 
-  const send: Send = async (change, attempt) => {
+  const send: Send = async (change, ask) => {
+    /** A change refused as unauthenticated means the session is over, which no page has to explain. */
+    const attempt = async () => {
+      try {
+        return await ask();
+      } catch (cause) {
+        if (isEnded(cause)) onEnded();
+        throw cause;
+      }
+    };
     try {
       return { sent: await attempt() };
     } catch (cause) {
@@ -97,7 +107,7 @@ const BLOCKED = 'The sign-in window was blocked. Allow pop-ups for this site and
 
 function ConfirmDialog({ pending, session, onEnded }: { pending: Pending; session: PlatformBrowserSessionView; onEnded: () => void }) {
   const [password, setPassword] = useState('');
-  const [phase, setPhase] = useState<'idle' | 'waiting' | 'saving'>('idle');
+  const [phase, setPhase] = useState<'idle' | 'waiting' | 'cancelling' | 'saving'>('idle');
   const [error, setError] = useState<string>();
   /** The opaque state of the sign-in window this dialog is waiting for. */
   const awaited = useRef<string | null>(null);
@@ -124,7 +134,7 @@ function ConfirmDialog({ pending, session, onEnded }: { pending: Pending; sessio
 
   /** A `401` may mean refused proof or a finished session; only the session itself can tell. */
   async function afterRefusal(cause: unknown, message: string) {
-    if (!(cause instanceof SpaHttpError) || cause.kind !== 'unauthenticated') {
+    if (!isEnded(cause)) {
       const problem = shownProblem(cause);
       return refuse(`${problem.title}. ${problemGuidance(problem)}`);
     }
@@ -135,7 +145,7 @@ function ConfirmDialog({ pending, session, onEnded }: { pending: Pending; sessio
       refuse(message);
     } catch (gone) {
       if (over.current) return;
-      if (gone instanceof SpaHttpError && gone.kind === 'unauthenticated') return onEnded();
+      if (isEnded(gone)) return onEnded();
       refuse(`${shownProblem(gone).title}. ${problemGuidance(shownProblem(gone))}`);
     }
   }
@@ -151,6 +161,8 @@ function ConfirmDialog({ pending, session, onEnded }: { pending: Pending; sessio
     return () => {
       over.current = true;
       stop();
+      // Gone without an answer: the sign-in it was waiting for must not count later.
+      if (awaited.current) void deletePlatformOidcReauth().catch(() => undefined);
     };
   }, []);
 
@@ -185,22 +197,33 @@ function ConfirmDialog({ pending, session, onEnded }: { pending: Pending; sessio
     }
   }
 
-  function cancel() {
+  async function cancel() {
     // A change already sent cannot be called back.
-    if (phase === 'saving') return;
+    if (phase === 'saving' || phase === 'cancelling') return;
     over.current = true;
-    awaited.current = null;
+    if (phase === 'waiting') {
+      setPhase('cancelling');
+      try {
+        await deletePlatformOidcReauth();
+      } catch (cause) {
+        if (isEnded(cause)) return onEnded();
+        over.current = false;
+        setPhase('waiting');
+        return setError('The sign-in could not be cancelled. Cancel again.');
+      }
+      awaited.current = null;
+    }
     pending.cancel();
   }
 
   const actions = (
     <div className="flex justify-end gap-2 pt-1">
-      <Button type="button" onClick={cancel} disabled={phase === 'saving'}>
+      <Button type="button" onClick={() => void cancel()} disabled={phase === 'saving' || phase === 'cancelling'}>
         Cancel
       </Button>
       {bySso ? (
         <Button type="button" variant="primary" disabled={phase !== 'idle'} onClick={() => void confirmSso()}>
-          {phase === 'waiting' ? 'Waiting for SSO…' : phase === 'saving' ? 'Saving…' : 'Sign in with SSO'}
+          {phase === 'idle' ? 'Sign in with SSO' : phase === 'saving' ? 'Saving…' : 'Waiting for SSO…'}
         </Button>
       ) : (
         <Button type="submit" variant="primary" disabled={phase !== 'idle' || !password}>
@@ -211,7 +234,7 @@ function ConfirmDialog({ pending, session, onEnded }: { pending: Pending; sessio
   );
 
   return (
-    <Modal open onOpenChange={(open) => !open && cancel()} title={pending.change.title}>
+    <Modal open onOpenChange={(open) => !open && void cancel()} title={pending.change.title}>
       <form className="grid gap-3.5" onSubmit={bySso ? (event) => event.preventDefault() : confirmPassword}>
         <p className="m-0 flex items-center gap-2 text-[14px]">
           <span

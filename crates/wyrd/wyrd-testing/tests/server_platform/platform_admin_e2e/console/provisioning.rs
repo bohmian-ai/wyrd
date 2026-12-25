@@ -5,8 +5,10 @@
 
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
+use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 
+use super::super::tenant_policy::{blocked_on, locked};
 use super::super::{
     begin_google, enable_google, fail_writes_to, finish_google_session, identity_token_reply,
     initialize_platform_root, mail_to, mailpit, mount_platform_provider, platform_key_set,
@@ -453,6 +455,156 @@ async fn racing_reservations_and_acceptances_have_one_winner() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "headless creation resumes: {body}");
+}
+
+/// How an attempt at a workspace key creates it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Creation {
+    /// The console reserves it for an invited first administrator.
+    Reserved,
+    /// The API creates it with an administrator credential.
+    Headless,
+}
+
+impl Creation {
+    /// Attempt to create workspace `slug` this way.
+    async fn attempt(
+        self,
+        srv: &WyrdTestServer,
+        cookie: &str,
+        api: &str,
+        slug: &str,
+    ) -> (StatusCode, Value) {
+        match self {
+            Self::Reserved => {
+                let reply = reserve(srv, cookie, slug, "owner@example.test").await;
+                (reply.status, reply.body)
+            }
+            Self::Headless => {
+                let body = json!({ "slug": slug, "display_name": slug });
+                let uri = "/platform/tenants";
+                social_call(
+                    srv,
+                    social_request(Method::POST, uri, Some(api), Some(body)),
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Wait until the creation claim of `slug` satisfies `predicate`.
+///
+/// # Panics
+/// Panics when it does not within 30 seconds.
+async fn claimed(srv: &WyrdTestServer, slug: &str, predicate: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let sql = format!("SELECT count(*) FROM platform.tenants WHERE slug = $1 AND {predicate}");
+    loop {
+        let found: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(slug)
+            .fetch_one(srv.operator_pool().pool())
+            .await
+            .expect("claim reads");
+        if found == 1 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{slug} never had {predicate}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// An attempt that stalls while initializing a workspace, is presumed
+/// interrupted and has its key claimed by another attempt changes nothing when
+/// it resumes, whichever way either creates the workspace:
+///   1. a stalled reservation never reserves over the reservation that took
+///      its key, whose link then activates the workspace;
+///   2. a stalled reservation never reserves over the headless creation that
+///      took its key, which activates with only its own credential;
+///   3. a reservation never takes over a stalled headless creation, whose
+///      administrator exists already; the stalled creation does not activate
+///      the workspace it lost, and creating it headlessly again does.
+///
+/// # Panics
+/// Panics when a superseded attempt succeeds, or changes what its successor
+/// established.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_creation_attempt_changes_nothing_when_it_resumes() {
+    let (srv, _root, api) = console_server().await;
+    register_password_operator(&srv, &api, "ops").await;
+    let ops = signed_in(&srv, "ops", OPERATOR_PASSWORD).await;
+    let superuser = srv.pg_fixture().superuser_pool().expect("superuser pool");
+
+    for (n, first, second) in [
+        (1, Creation::Reserved, Creation::Reserved),
+        (2, Creation::Reserved, Creation::Headless),
+        (3, Creation::Headless, Creation::Reserved),
+    ] {
+        let slug = format!("resumed-{n}");
+        // Both attempts reach the built-in table catalog, which initialization
+        // writes after its tenant transaction, and wait there together.
+        let catalog = locked(
+            &superuser,
+            DataTenantId::SYSTEM_OWNER,
+            "vala.bifrost_tables",
+        )
+        .await;
+        let (superseded, (successor, ())) =
+            tokio::join!(first.attempt(&srv, &ops, &api, &slug), async {
+                blocked_on(&superuser, "%vala.bifrost_tables%").await;
+                let aged = sqlx::query(
+                    "UPDATE platform.tenants SET updated_at = now() - interval '16 minutes'
+                  WHERE slug = $1 AND status = 'provisioning'",
+                )
+                .bind(&slug)
+                .execute(&superuser)
+                .await
+                .expect("the claim ages");
+                assert_eq!(aged.rows_affected(), 1, "the first attempt is mid-creation");
+                tokio::join!(second.attempt(&srv, &ops, &api, &slug), async {
+                    claimed(&srv, &slug, "updated_at > now() - interval '15 minutes'").await;
+                    catalog.commit().await.expect("the catalog is released");
+                })
+            });
+
+        let (status, body) = superseded;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{first:?} superseded by {second:?}: {body}"
+        );
+        let row = directory_row(&srv, &ops, &slug).await;
+        let id = row["id"].as_str().expect("tenant id").to_owned();
+        let (status, body) = successor;
+        match (first, second) {
+            (_, Creation::Headless) => {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(row["status"], "active");
+                assert_eq!(row["owner_invitation"], Value::Null, "{row}");
+                assert_eq!(tenant_identities(&srv, &id).await, (0, 1, 1));
+            }
+            (Creation::Reserved, Creation::Reserved) => {
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+                assert_eq!(row["status"], "provisioning");
+                assert_eq!(tenant_identities(&srv, &id).await, (0, 0, 0));
+                let joined = enroll(&srv, &slug, &code_of(&body), "ana").await;
+                assert!(joined.status.is_success(), "{}", joined.body);
+                assert_eq!(directory_row(&srv, &ops, &slug).await["status"], "active");
+            }
+            (Creation::Headless, Creation::Reserved) => {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(row["status"], "failed", "neither attempt activated it");
+                assert_eq!(row["owner_invitation"], Value::Null, "{row}");
+                let (status, body) = Creation::Headless.attempt(&srv, &ops, &api, &slug).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let (users, admins, _) = tenant_identities(&srv, &id).await;
+                assert_eq!((users, admins), (0, 1), "one administrator");
+            }
+        }
+    }
 }
 
 /// A first administrator's link reaches them by relay or by hand, and they

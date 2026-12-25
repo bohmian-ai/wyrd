@@ -394,28 +394,15 @@ mod pg_tests {
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use sqlx::types::{Json, Uuid};
-    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes};
 
     use super::LIST_PLATFORM_PRINCIPALS_SQL;
 
-    /// The node types of `plan` and every relation it scans sequentially.
-    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
-        let (mut types, mut scans) = (Vec::new(), Vec::new());
-        let mut nodes = vec![&plan[0]["Plan"]];
-        while let Some(node) = nodes.pop() {
-            types.push(node["Node Type"].clone());
-            if node["Node Type"] == "Seq Scan" {
-                scans.push(node["Relation Name"].clone());
-            }
-            nodes.extend(node["Plans"].as_array().into_iter().flatten());
-        }
-        (types, scans)
-    }
-
     /// On the operator session, with 20,000 analyzed platform principals each
     /// holding an identity, an administrator page, first or continued,
-    /// live-only or not, searched or filtered by status, reads principals newest first on the primary key and
-    /// each identity by its principal: no sequential scan and no sort.
+    /// live-only or not, searched or filtered by status, reads principals
+    /// newest first on the primary key and each identity by its principal: no
+    /// sequential scan and no sort.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
@@ -478,9 +465,11 @@ mod pg_tests {
             .fetch_one(&mut *conn)
             .await
             .expect("administrator page explains");
-            let (types, scans) = shape(&plan);
-            assert!(scans.is_empty(), "{plan}");
-            assert!(!types.contains(&Value::from("Sort")), "{plan}");
+            assert_eq!(
+                plan_indexes(&plan, true),
+                ["principal_identities_pkey", "principals_pkey"],
+                "{plan}"
+            );
         }
     }
 }

@@ -26,6 +26,7 @@ import {
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { useSend, type Change } from './confirm';
 import { parseDirectorySearch, type DirectorySearch } from './directory-search';
+import { ReadProblem, type Read } from './PlatformShell';
 
 /** The directory URL and how to change part of it in place. */
 export function useDirectorySearch(): [DirectorySearch, (patch: DirectorySearch, replace?: boolean) => void] {
@@ -91,8 +92,7 @@ export function Directory({
   statuses,
   rows,
   next,
-  loading,
-  problem,
+  read,
   inspector,
 }: {
   /** The plural the page is about, lowercase. */
@@ -102,8 +102,8 @@ export function Directory({
   rows: readonly DirectoryRow[] | undefined;
   /** The cursor of the following page. */
   next: string | null | undefined;
-  loading: boolean;
-  problem: ShownProblem | null;
+  /** The page's own read. */
+  read: Read;
   /** What to show about the selected row. */
   inspector: (row: DirectoryRow) => ReactNode;
 }) {
@@ -148,8 +148,8 @@ export function Directory({
           onChange={(status) => setSearch({ status: status || undefined, after: undefined, selected: undefined })}
         />
       </div>
-      {problem && <ProblemNotice problem={problem} />}
-      {!rows && loading && (
+      <ReadProblem read={read} />
+      {!rows && read.isFetching && (
         <p role="status" className="m-0 text-[14px] text-[var(--muted)]">
           Loading {noun}…
         </p>
@@ -158,7 +158,7 @@ export function Directory({
         <div className={cn('grid items-start gap-[18px]', selected && 'lg:grid-cols-[minmax(0,1fr)_324px]')}>
           <section
             aria-label={noun}
-            aria-busy={loading || undefined}
+            aria-busy={read.isFetching || undefined}
             className={cn('overflow-hidden rounded-[10px] border border-[var(--border)]', selected && 'hidden lg:block')}
           >
             {rows.length === 0 ? (

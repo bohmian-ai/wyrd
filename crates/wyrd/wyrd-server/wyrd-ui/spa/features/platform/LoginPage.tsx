@@ -7,7 +7,7 @@ import { Or } from '@spa/components/onboarding';
 import { Button, Field, Input, Notice, WyrdLogo } from '@spa/components/ui/core';
 import { postPlatformOidcLogin, postPlatformPasswordLogin } from '@spa/lib/http';
 import { PLATFORM_HOME, announcePlatform, platformMethodsOptions, rememberPlatformLogin } from '@spa/lib/platform';
-import { SpaHttpError, problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
+import { isEnded, problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
 
 const REFUSED: ShownProblem = {
   title: 'Sign-in failed',
@@ -26,7 +26,7 @@ export default function LoginPage() {
   function refuse(cause: unknown) {
     setBusy(false);
     setPassword('');
-    setIssue(cause instanceof SpaHttpError && cause.kind === 'unauthenticated' ? REFUSED : shownProblem(cause));
+    setIssue(isEnded(cause) ? REFUSED : shownProblem(cause));
   }
 
   async function signIn(event: FormEvent) {

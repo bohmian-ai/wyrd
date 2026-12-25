@@ -7,10 +7,12 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
     include_str!("../pre_tenant_mount_operations.txt");
 
 /// Every operation added since the tenant mount, as it is served: tenant
-/// discovery and permissions, workspace reservation, the Home, Observe and
+/// discovery and permissions, cancelling a platform re-authentication,
+/// workspace reservation, the Home, Observe and
 /// Verify reads, short links, and Bifrost bulk load.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 33] = [
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 34] = [
     "GET /auth/tenant",
+    "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
     "POST /platform/tenants/{tenant_id}/owner-invitation",
     "DELETE /platform/tenants/{tenant_id}/owner-invitation",

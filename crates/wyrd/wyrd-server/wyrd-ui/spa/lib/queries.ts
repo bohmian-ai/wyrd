@@ -17,6 +17,7 @@ import type {
   CardFilePreview,
   CardInventoryResponse,
   CardRef,
+  CompareRunsResponse,
   CreateUserCredentialRequest,
   CredentialListResponse,
   CurrentUserProfile,
@@ -41,6 +42,7 @@ import type {
   GatewayUsageSummaryRequest,
   GatewayViewQuery,
   GetCardResponse,
+  HardwareSamplePage,
   HomeServicesRequest,
   HomeServicesResponse,
   HumanConnectionsResponse,
@@ -90,6 +92,14 @@ import type {
   ResolvedShortLink,
   RumExplorer,
   RumExplorerQuery,
+  RunFilePage,
+  RunFilesQuery,
+  RunQuery,
+  RunRecord,
+  RunSummaryPage,
+  RunTable,
+  RunTablePage,
+  RunTablePreview,
   SignupProofResponse,
   TableExpirationList,
   TenantDefaultRetention,
@@ -119,7 +129,12 @@ import {
   listCardFiles,
   listCards,
   postCardFilePreview,
+  postCompareRuns,
   postRelatedCards,
+  postRunHardware,
+  postRunSearch,
+  postRunTablePreview,
+  postRunTables,
   getCardInventory,
   getCurrentUserProfile,
   getDefaultRetention,
@@ -143,6 +158,8 @@ import {
   getLoginPolicy,
   getPrincipalChoices,
   getRumExplorer,
+  getRun,
+  getRunFiles,
   getShortLink,
   getTraceSpanDetail,
   getUsage,
@@ -406,6 +423,23 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'cards', 'files', cardUid] as const,
   cardFilePreview: (tenantKey: string, viewerId: string, cardUid: string, path: string) =>
     ['tenant', tenantKey, viewerId, 'cards', 'preview', cardUid, path] as const,
+  /** Every read of recorded Runs, which a refresh takes again together. */
+  runs: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'runs'] as const,
+  runList: (tenantKey: string, viewerId: string, query: RunQuery) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'list', query] as const,
+  run: (tenantKey: string, viewerId: string, runId: string) => ['tenant', tenantKey, viewerId, 'runs', 'one', runId] as const,
+  runComparison: (tenantKey: string, viewerId: string, experimentUid: string, runIds: readonly string[]) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'comparison', experimentUid, runIds] as const,
+  runMetric: (tenantKey: string, viewerId: string, runId: string, name: string) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'metric', runId, name] as const,
+  runFiles: (tenantKey: string, viewerId: string, runId: string, query: RunFilesQuery) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'files', runId, query] as const,
+  runTables: (tenantKey: string, viewerId: string, runId: string, path: string | null) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'tables', runId, path] as const,
+  runTablePreview: (tenantKey: string, viewerId: string, runId: string, path: string, tableUid: string) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'table-preview', runId, path, tableUid] as const,
+  runHardware: (tenantKey: string, viewerId: string, runId: string) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'hardware', runId] as const,
   analyticsAssetsPrefix: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'analytics', 'assets'] as const,
   analyticsAssets: (tenantKey: string, viewerId: string, kind: AnalyticsAssetKind | 'all', cursor: string | null) =>
@@ -644,6 +678,18 @@ export function verifySearchQueryOptions(tenantKey: string, viewerId: string, re
   return queryOptions({
     queryKey: queryKeys.verifySearch(tenantKey, viewerId, req),
     queryFn: ({ signal }): Promise<VerifySearchResponse> => postVerifySearch(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** Verification results page by page, for a list that keeps the pages already read. */
+export function verifySearchPagesQueryOptions(tenantKey: string, viewerId: string, req: Omit<VerifySearchRequest, 'cursor'>) {
+  return infiniteQueryOptions({
+    queryKey: [...queryKeys.verifySearch(tenantKey, viewerId, req), 'pages'] as const,
+    queryFn: ({ pageParam, signal }): Promise<VerifySearchResponse> =>
+      postVerifySearch(tenantKey, { ...req, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
     ...CACHE_TIERS.analytical,
   });
 }
@@ -1377,6 +1423,94 @@ export function cardFilePreviewQueryOptions(tenantKey: string, viewerId: string,
     queryFn: ({ signal }): Promise<CardFilePreview> =>
       postCardFilePreview(tenantKey, { card_uid: cardUid, relative_path: path, selection: 'auto' }, signal),
     ...CACHE_TIERS.settings,
+  });
+}
+
+/* ── Experiment Runs ───────────────────────────────────────────────────── */
+
+export function runListQueryOptions(tenantKey: string, viewerId: string, query: RunQuery) {
+  return queryOptions({
+    queryKey: queryKeys.runList(tenantKey, viewerId, query),
+    queryFn: ({ signal }): Promise<RunSummaryPage> => postRunSearch(tenantKey, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** One Run with its linked Cards and hardware state. */
+export function runQueryOptions(tenantKey: string, viewerId: string, runId: string) {
+  return queryOptions({
+    queryKey: queryKeys.run(tenantKey, viewerId, runId),
+    queryFn: ({ signal }): Promise<RunRecord> => getRun(tenantKey, runId, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** The selected Runs of one Experiment in the order chosen. Opening one of them later reads nothing again. */
+export function runComparisonQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  experimentUid: string,
+  runIds: readonly string[],
+) {
+  return queryOptions({
+    queryKey: queryKeys.runComparison(tenantKey, viewerId, experimentUid, runIds),
+    queryFn: async ({ client, signal }): Promise<CompareRunsResponse> => {
+      const compared = await postCompareRuns(tenantKey, { experiment_uid: experimentUid, run_ids: runIds }, signal);
+      if (compared.runs.length !== runIds.length) {
+        throw new SpaHttpError(200, localFailureDisplay('malformed'), 'malformed', null);
+      }
+      for (const each of compared.runs) {
+        if ('run' in each) client.setQueryData(queryKeys.run(tenantKey, viewerId, each.run.run_id), each.run);
+      }
+      return compared;
+    },
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** One page of a Run's current files, or the file at one exact path. */
+export function runFilesQueryOptions(tenantKey: string, viewerId: string, runId: string, query: RunFilesQuery) {
+  return queryOptions({
+    queryKey: queryKeys.runFiles(tenantKey, viewerId, runId, query),
+    queryFn: ({ signal }): Promise<RunFilePage> => getRunFiles(tenantKey, runId, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** A Run's current tables, page by page, or the table at one exact `path`. */
+export function runTablesQueryOptions(tenantKey: string, viewerId: string, runId: string, path: string | null) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.runTables(tenantKey, viewerId, runId, path),
+    queryFn: ({ pageParam, signal }): Promise<RunTablePage> =>
+      postRunTables(tenantKey, runId, path === null ? { cursor: pageParam } : { path }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** The first rows the Run wrote to the table its path held when it was listed. */
+export function runTablePreviewQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  runId: string,
+  { path, table_uid }: Pick<RunTable, 'path' | 'table_uid'>,
+) {
+  return queryOptions({
+    queryKey: queryKeys.runTablePreview(tenantKey, viewerId, runId, path, table_uid),
+    queryFn: ({ signal }): Promise<RunTablePreview> => postRunTablePreview(tenantKey, runId, { path, table_uid }, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function runHardwareQueryOptions(tenantKey: string, viewerId: string, runId: string) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.runHardware(tenantKey, viewerId, runId),
+    queryFn: ({ pageParam, signal }): Promise<HardwareSamplePage> =>
+      postRunHardware(tenantKey, runId, { cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.analytical,
   });
 }
 

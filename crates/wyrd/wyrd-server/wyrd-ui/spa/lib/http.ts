@@ -30,6 +30,8 @@ import type {
   CardInventoryResponse,
   CardKind,
   CodeReviewReport,
+  CompareRunsRequest,
+  CompareRunsResponse,
   Confidence,
   ConfigureMailRelayRequest,
   ConfigureSocialProviderRequest,
@@ -86,6 +88,7 @@ import type {
   GatewayUsageSummaryResponse,
   GatewayViewQuery,
   GetCardResponse,
+  HardwareSamplePage,
   HomeServicesRequest,
   HomeServicesResponse,
   HumanConnectionsResponse,
@@ -107,6 +110,10 @@ import type {
   MailTestRequest,
   MailTestResponse,
   McpSpec,
+  MetricHistoriesRequest,
+  MetricHistoriesResponse,
+  MetricHistoryQuery,
+  MetricPointPage,
   ModelSpec,
   ObserveAttributeKeysRequest,
   ObserveAttributeKeysResponse,
@@ -181,6 +188,16 @@ import type {
   RoleQuery,
   RumExplorer,
   RumExplorerQuery,
+  RunFilePage,
+  RunFilesQuery,
+  RunHardwareRequest,
+  RunQuery,
+  RunRecord,
+  RunSummaryPage,
+  RunTablePage,
+  RunTablePreview,
+  RunTablePreviewRequest,
+  RunTablesRequest,
   SelectAnalyticsHomeRequest,
   ServiceSpec,
   SetPlatformPasswordRequest,
@@ -1807,6 +1824,103 @@ export async function postCardFileDownload(
   if (!isRecord(raw.plan) || typeof raw.plan.get_url !== 'string') malformed(200);
   return raw as unknown as DownloadInitResponse;
 }
+
+/* ── Experiment Runs ───────────────────────────────────────────────────── */
+
+/** One read under `/experiments/runs`. Parameters and steps are 64-bit integers, so they are decoded exactly. */
+async function readRuns<T>(
+  tenantKey: string,
+  suffix: string,
+  /** The member the answer must hold as a list. */
+  list: string | null,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const raw = expectObject(
+    await sendSameOrigin(body === undefined ? 'GET' : 'POST', tenantApi(tenantKey, `/experiments/runs${suffix}`), 200, {
+      body,
+      signal,
+      exactIntegers: true,
+    }),
+    200,
+  );
+  if (list !== null && !Array.isArray(raw[list])) malformed(200);
+  return raw as unknown as T;
+}
+
+const runPath = (runId: string) => `/${encodeURIComponent(runId)}`;
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/search` (200): one page of Runs with their latest metrics. */
+export const postRunSearch = (tenantKey: string, body: RunQuery, signal?: AbortSignal) =>
+  readRuns<RunSummaryPage>(tenantKey, '/search', 'items', body, signal);
+
+/** `GET /v1/tenants/{tenantKey}/experiments/runs/{runId}` (200). */
+export async function getRun(tenantKey: string, runId: string, signal?: AbortSignal): Promise<RunRecord> {
+  const run = await readRuns<RunRecord>(tenantKey, runPath(runId), null, undefined, signal);
+  if (typeof run.run_id !== 'string') malformed(200);
+  return run;
+}
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/compare` (200): one outcome per Run, in the order asked. */
+export const postCompareRuns = (tenantKey: string, body: CompareRunsRequest, signal?: AbortSignal) =>
+  readRuns<CompareRunsResponse>(tenantKey, '/compare', 'runs', body, signal);
+
+/** `GET /v1/tenants/{tenantKey}/experiments/runs/{runId}/metrics/{name}` (200): one page of one metric's history. */
+export const getMetricHistory = (
+  tenantKey: string,
+  runId: string,
+  name: string,
+  query: MetricHistoryQuery,
+  signal?: AbortSignal,
+) =>
+  readRuns<MetricPointPage>(
+    tenantKey,
+    `${runPath(runId)}/metrics/${encodeURIComponent(name)}${encodeQuery([
+      ['order', query.order],
+      ['direction', query.direction],
+      ['cursor', query.cursor],
+      ['limit', query.limit],
+    ])}`,
+    'items',
+    undefined,
+    signal,
+  );
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/metric-histories` (200): one outcome per series, in the order asked. */
+export const postMetricHistories = (tenantKey: string, body: MetricHistoriesRequest, signal?: AbortSignal) =>
+  readRuns<MetricHistoriesResponse>(tenantKey, '/metric-histories', 'series', body, signal);
+
+/** `GET /v1/tenants/{tenantKey}/experiments/runs/{runId}/files` (200): current files, or the one at an exact path. */
+export const getRunFiles = (tenantKey: string, runId: string, query: RunFilesQuery, signal?: AbortSignal) =>
+  readRuns<RunFilePage>(
+    tenantKey,
+    `${runPath(runId)}/files${encodeQuery([
+      ['path', query.path],
+      ['search', query.search],
+      ['content_type', query.content_type],
+      ['cursor', query.cursor],
+      ['limit', query.limit],
+    ])}`,
+    'items',
+    undefined,
+    signal,
+  );
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/{runId}/tables` (200): current tables, or the one at an exact path. */
+export const postRunTables = (tenantKey: string, runId: string, body: RunTablesRequest, signal?: AbortSignal) =>
+  readRuns<RunTablePage>(tenantKey, `${runPath(runId)}/tables`, 'items', body, signal);
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/{runId}/table-preview` (200): the first rows the Run wrote. */
+export const postRunTablePreview = (
+  tenantKey: string,
+  runId: string,
+  body: RunTablePreviewRequest,
+  signal?: AbortSignal,
+) => readRuns<RunTablePreview>(tenantKey, `${runPath(runId)}/table-preview`, 'columns', body, signal);
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/{runId}/hardware` (200): one page of samples in time order. */
+export const postRunHardware = (tenantKey: string, runId: string, body: RunHardwareRequest, signal?: AbortSignal) =>
+  readRuns<HardwareSamplePage>(tenantKey, `${runPath(runId)}/hardware`, 'items', body, signal);
 
 /** `POST /v1/tenants/{tenantKey}/short-links` (201). */
 export async function postCreateShortLink(

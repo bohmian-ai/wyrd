@@ -4,17 +4,23 @@
 //! A recorded Run is read from Bifrost alone: its reads survive the loss of
 //! its write-coordination row, a failed or degraded query is never answered
 //! as a page or as a complete recording, and a recording Scribe took only
-//! part of is never acknowledged.
+//! part of is never acknowledged. Runs compare, and their curves, hardware
+//! and native tables read, at a statement cost no selection size changes.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::array::{ArrayRef, Int64Array, StringArray};
+use arrow::record_batch::RecordBatch;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::limits::IngestLimits;
 use bifrost_oracle::namespaces::BifrostNamespace;
+use chrono::{DateTime, Utc};
 use secrecy::SecretString;
+use serde_json::{Value, json};
+use uuid::Uuid;
 use wyrd_client::WyrdClient;
 use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::cards::{CardRef, Cards};
@@ -24,11 +30,17 @@ use wyrd_client::experiments::{
     RunArtifactsQuery, RunId, RunQuery, RunRecord, RunStatus, StartRun,
 };
 use wyrd_client::transport::HttpTransport;
-use wyrd_client::transport::config::HttpConfig;
+use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
 use wyrd_client::transport::credential::ResolvedCredential;
+use wyrd_runtime::Permission;
 use wyrd_server_bifrost::oracle::set_tail_listing_unavailable_for_table_for_test;
 use wyrd_server_registry::experiments::run_recorded_under;
-use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
+use wyrd_spec::experiment::{
+    DescriptionChange, HardwareMeasurement, HardwareRecording, RecordArtifact, RecordRunRequest,
+};
+use wyrd_spec::metadata::Labels;
+
+use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer, WyrdTestServerBuilder};
 
 /// How long a read may take to show records the server accepted.
 const VISIBLE: Duration = Duration::from_secs(60);
@@ -73,6 +85,10 @@ async fn authenticated(builder: WyrdTestServerBuilder) -> (WyrdTestServer, Strin
         panic!("user bootstrap returned a machine principal");
     };
     let config = ClientConfig {
+        grpc: GrpcConfig {
+            endpoint: server.grpc_url().expect("a bound server"),
+            ..GrpcConfig::default()
+        },
         http: HttpConfig {
             base_url: server.base_url().expect("a bound server").to_owned(),
             ..HttpConfig::default()
@@ -866,4 +882,542 @@ async fn console_zero_is_not_missing() {
         .expect("absent history");
     assert!(absent.items.is_empty());
     server.shutdown().await.expect("server shuts down");
+}
+
+/// Handler spans whose statements the read journey counts.
+const READS: &[&str] = &[
+    "compare_runs_http",
+    "metric_histories_http",
+    "run_hardware_http",
+    "run_tables_http",
+    "run_table_preview_http",
+    "run_files_http",
+];
+
+/// The instant `second` seconds into every fixture recording.
+///
+/// # Panics
+/// Panics when the instant is out of range.
+fn at(second: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(1_800_000_000 + second, 0).expect("an instant")
+}
+
+/// A batch that records nothing yet, under its own idempotency key.
+fn batch() -> RecordRunRequest {
+    RecordRunRequest {
+        idempotency_key: Uuid::now_v7(),
+        metrics: Vec::new(),
+        parameters: Vec::new(),
+        labels: Labels::new(),
+        description: DescriptionChange::Keep,
+        cards: Vec::new(),
+        artifacts: Vec::new(),
+        hardware: None,
+        hardware_measurements: Vec::new(),
+    }
+}
+
+/// `count` samples of `metric`, the value of each its step, from step zero.
+///
+/// # Panics
+/// Panics when a sample is invalid.
+fn samples(metric: &str, count: i64) -> Vec<Metric> {
+    (0..count)
+        .map(|step| {
+            let value = f64::from(i32::try_from(step).expect("a small step"));
+            Metric::new(metric, value)
+                .and_then(|sample| sample.with_step(step))
+                .expect("a valid sample")
+                .with_timestamp(at(step))
+        })
+        .collect()
+}
+
+/// An output table of `rows` rows labelled `{prefix}-{index}`.
+///
+/// # Panics
+/// Panics when the batch cannot be built.
+fn labelled(prefix: &str, rows: i64) -> RecordBatch {
+    let labels: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..rows).map(|row| format!("{prefix}-{row}")),
+    ));
+    let scores: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+    RecordBatch::try_from_iter([("label", labels), ("score", scores)]).expect("a batch")
+}
+
+/// The answer to `body` posted to the tracking route `path` of the workspace
+/// `tenant` as `jwt`.
+///
+/// # Panics
+/// Panics when the route does not answer or its body is not JSON.
+async fn post(
+    server: &WyrdTestServer,
+    (tenant, jwt): (&str, &str),
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = server
+        .oneshot_authenticated(
+            jwt,
+            Request::post(format!("/v1/tenants/{tenant}/experiments/runs/{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("a request"),
+        )
+        .await
+        .expect("route responds");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4 << 20)
+        .await
+        .expect("the body reads");
+    (
+        status,
+        serde_json::from_slice(&body).expect("the body is JSON"),
+    )
+}
+
+/// The access token of a new user holding `roles`.
+///
+/// # Panics
+/// Panics when the user cannot be bootstrapped.
+async fn reader(server: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user(name, roles)
+        .await
+        .expect("a reader bootstraps")
+    else {
+        panic!("user bootstrap returned a machine principal");
+    };
+    jwt
+}
+
+/// Runs compare in the order they are named, each with its own metrics,
+/// parameters, Cards and hardware state; several curves and one Run's
+/// hardware page without loss or repeat; and a path shows the output it
+/// currently holds, whatever its kind. The Bifrost statements each read
+/// costs are the same for one item and for a full page, and none asks the
+/// Run's write-coordination row, so every answer outlives it. A caller
+/// without the Run, without the table, or of another workspace is told
+/// nothing a Run recorded.
+///
+/// # Panics
+/// Panics when an answer, its cost, or a refusal differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_compare_and_show_current_outputs_at_a_fixed_cost() {
+    let capture = StatementCapture::installed(READS);
+    let (server, jwt, client) = authenticated(WyrdTestServer::builder()).await;
+    let admin = ("test-tenant-1", jwt.as_str());
+    let experiments = Experiments::connect_with(&client)
+        .await
+        .expect("handle connects");
+    let model = weights(&client).await;
+
+    // `wide` holds what fills every page; `bare` a measured zero and no hardware.
+    let wide = trial(&experiments, "wide").await;
+    let wide_id = wide.run_id().clone();
+    wide.log_parameter(Parameter::new("seed", 9_007_199_254_740_993_i64).expect("valid"))
+        .expect("the parameter queues");
+    let predictions = wide
+        .log_table("predictions", &labelled("wide", 60), None)
+        .await
+        .expect("a table logs");
+    wide.log_table("audit", &labelled("none", 0), None)
+        .await
+        .expect("an empty table logs");
+    wide.log_table("swap", &labelled("swap", 2), None)
+        .await
+        .expect("a table logs");
+    let mut metrics = samples("loss", 250);
+    metrics.extend((0..11).flat_map(|index| samples(&format!("curve-{index:02}"), 3)));
+    experiments
+        .record(
+            &wide_id,
+            &RecordRunRequest {
+                metrics,
+                cards: vec![model.clone()],
+                hardware: Some(HardwareRecording {
+                    enabled: true,
+                    ..HardwareRecording::default()
+                }),
+                ..batch()
+            },
+        )
+        .await
+        .expect("the metrics record");
+    // Two series share every instant, so only sequence and ordinal order them.
+    for part in 0..3 {
+        let hardware_measurements = (0..700)
+            .map(|index| HardwareMeasurement {
+                name: ["cpu.utilization", "memory.used"][index % 2].to_owned(),
+                value: 0.0,
+                observed_at: at(part * 350 + i64::try_from(index / 2).expect("small")),
+            })
+            .collect();
+        experiments
+            .record(
+                &wide_id,
+                &RecordRunRequest {
+                    hardware_measurements,
+                    ..batch()
+                },
+            )
+            .await
+            .expect("the hardware records");
+    }
+    let bare = trial(&experiments, "bare").await;
+    let bare_id = bare.run_id().clone();
+    bare.log_table("predictions", &labelled("bare", 3), None)
+        .await
+        .expect("the same table takes another Run");
+    experiments
+        .record(
+            &bare_id,
+            &RecordRunRequest {
+                metrics: samples("loss", 1),
+                ..batch()
+            },
+        )
+        .await
+        .expect("the zero records");
+    let other = StartRun::builder("another_experiment")
+        .run_name("outside")
+        .build()
+        .expect("the start is valid");
+    let other = experiments.start_run(other).await.expect("the Run starts");
+    let other_id = other.run_id().clone();
+    for run in [wide, bare, other] {
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+    }
+    for run_id in [&wide_id, &bare_id, &other_id] {
+        complete(&experiments, run_id).await;
+    }
+    server.flush_bifrost().await.expect("Bifrost flushes");
+    let wide_run = experiments.get_run(&wide_id).await.expect("the Run reads");
+    let bare_run = experiments.get_run(&bare_id).await.expect("the Run reads");
+    let experiment_uid = wide_run.summary.experiment_ref.uid.clone().expect("a UID");
+
+    let measured = async |path: String, body: Value| {
+        let _ = (capture.take_submissions(), capture.take());
+        let (status, answer) = post(&server, admin, &path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        let coordination = capture.take_touching(&["experiment_runs"]);
+        assert!(coordination.is_empty(), "{path}: {coordination:?}");
+        (answer, capture.take_submissions())
+    };
+    let compare = |ids: &[&RunId]| json!({"experiment_uid": experiment_uid, "run_ids": ids});
+
+    // The order asked for, and a Run of another Experiment is no Run of this one.
+    let (compared, cost) = measured("compare".into(), compare(&[&bare_id, &wide_id])).await;
+    assert_eq!(cost, 5);
+    assert_eq!(
+        compared["runs"],
+        json!([{"run": bare_run}, {"run": wide_run}])
+    );
+    assert_eq!(compared["runs"][0]["run"]["metrics"][0]["value"], 0.0);
+    assert_eq!(compared["runs"][0]["run"]["hardware"]["enabled"], false);
+    assert_eq!(
+        compared["runs"][1]["run"]["parameters"]["seed"]["value"],
+        9_007_199_254_740_993_i64
+    );
+    let (compared, cost) =
+        measured("compare".into(), compare(&[&wide_id, &other_id, &bare_id])).await;
+    assert_eq!(cost, 5);
+    assert_eq!(compared["runs"][0]["run"]["run_id"], json!(wide_id));
+    assert_eq!(
+        compared["runs"][1]["problem"]["code"],
+        "WYRD_EXPERIMENT_404_RUN_NOT_FOUND"
+    );
+    assert_eq!(compared["runs"][2]["run"]["run_id"], json!(bare_id));
+    let (status, twice) = post(&server, admin, "compare", compare(&[&bare_id, &bare_id])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{twice}");
+
+    // One curve and twelve cost the same; each pages alone and keeps its place.
+    let curves = |series: Vec<Value>| json!({"series": series, "order": "step"});
+    let loss =
+        |cursor: Option<&Value>| json!({"run_id": wide_id, "name": "loss", "cursor": cursor});
+    let (one, cost) = measured("metric-histories".into(), curves(vec![loss(None)])).await;
+    assert_eq!(cost, 2);
+    let mut twelve = vec![json!({"run_id": bare_id, "name": "loss"}), loss(None)];
+    twelve.extend(
+        (0..8).map(|index| json!({"run_id": wide_id, "name": format!("curve-{index:02}")})),
+    );
+    twelve.push(json!({"run_id": wide_id, "name": "never-recorded"}));
+    twelve.push(json!({"run_id": Uuid::now_v7(), "name": "loss"}));
+    let (many, cost) = measured("metric-histories".into(), curves(twelve)).await;
+    assert_eq!(cost, 2);
+    let steps = |outcome: &Value| -> Vec<i64> {
+        outcome["page"]["points"]
+            .as_array()
+            .expect("points")
+            .iter()
+            .map(|point| point["step"].as_i64().expect("a step"))
+            .collect()
+    };
+    assert_eq!(many["series"][0]["page"]["points"][0]["value"], 0.0);
+    assert_eq!(many["series"][0]["page"]["points"][0]["name"], "loss");
+    assert_eq!(steps(&many["series"][0]), [0]);
+    assert_eq!(many["series"][1], one["series"][0]);
+    assert_eq!(steps(&many["series"][1]), (0..200).collect::<Vec<_>>());
+    for index in 0..8 {
+        let curve = &many["series"][index + 2];
+        assert_eq!(steps(curve), [0, 1, 2]);
+        assert_eq!(
+            curve["page"]["points"][0]["name"],
+            format!("curve-{index:02}")
+        );
+        assert_eq!(curve["page"].get("next_cursor"), None);
+    }
+    assert_eq!(many["series"][10], json!({"page": {"points": []}}));
+    assert_eq!(
+        many["series"][11]["problem"]["code"],
+        "WYRD_EXPERIMENT_404_RUN_NOT_FOUND"
+    );
+    let next = &one["series"][0]["page"]["next_cursor"];
+    let foreign = json!({"run_id": bare_id, "name": "loss", "cursor": next});
+    let (rest, cost) = measured(
+        "metric-histories".into(),
+        curves(vec![foreign, loss(Some(next))]),
+    )
+    .await;
+    assert_eq!(cost, 2);
+    assert_eq!(
+        rest["series"][0]["problem"]["code"],
+        "WYRD_EXPERIMENT_422_INVALID_INPUT"
+    );
+    assert_eq!(steps(&rest["series"][1]), (200..250).collect::<Vec<_>>());
+    let single = MetricHistoryQuery {
+        order: Some(wyrd_spec::experiment::MetricHistoryOrder::Step),
+        cursor: next.as_str().map(str::to_owned),
+        limit: Some(200),
+        ..MetricHistoryQuery::default()
+    };
+    let single = experiments
+        .get_metric_history(&wide_id, "loss", &single)
+        .await
+        .expect("a batch's cursor continues the single read");
+    assert_eq!(json!(single.items), rest["series"][1]["page"]["points"]);
+
+    // Every hardware sample once, in time, sequence and ordinal order.
+    let hardware = format!("{wide_id}/hardware");
+    let (first, cost) = measured(hardware.clone(), json!({})).await;
+    assert_eq!(cost, 2);
+    let (second, cost) = measured(hardware.clone(), json!({"cursor": first["next_cursor"]})).await;
+    assert_eq!(cost, 2);
+    let mut walked: Vec<_> = [&first, &second]
+        .iter()
+        .flat_map(|page| page["items"].as_array().expect("samples"))
+        .map(|sample| {
+            let observed: DateTime<Utc> =
+                serde_json::from_value(sample["observed_at"].clone()).expect("an instant");
+            (
+                observed,
+                sample["run_sequence"].as_i64().expect("a sequence"),
+                sample["record_ordinal"].as_i64().expect("an ordinal"),
+            )
+        })
+        .collect();
+    assert_eq!(first["items"].as_array().map(Vec::len), Some(2_000));
+    assert_eq!(walked.len(), 2_100);
+    assert_eq!(second.get("next_cursor"), None);
+    assert!(walked.is_sorted(), "samples arrive in order");
+    walked.dedup();
+    assert_eq!(walked.len(), 2_100, "no sample repeats");
+    let (none, cost) = measured(format!("{bare_id}/hardware"), json!({})).await;
+    assert_eq!((none, cost), (json!({"items": []}), 1), "nothing recorded");
+    let (status, moved) = post(
+        &server,
+        admin,
+        &format!("{bare_id}/hardware"),
+        json!({"cursor": first["next_cursor"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{moved}");
+
+    // Native tables list by path with the identity each path holds.
+    let tables = format!("{wide_id}/tables");
+    let (listed, cost) = measured(tables.clone(), json!({})).await;
+    assert_eq!(cost, 2);
+    assert_eq!(paths(&listed), ["audit", "predictions", "swap"]);
+    let swapped = listed["items"][2]["table_uid"].clone();
+    let audit = listed["items"][0]["table_uid"].clone();
+    let bound = listed["items"][1]["table_uid"].clone();
+    assert_eq!(bound, json!(predictions.table_uid));
+
+    // Another Run fills a page of tables, and a file takes the path of one.
+    let next_run = trial(&experiments, "outputs").await;
+    let next_id = next_run.run_id().clone();
+    next_run
+        .log_table("swap", &labelled("swapped", 2), None)
+        .await
+        .expect("a table logs");
+    let table = |path: String| RecordArtifact::Table {
+        path,
+        table_uid: predictions.table_uid.clone(),
+        table_name: predictions.table_name.clone(),
+    };
+    experiments
+        .record(
+            &next_id,
+            &RecordRunRequest {
+                artifacts: (0..51)
+                    .map(|index| table(format!("t_{index:02}")))
+                    .collect(),
+                ..batch()
+            },
+        )
+        .await
+        .expect("the references record");
+    next_run
+        .log_text("now a file", "swap")
+        .await
+        .expect("a file takes the path");
+    next_run
+        .end(RunStatus::Finished)
+        .await
+        .expect("the Run ends");
+    complete(&experiments, &next_id).await;
+    server.flush_bifrost().await.expect("Bifrost flushes");
+    let replaced = format!("{next_id}/tables");
+    let (full, cost) = measured(replaced.clone(), json!({})).await;
+    assert_eq!(cost, 2);
+    assert_eq!(paths(&full).len(), 50);
+    let (last, cost) = measured(replaced.clone(), json!({"cursor": full["next_cursor"]})).await;
+    assert_eq!(cost, 2);
+    assert_eq!(paths(&last), ["t_50"], "the replaced table is not listed");
+    let (gone, cost) = measured(replaced.clone(), json!({"path": "swap"})).await;
+    assert_eq!((gone, cost), (json!({"items": []}), 2));
+    let _ = capture.take_submissions();
+    let (status, file) = files(&server, &jwt, &next_id, "path=swap").await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    assert_eq!(paths(&file), ["swap"]);
+    assert_eq!(capture.take_submissions(), 3);
+    let (status, mixed) = files(&server, &jwt, &next_id, "path=swap&limit=1").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{mixed}");
+    // The stale identity is refused after the Run and its path, before any row.
+    for (path, uid) in [("swap", &swapped), ("t_00", &audit)] {
+        let _ = capture.take_submissions();
+        let body = json!({"path": path, "table_uid": uid});
+        let (status, stale) = post(&server, admin, &format!("{next_id}/table-preview"), body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{stale}");
+        assert_eq!(stale["details"]["field"], "table_uid", "{stale}");
+        assert_eq!(capture.take_submissions(), 2);
+    }
+
+    // A preview holds the Run's own rows, typed, and says when more exist.
+    let preview_of = |path: &str, uid: &Value| json!({"path": path, "table_uid": uid});
+    let previews = format!("{wide_id}/table-preview");
+    let (rows, cost) = measured(previews.clone(), preview_of("predictions", &bound)).await;
+    assert_eq!(cost, 3);
+    let columns: Vec<_> = rows["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .map(|column| (&column["name"], &column["data_type"]))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            (&json!("label"), &json!("Utf8")),
+            (&json!("score"), &json!("Int64"))
+        ]
+    );
+    assert_eq!(rows["truncated"], true);
+    let shown = rows["rows"].as_array().expect("rows");
+    assert_eq!(shown.len(), 50);
+    assert!(
+        shown.iter().all(|row| row[0]
+            .as_str()
+            .is_some_and(|label| label.starts_with("wide-"))),
+        "another Run's rows share the table: {rows}"
+    );
+    let (few, cost) = measured(
+        format!("{bare_id}/table-preview"),
+        preview_of("predictions", &bound),
+    )
+    .await;
+    assert_eq!(cost, 3);
+    assert_eq!(few["truncated"], false);
+    assert_eq!(few["rows"].as_array().map(Vec::len), Some(3));
+    let (empty, cost) = measured(previews.clone(), preview_of("audit", &audit)).await;
+    assert_eq!(cost, 3);
+    assert_eq!(
+        empty["columns"], rows["columns"],
+        "an empty table keeps its columns"
+    );
+    assert_eq!(empty["rows"], json!([]));
+
+    // Nothing above came from write coordination, so it all still answers without it.
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    sqlx::query("DELETE FROM wyrd.experiment_runs")
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the coordination rows delete");
+    conn.commit().await.expect("the deletion commits");
+    let (after, _) = measured("compare".into(), compare(&[&wide_id, &bare_id])).await;
+    assert_eq!(after["runs"], json!([{"run": wide_run}, {"run": bare_run}]));
+    assert_eq!(measured(tables.clone(), json!({})).await.0, listed);
+    let (again, _) = measured(previews.clone(), preview_of("audit", &audit)).await;
+    assert_eq!(again, empty);
+
+    // Without the Run nothing answers; without the table only its rows are withheld.
+    let bodies = || {
+        [
+            ("compare".to_owned(), compare(&[&wide_id, &bare_id])),
+            ("metric-histories".to_owned(), curves(vec![loss(None)])),
+            (hardware.clone(), json!({})),
+            (tables.clone(), json!({})),
+            (previews.clone(), preview_of("predictions", &bound)),
+        ]
+    };
+    let denied = reader(&server, "tracking-denied", &[]).await;
+    for (path, body) in bodies() {
+        let (status, refusal) = post(&server, (admin.0, &denied), &path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {refusal}");
+        assert_eq!(refusal["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+    }
+    server
+        .seed_role("tracking_cards_only", &[Permission::card_read()])
+        .await
+        .expect("role seeds");
+    let cards_only = reader(&server, "tracking-cards-only", &["tracking_cards_only"]).await;
+    for (path, body) in bodies() {
+        let preview = path == previews;
+        let (status, answer) = post(&server, (admin.0, &cards_only), &path, body).await;
+        if preview {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+            assert_eq!(answer.get("rows"), None);
+        } else {
+            assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+        }
+    }
+    let tenant = server
+        .seed_tenant("tracking-foreign")
+        .await
+        .expect("another tenant seeds");
+    let Bootstrap::User { jwt: foreign, .. } = server
+        .bootstrap_user_in_tenant(tenant, "tracking-foreign", &["admin"])
+        .await
+        .expect("a foreign admin bootstraps")
+    else {
+        panic!("user bootstrap returned a machine principal");
+    };
+    for (path, body) in bodies() {
+        let (status, answer) = post(&server, ("tracking-foreign", &foreign), &path, body).await;
+        let text = answer.to_string();
+        assert!(
+            text.contains("WYRD_EXPERIMENT_404_RUN_NOT_FOUND"),
+            "{path}: {text}"
+        );
+        assert!(!text.contains("churn"), "{path}: {text}");
+        let batched = path == "compare" || path == "metric-histories";
+        let expected = if batched {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(status, expected, "{path}: {text}");
+    }
 }

@@ -12079,6 +12079,11 @@ export interface RunFilesQuery {
    */
   readonly limit?: number | null;
   /**
+   * Exact Run-relative path of the one file to read, for a direct link;
+   * it combines with no other filter or paging.
+   */
+  readonly path?: string | null;
+  /**
    * Run-relative path prefix; empty lists every file.
    */
   readonly prefix?: string;

@@ -1496,6 +1496,16 @@ export interface CardFilePreviewRequest {
 }
 
 /**
+ * A filter on a Run's registered Cards.
+ */
+export interface CardFilter {
+  /**
+   * Exact registered Model or Data Card.
+   */
+  readonly card: CardRef;
+}
+
+/**
  * The caller's readable Card inventory at a glance.
  *
  * Counts and the newest registrations cover exactly the versions the
@@ -2088,6 +2098,56 @@ export type CommitSha = string;
  * copy-on-write table always compacts `full` whatever it names.
  */
 export type CompactionTypeWire = "auto" | "full" | "small-files" | "files-with-delete";
+
+/**
+ * Request to read selected Runs of one Experiment side by side.
+ */
+export interface CompareRunsRequest {
+  /**
+   * Exact Experiment version every Run must belong to.
+   */
+  readonly experiment_uid: CardUid;
+  /**
+   * Two or three distinct Runs, in the order they are compared.
+   */
+  readonly run_ids: readonly RunId[];
+}
+
+/**
+ * Selected Runs side by side.
+ */
+export interface CompareRunsResponse {
+  /**
+   * One outcome per requested Run, in request order.
+   */
+  readonly runs: readonly ComparedRun[];
+}
+
+/**
+ * One selected Run of a comparison, or why it cannot be compared; one
+ * missing Run never fails the others.
+ */
+export type ComparedRun = ComparedRunRun | ComparedRunProblem;
+
+/**
+ * `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`: the tenant's Experiment has no
+ * such Run.
+ */
+export interface ComparedRunProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * The Run as recorded.
+ */
+export interface ComparedRunRun {
+  readonly run: RunRecord;
+}
+
+/**
+ * Comparison a [`MetricPredicate`] applies.
+ */
+export type Comparison = "eq" | "ne" | "lt" | "le" | "gt" | "ge";
 
 export type ComparisonOperator = ParameterlessComparisonOperatorSchema | ParameterizedComparisonOperator;
 
@@ -4239,6 +4299,13 @@ export interface ExecutionTargetDefinition {
 }
 
 /**
+ * The Experiment a Run starts in or a search reads: a name, which selects
+ * the latest Active version, or one exact reference, which is never
+ * retargeted.
+ */
+export type ExperimentSelector = CardName | CardRef;
+
+/**
  * Where the code that produced a Run came from, recorded independently of
  * any pull request that later uses its results.
  */
@@ -5919,6 +5986,46 @@ export interface HardwareRecording {
 }
 
 /**
+ * One recorded hardware sample with its accepted position.
+ */
+export interface HardwareSample {
+  /**
+   * Measurement name.
+   */
+  readonly name: string;
+  /**
+   * When the producer observed the sample.
+   */
+  readonly observed_at: string;
+  /**
+   * Position within that operation.
+   */
+  readonly record_ordinal: number;
+  /**
+   * Sequence of the Run operation that recorded it.
+   */
+  readonly run_sequence: number;
+  /**
+   * Measured value.
+   */
+  readonly value: number;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface HardwareSamplePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly HardwareSample[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
  * How far one execution's history has been projected into
  * `bifrost.verification.execution_events`.
  *
@@ -7328,6 +7435,72 @@ export interface Metadata {
 }
 
 /**
+ * Request to read or continue several metric series at once.
+ *
+ * Every series reads in one order. A cursor is interchangeable with the
+ * single-series read of the same Run, metric, order and direction.
+ */
+export interface MetricHistoriesRequest {
+  /**
+   * Direction of the order; ascending when omitted.
+   */
+  readonly direction?: SortDirection | null;
+  /**
+   * Order of every series; accepted order when omitted.
+   */
+  readonly order?: MetricHistoryOrder | null;
+  /**
+   * One to twelve distinct Run and metric pairs.
+   */
+  readonly series: readonly MetricSeriesRequest[];
+}
+
+/**
+ * Pages of several metric series.
+ */
+export interface MetricHistoriesResponse {
+  /**
+   * One outcome per requested series, in request order.
+   */
+  readonly series: readonly MetricSeriesOutcome[];
+}
+
+/**
+ * What orders a metric history page; the direction applies to every key.
+ */
+export type MetricHistoryOrder = "recorded" | "step" | "observed_at";
+
+/**
+ * Query of a metric history read.
+ */
+export interface MetricHistoryQuery {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Direction of the order; ascending when omitted.
+   */
+  readonly direction?: SortDirection | null;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Observation the read observations precede, exclusive.
+   */
+  readonly observed_before?: string | null;
+  /**
+   * Earliest observation read, inclusive.
+   */
+  readonly observed_from?: string | null;
+  /**
+   * Page order; accepted order when omitted.
+   */
+  readonly order?: MetricHistoryOrder | null;
+}
+
+/**
  * The registered fleet metric panels. Each names fixed server-owned queries
  * over the series Wyrd already emits; no request supplies a query.
  */
@@ -7363,6 +7536,41 @@ export interface MetricPoint {
 }
 
 /**
+ * One bounded page of a tracking read.
+ */
+export interface MetricPointPage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly MetricPoint[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * A condition on a Run's latest metric value.
+ *
+ * Without a context the predicate matches any series of the name. A Run
+ * without the metric satisfies no comparison, `ne` included.
+ */
+export interface MetricPredicate {
+  /**
+   * Metric name.
+   */
+  readonly name: string;
+  /**
+   * Comparison to apply.
+   */
+  readonly op: Comparison;
+  /**
+   * Finite value compared against.
+   */
+  readonly value: number;
+}
+
+/**
  * One series of a panel.
  */
 export interface MetricSeries {
@@ -7375,6 +7583,59 @@ export interface MetricSeries {
    * Samples at the actual step; a missing sample is absent, never zero.
    */
   readonly points: readonly PanelPoint[];
+}
+
+/**
+ * One series of a batched history read, or why it cannot be read; one
+ * refused series never fails the others.
+ */
+export type MetricSeriesOutcome = MetricSeriesOutcomePage | MetricSeriesOutcomeProblem;
+
+/**
+ * The series' next observations.
+ */
+export interface MetricSeriesOutcomePage {
+  readonly page: MetricSeriesPage;
+}
+
+/**
+ * The Run does not exist, or the cursor belongs to another series.
+ */
+export interface MetricSeriesOutcomeProblem {
+  readonly problem: WyrdProblem;
+}
+
+/**
+ * Up to [`MAX_PAGE_LIMIT`] observations of one metric series.
+ */
+export interface MetricSeriesPage {
+  /**
+   * Continuation of this series; absent on its last page.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Observations in the requested order; empty for a metric the Run never
+   * recorded.
+   */
+  readonly points: readonly MetricPoint[];
+}
+
+/**
+ * One metric series of a batched history read.
+ */
+export interface MetricSeriesRequest {
+  /**
+   * Continuation a previous page of this series returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Metric name.
+   */
+  readonly name: string;
+  /**
+   * Run that recorded the series.
+   */
+  readonly run_id: RunId;
 }
 
 /**
@@ -13838,6 +14099,65 @@ export interface RunFile {
 }
 
 /**
+ * One bounded page of a tracking read.
+ */
+export interface RunFilePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunFile[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * Query of a Run's stored-file listing: the files of its current Artifact
+ * outputs, in path order.
+ */
+export interface RunFilesQuery {
+  /**
+   * Prefix of every listed file's recorded content type, such as
+   * `image/`; empty lists every file, and a file stored without a
+   * content type matches only an empty prefix.
+   */
+  readonly content_type?: string;
+  /**
+   * Continuation a previous page of the same query returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Exact Run-relative path of the one file to read, for a direct link;
+   * it combines with no other filter or paging.
+   */
+  readonly path?: string | null;
+  /**
+   * Run-relative path prefix; empty lists every file.
+   */
+  readonly prefix?: string;
+  /**
+   * Case-insensitive substring every listed Run-relative path contains;
+   * empty lists every file.
+   */
+  readonly search?: string;
+}
+
+/**
+ * Request for one page of a Run's hardware samples.
+ */
+export interface RunHardwareRequest {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+}
+
+/**
  * Run identifier carried by every observation from one agent invocation.
  *
  * UUIDv7 string at the wire boundary. Client-generated so retries converge on
@@ -13845,6 +14165,86 @@ export interface RunFile {
  * before the server first sees the run.
  */
 export type RunId = string;
+
+/**
+ * A search over Runs. Every filter given must hold.
+ */
+export interface RunQuery {
+  /**
+   * Exact Model or Data associations the Run must have.
+   */
+  readonly cards?: readonly CardFilter[];
+  /**
+   * Continuation a previous page of this same search returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Run end selected Runs precede, exclusive; a running Run has no end.
+   */
+  readonly ended_before?: string | null;
+  /**
+   * Earliest Run end selected, inclusive; a running Run has no end.
+   */
+  readonly ended_from?: string | null;
+  /**
+   * Experiment to search; a name resolves once per search and its cursor.
+   */
+  readonly experiment?: ExperimentSelector | null;
+  /**
+   * Labels the Run must carry with these values.
+   */
+  readonly labels?: Readonly<Record<string, LabelValue>>;
+  /**
+   * Page size, 50 by default and at most 200.
+   */
+  readonly limit?: number | null;
+  /**
+   * Metric observation those reads precede, exclusive.
+   */
+  readonly metric_observed_before?: string | null;
+  /**
+   * Earliest metric observation the metric predicates, metric sort and
+   * returned summaries read, inclusive; their latest is then the latest
+   * within the bounds.
+   */
+  readonly metric_observed_from?: string | null;
+  /**
+   * Conditions on the Run's latest metric values.
+   */
+  readonly metrics?: readonly MetricPredicate[];
+  /**
+   * Parameters the Run must have recorded with these values.
+   */
+  readonly parameters?: Readonly<Record<string, ParameterValue>>;
+  /**
+   * Parent whose child Runs are selected.
+   */
+  readonly parent_run_id?: RunId | null;
+  /**
+   * Runs to select, any of which may match; empty selects every Run.
+   */
+  readonly run_ids?: readonly RunId[];
+  /**
+   * Order; latest ended first when omitted.
+   */
+  readonly sort?: RunSort | null;
+  /**
+   * Producing source the Run must have recorded.
+   */
+  readonly source?: SourceFilter | null;
+  /**
+   * Run start selected Runs precede, exclusive.
+   */
+  readonly started_before?: string | null;
+  /**
+   * Earliest Run start selected, inclusive.
+   */
+  readonly started_from?: string | null;
+  /**
+   * Statuses to include; empty includes running and terminal Runs.
+   */
+  readonly statuses?: readonly RunStatus[];
+}
 
 /**
  * One Run in full: its summary, registered Cards, and hardware state.
@@ -13911,12 +14311,211 @@ export interface RunRecord {
 }
 
 /**
+ * Explicit order of a Run search. Missing values come last and the Run id
+ * breaks ties.
+ */
+export type RunSort = RunSortStartedAt | RunSortEndedAt | RunSortMetric;
+
+/**
+ * By server end time.
+ */
+export interface RunSortEndedAt {
+  readonly by: "ended_at";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+}
+
+/**
+ * By the latest value of one metric series: "best" is this sort with an
+ * explicit direction.
+ */
+export interface RunSortMetric {
+  readonly by: "metric";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+  /**
+   * Metric name.
+   */
+  readonly name: string;
+}
+
+/**
+ * By server start time.
+ */
+export interface RunSortStartedAt {
+  readonly by: "started_at";
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirection;
+}
+
+/**
  * Lifecycle status of a Run.
  *
  * Status is lifecycle metadata with start and end times; it is not a writer
  * lease or proof that the producing process is alive.
  */
 export type RunStatus = "running" | "finished" | "failed" | "killed";
+
+/**
+ * A Run with its current metadata, parameters, and latest metrics.
+ */
+export interface RunSummary {
+  /**
+   * Current description.
+   */
+  readonly description?: string;
+  /**
+   * When the server ended the Run.
+   */
+  readonly ended_at?: string;
+  /**
+   * Exact Experiment the Run belongs to.
+   */
+  readonly experiment_ref: CardRef;
+  /**
+   * Current labels.
+   */
+  readonly labels: Readonly<Record<string, LabelValue>>;
+  /**
+   * Latest point of each metric series.
+   */
+  readonly metrics: readonly MetricPoint[];
+  /**
+   * Recorded parameters by name.
+   */
+  readonly parameters: Readonly<Record<string, ParameterValue>>;
+  /**
+   * Parent Run, for a child trial.
+   */
+  readonly parent_run_id?: RunId;
+  /**
+   * Run identity.
+   */
+  readonly run_id: RunId;
+  /**
+   * Display and search name.
+   */
+  readonly run_name?: string;
+  /**
+   * Producing source provenance; absent when none was recorded.
+   */
+  readonly source?: ExperimentSource;
+  /**
+   * When the server started the Run.
+   */
+  readonly started_at: string;
+  /**
+   * Lifecycle status.
+   */
+  readonly status: RunStatus;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface RunSummaryPage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunSummary[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * One path of a Run whose current output is a native Bifrost table.
+ */
+export interface RunTable {
+  /**
+   * Run-relative logical path.
+   */
+  readonly path: string;
+  /**
+   * When the server recorded the reference.
+   */
+  readonly recorded_at: string;
+  /**
+   * Resolved Bifrost table name, for display.
+   */
+  readonly table_name: string;
+  /**
+   * Resolved Bifrost table identity.
+   */
+  readonly table_uid: string;
+}
+
+/**
+ * One bounded page of a tracking read.
+ */
+export interface RunTablePage {
+  /**
+   * The page's items, in the read's order.
+   */
+  readonly items: readonly RunTable[];
+  /**
+   * Continuation of the same read; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * The first rows one Run wrote to a native table output.
+ *
+ * Columns are the author's own, without the identity columns Wyrd manages;
+ * a registered table with no rows still names them.
+ */
+export interface RunTablePreview {
+  /**
+   * Typed columns in table order.
+   */
+  readonly columns: readonly TablePreviewColumn[];
+  /**
+   * Positional rows, at most [`TABLE_PREVIEW_ROWS`].
+   */
+  readonly rows: readonly (readonly JsonValue[])[];
+  /**
+   * Whether the Run wrote more rows than these.
+   */
+  readonly truncated: boolean;
+}
+
+/**
+ * Request to preview the native table a Run currently holds at one path.
+ */
+export interface RunTablePreviewRequest {
+  /**
+   * Exact Run-relative path.
+   */
+  readonly path: string;
+  /**
+   * Table identity the caller saw at that path; a path that now holds
+   * another output is refused.
+   */
+  readonly table_uid: string;
+}
+
+/**
+ * Request for a Run's current native table outputs: a page in path order, or
+ * the one at an exact path.
+ */
+export interface RunTablesRequest {
+  /**
+   * Continuation a previous page returned.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Exact Run-relative path; excludes `cursor`.
+   */
+  readonly path?: string | null;
+}
 
 /**
  * Sample input description for loader-side rehydration.
@@ -14994,6 +15593,11 @@ export interface SocialProvidersResponse {
 }
 
 /**
+ * Direction of a sort.
+ */
+export type SortDirection = "asc" | "desc";
+
+/**
  * Sort direction of one declared physical sort key.
  */
 export type SortDirectionWire = "asc" | "desc";
@@ -15036,6 +15640,20 @@ export interface SourceAnchor {
    * First line, one-based.
    */
   readonly start_line: number;
+}
+
+/**
+ * A filter on a Run's producing source.
+ */
+export interface SourceFilter {
+  /**
+   * Exact producing commit.
+   */
+  readonly commit?: string | null;
+  /**
+   * Exact producing Repository Card.
+   */
+  readonly repository: CardRef;
 }
 
 /**
@@ -15450,6 +16068,24 @@ export interface TableExpirationView {
    * `default`; always `null` for a deployment table.
    */
   readonly tenant_default?: ExpirationHorizon | null;
+}
+
+/**
+ * One column of a native table preview.
+ */
+export interface TablePreviewColumn {
+  /**
+   * Arrow type, as displayed.
+   */
+  readonly data_type: string;
+  /**
+   * Column name.
+   */
+  readonly name: string;
+  /**
+   * Whether the column may hold nulls.
+   */
+  readonly nullable: boolean;
 }
 
 /**

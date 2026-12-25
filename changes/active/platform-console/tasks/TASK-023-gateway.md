@@ -22,7 +22,7 @@ Extend `GatewayAdministration`, usage projections and existing in-memory admissi
 
 3. **ADM-4** — Drive controlled calls. Compare admitted, refused and unpriced results, spend, exhaustion, freshness and historical rates. Supply count and cost together without fetching full panels or additional principal data.
 
-## Execution evidence (code commits `95b228613` and `e516c0971`, base `576cc7bd4`)
+## Execution evidence (code commits `95b228613`, `e516c0971` and `c089c83b8`, base `576cc7bd4`)
 
 | Criterion | Proof |
 |---|---|
@@ -39,7 +39,7 @@ Extend `GatewayAdministration`, usage projections and existing in-memory admissi
 | F-03 | The names batch sends `limit=200`. A stored principal is neither a User nor a Service account in the editor until its kind is known. If it cannot be identified, its id is kept. | The same case stores 102 principals beyond the first page, with a User sorted last. It opens that User's budget while names are held, sees no kind selected, and sees User after release. |
 | F-04 | A save clears a section's draft only if that draft is still the one submitted. The Gateway page owns each section's save beside its draft, so closing the section or opening another Gateway page keeps the save under way. Saves of one section also run one after another, even after leaving Gateway and returning. | The same case edits the section while the reply is held. The edit stays unsaved and the next save stores it. It then holds a save before it is sent, opens Limits and Deployments, returns, and edits: Save stays disabled until the held save finishes, and the newer policy is the one stored. After leaving Gateway and returning, a newer save is not sent until the held one finishes, and is stored last. |
 | F-05 | Budgets accept and show any plain decimal the server stores. Prices convert per million tokens by moving the decimal point in the text. | The same case saves an untouched `0.000001` budget amount. The prices case saves a prefilled `1.2345678901234567` unchanged. |
-| F-06 | A page of principal choices read every account in the workspace. Each table now contributes at most one page through its workspace-and-id index. | All six summary sections report the expected figures at 1 and 51 models, with priced and unpriced calls for each, for one Bifrost statement and no PostgreSQL lookup. The day under test always lies within one UTC month, so the unpriced month holds those calls. The same capture does see the Controls view's lookups. Analyzed plans of every usage statement open only the window's hourly files. A following page skips files holding only earlier models, and a selected deployment skips an hour of the window holding only another deployment's calls. The mid-read test shows the page statement alone, then both enrichments overlapping. `principal_choices_read_only_their_page` analyzes the first page, a later page and a 200-id batch over 80,000 accounts. Every read of either table uses its workspace-and-id index and visits at most 201 rows, counting rows it filters out, and a page has no sort. The batch may sort the at most 200 rows it looked up. `principal_choices_page_and_resolve_referenced_ids` pins one statement at 1, 50 and 200 rows. |
+| F-06 | A page of principal choices read every account in the workspace. Each table now contributes at most one page through its workspace-and-id index. A batch of named ids is looked up by primary key, one id at a time in id order, so no choices read sorts. | All six summary sections report the expected figures at 1 and 51 models, with priced and unpriced calls for each, for one Bifrost statement and no PostgreSQL lookup. The day under test always lies within one UTC month, so the unpriced month holds those calls. The same capture does see the Controls view's lookups. Analyzed plans of every usage statement open only the window's hourly files. A following page skips files holding only earlier models, and a selected deployment skips an hour of the window holding only another deployment's calls. The mid-read test shows the page statement alone, then both enrichments overlapping. `principal_choices_read_only_their_page` analyzes the first page, a later page and a 200-id batch over 80,000 accounts. Pages use only the workspace-and-id index and the batch only the primary key. Each visits at most 201 rows of either table, counting rows it filters out, and no plan has a sort. The test also resolves Users and Service accounts named out of order and twice, and gets each once in id order. `principal_choices_page_and_resolve_referenced_ids` pins one statement at 1, 50 and 200 rows. |
 | F-07 | The Board cases assert the behavior named in the table above, count requests only after traffic settles, and cover the visual matrix. | Board `Gateway pages at every width and theme`. It showed that a long deployment name pushed the narrow Deployments list off the screen. Names now wrap, and the case fails without that wrap. |
 
 The budget editor also says that other eligible fallbacks can still run when a rejecting budget blocks an attempt.
@@ -56,6 +56,11 @@ Results on `e516c0971`, limited to what the second review's corrections affect:
 - Board `Gateway controls two waves, exact amounts and newer edits`, run alone through `mise run test:board:ui`: passed. The full suite was not rerun.
 - `principal_choices_read_only_their_page`: passed. `gateway::usage`: 3 passed.
 - `ui:check` (121 tests) and `fmt:check`: passed. Clippy was not rerun.
+
+Results on `c089c83b8`, limited to the principal choices query:
+
+- `wyrd-sql` `principal_directory` tests, including `principal_choices_read_only_their_page`: 3 passed.
+- `fmt:check` and Clippy `-D warnings` on all targets of `wyrd-sql`: passed.
 
 No migration changed. Admission, settlement and invocation code is unchanged, so no hot-path wait was added.
 

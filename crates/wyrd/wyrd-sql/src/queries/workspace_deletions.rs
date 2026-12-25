@@ -221,6 +221,22 @@ async fn move_status(
         .is_some())
 }
 
+/// Makes the caller's transaction the only one changing `tenant`'s deletion or
+/// holds until it ends, also while there is no deletion row to lock yet.
+///
+/// Every transition takes this before the deletion's own row, so two never
+/// wait for each other. [`request`] takes the same row while reading the name.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the statement.
+async fn lock_workspace(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<(), Error> {
+    sqlx::query("SELECT 1 FROM platform.tenants WHERE data_tenant_id = $1 FOR NO KEY UPDATE")
+        .bind(tenant.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .map(|_| ())
+}
+
 /// Reads a workspace's latest deletion and whether it can still be undone.
 fn deletion_sql() -> String {
     format!(
@@ -336,6 +352,7 @@ pub async fn restore(
     tenant: DataTenantId,
     by: Uuid,
 ) -> Result<Option<WorkspaceDeletionRow>, Error> {
+    lock_workspace(conn, tenant).await?;
     let row = sqlx::query_as(AssertSqlSafe(format!(
         "UPDATE platform.workspace_deletions
             SET state = 'restored', revision = revision + 1, restored_by = $2,
@@ -370,6 +387,7 @@ pub async fn place_hold(
     by: Uuid,
     reason: &str,
 ) -> Result<bool, Error> {
+    lock_workspace(conn, tenant).await?;
     // The pending row's lock orders this against `start_removal`.
     let state: Option<DeletionState> = sqlx::query_scalar(
         "SELECT state FROM platform.workspace_deletions WHERE data_tenant_id = $1 FOR UPDATE",
@@ -399,7 +417,7 @@ pub async fn place_hold(
     .rows_affected()
         > 0;
     if placed {
-        advance_pending(conn, tenant).await?;
+        advance(conn, tenant).await?;
     }
     Ok(placed)
 }
@@ -414,6 +432,7 @@ pub async fn release_hold(
     hold_id: Uuid,
     by: Uuid,
 ) -> Result<bool, Error> {
+    lock_workspace(conn, tenant).await?;
     let released = sqlx::query(
         "UPDATE platform.workspace_holds
             SET released_by = $3, released_at = statement_timestamp()
@@ -427,20 +446,22 @@ pub async fn release_hold(
     .rows_affected()
         > 0;
     if released {
-        advance_pending(conn, tenant).await?;
+        advance(conn, tenant).await?;
     }
     Ok(released)
 }
 
-/// Makes a pending deletion's holds part of a new decision and looks at it now.
+/// Makes changed holds part of a new decision, if a deletion was ever
+/// requested, and looks at it now. An undone one advances too: its journaled
+/// entry has the holds as they were.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects the write.
-async fn advance_pending(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<(), Error> {
+async fn advance(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<(), Error> {
     sqlx::query(
         "UPDATE platform.workspace_deletions
             SET revision = revision + 1, next_attempt_at = statement_timestamp()
-          WHERE data_tenant_id = $1 AND state = 'pending'",
+          WHERE data_tenant_id = $1",
     )
     .bind(tenant.as_uuid())
     .execute(&mut **conn.transaction())
@@ -752,6 +773,7 @@ pub async fn finish_removal(
     tenant: DataTenantId,
     copies: Option<Duration>,
 ) -> Result<bool, Error> {
+    lock_workspace(conn, tenant).await?;
     let finished = sqlx::query(
         "UPDATE platform.workspace_deletions
             SET state = 'removed', revision = revision + 1, removed_at = statement_timestamp(),
@@ -871,6 +893,7 @@ pub async fn reapply(
         deletion.state,
         DeletionState::Removing | DeletionState::Removed
     );
+    lock_workspace(conn, tenant).await?;
     let applied = sqlx::query(
         "INSERT INTO platform.workspace_deletions AS d
                 (data_tenant_id, revision, journaled_revision, origin, state, requested_by,

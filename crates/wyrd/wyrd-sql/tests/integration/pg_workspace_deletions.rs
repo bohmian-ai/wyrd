@@ -490,6 +490,121 @@ mod pg_tests {
         );
     }
 
+    /// A hold being released while the workspace's first deletion is requested
+    /// ends up released in the journal, which keeps the first entry written
+    /// for a revision: a database restored from while the hold was in force
+    /// learns the release, and removal starts.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or the replayed hold is still in force.
+    #[tokio::test]
+    async fn a_release_racing_the_first_request_survives_a_restore() {
+        let source = PgFixture::start().await.expect("fixture starts");
+        let older = PgFixture::start().await.expect("fixture starts");
+        let tenant = populated(&source, "raced").await;
+        older
+            .seed_additional_tenant_with_uuid(tenant, "raced")
+            .await
+            .expect("tenant seeds");
+        let hold = Uuid::now_v7();
+        for fixture in [&source, &older] {
+            assert!(decide!(fixture, |c| deletions::place_hold(
+                &mut c, tenant, hold, hold, "dispute"
+            )));
+        }
+        let kept = async || -> DeletionDecision {
+            decide!(source, |c| deletions::decision(&mut c, tenant)).expect("a decision")
+        };
+
+        let mut release = source
+            .operator_pool()
+            .begin_platform_audited()
+            .await
+            .expect("operator session");
+        assert!(
+            deletions::release_hold(&mut release, tenant, hold, hold)
+                .await
+                .expect("releases")
+        );
+        let requested = std::cell::Cell::new(false);
+        let (first, ()) = tokio::join!(
+            async {
+                request_named(&source, tenant, Some(WINDOW)).await;
+                let first = kept().await;
+                requested.set(true);
+                first
+            },
+            async {
+                // The release commits once the request waits for it, or went by.
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !requested.get() {
+                    // The activity view is otherwise frozen for a transaction.
+                    sqlx::query("SELECT pg_stat_clear_snapshot()")
+                        .execute(&mut **release.transaction())
+                        .await
+                        .expect("snapshot clears");
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                          WHERE datname = current_database()
+                            AND cardinality(pg_blocking_pids(pid)) > 0)",
+                    )
+                    .fetch_one(&mut **release.transaction())
+                    .await
+                    .expect("activity reads");
+                    if waiting {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "the request hangs");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                release.commit().await.expect("commits");
+            }
+        );
+
+        let last = kept().await;
+        let journaled = if last.deletion.revision > first.deletion.revision {
+            last
+        } else {
+            first
+        };
+        assert!(decide!(older, |c| deletions::reapply(&mut c, &journaled)));
+        let held = deletions::holds(older.operator_pool(), tenant).await;
+        assert_eq!(held.expect("holds read"), [], "the release was lost");
+        end_recovery(&older, tenant).await;
+        assert!(matches!(
+            decide!(older, |c| deletions::start_removal(&mut c, tenant)),
+            RemovalStart::Started(_)
+        ));
+    }
+
+    /// A hold placed or released after an undo is a new decision, so it is
+    /// journaled too and never disagrees with the undo's own entry.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or a change keeps the revision.
+    #[tokio::test]
+    async fn a_hold_changed_after_an_undo_is_a_new_decision() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = populated(&fixture, "undone").await;
+        let (by, hold) = (Uuid::now_v7(), Uuid::now_v7());
+        request_named(&fixture, tenant, Some(WINDOW)).await;
+        let undone = decide!(fixture, |c| deletions::restore(&mut c, tenant, by));
+        let undone = undone.expect("undone").revision;
+
+        assert!(decide!(fixture, |c| deletions::place_hold(
+            &mut c, tenant, hold, by, "dispute"
+        )));
+        assert_eq!(read(&fixture, tenant).await.0.revision, undone + 1);
+        assert!(decide!(fixture, |c| deletions::release_hold(
+            &mut c, tenant, hold, by
+        )));
+        let (row, _) = read(&fixture, tenant).await;
+        assert_eq!(
+            (row.revision, row.state),
+            (undone + 2, DeletionState::Restored)
+        );
+    }
+
     /// One pass holds a deletion until its lease ends, and a finished one is
     /// claimed only while its last decision is not kept elsewhere.
     ///

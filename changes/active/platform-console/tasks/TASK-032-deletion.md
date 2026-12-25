@@ -38,6 +38,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 - Removal starts only from `pending`, after the deadline. Under the row's lock it checks again for a hold, a paid period still running, and an unsettled checkout or cycle, and stores which of them stopped it.
 - Removal runs in passes: Bifrost catalog, Postgres rows, objects. A pass can be repeated after a crash. The first pass that removes nothing marks the workspace `removed`. The date its last backup copy expires is a separate field, absent while the operator has not said how long backups are kept.
 - Every decision is also written as a new object outside the database, with every hold and its release. A request, an undo and a hold change are confirmed only once that write succeeded, and irreversible work starts only then.
+- A request, an undo, a hold change, the end of a removal and a replay each lock the workspace's directory row first, so a hold changed while the first deletion is being scheduled is always in the journal, and no two of them wait for each other. A hold changed after an undo is a new decision too.
 - If the write fails the change has still taken effect, but the caller gets a 503 with reason `not_recorded`, and so does every read of the deletion until the background pass has written it, about 15 seconds after the journal is back. An entry that already exists for the same revision must hold the same decision, holds and deadline included; only who was told may differ.
 - At start the server puts back any decision its database lacks, before any role runs. If it cannot read them it does not start.
 - That place is `WYRD_DELETION_JOURNAL_URL` and has no default. Without it the server refuses to schedule a deletion with a 409 naming the setting. If it names the deployment's own bucket or directory, also through a link or a parent directory, or a path that cannot be resolved, the server does not start.
@@ -64,6 +65,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 | 4. Billing and metering | same journey: the billed workspace's operations, provider references, invoices, corrections and use equal the values read before the copy. So do the identity, source, time, bytes, rows and objects of every metered delivery of that workspace and of the unaffected one |
 | 4. No confirmed decision is lost | `only_a_recorded_decision_is_confirmed_and_survives_a_restore`: with the journal broken, a request, an undo and the reads after them answer 503; once recorded, a database restored from before each one learns it |
 | 4. Released holds | `a_lost_decision_is_put_back_as_it_was_made`: a hold in the backup and released afterwards no longer blocks removal |
+| 4. Hold changes racing the first request | `a_release_racing_the_first_request_survives_a_restore`: the release is open while the request runs; the first journal entry per revision is replayed into a database where the hold is in force, and removal starts. `a_hold_changed_after_an_undo_is_a_new_decision` |
 | 4. Fails closed | same journey: a damaged journal entry stops the start |
 | 4. No deletion a restore could undo | `nothing_is_deleted_without_a_separate_journal`; `overlapping_stores_are_recognized`, with links, nested directories and paths that cannot be resolved |
 | Shared removal for operator approval | `an_approved_erasure_removes_one_workspace_only` |
@@ -80,7 +82,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 - The journeys' billed workspace is the pending one. The unaffected workspace has metering but no paid plan.
 - The server can tell that the journal is a separate store, not that the operator never rolls it back. The deployment guide says so.
 - Usage, storage and audit tables, and the billing records, stay until their own retention.
-- A hold on a workspace with no pending deletion is kept outside the database only once a deletion is requested.
+- A hold on a workspace that never had a deletion is kept outside the database only once one is requested.
 - The restore copies a stopped deployment on local storage. It does not exercise a cloud bucket or point-in-time recovery.
 - The "removal running" page is covered by a DOM test, not a browser capture.
 
@@ -136,3 +138,12 @@ After the review fixes:
 | `mise run codegen:check`, `check:deps`, `docs:check`, `fmt:check`, `scripts/check_tenant_isolation.py` | pass |
 | After comparing whole journal entries, rewording the recovery page and dropping an unneeded holds index: `wyrd-sql` deletion tests, `tenant_policy::deletion` journeys, `ui:check` | pass, 6 of 6, 7 of 7 and 181 of 181 |
 | On that same final tree: the clippy, browser and contract commands above | pass |
+
+After the second review (hold changes racing the first request):
+
+| Command | Outcome |
+|---|---|
+| the two new `wyrd-sql` tests before the fix | both fail: the replayed hold is still in force, and the revision stays |
+| `cargo nextest run -p wyrd-sql -E 'test(workspace_deletion)'` | pass, 8 of 8 |
+| `wyrd-testing` journeys `tenant_policy::deletion` | pass, 7 of 7 |
+| Clippy, all targets, `-D warnings`, on `wyrd-sql` and `wyrd-server-platform`; `docs:check`, `fmt:check`, `scripts/check_tenant_isolation.py` | pass |

@@ -16,6 +16,11 @@ use std::time::Duration;
 
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
+use wyrd_auth_oidc::{ClientAuth, IssuerConfigResolver as _, TrustedIssuer};
+use wyrd_kms::{SecretContext, SecretPurpose, SecretScope};
+use wyrd_spec::DataTenantId;
+use wyrd_sql::queries::gateway::gateway_credential_secret;
+use wyrd_sql::queries::operator_connections::{get_connection, list_connections};
 use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
 
@@ -51,6 +56,13 @@ const SWITCH_SECOND_TENANT: &str = "ui-switch-second";
 /// Switch tenant on the same Keycloak issuer and client as
 /// [`SWITCH_KEYCLOAK_TENANT`], for same-issuer cross-tenant refusal.
 const SWITCH_PEER_TENANT: &str = "ui-switch-peer";
+/// Tenant whose Active Keycloak connection is replaced by the second realm.
+const REPLACEMENT_TENANT: &str = "ui-replacement";
+/// Tenant holding a secret with every owner, changed only by [`SECRETS_CASE`].
+const SECRETS_TENANT: &str = "board-secrets";
+/// The Chromium case whose changes [`SecretsWorkspace::verify`] checks at rest.
+const SECRETS_CASE: &str =
+    "Each owner replaces or renews its own stored secret and keeps its settings";
 /// The password of each board/account tenant's local User, `<service>-human`.
 const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
 /// The client-address header trusted ingress supplies.
@@ -68,12 +80,17 @@ const ACCOUNT_CORE_CASES: &[&str] = &[
     "Invitations and direct admin reset codes enforce acceptance, revocation, single use, and no auto-login",
     "Account pages 51 active personal credentials across the 50-row boundary without rediscovery or unrelated counts",
     "Rust deep link, ambiguous cookies, foreign origin mutation, workspace switch, and sign-out enforce embedded host isolation",
+    "Data expiration sets and clears one table rule with one request each and rereads nothing",
+    "Secrets adds, replaces, renews and revokes a provider key without ever showing its value",
+    "Settings security studies hold at 1280, 1440, and 390 in both themes",
 ];
 
 /// Provider-dependent Account cases run under `test:identity:ui`.
 const ACCOUNT_PROVIDER_CASES: &[&str] = &[
     "Mail-backed verified signup, browser-bound discovery, recovery email, and mailed password reset work end-to-end",
     "Provider login verifies advertised order, mandatory SSO, real completion redirect, and sibling broadcast",
+    "Settings security reads fail, retry and recover one at a time",
+    SECRETS_CASE,
 ];
 
 /// Embedded SPA investigation workbench cases (`tests/board.integration.test.ts`).
@@ -260,6 +277,9 @@ const PRODUCTION_AUTH_CASES: &[&str] = &[
     "OIDC-off credential UI",
     "production multi-provider tenant switch",
     "production SSO account settings",
+    "production provider replacement settings",
+    "production required company SSO settings",
+    "A failed policy reread holds back ending company sign-in until it recovers",
 ];
 
 /// Active platform console Chromium cases in `tests/platform.integration.test.ts`.
@@ -944,11 +964,20 @@ async fn production_ui_journey() {
         DEX_ALICE,
     )
     .await;
-    sso_tenant(
+    let peer_owner_key = sso_tenant(
         &srv,
         &server,
         &host,
         SWITCH_PEER_TENANT,
+        keycloak_connection(),
+        KEYCLOAK_ALICE,
+    )
+    .await;
+    let replacement_owner_key = sso_tenant(
+        &srv,
+        &server,
+        &host,
+        REPLACEMENT_TENANT,
         keycloak_connection(),
         KEYCLOAK_ALICE,
     )
@@ -969,6 +998,9 @@ async fn production_ui_journey() {
             "second": SWITCH_SECOND_TENANT,
             "peer": SWITCH_PEER_TENANT,
         },
+        "peerOwnerKey": peer_owner_key,
+        "replacementTenant": REPLACEMENT_TENANT,
+        "replacementOwnerKey": replacement_owner_key,
         "users": {
             "admin": { "username": "alice", "password": "alice-password" },
             "reader": { "username": "bob", "password": "wyrd-test" },
@@ -1440,6 +1472,356 @@ async fn seed_account_tenant(
     })
 }
 
+/// The confidential Keycloak connection of [`SECRETS_TENANT`].
+fn confidential_connection() -> Value {
+    let mut connection = keycloak_connection();
+    connection["client_id"] = json!("wyrd-human-confidential");
+    connection["client_auth"] = json!("SecretPost");
+    connection["client_secret"] = json!("wyrd-human-confidential-secret");
+    connection
+}
+
+/// One stored secret as its owner opens it.
+#[derive(Debug, Clone, PartialEq)]
+struct StoredSecret {
+    /// The nonsecret settings a replacement must keep.
+    settings: Value,
+    /// The opened value.
+    value: Value,
+    /// The envelope bytes at rest.
+    envelope: Vec<u8>,
+}
+
+/// The nonsecret settings and opened client secret of `issuer`.
+///
+/// # Panics
+/// Panics when `issuer` authenticates without a client secret.
+fn issuer_parts(issuer: &TrustedIssuer) -> (Value, Value) {
+    let (method, secret) = match &issuer.client_auth {
+        ClientAuth::SecretPost(secret) => ("post", secret),
+        ClientAuth::SecretBasic(secret) => ("basic", secret),
+        other => panic!("a secret method, got {other:?}"),
+    };
+    let settings = json!({
+        "issuer": issuer.issuer.to_string(),
+        "client_id": issuer.client_id,
+        "audience": issuer.expected_audience,
+        "method": method,
+        "group_role_map": issuer.group_role_map,
+        "default_roles": issuer.default_roles,
+        "claims": format!("{:?}", issuer.claim_mapping),
+    });
+    (settings, json!(secret.expose_secret()))
+}
+
+/// [`SECRETS_TENANT`] with real records of every secret owner, and what each
+/// stored before the browser changed any of them.
+struct SecretsWorkspace {
+    /// The seeded tenant.
+    tenant: DataTenantId,
+    /// Every stored secret at seeding, by name.
+    before: BTreeMap<String, StoredSecret>,
+}
+
+impl SecretsWorkspace {
+    /// Seed two Gateway keys, four notification connections, two trusted
+    /// issuers, and an active confidential company connection with a staged
+    /// replacement at another issuer. Returns the workspace and the fixture
+    /// its browser cases read.
+    ///
+    /// # Panics
+    /// Panics when any owner refuses its record.
+    async fn seed(srv: &WyrdTestServer, server: &str, host: &str) -> (Self, Value) {
+        let mut fixture =
+            seed_account_tenant(srv, server, SECRETS_TENANT, "gamma", 1, false, false).await;
+        let tenant = fixture["dataTenantId"]
+            .as_str()
+            .expect("tenant id")
+            .parse()
+            .expect("valid tenant id");
+        let admin_key = fixture["adminKey"].as_str().expect("admin key").to_owned();
+        activate_connection(
+            server,
+            host,
+            SECRETS_TENANT,
+            &admin_key,
+            confidential_connection(),
+            KEYCLOAK_ALICE,
+        )
+        .await;
+
+        let gateway = |name: &str| {
+            json!({ "name": name, "provider": "openai",
+                "source": { "managed_secret": { "secret": format!("sk-seeded-{name}") } } })
+        };
+        let issuer = |issuer: String, secret: &str| {
+            json!({ "issuer": issuer, "expected_audience": "wyrd", "client_id": "workload-client",
+                "client_auth": "SecretPost", "client_secret": secret,
+                "claim_mapping": { "subject": "sub" }, "principal_kind": "workload" })
+        };
+        let replacement = json!({
+            "issuer": format!("{}-2", keycloak_issuer().trim_end_matches('/')),
+            "client_id": "wyrd-human-replacement", "client_auth": "SecretBasic",
+            "client_secret": "staged-seeded-secret",
+            "claim_mapping": { "subject": "sub", "email": "email" },
+            "group_role_map": { "staged-admins": ["admin"] },
+        });
+        let token = access_token(server, &admin_key).await;
+        for (method, path, body) in [
+            (
+                reqwest::Method::PUT,
+                "/admin/gateway/provider-credentials/gw-renewed",
+                gateway("gw-renewed"),
+            ),
+            (
+                reqwest::Method::PUT,
+                "/admin/gateway/provider-credentials/gw-replaced",
+                gateway("gw-replaced"),
+            ),
+            (
+                reqwest::Method::POST,
+                "/operator-connections",
+                json!({
+                "provider": "slack", "name": "ops-slack", "workspace_id": "T0001",
+                "bot_token": "xoxb-seeded-slack" }),
+            ),
+            (
+                reqwest::Method::POST,
+                "/operator-connections",
+                json!({
+                "provider": "pager_duty", "name": "ops-pager",
+                "integration_key": "seeded-pager-key" }),
+            ),
+            (
+                reqwest::Method::POST,
+                "/operator-connections",
+                json!({
+                "provider": "http", "name": "ops-header", "origin": "https://hooks.example.com",
+                "auth": { "scheme": "header", "name": "X-Api-Key", "value": "seeded-header-value" } }),
+            ),
+            (
+                reqwest::Method::POST,
+                "/operator-connections",
+                json!({
+                "provider": "http", "name": "ops-basic", "origin": "https://basic.example.com",
+                "auth": { "scheme": "basic", "username": "seeded-user", "password": "seeded-password" } }),
+            ),
+            (
+                reqwest::Method::POST,
+                "/admin/trusted-issuers",
+                issuer(keycloak_issuer(), "seeded-issuer-one"),
+            ),
+            (
+                reqwest::Method::POST,
+                "/admin/trusted-issuers",
+                issuer(dex_issuer(), "seeded-issuer-two"),
+            ),
+            (
+                reqwest::Method::PUT,
+                "/identity/oidc/candidate",
+                replacement.clone(),
+            ),
+        ] {
+            let path = format!("/v1/tenants/{SECRETS_TENANT}{path}");
+            call(server, host, &token, method, &path, body).await;
+        }
+
+        let before = Self::read(srv, tenant).await;
+        let mut seeded: Vec<&str> = vec!["staged-seeded-secret"];
+        for stored in before.values() {
+            match &stored.value {
+                Value::Object(parts) => seeded.extend(parts.values().filter_map(Value::as_str)),
+                value => seeded.extend(value.as_str()),
+            }
+        }
+        fixture["seededSecrets"] = json!(seeded);
+        fixture["replacements"] = Self::replacements();
+        fixture["active"] =
+            json!({ "issuer": keycloak_issuer(), "clientId": "wyrd-human-confidential" });
+        fixture["staged"] =
+            json!({ "issuer": replacement["issuer"], "clientId": replacement["client_id"] });
+        fixture["issuers"] = json!({ "replaced": keycloak_issuer(), "renewed": dex_issuer() });
+        (Self { tenant, before }, fixture)
+    }
+
+    /// The value the browser submits for each secret it replaces, by name.
+    fn replacements() -> Value {
+        json!({
+            "gw-replaced": "sk-browser-replacement",
+            "ops-slack": "xoxb-browser-replacement",
+            "ops-header": "browser-header-replacement",
+            "ops-basic": { "username": "browser-user", "password": "browser-password" },
+            "issuer": "browser-issuer-replacement",
+        })
+    }
+
+    /// Open every secret `tenant` stores through the owner that uses it.
+    ///
+    /// # Panics
+    /// Panics when a secret is missing or does not open.
+    async fn read(srv: &WyrdTestServer, tenant: DataTenantId) -> BTreeMap<String, StoredSecret> {
+        let state = srv.state();
+        let kms = state
+            .auth
+            .kms
+            .as_deref()
+            .expect("the server has a key service");
+        let mut stored = BTreeMap::new();
+        let mut conn = srv.tenant_conn_for(tenant).await.expect("tenant conn");
+
+        for name in ["gw-renewed", "gw-replaced"] {
+            let (provider, status, envelope) = gateway_credential_secret(&mut conn, name)
+                .await
+                .expect("credential reads")
+                .expect("credential exists");
+            let envelope = envelope.expect("a managed credential");
+            let opened = kms
+                .open(
+                    &SecretContext {
+                        scope: SecretScope::Tenant(tenant),
+                        purpose: SecretPurpose::GatewayProviderCredential,
+                        owner: name,
+                        authority: &[&provider],
+                        version: None,
+                    },
+                    &envelope,
+                )
+                .await
+                .expect("credential opens");
+            stored.insert(
+                name.to_owned(),
+                StoredSecret {
+                    settings: json!({ "provider": provider, "state": status }),
+                    value: json!(std::str::from_utf8(&opened).expect("a key is UTF-8")),
+                    envelope,
+                },
+            );
+        }
+
+        for view in list_connections(&mut conn, None, None)
+            .await
+            .expect("connections list")
+        {
+            let row = get_connection(&mut conn, view.connection_id)
+                .await
+                .expect("connection reads")
+                .expect("connection exists");
+            let opened = state
+                .operator_secrets
+                .open(tenant, &row)
+                .await
+                .expect("connection opens");
+            let mut value: Value = serde_json::from_slice(&opened).expect("secret is JSON");
+            let kind = value
+                .as_object_mut()
+                .and_then(|parts| parts.remove("kind"))
+                .expect("secret kind");
+            if kind == "token" {
+                value = value["value"].take();
+            }
+            stored.insert(
+                row.view.name.as_str().to_owned(),
+                StoredSecret {
+                    settings: json!({ "id": row.view.connection_id, "config": row.view.config, "status": row.view.status }),
+                    value,
+                    envelope: row.sealed.envelope,
+                },
+            );
+        }
+        conn.commit().await.expect("reads commit");
+
+        for issuer in state
+            .auth
+            .trusted_issuer_resolver
+            .as_ref()
+            .expect("issuer resolver")
+            .trusted_issuers(&tenant)
+            .await
+            .expect("issuers open")
+        {
+            let (settings, value) = issuer_parts(&issuer);
+            let url = issuer.issuer.to_string();
+            let envelope = srv
+                .trusted_issuer_secret_ciphertext(tenant, &url)
+                .await
+                .expect("issuer reads")
+                .expect("issuer stores a secret");
+            stored.insert(
+                url.trim_end_matches('/').to_owned(),
+                StoredSecret {
+                    settings,
+                    value,
+                    envelope,
+                },
+            );
+        }
+
+        let active = state
+            .auth
+            .human_connections
+            .as_ref()
+            .expect("human connections")
+            .active_connection(tenant)
+            .await
+            .expect("active connection opens")
+            .expect("a connection is active");
+        let (mut settings, value) = issuer_parts(&active.trusted);
+        settings["id"] = json!(active.binding.connection_id);
+        settings["revision"] = json!(active.binding.connection_revision);
+        let envelope = srv
+            .human_connection_secret_ciphertext(tenant, "Active")
+            .await
+            .expect("connection reads")
+            .expect("connection stores a secret");
+        stored.insert(
+            "company".to_owned(),
+            StoredSecret {
+                settings,
+                value,
+                envelope,
+            },
+        );
+        stored
+    }
+
+    /// Check what [`SECRETS_CASE`] left at rest: each replaced secret opens to
+    /// the submitted value, each renewed one to its old value in a new
+    /// envelope, and every owner kept its nonsecret settings.
+    ///
+    /// # Panics
+    /// Panics when any stored secret differs.
+    async fn verify(&self, srv: &WyrdTestServer) {
+        let after = Self::read(srv, self.tenant).await;
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            self.before.keys().collect::<Vec<_>>()
+        );
+        let issuer = |url: String| url.trim_end_matches('/').to_owned();
+        let mut replaced = Self::replacements();
+        let submitted = replaced["issuer"].take();
+        replaced[issuer(keycloak_issuer())] = submitted;
+        let renewed = [
+            "gw-renewed".to_owned(),
+            "ops-pager".to_owned(),
+            issuer(dex_issuer()),
+            "company".to_owned(),
+        ];
+        for (name, old) in &self.before {
+            let new = &after[name];
+            assert_eq!(new.settings, old.settings, "{name} keeps its settings");
+            assert_ne!(new.envelope, old.envelope, "{name} is sealed again");
+            if renewed.contains(name) {
+                assert_eq!(new.value, old.value, "{name} keeps its value");
+            } else {
+                assert_eq!(
+                    new.value, replaced[name],
+                    "{name} holds the submitted value"
+                );
+            }
+        }
+    }
+}
+
 /// Direct Rust-served Account, shell, and 003B Board-transfer Chromium journey.
 ///
 /// Runs `tests/account.integration.test.ts` directly against one bound
@@ -1544,6 +1926,7 @@ async fn board_ui_journey() {
         "tenants": tenants,
     });
 
+    let mut secrets = None;
     if let Some(ProviderEnv {
         mailpit: (smtp, api),
         oidc: (kc, dex),
@@ -1896,6 +2279,10 @@ async fn board_ui_journey() {
             "password": KEYCLOAK_ALICE.1,
             "expectedMethods": mandatory_methods,
         });
+        let (workspace, secrets_fixture) =
+            SecretsWorkspace::seed(&srv, &server, &account_host).await;
+        fixture["secretsTenant"] = secrets_fixture;
+        secrets = Some(workspace);
         fixture["providers"] = json!({
             "keycloakIssuer": kc,
             "dexIssuer": dex,
@@ -1959,6 +2346,13 @@ async fn board_ui_journey() {
         })
         .await
     };
+    if result.is_ok() && selected.contains(&SECRETS_CASE) {
+        secrets
+            .as_ref()
+            .expect("the stored-secret workspace is seeded with its providers")
+            .verify(&srv)
+            .await;
+    }
     let board_result = if result.is_err() || selected_board.is_empty() {
         Ok(UiVitestOutcome {
             passed: Vec::new(),

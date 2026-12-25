@@ -27,6 +27,10 @@ import type {
   Confidence,
   ConfigureMailRelayRequest,
   ConfigureSocialProviderRequest,
+  ConnectionActivate,
+  ConnectionInput,
+  ConnectionTestRequest,
+  ConnectionTestResponse,
   ContactRequest,
   ContactVerifyRequest,
   Coverage,
@@ -60,9 +64,12 @@ import type {
   Finding,
   FindingFeedbackPage,
   FindingFeedbackQuery,
+  GatewayViewQuery,
   GetCardResponse,
   HomeServicesRequest,
   HomeServicesResponse,
+  HumanConnectionsResponse,
+  HumanConnectionView,
   InvocationPage,
   IssuedCredential,
   JsonValue,
@@ -70,6 +77,8 @@ import type {
   LoginInitResponse,
   LoginMethodsQuery,
   LoginMethodsResponse,
+  LoginPolicyChange,
+  LoginPolicyView,
   LoginSettings,
   LoginSettingsInput,
   MailSettings,
@@ -103,6 +112,10 @@ import type {
   ObserveTracesSearchResponse,
   ObserveTracesSummaryRequest,
   ObserveTracesSummaryResponse,
+  OperatorConnectionId,
+  OperatorConnectionPage,
+  OperatorConnectionQuery,
+  OperatorConnectionView,
   PasswordChangeRequest,
   PasswordLoginRequest,
   PasswordResetCodeRequest,
@@ -117,13 +130,18 @@ import type {
   PlatformPrincipalQuery,
   PlatformSignInMethods,
   ProofStatusResponse,
+  ProviderCredentialInventory,
+  ProviderCredentialView,
+  ProviderCredentialWrite,
   Publication,
   PublicationPage,
   PublicationSelector,
+  PutTableExpirationRequest,
   RegisterPlatformAdminRequest,
   RegisterPlatformAdminResponse,
   Remediation,
   ReplaceOwnerInvitationRequest,
+  ReplaceTrustedIssuerSecretRequest,
   ReservedTenant,
   ReserveTenantRequest,
   ResolvedShortLink,
@@ -147,12 +165,20 @@ import type {
   SocialProviderView,
   SourceAnchor,
   SuggestedEdit,
+  TableExpirationList,
+  TableExpirationListQuery,
+  TableExpirationView,
+  TenantDefaultRetention,
   TenantListQuery,
   TenantListResponse,
   TraceSpanDetailResponse,
   TraceSpansPageRequest,
   TraceSpansPageResponse,
+  TrustedIssuerPage,
+  TrustedIssuerQuery,
+  TrustedIssuerView,
   UpdateAnalyticsAssetRequest,
+  UpdateOperatorConnectionRequest,
   VerificationDetails,
   VerificationExecutionState,
   VerifierSpec,
@@ -176,7 +202,7 @@ import {
   SpaHttpError,
 } from './problems';
 
-type RequestMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
+type RequestMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -1839,4 +1865,246 @@ export async function postMailTest(body: MailTestRequest): Promise<MailTestRespo
   const raw = expectObject(await sendSameOrigin('POST', '/platform/mail/test', 200, { body }), 200);
   if (typeof raw.accepted !== 'boolean') malformed(200);
   return raw as unknown as MailTestResponse;
+}
+
+/* ── Workspace security settings ───────────────────────────────────────── */
+
+function decodeHumanConnection(value: unknown, status: number): HumanConnectionView {
+  const raw = expectObject(value, status);
+  if (typeof raw.id !== 'string' || typeof raw.revision !== 'number' || typeof raw.issuer !== 'string') malformed(status);
+  return raw as unknown as HumanConnectionView;
+}
+
+function decodeLoginPolicy(value: unknown, status: number): LoginPolicyView {
+  const raw = expectObject(value, status);
+  if (
+    typeof raw.require_company_sso !== 'boolean' ||
+    typeof raw.revision !== 'number' ||
+    typeof raw.users_without_company_identity !== 'number'
+  ) {
+    malformed(status);
+  }
+  return raw as unknown as LoginPolicyView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/identity/oidc/connections` (200). */
+export async function getHumanConnections(tenantKey: string, signal?: AbortSignal): Promise<HumanConnectionsResponse> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/identity/oidc/connections'), 200, { signal }), 200);
+  for (const held of [raw.active, raw.candidate]) if (held) decodeHumanConnection(held, 200);
+  return raw as unknown as HumanConnectionsResponse;
+}
+
+/** `PUT /v1/tenants/{tenantKey}/identity/oidc/candidate` (200). */
+export async function putConnectionCandidate(tenantKey: string, body: ConnectionInput): Promise<HumanConnectionView> {
+  return decodeHumanConnection(await sendSameOrigin('PUT', tenantApi(tenantKey, '/identity/oidc/candidate'), 200, { body }), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test` (200). */
+export async function postConnectionTest(tenantKey: string, body: ConnectionTestRequest): Promise<ConnectionTestResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/identity/oidc/candidate/test'), 200, { body }), 200);
+  if (typeof raw.authorization_url !== 'string') malformed(200);
+  return raw as unknown as ConnectionTestResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/activate` (200). */
+export async function postConnectionActivate(tenantKey: string, body: ConnectionActivate): Promise<HumanConnectionView> {
+  return decodeHumanConnection(await sendSameOrigin('POST', tenantApi(tenantKey, '/identity/oidc/candidate/activate'), 200, { body }), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/identity/oidc/active/deactivate` (204). */
+export async function postDeactivateConnection(tenantKey: string): Promise<void> {
+  await sendSameOrigin('POST', tenantApi(tenantKey, '/identity/oidc/active/deactivate'), 204, { expectEmpty: true });
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/identity/oidc/connections/{id}` (204). */
+export async function deleteHumanConnection(tenantKey: string, id: string): Promise<void> {
+  await sendSameOrigin('DELETE', tenantApi(tenantKey, `/identity/oidc/connections/${encodeURIComponent(id)}`), 204, { expectEmpty: true });
+}
+
+/** `POST /v1/tenants/{tenantKey}/identity/oidc/connections/{id}/renew-encryption` (200). */
+export async function postRenewHumanConnection(tenantKey: string, id: string): Promise<HumanConnectionView> {
+  const path = tenantApi(tenantKey, `/identity/oidc/connections/${encodeURIComponent(id)}/renew-encryption`);
+  return decodeHumanConnection(await sendSameOrigin('POST', path, 200), 200);
+}
+
+/** `GET /v1/tenants/{tenantKey}/identity/login-policy` (200). */
+export async function getLoginPolicy(tenantKey: string, signal?: AbortSignal): Promise<LoginPolicyView> {
+  return decodeLoginPolicy(await sendSameOrigin('GET', tenantApi(tenantKey, '/identity/login-policy'), 200, { signal }), 200);
+}
+
+/** `PUT /v1/tenants/{tenantKey}/identity/login-policy` (200). */
+export async function putLoginPolicy(tenantKey: string, body: LoginPolicyChange): Promise<LoginPolicyView> {
+  return decodeLoginPolicy(await sendSameOrigin('PUT', tenantApi(tenantKey, '/identity/login-policy'), 200, { body }), 200);
+}
+
+function providerCredentialPath(tenantKey: string, name: string, action = ''): string {
+  return tenantApi(tenantKey, `/admin/gateway/provider-credentials/${encodeURIComponent(name)}${action}`);
+}
+
+function decodeProviderCredential(value: unknown, status: number): ProviderCredentialView {
+  const raw = expectObject(value, status);
+  if (typeof raw.name !== 'string' || typeof raw.state !== 'string') malformed(status);
+  return raw as unknown as ProviderCredentialView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/admin/gateway/views/credentials` (200): redacted keys with the deployments naming each. */
+export async function listProviderCredentials(
+  tenantKey: string,
+  query: GatewayViewQuery,
+  signal?: AbortSignal,
+): Promise<ProviderCredentialInventory> {
+  const qs = encodeQuery([
+    ['after', query.after],
+    ['limit', query.limit],
+    ['name', query.name],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/admin/gateway/views/credentials${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.credentials)) malformed(200);
+  return raw as unknown as ProviderCredentialInventory;
+}
+
+/** `PUT /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}` (200): create or replace. */
+export async function putProviderCredential(tenantKey: string, body: ProviderCredentialWrite): Promise<ProviderCredentialView> {
+  return decodeProviderCredential(await sendSameOrigin('PUT', providerCredentialPath(tenantKey, body.name), 200, { body }), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/revoke` (200). */
+export async function postRevokeProviderCredential(tenantKey: string, name: string): Promise<ProviderCredentialView> {
+  return decodeProviderCredential(await sendSameOrigin('POST', providerCredentialPath(tenantKey, name, '/revoke'), 200), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/renew-encryption` (200). */
+export async function postRenewProviderCredential(tenantKey: string, name: string): Promise<ProviderCredentialView> {
+  return decodeProviderCredential(await sendSameOrigin('POST', providerCredentialPath(tenantKey, name, '/renew-encryption'), 200), 200);
+}
+
+function decodeOperatorConnection(value: unknown, status: number): OperatorConnectionView {
+  const raw = expectObject(value, status);
+  if (typeof raw.connection_id !== 'string' || typeof raw.provider !== 'string') malformed(status);
+  return raw as unknown as OperatorConnectionView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/operator-connections` (200). */
+export async function listOperatorConnections(
+  tenantKey: string,
+  query: OperatorConnectionQuery,
+  signal?: AbortSignal,
+): Promise<OperatorConnectionPage> {
+  const qs = encodeQuery([
+    ['limit', query.limit],
+    ['after', query.after],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/operator-connections${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.connections)) malformed(200);
+  return raw as unknown as OperatorConnectionPage;
+}
+
+/** `PATCH /v1/tenants/{tenantKey}/operator-connections/{connectionId}` (200): omitted fields are preserved. */
+export async function patchOperatorConnection(
+  tenantKey: string,
+  id: OperatorConnectionId,
+  body: UpdateOperatorConnectionRequest,
+): Promise<OperatorConnectionView> {
+  const path = tenantApi(tenantKey, `/operator-connections/${encodeURIComponent(id)}`);
+  return decodeOperatorConnection(await sendSameOrigin('PATCH', path, 200, { body }), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/operator-connections/{connectionId}/renew-encryption` (200). */
+export async function postRenewOperatorConnection(tenantKey: string, id: OperatorConnectionId): Promise<OperatorConnectionView> {
+  const path = tenantApi(tenantKey, `/operator-connections/${encodeURIComponent(id)}/renew-encryption`);
+  return decodeOperatorConnection(await sendSameOrigin('POST', path, 200), 200);
+}
+
+function decodeTrustedIssuer(value: unknown, status: number): TrustedIssuerView {
+  const raw = expectObject(value, status);
+  if (typeof raw.issuer !== 'string') malformed(status);
+  return raw as unknown as TrustedIssuerView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/admin/trusted-issuers` (200). */
+export async function listTrustedIssuers(
+  tenantKey: string,
+  query: TrustedIssuerQuery,
+  signal?: AbortSignal,
+): Promise<TrustedIssuerPage> {
+  const qs = encodeQuery([
+    ['secret_only', query.secret_only],
+    ['limit', query.limit],
+    ['after', query.after],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/admin/trusted-issuers${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.issuers)) malformed(200);
+  return raw as unknown as TrustedIssuerPage;
+}
+
+/** `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret?issuer=` (200). */
+export async function putTrustedIssuerSecret(
+  tenantKey: string,
+  issuer: string,
+  body: ReplaceTrustedIssuerSecretRequest,
+): Promise<TrustedIssuerView> {
+  const path = tenantApi(tenantKey, `/admin/trusted-issuers/client-secret${encodeQuery([['issuer', issuer]])}`);
+  return decodeTrustedIssuer(await sendSameOrigin('PUT', path, 200, { body }), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/admin/trusted-issuers/renew-encryption?issuer=` (200). */
+export async function postRenewTrustedIssuer(tenantKey: string, issuer: string): Promise<TrustedIssuerView> {
+  const path = tenantApi(tenantKey, `/admin/trusted-issuers/renew-encryption${encodeQuery([['issuer', issuer]])}`);
+  return decodeTrustedIssuer(await sendSameOrigin('POST', path, 200), 200);
+}
+
+function tableExpirationPath(tenantKey: string, namespace: string, name: string): string {
+  return tenantApi(tenantKey, `/bifrost/tables/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/expiration`);
+}
+
+function decodeTableExpiration(value: unknown, status: number): TableExpirationView {
+  const raw = expectObject(value, status);
+  if (typeof raw.namespace !== 'string' || typeof raw.name !== 'string' || typeof raw.owner !== 'string') malformed(status);
+  return raw as unknown as TableExpirationView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/bifrost/expiration` (200): one bounded page of expirable tables. */
+export async function listTableExpirations(
+  tenantKey: string,
+  query: TableExpirationListQuery,
+  signal?: AbortSignal,
+): Promise<TableExpirationList> {
+  const qs = encodeQuery([
+    ['limit', query.limit],
+    ['cursor', query.cursor],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/bifrost/expiration${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.tables)) malformed(200);
+  return raw as unknown as TableExpirationList;
+}
+
+/** `PUT /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration` (200): a null horizon keeps data indefinitely. */
+export async function putTableExpiration(
+  tenantKey: string,
+  namespace: string,
+  name: string,
+  body: PutTableExpirationRequest,
+): Promise<TableExpirationView> {
+  return decodeTableExpiration(await sendSameOrigin('PUT', tableExpirationPath(tenantKey, namespace, name), 200, { body }), 200);
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration` (200): the table inherits again. */
+export async function deleteTableExpiration(tenantKey: string, namespace: string, name: string): Promise<TableExpirationView> {
+  return decodeTableExpiration(await sendSameOrigin('DELETE', tableExpirationPath(tenantKey, namespace, name), 200), 200);
+}
+
+/** `GET /v1/tenants/{tenantKey}/bifrost/expiration/default` (200). */
+export async function getDefaultRetention(tenantKey: string, signal?: AbortSignal): Promise<TenantDefaultRetention> {
+  return expectObject(
+    await sendSameOrigin('GET', tenantApi(tenantKey, '/bifrost/expiration/default'), 200, { signal }),
+    200,
+  ) as unknown as TenantDefaultRetention;
+}
+
+/** `PUT /v1/tenants/{tenantKey}/bifrost/expiration/default` (200). */
+export async function putDefaultRetention(tenantKey: string, body: TenantDefaultRetention): Promise<TenantDefaultRetention> {
+  return expectObject(
+    await sendSameOrigin('PUT', tenantApi(tenantKey, '/bifrost/expiration/default'), 200, { body }),
+    200,
+  ) as unknown as TenantDefaultRetention;
 }

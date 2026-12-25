@@ -37,10 +37,12 @@ import type {
   GetCardResponse,
   HomeServicesRequest,
   HomeServicesResponse,
+  HumanConnectionsResponse,
   InvocationPage,
   IssuedCredential,
   ListAnalyticsAssetsQuery,
   LoginMethodsResponse,
+  LoginPolicyView,
   ObserveAttributeKeysRequest,
   ObserveAttributeKeysResponse,
   ObserveFilter,
@@ -69,7 +71,9 @@ import type {
   ObserveTracesSearchResponse,
   ObserveTracesSummaryRequest,
   ObserveTracesSummaryResponse,
+  OperatorConnectionPage,
   PanelChart,
+  ProviderCredentialInventory,
   Publication,
   PublicationPage,
   PublicationSelector,
@@ -77,8 +81,11 @@ import type {
   RumExplorer,
   RumExplorerQuery,
   SignupProofResponse,
+  TableExpirationList,
+  TenantDefaultRetention,
   TraceSpanDetailResponse,
   TraceSpansPageResponse,
+  TrustedIssuerPage,
   VerificationDetails,
   VerificationExecutionState,
   VerifyFacetField,
@@ -98,6 +105,7 @@ import {
   getCardByUid,
   getCardInventory,
   getCurrentUserProfile,
+  getDefaultRetention,
   getExecutionDetails,
   getExecutionDrift,
   getExecutionFeedback,
@@ -109,13 +117,19 @@ import {
   getExecutionPublicationText,
   getExecutionReview,
   getExecutionState,
+  getHumanConnections,
   getLoginMethods,
+  getLoginPolicy,
   getRumExplorer,
   getShortLink,
   getTraceSpanDetail,
   listAnalyticsAssets,
   listBifrostTables,
+  listOperatorConnections,
   listPrincipalCredentials,
+  listProviderCredentials,
+  listTableExpirations,
+  listTrustedIssuers,
   postCreateUserCredential,
   postExecuteAnalytics,
   postExecuteDashboard,
@@ -182,6 +196,9 @@ export interface FacetSection {
   readonly next_cursor?: string | null;
 }
 
+/** The owners whose stored secrets are listed one page at a time. */
+export type PagedSecretOwner = 'provider' | 'operator' | 'issuer';
+
 /** Everything that decides a dashboard's results. Layout, titles and descriptions never do. */
 export interface DashboardRunIdentity {
   readonly dashboardId: string;
@@ -216,6 +233,23 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'credentials'] as const,
   credentials: (tenantKey: string, viewerId: string, after: string | null) =>
     ['tenant', tenantKey, viewerId, 'credentials', after ?? ''] as const,
+  // Workspace security settings
+  humanConnections: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'identity', 'connections'] as const,
+  loginPolicy: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'identity', 'login-policy'] as const,
+  /** Every cached page of one stored-secret owner. */
+  secretsPrefix: (tenantKey: string, viewerId: string, owner: PagedSecretOwner) =>
+    ['tenant', tenantKey, viewerId, 'secrets', owner] as const,
+  secrets: (tenantKey: string, viewerId: string, owner: PagedSecretOwner, after: string | null) =>
+    ['tenant', tenantKey, viewerId, 'secrets', owner, after ?? ''] as const,
+  providerCredential: (tenantKey: string, viewerId: string, name: string) =>
+    ['tenant', tenantKey, viewerId, 'secrets', 'provider', { name }] as const,
+  /** Every cached page of table expirations. */
+  tableExpirationsPrefix: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'expiration', 'tables'] as const,
+  tableExpirations: (tenantKey: string, viewerId: string, cursor: string | null) =>
+    ['tenant', tenantKey, viewerId, 'expiration', 'tables', cursor ?? ''] as const,
+  defaultRetention: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'expiration', 'default'] as const,
   // Verify & Execution
   verifySearch: (tenantKey: string, viewerId: string, req: VerifySearchRequest) =>
     ['tenant', tenantKey, viewerId, 'verify', 'search', req] as const,
@@ -459,6 +493,94 @@ export async function revokeViewerCredential(
 ): Promise<void> {
   await deleteUserCredential(tenantKey, viewerId, credentialId);
   await invalidateViewerCredentials(queryClient, tenantKey, viewerId);
+}
+
+/* ── Workspace security settings ───────────────────────────────────────── */
+
+/** Rows one page of notification connections or trusted issuers lists. */
+const SECRET_PAGE_LIMIT = 100;
+
+/** The workspace's Active and Candidate company connections, redacted. */
+export function humanConnectionsQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.humanConnections(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<HumanConnectionsResponse> => getHumanConnections(tenantKey, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Whether company SSO is required, and how many people requiring it would lock out. */
+export function loginPolicyQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.loginPolicy(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<LoginPolicyView> => getLoginPolicy(tenantKey, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Reread how people sign in: the connections, the policy bound to them, and the methods the login page offers. */
+export async function invalidateSignIn(queryClient: QueryClient, tenantKey: string, viewerId: string): Promise<void> {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: queryKeys.humanConnections(tenantKey, viewerId) }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.loginPolicy(tenantKey, viewerId) }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.methods(tenantKey) }),
+  ]);
+}
+
+/** One page of Gateway provider keys, each with the deployments that use it. */
+export function providerCredentialsQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
+  return queryOptions({
+    queryKey: queryKeys.secrets(tenantKey, viewerId, 'provider', after),
+    queryFn: ({ signal }): Promise<ProviderCredentialInventory> => listProviderCredentials(tenantKey, { after }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One Gateway provider key by name, for a link to a key beyond the listed page. */
+export function providerCredentialQueryOptions(tenantKey: string, viewerId: string, name: string) {
+  return queryOptions({
+    queryKey: queryKeys.providerCredential(tenantKey, viewerId, name),
+    queryFn: ({ signal }): Promise<ProviderCredentialInventory> => listProviderCredentials(tenantKey, { name }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One page of notification connections. */
+export function operatorConnectionsQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
+  return queryOptions({
+    queryKey: queryKeys.secrets(tenantKey, viewerId, 'operator', after),
+    queryFn: ({ signal }): Promise<OperatorConnectionPage> =>
+      listOperatorConnections(tenantKey, { limit: SECRET_PAGE_LIMIT, after }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One page of the trusted issuers that hold a client secret. */
+export function trustedIssuersQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
+  return queryOptions({
+    queryKey: queryKeys.secrets(tenantKey, viewerId, 'issuer', after),
+    queryFn: ({ signal }): Promise<TrustedIssuerPage> =>
+      listTrustedIssuers(tenantKey, { secret_only: true, limit: SECRET_PAGE_LIMIT, after }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One server-bounded page of the tables whose data may expire. */
+export function tableExpirationsQueryOptions(tenantKey: string, viewerId: string, cursor: string | null) {
+  return queryOptions({
+    queryKey: queryKeys.tableExpirations(tenantKey, viewerId, cursor),
+    queryFn: ({ signal }): Promise<TableExpirationList> => listTableExpirations(tenantKey, { cursor }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** The workspace's default retention. */
+export function defaultRetentionQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.defaultRetention(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<TenantDefaultRetention> => getDefaultRetention(tenantKey, signal),
+    ...CACHE_TIERS.settings,
+  });
 }
 
 /* ── Verify & Execution Query Options ──────────────────────────────────── */

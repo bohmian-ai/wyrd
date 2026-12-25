@@ -2,25 +2,37 @@
 //!
 //! [`reserve`] pins the quoted terms and holds the workspace's one pending
 //! slot before anything remote happens; [`confirm`] and [`decline`] settle the
-//! operation once. Reserving and confirming both take the workspace's
-//! `wyrd.tenant_policies` row lock first, so a reservation always sees the
-//! term a concurrent confirmation just committed.
+//! operation once. A confirmation starts or extends a monthly cycle in
+//! `wyrd.subscription_cycles`, and [`renew`] opens each following one, on the
+//! original anniversary, with whatever change was scheduled. Every write takes
+//! the workspace's `wyrd.tenant_policies` row lock first, so each decision sees
+//! what a concurrent one just committed, and every change of cycle or plan
+//! mints a policy revision, which outdates quotes read before it.
 // raw-query grep allowlist: the table post-dates the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
-use chrono::{DateTime, Utc};
-use sqlx::postgres::PgRow;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::Deserialize;
 use sqlx::types::Json;
-use sqlx::{Error, FromRow, Row as _};
+use sqlx::{Error, FromRow};
 use uuid::Uuid;
 use wyrd_spec::DataTenantId;
-use wyrd_spec::subscription::SubscriptionPlan;
+use wyrd_spec::accounting::Decimal;
+use wyrd_spec::ids::SubscriptionOperationId;
+use wyrd_spec::subscription::{
+    BillingReceipt, CycleCredit, CycleInvoice, CycleSegment, CycleUndercharge, CycleUsage,
+    ScheduledChange, SubscriptionChange, SubscriptionPlan, SubscriptionQuote,
+};
+use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
 
-use super::tenant_policies::{ResourceWrite, write_resources};
+use super::tenant_policies::{ResourceWrite, advance, write_resources};
 use crate::{OperatorPool, TenantConn};
 
 /// Where one subscription operation stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Deserialize)]
 #[sqlx(type_name = "text", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum OperationState {
     /// Reserved; the authority has not settled it.
     Pending,
@@ -31,7 +43,7 @@ pub enum OperationState {
 }
 
 /// One subscription operation.
-#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, Deserialize)]
 pub struct SubscriptionOperationRow {
     /// Workspace the operation changes.
     pub data_tenant_id: Uuid,
@@ -45,6 +57,9 @@ pub struct SubscriptionOperationRow {
     pub catalog_revision: String,
     /// The pinned terms.
     pub plan: Json<SubscriptionPlan>,
+    /// The pinned price and grant; absent only on a change reserved before
+    /// upgrades existed, which starts its plan.
+    pub quote: Option<Json<SubscriptionQuote>>,
     /// Where it stands.
     pub state: OperationState,
     /// When it was reserved, by the database clock.
@@ -55,7 +70,66 @@ pub struct SubscriptionOperationRow {
     pub ends_at: Option<DateTime<Utc>>,
 }
 
-/// What a reservation pins.
+impl SubscriptionOperationRow {
+    /// The pinned price and grant.
+    #[must_use]
+    pub fn quoted(&self) -> SubscriptionQuote {
+        self.quote.as_ref().map_or_else(
+            || start_quote(&self.plan.0, self.created_at),
+            |quote| quote.0.clone(),
+        )
+    }
+}
+
+/// The quote of a first paid cycle: the whole price for the whole allowance.
+#[must_use]
+pub fn start_quote(plan: &SubscriptionPlan, quoted_at: DateTime<Utc>) -> SubscriptionQuote {
+    SubscriptionQuote {
+        change: SubscriptionChange::Start,
+        quoted_at,
+        amount_due: plan.pricing.base_fee.clone(),
+        added_bytes: plan.included_bytes(),
+        expires_at: None,
+    }
+}
+
+/// One monthly cycle.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, Deserialize)]
+pub struct SubscriptionCycleRow {
+    /// Workspace the cycle belongs to.
+    pub data_tenant_id: Uuid,
+    /// When it began.
+    pub starts_at: DateTime<Utc>,
+    /// Exclusive end.
+    pub ends_at: DateTime<Utc>,
+    /// UTC day and time every renewal keeps.
+    pub anchor_at: DateTime<Utc>,
+    /// Terms from each grant boundary on, never empty.
+    pub segments: Json<Vec<CycleSegment>>,
+    /// Measured use; absent until measured for these segments.
+    pub usage: Option<Json<CycleUsage>>,
+    /// The change that applies at `ends_at`.
+    pub scheduled: Option<Json<ScheduledChange>>,
+    /// The invoice that closed the cycle.
+    pub invoice: Option<Json<CycleInvoice>>,
+    /// Credits of that invoice.
+    pub credits: Json<Vec<CycleCredit>>,
+    /// A shortfall the next invoice adds.
+    pub undercharge: Option<Json<CycleUndercharge>>,
+}
+
+impl SubscriptionCycleRow {
+    /// The terms in effect at the end of the cycle so far.
+    ///
+    /// # Errors
+    /// Returns `RowNotFound` for a cycle without segments, which the table
+    /// refuses to store.
+    pub fn latest(&self) -> Result<&CycleSegment, Error> {
+        self.segments.last().ok_or(Error::RowNotFound)
+    }
+}
+
+/// What a reservation names.
 #[derive(Debug, Clone, Copy)]
 pub struct Quote<'a> {
     /// Client request identity; repeating it continues the same operation.
@@ -68,23 +142,36 @@ pub struct Quote<'a> {
     pub catalog_revision: &'a str,
     /// The quoted plan name.
     pub plan_name: &'a str,
-    /// The quoted terms; absent once the catalog no longer offers them, which
-    /// still lets an operation already reserved continue.
-    pub plan: Option<&'a SubscriptionPlan>,
+    /// When the quote was read.
+    pub quoted_at: DateTime<Utc>,
+}
+
+/// What the caller decides a quote does to the locked subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision<'a> {
+    /// Reserve this paid change at this price.
+    Pay(&'a SubscriptionPlan, SubscriptionQuote),
+    /// The quote needs no payment; the caller schedules it instead.
+    Schedule(&'a SubscriptionPlan),
+    /// The quote no longer holds.
+    Stale,
 }
 
 /// Outcome of [`reserve`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reservation {
+pub enum Reservation<'a> {
     /// The request holds this pending operation, reserved now or before.
     Pending(Box<SubscriptionOperationRow>),
+    /// The quote moves to a cheaper plan, which [`schedule`] records.
+    Schedule(&'a SubscriptionPlan),
+    /// This request already scheduled the change that waits for the end of the
+    /// cycle.
+    Scheduled,
     /// This request's operation already settled.
     Settled,
-    /// Another request's change is pending.
+    /// Another change is pending or scheduled.
     Busy,
-    /// The workspace already has a paid term.
-    Subscribed,
-    /// The policy or the catalog changed since the quote.
+    /// The policy, the catalog or the cycle changed since the quote.
     Stale,
     /// `request_id` already names a different quote.
     Reused,
@@ -94,32 +181,28 @@ pub enum Reservation {
 const LOCK_POLICY_SQL: &str =
     "SELECT revision FROM wyrd.tenant_policies WHERE data_tenant_id = $1 FOR UPDATE";
 
-/// The operations that decide a reservation: this request's own, the pending
-/// one and any paid term.
-const CONTENDERS_SQL: &str = "
-SELECT * FROM wyrd.subscription_operations
- WHERE data_tenant_id = $1 AND request_id = $2
-UNION
-SELECT * FROM wyrd.subscription_operations
- WHERE data_tenant_id = $1 AND state = 'pending'
-UNION
-(SELECT * FROM wyrd.subscription_operations
-  WHERE data_tenant_id = $1 AND state = 'confirmed'
-  ORDER BY starts_at DESC LIMIT 1)";
+/// The operation one request reserved.
+const OWN_SQL: &str = "
+SELECT * FROM wyrd.subscription_operations WHERE data_tenant_id = $1 AND request_id = $2";
 
-/// The policy revision beside the pending operation and the latest paid term:
-/// one row per operation, or one row of nulls when there is neither.
+/// Everything a subscription view needs, in one row: the policy with its limit
+/// sources, the pending operation, the two latest cycles, newest first, and the
+/// workspace's members and standalone storage. The cycles come off their
+/// primary key in order.
 const STATUS_SQL: &str = "
-SELECT p.revision AS policy_revision, o.*
+SELECT p.revision AS policy_revision, statement_timestamp() AS read_at,
+       p.resources, p.operator_resources,
+       (SELECT to_jsonb(o) FROM wyrd.subscription_operations o
+         WHERE o.data_tenant_id = p.data_tenant_id AND o.state = 'pending') AS pending,
+       (SELECT COALESCE(jsonb_agg(c), '[]') FROM (
+           SELECT * FROM wyrd.subscription_cycles
+            WHERE data_tenant_id = p.data_tenant_id
+            ORDER BY starts_at DESC LIMIT 2) c) AS cycles,
+       (SELECT count(*) FROM wyrd.auth_users u
+         WHERE u.data_tenant_id = p.data_tenant_id AND u.status = 'active') AS members,
+       s.standalone_bytes
   FROM wyrd.tenant_policies p
-  LEFT JOIN LATERAL (
-      SELECT * FROM wyrd.subscription_operations
-       WHERE data_tenant_id = p.data_tenant_id AND state = 'pending'
-      UNION ALL
-      (SELECT * FROM wyrd.subscription_operations
-        WHERE data_tenant_id = p.data_tenant_id AND state = 'confirmed'
-        ORDER BY starts_at DESC LIMIT 1)
-  ) o ON true
+  LEFT JOIN wyrd.tenant_storage_summary s ON s.data_tenant_id = p.data_tenant_id
  WHERE p.data_tenant_id = $1";
 
 /// One keyset page of workspaces with a pending operation.
@@ -129,15 +212,53 @@ SELECT data_tenant_id, operation_id FROM wyrd.subscription_operations
  ORDER BY data_tenant_id
  LIMIT $2";
 
-/// Settles a pending operation as paid. The term keeps the UTC day and time it
-/// was paid at, and PostgreSQL's month arithmetic clamps a short month.
+/// One keyset page of workspaces with a cycle the background pass must look at.
+const DUE_SQL: &str = "
+SELECT DISTINCT data_tenant_id FROM wyrd.subscription_cycles
+ WHERE due_at <= statement_timestamp() AND data_tenant_id > $1
+ ORDER BY data_tenant_id
+ LIMIT $2";
+
+/// Takes a workspace's due cycles for one pass, oldest first. A pass that dies
+/// leaves them due again after the lease.
+const CLAIM_SQL: &str = "
+WITH claimed AS (
+    UPDATE wyrd.subscription_cycles SET due_at = statement_timestamp() + $2
+     WHERE data_tenant_id = $1 AND due_at <= statement_timestamp()
+    RETURNING *)
+SELECT * FROM claimed ORDER BY starts_at";
+
+/// The latest cycles of one workspace, newest first.
+const CYCLES_SQL: &str = "
+SELECT * FROM wyrd.subscription_cycles
+ WHERE data_tenant_id = $1 AND starts_at >= $2 ORDER BY starts_at DESC";
+
+/// The cycle one instant falls in: the last to start at or before it.
+const CYCLE_AT_SQL: &str = "
+SELECT * FROM wyrd.subscription_cycles
+ WHERE data_tenant_id = $1 AND starts_at <= $2 ORDER BY starts_at DESC LIMIT 1";
+
+/// Opens the cycle starting at `$2` on the anniversaries of `$3`. The end is
+/// the next anniversary, counted from the anchor's month so that a short month
+/// never moves later ones; PostgreSQL's month arithmetic clamps the day.
+const OPEN_SQL: &str = "
+INSERT INTO wyrd.subscription_cycles
+       (data_tenant_id, starts_at, ends_at, anchor_at, segments, due_at)
+SELECT $1, $2, (a.at + make_interval(months =>
+                 ((extract(year FROM s.at) - extract(year FROM a.at)) * 12
+                  + extract(month FROM s.at) - extract(month FROM a.at))::integer + 1))
+               AT TIME ZONE 'UTC',
+       $3, $4, statement_timestamp()
+  FROM (SELECT $2::timestamptz AT TIME ZONE 'UTC' AS at) s,
+       (SELECT $3::timestamptz AT TIME ZONE 'UTC' AS at) a
+RETURNING *";
+
+/// Settles a pending operation as paid for the terms from `$5` until `$6`.
 const CONFIRM_SQL: &str = "
 UPDATE wyrd.subscription_operations
    SET state = 'confirmed', provider_reference = $3, confirmation_version = $4,
-       settled_at = statement_timestamp(), starts_at = $5,
-       ends_at = (($5 AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC'
- WHERE data_tenant_id = $1 AND operation_id = $2 AND state = 'pending'
-RETURNING *";
+       settled_at = statement_timestamp(), starts_at = $5, ends_at = $6
+ WHERE data_tenant_id = $1 AND operation_id = $2 AND state = 'pending'";
 
 /// Settles a pending operation as refused.
 const DECLINE_SQL: &str = "
@@ -162,7 +283,8 @@ async fn lock_policy(
 }
 
 /// Reserves `tenant`'s one pending subscription change for `quote`, or finds
-/// the one the same request already reserved.
+/// the one the same request already reserved. `decide` prices the quote
+/// against the subscription as it stands under the lock.
 ///
 /// The caller commits before it calls the authority, so the operation survives
 /// a crash and is never inside a transaction that waits on the network.
@@ -170,53 +292,62 @@ async fn lock_policy(
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement or a stored plan no
 /// longer decodes.
-pub async fn reserve(
+pub async fn reserve<'a>(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
     quote: Quote<'_>,
-) -> Result<Reservation, Error> {
-    let Some(revision) = lock_policy(conn, tenant).await? else {
+    decide: impl FnOnce(&SubscriptionStatusRow) -> Decision<'a>,
+) -> Result<Reservation<'a>, Error> {
+    if lock_policy(conn, tenant).await?.is_none() {
         return Ok(Reservation::Stale);
-    };
-    let contenders = sqlx::query_as::<_, SubscriptionOperationRow>(CONTENDERS_SQL)
+    }
+    let own = sqlx::query_as::<_, SubscriptionOperationRow>(OWN_SQL)
         .bind(tenant.as_uuid())
         .bind(quote.request_id)
-        .fetch_all(&mut **conn.transaction())
+        .fetch_optional(&mut **conn.transaction())
         .await?;
-    if let Some(own) = contenders
-        .iter()
-        .find(|row| row.request_id == quote.request_id)
-    {
+    if let Some(own) = own {
         return Ok(
             if own.plan.name != quote.plan_name
                 || own.catalog_revision != quote.catalog_revision
                 || own.expected_revision != quote.expected_revision
+                || own.quoted().quoted_at != quote.quoted_at
             {
                 Reservation::Reused
             } else if own.state == OperationState::Pending {
-                Reservation::Pending(Box::new(own.clone()))
+                Reservation::Pending(Box::new(own))
             } else {
                 Reservation::Settled
             },
         );
     }
-    if contenders
-        .iter()
-        .any(|row| row.state == OperationState::Pending)
-    {
+    let Some(current) = status(conn, tenant).await? else {
+        return Ok(Reservation::Stale);
+    };
+    let scheduled = current.cycle().and_then(|cycle| cycle.scheduled.as_ref());
+    if let Some(scheduled) = scheduled.filter(|own| own.request_id == quote.request_id) {
+        return Ok(if scheduled.plan.name == quote.plan_name {
+            Reservation::Scheduled
+        } else {
+            Reservation::Reused
+        });
+    }
+    if current.pending.is_some() || scheduled.is_some() {
         return Ok(Reservation::Busy);
     }
-    if !contenders.is_empty() {
-        return Ok(Reservation::Subscribed);
-    }
-    let Some(plan) = quote.plan.filter(|_| revision == quote.expected_revision) else {
+    if current.policy_revision != quote.expected_revision {
         return Ok(Reservation::Stale);
+    }
+    let (plan, terms) = match decide(&current) {
+        Decision::Pay(plan, terms) => (plan, terms),
+        Decision::Schedule(plan) => return Ok(Reservation::Schedule(plan)),
+        Decision::Stale => return Ok(Reservation::Stale),
     };
     let row = sqlx::query_as::<_, SubscriptionOperationRow>(
         "INSERT INTO wyrd.subscription_operations
                 (data_tenant_id, operation_id, request_id, created_by_principal_id,
-                 expected_revision, catalog_revision, plan)
-         VALUES ($1, wyrd.uuid_v7(), $2, $3, $4, $5, $6)
+                 expected_revision, catalog_revision, plan, quote)
+         VALUES ($1, wyrd.uuid_v7(), $2, $3, $4, $5, $6, $7)
          RETURNING *",
     )
     .bind(tenant.as_uuid())
@@ -225,56 +356,55 @@ pub async fn reserve(
     .bind(quote.expected_revision)
     .bind(quote.catalog_revision)
     .bind(Json(plan))
+    .bind(Json(terms))
     .fetch_one(&mut **conn.transaction())
     .await?;
     Ok(Reservation::Pending(Box::new(row)))
 }
 
-/// A workspace's policy revision with its pending change and latest paid term.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Everything a subscription view is computed from, read at one instant.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct SubscriptionStatusRow {
     /// Effective policy revision.
     pub policy_revision: Uuid,
+    /// The database clock when it was read.
+    pub read_at: DateTime<Utc>,
+    /// The workspace's own limits.
+    pub resources: Json<TenantResourcePolicyV1>,
+    /// The operator's overrides.
+    pub operator_resources: Json<TenantResourcePolicyV1>,
     /// The change waiting for the authority.
-    pub pending: Option<SubscriptionOperationRow>,
-    /// The latest confirmed operation.
-    pub term: Option<SubscriptionOperationRow>,
+    pub pending: Option<Json<SubscriptionOperationRow>>,
+    /// The two latest cycles, newest first.
+    pub cycles: Json<Vec<SubscriptionCycleRow>>,
+    /// Members with access; one whose access was revoked holds no seat.
+    pub members: i64,
+    /// Latest measured standalone storage.
+    pub standalone_bytes: Option<i64>,
 }
 
-/// Reads `tenant`'s subscription status in one statement; `None` when the
-/// tenant does not exist.
+impl SubscriptionStatusRow {
+    /// The latest cycle; absent for a workspace that never had a paid plan.
+    #[must_use]
+    pub fn cycle(&self) -> Option<&SubscriptionCycleRow> {
+        self.cycles.first()
+    }
+}
+
+/// Reads `tenant`'s subscription in one statement; `None` when the tenant does
+/// not exist.
 ///
 /// # Errors
-/// Returns a SQLx error when Postgres rejects the query or a stored plan no
-/// longer decodes.
+/// Returns a SQLx error when Postgres rejects the query or stored terms no
+/// longer decode.
 pub async fn status(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
 ) -> Result<Option<SubscriptionStatusRow>, Error> {
-    let rows: Vec<PgRow> = sqlx::query(STATUS_SQL)
+    sqlx::query_as(STATUS_SQL)
         .bind(tenant.as_uuid())
-        .fetch_all(&mut **conn.transaction())
-        .await?;
-    let Some(first) = rows.first() else {
-        return Ok(None);
-    };
-    let mut status = SubscriptionStatusRow {
-        policy_revision: first.try_get("policy_revision")?,
-        pending: None,
-        term: None,
-    };
-    for row in &rows {
-        if row.try_get::<Option<Uuid>, _>("operation_id")?.is_none() {
-            continue;
-        }
-        let operation = SubscriptionOperationRow::from_row(row)?;
-        if operation.state == OperationState::Pending {
-            status.pending = Some(operation);
-        } else {
-            status.term = Some(operation);
-        }
-    }
-    Ok(Some(status))
+        .fetch_optional(&mut **conn.transaction())
+        .await
 }
 
 /// Reads one operation of `tenant`.
@@ -324,13 +454,26 @@ pub struct Settlement<'a> {
     pub version: u32,
 }
 
-/// Grants the terms `operation_id` pinned, starting at `confirmed_at`, in the
-/// caller's operator transaction.
+/// The authority's confirmation of one payment.
+#[derive(Debug, Clone)]
+pub struct Payment {
+    /// When it was paid.
+    pub confirmed_at: DateTime<Utc>,
+    /// Tax the authority charged on it, when it says.
+    pub tax: Option<Decimal>,
+    /// Total the authority charged with tax, when it says.
+    pub total: Option<Decimal>,
+}
+
+/// Grants the terms `operation_id` pinned in the caller's operator transaction.
 ///
-/// The plan's default limits, a new policy revision and the settled operation
-/// commit together. Operator overrides and the workspace's own limits are
-/// kept. Returns `false`, changing nothing, when the operation already settled
-/// or does not exist.
+/// A first plan starts a full cycle at the payment, ending any free one there.
+/// An upgrade adds its pinned grant to the cycle it was paid in, from the
+/// payment on; learned of only after a renewal, it also raises the renewed
+/// cycle to the paid plan. The plan's default limits, a new policy revision and
+/// the settled operation commit together. Operator overrides and the
+/// workspace's own limits are kept. Returns `false`, changing nothing, when the
+/// operation already settled or does not exist.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement, including outside
@@ -340,31 +483,405 @@ pub async fn confirm(
     tenant: DataTenantId,
     operation_id: Uuid,
     settlement: Settlement<'_>,
-    confirmed_at: DateTime<Utc>,
+    payment: &Payment,
 ) -> Result<bool, Error> {
-    let Some(revision) = lock_policy(conn, tenant).await? else {
+    if lock_policy(conn, tenant).await?.is_none() {
+        return Ok(false);
+    }
+    let Some(row) = operation(conn, tenant, operation_id)
+        .await?
+        .filter(|row| row.state == OperationState::Pending)
+    else {
         return Ok(false);
     };
-    let Some(row) = sqlx::query_as::<_, SubscriptionOperationRow>(CONFIRM_SQL)
+    let quote = row.quoted();
+    let mut segment = CycleSegment {
+        operation_id: Some(
+            SubscriptionOperationId::new(row.operation_id)
+                .map_err(|error| Error::Decode(Box::new(error)))?,
+        ),
+        effective_at: payment.confirmed_at,
+        plan: row.plan.0.clone(),
+        base_amount: quote.amount_due,
+        added_bytes: quote.added_bytes,
+        receipt: Some(BillingReceipt {
+            provider_reference: settlement.provider_reference.to_owned(),
+            tax: payment.tax.clone(),
+            total: payment.total.clone(),
+            paid_at: Some(payment.confirmed_at),
+        }),
+    };
+    let (starts_at, ends_at) = if quote.change == SubscriptionChange::Start {
+        // Free cycles the payment overlaps give way; a paid one never does.
+        sqlx::query(
+            "DELETE FROM wyrd.subscription_cycles
+                  WHERE data_tenant_id = $1 AND starts_at >= $2
+                    AND segments #>> '{0,plan,pricing,base_fee}' = '0'",
+        )
+        .bind(tenant.as_uuid())
+        .bind(segment.effective_at)
+        .execute(&mut **conn.transaction())
+        .await?;
+        let previous = cycle_at(conn, tenant, DateTime::<Utc>::MAX_UTC).await?;
+        if let Some(previous) = &previous {
+            if previous.latest()?.plan.is_paid() {
+                segment.effective_at = segment.effective_at.max(previous.ends_at);
+            } else {
+                sqlx::query(
+                    "UPDATE wyrd.subscription_cycles
+                            SET ends_at = LEAST(ends_at, $3), due_at = NULL
+                          WHERE data_tenant_id = $1 AND starts_at = $2",
+                )
+                .bind(tenant.as_uuid())
+                .bind(previous.starts_at)
+                .bind(segment.effective_at)
+                .execute(&mut **conn.transaction())
+                .await?;
+            }
+        }
+        let at = segment.effective_at;
+        let cycle = open(conn, tenant, at, at, &segment).await?;
+        (cycle.starts_at, cycle.ends_at)
+    } else {
+        // The authority refuses a payment after the cycle; one it took
+        // anyway still buys what was paid for, in the cycle it was paid in.
+        let Some(cycle) = cycle_at(conn, tenant, payment.confirmed_at).await? else {
+            return Err(Error::RowNotFound);
+        };
+        segment.effective_at = segment.effective_at.max(cycle.latest()?.effective_at);
+        let at = segment.effective_at;
+        let later = cycles(conn, tenant, cycle.ends_at).await?;
+        let mut segments = cycle.segments.0;
+        segments.push(segment);
+        save_segments(conn, tenant, cycle.starts_at, &segments).await?;
+        for renewed in later {
+            let mut segments = renewed.segments.0;
+            for segment in &mut segments {
+                segment.base_amount = row.plan.pricing.base_fee.clone();
+                segment.added_bytes = row.plan.included_bytes();
+                segment.plan = row.plan.0.clone();
+            }
+            save_segments(conn, tenant, renewed.starts_at, &segments).await?;
+        }
+        (at, cycle.ends_at.max(at + TimeDelta::microseconds(1)))
+    };
+    sqlx::query(CONFIRM_SQL)
         .bind(tenant.as_uuid())
         .bind(operation_id)
         .bind(settlement.provider_reference)
         .bind(i64::from(settlement.version))
-        .bind(confirmed_at)
-        .fetch_optional(&mut **conn.transaction())
+        .bind(starts_at)
+        .bind(ends_at)
+        .execute(&mut **conn.transaction())
+        .await?;
+    apply_plan(conn, tenant, &row.plan).await?;
+    renew(conn, tenant).await?;
+    Ok(true)
+}
+
+/// Makes `plan`'s limits the workspace's plan defaults under a new policy
+/// revision; operator overrides and the workspace's own limits are kept.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write or the workspace has no
+/// policy row.
+async fn apply_plan(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    plan: &SubscriptionPlan,
+) -> Result<(), Error> {
+    let revision = lock_policy(conn, tenant).await?.ok_or(Error::RowNotFound)?;
+    write_resources(conn, tenant, revision, ResourceWrite::Plan(&plan.resources))
         .await?
-    else {
+        .map(|_| ())
+        .ok_or(Error::RowNotFound)
+}
+
+/// Opens `tenant`'s cycle at `starts_at` with one segment.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write, including a second
+/// cycle at the same instant.
+async fn open(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    starts_at: DateTime<Utc>,
+    anchor_at: DateTime<Utc>,
+    segment: &CycleSegment,
+) -> Result<SubscriptionCycleRow, Error> {
+    sqlx::query_as(OPEN_SQL)
+        .bind(tenant.as_uuid())
+        .bind(starts_at)
+        .bind(anchor_at)
+        .bind(Json([segment]))
+        .fetch_one(&mut **conn.transaction())
+        .await
+}
+
+/// Replaces one cycle's segments, dropping the use measured for the old ones
+/// and making the cycle due.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write.
+async fn save_segments(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    starts_at: DateTime<Utc>,
+    segments: &[CycleSegment],
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE wyrd.subscription_cycles
+            SET segments = $3, usage = NULL, due_at = statement_timestamp()
+          WHERE data_tenant_id = $1 AND starts_at = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(starts_at)
+    .bind(Json(segments))
+    .execute(&mut **conn.transaction())
+    .await
+    .map(|_| ())
+}
+
+/// The cycle of `tenant` that `at` falls in.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query or a stored cycle no
+/// longer decodes.
+async fn cycle_at(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    at: DateTime<Utc>,
+) -> Result<Option<SubscriptionCycleRow>, Error> {
+    sqlx::query_as(CYCLE_AT_SQL)
+        .bind(tenant.as_uuid())
+        .bind(at)
+        .fetch_optional(&mut **conn.transaction())
+        .await
+}
+
+/// The database clock.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the read.
+async fn clock(conn: &mut TenantConn<'_>) -> Result<DateTime<Utc>, Error> {
+    sqlx::query_scalar("SELECT statement_timestamp()")
+        .fetch_one(&mut **conn.transaction())
+        .await
+}
+
+/// `tenant`'s cycles starting at or after `from`, newest first.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query or a stored cycle no
+/// longer decodes.
+pub async fn cycles(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    from: DateTime<Utc>,
+) -> Result<Vec<SubscriptionCycleRow>, Error> {
+    sqlx::query_as(CYCLES_SQL)
+        .bind(tenant.as_uuid())
+        .bind(from)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// Opens every cycle of `tenant` that has begun, in the caller's operator
+/// transaction: each on the original anniversary with a full allowance, on the
+/// scheduled plan if there is one. A move to the free plan starts its own
+/// anniversary at that boundary. Repeating it changes nothing.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects a statement, including outside an
+/// operator session.
+pub async fn renew(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<(), Error> {
+    if lock_policy(conn, tenant).await?.is_none() {
+        return Ok(());
+    }
+    let Some(mut current) = cycle_at(conn, tenant, DateTime::<Utc>::MAX_UTC).await? else {
+        return Ok(());
+    };
+    let now = clock(conn).await?;
+    while current.ends_at <= now {
+        let last = current.latest()?;
+        let plan = current
+            .scheduled
+            .as_ref()
+            .map_or(&last.plan, |scheduled| &scheduled.plan);
+        let segment = CycleSegment {
+            operation_id: last.operation_id.filter(|_| plan.is_paid()),
+            effective_at: current.ends_at,
+            plan: plan.clone(),
+            base_amount: plan.pricing.base_fee.clone(),
+            added_bytes: plan.included_bytes(),
+            receipt: None,
+        };
+        let anchor = if last.plan.is_paid() && !plan.is_paid() {
+            current.ends_at
+        } else {
+            current.anchor_at
+        };
+        current = open(conn, tenant, current.ends_at, anchor, &segment).await?;
+        apply_plan(conn, tenant, &segment.plan).await?;
+    }
+    Ok(())
+}
+
+/// Schedules `plan` for the end of `tenant`'s current cycle, in the caller's
+/// operator transaction. Returns `false`, changing nothing, when the policy
+/// moved past `quote`, or another change is pending or scheduled.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects a statement, including outside an
+/// operator session.
+pub async fn schedule(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    quote: Quote<'_>,
+    plan: &SubscriptionPlan,
+) -> Result<bool, Error> {
+    if lock_policy(conn, tenant).await? != Some(quote.expected_revision) {
+        return Ok(false);
+    }
+    let Some(current) = status(conn, tenant).await? else {
         return Ok(false);
     };
-    write_resources(
-        conn,
-        tenant,
-        revision,
-        ResourceWrite::Plan(&row.plan.resources),
+    let Some(cycle) = current.cycle().filter(|cycle| {
+        current.pending.is_none() && cycle.scheduled.is_none() && current.read_at < cycle.ends_at
+    }) else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE wyrd.subscription_cycles SET scheduled = $3
+          WHERE data_tenant_id = $1 AND starts_at = $2",
     )
+    .bind(tenant.as_uuid())
+    .bind(cycle.starts_at)
+    .bind(Json(ScheduledChange {
+        schedule_id: Uuid::now_v7(),
+        request_id: quote.request_id,
+        created_by: quote.principal,
+        plan: plan.clone(),
+        created_at: current.read_at,
+    }))
+    .execute(&mut **conn.transaction())
+    .await?;
+    advance(conn, tenant).await?;
+    Ok(true)
+}
+
+/// Drops the change scheduled as `schedule_id` for the end of `tenant`'s
+/// current cycle, in the caller's operator transaction; the cycle, its use and
+/// its grants stay as they are. Returns `false`, changing nothing, when that is
+/// no longer the scheduled one, so nobody undoes a change they never saw, even
+/// one whose client sent the same request id again.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects a statement, including outside an
+/// operator session.
+pub async fn undo(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    schedule_id: Uuid,
+) -> Result<bool, Error> {
+    lock_policy(conn, tenant).await?;
+    let undone = sqlx::query(
+        "UPDATE wyrd.subscription_cycles SET scheduled = NULL
+          WHERE data_tenant_id = $1 AND scheduled->>'schedule_id' = $2::text
+            AND ends_at > statement_timestamp()",
+    )
+    .bind(tenant.as_uuid())
+    .bind(schedule_id.to_string())
+    .execute(&mut **conn.transaction())
     .await?
-    .map(|_| true)
-    .ok_or(Error::RowNotFound)
+    .rows_affected()
+        > 0;
+    if undone {
+        advance(conn, tenant).await?;
+    }
+    Ok(undone)
+}
+
+/// Lists at most `limit` workspaces after `after` with a cycle to look at, in
+/// workspace order.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+// tenant-isolation: cross-tenant OperatorPool
+pub async fn due(operator: &OperatorPool, after: Uuid, limit: i64) -> Result<Vec<Uuid>, Error> {
+    sqlx::query_scalar(DUE_SQL)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(operator.pool())
+        .await
+}
+
+/// Opens the cycles `tenant` has begun, then takes its due ones for one pass,
+/// oldest first, in the caller's operator transaction. Another pass finds them
+/// again only after `lease`.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects a statement.
+pub async fn claim(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    lease: Duration,
+) -> Result<Vec<SubscriptionCycleRow>, Error> {
+    renew(conn, tenant).await?;
+    sqlx::query_as(CLAIM_SQL)
+        .bind(tenant.as_uuid())
+        .bind(lease)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// Locks `tenant`'s policy row, as every subscription write does, and reads the
+/// cycles starting at or after `from`, oldest first, with the database clock.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects a statement or a stored cycle no
+/// longer decodes.
+pub async fn lock_cycles(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    from: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, Vec<SubscriptionCycleRow>), Error> {
+    lock_policy(conn, tenant).await?;
+    let mut found = cycles(conn, tenant, from).await?;
+    found.reverse();
+    Ok((clock(conn).await?, found))
+}
+
+/// Stores what a background pass measured and billed for `cycle`, whose lock
+/// [`lock_cycles`] holds, and looks at it again after `next` and at its end;
+/// `None` closes it.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write, including outside an
+/// operator session.
+pub async fn save(
+    conn: &mut TenantConn<'_>,
+    cycle: &SubscriptionCycleRow,
+    next: Option<Duration>,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE wyrd.subscription_cycles
+            SET usage = $3, invoice = $4, credits = $5, undercharge = $6,
+                due_at = CASE WHEN $7::interval IS NOT NULL THEN
+                    LEAST(statement_timestamp() + $7,
+                          CASE WHEN ends_at > statement_timestamp() THEN ends_at END) END
+          WHERE data_tenant_id = $1 AND starts_at = $2",
+    )
+    .bind(cycle.data_tenant_id)
+    .bind(cycle.starts_at)
+    .bind(&cycle.usage)
+    .bind(&cycle.invoice)
+    .bind(&cycle.credits)
+    .bind(&cycle.undercharge)
+    .bind(next)
+    .execute(&mut **conn.transaction())
+    .await
+    .map(|_| ())
 }
 
 /// Settles `operation_id` as refused in the caller's operator transaction,
@@ -400,12 +917,12 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{CONTENDERS_SQL, PENDING_SQL, STATUS_SQL};
+    use super::{CYCLE_AT_SQL, DUE_SQL, OWN_SQL, PENDING_SQL, STATUS_SQL};
 
-    /// Status, reservation and the reconciler's page each seek their rows
+    /// Status, reservation and the background pages each seek their rows
     /// through a tenant-leading index, with 5,000 workspaces holding settled
-    /// history and one holding 200 settled operations. The latest term comes
-    /// off its index in order, so history never adds a sort.
+    /// history and one holding 200 cycles. The latest cycles come off their key
+    /// in order, so history never adds a sort.
     ///
     /// # Panics
     /// Panics when the fixture, seeding or `EXPLAIN` fails, or a plan scans
@@ -430,13 +947,20 @@ mod pg_tests {
                     statement_timestamp() - make_interval(days => g),
                     statement_timestamp() + interval '1 day'
                FROM t, generate_series(1, CASE WHEN t.n = 1 THEN 200 ELSE 4 END) g;
+             INSERT INTO wyrd.subscription_cycles
+                    (data_tenant_id, starts_at, ends_at, anchor_at, segments, due_at)
+             SELECT data_tenant_id, starts_at, starts_at + interval '1 hour', starts_at, '[{}]',
+                    CASE WHEN starts_at > statement_timestamp() - interval '2 days'
+                         THEN statement_timestamp() + interval '1 hour' END
+               FROM wyrd.subscription_operations;
              INSERT INTO wyrd.subscription_operations
                     (data_tenant_id, operation_id, request_id, created_by_principal_id,
                      expected_revision, catalog_revision, plan)
              SELECT data_tenant_id, wyrd.uuid_v7(), wyrd.uuid_v7(), wyrd.uuid_v7(),
                     wyrd.uuid_v7(), 'r', '{}'
                FROM platform.tenants WHERE slug LIKE 'plan-%0';
-             ANALYZE wyrd.subscription_operations; ANALYZE wyrd.tenant_policies;",
+             ANALYZE wyrd.subscription_operations; ANALYZE wyrd.tenant_policies;
+             ANALYZE wyrd.subscription_cycles;",
         )
         .execute(&mut *tx)
         .await
@@ -448,16 +972,19 @@ mod pg_tests {
         .fetch_one(&mut *tx)
         .await
         .expect("busiest workspace");
-        for (name, sql, sorted) in [
-            ("status", STATUS_SQL, false),
-            ("contenders", CONTENDERS_SQL, true),
-            ("pending", PENDING_SQL, false),
+        for (name, sql) in [
+            ("status", STATUS_SQL),
+            ("own", OWN_SQL),
+            ("cycle", CYCLE_AT_SQL),
+            ("pending", PENDING_SQL),
+            ("due", DUE_SQL),
         ] {
             let sql = AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {sql}"));
             let query = sqlx::query_scalar::<_, Value>(sql);
             let plan = match name {
                 "status" => query.bind(busiest),
-                "contenders" => query.bind(busiest).bind(Uuid::now_v7()),
+                "own" => query.bind(busiest).bind(Uuid::now_v7()),
+                "cycle" => query.bind(busiest).bind(chrono::Utc::now()),
                 _ => query.bind(Uuid::nil()).bind(64_i64),
             }
             .fetch_one(&mut *tx)
@@ -465,8 +992,12 @@ mod pg_tests {
             .expect(name)
             .to_string();
             assert!(!plan.contains("Seq Scan"), "{name} scans: {plan}");
-            // UNION removes duplicates among at most three rows.
-            assert!(sorted || !plan.contains("\"Sort\""), "{name} sorts: {plan}");
+            // A settlement finds one cycle among a workspace's few; sorting
+            // them costs it nothing.
+            assert!(
+                name == "cycle" || !plan.contains("\"Sort\""),
+                "{name} sorts: {plan}"
+            );
         }
     }
 }

@@ -33,9 +33,8 @@ use wyrd_spec::DataTenantId;
 
 use wyrd_spec::auth::{CreateTenantRequest, SecretBearer, Sha256Hex, TenantHumanAdmin};
 use wyrd_spec::subscription::{
-    StartSubscriptionRequest, StartSubscriptionResponse, SubscriptionStatus,
+    ChangeSubscriptionRequest, ChangeSubscriptionResponse, SubscriptionPlan, SubscriptionStatus,
 };
-use wyrd_spec::tenant_policy::TenantResourcePolicyV1;
 use wyrd_spec::verification::execution::{EvidenceFile, EvidencePlanRequest, EvidencePlanResponse};
 use wyrd_sql::WyrdPostgres;
 use wyrd_sql::dsn::ResolvedDsns;
@@ -164,7 +163,10 @@ async fn seed() -> Result<(), Failure> {
             })
             .await?;
         let admin = client(created.admin.credential.expose().to_owned().into())?;
-        if fixture_catalog().plan(slug).is_some() {
+        if fixture_catalog()
+            .plan(slug)
+            .is_some_and(SubscriptionPlan::is_paid)
+        {
             price(&postgres, created.tenant.id, slug).await?;
             subscribe(&admin, slug).await?;
         } else {
@@ -184,19 +186,12 @@ async fn seed() -> Result<(), Failure> {
     Ok(())
 }
 
-/// Give a workspace the free fixture's limits: 5 GiB of ingress a month, 1 GiB
-/// of standalone storage and one member, all refused beyond.
+/// Give a workspace the free fixture plan's limits.
 ///
 /// # Errors
 /// Returns the failure when the policy cannot be written.
 async fn limit_free(postgres: &WyrdPostgres, tenant: DataTenantId) -> Result<(), Failure> {
-    let limits: TenantResourcePolicyV1 = serde_json::from_value(json!({
-        "bifrost_ingress": {
-            "period": "calendar_month_utc", "bytes": 5_u64 << 30, "on_exhaustion": "reject"
-        },
-        "object_storage": { "bytes": 1_u64 << 30, "on_exhaustion": "reject" },
-        "member_limit": 1,
-    }))?;
+    let limits = fixture_catalog().free.resources;
     let operator = postgres.operator_pool().ok_or("no operator login")?;
     let mut conn = operator.begin_platform_audited().await?;
     let current = tenant_policy(&mut conn, tenant)
@@ -248,22 +243,25 @@ async fn price(postgres: &WyrdPostgres, tenant: DataTenantId, name: &str) -> Res
 async fn subscribe(admin: &WyrdClient, slug: &str) -> Result<(), Failure> {
     let path = format!("/v1/tenants/{slug}/tenant/subscription");
     let status: SubscriptionStatus = admin.request_json(Method::GET, &path, None::<&()>).await?;
-    let started: StartSubscriptionResponse = admin
+    let started: ChangeSubscriptionResponse = admin
         .request_json(
             Method::POST,
             &path,
-            Some(&StartSubscriptionRequest {
+            Some(&ChangeSubscriptionRequest {
                 request_id: Uuid::new_v4(),
                 plan: slug.to_owned(),
                 catalog_revision: status.catalog_revision,
                 expected_revision: status.policy_revision,
+                quoted_at: status.quoted_at,
+                acknowledge_shorter_retention: true,
             }),
         )
         .await?;
+    let checkout = started.checkout.ok_or("the plan needs no payment")?;
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?
-        .post(format!("{}/settle", started.checkout_url))
+        .post(format!("{}/settle", checkout.url))
         .form(&[("outcome", "confirm")])
         .send()
         .await?

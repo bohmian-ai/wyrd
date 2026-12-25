@@ -31,6 +31,7 @@ use wyrd_server_http::middleware::authenticate::{
     private_responses, require_authenticated, require_bifrost_authenticated,
     require_otlp_authenticated, require_tenant_authenticated, require_tenant_route,
 };
+use wyrd_server_http::middleware::seat_limit::require_seats;
 use wyrd_server_platform::{
     admin_router, auth_router, identity_router, operator_connections_router,
     permissions_catalog_router, platform_auth_router, platform_console_router,
@@ -73,12 +74,21 @@ pub fn build_router(state: AppState) -> Router {
     //
     // Both product groups are mounted under `/v1/tenants/{tenantKey}`, and
     // inside each group's authentication layer `require_tenant_route` refuses
-    // a key that is not the verified caller's own tenant before any handler.
+    // a key that is not the verified caller's own tenant before any handler,
+    // then `require_seats` refuses a normal write of a workspace over its
+    // plan's seats.
     let auth = AuthHandles::from_ref(&state);
     let tenant_route = || middleware::from_fn_with_state(auth.clone(), require_tenant_route);
+    let seats = || {
+        middleware::from_fn_with_state(
+            (auth.clone(), Arc::clone(&state.tenant_policies)),
+            require_seats,
+        )
+    };
     let bifrost_group: OpenApiRouter<()> = OpenApiRouter::new()
         .merge(bifrost_router(state.analytics().clone()))
         .merge(query_router(state.analytics().clone()))
+        .layer(seats())
         .layer(tenant_route())
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -110,6 +120,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(gateway_router(state.gateway_state().clone()))
         .merge(github_router(state.github_state().clone()))
         .merge(verification_router(state.verification_state().clone()))
+        .layer(seats())
         .layer(tenant_route())
         .layer(middleware::from_fn_with_state(
             auth.clone(),

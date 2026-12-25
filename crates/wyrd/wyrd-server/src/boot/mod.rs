@@ -894,6 +894,7 @@ impl AppState {
                 "subscription_reconcile",
                 Box::pin(wyrd_server_platform::subscription_reconcile_worker(
                     self.platform_state().clone(),
+                    self.subscription_meter(),
                     shutdown.clone(),
                 )),
             ));

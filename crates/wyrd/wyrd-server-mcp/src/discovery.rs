@@ -111,6 +111,41 @@ impl Operation {
     }
 }
 
+/// Writes a workspace over its plan's seats keeps, as the HTTP surface's
+/// `STILL_AVAILABLE` keeps their routes: ending accepted work, cleanup, and
+/// keeping access and secrets under control.
+const STILL_AVAILABLE: &[&str] = &[
+    wyrd_server_registry::mcp_tools::experiments::END,
+    gateway::DELETE_CREDENTIAL,
+    gateway::DELETE_DEPLOYMENT,
+    gateway::DELETE_FALLBACK,
+    gateway::DELETE_GOVERNANCE,
+    gateway::REVOKE_CREDENTIAL,
+    github::DISCONNECT,
+    operators::DISABLE,
+    principals::ADD_GROUP_MEMBER,
+    principals::BIND,
+    principals::CREATE_GROUP,
+    principals::DELETE_GROUP,
+    principals::DELETE_ROLE,
+    principals::PUT_ROLE,
+    principals::REMOVE_GROUP_MEMBER,
+    principals::REVOKE_CREDENTIAL,
+    principals::SET_WORKLOAD_RESTRICTION,
+    principals::UNBIND,
+    verification::CANCEL,
+    verification::DECIDE_APPROVAL,
+];
+
+/// Whether operation `name` is a normal write, refused to a workspace over its
+/// plan's seats; every write is unless [`STILL_AVAILABLE`] names it.
+pub(super) fn needs_seats(name: &str) -> bool {
+    operations()
+        .get(name)
+        .is_some_and(|(entry, _)| entry.effect == Effect::Write)
+        && !STILL_AVAILABLE.contains(&name)
+}
+
 /// The tool that invokes operation `name` of `effect`.
 fn invoke_with(name: &str, effect: Effect) -> &'static str {
     match (DIRECT.iter().find(|&&direct| direct == name), effect) {
@@ -515,6 +550,10 @@ mod tests {
         }
         for name in DIRECT {
             assert!(catalog.get(name).is_some(), "{name}");
+        }
+        for name in super::STILL_AVAILABLE {
+            let kept = catalog.get(name).map(|(entry, _)| entry.effect);
+            assert_eq!(kept, Some(Effect::Write), "{name}");
         }
         for name in [super::SEARCH, super::DESCRIBE, super::READ, super::WRITE] {
             assert!(catalog.get(name).is_none(), "{name}");

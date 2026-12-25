@@ -27,12 +27,14 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::gateway::GatewayGovernancePolicy;
 use wyrd_spec::ids::TenantPolicyRevisionId;
+use wyrd_spec::subscription::SubscriptionTerm;
 use wyrd_spec::tenant_policy::{
     OperatorResourcesView, PutTenantResourcesRequest, ResourceUsage, TableRetentionRule,
     TenantPolicyDocument, TenantPolicyError, TenantPolicyRevision, TenantPolicyV1,
     TenantResourcesRevision, UsagePricingDocument, UsagePricingRevision, UsagePricingSchedule,
 };
 use wyrd_spec::vala::expiration::ExpirationHorizon;
+use wyrd_sql::queries::subscriptions;
 use wyrd_sql::queries::tenant_policies::{
     OperatorPolicyRow, ResourceWrite, TenantPolicyRow, operator_policy, put_usage_pricing,
     tenant_policy, usage_pricing_schedule, write_resources,
@@ -223,7 +225,7 @@ async fn read_operator_resources(
         .commit()
         .await
         .map_err(unavailable)?;
-    let (row, (default_retention, rules)) = operator_sections(&state, tenant).await?;
+    let (row, (default_retention, rules), subscription) = operator_sections(&state, tenant).await?;
     let OperatorPolicyRow {
         entry,
         effective_from,
@@ -242,6 +244,7 @@ async fn read_operator_resources(
         .map_or_else(ResourceUsage::default, |measured| ResourceUsage {
             ingress_day: measured.ingress_day,
             ingress_month: measured.ingress_month,
+            ingress_cycle: measured.ingress_cycle,
             storage: measured.storage,
         });
     Ok(Json(OperatorResourcesView {
@@ -252,6 +255,7 @@ async fn read_operator_resources(
         resources,
         budgets,
         usage,
+        subscription,
     }))
 }
 
@@ -579,10 +583,11 @@ async fn tenant_sections(
     Err(unavailable("tenant policy kept changing during the read"))
 }
 
-/// The tenant's rules and measurements and the operator's retention
-/// ceilings, as of one committed revision.
+/// The tenant's rules and measurements, the operator's retention ceilings and,
+/// where plans are sold, the subscription's current cycle, as of one committed
+/// revision.
 ///
-/// The two statements run together, each on its own operator transaction,
+/// The statements run together, each on its own operator transaction,
 /// and each names the revision its snapshot saw. Every section writer
 /// advances the revision in the transaction that changes its section, so
 /// equal revisions prove one policy; unequal ones mean a write landed
@@ -594,10 +599,17 @@ async fn tenant_sections(
 async fn operator_sections(
     state: &PlatformState,
     tenant: DataTenantId,
-) -> Result<(OperatorPolicyRow, table_expiration::OperatorRetention), WyrdError> {
+) -> Result<
+    (
+        OperatorPolicyRow,
+        table_expiration::OperatorRetention,
+        Option<SubscriptionTerm>,
+    ),
+    WyrdError,
+> {
     let operator = operator_pool(state)?;
     for _ in 0..SECTION_READ_ATTEMPTS {
-        let (row, (revision, retention)) = tokio::try_join!(
+        let (row, (revision, retention), subscription) = tokio::try_join!(
             async {
                 let mut conn = operator
                     .begin_platform_audited()
@@ -617,9 +629,33 @@ async fn operator_sections(
                     .await
                     .map_err(unavailable)
             },
+            // Read only where plans are sold.
+            async {
+                if state.subscriptions.is_none() {
+                    return Ok(None);
+                }
+                let mut conn = operator
+                    .begin_platform_audited()
+                    .await
+                    .map_err(unavailable)?;
+                let row = subscriptions::status(&mut conn, tenant)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(row)
+            },
         )?;
         if revision == Some(row.entry.revision) {
-            return Ok((row, retention));
+            if let Some(subscription) = &subscription
+                && subscription.policy_revision != row.entry.revision
+            {
+                continue;
+            }
+            let term = subscription
+                .as_ref()
+                .map(super::cycles::term)
+                .transpose()?
+                .flatten();
+            return Ok((row, retention, term));
         }
     }
     Err(unavailable("tenant policy kept changing during the read"))

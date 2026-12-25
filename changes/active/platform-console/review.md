@@ -293,3 +293,19 @@ and reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
 `check:tenant-isolation`, clippy on touched crates,
 `migrations_apply_and_are_idempotent`, and `pg_openapi_contract`. Evidence is
 recorded in [TASK-017-delivery-history.md](tasks/TASK-017-delivery-history.md).
+
+## TASK-030 · Plans
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `0e3be145e4` (base `902f5b23eb`, Round-1 `1ed5d4e862`,
+Round-2 `6db7ddf31e`, Round-3 `1a3259c043`) after closing `STORE-1` via
+maintainer-approved PR `#288` (`902f5b23eb`), enforcing HTTP and MCP seat write
+restrictions with recovery (`seat_limit.rs`), separating accrued/invoiced/paid
+renewal amounts with hourly unpaid-invoice follow-up, binding scheduled-change
+Undo to server-minted `schedule_id`, targeting credits to the charging invoice,
+carrying provider-supplied tax/total and contributing plan attribution on
+equal-rate aggregated excess lines, pinning hosted 1-statement status and
+3-statement operator reads, confirming zero added or moved production hot-path
+waits, and verifying `VIS-1` / `AC-1` against the approved Usage, Billing,
+Lifecycle, and Quota studies across 108 Playwright captures. Evidence is
+recorded in [TASK-030-plans.md](tasks/TASK-030-plans.md).

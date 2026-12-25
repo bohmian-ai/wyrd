@@ -39,7 +39,7 @@ mod signup;
 mod stored_secrets;
 
 /// Tenant resource policy over its tenant and platform routes.
-mod tenant_policy;
+pub(crate) mod tenant_policy;
 
 /// The one header every Wyrd plane authenticates on.
 ///

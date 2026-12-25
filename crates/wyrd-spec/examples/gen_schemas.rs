@@ -167,7 +167,7 @@ use wyrd_spec::storage::{
     UploadPlan, VerificationGuarantee, WireProtocol,
 };
 use wyrd_spec::subscription::{
-    StartSubscriptionRequest, StartSubscriptionResponse, SubscriptionStatus,
+    ChangeSubscriptionRequest, ChangeSubscriptionResponse, SubscriptionStatus,
 };
 use wyrd_spec::tenant_policy::{
     OperatorResourcesView, PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision,
@@ -756,8 +756,8 @@ fn contracts() -> Value {
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
         (OperatorResourcesView, Spa, Output),
-        (StartSubscriptionRequest, Spa, Input),
-        (StartSubscriptionResponse, Spa, Output),
+        (ChangeSubscriptionRequest, Spa, Input),
+        (ChangeSubscriptionResponse, Spa, Output),
         (SubscriptionStatus, Spa, Output),
         (PutTenantResourcesRequest, Both, SplitInput),
         (TenantResourcesRevision, Sdk, Output),

@@ -34,7 +34,7 @@ use super::{
 };
 
 /// Hosted subscription changes against a loopback billing authority.
-mod subscription;
+pub(crate) mod subscription;
 
 /// Sends one tenant-plane request as `jwt` and returns its status and body.
 ///
@@ -1452,14 +1452,16 @@ async fn policy_reads_return_one_revision_while_retention_changes() {
     );
 }
 
-/// The operator read's two statements wait together at a lock both need, so
-/// neither starts only after the other answered.
+/// The operator read's three statements on a deployment that sells plans wait
+/// together at locks they need, so none starts only after another answered.
 ///
 /// # Panics
 /// Panics when one statement waits alone or the released read fails.
 #[tokio::test]
 async fn the_operator_read_is_one_wave() {
+    let simulator = wyrd_testing::billing::BillingSimulator::start().expect("the simulator starts");
     let srv = WyrdTestServer::builder()
+        .with_billing_for_test(&simulator)
         .with_public_url_for_test(super::SOCIAL_ORIGIN)
         .start_in_process()
         .await

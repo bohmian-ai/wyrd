@@ -192,13 +192,16 @@ mod tests {
         );
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("catalog.json");
-        std::fs::write(
-            &path,
-            r#"{"revision":"r1","plans":[{"name":"team","label":"Team","pricing":{
-                "currency":"USD","base_fee":"49","bifrost_ingress":{"included_bytes":1,
-                "overage":{"amount":"1","per_bytes":1073741824}}},"resources":{}}]}"#,
-        )
-        .expect("catalog writes");
+        let plan = |name: &str, fee: &str, rate: &str| {
+            serde_json::json!({ "name": name, "label": name, "resources": {}, "pricing": {
+                "currency": "USD", "base_fee": fee, "bifrost_ingress": { "included_bytes": 1,
+                "overage": { "amount": rate, "per_bytes": 1_073_741_824 } } } })
+        };
+        let catalog = |plans: &[serde_json::Value]| {
+            serde_json::json!({ "revision": "r1", "free": plan("free", "0", "0"), "plans": plans })
+                .to_string()
+        };
+        std::fs::write(&path, catalog(&[plan("team", "49", "1")])).expect("catalog writes");
         let settings = complete(&path)
             .resolve(true)
             .expect("complete")
@@ -208,7 +211,7 @@ mod tests {
         }
 
         let broken = dir.path().join("empty.json");
-        std::fs::write(&broken, r#"{"revision":"r1","plans":[]}"#).expect("catalog writes");
+        std::fs::write(&broken, catalog(&[])).expect("catalog writes");
         let defects: [(&str, Change); 9] = [
             ("authority_origin", |c, _| c.authority_origin = None),
             ("authority_origin", |c, _| {

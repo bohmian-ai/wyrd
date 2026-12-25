@@ -15,16 +15,19 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::accounting::Decimal;
+use crate::gateway::CurrencyCode;
 use crate::ids::{DataTenantId, SubscriptionOperationId, TenantPolicyRevisionId};
 use crate::tenant_policy::{TenantPolicyError, TenantResourcePolicyV1, UsagePricing};
+use crate::vala::expiration::ExpirationHorizon;
 
 /// Longest accepted plan name, label or catalog revision, in bytes.
 const MAX_NAME_BYTES: usize = 64;
 
-/// One paid plan: what it costs and what it grants.
+/// One plan: what it costs and what it grants.
 ///
-/// `pricing.bifrost_ingress.included_bytes` is the full monthly allowance a
-/// first paid term grants.
+/// `pricing.bifrost_ingress.included_bytes` is the full allowance of one
+/// monthly cycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -41,14 +44,16 @@ pub struct SubscriptionPlan {
 }
 
 impl SubscriptionPlan {
-    /// Rejects a plan that could not be sold or applied as written.
+    /// Rejects a plan that could not be sold or applied as written; a `paid`
+    /// plan has a price, and the free one costs nothing however much is used.
     ///
     /// # Errors
     /// Returns [`TenantPolicyError`] naming the first offending field: a name
     /// that is not 1 to 64 lowercase letters, digits and hyphens, an empty or
-    /// overlong label, a zero base fee, no included ingress, invalid limits,
-    /// or retention, which a plan does not enforce.
-    pub fn validate(&self) -> Result<(), TenantPolicyError> {
+    /// overlong label, a base fee or excess rate on the wrong side of zero, no
+    /// included ingress, invalid limits, or per-table retention, which a plan
+    /// does not enforce.
+    pub fn validate(&self, paid: bool) -> Result<(), TenantPolicyError> {
         if self.name.is_empty()
             || self.name.len() > MAX_NAME_BYTES
             || !self
@@ -64,37 +69,60 @@ impl SubscriptionPlan {
         if self.label.trim().is_empty() || self.label.len() > MAX_NAME_BYTES {
             return Err(TenantPolicyError::new("label", "must be 1 to 64 bytes"));
         }
-        if self.pricing.base_fee.is_zero() {
+        if self.pricing.base_fee.is_zero() == paid {
             return Err(TenantPolicyError::new(
                 "pricing.base_fee",
-                "a paid plan has a positive monthly price",
+                "a paid plan has a positive monthly price and the free plan has none",
             ));
         }
-        if self.pricing.bifrost_ingress.is_none() {
+        let Some(ingress) = &self.pricing.bifrost_ingress else {
             return Err(TenantPolicyError::new(
                 "pricing.bifrost_ingress",
-                "a paid plan states its included ingress and excess rate",
+                "a plan states its included ingress and excess rate",
+            ));
+        };
+        if !paid && !ingress.overage.amount.is_zero() {
+            return Err(TenantPolicyError::new(
+                "pricing.bifrost_ingress.overage.amount",
+                "the free plan never charges for excess",
             ));
         }
         self.resources.validate()?;
-        if self.resources.default_retention.is_some() || !self.resources.retention.is_empty() {
+        if !self.resources.retention.is_empty() {
             return Err(TenantPolicyError::new(
-                "resources.default_retention",
-                "plan retention is not enforced, so a plan cannot promise it",
+                "resources.retention",
+                "a plan sets only a default retention",
             ));
         }
         Ok(())
     }
+
+    /// Whether the plan costs anything; only the free plan does not.
+    #[must_use]
+    pub fn is_paid(&self) -> bool {
+        !self.pricing.base_fee.is_zero()
+    }
+
+    /// Accepted bytes one full monthly cycle includes.
+    #[must_use]
+    pub fn included_bytes(&self) -> u64 {
+        self.pricing
+            .bifrost_ingress
+            .as_ref()
+            .map_or(0, |ingress| ingress.included_bytes)
+    }
 }
 
-/// The paid plans a deployment sells, at one revision.
+/// The plans a deployment offers, at one revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionCatalog {
     /// Names this exact set of plans and prices; a quote is refused once the
     /// deployment's revision differs from the one it was read at.
     pub revision: String,
-    /// The plans, in the order they are offered.
+    /// What a canceled workspace moves to: no price, and its own limits.
+    pub free: SubscriptionPlan,
+    /// The paid plans, in the order they are offered.
     pub plans: Vec<SubscriptionPlan>,
 }
 
@@ -103,8 +131,8 @@ impl SubscriptionCatalog {
     ///
     /// # Errors
     /// Returns [`TenantPolicyError`] naming the first offending field: an
-    /// empty or overlong revision, no plans, a repeated plan name, or an
-    /// invalid plan.
+    /// empty or overlong revision, no paid plans, a repeated plan name, an
+    /// invalid plan, or plans priced in different currencies.
     pub fn validate(&self) -> Result<(), TenantPolicyError> {
         if self.revision.trim().is_empty() || self.revision.len() > MAX_NAME_BYTES {
             return Err(TenantPolicyError::new("revision", "must be 1 to 64 bytes"));
@@ -115,9 +143,12 @@ impl SubscriptionCatalog {
                 "must name at least one plan",
             ));
         }
-        let mut names = HashSet::new();
+        self.free.validate(false).map_err(|error| {
+            TenantPolicyError::new(format!("free.{}", error.field), error.reason)
+        })?;
+        let mut names = HashSet::from([self.free.name.as_str()]);
         for (index, plan) in self.plans.iter().enumerate() {
-            plan.validate().map_err(|error| {
+            plan.validate(true).map_err(|error| {
                 TenantPolicyError::new(format!("plans[{index}].{}", error.field), error.reason)
             })?;
             if !names.insert(plan.name.as_str()) {
@@ -126,26 +157,36 @@ impl SubscriptionCatalog {
                     "duplicate plan",
                 ));
             }
+            if plan.pricing.currency != self.free.pricing.currency {
+                return Err(TenantPolicyError::new(
+                    format!("plans[{index}].pricing.currency"),
+                    "every plan uses one currency",
+                ));
+            }
         }
         Ok(())
     }
 
-    /// The offered plan called `name`.
+    /// The plan called `name`, the free one included.
     #[must_use]
     pub fn plan(&self, name: &str) -> Option<&SubscriptionPlan> {
-        self.plans.iter().find(|plan| plan.name == name)
+        std::iter::once(&self.free)
+            .chain(&self.plans)
+            .find(|plan| plan.name == name)
     }
 }
 
-/// Start a workspace's first paid term.
+/// Move a workspace to another plan.
 ///
-/// Every value but `request_id` is what the administrator was quoted; the
-/// start is refused when any of them has changed. Sending the same request
-/// again continues the same operation.
+/// A dearer plan is paid for now and applies once payment is confirmed. A
+/// cheaper one, or the free one, is scheduled for the end of the cycle and
+/// charges nothing now. Every value but `request_id` and the acknowledgment is
+/// what the administrator was quoted; the change is refused when any of them
+/// no longer holds. Sending the same request again continues the same change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
-pub struct StartSubscriptionRequest {
+pub struct ChangeSubscriptionRequest {
     /// Client-minted identity of this request.
     pub request_id: Uuid,
     /// Name of the chosen plan.
@@ -154,18 +195,35 @@ pub struct StartSubscriptionRequest {
     pub catalog_revision: String,
     /// Policy revision the quote was read at.
     pub expected_revision: TenantPolicyRevisionId,
+    /// [`SubscriptionStatus::quoted_at`] of the quote, which fixes how much of
+    /// the cycle an upgrade pays for.
+    pub quoted_at: DateTime<Utc>,
+    /// Whether the administrator accepted that older data may be permanently
+    /// removed; required for a change that shortens retention.
+    #[serde(default)]
+    pub acknowledge_shorter_retention: bool,
 }
 
-/// Where to confirm a started subscription.
+/// What a plan change needs next.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
-pub struct StartSubscriptionResponse {
+pub struct ChangeSubscriptionResponse {
+    /// The payment to confirm; absent for a change scheduled for the end of
+    /// the cycle, which charges nothing.
+    pub checkout: Option<SubscriptionCheckout>,
+}
+
+/// One payment to confirm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionCheckout {
     /// The reserved operation.
     pub operation_id: SubscriptionOperationId,
     /// The billing authority's checkout page for it. The link is short-lived;
     /// send the same request again for a new one to the same operation.
-    pub checkout_url: String,
+    pub url: String,
 }
 
 /// The workspace's subscription, from locally confirmed terms.
@@ -173,38 +231,330 @@ pub struct StartSubscriptionResponse {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionStatus {
-    /// Effective policy revision, which a start request names.
+    /// Effective policy revision, which a change request names.
     pub policy_revision: TenantPolicyRevisionId,
-    /// Current catalog revision, which a start request names.
+    /// Current catalog revision, which a change request names.
     pub catalog_revision: String,
-    /// Plans this workspace can start now; empty while a change is pending
-    /// or a paid term exists.
-    pub plans: Vec<SubscriptionPlan>,
-    /// The latest confirmed paid term; absent on the free plan.
+    /// When the offers were priced, by the server's clock; a change request
+    /// names it and is refused once the quote is too old.
+    pub quoted_at: DateTime<Utc>,
+    /// Plans this workspace can move to now; empty while a change is pending
+    /// or scheduled.
+    pub offers: Vec<SubscriptionOffer>,
+    /// The current cycle; absent for a workspace that never had a paid plan.
     pub term: Option<SubscriptionTerm>,
     /// The change waiting for the billing authority.
     pub pending: Option<PendingSubscription>,
+    /// The latest invoice, for the previous cycle's excess and this cycle's
+    /// price; absent until it is issued a day after renewal.
+    pub invoice: Option<CycleInvoice>,
+    /// Credits and refunds of that invoice.
+    pub credits: Vec<CycleCredit>,
+    /// The previous cycle's confirmed shortfall, added to the next invoice.
+    pub undercharge: Option<CycleUndercharge>,
+    /// The limits in force now, with the operator's overrides and the
+    /// workspace's own tighter limits.
+    pub limits: SubscriptionLimits,
+    /// Members with access now; one whose access was revoked holds no seat.
+    pub members: u32,
+    /// Latest measured standalone storage; absent until measured.
+    pub standalone_bytes: Option<u64>,
 }
 
-/// One confirmed paid term at the price and allowance it was sold at.
+/// What moving to a plan does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionChange {
+    /// The first paid cycle: full price and full allowance from payment.
+    Start,
+    /// A dearer plan for the rest of the cycle, from payment.
+    Upgrade,
+    /// A cheaper paid plan from the end of the cycle.
+    Downgrade,
+    /// The free plan from the end of the cycle.
+    Cancel,
+}
+
+/// One plan the workspace can move to, at its quoted price.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionOffer {
+    /// The plan.
+    pub plan: SubscriptionPlan,
+    /// What moving to it does.
+    pub change: SubscriptionChange,
+    /// Charged now, before tax; zero for a change at the end of the cycle.
+    pub amount_due: Decimal,
+    /// Ingress bytes the cycle gains once the payment is confirmed.
+    pub added_bytes: u64,
+    /// When the change applies; absent when it applies once paid.
+    pub effective_at: Option<DateTime<Utc>>,
+    /// Limits then in force, with the operator's overrides and the
+    /// workspace's own tighter limits.
+    pub limits: SubscriptionLimits,
+    /// The plan's retention, when it is shorter than the current plan's: older
+    /// data may then be permanently removed, which the request acknowledges.
+    pub shorter_retention: Option<ExpirationHorizon>,
+}
+
+/// The limits a workspace is held to under one plan; an absent one is
+/// unlimited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionLimits {
+    /// Most members with access before normal writes stop.
+    pub member_limit: Option<u32>,
+    /// Standalone storage before new objects are refused.
+    pub object_storage_bytes: Option<u64>,
+}
+
+/// One monthly cycle at the prices and allowances it was sold at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionTerm {
-    /// The operation that granted it.
-    pub operation_id: SubscriptionOperationId,
+    /// The operation that granted the plan; absent on the free plan.
+    pub operation_id: Option<SubscriptionOperationId>,
     /// The pinned terms, whatever the catalog offers now.
     pub plan: SubscriptionPlan,
-    /// When the term began; monthly renewals keep this UTC day and time.
+    /// When the cycle began.
     pub starts_at: DateTime<Utc>,
-    /// Exclusive end of the term, clamped to the last day of a short month.
+    /// Exclusive end of the cycle: the subscription's own UTC day and time,
+    /// clamped to the last day of a short month.
     pub ends_at: DateTime<Utc>,
+    /// Bytes included in this cycle, with every upgrade's addition.
+    pub included_bytes: u64,
+    /// This cycle's price before tax, with every upgrade's addition, whether or
+    /// not it was invoiced or paid yet.
+    pub base_amount: Decimal,
+    /// The part of `base_amount` whose payment the billing authority confirmed,
+    /// before tax.
+    pub paid_amount: Decimal,
+    /// What this cycle's checkouts were charged; absent without one. A renewal
+    /// is charged by an invoice instead.
+    pub checkout: Option<CheckoutPayment>,
+    /// Use measured so far; absent until measured.
+    pub usage: Option<SubscriptionUsage>,
+    /// The change that replaces the plan when the cycle ends.
+    pub scheduled: Option<ScheduledChange>,
+}
+
+/// What the confirmed checkouts of one cycle were charged together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutPayment {
+    /// Amount before tax.
+    pub amount: Decimal,
+    /// Tax the billing authority calculated; absent while any of it is unknown,
+    /// which is never a confirmed zero.
+    pub tax: Option<Decimal>,
+    /// Total the billing authority charged; absent while any of it is unknown.
+    pub total: Option<Decimal>,
+}
+
+/// One cycle's measured ingress and what it costs before tax.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionUsage {
+    /// Accepted bytes in the cycle.
+    pub accepted_bytes: u64,
+    /// Included bytes not yet used.
+    pub remaining_bytes: u64,
+    /// Price of the bytes beyond the allowance, each at the rate in effect
+    /// when it was accepted.
+    pub excess_amount: Decimal,
+    /// `base_amount` and `excess_amount` together.
+    pub total_amount: Decimal,
+    /// When the bytes were measured.
+    pub measured_at: DateTime<Utc>,
+}
+
+/// A plan change waiting for the end of the cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledChange {
+    /// This schedule's own identity, minted by the server and never used again;
+    /// undoing the change names it.
+    pub schedule_id: Uuid,
+    /// Request that scheduled it.
+    pub request_id: Uuid,
+    /// Administrator who scheduled it.
+    pub created_by: Uuid,
+    /// The terms the next cycle starts with.
+    pub plan: SubscriptionPlan,
+    /// When it was scheduled.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Terms in effect from one instant of a cycle until the next segment.
+///
+/// A cycle starts with one; every confirmed upgrade adds another. Included
+/// bytes left unused carry into the next segment, and bytes beyond them are
+/// priced at the rate of the segment they were accepted in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CycleSegment {
+    /// The operation that granted the plan; absent on the free plan.
+    pub operation_id: Option<SubscriptionOperationId>,
+    /// When the terms took effect.
+    pub effective_at: DateTime<Utc>,
+    /// The terms.
+    pub plan: SubscriptionPlan,
+    /// Price this segment added to the cycle, before tax.
+    pub base_amount: Decimal,
+    /// Bytes this segment added to the cycle's allowance.
+    pub added_bytes: u64,
+    /// The billing authority's confirmation of the checkout that paid for the
+    /// segment; absent on a renewal, which the previous cycle's invoice charges.
+    pub receipt: Option<BillingReceipt>,
+}
+
+/// Accepted ingress measured over one cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CycleUsage {
+    /// Accepted bytes in each segment, in order.
+    pub accepted_bytes: Vec<u64>,
+    /// Whether everything accepted in the measured range is included.
+    pub complete: bool,
+    /// When they were measured.
+    pub measured_at: DateTime<Utc>,
+}
+
+/// What one invoice line charges for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceLineKind {
+    /// The new cycle's monthly price.
+    Renewal,
+    /// The closed cycle's ingress beyond its allowance, at one rate.
+    Excess,
+    /// A shortfall noticed after the previous invoice was issued.
+    PriorPeriod,
+}
+
+/// One invoice line, rounded to the currency's smallest unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InvoiceLine {
+    /// What it charges for.
+    pub kind: InvoiceLineKind,
+    /// Start of the period it charges for.
+    pub from: DateTime<Utc>,
+    /// Exclusive end of that period.
+    pub to: DateTime<Utc>,
+    /// Names of the plans it charges for, in the order they applied: several on
+    /// an excess line when they share its rate, and none on a prior-period line,
+    /// which is a difference in the whole period's total.
+    pub plans: Vec<String>,
+    /// Excess bytes charged, of all its plans together; absent on other lines.
+    pub bytes: Option<u64>,
+    /// Amount before tax.
+    pub amount: Decimal,
+}
+
+/// One issued invoice. Its lines never change; later corrections are
+/// credits or the next invoice's prior-period line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CycleInvoice {
+    /// Identity shared with the billing authority.
+    pub invoice_id: Uuid,
+    /// When it was issued.
+    pub issued_at: DateTime<Utc>,
+    /// Currency of every amount.
+    pub currency: CurrencyCode,
+    /// What it charges for.
+    pub lines: Vec<InvoiceLine>,
+    /// Sum of the lines, before tax.
+    pub subtotal: Decimal,
+    /// Whether the closed cycle's excess was left out because its usage could
+    /// not be verified in time.
+    pub excess_withheld: bool,
+    /// The billing authority's receipt; absent until it accepted the invoice.
+    pub receipt: Option<BillingReceipt>,
+}
+
+/// One reduction of an issued invoice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CycleCredit {
+    /// Identity shared with the billing authority.
+    pub credit_id: Uuid,
+    /// When the overcharge was found.
+    pub created_at: DateTime<Utc>,
+    /// Whether it returns the invoice's prior-period line, not what the invoice
+    /// charged for the cycle it closed.
+    pub prior_period: bool,
+    /// Amount returned, before tax.
+    pub amount: Decimal,
+    /// The billing authority's receipt; absent until it accepted the credit.
+    pub receipt: Option<BillingReceipt>,
+}
+
+/// A shortfall found after an invoice was issued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CycleUndercharge {
+    /// Amount the next invoice adds, before tax.
+    pub amount: Decimal,
+    /// When administrators could first see it: always before the running cycle
+    /// ends, so at least a day before the invoice that adds it.
+    pub noticed_at: DateTime<Utc>,
+}
+
+/// The billing authority's record of a checkout, an invoice or a credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BillingReceipt {
+    /// The authority's own name for the document.
+    pub provider_reference: String,
+    /// Tax the authority calculated; absent while it is unknown, which is
+    /// never a confirmed zero.
+    pub tax: Option<Decimal>,
+    /// Total the authority charges or returns with tax; absent while it is
+    /// unknown.
+    pub total: Option<Decimal>,
+    /// When the authority confirmed that the money moved: the checkout or the
+    /// invoice was paid, or the credit was refunded. Absent while an invoice is
+    /// unpaid, and on a credit that reduced an unpaid invoice.
+    pub paid_at: Option<DateTime<Utc>>,
+}
+
+/// What a pending change was quoted, pinned when it was reserved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionQuote {
+    /// What the change does.
+    pub change: SubscriptionChange,
+    /// When it was priced.
+    pub quoted_at: DateTime<Utc>,
+    /// Charged once, before tax.
+    pub amount_due: Decimal,
+    /// Ingress bytes the cycle gains.
+    pub added_bytes: u64,
+    /// When the quote can no longer be paid: the end of the cycle an upgrade
+    /// was priced for.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// One subscription change reserved but not yet confirmed.
 ///
 /// Any workspace administrator continues it by sending these values back as a
-/// [`StartSubscriptionRequest`].
+/// [`ChangeSubscriptionRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -219,6 +569,8 @@ pub struct PendingSubscription {
     pub catalog_revision: String,
     /// Policy revision they were quoted at.
     pub expected_revision: TenantPolicyRevisionId,
+    /// The pinned price and grant.
+    pub quote: SubscriptionQuote,
     /// When the operation was reserved.
     pub created_at: DateTime<Utc>,
 }
@@ -235,8 +587,12 @@ pub struct AuthorityRequest {
     pub tenant_id: DataTenantId,
     /// Catalog revision of `plan`.
     pub catalog_revision: String,
-    /// The pinned terms to charge.
+    /// The pinned terms.
     pub plan: SubscriptionPlan,
+    /// What to charge once, before tax.
+    pub amount_due: Decimal,
+    /// When the authority must stop accepting payment, if ever.
+    pub expires_at: Option<DateTime<Utc>>,
     /// Where the checkout page sends the browser afterwards.
     pub return_url: String,
 }
@@ -253,8 +609,16 @@ pub struct AuthorityOperation {
     pub tenant_id: DataTenantId,
     /// Catalog revision of `plan`.
     pub catalog_revision: String,
-    /// The terms it charges.
+    /// The terms it charges for.
     pub plan: SubscriptionPlan,
+    /// What it charges, before tax.
+    pub amount_due: Decimal,
+    /// Tax it calculated on `amount_due`; absent while it is unknown.
+    #[serde(default)]
+    pub tax: Option<Decimal>,
+    /// Total it charges with tax; absent while it is unknown.
+    #[serde(default)]
+    pub total: Option<Decimal>,
     /// The authority's own name for it.
     pub provider_reference: String,
     /// The authority's latest checkout page, which soon expires.
@@ -278,6 +642,68 @@ pub enum AuthorityOutcome {
     },
     /// Refused, canceled or expired; it can no longer be paid.
     Declined,
+}
+
+/// One issued invoice for the billing authority to collect.
+///
+/// Sent as `PUT /v1/invoices/{invoice_id}` and answered with an
+/// [`AuthorityReceipt`]. The authority keeps the first document it receives
+/// under an identity, so a repeat never charges again; it answers with the
+/// current receipt, which is how Wyrd learns that the invoice was paid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityInvoice {
+    /// Workspace to bill.
+    pub tenant_id: DataTenantId,
+    /// Currency of every amount.
+    pub currency: CurrencyCode,
+    /// What it charges for.
+    pub lines: Vec<InvoiceLine>,
+    /// Sum of the lines, before tax.
+    pub subtotal: Decimal,
+}
+
+/// One credit for the billing authority to apply: against the invoice while it
+/// is unpaid, and refunded once it is paid.
+///
+/// Sent as `PUT /v1/credits/{credit_id}` and answered with an
+/// [`AuthorityReceipt`]; a repeat never credits again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityCredit {
+    /// Workspace to credit.
+    pub tenant_id: DataTenantId,
+    /// The invoice it reduces.
+    pub invoice_id: Uuid,
+    /// Currency of `amount`.
+    pub currency: CurrencyCode,
+    /// Amount returned, before tax.
+    pub amount: Decimal,
+}
+
+/// The billing authority's canonical record of one invoice or credit.
+///
+/// Unknown fields are ignored, so an authority can add its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityReceipt {
+    /// Identity of the invoice or credit.
+    pub document_id: Uuid,
+    /// Workspace it bills.
+    pub tenant_id: DataTenantId,
+    /// Amount before tax.
+    pub amount: Decimal,
+    /// The authority's own name for it.
+    pub provider_reference: String,
+    /// Tax it calculated; absent while it is unknown.
+    #[serde(default)]
+    pub tax: Option<Decimal>,
+    /// Total with tax; absent while it is unknown.
+    #[serde(default)]
+    pub total: Option<Decimal>,
+    /// When the invoice was paid or the credit refunded; absent while the
+    /// invoice is unpaid, and on a credit that reduced an unpaid one.
+    #[serde(default)]
+    pub paid_at: Option<DateTime<Utc>>,
 }
 
 /// The authority's signed notice that an operation changed.
@@ -307,10 +733,23 @@ mod tests {
     /// One edit of a catalog's JSON.
     type Change = fn(&mut serde_json::Value);
 
-    /// A one-plan catalog with `change` applied to its JSON.
+    /// A catalog of one paid plan with `change` applied to its JSON.
     fn catalog(change: impl FnOnce(&mut serde_json::Value)) -> SubscriptionCatalog {
         let mut value = json!({
             "revision": "2026-12",
+            "free": {
+                "name": "free",
+                "label": "Free",
+                "pricing": {
+                    "currency": "USD",
+                    "base_fee": "0",
+                    "bifrost_ingress": {
+                        "included_bytes": 5_368_709_120_u64,
+                        "overage": { "amount": "0", "per_bytes": 1_073_741_824_u64 }
+                    }
+                },
+                "resources": { "member_limit": 1 }
+            },
             "plans": [{
                 "name": "individual",
                 "label": "Individual",
@@ -339,7 +778,7 @@ mod tests {
         catalog(|_| {})
             .validate()
             .expect("the base catalog is valid");
-        let defects: [(&str, Change); 7] = [
+        let defects: [(&str, Change); 10] = [
             ("revision", |c| c["revision"] = json!(" ")),
             ("plans", |c| c["plans"] = json!([])),
             ("plans[0].name", |c| c["plans"][0]["name"] = json!("Team!")),
@@ -353,9 +792,18 @@ mod tests {
             ("plans[0].pricing.bifrost_ingress", |c| {
                 c["plans"][0]["pricing"]["bifrost_ingress"] = json!(null);
             }),
-            ("plans[0].resources.default_retention", |c| {
-                c["plans"][0]["resources"]["default_retention"] =
-                    json!({ "amount": 30, "unit": "days" });
+            ("plans[0].resources.retention", |c| {
+                c["plans"][0]["resources"]["retention"] =
+                    json!([{ "table": "bifrost.datasets.events", "horizon": null }]);
+            }),
+            ("plans[0].pricing.currency", |c| {
+                c["plans"][0]["pricing"]["currency"] = json!("EUR");
+            }),
+            ("free.pricing.base_fee", |c| {
+                c["free"]["pricing"]["base_fee"] = json!("1");
+            }),
+            ("free.pricing.bifrost_ingress.overage.amount", |c| {
+                c["free"]["pricing"]["bifrost_ingress"]["overage"]["amount"] = json!("1");
             }),
         ];
         for (field, change) in defects {

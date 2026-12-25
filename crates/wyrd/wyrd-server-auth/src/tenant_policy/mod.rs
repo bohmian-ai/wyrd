@@ -108,6 +108,12 @@ pub struct TenantBudgets {
     pub plan: TenantResourcePolicyV1,
     /// Measurement published for `revision`; absent until measured.
     pub snapshot: Option<TenantPolicySnapshotV1>,
+    /// The subscription's current cycle, which the plan's monthly ingress
+    /// allowance covers instead of the calendar month; absent without one.
+    pub cycle: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Whether the tenant has more members with access than its plan allows, which stops
+    /// new covered work until a member is removed or the plan changes.
+    pub over_seat_limit: bool,
     /// When this replica read the row.
     pub loaded_at: Instant,
 }
@@ -166,12 +172,26 @@ impl TenantBudgets {
             measured_at,
             provisional: false,
         });
-        let measured = ingress_day.is_some() || ingress_month.is_some() || storage.is_some();
+        let cycle = row.cycle_starts_at.zip(row.cycle_ends_at);
+        let ingress_cycle = cycle
+            .zip(row.cycle_usage)
+            .map(|((from, to), usage)| IngressUsage {
+                from,
+                to,
+                bytes: usage.accepted_bytes.iter().sum(),
+                measured_at: usage.measured_at,
+                provisional: true,
+            });
+        let measured = ingress_day.is_some()
+            || ingress_month.is_some()
+            || ingress_cycle.is_some()
+            || storage.is_some();
         let snapshot = measured.then_some(TenantPolicySnapshotV1 {
             policy_revision: revision,
             meter_version: USAGE_METER_VERSION,
             ingress_day,
             ingress_month,
+            ingress_cycle,
             storage,
         });
         Ok(Self {
@@ -180,6 +200,8 @@ impl TenantBudgets {
             operator: row.operator_resources.0,
             plan: row.plan_resources.0,
             snapshot,
+            cycle,
+            over_seat_limit: row.over_seat_limit,
             loaded_at: Instant::now(),
         })
     }
@@ -289,8 +311,15 @@ impl TenantBudgets {
             let (measured, limit, action, period) = match resource {
                 BudgetedResource::BifrostIngress => {
                     let budget = rules.bifrost_ingress.as_ref()?;
+                    let in_cycle = origin == BudgetOrigin::Plan
+                        && budget.period == AccountingPeriod::CalendarMonthUtc
+                        && self.cycle.is_some();
                     (
-                        self.ingress(budget.period, now),
+                        if in_cycle {
+                            self.cycle_ingress(now)
+                        } else {
+                            self.ingress(budget.period, now)
+                        },
                         budget.bytes.get(),
                         budget.on_exhaustion,
                         Some(budget.period),
@@ -355,7 +384,17 @@ impl TenantBudgets {
         (slot.from <= now && now < slot.to).then_some(Measured {
             used: slot.bytes,
             at: slot.measured_at,
-            period: Some((period, slot.from, slot.to)),
+            period: Some((Some(period), slot.from, slot.to)),
+        })
+    }
+
+    /// Bytes measured in the subscription cycle containing `now`, if measured.
+    fn cycle_ingress(&self, now: DateTime<Utc>) -> Option<Measured> {
+        let slot = self.snapshot.as_ref()?.ingress_cycle.as_ref()?;
+        (slot.from <= now && now < slot.to).then_some(Measured {
+            used: slot.bytes,
+            at: slot.measured_at,
+            period: Some((None, slot.from, slot.to)),
         })
     }
 }
@@ -366,8 +405,9 @@ struct Measured {
     used: u64,
     /// When they were measured.
     at: DateTime<Utc>,
-    /// The ingress period and its bounds; `None` for object capacity.
-    period: Option<(AccountingPeriod, DateTime<Utc>, DateTime<Utc>)>,
+    /// The measured bounds, with the calendar period they are unless they are
+    /// a subscription cycle; `None` for object capacity.
+    period: Option<(Option<AccountingPeriod>, DateTime<Utc>, DateTime<Utc>)>,
 }
 
 /// One source's budget on one resource, decided.
@@ -397,7 +437,7 @@ impl Budget {
         let (period, period_from, period_to) = measured
             .period
             .map_or((None, None, None), |(period, from, to)| {
-                (Some(period), Some(from), Some(to))
+                (period, Some(from), Some(to))
             });
         Some(ResourceBudgetViolation {
             resource: self.resource,
@@ -526,9 +566,14 @@ impl TenantPolicies {
     /// exhausted budget admits; tracking is reported by the usage and policy
     /// reads, not here. A tenant with no policy row is unbudgeted.
     ///
+    /// A tenant over its plan's seats is refused whatever it uses, so an
+    /// ordinary write asks with no `resources`. Reads, cleanup, access
+    /// administration and plan changes never call this, so an administrator can
+    /// always recover.
+    ///
     /// # Errors
-    /// Returns `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted
-    /// explicit `reject` budget on any of `resources`, and the retryable
+    /// Returns `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` over the plan's seats,
+    /// `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted explicit `reject` budget on any of `resources`, and the retryable
     /// `ServiceUnavailable` when there is no operator pool or the cold read
     /// fails.
     pub async fn admit(
@@ -542,6 +587,15 @@ impl TenantPolicies {
         let Some(budgets) = self.budgets(operator, tenant).await? else {
             return Ok(());
         };
+        if budgets.over_seat_limit {
+            return Err(WyrdError::MemberLimitReached {
+                message: "the workspace has more members than its plan allows, so changes and new \
+                          work are refused; an administrator can revoke members' access or \
+                          change the plan"
+                    .to_owned(),
+                details: json!({ "limit": "member_limit" }),
+            });
+        }
         let now = Utc::now();
         let violations: Vec<_> = resources
             .iter()
@@ -1063,6 +1117,7 @@ mod tests {
                     provisional: true,
                 }),
                 ingress_month: None,
+                ingress_cycle: None,
                 storage: Some(UsageStorage {
                     stored_bytes: standalone + BIFROST_BYTES,
                     standalone_bytes: standalone,
@@ -1070,8 +1125,49 @@ mod tests {
                     provisional: true,
                 }),
             }),
+            cycle: None,
+            over_seat_limit: false,
             loaded_at: Instant::now(),
         }
+    }
+
+    /// A plan's monthly allowance is measured over the subscription's own cycle,
+    /// which spans two calendar months, and never over the month; the
+    /// workspace's own monthly budget still is.
+    ///
+    /// # Panics
+    /// Panics when a budget is decided from the other's measurement.
+    #[test]
+    fn a_plan_allowance_is_measured_over_its_cycle() {
+        let monthly = |bytes| {
+            let mut rules = daily(bytes, BudgetExhaustionAction::Reject);
+            if let Some(budget) = &mut rules.bifrost_ingress {
+                budget.period = AccountingPeriod::CalendarMonthUtc;
+            }
+            rules
+        };
+        let usage = |from, to, bytes| IngressUsage {
+            from: hour(from),
+            to: hour(to),
+            bytes,
+            measured_at: hour(12),
+            provisional: true,
+        };
+        let mut budgets = budgets(
+            TenantResourcePolicyV1::default(),
+            TenantResourcePolicyV1::default(),
+            Some((0, 0)),
+        );
+        budgets.plan = monthly(100);
+        budgets.cycle = Some((hour(10), hour(700)));
+        let snapshot = budgets.snapshot.as_mut().expect("measured");
+        snapshot.ingress_month = Some(usage(0, 24, 100));
+        snapshot.ingress_cycle = Some(usage(10, 700, 99));
+        let decide =
+            |budgets: &TenantBudgets| budgets.decide(BudgetedResource::BifrostIngress, hour(12));
+        assert_eq!(decide(&budgets), BudgetDecision::Within);
+        budgets.tenant = monthly(100);
+        assert_eq!(decide(&budgets), BudgetDecision::Rejected);
     }
 
     /// A measurement answers only inside its own period: an exhausted day

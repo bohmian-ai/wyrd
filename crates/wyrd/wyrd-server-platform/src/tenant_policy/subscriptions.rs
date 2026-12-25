@@ -1,5 +1,6 @@
-//! Hosted subscriptions: quoting a paid plan, handing it to the deployment's
-//! billing authority once, and applying the terms the authority confirms.
+//! Hosted subscriptions: quoting a plan, handing it to the deployment's billing
+//! authority once, applying the terms the authority confirms, and renewing,
+//! measuring and invoicing every cycle after that in the background.
 //!
 //! The routes exist only on a deployment with a configured authority. A start
 //! commits its reservation before the authority is called, so no transaction
@@ -9,18 +10,24 @@
 //! read back over the authenticated connection and compared with the terms
 //! Wyrd pinned.
 //!
-//! No other route, admission decision or worker calls the authority.
+//! No other route, admission decision or worker calls the authority. A cycle
+//! renews on its anniversary whether or not the authority answers.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Path, State};
+use chrono::{DateTime, TimeDelta, Utc};
 use http::{HeaderMap, StatusCode};
 use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -31,20 +38,23 @@ use wyrd_auth_oidc::{ScreenedHttp, read_bounded_body};
 use wyrd_runtime::Permission;
 use wyrd_server_auth::audit;
 use wyrd_server_auth::tenant_policy::unavailable;
-use wyrd_server_http::WyrdErrorResponse;
+use wyrd_server_http::{TenantKey, WyrdErrorResponse};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::BrowserSessionView;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{SubscriptionOperationId, TenantPolicyRevisionId};
 use wyrd_spec::subscription::{
-    AuthorityOperation, AuthorityOutcome, AuthorityRequest, NOTICE_SIGNATURE_HEADER,
-    PendingSubscription, StartSubscriptionRequest, StartSubscriptionResponse, SubscriptionCatalog,
-    SubscriptionNotice, SubscriptionStatus, SubscriptionTerm,
+    AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityReceipt,
+    AuthorityRequest, BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse,
+    CycleUsage, NOTICE_SIGNATURE_HEADER, PendingSubscription, SubscriptionCatalog,
+    SubscriptionChange, SubscriptionCheckout, SubscriptionNotice, SubscriptionStatus,
 };
 use wyrd_sql::queries::subscriptions::{
-    self, OperationState, Quote, Reservation, Settlement, SubscriptionOperationRow,
+    self, Decision, OperationState, Payment, Quote, Reservation, Settlement, SubscriptionCycleRow,
+    SubscriptionOperationRow,
 };
 
+use super::cycles;
 use super::routes::{decoded, operator_pool};
 use crate::state::PlatformState;
 
@@ -52,8 +62,25 @@ use crate::state::PlatformState;
 /// notices that were lost or arrived while the server was down.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Pending operations one reconcile statement lists.
+/// Workspaces one reconcile statement lists.
 const RECONCILE_PAGE: i64 = 64;
+
+/// How long one pass holds a due cycle before another may take it over.
+const CYCLE_LEASE: Duration = Duration::from_mins(5);
+
+/// Longest a monthly cycle runs, which finds the cycle before another.
+const LONGEST_CYCLE: TimeDelta = TimeDelta::days(31);
+
+/// Measures the bytes a workspace accepted between consecutive instants, as the
+/// usage owner counts them.
+pub type SubscriptionMeter = Arc<
+    dyn Fn(
+            DataTenantId,
+            Vec<DateTime<Utc>>,
+        ) -> Pin<Box<dyn Future<Output = Result<CycleUsage, WyrdError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// A deployment's validated billing authority and plan catalog.
 ///
@@ -89,25 +116,21 @@ impl Subscriptions {
         Self { settings, http }
     }
 
-    /// Calls the authority about one operation and returns its canonical
-    /// record, checked against the terms Wyrd pinned.
-    ///
-    /// `submit` carries the terms to charge; without it the record is read.
-    /// Callers hold no open transaction.
+    /// Calls the authority at `path`: a `PUT` of `submit`, or a `GET` without
+    /// it. Callers hold no open transaction.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the authority cannot be reached,
-    /// refuses the call, or answers with a record that is not this
-    /// operation's, which is never applied.
-    async fn canonical(
+    /// refuses the call, or its answer does not decode.
+    async fn call<T: DeserializeOwned>(
         &self,
-        row: &SubscriptionOperationRow,
-        submit: Option<&AuthorityRequest>,
-    ) -> Result<AuthorityOperation, WyrdError> {
+        path: &str,
+        submit: Option<&(impl Serialize + Sync)>,
+    ) -> Result<T, WyrdError> {
         let url = self
             .settings
             .authority
-            .join(&format!("/v1/subscription-operations/{}", row.operation_id))
+            .join(path)
             .map_err(authority_unavailable)?;
         let client = self
             .http
@@ -129,12 +152,55 @@ impl Subscriptions {
         let body = read_bounded_body(response)
             .await
             .map_err(authority_unavailable)?;
-        let record: AuthorityOperation =
-            serde_json::from_slice(&body).map_err(authority_unavailable)?;
+        serde_json::from_slice(&body).map_err(authority_unavailable)
+    }
+
+    /// Hands one invoice or credit to the authority and returns its receipt.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` like [`Self::call`], and when the receipt is
+    /// for another document, workspace or amount.
+    async fn deliver(
+        &self,
+        path: &str,
+        document: &(impl Serialize + Sync),
+        expected: (Uuid, DataTenantId, &wyrd_spec::accounting::Decimal),
+    ) -> Result<BillingReceipt, WyrdError> {
+        let receipt: AuthorityReceipt = self.call(path, Some(document)).await?;
+        if (receipt.document_id, receipt.tenant_id, &receipt.amount) != expected {
+            tracing::error!(document = %expected.0, "the billing authority acknowledged another document");
+            return Err(authority_unavailable("mismatched receipt"));
+        }
+        Ok(BillingReceipt {
+            provider_reference: receipt.provider_reference,
+            tax: receipt.tax,
+            total: receipt.total,
+            paid_at: receipt.paid_at,
+        })
+    }
+
+    /// Calls the authority about one operation and returns its canonical
+    /// record, checked against the terms Wyrd pinned.
+    ///
+    /// `submit` carries the terms to charge; without it the record is read.
+    /// Callers hold no open transaction.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when the authority cannot be reached,
+    /// refuses the call, or answers with a record that is not this
+    /// operation's, which is never applied.
+    async fn canonical(
+        &self,
+        row: &SubscriptionOperationRow,
+        submit: Option<&AuthorityRequest>,
+    ) -> Result<AuthorityOperation, WyrdError> {
+        let path = format!("/v1/subscription-operations/{}", row.operation_id);
+        let record: AuthorityOperation = self.call(&path, submit).await?;
         if record.operation_id.as_uuid() != row.operation_id
             || record.tenant_id.as_uuid() != row.data_tenant_id
             || record.catalog_revision != row.catalog_revision
             || record.plan != row.plan.0
+            || record.amount_due != row.quoted().amount_due
         {
             tracing::error!(
                 operation_id = %row.operation_id,
@@ -182,7 +248,12 @@ impl Subscriptions {
         let settled = match record.outcome {
             AuthorityOutcome::Pending => return Ok(()),
             AuthorityOutcome::Confirmed { confirmed_at } => {
-                subscriptions::confirm(&mut conn, tenant, operation, settlement, confirmed_at).await
+                let payment = Payment {
+                    confirmed_at,
+                    tax: record.tax.clone(),
+                    total: record.total.clone(),
+                };
+                subscriptions::confirm(&mut conn, tenant, operation, settlement, &payment).await
             }
             AuthorityOutcome::Declined => {
                 subscriptions::decline(&mut conn, tenant, operation, settlement).await
@@ -256,13 +327,223 @@ impl Subscriptions {
     }
 }
 
-/// Reconciles pending subscription operations at startup and then every
-/// [`RECONCILE_INTERVAL`] until `shutdown`, so a confirmation survives a lost
-/// notice and a restart. Returns at once without a billing authority.
-pub async fn subscription_reconcile_worker(state: PlatformState, shutdown: CancellationToken) {
+impl Subscriptions {
+    /// Renews, measures and bills every workspace with a due cycle, one at a
+    /// time. The claim keeps other replicas off the same cycles.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when the due list cannot be read. One
+    /// workspace's failure is logged and leaves its cycles due again after
+    /// [`CYCLE_LEASE`].
+    async fn reconcile_cycles(
+        &self,
+        state: &PlatformState,
+        meter: &SubscriptionMeter,
+    ) -> Result<(), WyrdError> {
+        let operator = operator_pool(state)?;
+        let mut after = Uuid::nil();
+        loop {
+            let page = subscriptions::due(&operator, after, RECONCILE_PAGE)
+                .await
+                .map_err(unavailable)?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = *last;
+            for tenant in page {
+                let tenant = DataTenantId::new(tenant).map_err(unavailable)?;
+                if let Err(error) = self.reconcile_workspace(state, meter, tenant).await {
+                    tracing::warn!(%tenant, %error, "subscription cycle was not reconciled");
+                }
+            }
+        }
+    }
+
+    /// Renews `tenant`'s subscription up to now, then measures and bills each
+    /// due cycle, oldest first. No transaction is open while usage is measured
+    /// or the authority is called.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when the store fails and `Internal` for a
+    /// stored cycle without terms.
+    async fn reconcile_workspace(
+        &self,
+        state: &PlatformState,
+        meter: &SubscriptionMeter,
+        tenant: DataTenantId,
+    ) -> Result<(), WyrdError> {
+        let operator = operator_pool(state)?;
+        let mut conn = operator
+            .begin_platform_audited()
+            .await
+            .map_err(unavailable)?;
+        let claimed = subscriptions::claim(&mut conn, tenant, CYCLE_LEASE)
+            .await
+            .map_err(unavailable)?;
+        conn.commit().await.map_err(unavailable)?;
+        for cycle in claimed {
+            let mut bounds: Vec<_> = cycle
+                .segments
+                .iter()
+                .map(|segment| segment.effective_at)
+                .collect();
+            bounds.push(cycle.ends_at);
+            // What cannot be measured is withheld, never guessed; the rest of
+            // the cycle is still settled.
+            let measured = match meter(tenant, bounds).await {
+                Ok(measured) => Some(measured),
+                Err(error) => {
+                    tracing::warn!(%tenant, %error, "subscription usage was not measured");
+                    None
+                }
+            };
+            let settled = self
+                .settle_cycle(state, tenant, &cycle, |fresh| {
+                    if let Some(measured) = &measured
+                        && fresh.segments == cycle.segments
+                    {
+                        fresh.usage = Some(sqlx::types::Json(measured.clone()));
+                    }
+                })
+                .await?;
+            if cycles::open(&settled).next().is_none() {
+                continue;
+            }
+            let receipts = self.deliver_open(tenant, &settled).await;
+            self.settle_cycle(state, tenant, &settled, |fresh| {
+                for (id, receipt) in &receipts {
+                    if let Some(invoice) = &mut fresh.invoice
+                        && invoice.invoice_id == *id
+                    {
+                        invoice.receipt = Some(receipt.clone());
+                    }
+                    for credit in fresh.credits.iter_mut().filter(|c| c.credit_id == *id) {
+                        credit.receipt = Some(receipt.clone());
+                    }
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Applies `change` to the stored state of `cycle` under the workspace's
+    /// lock, bills it as far as the time allows, and returns what was stored.
+    ///
+    /// # Errors
+    /// Returns `ServiceUnavailable` when the store fails or the cycle is gone,
+    /// and `Internal` for a stored cycle without terms.
+    async fn settle_cycle(
+        &self,
+        state: &PlatformState,
+        tenant: DataTenantId,
+        cycle: &SubscriptionCycleRow,
+        change: impl FnOnce(&mut SubscriptionCycleRow) + Send,
+    ) -> Result<SubscriptionCycleRow, WyrdError> {
+        let operator = operator_pool(state)?;
+        let mut conn = operator
+            .begin_platform_audited()
+            .await
+            .map_err(unavailable)?;
+        let (now, mut found) =
+            subscriptions::lock_cycles(&mut conn, tenant, cycle.starts_at - LONGEST_CYCLE)
+                .await
+                .map_err(unavailable)?;
+        let index = found
+            .iter()
+            .position(|found| found.starts_at == cycle.starts_at)
+            .ok_or_else(|| unavailable("the subscription cycle was replaced"))?;
+        let mut fresh = found.remove(index);
+        change(&mut fresh);
+        let previous = index.checked_sub(1).and_then(|index| found.get(index));
+        let next = cycles::settle(&mut fresh, previous, found.get(index), now)?;
+        subscriptions::save(&mut conn, &fresh, next)
+            .await
+            .map_err(unavailable)?;
+        conn.commit().await.map_err(unavailable)?;
+        Ok(fresh)
+    }
+
+    /// Hands every open document of `cycle` to the authority, the invoice before
+    /// its credits, and returns the current receipts; one it already accepted
+    /// only answers whether it was paid since. A failure is logged and leaves
+    /// the rest for the next pass, under the same identities.
+    async fn deliver_open(
+        &self,
+        tenant: DataTenantId,
+        cycle: &SubscriptionCycleRow,
+    ) -> Vec<(Uuid, BillingReceipt)> {
+        let mut receipts = Vec::new();
+        let Some(invoice) = &cycle.invoice else {
+            return receipts;
+        };
+        for id in cycles::open(cycle) {
+            let delivered = if id == invoice.invoice_id {
+                let document = AuthorityInvoice {
+                    tenant_id: tenant,
+                    currency: invoice.currency.clone(),
+                    lines: invoice.lines.clone(),
+                    subtotal: invoice.subtotal.clone(),
+                };
+                let path = format!("/v1/invoices/{id}");
+                self.deliver(&path, &document, (id, tenant, &invoice.subtotal))
+                    .await
+            } else if let Some(credit) = cycle.credits.iter().find(|c| c.credit_id == id) {
+                let document = AuthorityCredit {
+                    tenant_id: tenant,
+                    invoice_id: invoice.invoice_id,
+                    currency: invoice.currency.clone(),
+                    amount: credit.amount.clone(),
+                };
+                let path = format!("/v1/credits/{id}");
+                self.deliver(&path, &document, (id, tenant, &credit.amount))
+                    .await
+            } else {
+                continue;
+            };
+            match delivered {
+                Ok(receipt) => receipts.push((id, receipt)),
+                Err(error) => {
+                    tracing::warn!(%tenant, document = %id, %error, "billing document waits for the authority");
+                    break;
+                }
+            }
+        }
+        receipts
+    }
+}
+
+/// Reconciles every pending payment, then renews, measures and bills every due
+/// cycle, once. Does nothing without a billing authority.
+///
+/// # Errors
+/// Returns `ServiceUnavailable` when the store cannot list the work.
+pub async fn reconcile_subscriptions(
+    state: &PlatformState,
+    meter: &SubscriptionMeter,
+) -> Result<(), WyrdError> {
     let Some(billing) = state.subscriptions.clone() else {
-        return;
+        return Ok(());
     };
+    // Payments first: a confirmed upgrade belongs in the cycle it was paid in
+    // before that cycle is billed.
+    let payments = billing.reconcile_pending(state).await;
+    billing.reconcile_cycles(state, meter).await?;
+    payments
+}
+
+/// Runs [`reconcile_subscriptions`] at startup and then every
+/// [`RECONCILE_INTERVAL`] until `shutdown`, so confirmations survive a lost
+/// notice and renewals survive a restart. `meter` measures ingress. Returns at
+/// once without a billing authority.
+pub async fn subscription_reconcile_worker(
+    state: PlatformState,
+    meter: SubscriptionMeter,
+    shutdown: CancellationToken,
+) {
+    if state.subscriptions.is_none() {
+        return;
+    }
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -272,7 +553,7 @@ pub async fn subscription_reconcile_worker(state: PlatformState, shutdown: Cance
         }
         tokio::select! {
             () = shutdown.cancelled() => return,
-            pass = billing.reconcile_pending(&state) => {
+            pass = reconcile_subscriptions(&state, &meter) => {
                 if let Err(error) = pass {
                     tracing::warn!(%error, "subscription reconcile pass failed");
                 }
@@ -306,7 +587,8 @@ pub fn subscription_router(state: PlatformState) -> OpenApiRouter<()> {
         return OpenApiRouter::new();
     }
     OpenApiRouter::new()
-        .routes(routes!(read_subscription, start_subscription))
+        .routes(routes!(read_subscription, change_subscription))
+        .routes(routes!(undo_scheduled_change))
         .with_state(state)
 }
 
@@ -321,7 +603,8 @@ pub fn subscription_notice_router(state: PlatformState) -> OpenApiRouter<()> {
         .with_state(state)
 }
 
-/// Read the caller workspace's subscription and the plans it can start.
+/// Read the caller workspace's subscription and the plans it can move to, each
+/// with its price now, limits and consequences.
 ///
 /// Answers from locally confirmed terms in one statement; the billing
 /// authority is never asked.
@@ -333,7 +616,7 @@ pub fn subscription_notice_router(state: PlatformState) -> OpenApiRouter<()> {
     get,
     path = "/tenant/subscription",
     responses(
-        (status = 200, description = "The confirmed term, the pending change and the plans on offer", body = SubscriptionStatus),
+        (status = 200, description = "The current cycle with its use and charges, any pending or scheduled change, the latest invoice, and the plans on offer", body = SubscriptionStatus),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
@@ -370,64 +653,75 @@ async fn read_subscription(
         .ok_or_else(|| unavailable("tenant has no policy row"))?;
     conn.commit().await.map_err(unavailable)?;
     let catalog = &billing.settings.catalog;
+    let previous = row.cycles.get(1);
+    let count = |value: i64| u64::try_from(value).unwrap_or(0);
     Ok(Json(SubscriptionStatus {
         policy_revision: stored(TenantPolicyRevisionId::new(row.policy_revision))?,
         catalog_revision: catalog.revision.clone(),
-        plans: if row.pending.is_none() && row.term.is_none() {
-            catalog.plans.clone()
-        } else {
-            Vec::new()
-        },
-        term: row.term.map(term).transpose()?,
-        pending: row.pending.map(pending).transpose()?,
+        quoted_at: row.read_at,
+        offers: cycles::offers(catalog, &row)?,
+        term: cycles::term(&row)?,
+        invoice: previous.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.0.clone())),
+        credits: previous.map_or_else(Vec::new, |cycle| cycle.credits.0.clone()),
+        // Once the next invoice carries it, its line shows it instead.
+        undercharge: previous
+            .filter(|_| row.cycle().is_some_and(|cycle| cycle.invoice.is_none()))
+            .and_then(|cycle| cycle.undercharge.as_ref().map(|short| short.0.clone())),
+        limits: cycles::limits(&row, None),
+        members: u32::try_from(row.members).unwrap_or(u32::MAX),
+        standalone_bytes: row.standalone_bytes.map(count),
+        pending: row.pending.map(|row| pending(row.0)).transpose()?,
     }))
 }
 
-/// Start the caller workspace's first paid term: reserve the quoted terms,
-/// then hand them to the billing authority and return its checkout page.
+/// Move the caller workspace to another plan at the quoted price.
 ///
-/// The workspace keeps its current terms until the authority confirms payment.
-/// The same request, sent again by any administrator, continues the same
-/// operation, so a timeout never charges twice.
+/// A dearer plan is reserved, handed to the billing authority and answered with
+/// its checkout page; the workspace keeps its current terms until the authority
+/// confirms payment. A cheaper plan, or the free one, is scheduled for the end
+/// of the cycle without asking the authority. The same request, sent again by
+/// any administrator, continues the same change, so a timeout never charges
+/// twice.
 ///
 /// # Errors
 /// Returns a stable Wyrd error for an invalid body, without `policy:write`,
-/// when the quote is out of date, another change is pending, the workspace is
-/// already subscribed or this request already settled, or when the store or
-/// the authority is unavailable.
+/// when the quote is out of date, a shorter retention is not acknowledged,
+/// another change is pending or scheduled, or this request already settled, or
+/// when the store or the authority is unavailable.
 #[utoipa::path(
     post,
     path = "/tenant/subscription",
-    request_body = StartSubscriptionRequest,
+    request_body = ChangeSubscriptionRequest,
     responses(
-        (status = 201, description = "The reserved operation and its checkout page", body = StartSubscriptionResponse),
-        (status = 400, description = "The body does not decode, or the request id names a \
-          different quote (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 201, description = "The checkout page to confirm the change on, or none for a \
+          change scheduled for the end of the cycle", body = ChangeSubscriptionResponse),
+        (status = 400, description = "The body does not decode, the request id names a different \
+          quote, or a shorter retention is not acknowledged (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token \
           (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "The principal lacks policy:write \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
-        (status = 409, description = "The quote is out of date, another change is pending, the \
-          workspace is already subscribed, or the operation already settled; read the \
-          subscription again (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
+        (status = 409, description = "The quote is out of date, another change is pending or \
+          scheduled, or this request already settled; read the subscription again \
+          (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
         (status = 503, description = "The policy store or the billing authority is unavailable; \
           send the same request again (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
     ),
     tag = "Tenant policy"
 )]
-#[tracing::instrument(skip_all, fields(operation = "tenant.subscription.start"))]
-async fn start_subscription(
+#[tracing::instrument(skip_all, fields(operation = "tenant.subscription.change"))]
+async fn change_subscription(
     State(state): State<PlatformState>,
     wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
-    body: Result<Json<StartSubscriptionRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<StartSubscriptionResponse>), WyrdErrorResponse> {
+    body: Result<Json<ChangeSubscriptionRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ChangeSubscriptionResponse>), WyrdErrorResponse> {
     audit::authorize(
         &state.auth,
         state.bifrost.scribe_outbox(),
         &caller,
         &Permission::policy_write(),
-        "tenant.subscription.start",
+        "tenant.subscription.change",
         "tenant_policy",
     )?;
     let request = decoded(body)?;
@@ -451,41 +745,80 @@ async fn start_subscription(
         .tenant_conn(tenant)
         .await
         .map_err(unavailable)?;
-    let reservation = subscriptions::reserve(
-        &mut conn,
-        tenant,
-        Quote {
-            request_id: request.request_id,
-            principal: caller.principal.id.as_uuid(),
-            expected_revision: request.expected_revision.as_uuid(),
-            catalog_revision: &request.catalog_revision,
-            plan_name: &request.plan,
-            plan: catalog
-                .plan(&request.plan)
-                .filter(|_| request.catalog_revision == catalog.revision),
-        },
-    )
+    let quote = Quote {
+        request_id: request.request_id,
+        principal: caller.principal.id.as_uuid(),
+        expected_revision: request.expected_revision.as_uuid(),
+        catalog_revision: &request.catalog_revision,
+        plan_name: &request.plan,
+        quoted_at: request.quoted_at,
+    };
+    let offered = catalog
+        .plan(&request.plan)
+        .filter(|_| request.catalog_revision == catalog.revision);
+    let mut refused = None;
+    let reservation = subscriptions::reserve(&mut conn, tenant, quote, |row| {
+        let Some(plan) = offered else {
+            return Decision::Stale;
+        };
+        let terms = match cycles::accepted_quote(row, plan, request.quoted_at) {
+            Ok(Some(terms)) => terms,
+            Ok(None) => return Decision::Stale,
+            Err(error) => {
+                refused = Some(error);
+                return Decision::Stale;
+            }
+        };
+        if !request.acknowledge_shorter_retention && cycles::shorter_retention(row, plan).is_some()
+        {
+            refused = Some(WyrdError::Validation {
+                message: "this plan keeps data for a shorter time, so older data may be \
+                          permanently removed; acknowledge that to continue"
+                    .to_owned(),
+                details: json!({ "field": "acknowledge_shorter_retention" }),
+            });
+            return Decision::Stale;
+        }
+        match terms.change {
+            SubscriptionChange::Start | SubscriptionChange::Upgrade => Decision::Pay(plan, terms),
+            SubscriptionChange::Downgrade | SubscriptionChange::Cancel => Decision::Schedule(plan),
+        }
+    })
     .await
     .map_err(unavailable)?;
+    if let Some(refused) = refused {
+        return Err(refused.into());
+    }
     // The reservation outlives this request from here, and no transaction is
     // open while the authority is called.
     conn.commit().await.map_err(unavailable)?;
+    let unpaid = (
+        StatusCode::CREATED,
+        Json(ChangeSubscriptionResponse { checkout: None }),
+    );
     let row = match reservation {
         Reservation::Pending(row) => *row,
         Reservation::Settled => return Err(settled().into()),
+        Reservation::Schedule(plan) => {
+            let operator = operator_pool(&state)?;
+            let mut conn = operator
+                .begin_platform_audited()
+                .await
+                .map_err(unavailable)?;
+            let scheduled = subscriptions::schedule(&mut conn, tenant, quote, plan)
+                .await
+                .map_err(unavailable)?;
+            conn.commit().await.map_err(unavailable)?;
+            if !scheduled {
+                return Err(stale().into());
+            }
+            return Ok(unpaid);
+        }
+        Reservation::Scheduled => return Ok(unpaid),
         Reservation::Busy => {
-            return Err(conflict("pending", "another plan change is waiting for payment").into());
+            return Err(conflict("pending", "another plan change is pending or scheduled").into());
         }
-        Reservation::Subscribed => {
-            return Err(conflict("term", "the workspace already has a paid plan").into());
-        }
-        Reservation::Stale => {
-            return Err(conflict(
-                "expected_revision",
-                "the policy or the plan catalog changed since this quote",
-            )
-            .into());
-        }
+        Reservation::Stale => return Err(stale().into()),
         Reservation::Reused => {
             return Err(WyrdError::Validation {
                 message: "request_id already names a different quote".to_owned(),
@@ -494,6 +827,7 @@ async fn start_subscription(
             .into());
         }
     };
+    let terms = row.quoted();
     let record = billing
         .canonical(
             &row,
@@ -501,6 +835,8 @@ async fn start_subscription(
                 tenant_id: tenant,
                 catalog_revision: row.catalog_revision.clone(),
                 plan: row.plan.0.clone(),
+                amount_due: terms.amount_due,
+                expires_at: terms.expires_at,
                 return_url: return_url.into(),
             }),
         )
@@ -511,11 +847,73 @@ async fn start_subscription(
     }
     Ok((
         StatusCode::CREATED,
-        Json(StartSubscriptionResponse {
-            operation_id: record.operation_id,
-            checkout_url: billing.checkout_url(&record)?,
+        Json(ChangeSubscriptionResponse {
+            checkout: Some(SubscriptionCheckout {
+                operation_id: record.operation_id,
+                url: billing.checkout_url(&record)?,
+            }),
         }),
     ))
+}
+
+/// Drop one scheduled change for the end of the caller workspace's cycle. The cycle keeps its plan, dates, use and allowance; nothing is
+/// charged. A change another administrator scheduled since is never dropped.
+///
+/// # Errors
+/// Returns a stable Wyrd error without `policy:write`, when that change already
+/// applied, was dropped or was replaced, or when the store is unavailable.
+#[utoipa::path(
+    delete,
+    path = "/tenant/subscription/scheduled/{schedule_id}",
+    params(("schedule_id" = Uuid, Path, description = "The scheduled change's schedule_id, as the \
+        subscription read shows it")),
+    responses(
+        (status = 204, description = "That change is no longer scheduled"),
+        (status = 400, description = "The schedule id is not a UUID (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks policy:write \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 409, description = "That change is not the scheduled one any more; read the subscription again \
+          (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
+        (status = 503, description = "The policy store is unavailable \
+          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Tenant policy"
+)]
+#[tracing::instrument(skip_all, fields(operation = "tenant.subscription.undo"))]
+async fn undo_scheduled_change(
+    State(state): State<PlatformState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    path: Result<Path<(TenantKey, Uuid)>, PathRejection>,
+) -> Result<StatusCode, WyrdErrorResponse> {
+    audit::authorize(
+        &state.auth,
+        state.bifrost.scribe_outbox(),
+        &caller,
+        &Permission::policy_write(),
+        "tenant.subscription.undo",
+        "tenant_policy",
+    )?;
+    let Path((_, schedule_id)) = path.map_err(|_| WyrdError::Validation {
+        message: "schedule_id is not a UUID".to_owned(),
+        details: json!({ "field": "schedule_id" }),
+    })?;
+    let operator = operator_pool(&state)?;
+    let mut conn = operator
+        .begin_platform_audited()
+        .await
+        .map_err(unavailable)?;
+    let undone = subscriptions::undo(&mut conn, caller.data_tenant_id, schedule_id)
+        .await
+        .map_err(unavailable)?;
+    conn.commit().await.map_err(unavailable)?;
+    if undone {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(conflict("schedule_id", "this change is not scheduled any more").into())
+    }
 }
 
 /// Accept the billing authority's signed notice that an operation changed and
@@ -593,31 +991,13 @@ fn configured(state: &PlatformState) -> Result<Arc<Subscriptions>, WyrdError> {
         .ok_or_else(|| unavailable("no billing authority is configured"))
 }
 
-/// A confirmed operation as the term it granted.
-///
-/// # Errors
-/// Returns `Internal` when the stored row is not a confirmed term.
-fn term(row: SubscriptionOperationRow) -> Result<SubscriptionTerm, WyrdError> {
-    let (Some(starts_at), Some(ends_at)) = (row.starts_at, row.ends_at) else {
-        return Err(WyrdError::Internal {
-            message: "stored subscription term has no dates".to_owned(),
-            details: json!({}),
-        });
-    };
-    Ok(SubscriptionTerm {
-        operation_id: stored(SubscriptionOperationId::new(row.operation_id))?,
-        plan: row.plan.0,
-        starts_at,
-        ends_at,
-    })
-}
-
 /// A pending operation with the quote that continues it.
 ///
 /// # Errors
 /// Returns `Internal` when a stored id is invalid.
 fn pending(row: SubscriptionOperationRow) -> Result<PendingSubscription, WyrdError> {
     Ok(PendingSubscription {
+        quote: row.quoted(),
         operation_id: stored(SubscriptionOperationId::new(row.operation_id))?,
         request_id: row.request_id,
         plan: row.plan.0,
@@ -638,12 +1018,20 @@ fn stored<T, E: std::fmt::Display>(id: Result<T, E>) -> Result<T, WyrdError> {
     })
 }
 
-/// The refusal of a start whose operation already settled.
+/// The refusal of a quote that no longer holds.
+fn stale() -> WyrdError {
+    conflict(
+        "expected_revision",
+        "the policy, the plan catalog or the billing cycle changed since this quote",
+    )
+}
+
+/// The refusal of a change whose operation already settled.
 fn settled() -> WyrdError {
     conflict("request_id", "this request already settled")
 }
 
-/// A start the workspace's current subscription refuses, naming why.
+/// A change the workspace's current subscription refuses, naming why.
 fn conflict(field: &'static str, reason: &'static str) -> WyrdError {
     WyrdError::Conflict {
         message: format!("{reason}; read the subscription again"),

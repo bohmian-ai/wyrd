@@ -11,7 +11,7 @@ import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Response } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
-import { browserContext, mailCount, newestMail } from './support/browser';
+import { browserContext, exchangeApiKey, mailCount, newestMail } from './support/browser';
 import { startFakeGoogle, type GoogleAccount } from './support/fake-google';
 import { readSamples } from './support/charts';
 import { holdRequest, holdResponse, requestTo } from './support/holds';
@@ -727,30 +727,27 @@ test("a platform operator raises a workspace's limit without resetting its use",
     const { revision, resources } = await stored();
     await headless('PUT', policy, { expected_revision: revision, resources: { ...resources, object_storage: exactStorage, ...change } });
   };
-  /** Replace the workspace's own rules, as its administrator. */
-  const workspacePut = async (resources: Record<string, unknown>) => {
-    const exchanged = await fetch(`${fixture.origin}/auth/token`, {
-      method: 'POST',
-      body: new URLSearchParams({
-        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
-        subject_token: made.admin.credential,
-        subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
-      }),
+  /** Send one request to the workspace's own plane, as its administrator. */
+  const asWorkspace = async (method: string, path: string, body?: unknown): Promise<unknown> => {
+    const token = await exchangeApiKey(fixture.origin, made.admin.credential);
+    const answer = await fetch(`${fixture.origin}/v1/tenants/${slug}/tenant/${path}`, {
+      method,
+      headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
-    expect(exchanged.status, await exchanged.clone().text()).toBe(200);
-    const { access_token } = (await exchanged.json()) as { access_token: string };
-    const written = await fetch(`${fixture.origin}/v1/tenants/${slug}/tenant/policy/resources`, {
-      method: 'PUT',
-      headers: { 'x-wyrd-access-token': `Bearer ${access_token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ expected_revision: (await stored()).revision, resources }),
-    });
-    expect(written.status, await written.text()).toBe(200);
+    expect(answer.ok, await answer.clone().text()).toBe(true);
+    return answer.json();
   };
+  /** Replace the workspace's own rules. */
+  const workspacePut = async (resources: Record<string, unknown>) =>
+    asWorkspace('PUT', 'policy/resources', { expected_revision: (await stored()).revision, resources });
   const monthly = (gib: number) => ({ period: 'calendar_month_utc', bytes: gib * GIB, on_exhaustion: 'reject' });
   expect((await fetch(`${fixture.clock}/quota/${made.tenant.id}`, { method: 'POST' })).status).toBe(204);
   await operatorPut({ member_limit: 50, default_retention: { amount: 30, unit: 'days' } });
 
   const { context, page } = await visitor();
+  const uncaught: string[] = [];
+  page.on('pageerror', (error) => uncaught.push(String(error)));
   const recorder = new SpaRequestRecorder(page, fixture.origin);
   const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
   if (shots) mkdirSync(shots, { recursive: true });
@@ -878,6 +875,30 @@ test("a platform operator raises a workspace's limit without resetting its use",
     await ingress.getByText('5 GiB of 5 GiB').waitFor();
     await ingress.getByText('Plan allowance').waitFor();
     expect((await stored()).resources).toEqual({ ...before.resources, bifrost_ingress: null });
+    const subscription = page.getByRole('region', { name: 'Subscription' });
+    expect(await subscription.count(), 'a workspace without a plan has no billing period').toBe(0);
+
+    // Once the workspace pays for a plan, its period and what it paid show here, in the same one read.
+    const quoted = (await asWorkspace('GET', 'subscription')) as { catalog_revision: string; policy_revision: string; quoted_at: string };
+    const { checkout } = (await asWorkspace('POST', 'subscription', {
+      request_id: crypto.randomUUID(),
+      plan: 'team',
+      catalog_revision: quoted.catalog_revision,
+      expected_revision: quoted.policy_revision,
+      quoted_at: quoted.quoted_at,
+      acknowledge_shorter_retention: true,
+    })) as { checkout: { url: string } };
+    const settled = await fetch(`${checkout.url}/settle`, { method: 'POST', body: new URLSearchParams({ outcome: 'confirm' }), redirect: 'manual' });
+    expect(settled.status).toBe(303);
+    await recorder.waitForSettled();
+    recorder.reset();
+    await page.reload();
+    await subscription.getByText('Subscription · Team').waitFor();
+    await subscription.getByText('$49.00 of $49.00').waitFor();
+    recorder.markFirstUsefulRender();
+    await sentOnly('subscribed entry', [`GET ${new URL(page.url()).pathname} 200`, 'GET /platform/browser/session 200', read]);
+    await capture('quota-subscribed');
+    expect(uncaught, 'the page threw nothing').toEqual([]);
   } finally {
     await context.close();
   }

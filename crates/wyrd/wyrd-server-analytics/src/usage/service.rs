@@ -26,13 +26,14 @@ use bifrost_oracle::tables::{DomainTable as _, StorageHourlyTable, UsageHourlyTa
 use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use tokio_util::sync::CancellationToken;
 use vala_sql::queries::usage::UsageAccounting;
-use wyrd_gateway::GatewayCost;
+use wyrd_gateway::{GatewayCost, ingress_overage};
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::{AccountingPeriod, Decimal};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantPolicyRevisionId;
+use wyrd_spec::subscription::CycleUsage;
 use wyrd_spec::tenant_policy::{IngressUsage, TenantPolicySnapshotV1};
 use wyrd_spec::tenant_policy::{UsagePricingDocument, UsagePricingRevision};
 use wyrd_spec::usage::{
@@ -302,6 +303,7 @@ impl<'s> UsageReports<'s> {
             meter_version: USAGE_METER_VERSION,
             ingress_day: None,
             ingress_month: None,
+            ingress_cycle: None,
             storage: None,
         };
         if !ingress && !storage {
@@ -347,6 +349,76 @@ impl<'s> UsageReports<'s> {
             snapshot.storage = summary.as_ref().map(usage_storage);
         }
         Ok(snapshot)
+    }
+
+    /// The bytes `tenant` accepted between each two consecutive `bounds`, for
+    /// the background subscription pass; a delivery at a bound belongs to the
+    /// range it starts.
+    ///
+    /// Each delivery counts where it was accepted, however late its summary
+    /// arrives. The measurement is complete only when history covers the whole
+    /// range, every source answered, and no summary accepted before its end is
+    /// still waiting to be recorded.
+    ///
+    /// # Errors
+    /// Returns `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when the accounting
+    /// state or the usage table cannot be read, and the query's own error when
+    /// Oracle fails it.
+    pub async fn accepted_between(
+        &self,
+        tenant: DataTenantId,
+        bounds: &[DateTime<Utc>],
+    ) -> Result<CycleUsage, WyrdError> {
+        let (Some(from), Some(to)) = (bounds.first(), bounds.last()) else {
+            return Err(unavailable(&"no range to measure"));
+        };
+        let accounting = UsageAccounting::new(
+            self.state
+                .postgres
+                .operator_pool()
+                .ok_or_else(|| unavailable(&"no operator pool"))?,
+        );
+        let system = self.system_principal(tenant).await?;
+        let retained_from = self.retained_from(tenant).await?;
+        // Read before the sums, so nothing recorded meanwhile looks pending.
+        let state = accounting
+            .state()
+            .await
+            .map_err(|error| unavailable(&error))?;
+        let measured_at = Utc::now();
+        let read = SystemReadAuthority::resolve(
+            &self.state.bifrost,
+            &self.state.postgres,
+            tenant,
+            system,
+            &[TableRef::new(
+                BifrostNamespace::Audit,
+                UsageHourlyTable::NAME,
+            )],
+        )
+        .await
+        .map_err(|error| unavailable(&error))?;
+        let mut complete = measured_at >= *to
+            && state.accounting_start <= *from
+            && retained_from <= *from
+            && state.oldest_unemitted_usage_at.is_none_or(|at| at >= *to);
+        let mut accepted_bytes = Vec::with_capacity(bounds.len() - 1);
+        for range in bounds.windows(2) {
+            let (batches, whole) =
+                Box::pin(self.rows(read.for_statement(), "month", range[0], range[1])).await?;
+            complete &= whole;
+            accepted_bytes.push(
+                source_totals(&fold(&batches)?)
+                    .iter()
+                    .map(|total| total.bytes)
+                    .sum(),
+            );
+        }
+        Ok(CycleUsage {
+            accepted_bytes,
+            complete,
+            measured_at,
+        })
     }
 
     /// `tenant`'s SYSTEM principal, which the overview's aggregate runs under.
@@ -747,12 +819,10 @@ fn estimate(
     let ingress = match (&terms.bifrost_ingress, ingress_bytes) {
         (None, _) => Some(GatewayCost::zero()),
         (Some(_), None) => None,
-        (Some(price), Some(bytes)) => Some(
-            GatewayCost::from(u128::from(bytes.saturating_sub(price.included_bytes))).mul_div(
-                &GatewayCost::from_decimal(&price.overage.amount),
-                NonZeroU128::from(price.overage.per_bytes),
-            ),
-        ),
+        (Some(price), Some(bytes)) => Some(ingress_overage(
+            bytes.saturating_sub(price.included_bytes),
+            &price.overage,
+        )),
     };
     let gib_month = (to - from)
         .num_microseconds()

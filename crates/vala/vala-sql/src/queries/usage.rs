@@ -102,9 +102,13 @@ impl UsageAccounting {
                        CASE WHEN p.fqn IS NOT NULL THEN p.horizon_unit
                             ELSE COALESCE(d.horizon_unit, $5::text) END AS unit,
                        CASE WHEN o.fqn IS NOT NULL THEN o.horizon_amount
-                            ELSE od.horizon_amount END AS ceiling_amount,
+                            ELSE COALESCE(od.horizon_amount,
+                                (tp.plan_resources #>> '{default_retention,amount}')::integer)
+                            END AS ceiling_amount,
                        CASE WHEN o.fqn IS NOT NULL THEN o.horizon_unit
-                            ELSE od.horizon_unit END AS ceiling_unit
+                            ELSE COALESCE(od.horizon_unit,
+                                tp.plan_resources #>> '{default_retention,unit}')
+                            END AS ceiling_unit
                   FROM (VALUES (1)) AS one (x)
                   LEFT JOIN vala.table_expiration_policies p
                     ON $3::bool AND p.data_tenant_id = $1 AND p.fqn = $2
@@ -114,6 +118,8 @@ impl UsageAccounting {
                     ON $3::bool AND o.data_tenant_id = $1 AND o.fqn = $2
                   LEFT JOIN vala.operator_expiration_defaults od
                     ON $3::bool AND od.data_tenant_id = $1
+                  LEFT JOIN wyrd.tenant_policies tp
+                    ON $3::bool AND tp.data_tenant_id = $1
             ), ceiling AS (
                 SELECT max((statement_timestamp() AT TIME ZONE 'UTC'
                             - CASE h.unit WHEN 'days' THEN make_interval(days => h.amount)

@@ -27,6 +27,8 @@ use wyrd_testing::billing::BillingSimulator;
 use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
 
+use crate::platform_admin_e2e::tenant_policy::subscription::cycles::billed_workspace;
+
 /// Keycloak realm issuer the lane's compose service serves.
 fn keycloak_issuer() -> String {
     std::env::var("WYRD_KEYCLOAK_ISSUER")
@@ -395,8 +397,10 @@ const USAGE_MEASURED_CASES: &[&str] =
     &["measured: capacity falls by the deleted Files once measured, and nothing is pending"];
 
 /// Active usage Chromium cases that read a deployment selling the fixture plans.
-const USAGE_HOSTED_CASES: &[&str] =
-    &["hosted: an administrator buys a plan through the simulated checkout"];
+const USAGE_HOSTED_CASES: &[&str] = &[
+    "hosted: an administrator buys, upgrades and cancels a plan through the simulated checkout",
+    "hosted: a renewed workspace over its seats sees what it paid, what it owes and what to do",
+];
 
 /// Active usage Chromium cases that read a deployment without accounting.
 const USAGE_UNAVAILABLE_CASES: &[&str] =
@@ -1212,6 +1216,7 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<bool, String> {
             "largeReader": member("ui-usage-large-human"),
             "storageTenant": "ui-usage-storage",
             "storageAdmin": member("ui-usage-storage-human"),
+            "billedTenant": "test-tenant-1",
         }),
         filter: Some(&exact),
         required_cases: &selected,
@@ -1327,9 +1332,15 @@ async fn usage_ui_journey() {
         .expect("server starts");
     let server = srv.base_url().expect("bound server has a URL").to_owned();
     let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
-    srv.seed_tenant("ui-usage-other")
+    let other = srv
+        .seed_tenant("ui-usage-other")
         .await
         .expect("tenant seeds");
+    let other_admin = srv
+        .bootstrap_service_in_tenant(other, "ui-usage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let other_key = other_admin.api_key().expect("admin key").expose_secret();
     let admin_key = srv
         .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
         .await
@@ -1351,6 +1362,7 @@ async fn usage_ui_journey() {
     let tokens = [
         ("ui-usage", access_token(&server, &admin_key).await),
         ("ui-usage-large", access_token(&server, large_key).await),
+        ("ui-usage-other", access_token(&server, other_key).await),
     ];
     for (key, token) in &tokens {
         call(
@@ -1368,6 +1380,7 @@ async fn usage_ui_journey() {
         (&tokens[0], "ui-usage-admin-human", "admin"),
         (&tokens[0], "ui-usage-reader-human", "usage_reader"),
         (&tokens[1], "ui-usage-large-human", "usage_reader"),
+        (&tokens[2], "ui-usage-admin-human", "admin"),
     ] {
         call(
             &server,
@@ -1594,8 +1607,8 @@ async fn usage_ui_journey() {
 /// authority is a [`BillingSimulator`], then check what it charged.
 ///
 /// # Panics
-/// Panics when seeding or a browser case fails, or when the purchase was not
-/// charged exactly once.
+/// Panics when seeding or a browser case fails, or when the purchase or
+/// the upgrade was not charged exactly once.
 async fn hosted_usage_cases() {
     let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -1609,33 +1622,47 @@ async fn hosted_usage_cases() {
         .start_bound()
         .await
         .expect("server starts");
-    let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
-    let admin = srv
-        .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
-        .await
-        .expect("admin bootstraps");
-    let key = admin.api_key().expect("admin key").expose_secret();
-    call(
-        &origin,
-        &http_addr.to_string(),
-        &access_token(&origin, key).await,
-        reqwest::Method::POST,
-        "/v1/tenants/ui-usage/principals/users",
-        json!({
-            "username": "ui-usage-admin-human",
-            "password": USAGE_PASSWORD,
-            "assignments": [{ "role": "admin", "scope": "all" }],
-        }),
-    )
-    .await;
+    let mut tenants = vec![srv.data_tenant_id()];
+    for slug in ["ui-usage", "ui-usage-other"] {
+        tenants.push(srv.seed_tenant(slug).await.expect("tenant seeds"));
+    }
+    let slugs = ["test-tenant-1", "ui-usage", "ui-usage-other"];
+    let mut tokens = Vec::new();
+    for (tenant, slug) in tenants.iter().copied().zip(slugs) {
+        let admin = srv
+            .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
+            .await
+            .expect("admin bootstraps");
+        let key = admin.api_key().expect("admin key").expose_secret();
+        tokens.push(access_token(&origin, key).await);
+        call(
+            &origin,
+            &http_addr.to_string(),
+            tokens.last().expect("just pushed"),
+            reqwest::Method::POST,
+            &format!("/v1/tenants/{slug}/principals/users"),
+            json!({
+                "username": "ui-usage-admin-human",
+                "password": USAGE_PASSWORD,
+                "assignments": [{ "role": "admin", "scope": "all" }],
+            }),
+        )
+        .await;
+    }
+    billed_workspace(&srv, &simulator, &tokens[0]).await;
     let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
     let charges = simulator.charges();
     srv.shutdown().await.expect("server shuts down");
     if hosted.expect("hosted usage UI journey passes") {
-        assert_eq!(charges.len(), 1, "one purchase is one charge: {charges:?}");
+        let charged: Vec<_> = charges
+            .iter()
+            .filter(|charge| charge.tenant != tenants[0])
+            .map(|charge| (charge.tenant, charge.amount.as_str()))
+            .collect();
         assert_eq!(
-            (charges[0].tenant, charges[0].amount.as_str()),
-            (tenant, "15")
+            charged,
+            [(tenants[1], "15"), (tenants[1], "34")],
+            "a purchase and an upgrade are one charge each"
         );
     }
 }
@@ -3457,9 +3484,13 @@ async fn platform_ui_journey() {
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let origin = format!("http://{http_addr}");
     let google = format!("http://127.0.0.1:{}", free_port());
+    let simulator = BillingSimulator::start().expect("the billing simulator starts");
+    simulator.send_notices_to(Some(&origin));
+    simulator.set_tax(Some("8"));
     let srv = WyrdTestServerBuilder::default()
         .with_bind_addrs_for_test(http_addr, grpc_addr)
         .with_public_url_for_test(&origin)
+        .with_billing_for_test(&simulator)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.clone()),
             ..Default::default()

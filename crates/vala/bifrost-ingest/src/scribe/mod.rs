@@ -383,7 +383,10 @@ pub struct IngestStall {
     entered: AtomicBool,
     /// Wakes a parked waiter after a public write reaches the barrier.
     entered_notify: tokio::sync::Notify,
-    /// Signals a waiting write to continue when the test releases it.
+    /// Records that the test released the barrier, so a write that entered but
+    /// has not parked yet still observes the release.
+    released: AtomicBool,
+    /// Wakes every write parked at the barrier when the test releases it.
     release: tokio::sync::Notify,
     /// Records that the stalled write future released its Scribe owner.
     completed: AtomicBool,
@@ -392,6 +395,9 @@ pub struct IngestStall {
     /// The only table whose write the barrier holds; `None` holds the next
     /// write into any table.
     table: Option<String>,
+    /// Whether the barrier stays armed and pauses every matching write until
+    /// released, instead of being consumed by the first one.
+    held: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -407,9 +413,18 @@ impl IngestStall {
         Self::wait_for_edge(&self.entered, &self.entered_notify).await;
     }
 
-    /// Release a blocked public write without changing its outcome.
+    /// Release every blocked public write without changing its outcome.
     pub fn release(&self) {
+        self.released.store(true, Ordering::Release);
         self.release.notify_waiters();
+    }
+
+    /// Park the calling write until [`Self::release`].
+    ///
+    /// The release is latched, so any number of writes may park and none
+    /// misses a release published between its entry and its first poll.
+    async fn wait_released(&self) {
+        Self::wait_for_edge(&self.released, &self.release).await;
     }
 
     /// Wait until the stalled write future releases its Scribe owner.
@@ -446,6 +461,48 @@ impl IngestStall {
             }
             notified.await;
         }
+    }
+}
+
+/// Armed barrier pausing every admitted write into one table until released.
+///
+/// Returned by [`ScribeImpl::stall_ingest_into_until_released_for_test`].
+/// Releasing consumes the guard and dropping it releases too, so a failed
+/// assertion never leaves writes parked. Either way the barrier is disarmed
+/// first, so later writes pass.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+#[must_use = "dropping the guard releases the barrier"]
+pub struct HeldIngestStall {
+    /// The barrier the paused writes are parked on.
+    stall: Arc<IngestStall>,
+    /// The Scribe's barrier slot, cleared on release while it still holds
+    /// [`Self::stall`].
+    slot: Arc<std::sync::Mutex<Option<Arc<IngestStall>>>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl HeldIngestStall {
+    /// Wait until at least one write is paused at this barrier.
+    pub async fn wait_entered(&self) {
+        self.stall.wait_entered().await;
+    }
+
+    /// Disarm the barrier and resume every paused write.
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for HeldIngestStall {
+    /// Disarm the barrier unless another replaced it, then resume every write
+    /// paused at it.
+    fn drop(&mut self) {
+        if let Ok(mut current) = self.slot.lock() {
+            current.take_if(|armed| Arc::ptr_eq(armed, &self.stall));
+        }
+        self.stall.release();
     }
 }
 

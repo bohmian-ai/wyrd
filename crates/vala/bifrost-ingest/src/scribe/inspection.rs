@@ -4,7 +4,7 @@ use super::{
     memtable, persistence, stream_identity,
 };
 #[cfg(any(test, feature = "test-support"))]
-use super::{IngestStall, StagingBacklog};
+use super::{HeldIngestStall, IngestStall, StagingBacklog};
 
 impl ScribeImpl {
     /// Reports the staged backlog of one logical table, or of the whole pod
@@ -46,7 +46,26 @@ impl ScribeImpl {
         })
     }
 
-    /// Arm `stall` as the one-shot barrier at the public write seam.
+    /// Install a test barrier pausing every write into `table`, a fully
+    /// qualified table name, until the returned guard is released or dropped,
+    /// and passing every other write.
+    ///
+    /// Use it where concurrent writers reach `table`: the one-shot
+    /// [`Self::stall_next_ingest_into_for_test`] holds only the first.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stall_ingest_into_until_released_for_test(&self, table: &str) -> HeldIngestStall {
+        HeldIngestStall {
+            stall: self.stall_ingest_for_test(IngestStall {
+                table: Some(table.to_owned()),
+                held: true,
+                ..IngestStall::default()
+            }),
+            slot: Arc::clone(&self.ingest_stall),
+        }
+    }
+
+    /// Arm `stall` as the barrier at the public write seam, replacing any
+    /// barrier already armed.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn stall_ingest_for_test(&self, stall: IngestStall) -> Arc<IngestStall> {
         let stall = Arc::new(stall);

@@ -3280,6 +3280,24 @@ impl WyrdTestServer {
             .ok_or_else(|| WyrdTestServerError::Start("server has no Bifrost Scribe".to_owned()))
     }
 
+    /// Hold every Bifrost write into `table`, a fully qualified table name,
+    /// until the returned barrier is released or dropped, while every other
+    /// write passes.
+    ///
+    /// Outbox lanes write one table concurrently, so a test that needs the
+    /// outbox to stay full holds the table rather than its next write.
+    ///
+    /// # Errors
+    /// Returns an error when this server was started without a Bifrost Scribe.
+    pub fn stall_bifrost_writes_into(
+        &self,
+        table: &str,
+    ) -> Result<bifrost_oracle::scribe::HeldIngestStall, WyrdTestServerError> {
+        self.bifrost_scribe()
+            .map(|scribe| scribe.stall_ingest_into_until_released_for_test(table))
+            .ok_or_else(|| WyrdTestServerError::Start("server has no Bifrost Scribe".to_owned()))
+    }
+
     /// Hold process memory as verification work so at most `leave` bytes stay
     /// free until the returned hold drops: under the contended pressure that
     /// leaves, a direct hosted Python operation waits for admission, a queued

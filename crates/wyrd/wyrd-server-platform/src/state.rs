@@ -516,14 +516,14 @@ pub(crate) mod test_support {
 
         /// Every statement the work itself issued, whatever it reads.
         ///
-        /// Only the `COMMIT` of the permission decision that admits the
-        /// caller is left out, so a read or write of any table is counted.
-        pub(crate) fn product(&self) -> Vec<&str> {
-            self.0
-                .iter()
-                .map(String::as_str)
-                .filter(|text| *text != "COMMIT")
-                .collect()
+        /// Only the one leading `COMMIT` of the permission decision that
+        /// admits the caller is left out, so any read, write or further
+        /// transaction is counted.
+        pub(crate) fn product(&self) -> &[String] {
+            match self.0.split_first() {
+                Some((decision, work)) if decision == "COMMIT" => work,
+                _ => &self.0,
+            }
         }
 
         /// The statements naming any of `tables`.

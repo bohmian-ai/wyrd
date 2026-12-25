@@ -14,6 +14,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Activity, ArrowRight, ChevronRight, CircleAlert, CircleCheck, Database, X } from 'lucide-react';
 import type { BudgetedResource, OperatorResourcesView, ResourceBudgetStatus } from '@spa/generated/contracts';
 import { Button, FOCUS, Field, Input, LINK, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
+import { fmtInstant } from '@spa/lib/format';
 import { putTenantResources } from '@spa/lib/http';
 import { PLATFORM_TENANTS, platformKeys, tenantResourcesOptions } from '@spa/lib/platform';
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
@@ -40,11 +41,11 @@ const DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', t
 const MONTH = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
 const CLOCK = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' });
 
-/** When a measurement was taken: its time today, else its date too. */
+/** When a measurement was taken: its time if today in UTC, else its full date too. */
 function measuredAt(instant: string): string {
   const at = new Date(instant);
-  const today = DAY.format(at) === DAY.format(new Date());
-  return `Measured ${today ? '' : `${DAY.format(at)} `}${CLOCK.format(at)} UTC`;
+  const today = at.toISOString().slice(0, 10) === new Date().toISOString().slice(0, 10);
+  return `Measured ${today ? `${CLOCK.format(at)} UTC` : fmtInstant(at.getTime())}`;
 }
 
 function titleOf(resource: BudgetedResource, period: ResourceBudgetStatus['period']): string {

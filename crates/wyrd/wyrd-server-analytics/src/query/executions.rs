@@ -51,10 +51,12 @@ pub enum ExecutionSelectionMode<'a> {
         /// Positional placeholder for the exclusive end instant (e.g. `"$2"`).
         to_param: &'a str,
     },
-    /// Exact single-execution selection (e.g. Drift current execution).
-    ExactExecution {
-        /// Positional placeholder for the exact execution ID (e.g. `"$1"`).
-        execution_id_param: &'a str,
+    /// Exact executions by identity (e.g. Drift current execution, or one
+    /// page of a review's members).
+    ExactExecutions {
+        /// Comma-separated placeholders of the exact execution IDs (e.g.
+        /// `"$1"` or `"$1, $2"`).
+        execution_id_params: &'a str,
     },
     /// Binding-scoped history selection (e.g. Drift predecessor executions).
     BindingHistory {
@@ -98,11 +100,14 @@ impl<'a> ExecutionSelection<'a> {
         }
     }
 
-    /// Select one exact execution by its identifier placeholder.
+    /// Select exact executions by their comma-separated identifier
+    /// placeholders.
     #[must_use]
-    pub const fn exact_execution(execution_id_param: &'a str) -> Self {
+    pub const fn exact_executions(execution_id_params: &'a str) -> Self {
         Self {
-            mode: ExecutionSelectionMode::ExactExecution { execution_id_param },
+            mode: ExecutionSelectionMode::ExactExecutions {
+                execution_id_params,
+            },
             include_reviews: false,
         }
     }
@@ -117,7 +122,8 @@ impl<'a> ExecutionSelection<'a> {
     }
 
     /// Include the optional `bifrost.github.pull_request_reviews` join columns
-    /// (`pull_request`, `review_set`, `head`, `policy`, `pr_number`).
+    /// (`pull_request`, `review_set`, `head`, `policy`, `pr_number`,
+    /// `review_host`, `review_repository_id`).
     #[must_use]
     pub const fn with_reviews(mut self, include_reviews: bool) -> Self {
         self.include_reviews = include_reviews;
@@ -171,12 +177,13 @@ impl<'a> ExecutionSelection<'a> {
                     "i.recorded_at >= {from_param}::timestamptz AND i.recorded_at < {to_param}::timestamptz"
                 ),
             ),
-            ExecutionSelectionMode::ExactExecution { execution_id_param } => self
-                .build_executions_cte(
-                    &format!("execution_id = {execution_id_param}"),
-                    &format!("r.execution_id = {execution_id_param}"),
-                    &format!("i.execution_id = {execution_id_param}"),
-                ),
+            ExecutionSelectionMode::ExactExecutions {
+                execution_id_params,
+            } => self.build_executions_cte(
+                &format!("execution_id IN ({execution_id_params})"),
+                &format!("r.execution_id IN ({execution_id_params})"),
+                &format!("i.execution_id IN ({execution_id_params})"),
+            ),
             ExecutionSelectionMode::BindingHistory { binding_id_param } => self
                 .build_executions_cte(
                     &format!(
@@ -203,7 +210,7 @@ impl<'a> ExecutionSelection<'a> {
                 ", p.repository_policy_ref['name'] || '#' || CAST(p.pr_number AS VARCHAR) AS pull_request, \
                  p.generation AS review_set, p.head_sha AS head, \
                  p.repository_policy_ref['name'] || '@' || p.repository_policy_ref['version'] AS policy, \
-                 p.pr_number",
+                 p.pr_number, p.host AS review_host, p.repository_id AS review_repository_id",
                 format!(
                     " LEFT JOIN {VERIFY_PR_REVIEWS} p \
                         ON p.execution_id = i.execution_id \

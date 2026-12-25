@@ -4102,6 +4102,10 @@ export interface ExecutionReviewAssociationResponse {
    */
   readonly head_sha?: string | null;
   /**
+   * Provider host of the reviewed pull request, such as `github.com`.
+   */
+  readonly host: string;
+  /**
    * Pull request number when recorded.
    */
   readonly pr_number?: number | null;
@@ -4109,6 +4113,10 @@ export interface ExecutionReviewAssociationResponse {
    * Repository Card name or identifier.
    */
   readonly repository: string;
+  /**
+   * Stable provider id of the pull request's base repository.
+   */
+  readonly repository_id: string;
 }
 
 /**
@@ -5792,6 +5800,78 @@ export interface GetCardResponse {
 }
 
 /**
+ * The deployment's configured GitHub App.
+ */
+export interface GithubAppIdentity {
+  /**
+   * GitHub App id.
+   */
+  readonly id: number;
+  /**
+   * GitHub App slug, as in `https://github.com/apps/<slug>`.
+   */
+  readonly slug: string;
+}
+
+/**
+ * `POST /v1/tenants/{tenantKey}/integrations/github/connect` response: a durable, bounded
+ * connection transaction.
+ */
+export interface GithubConnectResponse {
+  /**
+   * GitHub's install page for the configured App. It carries the
+   * transaction's one-use state, which completes only in a browser signed
+   * in to Wyrd as the principal that began it.
+   */
+  readonly authorization_url: AbsoluteUrl;
+  /**
+   * Instant after which the transaction can no longer complete.
+   */
+  readonly expires_at: string;
+}
+
+/**
+ * Lifecycle state of a tenant's GitHub connection.
+ */
+export type GithubConnectionState = "not_connected" | "active" | "suspended";
+
+/**
+ * `GET /v1/tenants/{tenantKey}/integrations/github` response, and the result of a completed
+ * callback or a disconnect: the redacted connection and access view.
+ */
+export interface GithubConnectionView {
+  /**
+   * The deployment's configured App.
+   */
+  readonly app: GithubAppIdentity;
+  /**
+   * When the current association was verified; `None` when not connected.
+   */
+  readonly connected_at?: string | null;
+  /**
+   * Configured GitHub web host, such as `github.com`.
+   */
+  readonly host: string;
+  /**
+   * Verified installation id; `None` when not connected.
+   */
+  readonly installation_id?: number | null;
+  /**
+   * Selected repositories the installation can currently reach, by id.
+   */
+  readonly repositories: readonly GithubRepositoryAccess[];
+  /**
+   * Connection state.
+   */
+  readonly state: GithubConnectionState;
+  /**
+   * Last change to the association or its access; `None` when not
+   * connected.
+   */
+  readonly updated_at?: string | null;
+}
+
+/**
  * The GitHub delivery of one `pull_request` execution's current state: its
  * one Check and its one `COMMENT` review.
  */
@@ -5823,6 +5903,21 @@ export type GithubDeliveryReason = "superseded" | "access_removed" | "github_ref
  * One outcome of GitHub delivery.
  */
 export type GithubDeliveryStatus = "pending" | "delivered" | "skipped" | "failed";
+
+/**
+ * A repository the tenant selected that its installation can currently
+ * reach.
+ */
+export interface GithubRepositoryAccess {
+  /**
+   * `owner/name` as GitHub last reported it; display only, not identity.
+   */
+  readonly full_name: string;
+  /**
+   * Stable provider repository id as a positive decimal string.
+   */
+  readonly repository_id: string;
+}
 
 /**
  * Grant one account or group access to one library asset.
@@ -6792,6 +6887,64 @@ export interface ListCardsResponse {
    * Opaque continuation cursor.
    */
   readonly next_cursor: string | null;
+}
+
+/**
+ * List the tenant's Repository Card families, and the reachable GitHub
+ * repositories no Card names.
+ */
+export interface ListRepositoriesRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Maximum rows, `1..=200`; 50 when omitted.
+   */
+  readonly limit?: number | null;
+  /**
+   * Keep rows whose family name or `owner/name` contains this text,
+   * ignoring case.
+   */
+  readonly query?: string | null;
+  /**
+   * Keep only rows the GitHub connection currently reaches.
+   */
+  readonly reachable?: boolean;
+  /**
+   * Keep only the row of this provider repository id.
+   */
+  readonly repository_id?: string | null;
+  /**
+   * Keep rows of this readiness group; `all` when omitted.
+   */
+  readonly show?: RepositoryShow | null;
+}
+
+/**
+ * One page of repositories: Card families by name, then undeclared
+ * repositories by `owner/name`.
+ */
+export interface ListRepositoriesResponse {
+  /**
+   * Page rows.
+   */
+  readonly items: readonly RepositoryEntry[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor: string | null;
+  /**
+   * Every row the `query`, `show`, `repository_id` and `reachable`
+   * filters keep, across all pages; the cursor does not change it.
+   */
+  readonly total: number;
+  /**
+   * Whether undeclared repositories are listed: only for a caller who may
+   * read the GitHub connection. When false, a repository without a row
+   * may still be reachable.
+   */
+  readonly undeclared_included: boolean;
 }
 
 /**
@@ -11351,6 +11504,132 @@ export interface PullRequestRef {
 }
 
 /**
+ * One review as admission froze it. A later rename or edit of the pull
+ * request never changes it.
+ */
+export interface PullRequestReview {
+  /**
+   * What admitted the review: the delivered pull request action, or
+   * `fresh_review` for an explicit request.
+   */
+  readonly admission_cause: string;
+  /**
+   * Verifier executions accepted to run.
+   */
+  readonly admitted: number;
+  /**
+   * Base repository `owner/name` at admission.
+   */
+  readonly full_name: string;
+  /**
+   * The review's opaque identity; the head commit does not identify it.
+   */
+  readonly generation: string;
+  /**
+   * Reviewed head commit.
+   */
+  readonly head_sha: string;
+  /**
+   * When admission observed the pull request.
+   */
+  readonly observed_at: string;
+  /**
+   * The exact Repository Card version whose bindings admitted it.
+   */
+  readonly policy: CardRef;
+  /**
+   * The reviewed pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+  /**
+   * Verifier executions refused at admission, which never started.
+   */
+  readonly refused: number;
+  /**
+   * Pull request title at admission.
+   */
+  readonly title: string;
+}
+
+/**
+ * One Verifier of a review and its execution.
+ */
+export interface PullRequestReviewMember {
+  /**
+   * The admission decision.
+   */
+  readonly admission: ReviewAdmission;
+  /**
+   * Its recorded execution; absent when none is readable yet.
+   */
+  readonly execution?: ReviewExecution | null;
+  /**
+   * The member's execution.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * Refusal code of a refused member.
+   */
+  readonly refusal_code?: string | null;
+  /**
+   * Refusal message of a refused member.
+   */
+  readonly refusal_message?: string | null;
+  /**
+   * The exact Verifier admission froze; deleting its Card never renames it.
+   */
+  readonly verifier: CardRef;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/reviews/members`.
+ */
+export interface PullRequestReviewMembersRequest {
+  /**
+   * Opaque cursor from the previous page of the same review.
+   */
+  readonly cursor?: string | null;
+  /**
+   * The exact review; there is no implicit latest.
+   */
+  readonly generation: string;
+  /**
+   * Page size, `1..=50`; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * The reviewed pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/reviews/members`.
+ */
+export interface PullRequestReviewMembersResponse {
+  /**
+   * Why no member carries an execution, when that read failed.
+   */
+  readonly executions_problem?: WyrdProblem | null;
+  /**
+   * Members on this page by Verifier name, version, UID and execution.
+   */
+  readonly items: readonly PullRequestReviewMember[];
+  /**
+   * Why no execution carries failed requirements, when that read failed.
+   */
+  readonly judgments_problem?: WyrdProblem | null;
+  /**
+   * Opaque cursor for the next page, absent on the last.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The review, with the counts of its whole membership.
+   */
+  readonly review: PullRequestReview;
+}
+
+/**
  * `PUT /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration` body: the
  * tenant's exact rule for one table.
  */
@@ -12082,6 +12361,45 @@ export interface ReportSource {
 export type ReportVersion = 1;
 
 /**
+ * One Repository Card family, or one reachable repository without a Card.
+ */
+export interface RepositoryEntry {
+  /**
+   * Bindings the selected version declares; 0 without one.
+   */
+  readonly bindings: number;
+  /**
+   * The connected `owner/name`; absent when the connection does not reach
+   * the repository.
+   */
+  readonly full_name: string | null;
+  /**
+   * The Card family name; absent for an undeclared repository.
+   */
+  readonly name: CardName | null;
+  /**
+   * The version a reader opens: the selected one, else the newest.
+   */
+  readonly opens: VersionBlock | null;
+  /**
+   * Whether pull requests start verification.
+   */
+  readonly readiness: RepositoryReadiness;
+  /**
+   * The provider repository id.
+   */
+  readonly repository_id: string | null;
+  /**
+   * The family's selected version.
+   */
+  readonly selected_version: VersionBlock | null;
+  /**
+   * Readable versions of the family.
+   */
+  readonly versions: number;
+}
+
+/**
  * Stable provider repository id: a positive decimal integer, as a string, that survives repository renames and transfers.
  */
 export type RepositoryId = string;
@@ -12090,6 +12408,16 @@ export type RepositoryId = string;
  * Source-hosting provider of a Repository.
  */
 export type RepositoryProvider = "github";
+
+/**
+ * Whether a repository's pull requests start verification.
+ */
+export type RepositoryReadiness = "ready" | "inactive" | "none" | "unselected" | "undeclared";
+
+/**
+ * Which repositories a [`ListRepositoriesRequest`] keeps.
+ */
+export type RepositoryShow = "all" | "ready" | "inactive" | "undeclared";
 
 /**
  * A connected provider repository and the Verifiers bound to it.
@@ -12470,6 +12798,34 @@ export interface ResourceAnyOf {
 export type ResponseFormat = NamedResponseFormat | Readonly<Record<string, JsonValue>>;
 
 /**
+ * Whether admission accepted a Verifier execution.
+ */
+export type ReviewAdmission = "reserved" | "refused";
+
+/**
+ * What one member's execution has recorded so far.
+ */
+export interface ReviewExecution {
+  /**
+   * Requirements the selected result recorded as failed; absent when its
+   * judgments could not be read or are not retained.
+   */
+  readonly failed_requirements?: readonly string[] | null;
+  /**
+   * The selected result.
+   */
+  readonly result_id?: string | null;
+  /**
+   * Lifecycle status, independent of the verdict.
+   */
+  readonly status: string;
+  /**
+   * Verdict of the selected result; absent until one is recorded.
+   */
+  readonly verdict?: string | null;
+}
+
+/**
  * What a completed execution's selected result holds of a standard code
  * review report, derived by the server at read time from
  * [`select_report`] over its accepted final step outputs.
@@ -12550,6 +12906,55 @@ export interface ReviewInspectionUnavailable {
    */
   readonly reason: InspectionUnavailableReason;
   readonly state: "unavailable";
+}
+
+/**
+ * Which reviews a search lists.
+ */
+export type ReviewScope = ReviewScopeWindow | ReviewScopePullRequest;
+
+/**
+ * Every retained review of one pull request.
+ */
+export interface ReviewScopePullRequest {
+  readonly kind: "pull_request";
+  /**
+   * The pull request.
+   */
+  readonly pull_request: ReviewedPullRequest;
+}
+
+/**
+ * Every readable review observed in a half-open time range.
+ */
+export interface ReviewScopeWindow {
+  /**
+   * Inclusive start of the range.
+   */
+  readonly from: string;
+  readonly kind: "window";
+  /**
+   * Exclusive end of the range.
+   */
+  readonly to: string;
+}
+
+/**
+ * One pull request by its provider identity, which a rename never changes.
+ */
+export interface ReviewedPullRequest {
+  /**
+   * Provider web host, such as `github.com`.
+   */
+  readonly host: string;
+  /**
+   * Pull request number in that repository.
+   */
+  readonly number: number;
+  /**
+   * Stable provider id of the base repository.
+   */
+  readonly repository_id: RepositoryId;
 }
 
 /**
@@ -13964,6 +14369,38 @@ export interface SaveFindingFeedbackRequest {
  * Scalar type of one bound value.
  */
 export type ScalarType = "string" | "integer" | "float" | "boolean";
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/reviews/search`.
+ */
+export interface SearchPullRequestReviewsRequest {
+  /**
+   * Opaque cursor from the previous page of the same scope.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, `1..=50`; 50 when absent.
+   */
+  readonly limit?: number | null;
+  /**
+   * Which reviews to list.
+   */
+  readonly scope: ReviewScope;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/reviews/search`.
+ */
+export interface SearchPullRequestReviewsResponse {
+  /**
+   * Authorized reviews on this page, newest first.
+   */
+  readonly items: readonly PullRequestReview[];
+  /**
+   * Opaque cursor for the next page, absent on the last.
+   */
+  readonly next_cursor?: string | null;
+}
 
 /**
  * Operator-configured external secret backend identity.
@@ -17410,6 +17847,14 @@ export interface VerifyExecutionRow {
    * Selected result identifier when a result has been recorded.
    */
   readonly result_id?: string | null;
+  /**
+   * Provider host of the reviewed pull request, such as `github.com`.
+   */
+  readonly review_host?: string | null;
+  /**
+   * Stable provider id of the reviewed pull request's base repository.
+   */
+  readonly review_repository_id?: string | null;
   /**
    * Admitting pull-request review generation.
    */

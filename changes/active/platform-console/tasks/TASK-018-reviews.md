@@ -21,3 +21,39 @@ Reuse 013’s Repository selection, `GithubConnections`, extraction, retained me
 2. **WF-3** — Review one head twice with admitted and refused Verifiers. Check order and cursors, latest versus pinned loads, empty history, independent continuation, scope changes, refresh and Back. Follow Verify and execution links to the admitting generation.
 
 3. **WF-3, ADM-1** — Inspect retained context, steps, source, findings, suggestions and selected feedback. Exercise incomplete and zero-finding reports, advisory and enforced judgments independently of completion. Deny identifiers, counts and content outside recorded scope in raw responses.
+
+## Candidate evidence (base `e08e54fa1`)
+
+No migration. Two new reads, HTTP and console only: `POST …/verification/reviews/search` lists reviews for a time range or for one pull request, and `POST …/verification/reviews/members` pages one exact review. New SPA paths: `/pulls/{host}/{repositoryId}/{number}`, `/repositories`, `/repositories/declare/{repositoryId}` and `/settings/integrations`.
+
+Browser journeys are in `tests/board.integration.test.ts`. The review journeys use their own Wyrd server (`server_platform/board_reviews.rs`): a policy of 51 Verifiers, five of them admitted, reviews one head twice. The first review runs under the real Verifier runtime. The server then restarts without a runtime, so the second review stays queued and cancels the approval the first left waiting.
+
+1. **Connect and register** — `Repositories connect through GitHub to a declared Card`. The browser installs the App through the GitHub mock. A reachable repository starts without a Card, then has a selected version with no binding, then a ready one. A Repository Card's page previews executions with one repository-filtered search. Source extraction is checked by the finding excerpts in item 3 and by `pg_github_pull_request_extraction`.
+2. **Two reviews of one head** — `Reviews page the latest and a pinned set of Verifiers`, `Reviews open a pinned report and return to the latest`, `Reviews open from Verify and an execution at the admitting set`. Order and membership are compared with the recorded Bifrost rows. Paging moves only its own section, Refresh rereads each section once, First page, Follow latest and Back read nothing, and an unreviewed pull request asks for no Verifiers. A cancelled and a queued execution each open the review that admitted them.
+3. **Reports and refusals** — `Reviews keep completed reports, feedback and Verify in agreement`, `Reviews deny a Repository outside the reader's scope`. Covers marked retained source, the suggested change, one feedback read per opened finding, and one save that survives a reload. An advisory requirement passes beside a critical finding, and an enforced one fails on findings. An incomplete report fails with none, and a complete empty one passes. A reader of another Repository receives no identifier, count or content in any response body.
+
+`pg_github_pull_requests::typed_review_reads_keep_each_review_apart_within_budget` covers history cursors, foreign and malformed cursors, page bounds and four restricted callers at the HTTP boundary.
+
+**Read budget** — the list and the history each cost one request and one Bifrost statement. A member page costs one request and at most three statements, and two when no judgment exists. The same test pins these at 1 and 50 rows with no Card or product metadata statement once warm. `pg_verify_search::verify_statements_bound_every_scan_and_sort` checks the plans. A report is one details read, and feedback one read per opened finding.
+
+**Hot paths** — no wait on PostgreSQL, Scribe, object storage or Vault is added or moved.
+
+**Repository preview** — executions record the Card name, not the GitHub name, so the preview filters by Card name; the journey uses `acme/policy` against Card `policy`. A repository-filtered Verify page now also joins the review columns, still in one Bifrost statement, so each row links to the review that admitted it. Verifier names come from the existing `include_labels` batch, one lookup per page whatever its size.
+
+**Differences from the studies**
+
+- GitHub's callback answers with JSON, the contract `connect-github.mdx` documents. The page therefore opens GitHub in a new tab and offers Refresh.
+- The study's GitHub delivery tab is not built. WF-3 does not ask for it on this page; the execution read already carries the delivery outcome.
+
+**Checks**
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey server_registry 'test(pg_github_)'` | 73 passed |
+| `mise run dev:journey server_verification 'test(verify_)'` | 2 passed |
+| `mise run dev:journey server_transport 'test(openapi)'` | passed |
+| `mise run dev:test wyrd-server 'test(/http::spa::/)'` | 5 passed |
+| `mise run dev:lint <crate>` for `wyrd-spec`, `wyrd-server-analytics`, `wyrd-server-verification`, `wyrd-server`, `wyrd-testing` | passed |
+| `WYRD_REQUIRE_SPA=1 mise exec -- cargo clippy --locked -p wyrd-testing --test server_platform --test server_registry --test server_transport --test server_verification --no-deps -- -D warnings` | passed |
+| `mise run codegen:check`, `mise run ui:check`, `mise run fmt:check` | passed |
+| `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_BOARD_SUITE=account 'WYRD_UI_BOARD_FILTER=^(Repositories\|Reviews\|Registry exact\|Gateway pages) ?' mise run test:board:ui` | 8 passed |

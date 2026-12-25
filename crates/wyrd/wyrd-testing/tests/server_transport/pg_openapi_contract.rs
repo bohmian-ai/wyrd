@@ -1980,6 +1980,14 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
     assert_eq!(
         verification,
         BTreeSet::from([
+            (
+                "/v1/tenants/{tenantKey}/verification/reviews/members",
+                "post"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/reviews/search",
+                "post"
+            ),
             ("/v1/tenants/{tenantKey}/verification/search", "post"),
             ("/v1/tenants/{tenantKey}/verification/summary", "post"),
             ("/v1/tenants/{tenantKey}/verification/values", "post"),

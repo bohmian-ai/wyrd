@@ -41,6 +41,7 @@ import type {
   GatewayUsageSummaryRequest,
   GatewayViewQuery,
   GetCardResponse,
+  GithubConnectionView,
   HomeServicesRequest,
   HomeServicesResponse,
   HumanConnectionsResponse,
@@ -49,6 +50,8 @@ import type {
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
   LoginMethodsResponse,
   LoginPolicyView,
   ObserveAttributeKeysRequest,
@@ -85,11 +88,15 @@ import type {
   Publication,
   PublicationPage,
   PublicationSelector,
+  PullRequestReviewMembersRequest,
+  PullRequestReviewMembersResponse,
   RelatedCardsRequest,
   RelatedCardsResponse,
   ResolvedShortLink,
   RumExplorer,
   RumExplorerQuery,
+  SearchPullRequestReviewsRequest,
+  SearchPullRequestReviewsResponse,
   SignupProofResponse,
   TableExpirationList,
   TenantDefaultRetention,
@@ -138,6 +145,7 @@ import {
   getGatewayDeploymentsView,
   getGatewayOverviewView,
   getGatewayPricingView,
+  getGithubConnection,
   getHumanConnections,
   getLoginMethods,
   getLoginPolicy,
@@ -151,6 +159,7 @@ import {
   listOperatorConnections,
   listPrincipalCredentials,
   listProviderCredentials,
+  listRepositories,
   listRoles,
   listTableExpirations,
   listTrustedIssuers,
@@ -175,6 +184,8 @@ import {
   postObserveSpansSearch,
   postObserveTracesSearch,
   postObserveTracesSummary,
+  postReviewMembers,
+  postReviewSearch,
   postTraceSpansPage,
   postVerifySearch,
   postVerifySummary,
@@ -282,6 +293,14 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'verify', 'search', req] as const,
   verifySummary: (tenantKey: string, viewerId: string, req: VerifySummaryRequest) =>
     ['tenant', tenantKey, viewerId, 'verify', 'summary', req] as const,
+  reviewSearch: (tenantKey: string, viewerId: string, req: SearchPullRequestReviewsRequest) =>
+    ['tenant', tenantKey, viewerId, 'reviews', 'search', req] as const,
+  reviewMembers: (tenantKey: string, viewerId: string, req: PullRequestReviewMembersRequest) =>
+    ['tenant', tenantKey, viewerId, 'reviews', 'members', req.pull_request, req.generation, req.cursor ?? ''] as const,
+  githubConnection: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'integrations', 'github'] as const,
+  repositories: (tenantKey: string, viewerId: string, query: ListRepositoriesRequest) =>
+    ['tenant', tenantKey, viewerId, 'repositories', query] as const,
   executionState: (tenantKey: string, viewerId: string, executionId: string, resultId: string | null) =>
     ['tenant', tenantKey, viewerId, 'execution', executionId, 'state', resultId ?? ''] as const,
   executionDetails: (tenantKey: string, viewerId: string, executionId: string, resultId: string | null) =>
@@ -305,6 +324,9 @@ export const queryKeys = {
     resultId: string | null,
     query: FindingFeedbackQuery,
   ) => ['tenant', tenantKey, viewerId, 'execution', executionId, 'feedback', resultId ?? '', query] as const,
+  /** Every cached page of feedback on one execution's report. */
+  executionFeedbackPrefix: (tenantKey: string, viewerId: string, executionId: string) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'feedback'] as const,
   executionInputSlot: (tenantKey: string, viewerId: string, executionId: string, slot: string) =>
     ['tenant', tenantKey, viewerId, 'execution', executionId, 'input', slot] as const,
   executionGroupMembers: (tenantKey: string, viewerId: string, executionId: string, query: ExecutionGroupMembersQuery) =>
@@ -645,6 +667,45 @@ export function verifySearchQueryOptions(tenantKey: string, viewerId: string, re
     queryKey: queryKeys.verifySearch(tenantKey, viewerId, req),
     queryFn: ({ signal }): Promise<VerifySearchResponse> => postVerifySearch(tenantKey, req, signal),
     ...CACHE_TIERS.analytical,
+  });
+}
+
+/** One page of pull request reviews, newest first. */
+export function reviewSearchQueryOptions(tenantKey: string, viewerId: string, req: SearchPullRequestReviewsRequest) {
+  return queryOptions({
+    queryKey: queryKeys.reviewSearch(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<SearchPullRequestReviewsResponse> => postReviewSearch(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** One page of the Verifiers one exact review admitted or refused. */
+export function reviewMembersQueryOptions(tenantKey: string, viewerId: string, req: PullRequestReviewMembersRequest) {
+  return queryOptions({
+    queryKey: queryKeys.reviewMembers(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<PullRequestReviewMembersResponse> => postReviewMembers(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** The workspace's GitHub installation. It changes on GitHub, so it stays fresh only briefly. */
+export function githubConnectionQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.githubConnection(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<GithubConnectionView> => getGithubConnection(tenantKey, signal),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** Declared and reachable repositories, paged by the server. */
+export function repositoriesQueryOptions(tenantKey: string, viewerId: string, query: ListRepositoriesRequest) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.repositories(tenantKey, viewerId, query),
+    queryFn: ({ pageParam, signal }): Promise<ListRepositoriesResponse> =>
+      listRepositories(tenantKey, { ...query, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.progress,
   });
 }
 

@@ -4149,3 +4149,474 @@ async fn a_lost_review_set_superseded_before_its_retry_is_still_retained() {
         "the retried older set does not become current"
     );
 }
+
+/// The answer to `POST /v1/tenants/{slug}/verification/reviews/{read}` as the
+/// caller holding `jwt`.
+///
+/// # Panics
+/// Panics when the request cannot be served or its answer is not JSON.
+async fn review_read(
+    server: &WyrdTestServer,
+    slug: &str,
+    jwt: &str,
+    read: &str,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/tenants/{slug}/verification/reviews/{read}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request builds");
+    let response = server
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("read responds");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body reads");
+    (
+        status,
+        serde_json::from_slice(&bytes).expect("the answer is JSON"),
+    )
+}
+
+/// Two reviews of one head commit stay two reviews through the typed reads:
+/// each lists its own admitted and refused Verifiers, pages newest first and
+/// then by Verifier without a gap or repeat, and pins its members to its own
+/// generation. The list and history each spend one Bifrost statement and a
+/// member page at most three, at 1 and at 50 rows, with no catalog or Card
+/// metadata statement once warm. A caller outside the recorded Repository
+/// learns no identifier, count or content.
+///
+/// # Panics
+/// Panics when reviews of one head merge, a page repeats or drops a row, a
+/// foreign cursor is served, a read exceeds its budget, or a denied caller
+/// learns anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_review_reads_keep_each_review_apart_within_budget() {
+    use wyrd_runtime::Permission;
+    use wyrd_spec::auth::{CardPermissionScope, PermissionScope};
+    use wyrd_spec::envelope::CardKind;
+    use wyrd_spec::ids::CardName;
+
+    const TENANT: &str = "test-tenant-1";
+    // Rejects without reading the pull request, so its judgment is real.
+    const REJECTS: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: m-00\n  version: 1.0.0\nspec:\n  description: The answer is approve.\n  steps:\n    - id: answer\n      action:\n        kind: code\n        entrypoint: review\n        source: {inline: \"def review():\\n    return 'reject'\\n\"}\n  requirements:\n    - id: approves\n      statement: The answer is approve\n      check: {kind: assert, path: steps.answer.output, operator: equals, expected: approve}\n";
+
+    let capture = wyrd_testing::StatementCapture::installed(&["search_reviews", "review_members"]);
+    let mut deployment = Deployment::start_with(true).await;
+    let started = chrono::Utc::now();
+
+    // 51 reviews by the two-Verifier policy fill more than one list page.
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 71, PullRequest::open(REPOSITORY, "b1", "h1"));
+    {
+        let github = deployment.github(&deployment.jwt).await;
+        for index in 0..51 {
+            github
+                .review_pull_request(&deployment.review(71), &format!("typed-71-{index}"))
+                .await
+                .expect("the review is accepted");
+        }
+    }
+
+    // A policy of 51 Verifiers whose owner may later run only two of them.
+    let runs = |name: &str| {
+        Permission::verifier_run_any().at(PermissionScope::Card(CardPermissionScope::family(
+            CardKind::Verifier,
+            CardName::new(name).expect("name"),
+        )))
+    };
+    deployment
+        .server
+        .seed_role("typed_review_owner", &[runs("m-00"), runs("m-01")])
+        .await
+        .expect("role seeds");
+    let owner = deployment
+        .server
+        .bootstrap_user("typed-review-owner", &[])
+        .await
+        .expect("owner bootstraps");
+    for role in ["editor", "typed_review_owner"] {
+        deployment
+            .server
+            .grant_role(&owner, role)
+            .await
+            .expect("role grants");
+    }
+    let Bootstrap::User { jwt: owner_jwt, .. } = &owner else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let editor_jwt = std::mem::replace(&mut deployment.jwt, owner_jwt.clone());
+    let names: Vec<String> = (0..51).map(|index| format!("m-{index:02}")).collect();
+    let files: Vec<(String, String)> = names
+        .iter()
+        .map(|name| {
+            let card = if name == "m-00" {
+                REJECTS.to_owned()
+            } else {
+                review_verifier(name)
+            };
+            (format!("{name}.yaml"), card)
+        })
+        .collect();
+    let bindings = names
+        .iter()
+        .map(|name| {
+            format!("    - verifier: ./{name}.yaml\n      runs_on: {{kind: pull_request}}\n")
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    deployment
+        .declare_files(
+            &files
+                .iter()
+                .map(|(file, card)| (file.as_str(), card.clone()))
+                .collect::<Vec<_>>(),
+            &format!(
+                "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.1.0\nspec:\n  repository_id: \"4242\"\n  verified_by:\n{bindings}"
+            ),
+            "typed-review-policy",
+        )
+        .await;
+    deployment.jwt = editor_jwt;
+    deployment
+        .server
+        .revoke_role(&owner, "editor")
+        .await
+        .expect("role revokes");
+
+    // One head reviewed twice, the first settled before the second.
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 70, PullRequest::open(REPOSITORY, "b1", "h1"));
+    let mut reviewed = Vec::new();
+    for key in ["typed-70-a", "typed-70-b"] {
+        let response = deployment
+            .github(&deployment.jwt)
+            .await
+            .review_pull_request(&deployment.review(70), key)
+            .await
+            .expect("the review is accepted");
+        reviewed.push(response.generation.to_string());
+        deployment.settled(70..=70).await;
+    }
+    deployment
+        .server
+        .flush_bifrost()
+        .await
+        .expect("reviews publish");
+    let [older, newer] = [reviewed[0].clone(), reviewed[1].clone()];
+
+    let pull_request = json!({
+        "host": deployment.mock.host(),
+        "repository_id": REPOSITORY.to_string(),
+        "number": 70,
+    });
+    let window = json!({
+        "kind": "window",
+        "from": started - Duration::hours(1),
+        "to": started + Duration::hours(1),
+    });
+    let history = json!({ "kind": "pull_request", "pull_request": pull_request });
+    let Bootstrap::User { jwt: reader, .. } = deployment
+        .server
+        .bootstrap_user("typed-review-reader", &["viewer"])
+        .await
+        .expect("reader bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let as_reader = async |read: &str, body: Value| {
+        review_read(&deployment.server, TENANT, &reader, read, &body).await
+    };
+    let generations = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["generation"].as_str().expect("generation").to_owned())
+            .collect()
+    };
+
+    // The workspace list: 53 reviews over two pages, newest first.
+    let (status, first) = as_reader("search", json!({ "scope": window })).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["items"].as_array().map(Vec::len), Some(50));
+    let (status, rest) = as_reader(
+        "search",
+        json!({ "scope": window, "cursor": first["next_cursor"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    assert!(rest["next_cursor"].is_null(), "{rest}");
+    let mut listed = generations(&first);
+    listed.extend(generations(&rest));
+    assert_eq!(listed.len(), 53);
+    assert_eq!(
+        listed
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        53,
+        "no review repeats across pages"
+    );
+    assert_eq!(listed[..2], [newer.clone(), older.clone()]);
+    for (item, generation) in [(0, &newer), (1, &older)] {
+        let item = &first["items"][item];
+        assert_eq!(item["generation"], **generation);
+        assert_eq!(item["head_sha"], "h1", "both reviews are of one head");
+        assert_eq!(item["pull_request"], pull_request);
+        assert_eq!(item["full_name"], "acme/policy");
+        assert_eq!(item["admission_cause"], "fresh_review");
+        assert_eq!(item["policy"]["version"], "1.1.0");
+        assert_eq!(
+            (&item["admitted"], &item["refused"]),
+            (&json!(2), &json!(49))
+        );
+    }
+    assert_eq!(
+        (
+            &first["items"][2]["admitted"],
+            &first["items"][2]["refused"]
+        ),
+        (&json!(2), &json!(0))
+    );
+
+    // One pull request's history holds only its own reviews.
+    let (_, page) = as_reader("search", json!({ "scope": history, "limit": 1 })).await;
+    assert_eq!(generations(&page), std::slice::from_ref(&newer), "{page}");
+    let history_cursor = page["next_cursor"].clone();
+    let (_, page) = as_reader(
+        "search",
+        json!({ "scope": history, "limit": 1, "cursor": history_cursor }),
+    )
+    .await;
+    assert_eq!(generations(&page), std::slice::from_ref(&older), "{page}");
+    assert!(page["next_cursor"].is_null(), "{page}");
+
+    // Each review pages its own 50 + 1 members.
+    let mut executions = std::collections::BTreeSet::new();
+    let mut member_cursor = Value::Null;
+    for generation in [&older, &newer] {
+        let select = json!({ "pull_request": pull_request, "generation": generation });
+        let (status, first) = as_reader("members", select.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["review"]["generation"], **generation);
+        assert!(first["executions_problem"].is_null(), "{first}");
+        assert!(first["judgments_problem"].is_null(), "{first}");
+        let mut next = select;
+        next["cursor"] = first["next_cursor"].clone();
+        member_cursor = first["next_cursor"].clone();
+        let (status, rest) = as_reader("members", next).await;
+        assert_eq!(status, StatusCode::OK, "{rest}");
+        assert!(rest["next_cursor"].is_null(), "{rest}");
+        assert_eq!(
+            (&rest["review"]["admitted"], &rest["review"]["refused"]),
+            (&json!(2), &json!(49)),
+            "counts cover the whole review on every page"
+        );
+        let first = first["items"].as_array().expect("items");
+        let rest = rest["items"].as_array().expect("items");
+        assert_eq!((first.len(), rest.len()), (50, 1));
+        let members: Vec<&Value> = first.iter().chain(rest).collect();
+        assert_eq!(
+            members
+                .iter()
+                .map(|member| member["verifier"]["name"].as_str().expect("name"))
+                .collect::<Vec<_>>(),
+            names
+        );
+        executions.extend(
+            members
+                .iter()
+                .map(|member| member["execution_id"].as_str().expect("id").to_owned()),
+        );
+        assert_eq!(members[0]["admission"], "reserved");
+        assert_eq!(
+            members[0]["execution"]["status"], "completed",
+            "{}",
+            members[0]
+        );
+        assert_eq!(
+            members[0]["execution"]["verdict"], "failed",
+            "{}",
+            members[0]
+        );
+        assert_eq!(
+            members[0]["execution"]["failed_requirements"],
+            json!(["approves"])
+        );
+        assert_eq!(members[1]["admission"], "reserved");
+        for refused in &members[2..] {
+            assert_eq!(refused["admission"], "refused");
+            assert_eq!(refused["refusal_code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+            assert!(refused["execution"]["verdict"].is_null(), "{refused}");
+        }
+    }
+    assert_eq!(executions.len(), 102, "the reviews share no execution");
+
+    // A cursor continues only the selection it was issued for, and a page is
+    // bounded.
+    for (read, body) in [
+        (
+            "search",
+            json!({ "scope": window, "cursor": history_cursor }),
+        ),
+        (
+            "members",
+            json!({ "pull_request": pull_request, "generation": older, "cursor": member_cursor }),
+        ),
+        (
+            "search",
+            json!({ "scope": history, "cursor": "not-a-cursor" }),
+        ),
+        ("search", json!({ "scope": history, "limit": 0 })),
+        ("search", json!({ "scope": history, "limit": 51 })),
+        (
+            "members",
+            json!({ "pull_request": pull_request, "generation": older, "limit": 51 }),
+        ),
+    ] {
+        let (status, answer) = as_reader(read, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(answer["code"], "WYRD_SPEC_400_VALIDATION", "{answer}");
+    }
+
+    // Budgets hold at 1 and at 50 rows.
+    let mut last = json!({ "pull_request": pull_request, "generation": newer });
+    last["cursor"] = member_cursor;
+    for (read, mut body, submissions, limits) in [
+        ("search", json!({ "scope": window }), 1, [1, 50]),
+        ("search", json!({ "scope": history }), 1, [1, 50]),
+        (
+            "members",
+            json!({ "pull_request": pull_request, "generation": newer }),
+            3,
+            [1, 50],
+        ),
+        // The last member was refused, so no judgment is read.
+        ("members", last, 2, [50, 50]),
+    ] {
+        for limit in limits {
+            if body["cursor"].is_null() {
+                body["limit"] = json!(limit);
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                capture.take();
+                let _ = capture.take_submissions();
+                let (status, answer) = as_reader(read, body.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(capture.take_submissions(), submissions, "{read} {body}");
+                let product: Vec<String> = capture
+                    .take()
+                    .into_iter()
+                    .map(|(_, sql)| sql)
+                    .filter(|sql| {
+                        !["BEGIN", "COMMIT", "ROLLBACK"].contains(&sql.trim())
+                            && !sql.contains("set_config('app.current_tenant'")
+                            && !sql.contains("wyrd.auth_")
+                            && !sql.contains("platform.")
+                    })
+                    .collect();
+                if product.is_empty() {
+                    break;
+                }
+                assert!(
+                    product
+                        .iter()
+                        .all(|sql| sql.contains("oracle_read_table_cut")),
+                    "{read} {body} read product metadata: {product:?}"
+                );
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the catalog cuts never warmed: {product:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    // A reader of only this Repository family reads the same review; a caller
+    // outside it learns nothing.
+    let at_repository = |name: &str| {
+        Permission::executions_read_any().at(PermissionScope::Card(CardPermissionScope::family(
+            CardKind::Repository,
+            CardName::new(name).expect("name"),
+        )))
+    };
+    let mut callers = std::collections::BTreeMap::new();
+    for (role, permission) in [
+        ("typed_review_family", at_repository("policy")),
+        ("typed_review_sibling", at_repository("other")),
+        ("typed_review_tables", Permission::bifrost_query_read()),
+        ("typed_review_cards", Permission::card_read()),
+    ] {
+        deployment
+            .server
+            .seed_role(role, &[permission])
+            .await
+            .expect("role seeds");
+        let Bootstrap::User { jwt, .. } = deployment
+            .server
+            .bootstrap_user(&role.replace('_', "-"), &[role])
+            .await
+            .expect("caller bootstraps")
+        else {
+            panic!("user bootstrap returned a non-user principal");
+        };
+        callers.insert(role, (TENANT, jwt));
+    }
+    let foreign = deployment
+        .server
+        .seed_tenant("typed-foreign")
+        .await
+        .expect("another tenant seeds");
+    let Bootstrap::User { jwt: foreign, .. } = deployment
+        .server
+        .bootstrap_user_in_tenant(foreign, "typed-foreign-admin", &["admin"])
+        .await
+        .expect("foreign admin bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    callers.insert("foreign", ("typed-foreign", foreign));
+    let (slug, family) = callers.remove("typed_review_family").expect("seeded");
+    let members = json!({ "pull_request": pull_request, "generation": newer });
+    let (status, page) = review_read(&deployment.server, slug, &family, "members", &members).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["review"]["refused"], 49);
+    assert_eq!(page["items"][0]["execution"]["verdict"], "failed", "{page}");
+    for (caller, (slug, jwt)) in &callers {
+        for (read, body) in [
+            ("search", json!({ "scope": window })),
+            ("search", json!({ "scope": history })),
+            ("members", members.clone()),
+        ] {
+            let (status, answer) = review_read(&deployment.server, slug, jwt, read, &body).await;
+            if *caller == "typed_review_cards" {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{caller} {read}: {answer}");
+            } else if read == "members" {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{caller}: {answer}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{caller}: {answer}");
+                assert_eq!(answer, json!({ "items": [] }), "{caller}");
+            }
+            // The requested generation may be echoed; nothing recorded is.
+            let raw = answer.to_string();
+            for secret in [older.as_str(), "acme/policy", "m-00", "admitted", "refused"]
+                .into_iter()
+                .chain(executions.iter().map(String::as_str))
+            {
+                assert!(
+                    !raw.contains(secret),
+                    "{caller} {read} learned {secret}: {raw}"
+                );
+            }
+        }
+    }
+}

@@ -9,7 +9,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
-import { useQuery, useQueryClient, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import {
   Activity,
   ArrowDown,
@@ -27,6 +27,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { CardLink } from '@spa/components/CardLink';
+import { FindingReader, selectReport } from '@spa/components/CodeReviewReport';
 import { NO_OUTCOME, OUTCOMES, Outcome } from '@spa/components/Outcome';
 import { ShareDialog } from '@spa/components/ShareDialog';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
@@ -57,12 +58,9 @@ import type {
   CallProvenance,
   Check,
   Citation,
-  CodeReviewReport,
   ExecutionDetailTab,
   ExecutionPublicationLinkSelection,
   ExecutionShortLinkState,
-  Finding,
-  FindingFeedbackPage,
   InputDeclaration,
   JsonValue,
   Producer,
@@ -70,7 +68,6 @@ import type {
   RequirementDetails,
   RequirementOutcome,
   RequirementResult,
-  ReviewInspection,
   Step,
   StepResult,
   StepStatus,
@@ -79,10 +76,10 @@ import type {
   VerifierSpec,
   VerifySearchResponse,
 } from '@spa/generated/contracts';
+import { PullLink } from '@spa/features/reviews/links';
 import { fmtBytes, fmtCode, fmtDuration, fmtShortId } from '@spa/lib/format';
 import { languageOfPath, quoteRanges } from '@spa/lib/highlight';
 import {
-  narrowCodeReviewReport,
   narrowSpec,
   postCancelExecution,
   postDecideApproval,
@@ -93,7 +90,6 @@ import {
   cardByUidQueryOptions,
   executionDetailsQueryOptions,
   executionDriftQueryOptions,
-  executionFeedbackQueryOptions,
   executionGroupMembersQueryOptions,
   executionInputSlotQueryOptions,
   executionInvocationsQueryOptions,
@@ -356,40 +352,6 @@ function selectionToShortLinkState(sel: ExecutionSelection): ExecutionShortLinkS
     ...(sel.invCursor ? { inv_cursor: sel.invCursor } : {}),
     ...(sel.pubCursor ? { pub_cursor: sel.pubCursor } : {}),
     ...(sel.feedbackCursor ? { feedback_cursor: sel.feedbackCursor } : {}),
-  };
-}
-
-function resolveSelectedReport(
-  review: ReviewInspection | null | undefined,
-  steps: readonly StepResult[],
-): {
-  readonly state: ReviewInspection['state'] | 'absent';
-  readonly source?: { readonly step: string; readonly item?: number | null };
-  readonly report?: CodeReviewReport | null;
-  readonly findingIds: readonly string[];
-  readonly detail?: string;
-} {
-  if (!review) {
-    return { state: 'absent', findingIds: [] };
-  }
-  if (review.state !== 'selected') {
-    const detail =
-      'reason' in review && typeof review.reason === 'string'
-        ? review.reason
-        : `Review report state: ${review.state}`;
-    return { state: review.state, findingIds: [], detail };
-  }
-  const sourceStep = steps.find((s) => s.id === review.source.step);
-  let output: JsonValue | undefined = sourceStep?.output;
-  if (review.source.item !== null && review.source.item !== undefined && Array.isArray(output)) {
-    output = output[review.source.item];
-  }
-  const report = narrowCodeReviewReport(output);
-  return {
-    state: 'selected',
-    source: review.source,
-    report,
-    findingIds: review.findings.map((f) => f.id),
   };
 }
 
@@ -683,34 +645,10 @@ export default function ExecutionPage({
       selectedPubSelector !== null,
   });
 
-  const resolvedReport = useMemo(
-    () => resolveSelectedReport(detailsQuery.data?.review, detailsQuery.data?.outcome.steps ?? []),
-    [detailsQuery.data],
-  );
-
-  const selectedFindingExists =
-    Boolean(selection.finding) &&
-    resolvedReport.state === 'selected' &&
-    resolvedReport.findingIds.includes(selection.finding ?? '');
+  const report = useMemo(() => detailsQuery.data && selectReport(detailsQuery.data), [detailsQuery.data]);
+  const findings = report?.state === 'selected' ? report.report.findings : [];
 
   const resolvedResultId = pinnedResultId ?? stateQuery.data?.result_id ?? null;
-
-  const feedbackQuery = useQuery({
-    ...executionFeedbackQueryOptions(tenant, viewer, executionId, resolvedResultId, {
-      step: resolvedReport.source?.step ?? '',
-      ...(resolvedReport.source?.item !== null && resolvedReport.source?.item !== undefined
-        ? { item: resolvedReport.source.item }
-        : {}),
-      finding: selection.finding ?? '',
-      ...(selection.feedbackCursor ? { cursor: selection.feedbackCursor } : {}),
-    }),
-    enabled:
-      stateQuery.isSuccess &&
-      detailsQuery.isSuccess &&
-      selectedFindingExists &&
-      Boolean(resolvedReport.source?.step) &&
-      Boolean(selection.finding),
-  });
 
   const groupSlotNames = Object.keys(stateQuery.data?.group?.sources ?? {});
   const activeGroupSlot =
@@ -1203,24 +1141,21 @@ export default function ExecutionPage({
         )}
       </Strip>
       {reportOpen &&
-        (resolvedReport.state !== 'selected' ? (
-          <div className="p-3">
-            <Notice
-              tone="info"
-              title={`Review report: ${resolvedReport.state}`}
-              detail={resolvedReport.detail ?? 'No server-selected code review report is available for this execution.'}
-            />
+        report &&
+        (report.state !== 'selected' ? (
+          <div className="p-3" data-report-state={report.state}>
+            <Notice title="No report to read" detail={report.why} />
           </div>
         ) : (
-          <div data-report-source-step={resolvedReport.source?.step ?? ''}>
+          <div data-report-source-step={report.source.step}>
             <p className={cn('m-0 border-b border-[var(--border-soft)] py-2.5 text-[13px] text-[var(--muted)]', PAD_X)}>
               Selected source:{' '}
               <code className="font-mono">
-                {`${resolvedReport.source?.step}${typeof resolvedReport.source?.item === 'number' ? `[${resolvedReport.source.item}]` : ''}`}
+                {`${report.source.step}${typeof report.source.item === 'number' ? `[${report.source.item}]` : ''}`}
               </code>
-              {resolvedReport.report ? ` · ${resolvedReport.report.summary}` : ''}
+              {` · ${report.report.summary}`}
             </p>
-            {resolvedReport.findingIds.map((id) => {
+            {findings.map(({ id, title }) => {
               const active = selection.finding === id;
               return (
                 <button
@@ -1231,9 +1166,7 @@ export default function ExecutionPage({
                   onClick={() => select({ kind: 'finding', id })}
                   className={cn(ROW, active && ROW_SELECTED)}
                 >
-                  <span className="truncate">
-                    {resolvedReport.report?.findings.find((each) => each.id === id)?.title ?? id}
-                  </span>
+                  <span className="truncate">{title}</span>
                 </button>
               );
             })}
@@ -1296,7 +1229,7 @@ export default function ExecutionPage({
       case 'input':
         return slots.map((slot) => ({ kind: 'input', slot }));
       case 'finding':
-        return resolvedReport.findingIds.map((id) => ({ kind: 'finding', id }));
+        return findings.map(({ id }) => ({ kind: 'finding', id }));
       default:
         return [];
     }
@@ -1329,14 +1262,17 @@ export default function ExecutionPage({
 
   function readingPane(): ReactNode {
     if (selected?.kind === 'finding') {
+      if (detailsQuery.error) return <ProblemNotice problem={shownProblem(detailsQuery.error)} />;
+      if (!detailsQuery.data || !report) return <p className={PENDING}>Loading pinned report details…</p>;
+      if (report.state !== 'selected') return <Notice title="No report to read" detail={report.why} />;
       return (
-        <FindingDetail
+        <FindingReader
+          details={detailsQuery.data}
+          resultId={resolvedResultId}
+          selected={report}
           id={selected.id}
-          known={selectedFindingExists}
-          details={detailsQuery}
-          finding={resolvedReport.report?.findings.find((each) => each.id === selected.id)}
-          feedback={feedbackQuery}
-          onNextPage={(feedbackCursor) => updateExecSearch({ feedbackCursor })}
+          feedbackCursor={selection.feedbackCursor}
+          onFeedbackCursor={(feedbackCursor) => updateExecSearch({ feedbackCursor })}
           stepper={stepper}
         />
       );
@@ -2056,14 +1992,30 @@ export default function ExecutionPage({
           ) : reviewQuery.isPending ? (
             <p className={PENDING}>Loading review association…</p>
           ) : (
-            <KeyValueList
-              items={[
-                { label: 'Repository', value: reviewQuery.data.repository },
-                { label: 'Generation', value: reviewQuery.data.generation, mono: true },
-                { label: 'PR Number', value: reviewQuery.data.pr_number ?? '—', mono: true },
-                { label: 'Head SHA', value: reviewQuery.data.head_sha ?? '—', mono: true },
-              ]}
-            />
+            <>
+              {reviewQuery.data.pr_number != null && (
+                <p className="m-0 mb-3">
+                  <PullLink
+                    pull={{
+                      host: reviewQuery.data.host,
+                      repository_id: reviewQuery.data.repository_id,
+                      number: reviewQuery.data.pr_number,
+                    }}
+                    search={{ generation: reviewQuery.data.generation, execution: executionId }}
+                  >
+                    Open this review
+                  </PullLink>
+                </p>
+              )}
+              <KeyValueList
+                items={[
+                  { label: 'Repository', value: reviewQuery.data.repository },
+                  { label: 'Generation', value: reviewQuery.data.generation, mono: true },
+                  { label: 'PR Number', value: reviewQuery.data.pr_number ?? '—', mono: true },
+                  { label: 'Head SHA', value: reviewQuery.data.head_sha ?? '—', mono: true },
+                ]}
+              />
+            </>
           )}
         </div>
       )}
@@ -2829,71 +2781,6 @@ function ResultReport({
             { label: 'Group ID', value: exec.group_id ?? '—', mono: true },
           ]}
         />
-      </Block>
-    </div>
-  );
-}
-
-function FindingDetail({
-  id,
-  known,
-  details,
-  finding,
-  feedback,
-  onNextPage,
-  stepper,
-}: {
-  readonly id: string;
-  readonly known: boolean;
-  readonly details: Pick<UseQueryResult<unknown, Error>, 'isPending' | 'error'>;
-  readonly finding: Finding | undefined;
-  readonly feedback: UseQueryResult<FindingFeedbackPage, Error>;
-  readonly onNextPage: (cursor: string) => void;
-  readonly stepper: ReactNode;
-}) {
-  if (details.error) return <ProblemNotice problem={shownProblem(details.error)} />;
-  if (details.isPending) return <p className={PENDING}>Loading pinned report details…</p>;
-  if (!known) {
-    return (
-      <Notice
-        tone="warn"
-        title="Finding not found in selected report"
-        detail={`Finding "${id}" does not belong to the server-selected report.`}
-      />
-    );
-  }
-  const nextCursor = feedback.data?.next_cursor;
-  return (
-    <div data-selected-finding={id}>
-      <ReaderTitle title={finding?.title ?? id} stepper={stepper} />
-      <Byline>{[id, ...(finding ? [String(finding.severity)] : [])]}</Byline>
-      {finding?.explanation && (
-        <Block title="Explanation" rule>
-          <p className={PROSE}>{finding.explanation}</p>
-        </Block>
-      )}
-      <Block title="Feedback" rule>
-        {feedback.isError ? (
-          <ProblemNotice problem={shownProblem(feedback.error)} />
-        ) : feedback.isPending ? (
-          <p className={PENDING}>Loading finding feedback…</p>
-        ) : (
-          <div data-feedback-panel="ready" className="grid gap-2">
-            <KeyValueList
-              items={[
-                { label: 'Your assessment', value: feedback.data.mine?.assessment ?? 'none' },
-                { label: 'Other assessments', value: feedback.data.others.length },
-              ]}
-            />
-            {nextCursor && (
-              <div>
-                <Button type="button" size="xs" onClick={() => onNextPage(nextCursor)}>
-                  Next feedback page
-                </Button>
-              </div>
-            )}
-          </div>
-        )}
       </Block>
     </div>
   );

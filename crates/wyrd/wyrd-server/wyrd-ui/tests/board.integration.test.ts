@@ -16,6 +16,7 @@ import {
   loadFixture,
   newTraceId,
   recentBounds,
+  reviewsFixture,
   runnerEvidence,
   serverGate,
   TenantApi,
@@ -23,6 +24,7 @@ import {
   waitVisible,
   type Bounds,
   type LogSeed,
+  type ReviewsFixture,
   type SpanSeed,
 } from './support/board';
 import {
@@ -69,6 +71,37 @@ const drawnNumbers = async (chart: Locator) =>
 const seriesValues = (samples: readonly Sample[], key: string) => samples.map(({ values }) => values[key] ?? null);
 /** The keys of the series a chart names in its legend. */
 const legendKeys = (chart: Locator) => attributes(chart.locator('xpath=../..').locator('[data-legend-series]'), 'data-legend-series');
+
+/** Require `shown` to fit at every supported width in both themes, leaving a screenshot of each when asked to. */
+async function captureEverywhere(j: Journey, name: string, shown: Locator, scrolls = false): Promise<void> {
+  const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
+  for (const theme of ['light', 'dark'] as const) {
+    await j.page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+    for (const [width, height] of [
+      [1440, 900],
+      [1280, 800],
+      [390, 844],
+    ] as const) {
+      await j.page.setViewportSize({ width, height });
+      const at = `${name} ${theme} ${width}`;
+      await waitVisible(shown);
+      // The shell swaps its layout just after the resize, so wait for the settled one.
+      await expect
+        .poll(
+          async () => {
+            const page = await j.page.evaluate(() => document.documentElement.scrollWidth);
+            const box = (await shown.first().boundingBox())!;
+            return [page <= width, box.x >= 0, scrolls || box.x + box.width <= width];
+          },
+          { message: at },
+        )
+        .toEqual([true, true, true]);
+      await shown.first().scrollIntoViewIfNeeded();
+      if (shots) await j.page.screenshot({ path: `${shots}/${name}-${theme}-${width}.png`, animations: 'disabled' });
+    }
+  }
+  await j.page.setViewportSize({ width: 1440, height: 900 });
+}
 
 async function expectVerifyIds(j: Journey, expected: readonly string[]): Promise<void> {
   await expect.poll(() => verifyIds(j), { timeout: 15_000 }).toEqual(expected);
@@ -3934,7 +3967,6 @@ test(
     const api = await TenantApi.open(fixture, 1);
     const tenant = api.tenant.key;
     const provider = await startProvider();
-    const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
     try {
       const deployment = unique('visual');
       const address = `${deployment}/m`;
@@ -3963,33 +3995,7 @@ test(
 
       await journey(fixture, async (j) => {
         // The model table alone may scroll sideways, inside its own box.
-        const capture = async (name: string, shown: Locator, scrolls = false) => {
-          for (const theme of ['light', 'dark'] as const) {
-            await j.page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
-            for (const [width, height] of [
-              [1440, 900],
-              [1280, 800],
-              [390, 844],
-            ] as const) {
-              await j.page.setViewportSize({ width, height });
-              const at = `${name} ${theme} ${width}`;
-              await waitVisible(shown);
-              // The shell swaps its layout just after the resize, so wait for the settled one.
-              await expect
-                .poll(
-                  async () => {
-                    const page = await j.page.evaluate(() => document.documentElement.scrollWidth);
-                    const box = (await shown.first().boundingBox())!;
-                    return [page <= width, box.x >= 0, scrolls || box.x + box.width <= width];
-                  },
-                  { message: at },
-                )
-                .toEqual([true, true, true]);
-              if (shots) await j.page.screenshot({ path: `${shots}/${name}-${theme}-${width}.png`, animations: 'disabled' });
-            }
-          }
-          await j.page.setViewportSize({ width: 1440, height: 900 });
-        };
+        const capture = (name: string, shown: Locator, scrolls = false) => captureEverywhere(j, name, shown, scrolls);
         await j.signIn(admin.username, gatewayPath(tenant, { tab: 'overview', deployment }));
         await waitVisible(plot(j, 'Latency'));
         await capture('gateway-overview', j.page.locator(`tr[data-model="${address}"]`), true);
@@ -4119,6 +4125,483 @@ test(
     } finally {
       await provider.close();
     }
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Repositories and reviews ──────────────────────────────────────────── */
+
+test(
+  'Repositories connect through GitHub to a declared Card',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const [admin, reader] = await Promise.all([
+      api.user('github-admin'),
+      api.user('cards-reader', [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: 'storefront' } } } }]),
+    ]);
+    const row = (j: Journey, repository: string) => j.page.locator(`tr[data-repository="${repository}"]`);
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, consolePath(tenant, '/repositories'));
+      await waitVisible(j.page.getByText('GitHub is not connected'));
+      await j.page.getByRole('link', { name: 'Open the GitHub connection' }).click();
+      await button(j, 'Connect GitHub').click();
+      const [github] = await Promise.all([
+        j.context.waitForEvent('page'),
+        j.page.getByRole('link', { name: 'Continue on GitHub' }).click(),
+      ]);
+      await github.waitForURL((url) => url.origin === fixture.server, { timeout: 15_000 });
+      await github.close();
+      await button(j, 'Refresh').click();
+      await waitVisible(j.page.getByText('Connected', { exact: true }));
+      const reachable = j.page.locator('table[aria-label="Reachable repositories"] tbody tr');
+      await expect.poll(() => reachable.count(), { timeout: 15_000 }).toBe(2);
+      await captureEverywhere(j, 'github-integration', reachable);
+
+      // Reachable is not verifying: without a Card nothing starts.
+      await j.open(consolePath(tenant, '/repositories'));
+      await expect.poll(() => row(j, '5252').getAttribute('data-readiness')).toBe('undeclared');
+      await captureEverywhere(j, 'repository-list', row(j, '5252'));
+      await row(j, '5252').getByRole('link', { name: 'Declare beta/storefront' }).click();
+      const declare = j.page.getByRole('heading', { name: '3. Declare the repository' });
+      await waitVisible(declare);
+      await captureEverywhere(j, 'repository-onboarding', declare);
+
+      // A Card that binds no Verifier is selected but not ready; the next version is.
+      const verifier = unique('storefront-review');
+      await api.verifier(verifier);
+      const { host } = (await api.ok('GET', '/integrations/github')) as { host: string };
+      const spec = (verified_by: unknown) => ({ provider: 'github', host, repository_id: '5252', verified_by });
+      await api.card('Repository', 'storefront', spec([]));
+      await button(j, 'Check again').click();
+      await waitVisible(j.page.getByText('This repository has a Card'));
+      await j.page.getByRole('link', { name: 'Back to repositories' }).click();
+      await j.page.reload();
+      await expect.poll(() => row(j, 'storefront').getAttribute('data-readiness')).toBe('none');
+      await api.card(
+        'Repository',
+        'storefront',
+        spec([{ verifier: { kind: 'Verifier', name: verifier, version: '1.0.0' }, runs_on: { kind: 'pull_request' } }]),
+        '1.1.0',
+      );
+      await j.page.reload();
+      await expect.poll(() => row(j, 'storefront').getAttribute('data-readiness')).toBe('ready');
+      await waitVisible(row(j, 'storefront').getByText('v1.1.0'));
+      await waitVisible(row(j, '5353'));
+
+      // The Card's page shows the same readiness beside one repository-filtered page of executions.
+      j.recorder.reset();
+      await row(j, 'storefront').getByRole('link', { name: 'storefront', exact: true }).click();
+      await waitVisible(j.page.locator('[data-readiness="ready"]'));
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/verification/search')).toHaveLength(1);
+    });
+
+    // Reading one Repository Card shows no repository outside it.
+    await journey(fixture, async (j) => {
+      await j.signIn(reader.username, consolePath(tenant, '/repositories'));
+      await waitVisible(row(j, 'storefront'));
+      expect(await row(j, '5353').count()).toBe(0);
+      expect(await j.page.content()).not.toContain('beta/payments');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+const pullPath = (tenant: string, { host, repositoryId, number }: ReviewsFixture, search: Readonly<Record<string, unknown>> = {}) =>
+  consolePath(tenant, `/pulls/${encodeURIComponent(host)}/${repositoryId}/${number}`, search);
+const memberRows = (j: Journey) => j.page.locator('tr[data-member]');
+const memberIds = (j: Journey) => attributes(memberRows(j), 'data-member');
+const shownReview = (j: Journey) => j.page.locator('[data-review-generation]').getAttribute('data-review-generation');
+const reviewReads = (j: Journey) => ({
+  history: j.requests('POST', '/verification/reviews/search').length,
+  members: j.requests('POST', '/verification/reviews/members').length,
+  details: j.requests('GET', '/details').length,
+  feedback: j.requests('GET', '/feedback').length,
+});
+
+type RecordedMember = { readonly execution: string; readonly verifier: string };
+
+/** One review's Verifiers in page order, read from its recorded rows and not from the endpoint under test. */
+async function recordedMembers(api: TenantApi, generation: string): Promise<RecordedMember[]> {
+  const rows = await api.rows(
+    "SELECT execution_id, verifier_ref['name'] AS verifier FROM bifrost.github.pull_request_reviews " +
+      `WHERE generation = '${generation}' ORDER BY verifier, execution_id`,
+  );
+  return rows.map(([execution, verifier]) => ({ execution: String(execution), verifier: String(verifier) }));
+}
+
+/** The execution of `verifier` in one recorded review. */
+function executionOf(members: readonly RecordedMember[], verifier: string): string {
+  const member = members.find((each) => each.verifier === verifier);
+  if (!member) throw new Error(`${verifier} is not in the recorded review`);
+  return member.execution;
+}
+
+test(
+  'Reviews page the latest and a pinned set of Verifiers',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [older, newer] = await Promise.all([recordedMembers(api, reviews.older), recordedMembers(api, reviews.newer)]);
+    expect([older.length, newer.length]).toEqual([51, 51]);
+    expect(new Set([...older, ...newer].map(({ execution }) => execution)).size).toBe(102);
+    const admin = await api.user('member-pages');
+
+    await journey(fixture, async (j) => {
+      // The list keeps both reviews of the commit, newest first, each with its own counts.
+      await j.signIn(admin.username, consolePath(tenant, '/pulls'));
+      const listed = j.page.locator('tr[data-generation]');
+      await expect.poll(() => attributes(listed, 'data-generation'), { timeout: 15_000 }).toEqual([reviews.newer, reviews.older]);
+      for (const index of [0, 1]) {
+        const cells = await listed.nth(index).locator('td').allInnerTexts();
+        expect([cells[1], cells[3], cells[4]].map((cell) => cell?.trim())).toEqual([reviews.headSha.slice(0, 7), '5', '46']);
+      }
+      expect(reviewReads(j)).toEqual({ history: 1, members: 0, details: 0, feedback: 0 });
+      await captureEverywhere(j, 'pull-list', listed);
+
+      for (const { shown, members, pin } of [
+        { shown: reviews.newer, members: newer, pin: undefined },
+        { shown: reviews.older, members: older, pin: reviews.older },
+      ]) {
+        const expected = members.map(({ execution }) => execution);
+        await j.open(pullPath(tenant, reviews, { generation: pin }));
+        await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(expected.slice(0, 50));
+        await j.recorder.waitForSettled();
+        expect(await shownReview(j)).toBe(shown);
+
+        // The next page moves only the Verifiers and leaves the URL's pin as it was.
+        j.recorder.reset();
+        await button(j, 'More Verifiers').click();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(50));
+        await j.recorder.waitForSettled();
+        expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+        expect(j.param('generation')).toBe(pin ?? null);
+        expect(await shownReview(j)).toBe(shown);
+
+        // Both pages are still fresh, so First page and Back read nothing.
+        await button(j, 'First page').click();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(0, 50));
+        await j.page.goBack();
+        await expect.poll(() => memberIds(j)).toEqual(expected.slice(50));
+        await j.recorder.waitForSettled();
+        expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+      }
+
+      // Refresh rereads the history and the open page once each.
+      j.recorder.reset();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      await j.recorder.waitForSettled();
+
+      // A pull request nobody reviewed has an empty history and asks for no Verifiers.
+      j.recorder.reset();
+      await j.open(pullPath(tenant, { ...reviews, number: 999 }));
+      await waitVisible(j.page.getByText('No reviews you can read'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 0, details: 0, feedback: 0 });
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews open a pinned report and return to the latest',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const admin = await api.user('pinned-reports');
+    const member = (j: Journey, name: string) => memberRows(j).getByRole('button', { name: new RegExp(`^${name} `) });
+    const listedReview = (j: Journey, generation: string) => j.page.locator(`[data-review-set="${generation}"]`);
+    const report = (j: Journey) => j.page.locator('[data-report-source-step="review"]');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, pullPath(tenant, reviews));
+      await waitVisible(memberRows(j));
+      expect(await shownReview(j)).toBe(reviews.newer);
+      expect(await attributes(j.page.locator('[data-review-set]'), 'data-review-set')).toEqual([reviews.newer, reviews.older]);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+
+      // Queued work has no report to preview, and a refused Verifier says why it never ran.
+      await member(j, 'enforced-review').click();
+      await waitVisible(j.page.getByText('so it has no report'));
+      expect(await button(j, 'Preview report').count()).toBe(0);
+      await j.page.getByRole('navigation', { name: 'Verifiers', exact: true }).getByRole('button', { name: /refused-00$/ }).click();
+      await waitVisible(j.page.getByText('WYRD_PERMISSION_403_DENIED_RBAC'));
+      expect(await button(j, 'Preview report').count()).toBe(0);
+
+      // Pinning the older review reads only its Verifiers.
+      j.recorder.reset();
+      await listedReview(j, reviews.older).click();
+      await expect.poll(() => memberIds(j)).toEqual(older.slice(0, 50).map(({ execution }) => execution));
+      await j.recorder.waitForSettled();
+      expect(await shownReview(j)).toBe(reviews.older);
+      expect(j.param('generation')).toBe(reviews.older);
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 0, feedback: 0 });
+
+      // The report is one read, asked for; closing it reads nothing.
+      await member(j, 'advisory-review').click();
+      await waitVisible(button(j, 'Preview report'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j).details).toBe(0);
+      await button(j, 'Preview report').click();
+      await waitVisible(report(j));
+      await button(j, 'Close report').click();
+      await waitVisible(button(j, 'Preview report'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // The latest review and its history are still fresh.
+      await j.page.getByRole('link', { name: 'Follow latest review' }).click();
+      await expect.poll(() => shownReview(j)).toBe(reviews.newer);
+      await waitVisible(memberRows(j));
+      await j.recorder.waitForSettled();
+      expect(j.param('generation')).toBeNull();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // Back restores the pinned Verifier, then its report, without a read.
+      await j.page.goBack();
+      await waitVisible(j.page.locator(`[data-open-member="${executionOf(older, 'advisory-review')}"]`));
+      expect(await shownReview(j)).toBe(reviews.older);
+      await j.page.goBack();
+      await waitVisible(report(j));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 0, members: 1, details: 1, feedback: 0 });
+
+      // Without the sidebar the same reviews are a menu.
+      await j.page.setViewportSize({ width: 390, height: 844 });
+      await j.open(pullPath(tenant, reviews, { generation: reviews.older }));
+      await waitVisible(memberRows(j));
+      await j.page.getByRole('button', { name: /^Review / }).click();
+      await j.page.getByRole('option', { name: /Latest/ }).click();
+      await expect.poll(() => shownReview(j)).toBe(reviews.newer);
+      expect(j.param('generation')).toBeNull();
+      await captureEverywhere(j, 'review-navigation', memberRows(j));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews keep completed reports, feedback and Verify in agreement',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const admin = await api.user('report-reader');
+    const reportPath = (name: string) =>
+      pullPath(tenant, reviews, { generation: reviews.older, execution: executionOf(older, name), report: 1 });
+    const lead = (j: Journey) => j.page.locator('[data-report-lead]').innerText();
+    const requirement = (j: Journey, id: string) => j.page.locator(`[data-requirement="${id}"]`).innerText();
+    const finding = (j: Journey, id: string) => j.page.locator(`[data-finding-button="${id}"]`);
+    const listedFindings = (j: Journey) => attributes(j.page.locator('[data-finding-button]'), 'data-finding-button');
+    const reader = (j: Journey, id: string) => j.page.locator(`[data-selected-finding="${id}"]`);
+    const feedbackReady = (j: Journey, id: string) => waitVisible(reader(j, id).locator('[data-feedback-panel="ready"]'));
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, reportPath('enforced-review'));
+      await waitVisible(j.page.locator('[data-report-source-step="review"]'));
+      expect(await lead(j)).toMatch(/Completed · 3 findings/);
+      expect(await j.page.locator('[data-severity-tally]').first().innerText()).toMatch(/1 high\s+◆ 1 medium\s+○ 1 low/);
+      expect(await requirement(j, 'no-findings')).toMatch(/Failed\s+The review leaves no finding open/);
+      expect(await attributes(j.page.locator('[data-step]'), 'data-step')).toEqual(['pr', 'review']);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toMatchObject({ details: 1, feedback: 0 });
+
+      // A finding's source is the retained text of the reviewed commit, with its own line marked.
+      await finding(j, 'F-case').click();
+      await feedbackReady(j, 'F-case');
+      const marked = reader(j, 'F-case').getByRole('region', { name: 'Source', exact: true }).locator('[data-mark="hit"]');
+      expect(await marked.allInnerTexts()).toEqual([
+        expect.stringContaining('export const handle = (id: string) => lookupUser(id.trim());'),
+      ]);
+      expect(await attributes(marked, 'data-line')).toEqual(['3']);
+      const suggestion = reader(j, 'F-case').locator('[data-suggestion]');
+      expect(await suggestion.locator('[data-mark="add"]').innerText()).toContain('id.trim().toLowerCase()');
+      expect(await suggestion.locator('[data-mark="del"]').innerText()).toContain('lookupUser(id.trim());');
+      await captureEverywhere(j, 'findings', reader(j, 'F-case'));
+
+      // Each finding reads only its own feedback.
+      for (const id of ['F-lookup', 'F-tests']) {
+        await finding(j, id).click();
+        await feedbackReady(j, id);
+      }
+      await waitVisible(j.page.getByText('This finding has no source location.'));
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toMatchObject({ details: 1, feedback: 3 });
+      expect(j.requests('GET', '/feedback').map(({ path }) => new URLSearchParams(path.split('?')[1]).get('finding'))).toEqual([
+        'F-case',
+        'F-lookup',
+        'F-tests',
+      ]);
+
+      // Search and severity narrow the list in place.
+      const search = j.page.getByLabel('Find by file, title or ID');
+      await search.fill('user.ts');
+      await expect.poll(() => listedFindings(j)).toEqual(['F-lookup']);
+      await search.fill('');
+      await button(j, 'High 1').click();
+      await expect.poll(() => listedFindings(j)).toEqual(['F-case']);
+
+      // One save, and the saved assessment is there after a reload.
+      await finding(j, 'F-case').click();
+      await button(j, 'Incorrect').click();
+      await j.page.getByLabel('Feedback note').fill('Ids are case-sensitive here.');
+      await button(j, 'Save feedback').click();
+      const saved = j.page.locator('[data-feedback-saved="incorrect"]');
+      await waitVisible(saved);
+      expect(j.requests('PUT', '/feedback')).toHaveLength(1);
+      await j.page.reload();
+      await waitVisible(saved);
+      expect(await j.page.getByLabel('Feedback note').inputValue()).toBe('Ids are case-sensitive here.');
+      expect(await requirement(j, 'no-findings')).toMatch(/^Failed/);
+
+      // Findings never decide the verdict: one can pass with a critical finding, another fail with none.
+      for (const { name, findings, id, outcome, coverage } of [
+        { name: 'advisory-review', findings: 1, id: 'changes', outcome: 'Passed', coverage: 'complete' },
+        { name: 'partial-review', findings: 0, id: 'covered', outcome: 'Failed', coverage: 'incomplete' },
+        { name: 'clean-review', findings: 0, id: 'covered', outcome: 'Passed', coverage: 'complete' },
+      ]) {
+        await j.open(reportPath(name));
+        await waitVisible(j.page.locator(`[data-coverage="${coverage}"]`));
+        expect(await lead(j), name).toContain(`Completed · ${findings} finding`);
+        expect(await requirement(j, id), name).toMatch(new RegExp(`^${outcome}`));
+        expect(await j.page.locator('[data-no-findings]').count(), name).toBe(findings === 0 ? 1 : 0);
+      }
+
+      // Verify agrees with the recorded review on the pull request, its executions and their verdicts.
+      const verdicts = { 'advisory-review': 'Passed', 'clean-review': 'Passed', 'enforced-review': 'Failed', 'partial-review': 'Failed' };
+      const completed = Object.keys(verdicts).map((name) => executionOf(older, name));
+      const recorded = new Map(
+        (
+          await api.rows(
+            `SELECT execution_id, recorded_at FROM bifrost.verification.execution_inputs WHERE execution_id IN ('${completed.join("', '")}')`,
+          )
+        ).map(([id, at]) => [String(id), new Date(String(at)).toISOString().slice(0, 19).replace('T', ' ')]),
+      );
+      await j.page.evaluate(() => localStorage.setItem('wyrd-time-zone', 'utc'));
+      await j.open(consolePath(tenant, '/verify', { ...recentBounds(), groupBy: 'pull_request', verdict: ['failed', 'passed'] }));
+      await expect.poll(async () => (await verifyIds(j)).toSorted(), { timeout: 15_000 }).toEqual(completed.toSorted());
+      const headings = j.page.getByRole('link', { name: /^Review [0-9a-f]/ });
+      expect(await attributes(headings, 'href')).toEqual([pullPath(tenant, reviews, { generation: reviews.older })]);
+      for (const [name, verdict] of Object.entries(verdicts)) {
+        const row = j.page.locator(`tbody tr[data-execution-id="${executionOf(older, name)}"]`);
+        expect(await row.innerText(), name).toContain(verdict);
+        expect(await row.locator('td[title$=" UTC"]').getAttribute('title'), name).toBe(`${recorded.get(executionOf(older, name))} UTC`);
+      }
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Reviews open from Verify and an execution at the admitting set',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [older, newer] = await Promise.all([recordedMembers(api, reviews.older), recordedMembers(api, reviews.newer)]);
+    const cancelled = executionOf(older, 'gated-review');
+    const queued = executionOf(newer, 'gated-review');
+    const admin = await api.user('review-links');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(
+        admin.username,
+        consolePath(tenant, '/verify', { ...recentBounds(), groupBy: 'pull_request', status: ['cancelled', 'pending'] }),
+      );
+      for (const execution of [cancelled, queued]) await waitVisible(j.page.locator(`tbody tr[data-execution-id="${execution}"]`));
+      const hrefs = await attributes(j.page.getByRole('link', { name: /^Review [0-9a-f]/ }), 'href');
+      expect(hrefs.toSorted()).toEqual(
+        [reviews.older, reviews.newer].map((generation) => pullPath(tenant, reviews, { generation })).toSorted(),
+      );
+
+      for (const [execution, generation] of [
+        [cancelled, reviews.older],
+        [queued, reviews.newer],
+      ] as const) {
+        const executionPath = consolePath(tenant, `/verify/executions/${execution}`);
+        await j.open(`${executionPath}?tab=review`);
+        await j.page.getByRole('link', { name: 'Open this review' }).click();
+        await waitVisible(j.page.locator(`[data-open-member="${execution}"]`));
+        expect(await shownReview(j)).toBe(generation);
+        expect(j.location().pathname).toBe(pullPath(tenant, reviews));
+        expect(j.param('generation')).toBe(generation);
+        await j.page.goBack();
+        await expect.poll(() => j.location().pathname).toBe(executionPath);
+      }
+
+      // The Repository's own page previews executions of every version in one filtered page.
+      j.recorder.reset();
+      await j.open(cardPath(tenant, { kind: 'Repository', name: 'policy', version: '1.1.0' }));
+      await waitVisible(j.page.locator('[data-readiness="ready"]'));
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/verification/search')).toHaveLength(1);
+      const preview = j.page.locator('table[aria-label="Review executions"]');
+      const previewed = await attributes(preview.locator('tbody a[href*="/pulls/"]'), 'href');
+      expect(previewed).toHaveLength(8);
+      for (const href of previewed) expect(href).toContain(`${pullPath(tenant, reviews)}?generation=`);
+      const named = await preview.locator('tbody a[href*="/verify/executions/"]').allTextContents();
+      expect(named).toHaveLength(8);
+      for (const name of named) expect(name).toMatch(/^(refused-\d\d|[a-z]+-review)$/);
+      await captureEverywhere(j, 'repository-overview', preview, true);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  "Reviews deny a Repository outside the reader's scope",
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const older = await recordedMembers(api, reviews.older);
+    const execution = executionOf(older, 'enforced-review');
+    const family = (name: string) => ({ card: { family: { kind: 'Repository', name } } });
+    const [inside, outside] = await Promise.all([
+      api.user('inside-reader', [{ role: 'viewer', scope: family('policy') }]),
+      api.user('outside-reader', [{ role: 'viewer', scope: family('other') }]),
+    ]);
+
+    await journey(fixture, async (j) => {
+      await j.signIn(inside.username, pullPath(tenant, reviews, { generation: reviews.older }));
+      await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(older.slice(0, 50).map((each) => each.execution));
+    });
+
+    await journey(fixture, async (j) => {
+      const answers: Array<Promise<string>> = [];
+      j.page.on('response', (response) => {
+        // A replaced document can drop an unread body; the page content below still covers it.
+        if (response.url().includes('/v1/tenants/')) answers.push(response.text().catch(() => ''));
+      });
+      await j.signIn(outside.username, consolePath(tenant, '/pulls'));
+      await waitVisible(j.page.getByText('No reviews in this window'));
+      await j.open(pullPath(tenant, reviews));
+      await waitVisible(j.page.getByText('No reviews you can read'));
+      for (const path of [
+        pullPath(tenant, reviews, { generation: reviews.older, execution, report: 1, finding: 'F-case' }),
+        consolePath(tenant, `/verify/executions/${execution}`),
+      ]) {
+        await j.open(path);
+        await waitVisible(j.page.getByRole('alert'));
+        await j.recorder.waitForSettled();
+      }
+      const bodies = await Promise.all(answers);
+      expect(bodies.some((body) => body.includes('"items":[]'))).toBe(true);
+      const seen = bodies.join('\n') + (await j.page.content());
+      for (const hidden of ['enforced-review', 'acme/policy', 'Ids keep their case', reviews.headSha, reviews.newer]) {
+        expect(seen, hidden).not.toContain(hidden);
+      }
+      expect(seen).not.toMatch(/"(admitted|refused)":/);
+    });
   },
   CASE_TIMEOUT,
 );

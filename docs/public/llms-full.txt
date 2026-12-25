@@ -7034,6 +7034,8 @@ wyrd github connect
 
 Within 5 minutes, open `authorization_url` in a browser where you are signed in to the Wyrd web app as the same account. GitHub asks you to choose the repositories to install the App on, then to authorize the App. The browser ends on the connection's JSON with `"state":"active"`.
 
+In the web app, **Settings**, then **Integrations**, then **Connect GitHub** begins the same connection and shows the repositories it reaches.
+
 You can also start from GitHub: install the App from `https://github.com/apps/<slug>` while signed in to the Wyrd web app. Either way, Wyrd connects only after GitHub confirms the installation and that your GitHub account can reach it.
 
 ## 4. Check the connection

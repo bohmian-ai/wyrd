@@ -24,7 +24,7 @@ Use 030’s cycle and 029’s confirmed provider state. Apply the existing polic
 
 ## Execution evidence
 
-**Verdict: `IMPLEMENTED`**, with the first review's four findings fixed, pending re-review. STORE-1 did not name the unpaid clock when this was built. The maintainer approved that revision, merged as `3f556ee083`, before the work was committed.
+**Verdict: `IMPLEMENTED`**, with the findings of two reviews fixed, pending re-review. STORE-1 did not name the unpaid clock when this was built. The maintainer approved that revision, merged as `3f556ee083`, before the work was committed.
 
 When a renewal payment fails, administrators are mailed the deadline and a link at once. Usage shows what is owed, by when, and a button to pay it. Work continues for 14 days. Then new work stops until the billing provider confirms payment, which restores it with the same period and counters. After 30 days the subscription closes and only administrators get in, to export, clean up, pay or subscribe again. After 90 days the platform operator sees the workspace as awaiting review. Nothing is erased at any stage.
 
@@ -51,8 +51,8 @@ When a renewal payment fails, administrators are mailed the deadline and a link 
 | 1. Renewals stop | closed journey: held at Restricted by an outage while the period's anniversary passes, the billing pass opens no new period; `cycles::a_closed_subscription_bills_its_last_excess_and_no_renewal` |
 | 2. Closure on day 30, administrators only | closed journey: a member is refused a query over HTTP and gRPC and an MCP read; an administrator reads the same rows, and deletes a role; new ingest is refused even to the administrator |
 | 2. Notices on days 14, 30 and 83 | both journeys: exact ordered subjects, and each body's dates (14, 30 and 90) computed in the test from the renewed period's start, not from the stored clock |
-| 2. New subscription required | closed journey: paying the old invoice reopens nothing; only paid plans are offered, as new subscriptions; one paid at the provider's checkout a minute before day 90, and learned of after it, reopens the workspace with all data |
-| 2. Payment from day 90 on | closed journey: the provider's checkout answers 410 and charges nothing, and the review stands; `only_a_payment_before_operator_review_ends_it` for a provider that takes it anyway, at the exact boundary |
+| 2. New subscription required | closed journey: paying the old invoice reopens nothing; only paid plans are offered, as new subscriptions; one paid at the provider's checkout a minute before day 90, with the notice lost and the provider out until the review began, reopens the workspace with all data |
+| 2. Payment from day 90 on | closed journey: a checkout opened 15 minutes before the deadline, so with 15 minutes of its own life left, answers 410 at the exact deadline and charges nothing; `only_a_payment_before_operator_review_ends_it` for a provider that takes it anyway, at the exact boundary |
 | 2. Payment access after closure | closed journey: after the renewal is paid, the last period's excess is invoiced, shown, and paid through the portal; `cycles::an_unpaid_workspace_is_shown_what_it_owes_before_its_latest_invoice`; `an_invoice_is_found_in_one_statement_however_long_the_history` for a debt older than many paid invoices; `SubscriptionSection.dom.test.tsx` for the button and for polling, which stops once nothing is owed |
 | 2. Operator review on day 90 | closed journey: administrators keep only the subscription status, and the operator's policy view returns the referral; browser case `recovery referral`; `ResourcesPage.dom.test.tsx` |
 | 2. Duplicates and outages | first journey: every notice is delivered twice and no date or mail repeats; outages on days 14 and 30 move nothing |
@@ -66,7 +66,7 @@ When a renewal payment fails, administrators are mailed the deadline and a link 
 
 - The subscription status stays one statement and the operator's policy read three, at 1 and 50 periods (`subscription_reads_cost_fixed_statements_however_long_the_history`). The unpaid lookup uses its partial index and the invoice lookup the workspace's cycles (`subscription_reads_seek_their_indexes`).
 - Finding an invoice's cycle is one statement at 1 and 50 cycles (`an_invoice_is_found_in_one_statement_however_long_the_history`). Finding the billing administrators is one at 1 and 50 members (`billing_contacts_are_administrators_found_in_one_statement`), and with 10,000 members in each of two workspaces it uses indexes only, with no scan or sort (`billing_contacts_seek_their_indexes`). That query now starts from the role bindings; before, it checked every member.
-- With caches warm on a server that sells plans, a query over HTTP and gRPC, a direct execution and a Gateway call issue no PostgreSQL statement. Ingest and an MCP read issue none for the policy check. Each boundary's cold read is seen first, so the probe is known to work (`a_known_workspace_is_admitted_from_memory_at_every_boundary`).
+- With caches warm on a server that sells plans, a query over HTTP, a gRPC query read to its successful end, a direct execution, a Gateway call and an ingest issue no PostgreSQL statement from admission through execution. The MCP read issues exactly its own `wyrd.operator_connections` read and `COMMIT`; anything else fails the test. Ingest's batch commit runs in a loop shared between callers, outside the request, and is not counted. Each boundary's cold read is seen first, so the probe is known to work (`a_known_workspace_is_admitted_from_memory_at_every_boundary`).
 - No request waits on the provider except opening the portal. The admission check reads the policy cache that writes already used. On a deployment that sells plans, reads now consult it too; a cold tenant costs the existing shared read-through. Elsewhere reads skip it.
 
 ### Corrected during the work
@@ -82,6 +82,12 @@ The first review (`47847050d`) returned four findings:
 - The first notice waited for a second answer from the provider, so an outage could suppress it. It no longer waits.
 - A closed workspace could lose sight of its last invoice, and its page kept polling after payment. Both are fixed.
 - Mail dates, renewal suppression, read budgets and warm-path cost lacked proof. It is listed above.
+
+The second review (`c822ca92f`) confirmed the production fixes and asked for three stricter assertions in `nonpayment.rs`. No production code changed:
+
+- The day-90 refusal used a checkout that had already expired by itself. It now has life left, so only the deadline can refuse it. The earlier payment is made on the provider's clock before the workspace reaches day 90, and its record is moved into the past with the workspace.
+- Immediate mail was checked after two notices. Both administrators' mail is now checked after one, with the provider down. A repeated notice is checked separately.
+- The gRPC query was only opened. It is now read to its end and its count checked, its execution is captured, and each boundary's warm statements are compared with an exact list.
 
 ### Limits of this proof
 
@@ -138,5 +144,15 @@ After the review fixes, on `47847050d` plus the fix:
 | `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_CAPTURE_DIR=/tmp/t031/shots WYRD_UI_VISUAL_OUT_DIR=/tmp/t031/shots WYRD_UI_FILTER='^(hosted\|recovery)' mise run test:identity:ui` | pass, 7 browser cases; captures refreshed |
 | `WYRD_REQUIRE_SPA=1 cargo clippy --keep-going --locked -p wyrd-spec -p wyrd-sql -p wyrd-server-platform -p wyrd-testing --all-targets -- -D warnings` | pass, after removing an unused test import |
 | `mise run codegen:check`, `fmt:check`, `check:tenant-isolation` | pass |
+
+After the second review, on `c822ca92f` plus the test change:
+
+| Command | Outcome |
+|---|---|
+| `mise run dev:journey -- server_platform 'test(tenant_policy::subscription::nonpayment)'` | pass, 3 of 3. An earlier run failed the warm-path test because its new query named a column that does not exist |
+| `WYRD_REQUIRE_SPA=1 cargo clippy --locked -p wyrd-testing --all-targets -- -D warnings` | pass |
+| `mise run fmt:check` | pass |
+
+The other results above still hold: only this test file changed.
 
 No benchmark was run; none was requested.

@@ -8,14 +8,20 @@
 //! Nothing here writes a stage: the billing pass and the authority's signed
 //! notices do.
 
+use arrow::array::AsArray as _;
+use arrow::datatypes::Int64Type;
+use arrow::ipc::reader::StreamReader;
 use chrono::{SubsecRound as _, TimeDelta};
 use wyrd_spec::subscription::{
-    DelinquencyStage, InvoiceLineKind, SubscriptionChange, SubscriptionDelinquency,
+    AuthorityOutcome, DelinquencyStage, InvoiceLineKind, SubscriptionChange,
+    SubscriptionDelinquency,
 };
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_sql::queries::auth::contacts::insert_verified_contact;
 use wyrd_tonic::error::WYRD_ERROR_HEADER;
+use wyrd_tonic::wyrd::v1::QueryTerminalOutcome;
 use wyrd_tonic::wyrd::v1::bifrost_query_service_client::BifrostQueryServiceClient;
+use wyrd_tonic::wyrd::v1::query_stream_frame::Frame;
 
 use super::cycles::{
     GIB, accept, accepted, age, answered, change, mcp, offer, receipt, reconciled, subscribe,
@@ -255,12 +261,13 @@ async fn counted(srv: &WyrdTestServer, jwt: &str, table: &str) -> Result<String,
     Ok(hex::encode(bytes))
 }
 
-/// The stable code `jwt` is refused one query over gRPC with; `None` when the
-/// stream opens.
+/// The rows one query counts over gRPC, read to the end of its stream, or the
+/// stable code it is refused with.
 ///
 /// # Panics
-/// Panics when the listener is unreachable or a refusal carries no problem.
-async fn refused_over_grpc(srv: &WyrdTestServer, jwt: &str, table: &str) -> Option<String> {
+/// Panics when the listener is unreachable, a refusal carries no problem, or an
+/// admitted query does not stream one count and then succeed.
+async fn counted_over_grpc(srv: &WyrdTestServer, jwt: &str, table: &str) -> Result<i64, String> {
     let url = srv.grpc_url().expect("a bound gRPC listener");
     let channel = wyrd_tonic::tonic::transport::Endpoint::from_shared(url)
         .expect("a gRPC address")
@@ -273,11 +280,47 @@ async fn refused_over_grpc(srv: &WyrdTestServer, jwt: &str, table: &str) -> Opti
     let bearer = format!("Bearer {jwt}").parse().expect("a header value");
     request.metadata_mut().insert("x-wyrd-access-token", bearer);
     let answer = BifrostQueryServiceClient::new(channel).query(request).await;
-    let refusal = answer.err()?;
-    let problem = refusal.metadata().get_bin(WYRD_ERROR_HEADER);
-    let problem = problem.expect("a problem").to_bytes().expect("it decodes");
-    let problem: Value = serde_json::from_slice(&problem).expect("problem JSON");
-    Some(code(&problem).to_owned())
+    let mut stream = match answer {
+        Ok(answer) => answer.into_inner(),
+        Err(refusal) => {
+            let problem = refusal.metadata().get_bin(WYRD_ERROR_HEADER);
+            let problem = problem.expect("a problem").to_bytes().expect("it decodes");
+            let problem: Value = serde_json::from_slice(&problem).expect("problem JSON");
+            return Err(code(&problem).to_owned());
+        }
+    };
+    let (mut ipc, mut end) = (Vec::new(), None);
+    while let Some(frame) = stream.message().await.expect("the stream reads") {
+        assert!(end.is_none(), "nothing follows the terminal frame");
+        match frame.frame.expect("a frame") {
+            Frame::Schema(schema) => ipc.extend(schema.arrow_ipc_schema),
+            Frame::Batch(batch) => ipc.extend(batch.arrow_ipc_batch),
+            Frame::Terminal(terminal) => {
+                ipc.extend(&terminal.arrow_ipc_eos);
+                end = Some(terminal);
+            }
+        }
+    }
+    let end = end.expect("a terminal frame");
+    assert_eq!(end.outcome(), QueryTerminalOutcome::Success, "{end:?}");
+    let batches: Vec<_> = StreamReader::try_new(ipc.as_slice(), None)
+        .expect("an Arrow stream")
+        .collect::<Result<_, _>>()
+        .expect("the batches decode");
+    let counts: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    let [count] = counts[..] else {
+        panic!("one count: {counts:?}");
+    };
+    Ok(count)
 }
 
 /// The date `days` after the renewal that began `seen`'s term was due, a day
@@ -382,22 +425,19 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
     assert_eq!(subjects(&api, &address).await, [""; 0]);
 
     simulator.set_outage(false);
-    for _ in 0..2 {
-        assert_eq!(notify().await, [StatusCode::NO_CONTENT]);
-    }
-    // Nothing but the notices has run, and nobody can ask again.
+    // One notice confirms the failure; from here on nobody can ask again.
+    assert_eq!(notify().await, [StatusCode::NO_CONTENT]);
     simulator.set_outage(true);
+    let name = display_name(srv).await;
+    let mut expected = vec![format!("Payment failed for {name} on Wyrd")];
+    for to in [&address, &second] {
+        assert_eq!(subjects(&api, to).await, expected, "from one notice");
+    }
     let failed = status(srv, &admin).await;
     let due = unpaid(&failed);
     assert_eq!(due.stage, DelinquencyStage::Grace);
     assert_eq!(due.due_at, renewed_at + TimeDelta::hours(24));
     assert_eq!(due.restricts_at, due.due_at + TimeDelta::days(14));
-    let name = display_name(srv).await;
-    let first = format!("Payment failed for {name} on Wyrd");
-    let mut expected = vec![first];
-    for to in [&address, &second] {
-        assert_eq!(subjects(&api, to).await, expected);
-    }
     let parts = [
         format!("due {}", on_day(&failed, 0)),
         format!("until {}", on_day(&failed, 14)),
@@ -405,6 +445,14 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
         "/t/test-tenant-1/settings/usage".to_owned(),
     ];
     newest_says(&api, &address, &parts).await;
+    // The same confirmation again mails nobody and moves nothing.
+    simulator.set_outage(false);
+    assert_eq!(notify().await, [StatusCode::NO_CONTENT]);
+    simulator.set_outage(true);
+    for to in [&address, &second] {
+        assert_eq!(subjects(&api, to).await, expected, "from a repeat");
+    }
+    assert_eq!(unpaid(&status(srv, &admin).await), due);
 
     accept(srv, Utc::now(), 1, 3 * GIB).await;
     for (day, subject) in [
@@ -529,7 +577,8 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     srv.flush_bifrost().await.expect("the span lands");
     let spans = "bifrost.traces.spans";
     let rows = counted(&srv, &member, spans).await.expect("a member reads");
-    assert_eq!(refused_over_grpc(&srv, &member, spans).await, None);
+    let streamed = counted_over_grpc(&srv, &member, spans).await;
+    assert!(streamed.as_ref().is_ok_and(|spans| *spans > 0));
     let role = "/v1/tenants/test-tenant-1/access/roles/closing_reader";
     let operations = json!({ "operations": [{ "resource": "usage", "action": "read" }] });
     let kept = answered(&srv, &admin, Method::PUT, role, Some(operations)).await;
@@ -587,9 +636,10 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     let member_reads = || counted(&srv, &member, spans);
     let seen = within_propagation(&turned_away, member_reads).await;
     assert_eq!(seen, turned_away);
-    let refusal = refused_over_grpc(&srv, &member, spans).await;
-    assert_eq!(refusal.as_deref(), Some(UNPAID));
-    assert_eq!(refused_over_grpc(&srv, &admin, spans).await, None);
+    let refusal = counted_over_grpc(&srv, &member, spans).await;
+    assert_eq!(refusal, Err(UNPAID.to_owned()));
+    let admitted = counted_over_grpc(&srv, &admin, spans).await;
+    assert_eq!(admitted, streamed, "an administrator reads the same rows");
     let list = "operator_connections.list";
     let answer = mcp(&srv, &member, "wyrd.read", list, json!({})).await;
     assert_eq!(answer["error"]["data"]["code"], UNPAID, "{answer}");
@@ -644,9 +694,10 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert_eq!(subjects(&api, &address).await, expected);
     let ends = format!("ends {}", on_day(&last, 90));
     newest_says(&api, &address, &[ends]).await;
-    // Begun an hour before the deadline; from the deadline on it takes nothing.
+    // Begun so late that the checkout's own life would outlast the deadline:
+    // only the deadline can refuse it.
     let deadline = unpaid(&last).review_at;
-    simulator.set_now(deadline - TimeDelta::hours(1));
+    simulator.set_now(deadline - CHECKOUT_LIFETIME / 2);
     let (code_, body) = change(&srv, &admin, &last, "team").await;
     let checkout = body["checkout"]["url"].as_str().expect("a checkout page");
     let checkout = checkout.to_owned();
@@ -655,8 +706,23 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     simulator.set_now(deadline);
     assert_eq!(at_checkout(&checkout, "confirm").await, 410);
     assert_eq!(simulator.charges(), charged);
+    // Had it been paid a minute earlier instead, with the notice lost and the
+    // provider out until the review began.
+    simulator.set_now(deadline - TimeDelta::minutes(1));
+    simulator.set_outage(true);
+    assert_eq!(at_checkout(&checkout, "delay").await, 303);
+    assert_eq!(simulator.charges().len(), charged.len() + 1);
 
     reach_day(&srv, &admin, 90).await;
+    // The provider's record moves into the past with the workspace.
+    let paid_at = unpaid(&status(&srv, &admin).await).review_at - TimeDelta::minutes(1);
+    simulator.tamper(again, |record| {
+        let AuthorityOutcome::Confirmed { confirmed_at } = &mut record.outcome else {
+            panic!("the checkout was paid: {record:?}");
+        };
+        assert_eq!(*confirmed_at, deadline - TimeDelta::minutes(1));
+        *confirmed_at = paid_at;
+    });
     let review = at_stage(&srv, &admin, DelinquencyStage::Review).await;
     assert!(review.offers.is_empty());
     let shut = || counted(&srv, &admin, spans);
@@ -671,14 +737,8 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert_eq!(plan_defaults(&srv).await, limits, "no demotion");
     assert_eq!(subjects(&api, &address).await, expected);
 
-    // The same deadline, now a minute ago: paid just before it, with no notice.
-    let paid_at = unpaid(&review).review_at - TimeDelta::minutes(1);
-    simulator.set_now(paid_at);
-    assert_eq!(at_checkout(&checkout, "delay").await, 303);
-    assert_eq!(
-        unpaid(&status(&srv, &admin).await).stage,
-        DelinquencyStage::Review
-    );
+    simulator.set_now(Utc::now().trunc_subsecs(6));
+    simulator.set_outage(false);
     reconciled(&srv, &admin, |seen| seen.delinquency.is_none()).await;
     let reads = || counted(&srv, &member, spans);
     let same = Ok(rows);
@@ -698,17 +758,24 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
 /// On a deployment that sells plans, the check for an unpaid subscription costs
 /// a known workspace no PostgreSQL statement at any boundary it was added to. A
 /// replica that forgot the workspace reads its policy once, which the capture
-/// sees; the next call at the same boundary reads none, and a query, a direct
-/// execution, a Gateway call and a gRPC query then read nothing from PostgreSQL
-/// at all.
+/// sees; the next call at the same boundary reads none. Once warm, a query, a
+/// direct execution, a Gateway call, a gRPC query read to its end and an ingest
+/// run no statement from admission through execution, and an MCP read runs only
+/// its own. Ingest's batches are committed by a loop shared between callers,
+/// outside any request.
 ///
 /// # Panics
-/// Panics when a boundary refuses, its cold read is not observed, or it never
-/// answers from memory.
+/// Panics when a boundary refuses, its cold read is not observed, or a warm
+/// call keeps running a statement it is not permitted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_workspace_is_admitted_from_memory_at_every_boundary() {
-    let statements =
-        StatementCapture::installed(&["request", "gateway.invoke", "grpc.native.admission"]);
+    let statements = StatementCapture::installed(&[
+        "request",
+        "gateway.invoke",
+        "grpc",
+        "bifrost.gate",
+        "bifrost.oracle",
+    ]);
     let simulator = BillingSimulator::start().expect("simulator starts");
     let capture = GatewayCapture::start_with(
         WyrdTestServer::builder()
@@ -722,6 +789,9 @@ async fn a_known_workspace_is_admitted_from_memory_at_every_boundary() {
     let (_, judged) = judgeable(srv).await;
     capture.capture_call().await.expect("the Gateway answers");
     let results = "bifrost.verification.results";
+    assert_eq!(export(srv, &admin).await.0, StatusCode::OK);
+    srv.flush_bifrost().await.expect("the span lands");
+    let seeded = "bifrost.traces.spans WHERE name = 'live work'";
     let policies = &srv.state().tenant_policies;
     policies.listening_for_test().await;
     let call = async |boundary: &str| match boundary {
@@ -732,7 +802,7 @@ async fn a_known_workspace_is_admitted_from_memory_at_every_boundary() {
             assert_eq!(code_, StatusCode::OK, "{body}");
         }
         "gateway" => assert_eq!(gateway_call(srv, &admin).await.0, StatusCode::OK),
-        "grpc" => assert_eq!(refused_over_grpc(srv, &admin, results).await, None),
+        "grpc" => assert_eq!(counted_over_grpc(srv, &admin, seeded).await, Ok(1)),
         "ingest" => assert_eq!(export(srv, &admin).await.0, StatusCode::OK),
         _ => {
             let list = "operator_connections.list";
@@ -745,14 +815,16 @@ async fn a_known_workspace_is_admitted_from_memory_at_every_boundary() {
             .filter(|(_, sql)| sql.contains("wyrd.tenant_policies"))
             .count()
     };
-    // Ingest commits its batch, and this MCP operation reads its own rows.
-    for (boundary, reads_its_own) in [
-        ("query", false),
-        ("execute", false),
-        ("gateway", false),
-        ("grpc", false),
-        ("ingest", true),
-        ("mcp", true),
+    // Everything a warm call may run, in order: only this MCP operation reads
+    // rows of its own.
+    let own: &[&str] = &["FROM wyrd.operator_connections", "COMMIT"];
+    for (boundary, permitted) in [
+        ("query", &[][..]),
+        ("execute", &[]),
+        ("gateway", &[]),
+        ("grpc", &[]),
+        ("ingest", &[]),
+        ("mcp", own),
     ] {
         policies.forget_for_test();
         statements.take();
@@ -764,7 +836,12 @@ async fn a_known_workspace_is_admitted_from_memory_at_every_boundary() {
             call(boundary).await;
             let warm = statements.take();
             assert_eq!(policy(&warm), 0, "{boundary}: {warm:?}");
-            if reads_its_own || warm.is_empty() {
+            if warm.len() == permitted.len()
+                && warm
+                    .iter()
+                    .zip(permitted)
+                    .all(|((_, sql), own)| sql.contains(own))
+            {
                 break;
             }
             // Another cache, such as the caller's authority, is still filling.

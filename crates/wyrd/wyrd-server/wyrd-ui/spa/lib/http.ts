@@ -34,6 +34,8 @@ import type {
   CardInventoryResponse,
   CardKind,
   CodeReviewReport,
+  CompareRunsRequest,
+  CompareRunsResponse,
   Confidence,
   ConfigureMailRelayRequest,
   ConfigureSocialProviderRequest,
@@ -59,6 +61,7 @@ import type {
   DashboardExecution,
   DataSpec,
   DecideApprovalRequest,
+  DestinationDeliveryDetail,
   DestinationId,
   DestinationPage,
   DestinationQuery,
@@ -105,6 +108,7 @@ import type {
   GetCardResponse,
   GithubConnectionView,
   GithubConnectResponse,
+  HardwareSamplePage,
   HomeServicesRequest,
   HomeServicesResponse,
   HumanConnectionsResponse,
@@ -114,6 +118,8 @@ import type {
   IssuedUserInvitation,
   IssuedUserInvitations,
   JsonValue,
+  LatestDeliveriesRequest,
+  LatestDeliveriesResponse,
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
@@ -130,6 +136,10 @@ import type {
   MailTestRequest,
   MailTestResponse,
   McpSpec,
+  MetricHistoriesRequest,
+  MetricHistoriesResponse,
+  MetricHistoryQuery,
+  MetricPointPage,
   ModelSpec,
   ObserveAttributeKeysRequest,
   ObserveAttributeKeysResponse,
@@ -163,6 +173,7 @@ import type {
   OperatorConnectionPage,
   OperatorConnectionQuery,
   OperatorConnectionView,
+  OperatorDispatchId,
   OperatorResourcesView,
   PasswordChangeRequest,
   PasswordLoginRequest,
@@ -214,7 +225,23 @@ import type {
   RoleView,
   RumExplorer,
   RumExplorerQuery,
+  RunFilePage,
+  RunFilesQuery,
+  RunHardwareRequest,
+  RunQuery,
+  RunRecord,
+  RunSummaryPage,
+  RunTablePage,
+  RunTablePreview,
+  RunTablePreviewRequest,
+  RunTablesRequest,
   SaveFindingFeedbackRequest,
+  SearchDeliveriesRequest,
+  SearchDeliveriesResponse,
+  SearchDestinationReferencesRequest,
+  SearchDestinationReferencesResponse,
+  SearchDestinationTestsRequest,
+  SearchDestinationTestsResponse,
   SearchPullRequestReviewsRequest,
   SearchPullRequestReviewsResponse,
   SelectAnalyticsHomeRequest,
@@ -261,6 +288,7 @@ import type {
   StoredObjectQuery,
   UsageQuery,
   UsageReport,
+  UsageSummary,
   UserInvitationList,
   VerificationDetails,
   VerificationExecutionState,
@@ -1530,6 +1558,12 @@ export async function getUsage(tenantKey: string, query: UsageQuery, signal?: Ab
   return raw as unknown as UsageReport;
 }
 
+/** `GET /v1/tenants/{tenantKey}/usage/summary` (200). */
+export async function getUsageSummary(tenantKey: string, signal?: AbortSignal): Promise<UsageSummary> {
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/usage/summary'), 200, { signal, exactIntegers: true }), 200);
+  return raw as unknown as UsageSummary;
+}
+
 /** `GET /v1/tenants/{tenantKey}/storage/objects` (200). */
 export async function listStoredObjects(tenantKey: string, query: StoredObjectQuery, signal?: AbortSignal): Promise<StoredObjectPage> {
   const qs = encodeQuery([
@@ -1983,6 +2017,103 @@ export async function postCardFileDownload(
   if (!isRecord(raw.plan) || typeof raw.plan.get_url !== 'string') malformed(200);
   return raw as unknown as DownloadInitResponse;
 }
+
+/* ── Experiment Runs ───────────────────────────────────────────────────── */
+
+/** One read under `/experiments/runs`. Parameters and steps are 64-bit integers, so they are decoded exactly. */
+async function readRuns<T>(
+  tenantKey: string,
+  suffix: string,
+  /** The member the answer must hold as a list. */
+  list: string | null,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const raw = expectObject(
+    await sendSameOrigin(body === undefined ? 'GET' : 'POST', tenantApi(tenantKey, `/experiments/runs${suffix}`), 200, {
+      body,
+      signal,
+      exactIntegers: true,
+    }),
+    200,
+  );
+  if (list !== null && !Array.isArray(raw[list])) malformed(200);
+  return raw as unknown as T;
+}
+
+const runPath = (runId: string) => `/${encodeURIComponent(runId)}`;
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/search` (200): one page of Runs with their latest metrics. */
+export const postRunSearch = (tenantKey: string, body: RunQuery, signal?: AbortSignal) =>
+  readRuns<RunSummaryPage>(tenantKey, '/search', 'items', body, signal);
+
+/** `GET /v1/tenants/{tenantKey}/experiments/runs/{runId}` (200). */
+export async function getRun(tenantKey: string, runId: string, signal?: AbortSignal): Promise<RunRecord> {
+  const run = await readRuns<RunRecord>(tenantKey, runPath(runId), null, undefined, signal);
+  if (typeof run.run_id !== 'string') malformed(200);
+  return run;
+}
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/compare` (200): one outcome per Run, in the order asked. */
+export const postCompareRuns = (tenantKey: string, body: CompareRunsRequest, signal?: AbortSignal) =>
+  readRuns<CompareRunsResponse>(tenantKey, '/compare', 'runs', body, signal);
+
+/** `GET /v1/tenants/{tenantKey}/experiments/runs/{runId}/metrics/{name}` (200): one page of one metric's history. */
+export const getMetricHistory = (
+  tenantKey: string,
+  runId: string,
+  name: string,
+  query: MetricHistoryQuery,
+  signal?: AbortSignal,
+) =>
+  readRuns<MetricPointPage>(
+    tenantKey,
+    `${runPath(runId)}/metrics/${encodeURIComponent(name)}${encodeQuery([
+      ['order', query.order],
+      ['direction', query.direction],
+      ['cursor', query.cursor],
+      ['limit', query.limit],
+    ])}`,
+    'items',
+    undefined,
+    signal,
+  );
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/metric-histories` (200): one outcome per series, in the order asked. */
+export const postMetricHistories = (tenantKey: string, body: MetricHistoriesRequest, signal?: AbortSignal) =>
+  readRuns<MetricHistoriesResponse>(tenantKey, '/metric-histories', 'series', body, signal);
+
+/** `GET /v1/tenants/{tenantKey}/experiments/runs/{runId}/files` (200): current files, or the one at an exact path. */
+export const getRunFiles = (tenantKey: string, runId: string, query: RunFilesQuery, signal?: AbortSignal) =>
+  readRuns<RunFilePage>(
+    tenantKey,
+    `${runPath(runId)}/files${encodeQuery([
+      ['path', query.path],
+      ['search', query.search],
+      ['content_type', query.content_type],
+      ['cursor', query.cursor],
+      ['limit', query.limit],
+    ])}`,
+    'items',
+    undefined,
+    signal,
+  );
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/{runId}/tables` (200): current tables, or the one at an exact path. */
+export const postRunTables = (tenantKey: string, runId: string, body: RunTablesRequest, signal?: AbortSignal) =>
+  readRuns<RunTablePage>(tenantKey, `${runPath(runId)}/tables`, 'items', body, signal);
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/{runId}/table-preview` (200): the first rows the Run wrote. */
+export const postRunTablePreview = (
+  tenantKey: string,
+  runId: string,
+  body: RunTablePreviewRequest,
+  signal?: AbortSignal,
+) => readRuns<RunTablePreview>(tenantKey, `${runPath(runId)}/table-preview`, 'columns', body, signal);
+
+/** `POST /v1/tenants/{tenantKey}/experiments/runs/{runId}/hardware` (200): one page of samples in time order. */
+export const postRunHardware = (tenantKey: string, runId: string, body: RunHardwareRequest, signal?: AbortSignal) =>
+  readRuns<HardwareSamplePage>(tenantKey, `${runPath(runId)}/hardware`, 'items', body, signal);
 
 /** `POST /v1/tenants/{tenantKey}/short-links` (201). */
 export async function postCreateShortLink(
@@ -2580,6 +2711,58 @@ export async function postDestinationTest(tenantKey: string, body: DestinationTe
   const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-tests'), 200, { body }), 200);
   if (typeof raw.outcome !== 'string') malformed(200);
   return raw as unknown as DestinationTestResult;
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-references/search` (200): one page of the Card versions that send to a destination. */
+export async function postDestinationReferenceSearch(
+  tenantKey: string,
+  body: SearchDestinationReferencesRequest,
+  signal?: AbortSignal,
+): Promise<SearchDestinationReferencesResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-references/search'), 200, { body, signal }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchDestinationReferencesResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-tests/search` (200): one page of recorded test sends, newest first. */
+export async function postDestinationTestSearch(
+  tenantKey: string,
+  body: SearchDestinationTestsRequest,
+  signal?: AbortSignal,
+): Promise<SearchDestinationTestsResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-tests/search'), 200, { body, signal }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchDestinationTestsResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-deliveries/latest` (200): the newest outcome of each named destination that has one. */
+export async function postLatestDeliveries(
+  tenantKey: string,
+  body: LatestDeliveriesRequest,
+  signal?: AbortSignal,
+): Promise<LatestDeliveriesResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-deliveries/latest'), 200, { body, signal }), 200);
+  if (!Array.isArray(raw.deliveries)) malformed(200);
+  return raw as unknown as LatestDeliveriesResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-deliveries/search` (200): one page of dispatches at their latest outcome, newest first. */
+export async function postDeliverySearch(
+  tenantKey: string,
+  body: SearchDeliveriesRequest,
+  signal?: AbortSignal,
+): Promise<SearchDeliveriesResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-deliveries/search'), 200, { body, signal }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchDeliveriesResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/destination-deliveries/{dispatchId}` (200): one dispatch and its execution's other reactions. */
+export async function getDelivery(tenantKey: string, id: OperatorDispatchId, signal?: AbortSignal): Promise<DestinationDeliveryDetail> {
+  const path = tenantApi(tenantKey, `/destination-deliveries/${encodeURIComponent(id)}`);
+  const raw = expectObject(await sendSameOrigin('GET', path, 200, { signal }), 200);
+  if (!Array.isArray(raw.attempts) || !raw.attempts.length || !Array.isArray(raw.siblings)) malformed(200);
+  return raw as unknown as DestinationDeliveryDetail;
 }
 
 /** `POST /v1/tenants/{tenantKey}/operator-connections/{connectionId}/renew-encryption` (200). */

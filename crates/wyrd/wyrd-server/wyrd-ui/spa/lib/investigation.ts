@@ -31,6 +31,7 @@ import type {
   ObserveTraceSortField,
   QueryParam,
   RumExplorerTab,
+  RunStatus,
   TraceLogScope,
   TraceOriginState,
   TraceOriginTab,
@@ -985,8 +986,71 @@ export function cardFilter(q: string | undefined): string | undefined {
   return `name =~ "(?i)${q.replaceAll('.', '[.]')}"`;
 }
 
-export const CARD_TABS = ['overview', 'charts', 'versions', 'files', 'yaml'] as const;
+export const CARD_TABS = ['runs', 'overview', 'charts', 'versions', 'files', 'yaml'] as const;
 export type CardTab = (typeof CARD_TABS)[number];
+
+/** The views of one Run besides its overview, which an absent `view` opens. */
+export const RUN_VIEWS = ['metrics', 'parameters', 'artifacts', 'plots', 'hardware', 'lineage'] as const;
+export type RunView = (typeof RUN_VIEWS)[number];
+
+export const RUN_STATUSES = ['running', 'finished', 'failed', 'killed'] as const satisfies readonly RunStatus[];
+
+/** The fewest and most Runs one comparison shows. */
+export const MIN_COMPARED = 2;
+export const MAX_COMPARED = 3;
+
+/** An Experiment's recorded Runs: the listing, one Run or a comparison. */
+export interface RunsSearch {
+  /** The Run on screen; the listing or the comparison when absent. */
+  readonly run?: string;
+  /** What to show of the Run, or `compare` for the selected Runs side by side. */
+  readonly view?: RunView | 'compare';
+  /** The Runs selected for comparison, in the order they were chosen. */
+  readonly runs?: readonly string[];
+  readonly status?: RunStatus;
+  /** The listing's order: `asc` or `desc`, then `started_at` or `metric:` and a metric's name. */
+  readonly sort?: string;
+  /** Continues the listing. */
+  readonly after?: string;
+  readonly metric?: string;
+  /** Curves by time since the Run started; by step when absent. */
+  readonly axis?: 'elapsed';
+  readonly show?: 'table';
+  /** The Run output opened in Artifacts. */
+  readonly path?: string;
+  /** Text a listed file's path contains. */
+  readonly find?: string;
+  /** Continues the file or plot listing. */
+  readonly page?: string;
+}
+
+function runsSearch(raw: RawSearch): RunsSearch {
+  const runs = orderedList(raw, 'runs');
+  if (runs?.some((run) => !UUID.test(run))) refuse('runs', 'must be Run UUIDs.');
+  if (runs && runs.length > MAX_COMPARED) refuse('runs', `must name at most ${MAX_COMPARED} Runs.`);
+  const run = uuid(raw, 'run');
+  const view = oneOf(raw, 'view', [...RUN_VIEWS, 'compare'] as const);
+  if (view === 'compare') {
+    if (run) refuse('view', 'compares selected Runs, so it takes no `run`.');
+    if ((runs?.length ?? 0) < MIN_COMPARED) refuse('runs', `must name at least ${MIN_COMPARED} Runs to compare.`);
+  } else if (view && !run) {
+    refuse('view', 'needs `run`.');
+  }
+  return {
+    run,
+    view,
+    runs: runs?.length ? runs : undefined,
+    status: oneOf(raw, 'status', RUN_STATUSES),
+    sort: matching(raw, 'sort', /^(?:asc|desc):(?:started_at|metric:[^]+)$/, 'a Run order such as desc:started_at'),
+    after: cursor(raw, 'after'),
+    metric: rawText(raw, 'metric') || undefined,
+    axis: oneOf(raw, 'axis', ['elapsed'] as const),
+    show: oneOf(raw, 'show', ['table'] as const),
+    path: text(raw, 'path'),
+    find: rawText(raw, 'find')?.trim() || undefined,
+    page: cursor(raw, 'page'),
+  };
+}
 
 /** One Card version as a link names it: by UID, or by name and version. */
 export interface ExactCard {
@@ -996,7 +1060,7 @@ export interface ExactCard {
   readonly uid?: string;
 }
 
-export interface CardSearch extends ExactCard, Partial<UtcRange> {
+export interface CardSearch extends ExactCard, Partial<UtcRange>, RunsSearch {
   readonly tab?: CardTab;
   /** What a Service's Overview lists; its components when absent. An open binding implies `verification`. */
   readonly list?: 'verification';
@@ -1019,6 +1083,7 @@ export function parseCardSearch(raw: RawSearch): SearchResult<CardSearch> {
       binding: text(raw, 'binding'),
       file: text(raw, 'file'),
       compare: text(raw, 'compare'),
+      ...runsSearch(raw),
       from: undefined,
       to: undefined,
       ...range(raw),

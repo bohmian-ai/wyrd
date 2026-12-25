@@ -58,6 +58,7 @@ import {
   type UsageSearch,
   type VerifySearch,
 } from './lib/investigation';
+import { parseGuideSearch } from './features/guides/guide-search';
 import { parseDirectorySearch } from './features/platform/directory-search';
 import { parsePerformanceSearch, parseServerTraceSearch } from './features/platform/performance-search';
 import { selectedSessionQueryOptions } from './lib/queries';
@@ -145,6 +146,7 @@ function canonicalSearch(parse: (search: RawSearch) => SearchResult<object>) {
 }
 
 /** A search value kept only when it is nonempty text. */
+const optionalNumber = (value: unknown): number | undefined => (Number.isInteger(value) ? (value as number) : undefined);
 const optionalText = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
 
 /** Keep the supplied search; `ValidatedSearch` decides whether the page may read it. */
@@ -341,6 +343,15 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
+  const guidesEntry = createGuardedLoader(() => import('./features/guides/GuidesPage'), getRouter);
+  const tenantGuidesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/getting-started',
+    validateSearch: parseGuideSearch,
+    beforeLoad: guidesEntry.guard,
+    component: () => guidesEntry.render({}),
+  });
+
   const verifyEntry = createGuardedLoader(() => import('./features/verify/VerifyPage'), getRouter);
   const tenantVerifyRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -472,16 +483,15 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
-  const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
+  const overviewEntry = createGuardedLoader(() => import('./routes/tenant/OverviewPage'), getRouter);
   const tenantSettingsIndexRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/settings',
-    validateSearch: (search: Record<string, unknown>) => ({
-      after: typeof search.after === 'string' ? search.after : undefined,
-    }),
-    beforeLoad: accountEntry.guard,
-    component: () => accountEntry.render({ controller }),
+    beforeLoad: overviewEntry.guard,
+    component: () => overviewEntry.render({}),
   });
+
+  const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
   const tenantAccountRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/settings/account',
@@ -601,6 +611,10 @@ export function createSpaRouter(controller: SessionController) {
     validateSearch: (search: Record<string, unknown>) => ({
       after: optionalText(search.after),
       destination: optionalText(search.destination),
+      view: search.view === 'history' || search.view === 'tests' ? search.view : undefined,
+      outcome: optionalText(search.outcome),
+      days: optionalNumber(search.days),
+      delivery: optionalText(search.delivery),
     }),
     beforeLoad: notificationsEntry.guard,
     component: () => notificationsEntry.render({}),
@@ -756,6 +770,7 @@ export function createSpaRouter(controller: SessionController) {
     tenantContactVerifyRoute,
     tenantLayoutRoute.addChildren([
       tenantHomeRoute,
+      tenantGuidesRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
       tenantPeopleRoute,

@@ -167,12 +167,12 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
   {
     id: 'settings',
     label: 'Settings',
-    suffix: '/settings/account',
-    owns: ['/settings'],
+    suffix: '/settings',
     icon: Settings,
     sections: [
       { label: 'Account', suffix: '/settings/account', icon: User, scope: 'Account' },
-      { label: 'People', suffix: '/settings/people', icon: Users, scope: 'Workspace' },
+      { label: 'Overview', suffix: '/settings', icon: LayoutGrid, scope: 'Workspace' },
+      { label: 'People', suffix: '/settings/people', icon: Users, scope: 'Workspace', divided: true },
       { label: 'Roles', suffix: '/settings/roles', icon: ShieldCheck, scope: 'Workspace' },
       { label: 'Service accounts', suffix: '/settings/service-accounts', icon: Server, scope: 'Workspace' },
       { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace', divided: true },
@@ -189,14 +189,18 @@ const under = (path: string, prefix: string) => path === prefix || path.startsWi
 
 /** The product owning a workspace-relative path. Products are listed so Gateway claims its path before Settings. */
 function productAt(path: string): RailProduct | undefined {
-  if (path === '' || path === '/') return RAIL_PRODUCTS[0];
+  if (path === '' || path === '/' || under(path, '/getting-started')) return RAIL_PRODUCTS[0];
   return RAIL_PRODUCTS.find((product) => product.id !== 'home' && (product.owns ?? [product.suffix]).some((prefix) => under(path, prefix)));
 }
 
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
   if (product?.id === 'gateway') return product.sections.find((section) => section.tab === (tab ?? 'overview'));
-  if (product?.id === 'settings' || product?.id === 'review') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
+  if (product?.id === 'settings' || product?.id === 'review') {
+    // Overview's path contains every other Settings path, so the longest match is the open section.
+    const open = product.sections.filter((section) => under(path, section.suffix));
+    return open.sort((a, b) => b.suffix.length - a.suffix.length)[0] ?? product.sections[0];
+  }
   if (product?.id !== 'observe') return product?.sections[0];
   if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');
@@ -217,7 +221,8 @@ function sidebarGroups(product: RailProduct): { product: RailProduct; heading: s
 function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
   if (!product) return 'Shared link';
   if (under(path, '/verify/executions')) return 'Execution';
-  return section?.label;
+  if (under(path, '/getting-started')) return 'Getting started';
+  return section?.crumb ?? section?.label;
 }
 
 const DESKTOP = '(min-width: 1280px)';
@@ -663,6 +668,14 @@ export function WorkspaceShell({
                     </li>
                   ) : (
                     <li className={cn('min-w-0 truncate', !traceId && 'text-[var(--muted)]')}>{product && !onHome ? product.label : tenantName}</li>
+                  )}
+                  {under(path, '/getting-started') && (
+                    <li className="hidden shrink-0 items-center gap-[7px] text-[var(--muted)] sm:flex">
+                      <ChevronRight size={16} aria-hidden="true" />
+                      <Link to={base} className={cn('rounded-sm text-[var(--muted)] no-underline hover:text-[var(--declare)]', FOCUS)}>
+                        Home
+                      </Link>
+                    </li>
                   )}
                   {section?.scope === 'Workspace' && (
                     <li className="hidden shrink-0 items-center gap-[7px] text-[var(--muted)] sm:flex">

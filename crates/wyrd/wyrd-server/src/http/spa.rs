@@ -66,6 +66,7 @@ impl SpaAssets {
             .route("/platform/ui", get(serve_root_document))
             .route("/platform/ui/{*path}", get(serve_platform_ui_document))
             .route("/t/{tenantKey}", get(serve_tenant_document))
+            .route("/t/{tenantKey}/getting-started", get(serve_tenant_document))
             .route("/t/{tenantKey}/login", get(serve_tenant_document))
             .route("/t/{tenantKey}/signup", get(serve_tenant_document))
             .route("/t/{tenantKey}/reset", get(serve_tenant_document))
@@ -746,6 +747,7 @@ mod tests {
             "/t/acme/pulls/github.com/4242/7",
             "/t/acme/repositories",
             "/t/acme/repositories/declare/4242",
+            "/t/acme/getting-started",
             "/t/acme/settings/integrations",
             "/t/acme/settings/people",
             "/t/acme/settings/roles",

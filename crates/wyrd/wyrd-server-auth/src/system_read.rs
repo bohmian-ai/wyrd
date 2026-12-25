@@ -9,11 +9,13 @@
 //! table authorization enforces and audits every read under it like any
 //! caller's.
 
+use std::sync::Arc;
+
 use bifrost_oracle::catalog::{BifrostCatalogError, TableRef};
 use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::oracle::{AuthorizedQueryContext, ServedSubject};
 use vala_sql::queries::olap_catalog::get_by_fqn;
-use wyrd_runtime::permission::PermissionSet;
+use wyrd_runtime::permission::{EffectivePermissions, PermissionSet};
 use wyrd_runtime::principal::{Principal, PrincipalId, PrincipalKind};
 use wyrd_runtime::{
     AcceptedAuthority, Action, BifrostPermissionScope, BifrostTableScope, Permission,
@@ -183,6 +185,27 @@ impl SystemReadAuthority {
                 })
                 .with_delegation_chain(accepted.delegation_chain.clone()),
         }
+    }
+
+    /// This authority reading only the `bifrost.verification` rows whose
+    /// parent `caller` may read, for a caller-facing read that returns rows of
+    /// many executions. Table grants are unchanged.
+    #[must_use]
+    pub fn limited_to_executions_of(mut self, caller: &EffectivePermissions) -> Self {
+        let executions = Permission::executions_read_any();
+        let mut ceiling = vec![Permission::bifrost_query_read()];
+        match caller.card_objects(&executions.resource, &executions.action) {
+            None => ceiling.push(executions),
+            Some(objects) => ceiling.extend(
+                objects
+                    .into_iter()
+                    .map(|object| executions.at(PermissionScope::Card(object))),
+            ),
+        }
+        let principal = &mut self.context.principal;
+        principal.effective_permissions = std::mem::take(&mut principal.effective_permissions)
+            .restricted_by(Arc::new(PermissionSet::from_iter(ceiling)));
+        self
     }
 
     /// This authority under a fresh request identity, for one more statement

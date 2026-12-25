@@ -22,6 +22,7 @@ export default function LoginPage({ controller }: { controller: SessionControlle
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
   const search = useSearch({ strict: false }) as { next?: string; login?: string; reset?: string };
   const base = `/t/${encodeURIComponent(tenantKey)}`;
+  const guides = `${base}/getting-started`;
   const validTenant = isValidTenantKey(tenantKey);
   const next = typeof window !== 'undefined' ? safeNextPath(search.next, tenantKey, window.location.origin) : null;
   const loginStatus = search.login === 'no_account' || search.login === 'account_exists' || search.login === 'failed' ? search.login : null;
@@ -150,6 +151,11 @@ export default function LoginPage({ controller }: { controller: SessionControlle
                 That sign-in already has an account in {tenantKey}. Sign in with it below, or ask an administrator for more access.
               </p>
             )}
+            {next?.startsWith(guides) && (
+              <p role="status" className={NOTE}>
+                Sign in to open Getting started.
+              </p>
+            )}
             {methods?.password && (
               <form onSubmit={submitPassword} className="grid gap-2.5">
                 <Field label="Username">
@@ -192,6 +198,7 @@ export default function LoginPage({ controller }: { controller: SessionControlle
                 <h2 id="other-sign-in" className="m-0 text-[11.5px] font-medium text-[var(--muted)]">
                   Other sign-in
                 </h2>
+                {!next && <EntryLink href={guides}>Getting started</EntryLink>}
                 <EntryLink href={`${base}/signup`}>Sign up with an invitation</EntryLink>
                 {methods.password && <EntryLink href={`${base}/reset`}>Forgot password</EntryLink>}
               </nav>

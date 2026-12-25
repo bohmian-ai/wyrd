@@ -19,11 +19,14 @@ import type {
   CardFilePreview,
   CardInventoryResponse,
   CardRef,
+  CompareRunsResponse,
   CreateUserCredentialRequest,
   CredentialListResponse,
   CurrentUserProfile,
   DashboardDefinition,
   DashboardExecution,
+  DestinationDeliveryDetail,
+  DestinationId,
   DestinationPage,
   DestinationView,
   DiscoveryPage,
@@ -46,11 +49,13 @@ import type {
   GatewayViewQuery,
   GetCardResponse,
   GithubConnectionView,
+  HardwareSamplePage,
   HomeServicesRequest,
   HomeServicesResponse,
   HumanConnectionsResponse,
   InvocationPage,
   IssuedCredential,
+  LatestDeliveriesResponse,
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
@@ -104,6 +109,17 @@ import type {
   RoleQuery,
   RumExplorer,
   RumExplorerQuery,
+  RunFilePage,
+  RunFilesQuery,
+  RunQuery,
+  RunRecord,
+  RunSummaryPage,
+  RunTable,
+  RunTablePage,
+  RunTablePreview,
+  SearchDeliveriesRequest,
+  SearchDestinationReferencesResponse,
+  SearchDestinationTestsRequest,
   SearchPullRequestReviewsRequest,
   SearchPullRequestReviewsResponse,
   SignupProofResponse,
@@ -116,6 +132,7 @@ import type {
   SubscriptionStatus,
   UsageQuery,
   UsageReport,
+  UsageSummary,
   UserInvitationList,
   VerificationDetails,
   VerificationExecutionState,
@@ -139,10 +156,16 @@ import {
   listCardFiles,
   listCards,
   postCardFilePreview,
+  postCompareRuns,
   postRelatedCards,
+  postRunHardware,
+  postRunSearch,
+  postRunTablePreview,
+  postRunTables,
   getCardInventory,
   getCurrentUserProfile,
   getDefaultRetention,
+  getDelivery,
   getExecutionDetails,
   getExecutionDrift,
   getExecutionFeedback,
@@ -167,11 +190,13 @@ import {
   getPrincipalAccess,
   getPrincipalChoices,
   getRumExplorer,
+  getRun,
+  getRunFiles,
   getShortLink,
   getTraceSpanDetail,
   getSubscription,
   getUsage,
-  listStoredObjects,
+  getUsageSummary,
   listAnalyticsAssets,
   listBifrostTables,
   listDestinations,
@@ -180,17 +205,22 @@ import {
   listPrincipalCredentials,
   listPrincipals,
   listProviderCredentials,
+  listStoredObjects,
   listRepositories,
   listRoles,
   listTableExpirations,
   listTrustedIssuers,
   postCreateUserCredential,
+  postDeliverySearch,
+  postDestinationReferenceSearch,
+  postDestinationTestSearch,
   postExecuteAnalytics,
   postExecuteDashboard,
   postExecuteDashboardDefinition,
   postGatewayUsageModels,
   postGatewayUsageSummary,
   postHomeServices,
+  postLatestDeliveries,
   postObserveAttributeKeys,
   postObserveValues,
   postObserveLogDetail,
@@ -312,6 +342,13 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'destinations', 'page', after ?? ''] as const,
   destination: (tenantKey: string, viewerId: string, id: string) =>
     ['tenant', tenantKey, viewerId, 'destinations', 'one', id] as const,
+  destinationReferences: (tenantKey: string, viewerId: string, id: string) =>
+    ['tenant', tenantKey, viewerId, 'destinations', 'references', id] as const,
+  /** What was sent through destinations: latest outcomes, history pages, one delivery, or test sends. */
+  deliveries: (tenantKey: string, viewerId: string, read: 'latest' | 'history' | 'one' | 'tests', selection: unknown) =>
+    ['tenant', tenantKey, viewerId, 'deliveries', read, selection] as const,
+  /** Every cached page of test sends. */
+  testSendsPrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'deliveries', 'tests'] as const,
   /** Every cached page of table expirations. */
   tableExpirationsPrefix: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'expiration', 'tables'] as const,
@@ -449,6 +486,7 @@ export const queryKeys = {
   storedObjects: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'storage', 'objects'] as const,
   subscription: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'subscription'] as const,
   usage: (tenantKey: string, viewerId: string, query: UsageQuery) => ['tenant', tenantKey, viewerId, 'usage', query] as const,
+  usageSummary: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'usage', 'summary'] as const,
   homeSelection: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'home', 'selection'] as const,
   homeServices: (tenantKey: string, viewerId: string, req: HomeServicesRequest) =>
@@ -467,6 +505,23 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'cards', 'files', cardUid] as const,
   cardFilePreview: (tenantKey: string, viewerId: string, cardUid: string, path: string) =>
     ['tenant', tenantKey, viewerId, 'cards', 'preview', cardUid, path] as const,
+  /** Every read of recorded Runs, which a refresh takes again together. */
+  runs: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'runs'] as const,
+  runList: (tenantKey: string, viewerId: string, query: RunQuery) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'list', query] as const,
+  run: (tenantKey: string, viewerId: string, runId: string) => ['tenant', tenantKey, viewerId, 'runs', 'one', runId] as const,
+  runComparison: (tenantKey: string, viewerId: string, experimentUid: string, runIds: readonly string[]) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'comparison', experimentUid, runIds] as const,
+  runMetric: (tenantKey: string, viewerId: string, runId: string, name: string) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'metric', runId, name] as const,
+  runFiles: (tenantKey: string, viewerId: string, runId: string, query: RunFilesQuery) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'files', runId, query] as const,
+  runTables: (tenantKey: string, viewerId: string, runId: string, path: string | null) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'tables', runId, path] as const,
+  runTablePreview: (tenantKey: string, viewerId: string, runId: string, path: string, tableUid: string) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'table-preview', runId, path, tableUid] as const,
+  runHardware: (tenantKey: string, viewerId: string, runId: string) =>
+    ['tenant', tenantKey, viewerId, 'runs', 'hardware', runId] as const,
   analyticsAssetsPrefix: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'analytics', 'assets'] as const,
   analyticsAssets: (tenantKey: string, viewerId: string, kind: AnalyticsAssetKind | 'all', cursor: string | null) =>
@@ -692,6 +747,86 @@ export function destinationQueryOptions(tenantKey: string, viewerId: string, id:
   });
 }
 
+/** The Card versions whose bindings send to one destination, newest first, one server page at a time. */
+export function destinationReferencesQueryOptions(tenantKey: string, viewerId: string, id: DestinationId) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.destinationReferences(tenantKey, viewerId, id),
+    queryFn: ({ pageParam, signal }): Promise<SearchDestinationReferencesResponse> =>
+      postDestinationReferenceSearch(tenantKey, { destination_id: id, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** Days of notification history read unless a viewer chooses otherwise. */
+export const DELIVERY_DAYS = 30;
+
+/** The last `days` days, as a history read selects them. */
+function lastDays(days: number): { from: string; to: string } {
+  const now = Date.now();
+  return { from: new Date(now - days * 86_400_000).toISOString(), to: new Date(now).toISOString() };
+}
+
+/** Continues a history page within the range its first page read. */
+type HistoryPosition = { readonly from: string; readonly to: string; readonly cursor: string } | undefined;
+
+/** The newest outcome of each of `destinations`, in one read. */
+export function latestDeliveriesQueryOptions(tenantKey: string, viewerId: string, destinations: readonly DestinationId[]) {
+  return queryOptions({
+    queryKey: queryKeys.deliveries(tenantKey, viewerId, 'latest', destinations),
+    queryFn: ({ signal }): Promise<LatestDeliveriesResponse> =>
+      postLatestDeliveries(tenantKey, { destination_ids: destinations, ...lastDays(DELIVERY_DAYS) }, signal),
+    enabled: destinations.length > 0,
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** Dispatches at their latest outcome, newest first, one server page at a time. */
+export function deliveryHistoryQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  { days, ...selection }: Pick<SearchDeliveriesRequest, 'destination_id' | 'outcome'> & { readonly days: number },
+) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.deliveries(tenantKey, viewerId, 'history', { days, ...selection }),
+    queryFn: async ({ pageParam, signal }) => {
+      const range = pageParam ?? lastDays(days);
+      return { ...(await postDeliverySearch(tenantKey, { ...selection, ...range }, signal)), from: range.from, to: range.to };
+    },
+    initialPageParam: undefined as HistoryPosition,
+    getNextPageParam: ({ next_cursor: cursor, from, to }): HistoryPosition => (cursor ? { from, to, cursor } : undefined),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** One dispatch's attempts and the other reactions of its execution. */
+export function deliveryQueryOptions(tenantKey: string, viewerId: string, id: string) {
+  return queryOptions({
+    queryKey: queryKeys.deliveries(tenantKey, viewerId, 'one', id),
+    queryFn: ({ signal }): Promise<DestinationDeliveryDetail> => getDelivery(tenantKey, id, signal),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+/** Recorded test sends, newest first, one server page at a time. */
+export function destinationTestsQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  { days, ...selection }: Pick<SearchDestinationTestsRequest, 'destination_id'> & { readonly days: number },
+) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.deliveries(tenantKey, viewerId, 'tests', { days, ...selection }),
+    queryFn: async ({ pageParam, signal }) => {
+      const range = pageParam ?? lastDays(days);
+      return { ...(await postDestinationTestSearch(tenantKey, { ...selection, ...range }, signal)), from: range.from, to: range.to };
+    },
+    initialPageParam: undefined as HistoryPosition,
+    getNextPageParam: ({ next_cursor: cursor, from, to }): HistoryPosition => (cursor ? { from, to, cursor } : undefined),
+    ...CACHE_TIERS.progress,
+  });
+}
+
 /** One page of the trusted issuers that hold a client secret. */
 export function trustedIssuersQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
   return queryOptions({
@@ -822,6 +957,18 @@ export function verifySearchQueryOptions(tenantKey: string, viewerId: string, re
   return queryOptions({
     queryKey: queryKeys.verifySearch(tenantKey, viewerId, req),
     queryFn: ({ signal }): Promise<VerifySearchResponse> => postVerifySearch(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** Verification results page by page, for a list that keeps the pages already read. */
+export function verifySearchPagesQueryOptions(tenantKey: string, viewerId: string, req: Omit<VerifySearchRequest, 'cursor'>) {
+  return infiniteQueryOptions({
+    queryKey: [...queryKeys.verifySearch(tenantKey, viewerId, req), 'pages'] as const,
+    queryFn: ({ pageParam, signal }): Promise<VerifySearchResponse> =>
+      postVerifySearch(tenantKey, { ...req, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
     ...CACHE_TIERS.analytical,
   });
 }
@@ -1482,6 +1629,15 @@ export function usageQueryOptions(tenantKey: string, viewerId: string, query: Us
   });
 }
 
+/** Accepted ingress this UTC month and storage now, without the full report. */
+export function usageSummaryQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.usageSummary(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<UsageSummary> => getUsageSummary(tenantKey, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
 /** The stored objects this member may see. Each opening reads them again, since any member may delete one. */
 export function storedObjectsQueryOptions(tenantKey: string, viewerId: string) {
   return infiniteQueryOptions({
@@ -1616,6 +1772,94 @@ export function cardFilePreviewQueryOptions(tenantKey: string, viewerId: string,
     queryFn: ({ signal }): Promise<CardFilePreview> =>
       postCardFilePreview(tenantKey, { card_uid: cardUid, relative_path: path, selection: 'auto' }, signal),
     ...CACHE_TIERS.settings,
+  });
+}
+
+/* ── Experiment Runs ───────────────────────────────────────────────────── */
+
+export function runListQueryOptions(tenantKey: string, viewerId: string, query: RunQuery) {
+  return queryOptions({
+    queryKey: queryKeys.runList(tenantKey, viewerId, query),
+    queryFn: ({ signal }): Promise<RunSummaryPage> => postRunSearch(tenantKey, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** One Run with its linked Cards and hardware state. */
+export function runQueryOptions(tenantKey: string, viewerId: string, runId: string) {
+  return queryOptions({
+    queryKey: queryKeys.run(tenantKey, viewerId, runId),
+    queryFn: ({ signal }): Promise<RunRecord> => getRun(tenantKey, runId, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** The selected Runs of one Experiment in the order chosen. Opening one of them later reads nothing again. */
+export function runComparisonQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  experimentUid: string,
+  runIds: readonly string[],
+) {
+  return queryOptions({
+    queryKey: queryKeys.runComparison(tenantKey, viewerId, experimentUid, runIds),
+    queryFn: async ({ client, signal }): Promise<CompareRunsResponse> => {
+      const compared = await postCompareRuns(tenantKey, { experiment_uid: experimentUid, run_ids: runIds }, signal);
+      if (compared.runs.length !== runIds.length) {
+        throw new SpaHttpError(200, localFailureDisplay('malformed'), 'malformed', null);
+      }
+      for (const each of compared.runs) {
+        if ('run' in each) client.setQueryData(queryKeys.run(tenantKey, viewerId, each.run.run_id), each.run);
+      }
+      return compared;
+    },
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** One page of a Run's current files, or the file at one exact path. */
+export function runFilesQueryOptions(tenantKey: string, viewerId: string, runId: string, query: RunFilesQuery) {
+  return queryOptions({
+    queryKey: queryKeys.runFiles(tenantKey, viewerId, runId, query),
+    queryFn: ({ signal }): Promise<RunFilePage> => getRunFiles(tenantKey, runId, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** A Run's current tables, page by page, or the table at one exact `path`. */
+export function runTablesQueryOptions(tenantKey: string, viewerId: string, runId: string, path: string | null) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.runTables(tenantKey, viewerId, runId, path),
+    queryFn: ({ pageParam, signal }): Promise<RunTablePage> =>
+      postRunTables(tenantKey, runId, path === null ? { cursor: pageParam } : { path }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** The first rows the Run wrote to the table its path held when it was listed. */
+export function runTablePreviewQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  runId: string,
+  { path, table_uid }: Pick<RunTable, 'path' | 'table_uid'>,
+) {
+  return queryOptions({
+    queryKey: queryKeys.runTablePreview(tenantKey, viewerId, runId, path, table_uid),
+    queryFn: ({ signal }): Promise<RunTablePreview> => postRunTablePreview(tenantKey, runId, { path, table_uid }, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function runHardwareQueryOptions(tenantKey: string, viewerId: string, runId: string) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.runHardware(tenantKey, viewerId, runId),
+    queryFn: ({ pageParam, signal }): Promise<HardwareSamplePage> =>
+      postRunHardware(tenantKey, runId, { cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.analytical,
   });
 }
 

@@ -72,6 +72,9 @@ const NOTIFICATIONS_CASE: &str =
 /// The Chromium case whose exact-grant sends [`verify_notifications`] checks.
 const NOTIFICATION_GRANTS_CASE: &str =
     "Notifications tests need exactly their own grants, with or without reading destinations";
+/// The Chromium case whose retries `BoardDeliveries::verify_retry` checks.
+const DELIVERY_RETRY_CASE: &str =
+    "Deliveries retry the target they froze and stop at a disabled destination";
 /// The password of each board/account tenant's local User, `<service>-human`.
 const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
 /// The password of the usage workspace's local Users.
@@ -147,7 +150,10 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Metrics lifecycle cross-tab logout and Back",
     "Investigation transport retries and cancellation",
     "Verify budgets independent support and probe sensitivity",
+    "Getting started published files and return",
+    "Getting started holds the approved study and works by keyboard",
     "Registry exact Card links and version bindings",
+    "Registry edits one binding and keeps its sibling and prior version",
     "Registry file previews and downloads",
     "Registry Service charts and scoped Verify",
     "Gateway overview frozen window and independent sections",
@@ -163,6 +169,10 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Reviews open from Verify and an execution at the admitting set",
     "Reviews deny a Repository outside the reader's scope",
     "Reviews follow a newer review under another policy version",
+    "Deliveries page outcomes, keep tests apart and hide unreadable rows",
+    DELIVERY_RETRY_CASE,
+    "Settings Overview matches the pages that own its figures",
+    "Settings Overview reads once and refuses each section alone",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.
@@ -172,6 +182,8 @@ pub(crate) enum ActiveUiSuite {
     Account,
     /// Embedded investigation workbench journeys (`tests/board.integration.test.ts`).
     Board,
+    /// Recorded Run journeys (`tests/experiment.integration.test.ts`).
+    Experiment,
     /// Mailpit and Google/Turnstile onboarding journeys (`tests/onboarding.integration.test.ts`).
     Onboarding,
     /// Platform console journeys (`tests/platform.integration.test.ts`).
@@ -188,6 +200,7 @@ impl ActiveUiSuite {
         match self {
             Self::Account => "tests/account.integration.test.ts",
             Self::Board => "tests/board.integration.test.ts",
+            Self::Experiment => "tests/experiment.integration.test.ts",
             Self::Onboarding => "tests/onboarding.integration.test.ts",
             Self::Platform => "tests/platform.integration.test.ts",
             Self::ProductionAuth => "tests/production-auth.integration.test.ts",
@@ -199,6 +212,7 @@ impl ActiveUiSuite {
     pub(crate) const fn fixture_env(self) -> &'static str {
         match self {
             Self::Account | Self::Board => "WYRD_UI_BOARD",
+            Self::Experiment => "WYRD_UI_EXPERIMENT",
             Self::Onboarding => "WYRD_UI_ONBOARDING",
             Self::Platform => "WYRD_UI_PLATFORM",
             Self::ProductionAuth => "WYRD_UI_JOURNEY",
@@ -296,7 +310,7 @@ pub(crate) struct UiVitestRequest<'a> {
 ///
 /// # Panics
 /// Panics when no port can be bound.
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     free_addr().port()
 }
 
@@ -2941,6 +2955,15 @@ async fn board_ui_journey() {
         github_app.add_user("beta-owner", &[202]);
         github_app.sign_in("beta-owner");
         github_app.install_target(202);
+        if selected_board
+            .iter()
+            .any(|case| case.starts_with("Settings Overview"))
+        {
+            // Accepted ingress is published in the background and storage is
+            // measured hourly; the journey reads what the seeds above cost.
+            board_fixture["ingress"] = record_board_ingress(&srv, board_a_id).await;
+            srv.project_usage().await.expect("usage is recorded");
+        }
         let reviews = if selected_board
             .iter()
             .any(|case| case.starts_with("Reviews "))
@@ -2951,7 +2974,22 @@ async fn board_ui_journey() {
         } else {
             None
         };
+        let deliveries = if selected_board
+            .iter()
+            .any(|case| case.starts_with("Deliveries "))
+        {
+            let deliveries = Box::pin(super::board_deliveries::BoardDeliveries::start()).await;
+            board_fixture["deliveries"] = deliveries.fixture().clone();
+            Some(deliveries)
+        } else {
+            None
+        };
         let mut origins = vec![account_origin.as_str()];
+        origins.extend(
+            deliveries
+                .as_ref()
+                .map(super::board_deliveries::BoardDeliveries::origin),
+        );
         origins.extend(
             reviews
                 .as_ref()
@@ -2970,12 +3008,66 @@ async fn board_ui_journey() {
         if let Some(reviews) = reviews {
             reviews.shutdown().await;
         }
+        if let Some(deliveries) = deliveries {
+            if outcome.is_ok() && selected_board.contains(&DELIVERY_RETRY_CASE) {
+                deliveries.verify_retry().await;
+            }
+            deliveries.shutdown().await;
+        }
         outcome
     };
     gate_task.abort();
     srv.shutdown().await.expect("account server shuts down");
     result.expect("Account UI journey passes");
     board_result.expect("Board investigation UI journey passes");
+}
+
+/// Record a different, known amount of accepted ingress for each source of
+/// `tenant`, and return the bytes by source.
+///
+/// The amounts are whole GiB, so the few MiB other journeys write to the same
+/// tenant do not change the one decimal place the console shows.
+///
+/// # Panics
+/// Panics when the outbox does not take the usage.
+async fn record_board_ingress(srv: &WyrdTestServer, tenant: wyrd_spec::DataTenantId) -> Value {
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+
+    let entries: Vec<UsageEntry> = wyrd_spec::usage::UsageSource::ALL
+        .into_iter()
+        .zip(2_u64..)
+        .map(|(source, gib)| UsageEntry {
+            accepted_at_micros: chrono::Utc::now().timestamp_micros(),
+            source,
+            bytes: gib << 30,
+            rows: 1,
+            objects: 0,
+        })
+        .collect();
+    let recorded = entries
+        .iter()
+        .map(|entry| {
+            let source = serde_json::to_value(entry.source).expect("a source encodes");
+            (
+                source.as_str().expect("a source is text").to_owned(),
+                json!(entry.bytes),
+            )
+        })
+        .collect();
+    wyrd_server_outbox::usage::ScribeUsageEmitter::new(std::sync::Arc::clone(
+        srv.state().bifrost.scribe_outbox(),
+    ))
+    .emit(
+        tenant,
+        uuid::Uuid::now_v7(),
+        &UsageSummary {
+            meter_version: wyrd_spec::usage::USAGE_METER_VERSION,
+            entries,
+        },
+    )
+    .await
+    .expect("board ingress is recorded");
+    Value::Object(recorded)
 }
 
 /// Serve `POST /age/{what}` on `listener`: move every live platform browser

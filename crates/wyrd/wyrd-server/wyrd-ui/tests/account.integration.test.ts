@@ -115,6 +115,12 @@ async function signInOnPage(page: Page, server: string, username: string, passwo
   await expect.poll(() => new URL(page.url()).pathname).toBe(nextPath);
 }
 
+/** Open Account from the header's account menu, as its deep link does, inside the current document. */
+async function openAccount(page: Page) {
+  await page.getByRole('button', { name: /Signed in as/ }).click();
+  await page.getByRole('link', { name: 'Account', exact: true }).last().click();
+}
+
 function trackErrors(page: Page): string[] {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
@@ -408,10 +414,12 @@ test('Account cold load overlaps session and route module, proves real cursor co
     });
 
     // Warm return Registry -> Account reuses active selected session AND fresh Query cache (0 session, 0 product reads).
-    recorder.reset();
     await page.getByRole('link', { name: 'Registry', exact: true }).first().click();
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenantA.key}/cards`);
-    await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
+    // Registry reads its own Cards; only the return is measured.
+    await recorder.waitForSettled();
+    recorder.reset();
+    await openAccount(page);
     await expect.poll(() => new URL(page.url()).pathname).toBe(accountA);
     await expect.poll(() => page.locator('main').innerText()).toContain(tenantA.username);
     const warmFirstUseful = recorder.markFirstUsefulRender();
@@ -1307,7 +1315,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenantA.key}`);
     const [evictedRefresh] = await Promise.all([
       tab2.waitForResponse((res) => res.request().method() === 'GET' && /\/credentials\?limit=50$/.test(`${new URL(res.url()).pathname}${new URL(res.url()).search}`)),
-      tab2.getByRole('link', { name: 'Settings', exact: true }).first().click(),
+      openAccount(tab2),
     ]);
     expect(evictedRefresh.status()).toBe(200);
     await expect.poll(() => tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBeGreaterThan(0);
@@ -1411,7 +1419,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
       try {
         await lateTab.getByRole('link', { name: 'Home', exact: true }).first().click();
         await expect.poll(() => new URL(lateTab.url()).pathname).toBe(`/t/${tenantA.key}`);
-        await lateTab.getByRole('link', { name: 'Settings', exact: true }).first().click();
+        await openAccount(lateTab);
         await expect.poll(() => new URL(lateTab.url()).pathname).toBe(accountA);
         await expect.poll(() => lateTab.getByTestId('credential-name').allTextContents()).toContain(markerKeyName);
         expect(postReloginCredGets).toBe(0);
@@ -2736,7 +2744,13 @@ test('Notifications reads one page however many destinations it holds', async ()
       const { firstUsefulRenderMs, settledMs, sessionCount, productCount, productWaves } = recorder.summary();
       const cost = { step, count, firstUsefulRenderMs, settledMs, sessionCount, productCount, waves: productWaves.length };
       console.info(`notifications read cost ${JSON.stringify(cost)}`);
-      return { destinations: sent.filter((request) => request.includes('/destinations')), sessionCount, productCount, waves: productWaves.length };
+      return {
+        destinations: sent.filter((request) => request.includes('/destinations')),
+        outcomes: sent.filter((request) => request.includes('/destination-deliveries')),
+        sessionCount,
+        productCount,
+        waves: productWaves.length,
+      };
     };
 
     const measured = [];
@@ -2746,12 +2760,18 @@ test('Notifications reads one page however many destinations it holds', async ()
       const listed = () => expect.poll(names).toEqual(expected);
       const cold = await enter('cold', count, () => page.goto(new URL(path, fixture.server).href), listed);
       expect(cold.destinations, `cold ${count}`).toEqual([`GET ${api}?limit=50`]);
+      // One read holds the latest outcome of every destination shown.
+      expect(cold.outcomes, `cold ${count}`).toEqual([`POST /v1/tenants/${tenant.key}/destination-deliveries/latest`]);
+      // That read names the rows the list returned, so it follows the list. An
+      // unrelated read can overlap both, so the waves have a ceiling, not a count.
+      recorder.assertProductBudget({ maxWaves: 2, maxRequests: 3 });
       expect(await page.getByText('More destinations').count()).toBe(0);
 
-      // The row already carries its settings, so choosing it reads nothing.
+      // The row already carries its settings, so choosing it reads only what uses it.
       const last = count - 1;
       const chosen = await enter('select', count, () => rows.nth(last).click(), () => detail.getByText(`C-${last}`, { exact: true }).waitFor());
-      expect(chosen, `select ${count}`).toEqual({ destinations: [], sessionCount: 0, productCount: 0, waves: 0 });
+      expect(chosen, `select ${count}`).toEqual({ destinations: [], outcomes: [], sessionCount: 0, productCount: 1, waves: 1 });
+      expect(sent, `select ${count}`).toEqual([`POST /v1/tenants/${tenant.key}/destination-references/search`]);
       expect(new URL(page.url()).searchParams.get('destination')).toBe(ids[last]);
 
       // Leaving and returning while the page is fresh reads nothing again.
@@ -2761,7 +2781,7 @@ test('Notifications reads one page however many destinations it holds', async ()
       await recorder.waitForSettled();
       const warm = await enter('warm', count, () => link('Integrations').click(), listed);
       expect(warm.destinations, `warm ${count}`).toEqual([]);
-      measured.push([cold, warm].map(({ sessionCount, productCount, waves }) => ({ sessionCount, productCount, waves })));
+      measured.push([cold, warm].map(({ sessionCount, productCount }) => ({ sessionCount, productCount })));
     }
     expect(measured[1]).toEqual(measured[0]);
 
@@ -3026,10 +3046,11 @@ test('Settings security studies hold at 1280, 1440, and 390 in both themes', asy
     await signInAsAdmin(page, fixture, tenant, `${settings}/sign-in`);
     const capture = (study: string) => captureStudy(page, study);
 
-    // The rail keeps Account first; the sidebar reaches each Security page and marks the open one.
+    // The rail opens Overview; the sidebar reaches each Security page and marks the open one.
     const sidebar = page.locator('aside[aria-label="Workspace sidebar"]');
     const rail = page.locator('aside[aria-label="Product rail"]');
-    expect(await rail.getByRole('link', { name: 'Settings', exact: true }).getAttribute('href')).toBe(`${settings}/account`);
+    expect(await rail.getByRole('link', { name: 'Settings', exact: true }).getAttribute('href')).toBe(settings);
+    expect(await sidebar.getByRole('link', { name: 'Account', exact: true }).getAttribute('href')).toBe(`${settings}/account`);
     await page.getByRole('region', { name: 'Sign-in methods' }).waitFor();
     await capture('sign-in');
     await page.getByRole('button', { name: 'Set up', exact: true }).click();

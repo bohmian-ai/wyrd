@@ -42,7 +42,7 @@ use crate::oracle::{
 pub use crate::otlp_contract::{IngestOutcome, LogsOutcome, MetricsOutcome};
 use crate::tables::identity::logical_data_identity;
 use crate::tables::{
-    ApprovalsTable, CallsTable, DomainTable, EvidenceTable, ExecutionEventsTable,
+    ApprovalsTable, CallsTable, DeliveriesTable, DomainTable, EvidenceTable, ExecutionEventsTable,
     ExecutionInputsTable, ExecutionOutputsTable, ObjectsTable, PullRequestReviewsTable,
     ResultsTable, RumEventsTable, SeriesTable, TableError,
 };
@@ -1340,6 +1340,7 @@ fn is_verification_result_table(table: &TableRef) -> bool {
         (ExecutionEventsTable::NAMESPACE, ExecutionEventsTable::NAME),
         (EvidenceTable::NAMESPACE, EvidenceTable::NAME),
         (ApprovalsTable::NAMESPACE, ApprovalsTable::NAME),
+        (DeliveriesTable::NAMESPACE, DeliveriesTable::NAME),
     ]
     .into_iter()
     .any(|(namespace, name)| {

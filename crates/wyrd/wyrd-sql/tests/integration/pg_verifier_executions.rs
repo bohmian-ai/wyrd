@@ -2964,9 +2964,9 @@ async fn maximum_retry_after_settles_at_the_deadline() {
     assert!(lease.is_none(), "settlement clears the lease");
 }
 
-/// A dispatch whose deadline has passed is failed by the next claim and never
-/// handed to a worker; the deadline is PostgreSQL's creation time plus the
-/// bound duration.
+/// A dispatch whose deadline has passed is failed once by the exhaustion pass,
+/// which returns it for recording, and is never handed to a worker; the
+/// deadline is PostgreSQL's creation time plus the bound duration.
 ///
 /// # Panics
 /// Panics when an expired dispatch is claimed or not failed.
@@ -2982,6 +2982,22 @@ async fn expired_dispatch_deadline_fails_without_a_claim() {
     );
     let mut conn = fixture.tenant_conn().await.expect("tenant connection");
     let execution = failed_execution_with_two_dispatches(&executions, &mut conn, &actor).await;
+    let failed = expired.exhaust(&mut conn).await.expect("exhaustion runs");
+    assert_eq!(
+        failed
+            .iter()
+            .map(|dispatch| (dispatch.attempts, dispatch.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "deadline_exceeded"); 2]
+    );
+    assert!(
+        expired
+            .exhaust(&mut conn)
+            .await
+            .expect("exhaustion runs")
+            .is_empty(),
+        "a failed dispatch is returned once"
+    );
     assert!(
         expired
             .claim(&mut conn)

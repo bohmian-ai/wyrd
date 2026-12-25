@@ -9,16 +9,19 @@
 //! commits.
 // raw-query grep allowlist: destination tables post-date the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
-use sqlx::Error as SqlxError;
 use sqlx::types::{Json, Uuid};
+use sqlx::{Error as SqlxError, Postgres, QueryBuilder};
 use wyrd_runtime::principal::PrincipalId;
-use wyrd_spec::auth::Attribution;
+use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::card::operator::NotifyChannel;
-use wyrd_spec::destination::DestinationView;
-use wyrd_spec::ids::{DestinationId, DestinationName};
+use wyrd_spec::destination::{DestinationReference, DestinationView, MessageSource};
+use wyrd_spec::envelope::CardKind;
+use wyrd_spec::ids::{CardName, CardUid, DestinationId, DestinationName};
 use wyrd_spec::operator_connection::OperatorConnectionStatus;
+use wyrd_spec::reference::CardRef;
 
 use crate::TenantConn;
+use crate::queries::cards::push_visible_as;
 
 /// Every column a destination read returns, as a literal for `concat!`.
 macro_rules! columns {
@@ -190,6 +193,79 @@ pub async fn list_destinations(
     rows.into_iter().map(DestinationRow::into_stored).collect()
 }
 
+/// One Card version's authored reaction that sends to a destination, and its
+/// place in the listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredReference {
+    /// The Card version and whose message it sends.
+    pub reference: DestinationReference,
+    /// Digest of the authored reaction, unique within the Card version.
+    pub reaction_digest: String,
+}
+
+/// List what references one destination, the newest registered Card version
+/// first, in one statement: at most `limit` rows after the position `after`.
+///
+/// Only live Cards inside `visible` (every Card when `None`) are listed. The
+/// read walks `card_destination_references_by_destination` in listing order and
+/// reads each reference's Card by key until the page is full, so it never
+/// sorts. A reader who may see few of the Cards walks further to fill a page,
+/// at most the destination's own references.
+///
+/// # Errors
+/// Returns the database error when the read fails, or a decode error when a
+/// stored Card identity is malformed.
+pub async fn list_destination_references(
+    conn: &mut TenantConn<'_>,
+    destination_id: DestinationId,
+    visible: Option<&[CardPermissionScope]>,
+    after: Option<(&CardUid, &str)>,
+    limit: i64,
+) -> Result<Vec<StoredReference>, SqlxError> {
+    let rows: Vec<ReferenceRow> = references_statement("", destination_id, visible, after, limit)
+        .build_query_as()
+        .fetch_all(&mut **conn.transaction())
+        .await?;
+    rows.into_iter().map(ReferenceRow::into_stored).collect()
+}
+
+/// The [`list_destination_references`] statement, after `prefix` (empty, or
+/// `EXPLAIN`).
+///
+/// The Card is read in a limited `LATERAL`, which PostgreSQL cannot reorder:
+/// joined plainly, a narrow `visible` makes it start from the Cards and sort.
+fn references_statement(
+    prefix: &str,
+    destination_id: DestinationId,
+    visible: Option<&[CardPermissionScope]>,
+    after: Option<(&CardUid, &str)>,
+    limit: i64,
+) -> QueryBuilder<Postgres> {
+    let mut qb = QueryBuilder::new(format!(
+        "{prefix}SELECT r.owner_card_uid, r.reaction_digest, r.message IS NOT NULL AS overrides, \
+                card.kind, card.name, card.version \
+           FROM wyrd.card_destination_references r \
+          CROSS JOIN LATERAL (SELECT kind, name, version FROM wyrd.cards \
+                               WHERE card_uid = r.owner_card_uid \
+                                 AND status NOT IN ('deleted', 'failed', 'expired')"
+    ));
+    if let Some(visible) = visible {
+        push_visible_as(&mut qb, "", visible);
+    }
+    qb.push(" LIMIT 1) card WHERE r.destination_id = ")
+        .push_bind(destination_id.as_uuid());
+    if let Some((card_uid, digest)) = after {
+        qb.push(" AND (r.owner_card_uid, r.reaction_digest) < (")
+            .push_bind(card_uid.as_uuid())
+            .push(", ")
+            .push_bind(digest.to_owned())
+            .push(")");
+    }
+    qb.push(" ORDER BY r.owner_card_uid DESC, r.reaction_digest DESC LIMIT ")
+        .push_bind(limit);
+    qb
+}
+
 /// What removing one destination did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DestinationRemoval {
@@ -299,20 +375,77 @@ impl DestinationRow {
     }
 }
 
+/// One stored reference beside the Card that owns it.
+#[derive(sqlx::FromRow)]
+struct ReferenceRow {
+    /// The Card version.
+    owner_card_uid: Uuid,
+    /// Digest of the authored reaction.
+    reaction_digest: String,
+    /// Whether the reaction carries its own message.
+    overrides: bool,
+    /// Stored Card kind.
+    kind: String,
+    /// Stored Card name.
+    name: String,
+    /// Stored Card version.
+    version: String,
+}
+
+impl ReferenceRow {
+    /// Decode the row into typed values.
+    ///
+    /// # Errors
+    /// Returns [`SqlxError::Decode`] for a malformed Card identity.
+    fn into_stored(self) -> Result<StoredReference, SqlxError> {
+        let kind = CardKind::from_wire_name(&self.kind)
+            .ok_or_else(|| SqlxError::Decode(format!("unknown Card kind {}", self.kind).into()))?;
+        Ok(StoredReference {
+            reference: DestinationReference {
+                card_ref: CardRef {
+                    kind,
+                    name: CardName::new(self.name)
+                        .map_err(|error| SqlxError::Decode(Box::new(error)))?,
+                    version: self
+                        .version
+                        .parse()
+                        .map_err(|error| SqlxError::Decode(Box::new(error)))?,
+                    uid: Some(
+                        CardUid::from_uuid(self.owner_card_uid)
+                            .map_err(|error| SqlxError::Decode(Box::new(error)))?,
+                    ),
+                },
+                message_source: if self.overrides {
+                    MessageSource::Binding
+                } else {
+                    MessageSource::Destination
+                },
+            },
+            reaction_digest: self.reaction_digest,
+        })
+    }
+}
+
 #[cfg(test)]
 mod pg_tests {
     use serde_json::Value;
     use sqlx::AssertSqlSafe;
     use sqlx::types::Json;
     use wyrd_dev_fixtures::pg::{PgFixture, plan_indexes};
+    use wyrd_spec::auth::CardPermissionScope;
+    use wyrd_spec::envelope::CardKind;
+    use wyrd_spec::ids::{CardUid, DestinationId};
 
-    use super::{FIND_SQL, GET_SQL, LIST_SQL};
+    use super::{FIND_SQL, GET_SQL, LIST_SQL, references_statement};
     use crate::queries::operator_connections::pg_tests::assert_seeks_names;
 
     /// Under the tenant policy, with 20,000 analyzed destinations of another
     /// tenant and 300 of this one, reading one or fifty destinations by name
     /// seeks the tenant name key, and a page, first or continued, reads it in
     /// order. Reading one by ID seeks the primary key. None scans or sorts.
+    /// One destination's references, first page or continued, for a reader of
+    /// every Card or of one Card family, are read in order from their
+    /// destination index, among 20,000 of the tenant's, with their Cards by key.
     ///
     /// # Panics
     /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
@@ -347,7 +480,9 @@ mod pg_tests {
                 "INSERT INTO wyrd.destinations
                      (data_tenant_id, destination_id, name, provider, connection_name, channel,
                       sub_principal_id, act_principal_id, updated_by, created_at, updated_at)
-                 SELECT $1, gen_random_uuid(), format('alerts-%s', g), 'slack', 'ops',
+                 SELECT $1,
+                        overlay(overlay(md5($1::text || g) placing '7' from 13) placing '8' from 17)::uuid,
+                        format('alerts-%s', g), 'slack', 'ops',
                         '{\"kind\":\"slack\",\"connection\":\"ops\",\"channel_id\":\"C1\",\"text\":\"t\"}',
                         gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), now(), now()
                    FROM generate_series(1, $2) AS g",
@@ -399,6 +534,60 @@ mod pg_tests {
                 ["destinations_data_tenant_id_name_key"],
                 "{plan}"
             );
+        }
+
+        for statement in [
+            "INSERT INTO wyrd.cards (card_uid, data_tenant_id, kind, name, version, spec, spec_hash,
+                                     status, sub_principal_id, act_principal_id)
+             SELECT overlay(overlay(md5(g::text) placing '7' from 13) placing '8' from 17)::uuid,
+                    $1, 'Service', 'owner-' || g, '1.0.0', '{}', 'h', 'active',
+                    gen_random_uuid(), gen_random_uuid()
+               FROM generate_series(1, 20000) AS g",
+            "INSERT INTO wyrd.card_destination_references
+                 (data_tenant_id, owner_card_uid, reaction_digest, destination_id)
+             SELECT $1, c.card_uid, 'd', d.destination_id
+               FROM (SELECT card_uid, row_number() OVER (ORDER BY card_uid) AS n
+                       FROM wyrd.cards WHERE data_tenant_id = $1) c
+               JOIN (SELECT destination_id, row_number() OVER (ORDER BY name) AS n
+                       FROM wyrd.destinations WHERE data_tenant_id = $1) d
+                 ON d.n = 1 + c.n % 300",
+        ] {
+            sqlx::query(statement)
+                .bind(fixture.data_tenant_id().as_uuid())
+                .execute(&mut *seed)
+                .await
+                .expect("references seed");
+        }
+        for table in ["wyrd.cards", "wyrd.card_destination_references"] {
+            sqlx::query(AssertSqlSafe(format!("ANALYZE {table}")))
+                .execute(&mut *seed)
+                .await
+                .expect("analyze");
+        }
+        let id = DestinationId::new(id).expect("destination ID");
+        let last = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("Card UID");
+        let scoped = [CardPermissionScope::Family {
+            kind: CardKind::Service,
+            name: "owner-1".parse().expect("Card name"),
+        }];
+        for (visible, after) in [
+            (None, None),
+            (None, Some((&last, "d"))),
+            (Some(&scoped[..]), None),
+            (Some(&scoped[..]), Some((&last, "d"))),
+        ] {
+            let (Json(plan),): (Json<Value>,) =
+                references_statement("EXPLAIN (FORMAT JSON) ", id, visible, after, 51)
+                    .build_query_as()
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("references explain");
+            let indexes = plan_indexes(&plan, true);
+            assert!(
+                indexes.contains(&"card_destination_references_by_destination"),
+                "{plan}"
+            );
+            assert_eq!(indexes.len(), 2, "the other index reads Cards: {plan}");
         }
     }
 }

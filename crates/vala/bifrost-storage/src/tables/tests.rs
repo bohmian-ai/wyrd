@@ -124,8 +124,13 @@ fn every_builtin_has_stable_schema_fingerprint_and_physical_columns() {
 /// # Panics
 ///
 /// Panics when a built-in drifts from its ledger row.
-#[test]
-fn every_builtin_partitions_and_sorts_on_its_time_column() {
+/// Expected sort keys and Bloom columns for a non-tracking built-in table.
+fn expected_builtin_sort_and_blooms(
+    namespace: &str,
+    name: &str,
+    column: &str,
+    lookup: &[&str],
+) -> (Vec<SortKeyWire>, Vec<String>) {
     const ATTRIBUTION: [&str; 5] = [
         "service_name",
         "subject_name",
@@ -133,6 +138,56 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
         "subject_card_uid",
         "run_id",
     ];
+    let usage = name == "usage_hourly";
+    let storage_hourly = name == "storage_hourly";
+    let audit = matches!(name, "audit_log" | "query_profiles" | "destination_tests");
+    let sort = if usage {
+        vec![sort_asc(column), sort_asc("source")]
+    } else if storage_hourly {
+        vec![sort_asc(column), sort_asc("origin")]
+    } else if namespace == "github" {
+        vec![
+            sort_asc("host"),
+            sort_asc("repository_id"),
+            sort_asc("pr_number"),
+            sort_desc(column),
+            sort_desc("generation"),
+        ]
+    } else if audit {
+        vec![sort_desc(column)]
+    } else {
+        vec![
+            sort_asc_nulls_first("deployment_environment"),
+            sort_asc_nulls_first("service_name"),
+            sort_asc_nulls_first("service_version"),
+            sort_desc(column),
+        ]
+    };
+    let blooms: Vec<String> =
+        if usage || storage_hourly || matches!(name, "query_profiles" | "destination_tests") {
+            lookup.iter().map(|s| (*s).to_owned()).collect()
+        } else if audit {
+            [
+                "sub_principal_id",
+                "act_principal_id",
+                "wyrd_request_id",
+                "resource",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        } else {
+            ATTRIBUTION
+                .iter()
+                .chain(lookup)
+                .map(|s| (*s).to_owned())
+                .collect()
+        };
+    (sort, blooms)
+}
+
+#[test]
+fn every_builtin_partitions_and_sorts_on_its_time_column() {
     let otlp_instant = DataType::Timestamp(ArrowTimeUnit::Nanosecond, Some("+00:00".into()));
     for definition in builtin_tables() {
         let fqn = format!("bifrost.{}.{}", definition.namespace, definition.name);
@@ -140,10 +195,6 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
             builtin_layout_ledger(definition.namespace, definition.name, &fqn);
         let usage = definition.name == "usage_hourly";
         let storage_hourly = definition.name == "storage_hourly";
-        let audit = matches!(
-            definition.name,
-            "audit_log" | "query_profiles" | "destination_tests"
-        );
         // Tracking sorts and Blooms are their own approved layouts, pinned
         // by `tables::experiments`' layout test.
         let tracking = definition.namespace == "experiments";
@@ -154,47 +205,10 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
             vec![PartitionFieldWire::new(column, transform)],
             "{fqn} partitions only on its time column"
         );
-        let sort = if usage {
-            vec![sort_asc(column), sort_asc("source")]
-        } else if storage_hourly {
-            vec![sort_asc(column), sort_asc("origin")]
-        } else if definition.namespace == "github" {
-            vec![
-                sort_asc("host"),
-                sort_asc("repository_id"),
-                sort_asc("pr_number"),
-                sort_desc(column),
-                sort_desc("generation"),
-            ]
-        } else if audit {
-            vec![sort_desc(column)]
-        } else {
-            vec![
-                sort_asc_nulls_first("deployment_environment"),
-                sort_asc_nulls_first("service_name"),
-                sort_asc_nulls_first("service_version"),
-                sort_desc(column),
-            ]
-        };
+        let (sort, blooms) =
+            expected_builtin_sort_and_blooms(definition.namespace, definition.name, column, lookup);
         if !tracking {
             assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-        }
-        let blooms: Vec<&str> = if usage
-            || storage_hourly
-            || matches!(definition.name, "query_profiles" | "destination_tests")
-        {
-            lookup.to_vec()
-        } else if audit {
-            vec![
-                "sub_principal_id",
-                "act_principal_id",
-                "wyrd_request_id",
-                "resource",
-            ]
-        } else {
-            ATTRIBUTION.iter().chain(lookup).copied().collect()
-        };
-        if !tracking {
             assert_eq!(declared.bloom_columns, blooms, "{fqn} Bloom defaults");
         }
         let schema = (definition.schema)();
@@ -280,6 +294,7 @@ fn verification_contracts() -> Vec<VerificationContract> {
         verification_execution_events_contract(),
         verification_evidence_contract(),
         verification_approvals_contract(),
+        verification_deliveries_contract(),
     ]
 }
 
@@ -485,6 +500,48 @@ fn verification_approvals_contract() -> VerificationContract {
             RUN_ID,
             "approval_id",
             "execution_id",
+        ],
+    }
+}
+
+/// The approved contract for `verification.deliveries`.
+fn verification_deliveries_contract() -> VerificationContract {
+    VerificationContract {
+        namespace: "verification",
+        name: "deliveries",
+        columns: vec![
+            utf8("dispatch_id", false),
+            utf8("execution_id", false),
+            utf8("binding_id", false),
+            utf8("verifier_card_uid", false),
+            utf8("verifier_ref", false),
+            utf8("subject_ref", false),
+            utf8("destination_id", true),
+            utf8("destination_name", true),
+            int64("destination_revision", true),
+            utf8("message_source", true),
+            utf8("channel", true),
+            int64("attempt", false),
+            utf8("outcome", false),
+            utf8("reason", true),
+            ts_us_utc("next_attempt_at", true),
+            ts_us_utc("occurred_at", false),
+            utf8("service_name", true),
+            utf8("service_version", true),
+            utf8("deployment_environment", true),
+            utf8("subject_kind", true),
+            utf8("subject_name", true),
+            utf8("subject_version", true),
+        ],
+        blooms: &[
+            "service_name",
+            "subject_name",
+            WORKLOAD_CARD_UID,
+            SUBJECT_CARD_UID,
+            RUN_ID,
+            "dispatch_id",
+            "execution_id",
+            "destination_id",
         ],
     }
 }

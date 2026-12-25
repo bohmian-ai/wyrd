@@ -9,16 +9,20 @@
 //! lease — delivered, retried with the server backoff, failed, or released on
 //! shutdown — so one reaction's failure never blocks a sibling or touches the
 //! Verifier result. Each attempt's authorization decision is audited; claims
-//! and settlements are engine mechanics and write no audit.
+//! and settlements are engine mechanics and write no audit. Each settled
+//! attempt, and each dispatch failed without one, is recorded once in
+//! `bifrost.verification.deliveries` without waiting for the write.
 //!
 //! HTTP credentials are attached only to the request built from a client
 //! already screened and pinned to that effective URL.
 
 use std::collections::BTreeMap;
+use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Error as ReqwestError};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -28,12 +32,13 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use wyrd_auth_oidc::{ScreenError, ScreenedHttp};
 use wyrd_spec::DataTenantId;
-use wyrd_spec::auth::{Permission, SecretBearer};
+use wyrd_spec::auth::{Attribution, Permission, SecretBearer};
 use wyrd_spec::card::operator::{
     HttpAction, HttpAuth, HttpMethod, MAX_ATTEMPT_SECONDS, NotifyChannel, OperatorAction,
     OperatorFailureContext, Reaction, operator_url_origin,
 };
 use wyrd_spec::card::verifier::VerificationBinding;
+use wyrd_spec::destination::DeliveryOutcome;
 use wyrd_spec::envelope::{Spec, SpecHash};
 use wyrd_spec::ids::DestinationTestId;
 use wyrd_spec::operator_connection::{
@@ -43,7 +48,9 @@ use wyrd_spec::verification::VerificationError;
 use wyrd_sql::queries::cards::get_card_by_uid;
 use wyrd_sql::queries::destinations::get_destination;
 use wyrd_sql::queries::operator_connections::find_connection;
-use wyrd_sql::queries::operator_dispatches::{ClaimedDispatch, OperatorDispatchQueue};
+use wyrd_sql::queries::operator_dispatches::{
+    ClaimedDispatch, ExhaustedDispatch, OperatorDispatchQueue,
+};
 use wyrd_sql::queries::verifier_executions::{ExecutionOrigin, RetryOutcome};
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
 
@@ -59,10 +66,12 @@ use wyrd_server_auth::operators::OperatorSecrets;
 use wyrd_server_auth::{AuthHandles, Caller, audit};
 use wyrd_server_outbox::ScribeOutbox;
 
+mod outcomes;
 mod pager_duty;
 mod slack;
 mod test_send;
 
+use outcomes::DeliveryRecord;
 pub use test_send::{DestinationTester, TestSendLimit};
 
 /// Audited operation name of one delivery attempt.
@@ -415,7 +424,8 @@ impl OperatorWorker {
         .map_err(|_| refused())
     }
 
-    /// Apply one attempt's fenced settlement and return its telemetry label.
+    /// Apply one attempt's fenced settlement, record its outcome once the
+    /// settlement commits, and return its telemetry label.
     ///
     /// A retry waits the server backoff for this attempt number, or longer
     /// when the provider asked; Postgres clips the next attempt to the
@@ -432,6 +442,11 @@ impl OperatorWorker {
     ) -> Result<&'static str, SqlError> {
         let lease = dispatch.lease;
         let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let reason = match &attempt {
+            Attempt::Terminal(error) | Attempt::Retry { error, .. } => Some(error.code.clone()),
+            Attempt::Delivered | Attempt::Release => None,
+        };
+        let mut next_attempt_at = None;
         let outcome = match attempt {
             Attempt::Delivered => settled(self.queue.deliver(&mut conn, lease).await?, "delivered"),
             Attempt::Terminal(error) => {
@@ -442,14 +457,46 @@ impl OperatorWorker {
                 let backoff = self.limits.operator_backoff(dispatch.attempt);
                 let delay = retry_after.map_or(backoff, |after| after.max(backoff));
                 match self.queue.retry(&mut conn, lease, &error, delay).await? {
-                    RetryOutcome::Scheduled(_) => "retrying",
+                    RetryOutcome::Scheduled(at) => {
+                        next_attempt_at = Some(at);
+                        "retrying"
+                    }
                     RetryOutcome::Exhausted => "failed",
                     RetryOutcome::StaleLease => "stale_lease",
                 }
             }
         };
         conn.commit().await?;
+        // A released or lost claim settles nothing, so it names no outcome.
+        if let Ok(outcome) = DeliveryOutcome::from_str(outcome) {
+            self.record(
+                tenant,
+                DeliveryRecord {
+                    attribution: Attribution::new(dispatch.subject, dispatch.actor),
+                    destination: dispatch.destination.as_ref(),
+                    failure_context: &dispatch.failure_context,
+                    attempt: dispatch.attempt,
+                    outcome,
+                    reason,
+                    next_attempt_at,
+                    occurred_at: Utc::now(),
+                },
+            );
+        }
         Ok(outcome)
+    }
+
+    /// Stage one outcome on the process outbox; a row that cannot be built is
+    /// logged and lost, and never affects the delivery.
+    fn record(&self, tenant: DataTenantId, record: DeliveryRecord<'_>) {
+        match record.into_write() {
+            Ok(write) => {
+                self.outbox.stage(tenant, write);
+            }
+            Err(error) => {
+                tracing::error!(%error, "a delivery outcome was not recorded");
+            }
+        }
     }
 }
 
@@ -542,6 +589,7 @@ impl CredentialOpener<'_> {
 
 impl LeasedWork for OperatorWorker {
     type Claim = ClaimedDispatch;
+    type Change = Vec<ExhaustedDispatch>;
 
     const CAPABILITY: RuntimeCapability = RuntimeCapability::OperatorWorker;
     const ACTIVE_GAUGE: Option<&'static str> =
@@ -555,7 +603,8 @@ impl LeasedWork for OperatorWorker {
         Ok(self.queue.due_tenants(&self.operator).await?)
     }
 
-    /// Claim the tenant's next due dispatch under a fresh lease.
+    /// Fail the tenant's exhausted dispatches, then claim its next due one
+    /// under a fresh lease.
     ///
     /// Claims at most one dispatch whatever `limit` allows; the loop then
     /// keeps the tenant for its next pass.
@@ -568,8 +617,30 @@ impl LeasedWork for OperatorWorker {
         &self,
         conn: &mut TenantConn<'_>,
         _limit: u32,
-    ) -> Result<Vec<ClaimedDispatch>, SqlError> {
-        Ok(self.queue.claim(conn).await?.into_iter().collect())
+    ) -> Result<(Vec<ClaimedDispatch>, Vec<ExhaustedDispatch>), SqlError> {
+        let exhausted = self.queue.exhaust(conn).await?;
+        let claimed = self.queue.claim(conn).await?;
+        Ok((claimed.into_iter().collect(), exhausted))
+    }
+
+    /// Record the dispatches a committed claim failed. Until the commit, the
+    /// holder of an expired lease may still settle one of them otherwise.
+    fn committed(&self, tenant: DataTenantId, exhausted: Vec<ExhaustedDispatch>) {
+        for dispatch in exhausted {
+            self.record(
+                tenant,
+                DeliveryRecord {
+                    attribution: dispatch.attribution,
+                    destination: dispatch.destination.as_ref(),
+                    failure_context: &dispatch.failure_context,
+                    attempt: dispatch.attempts,
+                    outcome: DeliveryOutcome::Failed,
+                    reason: Some(dispatch.reason),
+                    next_attempt_at: None,
+                    occurred_at: Utc::now(),
+                },
+            );
+        }
     }
 
     /// Attempt one claimed dispatch and apply its single settlement.

@@ -9,7 +9,7 @@
 //! validated here once, so the client refuses an invalid record before
 //! queueing it and the server refuses the same record from any other surface.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use crate::card::common::ParameterValue;
 use crate::envelope::CardKind;
-use crate::error::WyrdError;
-use crate::ids::CardName;
+use crate::error::{WyrdError, WyrdProblem};
+use crate::ids::{CardName, CardUid};
 use crate::metadata::{LabelKey, LabelValue, Labels};
 use crate::reference::CardRef;
 use crate::vala::ids::RunId;
@@ -37,6 +37,18 @@ pub const MAX_BATCH_ITEMS: usize = 200;
 pub const DEFAULT_PAGE_LIMIT: u32 = 50;
 /// Largest page size a read may request.
 pub const MAX_PAGE_LIMIT: u32 = 200;
+/// Fewest Runs one comparison reads.
+pub const MIN_COMPARED_RUNS: usize = 2;
+/// Most Runs one comparison reads.
+pub const MAX_COMPARED_RUNS: usize = 3;
+/// Most metric series one batched history read continues.
+pub const MAX_METRIC_SERIES: usize = 12;
+/// Hardware samples one page holds.
+pub const HARDWARE_PAGE: usize = 2_000;
+/// Native table references one page holds.
+pub const RUN_TABLE_PAGE: usize = 50;
+/// Rows one native table preview holds.
+pub const TABLE_PREVIEW_ROWS: usize = 50;
 
 /// Lifecycle status of a Run.
 ///
@@ -1002,8 +1014,14 @@ pub struct RunFile {
     pub content_type: Option<String>,
     /// Lowercase hex SHA-256 of the stored bytes.
     pub sha256: String,
-    /// When storage recorded the completed object.
+    /// When storage recorded the completed object, which can precede the
+    /// Run's reference to it.
     pub recorded_at: DateTime<Utc>,
+    /// Sequence of the Run operation that bound the file at `output_path`.
+    pub run_sequence: i64,
+    /// Position within that operation. Of two outputs read for one path, the
+    /// one with the greater `(run_sequence, record_ordinal)` is current.
+    pub record_ordinal: i64,
 }
 
 /// A Run with its current metadata, parameters, and latest metrics.
@@ -1069,6 +1087,7 @@ pub struct RunRecord {
 /// One bounded page of a tracking read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[schemars(rename = "{T}Page")]
 pub struct Page<T> {
     /// The page's items, in the read's order.
     pub items: Vec<T>,
@@ -1433,6 +1452,10 @@ pub struct RunArtifactsQuery {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema, utoipa::IntoParams))]
 #[serde(deny_unknown_fields)]
 pub struct RunFilesQuery {
+    /// Exact Run-relative path of the one file to read, for a direct link;
+    /// it combines with no other filter or paging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Case-insensitive substring every listed Run-relative path contains;
     /// empty lists every file.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1469,6 +1492,322 @@ impl MetricHistoryQuery {
         .page_size()
         .map(|_| ())
     }
+}
+
+impl RunFilesQuery {
+    /// Check the read against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when an exact `path` is
+    /// malformed or combined with a filter or paging, or the page size is out
+    /// of range.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if let Some(path) = &self.path {
+            validate_logical_path(path)?;
+            let alone = Self {
+                path: Some(path.clone()),
+                ..Self::default()
+            };
+            if *self != alone {
+                return Err(WyrdError::experiment_invalid_input(
+                    "path",
+                    "an exact path combines with no filter, cursor or limit",
+                ));
+            }
+        }
+        PageRequest {
+            cursor: None,
+            limit: self.limit,
+        }
+        .page_size()
+        .map(|_| ())
+    }
+}
+
+/// Request to read selected Runs of one Experiment side by side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CompareRunsRequest {
+    /// Exact Experiment version every Run must belong to.
+    #[cfg_attr(feature = "server", schema(value_type = String))]
+    pub experiment_uid: CardUid,
+    /// Two or three distinct Runs, in the order they are compared.
+    pub run_ids: Vec<RunId>,
+}
+
+impl CompareRunsRequest {
+    /// Check the selection against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the selection does
+    /// not hold two or three Runs or repeats one.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if !(MIN_COMPARED_RUNS..=MAX_COMPARED_RUNS).contains(&self.run_ids.len()) {
+            return Err(WyrdError::experiment_invalid_input(
+                "run_ids",
+                format!("a comparison holds {MIN_COMPARED_RUNS} to {MAX_COMPARED_RUNS} Runs"),
+            ));
+        }
+        distinct("run_ids", self.run_ids.iter().map(RunId::as_str))
+    }
+}
+
+/// One selected Run of a comparison, or why it cannot be compared; one
+/// missing Run never fails the others.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ComparedRun {
+    /// The Run as recorded.
+    Run(Box<RunRecord>),
+    /// `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`: the tenant's Experiment has no
+    /// such Run.
+    Problem(WyrdProblem),
+}
+
+/// Selected Runs side by side.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct CompareRunsResponse {
+    /// One outcome per requested Run, in request order.
+    pub runs: Vec<ComparedRun>,
+}
+
+/// One metric series of a batched history read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MetricSeriesRequest {
+    /// Run that recorded the series.
+    pub run_id: RunId,
+    /// Metric name.
+    pub name: String,
+    /// Continuation a previous page of this series returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// Request to read or continue several metric series at once.
+///
+/// Every series reads in one order. A cursor is interchangeable with the
+/// single-series read of the same Run, metric, order and direction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MetricHistoriesRequest {
+    /// One to twelve distinct Run and metric pairs.
+    pub series: Vec<MetricSeriesRequest>,
+    /// Order of every series; accepted order when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<MetricHistoryOrder>,
+    /// Direction of the order; ascending when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<SortDirection>,
+}
+
+impl MetricHistoriesRequest {
+    /// Check the batch against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the batch holds no
+    /// series or more than [`MAX_METRIC_SERIES`], repeats a Run and metric
+    /// pair, or names a malformed metric.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if !(1..=MAX_METRIC_SERIES).contains(&self.series.len()) {
+            return Err(WyrdError::experiment_invalid_input(
+                "series",
+                format!("a batch holds 1 to {MAX_METRIC_SERIES} series"),
+            ));
+        }
+        for series in &self.series {
+            bounded("series.name", &series.name, MAX_NAME_CHARS)?;
+        }
+        distinct(
+            "series",
+            self.series
+                .iter()
+                .map(|series| (series.run_id.as_str(), series.name.as_str())),
+        )
+    }
+}
+
+/// One series of a batched history read, or why it cannot be read; one
+/// refused series never fails the others.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MetricSeriesOutcome {
+    /// The series' next observations.
+    Page(MetricSeriesPage),
+    /// The Run does not exist, or the cursor belongs to another series.
+    Problem(WyrdProblem),
+}
+
+/// Up to [`MAX_PAGE_LIMIT`] observations of one metric series.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct MetricSeriesPage {
+    /// Observations in the requested order; empty for a metric the Run never
+    /// recorded.
+    pub points: Vec<MetricPoint>,
+    /// Continuation of this series; absent on its last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Pages of several metric series.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct MetricHistoriesResponse {
+    /// One outcome per requested series, in request order.
+    pub series: Vec<MetricSeriesOutcome>,
+}
+
+/// Request for one page of a Run's hardware samples.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RunHardwareRequest {
+    /// Continuation a previous page returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One recorded hardware sample with its accepted position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct HardwareSample {
+    /// Measurement name.
+    pub name: String,
+    /// Measured value.
+    pub value: f64,
+    /// When the producer observed the sample.
+    pub observed_at: DateTime<Utc>,
+    /// Sequence of the Run operation that recorded it.
+    pub run_sequence: i64,
+    /// Position within that operation.
+    pub record_ordinal: i64,
+}
+
+/// Request for a Run's current native table outputs: a page in path order, or
+/// the one at an exact path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RunTablesRequest {
+    /// Exact Run-relative path; excludes `cursor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Continuation a previous page returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl RunTablesRequest {
+    /// Check the read against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the path is malformed
+    /// or combined with a cursor.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        validate_logical_path(path)?;
+        if self.cursor.is_some() {
+            return Err(WyrdError::experiment_invalid_input(
+                "path",
+                "an exact path combines with no cursor",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One path of a Run whose current output is a native Bifrost table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RunTable {
+    /// Run-relative logical path.
+    pub path: String,
+    /// Resolved Bifrost table identity.
+    pub table_uid: String,
+    /// Resolved Bifrost table name, for display.
+    pub table_name: String,
+    /// When the server recorded the reference.
+    pub recorded_at: DateTime<Utc>,
+    /// Sequence of the Run operation that recorded the reference.
+    pub run_sequence: i64,
+    /// Position within that operation. Of two outputs read for one path, the
+    /// one with the greater `(run_sequence, record_ordinal)` is current.
+    pub record_ordinal: i64,
+}
+
+/// Request to preview the native table a Run currently holds at one path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RunTablePreviewRequest {
+    /// Exact Run-relative path.
+    pub path: String,
+    /// Table identity the caller saw at that path; a path that now holds
+    /// another output is refused.
+    pub table_uid: String,
+}
+
+impl RunTablePreviewRequest {
+    /// Check the read against the published contract.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the path or table
+    /// identity is malformed.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        validate_logical_path(&self.path)?;
+        bounded("table_uid", &self.table_uid, MAX_NAME_CHARS)
+    }
+}
+
+/// One column of a native table preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct TablePreviewColumn {
+    /// Column name.
+    pub name: String,
+    /// Arrow type, as displayed.
+    pub data_type: String,
+    /// Whether the column may hold nulls.
+    pub nullable: bool,
+}
+
+/// The first rows one Run wrote to a native table output.
+///
+/// Columns are the author's own, without the identity columns Wyrd manages;
+/// a registered table with no rows still names them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct RunTablePreview {
+    /// Typed columns in table order.
+    pub columns: Vec<TablePreviewColumn>,
+    /// Positional rows, at most [`TABLE_PREVIEW_ROWS`].
+    #[cfg_attr(feature = "server", schema(value_type = Vec<Vec<Object>>))]
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// Whether the Run wrote more rows than these.
+    pub truncated: bool,
+}
+
+/// Refuse `values` for `field` when one repeats.
+fn distinct<T: Ord>(field: &str, values: impl Iterator<Item = T>) -> Result<(), WyrdError> {
+    let mut seen = BTreeSet::new();
+    for value in values {
+        if !seen.insert(value) {
+            return Err(WyrdError::experiment_invalid_input(
+                field,
+                "names one item twice",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse the bounds `{name}_from` and `{name}_before` when both are given
@@ -1537,10 +1876,14 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        Comparison, DescriptionChange, EndRunRequest, ExperimentSource, HardwareMeasurement,
-        Metric, Parameter, RecordArtifact, RecordRunRequest, RunQuery, RunStatus,
+        CompareRunsRequest, Comparison, DescriptionChange, EndRunRequest, ExperimentSource,
+        HardwareMeasurement, Metric, MetricHistoriesRequest, MetricSeriesRequest, Parameter,
+        RecordArtifact, RecordRunRequest, RunFilesQuery, RunQuery, RunStatus, RunTablesRequest,
     };
     use crate::card::common::ParameterValue;
+    use crate::error::WyrdError;
+    use crate::ids::CardUid;
+    use crate::vala::ids::RunId;
 
     /// The stable code every refused tracking value carries.
     const INVALID: &str = "WYRD_EXPERIMENT_422_INVALID_INPUT";
@@ -1790,5 +2133,76 @@ mod tests {
             "include_pending is removed"
         );
         assert!(Comparison::Ne.holds(1.0, 2.0) && !Comparison::Lt.holds(2.0, 1.0));
+    }
+
+    /// A comparison takes two or three distinct Runs, a metric batch one to
+    /// twelve distinct pairs, and an exact output path nothing beside it.
+    ///
+    /// # Panics
+    /// Panics when a valid selection is refused or an invalid one accepted.
+    #[test]
+    fn run_selections_are_bounded_distinct_and_unambiguous() {
+        let run = |index: usize| RunId::from_string(format!("run-{index}"));
+        let compare = |ids: &[usize]| CompareRunsRequest {
+            experiment_uid: CardUid::from_uuid(Uuid::now_v7()).expect("a v7 UID"),
+            run_ids: ids.iter().map(|index| run(*index)).collect(),
+        };
+        let refused = |result: Result<(), WyrdError>| {
+            assert_eq!(result.expect_err("refused").code(), INVALID);
+        };
+        compare(&[2, 1]).validate().expect("two Runs");
+        compare(&[3, 2, 1]).validate().expect("three Runs");
+        for ids in [&[1][..], &[1, 1], &[1, 2, 3, 4]] {
+            refused(compare(ids).validate());
+        }
+
+        let batch = |pairs: &[(usize, &str)]| MetricHistoriesRequest {
+            series: pairs
+                .iter()
+                .map(|(index, name)| MetricSeriesRequest {
+                    run_id: run(*index),
+                    name: (*name).to_owned(),
+                    cursor: None,
+                })
+                .collect(),
+            order: None,
+            direction: None,
+        };
+        batch(&[(1, "auc"), (2, "auc"), (1, "loss")])
+            .validate()
+            .expect("distinct pairs");
+        refused(batch(&[]).validate());
+        refused(batch(&[(1, "auc"), (1, "auc")]).validate());
+        refused(batch(&[(1, "")]).validate());
+        let many: Vec<_> = (0..13).map(|index| (index, "auc")).collect();
+        refused(batch(&many).validate());
+
+        let path = Some("plots/roc.png".to_owned());
+        let file = RunFilesQuery {
+            path: path.clone(),
+            ..RunFilesQuery::default()
+        };
+        file.validate().expect("one exact file");
+        refused(
+            RunFilesQuery {
+                search: "roc".to_owned(),
+                ..file.clone()
+            }
+            .validate(),
+        );
+        refused(
+            RunFilesQuery {
+                limit: Some(1),
+                ..file
+            }
+            .validate(),
+        );
+        refused(
+            RunTablesRequest {
+                path,
+                cursor: Some("next".to_owned()),
+            }
+            .validate(),
+        );
     }
 }

@@ -6,7 +6,7 @@ import { createContext, use, useEffect, useId, useLayoutEffect, useRef, useState
 import type { ComponentProps, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as RTabs from '@radix-ui/react-tabs';
-import { Check, ChevronDown, CircleCheck, CircleDashed, CircleX, Info, TriangleAlert, X } from 'lucide-react';
+import { Check, ChevronDown, CircleCheck, CircleDashed, CircleX, Info, TriangleAlert, X, type LucideIcon } from 'lucide-react';
 import { clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { problemGuidance, type ShownProblem } from '@spa/lib/problems';
@@ -71,8 +71,20 @@ const STATUS = {
 } as const;
 
 /** A verdict or status as a glyph and a word, so color never carries it alone. */
-export function StatusBadge({ tone, children, className }: { tone: keyof typeof STATUS; children: ReactNode; className?: string }) {
-  const { Icon, ink } = STATUS[tone];
+export function StatusBadge({
+  tone,
+  icon,
+  children,
+  className,
+}: {
+  tone: keyof typeof STATUS;
+  /** Replaces the tone's glyph. */
+  icon?: LucideIcon;
+  children: ReactNode;
+  className?: string;
+}) {
+  const { ink } = STATUS[tone];
+  const Icon = icon ?? STATUS[tone].Icon;
   return (
     <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap', ink, className)}>
       <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -110,7 +122,7 @@ export function Button({
 }
 
 /** Copy `text` to the clipboard and report outcome on the button. */
-export function CopyButton({ text, label = 'Copy', className = CONTROL }: { text: string | (() => string); label?: string; className?: string }) {
+export function CopyButton({ text, label = 'Copy', className = CONTROL }: { text: string | (() => string); label?: ReactNode; className?: string }) {
   const [said, setSaid] = useState<string>();
   async function copy() {
     setSaid(await navigator.clipboard.writeText(typeof text === 'string' ? text : text()).then(() => 'Copied', () => 'Copy refused'));
@@ -856,12 +868,21 @@ export type OverlayProps = {
 
 /** Shared Radix Dialog frame: backdrop, fixed header with close, scrolling body, optional footer. */
 function Overlay({ open, onOpenChange, title, subtitle, footer, className, children }: OverlayProps) {
+  // Radix returns focus only to a `Dialog.Trigger`; these overlays open from their caller's state.
+  const opener = useRef<Element | null>(null);
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-[var(--evidence-ink)]/30 transition-opacity duration-150 starting:opacity-0 motion-reduce:transition-none" />
         <Dialog.Content
           {...(subtitle ? {} : { 'aria-describedby': undefined })}
+          onOpenAutoFocus={() => {
+            opener.current = document.activeElement;
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (opener.current instanceof HTMLElement) opener.current.focus({ preventScroll: true });
+          }}
           className={cn(
             'fixed z-50 flex flex-col bg-[var(--bg)] text-[var(--text)] shadow-[var(--overlay-shadow)] duration-200 focus:outline-none motion-reduce:transition-none',
             className,

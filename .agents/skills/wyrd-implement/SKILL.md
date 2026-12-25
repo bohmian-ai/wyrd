@@ -27,7 +27,9 @@ to distinguish private decisions from changes requiring approval.
 ## Implement and verify
 
 Follow [implementation and verification](../../../changes/spec-driven-development.md#implementation-and-verification).
-Work in focused increments. Reuse the nearest owner and existing proof.
+Work in focused increments within the same PR. Related acceptance
+scenarios can share one change and covering run. Reuse the nearest owner
+and valid proof. Keep fixes on the assigned worktree.
 Fix defects at the shared cause and check affected sibling transitions.
 A repeated local workaround warrants rechecking ownership. Keep durable
 identities and lifecycle transitions consistent through failure and retry.

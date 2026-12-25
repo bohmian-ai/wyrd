@@ -14,14 +14,15 @@ writing tasks if the design is unresolved or the spec lacks human approval.
 
 ## Choose the PRs
 
-Split work where an independently useful result can merge safely into `main`.
-Keep a shared owner with its first real consumer. Name the merged output each
-dependent task uses. Check intermediate states against the design, including
-what remains unavailable. Explain any inseparable cutover or sizing exception.
-Respect explicit delivery constraints.
+Start with a coherent result and its first real consumer. Apply the task
+contract to compare splitting with keeping related steps in one PR. Check
+each intermediate state against the design. Trace the longest chain
+across the whole plan. Combine unnecessary handoffs,
+name the landed output each consumer uses and identify shared writes
+that constrain parallel work. Respect explicit delivery constraints.
 
 Keep tasks under `changes/active/<slug>/tasks/`. Use the task contract's
-metadata, sizing guidance and acceptance format. Map all approved obligations,
+metadata and acceptance format. Map all approved obligations,
 including proof that depends on the integrated result. Correct task scope or
 mechanics here. Return a material contract change for renewed approval.
 

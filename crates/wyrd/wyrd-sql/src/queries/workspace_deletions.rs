@@ -144,6 +144,9 @@ pub enum RequestOutcome {
     NameMismatch,
     /// The workspace is not in ordinary use, so there is nothing to request.
     Unavailable,
+    /// These keep an operator-approved erasure from being accepted: `hold`,
+    /// `subscription`, `payment`.
+    Blocked(Vec<String>),
 }
 
 /// The columns of [`WorkspaceDeletionRow`].
@@ -186,6 +189,9 @@ UPDATE wyrd.verifier_executions
 /// What keeps a due deletion from becoming irreversible. A plan still inside
 /// its paid period, a checkout that may still settle, and a cycle whose
 /// invoice, correction or payment is outstanding each wait their turn.
+///
+/// `$2` says an operator approved the erasure. The unpaid renewal they reviewed
+/// is then why it happens, not a reason to wait, until that renewal is paid.
 const BLOCKED_SQL: &str = "
 SELECT array_remove(ARRAY[
     CASE WHEN EXISTS (SELECT 1 FROM platform.workspace_holds
@@ -197,10 +203,31 @@ SELECT array_remove(ARRAY[
          THEN 'subscription' END,
     CASE WHEN EXISTS (SELECT 1 FROM wyrd.subscription_operations
                        WHERE data_tenant_id = $1 AND state = 'pending')
-           OR EXISTS (SELECT 1 FROM wyrd.subscription_cycles
+           OR COALESCE(
+              (SELECT invoice->'receipt'->>'paid_at' IS NOT NULL FROM wyrd.subscription_cycles
+                WHERE data_tenant_id = $1 AND $2 AND delinquency->>'stage' = 'review'
+                  AND delinquency->>'ended' IS NULL),
+              EXISTS (SELECT 1 FROM wyrd.subscription_cycles
                        WHERE data_tenant_id = $1 AND due_at IS NOT NULL
-                         AND ends_at <= statement_timestamp())
+                         AND ends_at <= statement_timestamp()))
          THEN 'payment' END], NULL)";
+
+/// What [`BLOCKED_SQL`] finds against `tenant`'s removal, for an erasure an
+/// operator approved or not. The caller holds the billing lock.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the read.
+async fn blocks(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    approved: bool,
+) -> Result<Vec<String>, Error> {
+    sqlx::query_scalar(BLOCKED_SQL)
+        .bind(tenant.as_uuid())
+        .bind(approved)
+        .fetch_one(&mut **conn.transaction())
+        .await
+}
 
 /// Runs [`MOVE_STATUS_SQL`]; whether the workspace was in one of `from`.
 ///
@@ -291,7 +318,8 @@ pub async fn deletion(
 /// `name` must be the workspace's exact current name, compared under the same
 /// lock the fence takes. `recovery` is how long an administrator can undo it;
 /// `None` records an operator-approved erasure, which also takes a workspace
-/// already suspended.
+/// already suspended and is refused while anything but the unpaid renewal under
+/// review would block its removal.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement.
@@ -302,6 +330,9 @@ pub async fn request(
     name: &str,
     recovery: Option<Duration>,
 ) -> Result<RequestOutcome, Error> {
+    if recovery.is_none() {
+        lock_billing(conn, tenant).await?;
+    }
     let current: Option<String> = sqlx::query_scalar(
         "SELECT display_name FROM platform.tenants
           WHERE data_tenant_id = $1 AND data_tenant_id <> $2 FOR UPDATE",
@@ -315,6 +346,12 @@ pub async fn request(
     };
     if current != name {
         return Ok(RequestOutcome::NameMismatch);
+    }
+    if recovery.is_none() {
+        let blocked = blocks(conn, tenant, true).await?;
+        if !blocked.is_empty() {
+            return Ok(RequestOutcome::Blocked(blocked));
+        }
     }
     let from: &[&str] = if recovery.is_some() {
         &["active"]
@@ -726,8 +763,8 @@ pub async fn start_removal(
 ) -> Result<RemovalStart, Error> {
     // Keeps a payment from settling between the check and the commit.
     lock_billing(conn, tenant).await?;
-    let due: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM platform.workspace_deletions
+    let due: Option<DeletionOrigin> = sqlx::query_scalar(
+        "SELECT origin FROM platform.workspace_deletions
           WHERE data_tenant_id = $1 AND state = 'pending'
             AND COALESCE(recover_until, requested_at + interval '15 minutes')
                 <= statement_timestamp()
@@ -736,13 +773,10 @@ pub async fn start_removal(
     .bind(tenant.as_uuid())
     .fetch_optional(&mut **conn.transaction())
     .await?;
-    if due.is_none() {
+    let Some(origin) = due else {
         return Ok(RemovalStart::NotDue);
-    }
-    let blocked: Vec<String> = sqlx::query_scalar(BLOCKED_SQL)
-        .bind(tenant.as_uuid())
-        .fetch_one(&mut **conn.transaction())
-        .await?;
+    };
+    let blocked = blocks(conn, tenant, origin == DeletionOrigin::OperatorApproval).await?;
     if !blocked.is_empty() {
         sqlx::query(
             "UPDATE platform.workspace_deletions SET blocked_by = $2 WHERE data_tenant_id = $1",

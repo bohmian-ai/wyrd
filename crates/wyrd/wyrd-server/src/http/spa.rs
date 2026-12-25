@@ -131,6 +131,7 @@ impl SpaAssets {
             .route("/t/{tenantKey}/cards", get(serve_tenant_document))
             .route("/t/{tenantKey}/cards/detail", get(serve_tenant_document))
             .route("/t/{tenantKey}/query", get(serve_tenant_document))
+            .route("/t/{tenantKey}/dashboards", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/dashboards/{dashboardId}",
                 get(serve_tenant_resource_document),
@@ -749,6 +750,8 @@ mod tests {
             "/t/acme/repositories",
             "/t/acme/repositories/declare/4242",
             "/t/acme/getting-started",
+            "/t/acme/dashboards",
+            "/t/acme/dashboards/0198b6a0-0000-7000-8000-000000000001",
             "/t/acme/settings/integrations",
             "/t/acme/settings/people",
             "/t/acme/settings/roles",

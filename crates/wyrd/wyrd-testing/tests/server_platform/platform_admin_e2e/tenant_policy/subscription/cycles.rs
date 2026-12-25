@@ -28,7 +28,7 @@ const SCHEDULED: &str = "/v1/tenants/test-tenant-1/tenant/subscription/scheduled
 ///
 /// # Panics
 /// Panics when the purchase is refused.
-pub(super) async fn subscribe(
+pub(crate) async fn subscribe(
     srv: &WyrdTestServer,
     simulator: &BillingSimulator,
     admin: &str,

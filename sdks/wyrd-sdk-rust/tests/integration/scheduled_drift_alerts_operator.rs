@@ -51,7 +51,7 @@ impl Watch {
     /// # Panics
     /// Panics when a setup step fails or the baseline does not fit in time.
     async fn start() -> Self {
-        Self::start_with("latency-watch.yaml", "latency-shift").await
+        Box::pin(Self::start_with("latency-watch.yaml", "latency-shift")).await
     }
 
     /// Start the story's `service` Card with [`Self::deploy`] and wait for the
@@ -169,7 +169,7 @@ impl Watch {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn failed_schedule_alerts_on_the_connection_origin() {
-    let mut watch = Watch::start().await;
+    let mut watch = Box::pin(Watch::start()).await;
     watch.submit(std::iter::repeat_n(99, 100)).await;
     assert!(
         watch.hooks.received.try_recv().is_err(),
@@ -261,7 +261,7 @@ async fn passing_window_alerts_no_one() {
         /// The recorded selector.
         inputs: Value,
     }
-    let mut watch = Watch::start().await;
+    let mut watch = Box::pin(Watch::start()).await;
     watch.submit((0..100).map(|row| (row * 37) % 100)).await;
 
     let result = watch.judge().await;
@@ -319,7 +319,7 @@ async fn passing_window_alerts_no_one() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn empty_window_is_inconclusive_and_alerts_no_one() {
-    let mut watch = Watch::start().await;
+    let mut watch = Box::pin(Watch::start()).await;
     // The Service runs and authenticates, so its binding is active, but
     // submits nothing.
     watch.submit(std::iter::empty::<u32>()).await;
@@ -342,7 +342,7 @@ async fn empty_window_is_inconclusive_and_alerts_no_one() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn ready_spc_baseline_charts_a_scheduled_window() {
-    let watch = Watch::start_with("latency-steady.yaml", "latency-control").await;
+    let watch = Box::pin(Watch::start_with("latency-steady.yaml", "latency-control")).await;
     watch.submit(std::iter::repeat_n(99, 20)).await;
 
     let result = watch.judge().await;

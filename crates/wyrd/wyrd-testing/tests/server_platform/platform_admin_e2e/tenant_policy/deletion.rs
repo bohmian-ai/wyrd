@@ -8,13 +8,15 @@ use std::time::Duration;
 
 use axum::http::header;
 use secrecy::{ExposeSecret as _, SecretString};
+use wyrd_spec::subscription::{AuthorityOutcome, DelinquencyStage};
 use wyrd_testing::billing::BillingSimulator;
 use wyrd_testing::principal::within_propagation;
 use wyrd_testing::{StatementCapture, WyrdTestServerBuilder};
 
 use super::super::contacts::relay_to_mailpit;
 use super::super::mail_to;
-use super::subscription::cycles::{billed_workspace, pay};
+use super::subscription::cycles::{billed_workspace, pay, subscribe};
+use super::subscription::nonpayment::unpaid_workspace;
 use super::subscription::{quote, start, started, status as subscription};
 use super::*;
 
@@ -383,6 +385,47 @@ async fn tables_with_rows(srv: &WyrdTestServer, tenant: DataTenantId) -> Vec<Str
     held
 }
 
+/// Asserts that object storage, Postgres and the catalog hold nothing of
+/// `tenant` but accounting, audit and its deletion record.
+///
+/// # Panics
+/// Panics when anything else is left or a store cannot be read.
+async fn assert_emptied(srv: &WyrdTestServer, tenant: DataTenantId) {
+    let root = srv.local_storage_root().expect("local storage");
+    assert_eq!(stored_files(root, tenant), 0, "no object is left");
+    let held = tables_with_rows(srv, tenant).await;
+    let kept = [
+        "platform.tenants",
+        "platform.workspace_deletions",
+        "platform.workspace_holds",
+        "vala.",
+        "wyrd.auth_authorization_revisions",
+        "wyrd.subscription_",
+        "wyrd.tenant_policies",
+        "wyrd.usage_pricing_revisions",
+    ];
+    let surprising: Vec<_> = held
+        .iter()
+        .filter(|table| !kept.iter().any(|kept| table.starts_with(kept)))
+        .collect();
+    assert!(surprising.is_empty(), "rows survived in {surprising:?}");
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT fqn FROM vala.bifrost_tables WHERE data_tenant_id = $1
+         UNION SELECT 'bifrost.' || split_part(table_namespace, '.', 4) || '.' || table_name
+           FROM iceberg_catalog.iceberg_tables WHERE table_namespace LIKE '%' || $1::text || '%'
+         ORDER BY 1",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_all(&srv.pg_fixture().superuser_pool().expect("superuser pool"))
+    .await
+    .expect("catalog reads");
+    assert_eq!(
+        tables,
+        ["audit_log", "storage_hourly", "usage_hourly"].map(|t| format!("bifrost.system.{t}")),
+        "only accounting and audit stay, until their own retention"
+    );
+}
+
 /// A bound server that keeps decisions in `journal`.
 fn journaling(journal: &Path) -> WyrdTestServerBuilder {
     WyrdTestServer::builder().with_deletion_journal_for_test(journal, BACKUP_DAYS)
@@ -622,6 +665,13 @@ async fn a_removal_waits_for_holds_and_proves_every_store_is_empty() {
         "rows and an object are stored"
     );
 
+    let (status, body) = approve(&srv, &session, gone.id).await;
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (StatusCode::CONFLICT, &json!("billing_not_configured")),
+        "nothing goes unpaid where nothing is sold: {body}"
+    );
+
     let hold = format!("/platform/tenants/{}/holds/{}", gone.id, Uuid::now_v7());
     let dispute = Some(json!({ "reason": "payment dispute" }));
     for _ in 0..2 {
@@ -660,37 +710,7 @@ async fn a_removal_waits_for_holds_and_proves_every_store_is_empty() {
     })
     .await;
 
-    assert_eq!(stored_files(&root, gone.id), 0, "no object is left");
-    let held = tables_with_rows(&srv, gone.id).await;
-    let kept = [
-        "platform.tenants",
-        "platform.workspace_deletions",
-        "platform.workspace_holds",
-        "vala.",
-        "wyrd.auth_authorization_revisions",
-        "wyrd.tenant_policies",
-        "wyrd.usage_pricing_revisions",
-    ];
-    let surprising: Vec<_> = held
-        .iter()
-        .filter(|table| !kept.iter().any(|kept| table.starts_with(kept)))
-        .collect();
-    assert!(surprising.is_empty(), "rows survived in {surprising:?}");
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT fqn FROM vala.bifrost_tables WHERE data_tenant_id = $1
-         UNION SELECT 'bifrost.' || split_part(table_namespace, '.', 4) || '.' || table_name
-           FROM iceberg_catalog.iceberg_tables WHERE table_namespace LIKE '%' || $1::text || '%'
-         ORDER BY 1",
-    )
-    .bind(gone.id.as_uuid())
-    .fetch_all(&srv.pg_fixture().superuser_pool().expect("superuser pool"))
-    .await
-    .expect("catalog reads");
-    assert_eq!(
-        tables,
-        ["audit_log", "storage_hourly", "usage_hourly"].map(|t| format!("bifrost.system.{t}")),
-        "only accounting and audit stay, until their own retention"
-    );
+    assert_emptied(&srv, gone.id).await;
     let at = |field: &str| -> chrono::DateTime<chrono::Utc> {
         serde_json::from_value(seen["deletion"][field].clone()).expect("an instant")
     };
@@ -714,6 +734,141 @@ async fn a_removal_waits_for_holds_and_proves_every_store_is_empty() {
 
     assert_eq!(
         sum(&srv, stays).await,
+        Ok(42),
+        "the other workspace is whole"
+    );
+    assert!(stored_files(&root, stays.id) > 1);
+    srv.shutdown().await.expect("server stops");
+}
+
+/// Asks, as the operator behind `session`, to erase `tenant` after review.
+///
+/// # Panics
+/// Panics when the route does not respond.
+async fn approve(srv: &WyrdTestServer, session: &str, tenant: DataTenantId) -> (StatusCode, Value) {
+    let uri = format!("/platform/tenants/{tenant}/deletion");
+    platform(srv, session, Method::POST, &uri, None).await
+}
+
+/// Nonpayment alone never erases a workspace: at day 90 it waits for an
+/// operator, whose approval is refused before review, while the billing
+/// authority cannot say what was paid, for a workspace that a subscription paid
+/// before day 90 reopens, and under a hold. Each refusal leaves the data and
+/// starts nothing. Once unpaid and unheld, approval stops the workspace with
+/// nothing to undo, and the ordinary removal empties every store without a
+/// 30-day wait. Another workspace keeps everything.
+///
+/// # Panics
+/// Panics when a response differs, anything is erased early, or anything of the
+/// workspace is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_erases_an_unpaid_workspace_only_after_review() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let journal = tempfile::tempdir().expect("journal directory");
+    let srv = journaling(journal.path())
+        .with_billing_for_test(&simulator)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let id = srv.data_tenant_id();
+    let gone = populate(&srv, id, FIXTURE).await;
+    let other = srv.seed_tenant("erasure-other").await.expect("seeds");
+    let stays = populate(&srv, other, "erasure-other").await;
+    let bearer = user(&srv, "erasure-bearer", &["admin"]).await;
+    let root = srv.local_storage_root().expect("local storage").to_owned();
+    let untouched = async |when: &str| {
+        let state = srv.state().platform_state();
+        state.deletions.pass(state).await.expect("the pass runs");
+        let seen = operator_view(&srv, &session, id).await;
+        assert_eq!(seen["deletion"], Value::Null, "{when}");
+        assert!(stored_files(&root, id) > 1, "{when}");
+    };
+
+    subscribe(&srv, &simulator, &bearer, "individual").await;
+    unpaid_workspace(&srv, &simulator, &bearer, DelinquencyStage::Closed).await;
+    let (status, body) = approve(&srv, &session, id).await;
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (StatusCode::CONFLICT, &json!("not_in_review")),
+        "closed is not review: {body}"
+    );
+
+    // A new subscription is paid just before day 90 while the authority is out.
+    let closed = subscription(&srv, &bearer).await;
+    let paid = started(start(&srv, &bearer, &quote(&closed, "team")).await);
+    simulator.set_outage(true);
+    simulator.confirm(paid);
+    unpaid_workspace(&srv, &simulator, &bearer, DelinquencyStage::Review).await;
+    let review = subscription(&srv, &bearer).await.delinquency;
+    let review_at = review.expect("an unpaid renewal").review_at;
+    simulator.tamper(paid, |record| {
+        record.outcome = AuthorityOutcome::Confirmed {
+            confirmed_at: review_at - chrono::TimeDelta::minutes(1),
+        };
+    });
+    untouched("day 90 erases nothing").await;
+    let (status, body) = approve(&srv, &session, id).await;
+    assert_eq!(
+        (status, &body["details"]["dependency"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("billing")),
+        "{body}"
+    );
+    untouched("an outage proves nothing").await;
+    simulator.set_outage(false);
+    let (status, body) = approve(&srv, &session, id).await;
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (StatusCode::CONFLICT, &json!("not_in_review")),
+        "{body}"
+    );
+    untouched("the payment reopened it").await;
+    let resumed = within_propagation(&Ok(42), async || sum(&srv, &gone).await).await;
+    assert_eq!(resumed, Ok(42), "the payment reopened it");
+
+    unpaid_workspace(&srv, &simulator, &bearer, DelinquencyStage::Review).await;
+    let hold = format!("/platform/tenants/{id}/holds/{}", Uuid::now_v7());
+    let dispute = Some(json!({ "reason": "payment dispute" }));
+    let request = platform_request(Method::PUT, &hold, &session, dispute);
+    let placed = srv.oneshot(request).await.expect("route responds");
+    assert_eq!(placed.status(), StatusCode::NO_CONTENT);
+    let (status, body) = approve(&srv, &session, id).await;
+    assert_eq!(
+        (status, &body["details"]["blocked_by"]),
+        (StatusCode::CONFLICT, &json!(["hold"])),
+        "{body}"
+    );
+    untouched("a hold keeps the data").await;
+    let request = platform_request(Method::DELETE, &hold, &session, None);
+    let released = srv.oneshot(request).await.expect("route responds");
+    assert_eq!(released.status(), StatusCode::NO_CONTENT);
+    untouched("releasing a hold approves nothing").await;
+
+    let (status, body) = approve(&srv, &session, id).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["deletion"]["state"], "pending");
+    assert_eq!(body["deletion"]["recover_until"], Value::Null);
+    assert_eq!(body["deletion"]["recoverable"], false);
+    assert!(srv.exchange_api_key(&gone.key).await.is_err(), "keys stop");
+    let (status, body) = approve(&srv, &session, id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "approved once: {body}");
+
+    // Only writes accepted before the fence are waited for.
+    run(
+        &srv,
+        id,
+        "UPDATE platform.workspace_deletions
+            SET requested_at = requested_at - interval '16 minutes' WHERE data_tenant_id = $1",
+    )
+    .await;
+    passed(&srv, &session, id, |seen| {
+        seen["deletion"]["state"] == "removed"
+    })
+    .await;
+    assert_emptied(&srv, id).await;
+    assert!(sum(&srv, &gone).await.is_err());
+    assert_eq!(
+        sum(&srv, &stays).await,
         Ok(42),
         "the other workspace is whole"
     );

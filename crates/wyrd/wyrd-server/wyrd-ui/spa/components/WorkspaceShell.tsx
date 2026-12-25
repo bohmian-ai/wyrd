@@ -23,6 +23,7 @@ import { Link, useLocation, useNavigate, useRouterState } from '@tanstack/react-
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   Activity,
+  Bell,
   Bookmark,
   Boxes,
   ChartLine,
@@ -37,7 +38,6 @@ import {
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
-  Link2,
   ListChecks,
   LogOut,
   Moon,
@@ -177,7 +177,7 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
       { label: 'Service accounts', suffix: '/settings/service-accounts', icon: Server, scope: 'Workspace' },
       { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace', divided: true },
       { label: 'Secrets', suffix: '/settings/secrets', icon: KeyRound, scope: 'Workspace' },
-      { label: 'Integrations', suffix: '/settings/integrations/notifications', icon: Link2, scope: 'Workspace', divided: true },
+      { label: 'Notifications', suffix: '/settings/integrations/notifications', icon: Bell, scope: 'Workspace', divided: true },
       { label: 'Data expiration', suffix: '/settings/expiration', icon: Clock, scope: 'Workspace', divided: true },
       { label: 'Integrations', suffix: '/settings/integrations', icon: Plug, scope: 'Workspace' },
       { label: 'Usage', suffix: '/settings/usage', icon: Activity, scope: 'Workspace' },

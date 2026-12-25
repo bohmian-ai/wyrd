@@ -11,15 +11,16 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 /// workspace reservation, the Home, Gateway usage, Observe, usage summary and
 /// Verify reads, short links, the stored-object listing, Bifrost bulk load,
 /// Experiment console reads, notification destinations with their test send,
-/// references and delivery history, and workspace deletion with its undo and
-/// operator holds.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 62] = [
+/// references and delivery history, and workspace deletion with its undo,
+/// operator holds and the erasure an operator approves after review.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 63] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
     "POST /platform/tenants/{tenant_id}/owner-invitation",
     "DELETE /platform/tenants/{tenant_id}/owner-invitation",
     "GET /platform/tenants/{tenant_id}/deletion",
+    "POST /platform/tenants/{tenant_id}/deletion",
     "DELETE /platform/tenants/{tenant_id}/holds/{hold_id}",
     "PUT /platform/tenants/{tenant_id}/holds/{hold_id}",
     "GET /v1/access/permissions",

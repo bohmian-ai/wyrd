@@ -2,7 +2,8 @@
 //! holds, and the background removal that follows.
 //!
 //! The request and the undo are browser operations of a human administrator
-//! only, so no CLI, MCP tool or SDK method exists for them. Holds are an
+//! only, so no CLI, MCP tool or SDK method exists for them. Holds, and approving
+//! the erasure of a workspace whose unpaid subscription reached review, are an
 //! operator's, on the platform plane.
 //!
 //! Every decision is also written outside the database, as one object per
@@ -152,9 +153,9 @@ impl WorkspaceDeletions {
     ///
     /// # Errors
     /// Returns `Validation` when `name` is not the workspace's name,
-    /// `Conflict` when it is not in ordinary use or the deployment has no
-    /// journal, and `ServiceUnavailable` when the store fails; none of them
-    /// changes anything. Returns `ServiceUnavailable` with reason
+    /// `Conflict` when it is not in ordinary use, the deployment has no
+    /// journal, or a hold or a payment stands against an approved erasure, and
+    /// `ServiceUnavailable` when the store fails; none of them changes anything. Returns `ServiceUnavailable` with reason
     /// `not_recorded` when the workspace stopped but the journal could not be
     /// written: a restore could still lose the request, so it is not confirmed.
     pub async fn request(
@@ -194,6 +195,14 @@ impl WorkspaceDeletions {
                 return Err(WyrdError::Conflict {
                     message: "this workspace is already being deleted or is not in use".to_owned(),
                     details: json!({ "field": "tenant_id", "reason": "not_active" }),
+                });
+            }
+            RequestOutcome::Blocked(by) => {
+                return Err(WyrdError::Conflict {
+                    message: "this workspace cannot be erased: a hold is in force, or a payment \
+                              settled or may still settle"
+                        .to_owned(),
+                    details: json!({ "field": "tenant_id", "reason": "blocked", "blocked_by": by }),
                 });
             }
         }
@@ -601,7 +610,7 @@ pub fn workspace_deletion_router(state: PlatformState) -> OpenApiRouter<()> {
 /// Operator deletion and hold routes for the platform plane.
 pub fn platform_deletion_router(state: PlatformState) -> OpenApiRouter<()> {
     OpenApiRouter::new()
-        .routes(routes!(read_operator_deletion))
+        .routes(routes!(read_operator_deletion, approve_erasure))
         .routes(routes!(place_hold, release_hold))
         .with_state(state)
 }
@@ -850,6 +859,19 @@ async fn read_operator_deletion(
         .commit()
         .await
         .map_err(unavailable)?;
+    Ok(operator_status(&state, tenant).await?)
+}
+
+/// `tenant`'s deletion and holds as an operator sees them after a read or a
+/// change.
+///
+/// # Errors
+/// Returns `ServiceUnavailable` when the store fails or the latest decision is
+/// not in the journal yet.
+async fn operator_status(
+    state: &PlatformState,
+    tenant: DataTenantId,
+) -> Result<Json<OperatorWorkspaceDeletion>, WyrdError> {
     let deletion = state.deletions.latest(tenant).await?;
     let holds = deletions::holds(&state.deletions.operator()?, tenant)
         .await
@@ -876,6 +898,79 @@ async fn read_operator_deletion(
             })
             .collect(),
     }))
+}
+
+/// Approve erasing one workspace whose unpaid subscription reached review.
+///
+/// Nonpayment never erases anything by itself: day 90 only refers the workspace
+/// here. The billing authority is asked again first, and a workspace that paid,
+/// reopened or is held is left as it was. Once approved it stops at once and its
+/// data is removed as after any deletion, but without the 30 days a workspace's
+/// own request leaves to undo it.
+///
+/// # Errors
+/// Returns a stable Wyrd error without recent proof or `tenants:write`, on a
+/// deployment without a billing authority or deletion journal, when the
+/// workspace is not waiting for review, paid or is held, or when the store or
+/// the billing authority is unavailable.
+#[utoipa::path(
+    post,
+    path = "/platform/tenants/{tenant_id}/deletion",
+    params(("tenant_id" = DataTenantId, Path, description = "Tenant to erase after review")),
+    responses(
+        (status = 201, description = "The workspace has stopped for good and its removal is under \
+          way; nothing can undo it", body = OperatorWorkspaceDeletion),
+        (status = 400, description = "A path identifier is not a valid UUID \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "Platform session or recent proof required \
+          (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
+        (status = 403, description = "Tenant administration not granted \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 409, description = "The workspace is not waiting for review of an unpaid \
+          subscription, a payment settled or may still, a hold is in force, it is already being \
+          deleted, or the deployment has no billing authority or deletion journal \
+          (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
+        (status = 503, description = "The platform store or the billing authority is unavailable, \
+          or the decision is not recorded outside the database yet \
+          (WYRD_SERVER_503_SERVICE_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Platform"
+)]
+#[tracing::instrument(skip(state, caller))]
+async fn approve_erasure(
+    State(state): State<PlatformState>,
+    wyrd_server_http::HttpPlatformCaller(caller): wyrd_server_http::HttpPlatformCaller,
+    tenant_id: Result<Path<DataTenantId>, PathRejection>,
+) -> Result<(StatusCode, Json<OperatorWorkspaceDeletion>), WyrdErrorResponse> {
+    caller.require_recent_proof()?;
+    let Path(tenant) = tenant_id.map_err(|rejection| path_rejection(&rejection))?;
+    let authz = platform(&state)?;
+    decide(&authz, &caller, &Permission::tenant_create(), tenant)
+        .await?
+        .commit()
+        .await
+        .map_err(unavailable)?;
+    let Some(billing) = &state.subscriptions else {
+        return Err(WyrdError::Conflict {
+            message: "this deployment sells no subscriptions, so no workspace awaits review of an \
+                      unpaid one"
+                .to_owned(),
+            details: json!({ "reason": "billing_not_configured" }),
+        }
+        .into());
+    };
+    state.deletions.journal()?;
+    billing.recheck_review(&state, tenant).await?;
+    let (_, name) = state
+        .postgres
+        .wyrd()
+        .tenant_directory_entry(tenant)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| unavailable("tenant is not in the directory"))?;
+    let by = caller.context.principal_id().as_uuid();
+    state.deletions.request(tenant, by, &name, None).await?;
+    Ok((StatusCode::CREATED, operator_status(&state, tenant).await?))
 }
 
 /// Keep one tenant's data from being removed until this hold is released.

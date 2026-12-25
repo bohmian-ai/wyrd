@@ -514,7 +514,7 @@ fn unsent(cycle: &SubscriptionCycleRow) -> impl Iterator<Item = Uuid> {
 }
 
 /// Whether `cycle`'s invoice asks for money the authority has not collected.
-fn unpaid(cycle: &SubscriptionCycleRow) -> bool {
+pub(super) fn unpaid(cycle: &SubscriptionCycleRow) -> bool {
     cycle.invoice.as_ref().is_some_and(|invoice| {
         let paid = invoice.receipt.as_ref().and_then(|receipt| receipt.paid_at);
         !invoice.subtotal.is_zero() && paid.is_none()

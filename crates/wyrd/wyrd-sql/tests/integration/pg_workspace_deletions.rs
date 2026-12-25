@@ -308,7 +308,9 @@ mod pg_tests {
     /// An erasure an operator approved has no undo and waits only for writes
     /// already accepted, also for a suspended workspace. Its removal takes
     /// every row but the kept accounting, leaves another workspace alone, and
-    /// finishes only from `removing`.
+    /// finishes only from `removing`. The unpaid renewal it was reviewed for
+    /// does not hold it back; a hold, or that renewal's payment, does, both
+    /// before it is accepted and before removal starts.
     ///
     /// # Panics
     /// Panics when the fixture fails or a row survives.
@@ -323,6 +325,44 @@ mod pg_tests {
             "UPDATE platform.tenants SET status = 'suspended' WHERE data_tenant_id = $1",
         )
         .await;
+        run(
+            &fixture,
+            tenant,
+            "INSERT INTO wyrd.subscription_cycles
+                    (data_tenant_id, starts_at, ends_at, anchor_at, segments, due_at,
+                     delinquency, invoice)
+             SELECT $1, at, at + interval '30 days', at,
+                    '[{\"plan\": {\"pricing\": {\"base_fee\": \"15\"}}}]', statement_timestamp(),
+                    '{\"stage\": \"review\", \"ended\": null}',
+                    '{\"receipt\": {\"paid_at\": \"2026-01-01T00:00:00Z\"}}'
+               FROM (SELECT statement_timestamp() - interval '130 days' AS at) cycle",
+        )
+        .await;
+        let hold = Uuid::now_v7();
+        assert!(decide!(fixture, |c| deletions::place_hold(
+            &mut c, tenant, hold, hold, "dispute"
+        )));
+        let name: String = sqlx::query_scalar(
+            "SELECT display_name FROM platform.tenants WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_one(fixture.operator_pool().pool())
+        .await
+        .expect("name reads");
+        let refused = decide!(fixture, |c| deletions::request(
+            &mut c, tenant, hold, &name, None
+        ));
+        assert_eq!(
+            refused,
+            RequestOutcome::Blocked(vec!["hold".into(), "payment".into()])
+        );
+        assert_eq!(admission(&fixture, tenant).await.0, "suspended");
+        assert!(decide!(fixture, |c| deletions::release_hold(
+            &mut c, tenant, hold, hold
+        )));
+        let unpaid = "UPDATE wyrd.subscription_cycles
+            SET invoice = '{\"receipt\": {\"paid_at\": null}}' WHERE data_tenant_id = $1";
+        run(&fixture, tenant, unpaid).await;
         request_named(&fixture, tenant, None).await;
         assert!(!read(&fixture, tenant).await.1, "nothing to undo");
         assert!(
@@ -345,6 +385,17 @@ mod pg_tests {
                 SET requested_at = requested_at - interval '1 hour' WHERE data_tenant_id = $1",
         )
         .await;
+        run(
+            &fixture,
+            tenant,
+            "UPDATE wyrd.subscription_cycles
+                SET invoice = '{\"receipt\": {\"paid_at\": \"2026-01-01T00:00:00Z\"}}'
+              WHERE data_tenant_id = $1",
+        )
+        .await;
+        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        assert_eq!(start, RemovalStart::Blocked(vec!["payment".into()]));
+        run(&fixture, tenant, unpaid).await;
         let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
         assert!(matches!(start, RemovalStart::Started(_)), "{start:?}");
 

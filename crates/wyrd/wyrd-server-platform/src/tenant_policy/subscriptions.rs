@@ -362,6 +362,57 @@ impl Subscriptions {
         self.send_notices(state, tenant, &cycle).await
     }
 
+    /// Asks the authority afresh about everything `tenant` could have paid while
+    /// it waits for an operator's review: a checkout still pending and the
+    /// unpaid renewal. What it answers is applied as from any notice, so a
+    /// workspace whose new subscription was paid in time reopens here.
+    ///
+    /// # Errors
+    /// Returns `Conflict` when the workspace does not, or no longer, wait for
+    /// review, and `ServiceUnavailable` when the store or the authority is
+    /// unavailable, which proves nothing about payment.
+    pub(super) async fn recheck_review(
+        &self,
+        state: &PlatformState,
+        tenant: DataTenantId,
+    ) -> Result<(), WyrdError> {
+        let read = async || {
+            let mut conn = state
+                .postgres
+                .tenant_conn(tenant)
+                .await
+                .map_err(unavailable)?;
+            let row = subscriptions::status(&mut conn, tenant)
+                .await
+                .map_err(unavailable)?;
+            let held = subscriptions::delinquent(&mut conn, tenant)
+                .await
+                .map_err(unavailable)?;
+            conn.commit().await.map_err(unavailable)?;
+            let held = held
+                .filter(|cycle| {
+                    cycles::active(cycle)
+                        .is_some_and(|unpaid| unpaid.stage == DelinquencyStage::Review)
+                })
+                .ok_or_else(|| WyrdError::Conflict {
+                    message: "this workspace is not waiting for review of an unpaid subscription"
+                        .to_owned(),
+                    details: json!({ "field": "tenant_id", "reason": "not_in_review" }),
+                })?;
+            Ok::<_, WyrdError>((held, row.and_then(|row| row.pending)))
+        };
+        let (mut held, pending) = read().await?;
+        if let Some(pending) = pending {
+            self.reconcile(state, tenant, pending.operation_id).await?;
+            (held, _) = read().await?;
+        }
+        let (answered, held) = self.collect(state, tenant, held).await?;
+        if !answered && cycles::unpaid(&held) {
+            return Err(authority_unavailable("the invoice was not answered for"));
+        }
+        Ok(())
+    }
+
     /// Reconciles every pending operation once, one at a time.
     ///
     /// # Errors

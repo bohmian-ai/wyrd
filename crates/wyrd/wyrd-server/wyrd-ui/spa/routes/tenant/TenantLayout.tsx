@@ -20,6 +20,7 @@ import { SpaHttpError, shownProblem, type ShownProblem } from '@spa/lib/problems
 import { profileQueryOptions, queryKeys, selectedSessionQueryOptions } from '@spa/lib/queries';
 import { consumePendingProviderLogin, type RecentEntry, type SessionController } from '@spa/lib/session';
 import { isValidTenantKey } from '@spa/lib/tenant';
+import { RecoveryPage } from './RecoveryPage';
 import { safeNextPath } from '@spa/lib/tenant-navigation';
 
 type LogoutHandler = () => Promise<{ ok: true } | { ok: false; problem: ShownProblem }>;
@@ -305,7 +306,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   const onOverview = /^\/t\/[^/]+\/settings\/?$/.test(pathname);
   const profileQuery = useQuery({
     ...profileQueryOptions(tenantKey, session?.principal_id ?? ''),
-    enabled: Boolean(session) && !hidden && !onOverview,
+    enabled: Boolean(session) && !session?.deleting && !hidden && !onOverview,
   });
 
   // Profile expiry ends the session; a refused profile is suppressed by the session's QueryClient.
@@ -405,6 +406,9 @@ export default function TenantLayout({ controller }: { controller: SessionContro
       </main>
     );
   }
+
+  // Work has stopped: nothing but the recovery answers this session.
+  if (session.deleting) return <RecoveryPage session={session} controller={controller} />;
 
   const profile = profileQuery.data;
   const viewerName = profile?.display_name ?? profile?.username ?? profile?.email ?? session.username ?? session.tenant_name;

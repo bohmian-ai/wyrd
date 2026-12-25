@@ -384,6 +384,30 @@ impl ApplicationMail {
             .await
     }
 
+    /// Tell `to`, an administrator of the workspace `name`, that its deletion
+    /// was requested and that `recovery_page` undoes it until `recover_until`.
+    ///
+    /// # Errors
+    /// As [`Self::send_signup_proof`].
+    pub async fn send_workspace_deletion(
+        &self,
+        to: &EmailAddress,
+        name: &str,
+        recovery_page: &str,
+        recover_until: DateTime<Utc>,
+    ) -> Result<(), WyrdError> {
+        let until = recover_until.format("%B %-d, %Y at %H:%M UTC");
+        let body = format!(
+            "An administrator asked to delete the Wyrd workspace {name}. It has \
+             stopped accepting work.\n\nAny administrator can restore it until \
+             {until}. Sign in here:\n\n{recovery_page}\n\nAfter that its data is \
+             permanently removed. If you expected this, you do not need to do \
+             anything.\n"
+        );
+        self.send_notice(to, "Your Wyrd workspace is scheduled for deletion", body)
+            .await
+    }
+
     /// Send one message through the configured relay.
     ///
     /// # Errors

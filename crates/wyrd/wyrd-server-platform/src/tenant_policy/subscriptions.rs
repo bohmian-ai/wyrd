@@ -47,12 +47,14 @@ use wyrd_spec::subscription::{
     AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityReceipt,
     AuthorityRequest, BillingReceipt, ChangeSubscriptionRequest, ChangeSubscriptionResponse,
     CycleUsage, NOTICE_SIGNATURE_HEADER, PendingSubscription, SubscriptionCatalog,
-    SubscriptionChange, SubscriptionCheckout, SubscriptionNotice, SubscriptionStatus,
+    SubscriptionChange, SubscriptionCheckout, SubscriptionNotice, SubscriptionPlan,
+    SubscriptionStatus,
 };
 use wyrd_sql::queries::subscriptions::{
     self, Decision, OperationState, Payment, Quote, Reservation, Settlement, SubscriptionCycleRow,
     SubscriptionOperationRow,
 };
+use wyrd_sql::queries::workspace_deletions::{self as deletions, DeletionState};
 
 use super::cycles;
 use super::routes::{decoded, operator_pool};
@@ -114,6 +116,12 @@ impl Subscriptions {
     #[must_use]
     pub const fn new(settings: BillingSettings, http: ScreenedHttp) -> Self {
         Self { settings, http }
+    }
+
+    /// The plan a workspace moves to when it stops paying.
+    #[must_use]
+    pub const fn free_plan(&self) -> &SubscriptionPlan {
+        &self.settings.catalog.free
     }
 
     /// Calls the authority at `path`: a `PUT` of `submit`, or a `GET` without
@@ -260,6 +268,24 @@ impl Subscriptions {
             }
         }
         .map_err(unavailable)?;
+        // A payment that lands after a deletion was requested still buys its
+        // period, but never the next one.
+        if settled
+            && let Some(billing) = &state.subscriptions
+            && let Some((deletion, _)) = deletions::deletion(&operator, tenant)
+                .await
+                .map_err(unavailable)?
+            && deletion.state != DeletionState::Restored
+        {
+            subscriptions::stop_renewal(
+                &mut conn,
+                tenant,
+                deletion.requested_by,
+                billing.free_plan(),
+            )
+            .await
+            .map_err(unavailable)?;
+        }
         conn.commit().await.map_err(unavailable)?;
         if settled {
             tracing::info!(%operation, outcome = ?record.outcome, "subscription operation settled");

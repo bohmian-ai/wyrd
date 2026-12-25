@@ -220,6 +220,7 @@ use wyrd_spec::verification::search::{
     VerifyValuesResponse, VerifyVerdictCount,
 };
 use wyrd_spec::verification::{ExecutionPlan, VerificationBindingStatus};
+use wyrd_spec::workspace_deletion::{RequestWorkspaceDeletion, WorkspaceDeletionStatus};
 
 /// Target audience that consumes a registered contract root.
 #[derive(Clone, Copy)]
@@ -759,6 +760,8 @@ fn contracts() -> Value {
         (ChangeSubscriptionRequest, Spa, Input),
         (ChangeSubscriptionResponse, Spa, Output),
         (SubscriptionStatus, Spa, Output),
+        (RequestWorkspaceDeletion, Spa, Input),
+        (WorkspaceDeletionStatus, Spa, Output),
         (PutTenantResourcesRequest, Both, SplitInput),
         (TenantResourcesRevision, Sdk, Output),
         (UsagePricingDocument, Sdk, SplitInput),
@@ -1216,6 +1219,7 @@ fn sample_fixtures() -> Value {
         credential: BrowserCredential::Password,
         permissions: vec!["cards:read".to_owned()],
         hosted_billing: false,
+        deleting: false,
         expires_at,
     };
     let sso_session = BrowserSessionView {
@@ -1228,6 +1232,7 @@ fn sample_fixtures() -> Value {
         credential: BrowserCredential::Sso,
         permissions: vec!["cards:read".to_owned()],
         hosted_billing: false,
+        deleting: false,
         expires_at,
     };
     let sessions = BrowserSessionsResponse {

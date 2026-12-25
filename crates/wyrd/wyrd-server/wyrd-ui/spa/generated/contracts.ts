@@ -1446,6 +1446,12 @@ export interface BrowserSessionView {
    */
   readonly credential: BrowserCredential;
   /**
+   * Whether the workspace is being deleted. Such a session can only read
+   * the deletion and, for an administrator, restore the workspace; every
+   * other route refuses it.
+   */
+  readonly deleting: boolean;
+  /**
    * The session's absolute expiry; it never slides.
    */
   readonly expires_at: string;
@@ -14234,6 +14240,20 @@ export interface RepositoryStatus {
 }
 
 /**
+ * An administrator's confirmation that the workspace is to be deleted.
+ */
+export interface RequestWorkspaceDeletion {
+  /**
+   * The workspace's permanent id, as last read.
+   */
+  readonly tenant_id: DataTenantId;
+  /**
+   * The workspace's name, as typed; it must match exactly.
+   */
+  readonly workspace_name: string;
+}
+
+/**
  * One declared requirement, producing exactly one verdict.
  */
 export interface Requirement {
@@ -21508,6 +21528,79 @@ export interface WorkloadRestrictionUnrestricted {
 }
 
 /**
+ * One workspace's latest deletion.
+ */
+export interface WorkspaceDeletion {
+  /**
+   * When the last backup that may hold its data expires; absent until it is
+   * removed, and while the deployment has not said how long backups keep
+   * data.
+   */
+  readonly copies_expire_at?: string | null;
+  /**
+   * Until when an administrator can undo it; absent for an erasure an
+   * operator approved, which has no undo.
+   */
+  readonly recover_until?: string | null;
+  /**
+   * Whether it can still be undone now, by the server's clock.
+   */
+  readonly recoverable: boolean;
+  /**
+   * When no live store held its data any longer.
+   */
+  readonly removed_at?: string | null;
+  /**
+   * When removal began.
+   */
+  readonly removing_at?: string | null;
+  /**
+   * When it was requested.
+   */
+  readonly requested_at: string;
+  /**
+   * When it was undone.
+   */
+  readonly restored_at?: string | null;
+  /**
+   * Where it stands.
+   */
+  readonly state: WorkspaceDeletionState;
+}
+
+/**
+ * Where a workspace's deletion stands.
+ */
+export type WorkspaceDeletionState = "pending" | "restored" | "removing" | "removed";
+
+/**
+ * What an administrator needs to delete the workspace or undo it.
+ */
+export interface WorkspaceDeletionStatus {
+  /**
+   * The latest deletion; absent when none was ever requested.
+   */
+  readonly deletion?: WorkspaceDeletion | null;
+  /**
+   * Whether this session signed in recently enough to request a deletion
+   * now. Informational only; the request checks again.
+   */
+  readonly recent_login: boolean;
+  /**
+   * Days a requested deletion can be undone.
+   */
+  readonly recovery_days: number;
+  /**
+   * The workspace's permanent id, which a request must name.
+   */
+  readonly tenant_id: DataTenantId;
+  /**
+   * Its current name, which a request must repeat.
+   */
+  readonly workspace_name: string;
+}
+
+/**
  * What one Agent workspace destination mounts.
  *
  * A string is an execution-scope [`Reference`], resolved per call like any
@@ -21635,6 +21728,7 @@ export type WyrdErrorCode =
   | "WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT"
   | "WYRD_AUTH_403_UNREPRESENTABLE_DELEGATION"
   | "WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED"
+  | "WYRD_AUTH_403_WORKSPACE_DELETING"
   | "WYRD_AUTH_404_ADMIN_NOT_FOUND"
   | "WYRD_AUTH_404_PRINCIPAL_NOT_FOUND"
   | "WYRD_AUTH_409_ADMIN_CONFLICT"

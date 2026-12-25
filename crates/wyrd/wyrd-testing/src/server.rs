@@ -548,6 +548,9 @@ pub struct WyrdTestServerBuilder {
     github: Option<crate::github::GithubAppMock>,
     /// The loopback billing authority; `None` configures none.
     billing: Option<crate::billing::BillingSimulator>,
+    /// Where deletion decisions are kept outside the database, and for how
+    /// long backups keep data.
+    deletion: wyrd_server::config::DeletionConfig,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
     /// Optional test-only request delay and cancellation observer.
@@ -737,6 +740,7 @@ impl Default for WyrdTestServerBuilder {
             bind_addrs: None,
             github: None,
             billing: None,
+            deletion: wyrd_server::config::DeletionConfig::default(),
             social: None,
             trusted_ingress: None,
             request_gate: None,
@@ -1090,8 +1094,23 @@ impl WyrdTestServer {
     /// replacement fails to start or bind.
     pub async fn restart_bound(
         self,
-        mut builder: WyrdTestServerBuilder,
+        builder: WyrdTestServerBuilder,
     ) -> Result<WyrdTestServer, WyrdTestServerError> {
+        let stopped = Box::pin(self.stop_for_test(builder)).await?;
+        Box::pin(stopped.start_bound()).await
+    }
+
+    /// Shut this server down and keep what `builder` needs to serve the same
+    /// deployment again, so a journey can back up or replace its durable state
+    /// while nothing runs over it. [`Self::restart_bound`] describes what
+    /// survives.
+    ///
+    /// # Errors
+    /// Returns an error when the server fails to shut down.
+    pub async fn stop_for_test(
+        self,
+        mut builder: WyrdTestServerBuilder,
+    ) -> Result<StoppedServer, WyrdTestServerError> {
         let fixture = Arc::clone(&self.inner.fixture);
         let storage = Arc::clone(&self.inner.state.storage);
         let storage_root = self.inner.storage_root.clone();
@@ -1101,15 +1120,12 @@ impl WyrdTestServer {
         self.shutdown().await?;
         builder.bifrost_data_dir.get_or_insert(data_dir);
         builder.bifrost_data_path.get_or_insert(data_path);
-        if builder.bind_addrs.is_none() {
-            builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
-        }
-        on_shared_runtime(move || async move {
-            let server =
-                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
-            Box::pin(server.bind()).await
+        Ok(StoppedServer {
+            builder,
+            fixture,
+            storage,
+            storage_root,
         })
-        .await
     }
 
     /// Start `builder` as a second in-process replica over this server's
@@ -5496,6 +5512,17 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Keep deletion decisions in the local directory `journal`, apart from the
+    /// deployment's own storage, and state how long its backups keep data.
+    #[must_use]
+    pub fn with_deletion_journal_for_test(mut self, journal: &Path, backup_days: u32) -> Self {
+        self.deletion = wyrd_server::config::DeletionConfig {
+            journal_url: Some(format!("file://{}", journal.display())),
+            backup_retention_days: Some(backup_days),
+        };
+        self
+    }
+
     /// Point the server's shared social sign-in at controlled local providers.
     ///
     /// Without it the server talks to the real providers, as in production.
@@ -6394,6 +6421,7 @@ impl WyrdTestServerBuilder {
         if let Some(simulator) = &self.billing {
             config.billing = simulator.server_config();
         }
+        config.deletion = self.deletion.clone();
         if let Some(public_url) = self
             .public_url
             .clone()
@@ -6616,6 +6644,78 @@ impl WyrdTestServerBuilder {
         on_shared_runtime(move || async move {
             let srv = Box::pin(self.compose_in_process()).await?;
             Box::pin(srv.bind()).await
+        })
+        .await
+    }
+}
+
+/// A deployment with no server running over it: its database, object storage
+/// and the builder that serves it again.
+pub struct StoppedServer {
+    /// Serves the deployment again, over the stopped server's data root.
+    builder: WyrdTestServerBuilder,
+    /// Its database.
+    fixture: Arc<PgFixture>,
+    /// Its object storage.
+    storage: Arc<StorageHandle>,
+    /// Lifetime guard of locally backed storage.
+    storage_root: Option<Arc<TempDir>>,
+}
+
+impl StoppedServer {
+    /// The deployment's database.
+    #[must_use]
+    pub fn pg_fixture(&self) -> &PgFixture {
+        &self.fixture
+    }
+
+    /// The local directory of the deployment's object storage; `None` when
+    /// the server was given storage settings or a handle.
+    #[must_use]
+    pub fn local_storage_root(&self) -> Option<&Path> {
+        self.storage_root.as_deref().map(TempDir::path)
+    }
+
+    /// The server's volume: accepted rows not yet published, and scratch space.
+    ///
+    /// # Panics
+    /// Panics when the server that stopped had none, which no start allows.
+    #[must_use]
+    pub fn volume(&self) -> &Path {
+        self.builder
+            .bifrost_data_path
+            .as_deref()
+            .expect("a stopped server keeps its volume")
+    }
+
+    /// Replaces the deployment's database with `fixture` and its server volume
+    /// with `volume`, both copied at one recovery point. The caller keeps
+    /// `volume` until the server stops.
+    #[must_use]
+    pub fn restored_from(mut self, fixture: PgFixture, volume: std::path::PathBuf) -> Self {
+        self.fixture = Arc::new(fixture);
+        self.builder.bifrost_data_path = Some(volume);
+        self
+    }
+
+    /// Serves the deployment again on new loopback sockets.
+    ///
+    /// # Errors
+    /// Returns an error when the server fails to start or bind.
+    pub async fn start_bound(self) -> Result<WyrdTestServer, WyrdTestServerError> {
+        let Self {
+            mut builder,
+            fixture,
+            storage,
+            storage_root,
+        } = self;
+        if builder.bind_addrs.is_none() {
+            builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
+        }
+        on_shared_runtime(move || async move {
+            let server =
+                Box::pin(builder.start_with_resources(fixture, storage, storage_root)).await?;
+            Box::pin(server.bind()).await
         })
         .await
     }

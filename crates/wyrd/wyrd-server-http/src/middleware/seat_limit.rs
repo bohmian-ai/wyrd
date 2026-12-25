@@ -86,6 +86,8 @@ pub const STILL_AVAILABLE: &[(Method, &str)] = &[
         "verification/executions/{execution_id}/cancel",
     ),
     // Changing the plan and the workspace's own limits.
+    (Method::POST, "tenant/deletion"),
+    (Method::POST, "tenant/deletion/restore"),
     (Method::POST, "tenant/subscription"),
     (Method::PUT, "tenant/policy/resources"),
     // Removing members, and keeping sign-in, access and secrets under control.

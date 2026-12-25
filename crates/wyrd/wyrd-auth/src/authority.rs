@@ -90,6 +90,9 @@ enum KeyState {
 #[derive(Debug, Default)]
 pub struct TenantAuthority {
     revision: i64,
+    /// Whether the tenant's lifecycle admits its credentials; see
+    /// [`Self::fenced`].
+    admitted: bool,
     /// When this snapshot was compiled. A token issued in or after this
     /// second may name an account or credential committed after the load.
     loaded_at: chrono::DateTime<chrono::Utc>,
@@ -299,12 +302,29 @@ impl TenantAuthority {
         }
         Ok(Self {
             revision: state.revision,
+            admitted: state.admitted,
             loaded_at: chrono::Utc::now(),
             accounts,
             keys,
             corrupt,
             settled: Mutex::default(),
         })
+    }
+
+    /// This snapshot as a token may be authorized against it: unchanged for a
+    /// live tenant, and naming no account or credential for one that is
+    /// suspended, being deleted or gone, so a token minted before that is
+    /// refused from memory like one of a removed account.
+    fn fenced(self) -> Self {
+        if self.admitted {
+            return self;
+        }
+        Self {
+            accounts: HashMap::new(),
+            keys: HashMap::new(),
+            corrupt: HashMap::new(),
+            ..self
+        }
     }
 
     /// Refuses account `id` when its stored authority is corrupt.
@@ -972,7 +992,7 @@ impl AuthorityCache {
                 .map_err(|_| WyrdError::authorization_unavailable("reload_failed"))?;
             let snapshot = TenantAuthority::load(&mut conn).await;
             drop(conn.commit().await);
-            snapshot.map_err(|error| {
+            snapshot.map(TenantAuthority::fenced).map_err(|error| {
                 tracing::warn!(%tenant, %error, "authority reload failed");
                 WyrdError::authorization_unavailable("reload_failed")
             })
@@ -1939,6 +1959,7 @@ mod tests {
 
     fn state(revision: i64, user: Uuid) -> AuthorityState {
         AuthorityState {
+            admitted: true,
             revision,
             bindings: Json(vec![AuthorityBinding {
                 role: "viewer".to_owned(),

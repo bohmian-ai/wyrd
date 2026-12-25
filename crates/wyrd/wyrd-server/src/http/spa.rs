@@ -77,6 +77,7 @@ impl SpaAssets {
                 get(serve_tenant_document),
             )
             .route("/t/{tenantKey}/settings/people", get(serve_tenant_document))
+            .route("/t/{tenantKey}/settings/delete", get(serve_tenant_document))
             .route("/t/{tenantKey}/settings/roles", get(serve_tenant_document))
             .route(
                 "/t/{tenantKey}/settings/service-accounts",

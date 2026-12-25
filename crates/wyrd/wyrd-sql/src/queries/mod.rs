@@ -39,3 +39,4 @@ pub mod verification;
 pub mod verification_feedback;
 pub mod verification_target;
 pub mod verifier_executions;
+pub mod workspace_deletions;

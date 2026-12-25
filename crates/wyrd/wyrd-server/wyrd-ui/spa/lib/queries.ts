@@ -130,6 +130,7 @@ import type {
   TrustedIssuerPage,
   StoredObjectPage,
   SubscriptionStatus,
+  WorkspaceDeletionStatus,
   UsageQuery,
   UsageReport,
   UsageSummary,
@@ -195,6 +196,7 @@ import {
   getShortLink,
   getTraceSpanDetail,
   getSubscription,
+  getWorkspaceDeletion,
   getUsage,
   getUsageSummary,
   listAnalyticsAssets,
@@ -485,6 +487,7 @@ export const queryKeys = {
   usagePrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'usage'] as const,
   storedObjects: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'storage', 'objects'] as const,
   subscription: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'subscription'] as const,
+  deletion: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'deletion'] as const,
   usage: (tenantKey: string, viewerId: string, query: UsageQuery) => ['tenant', tenantKey, viewerId, 'usage', query] as const,
   usageSummary: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'usage', 'summary'] as const,
   homeSelection: (tenantKey: string, viewerId: string) =>
@@ -1657,6 +1660,17 @@ export function subscriptionQueryOptions(tenantKey: string, viewerId: string) {
     queryFn: ({ signal }): Promise<SubscriptionStatus> => getSubscription(tenantKey, signal),
     refetchInterval: (query) => (query.state.data?.pending ? 5_000 : false),
     ...CACHE_TIERS.settings,
+  });
+}
+
+/** The workspace's deletion, always read again when shown; every minute while one is under way, so its last day turns into its end. */
+export function deletionQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.deletion(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<WorkspaceDeletionStatus> => getWorkspaceDeletion(tenantKey, signal),
+    refetchInterval: (query) => (['pending', 'removing'].includes(query.state.data?.deletion?.state ?? '') ? 60_000 : false),
+    ...CACHE_TIERS.settings,
+    staleTime: 0,
   });
 }
 

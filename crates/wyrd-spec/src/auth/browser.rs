@@ -397,6 +397,11 @@ pub struct BrowserSessionView {
     /// workspace. Informational only; every billing route checks again.
     #[serde(default)]
     pub hosted_billing: bool,
+    /// Whether the workspace is being deleted. Such a session can only read
+    /// the deletion and, for an administrator, restore the workspace; every
+    /// other route refuses it.
+    #[serde(default)]
+    pub deleting: bool,
     /// The session's absolute expiry; it never slides.
     pub expires_at: DateTime<Utc>,
 }

@@ -6189,6 +6189,8 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`.
 | `WYRD_SELF_COLLECT_SERVER_TRACES` | `true` to keep the server's own sampled traces, without customer data, for Platform admin's Performance page | Performance shows no server traces |
 | `WYRD_PLATFORM_METRICS_URL` | Your Prometheus-compatible backend's HTTP API base, such as `http://prometheus:9090`, scraping each server every 15 seconds with a `replica` label | Performance shows its metric panels as unconfigured |
 | `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` | Path to a file holding the backend's bearer token, if it needs one | The server calls the backend without a token |
+| `WYRD_DELETION_JOURNAL_URL` | A second bucket that you never roll back, in the same form as `WYRD_STORAGE_URL`. Wyrd reads it before serving, so restoring a backup cannot bring back a deleted workspace | Deletions are remembered in `WYRD_STORAGE_URL`, so restoring that bucket and the database together can bring one back |
+| `WYRD_DELETION_BACKUP_RETENTION_DAYS` | How many days your backups are kept | A finished deletion does not say when its last backup copy expires |
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash
@@ -9424,6 +9426,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT` | 403 | Workspace limit reached | Sign in to a workspace this identity already owns, or ask an operator to retire one; retrying does not help. |
 | `WYRD_AUTH_403_UNREPRESENTABLE_DELEGATION` | 403 | Delegated permissions cannot be represented | The subject's and actor's shared permissions cannot be represented by token scopes, so the exchange issued no token. Exchange with grants whose exact shared authority fits the supported scopes, such as both parties holding the same explicit gateway deployment or model grant. |
 | `WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED` | 403 | Workload context required | This account is restricted to one workload family, so Card-attributed emission needs the exact release root. Exchange the key with `workload_uid`, send `x-wyrd-workload-uid`, or use the WyrdState loaded for that release. Generic authorized calls do not need a root. |
+| `WYRD_AUTH_403_WORKSPACE_DELETING` | 403 | Workspace is being deleted | A workspace administrator can sign in to the console and restore the workspace until its recovery ends; nothing else is accepted. |
 | `WYRD_AUTH_404_ADMIN_NOT_FOUND` | 404 | Admin resource not found in tenant | Confirm the issuer URL (and subject for bindings) and that the resource exists in the current tenant. |
 | `WYRD_AUTH_404_PRINCIPAL_NOT_FOUND` | 404 | Requested principal not found in tenant | The principal named by the `subject_token` or `actor_token` no longer exists in the current tenant. Re-authenticate both parties and retry the exchange. |
 | `WYRD_AUTH_409_ADMIN_CONFLICT` | 409 | Admin resource already exists or is still referenced | A trusted issuer or workload binding with this key already exists, or the issuer still has live bindings. Use a distinct key, or delete the bindings first (or with --cascade). |

@@ -491,6 +491,14 @@ export function createSpaRouter(controller: SessionController) {
     component: () => overviewEntry.render({}),
   });
 
+  const deleteEntry = createGuardedLoader(() => import('./routes/tenant/DeletePage'), getRouter);
+  const tenantDeleteRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/delete',
+    beforeLoad: deleteEntry.guard,
+    component: () => deleteEntry.render({ controller }),
+  });
+
   const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
   const tenantAccountRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -772,6 +780,7 @@ export function createSpaRouter(controller: SessionController) {
       tenantHomeRoute,
       tenantGuidesRoute,
       tenantSettingsIndexRoute,
+    tenantDeleteRoute,
       tenantAccountRoute,
       tenantPeopleRoute,
       tenantRolesRoute,

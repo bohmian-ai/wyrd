@@ -64,6 +64,7 @@ test('generated BrowserSessionView.credential accepts serialized Rust enum varia
     username: 'alice',
     credential: 'password',
     hosted_billing: false,
+    deleting: false,
     permissions: ['cards:read'],
     expires_at: '2026-12-31T00:00:00Z',
   };

@@ -139,8 +139,10 @@ const FITTED_SQL: &str = r"
 const DUE_TENANTS_SQL: &str = r"
     SELECT data_tenant_id
       FROM wyrd.drift_baselines
-     WHERE (state IN ('pending', 'failed') AND next_attempt_at <= statement_timestamp())
-        OR (state = 'building' AND lease_expires_at <= statement_timestamp())
+     WHERE ((state IN ('pending', 'failed') AND next_attempt_at <= statement_timestamp())
+        OR (state = 'building' AND lease_expires_at <= statement_timestamp()))
+       AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
+                                   WHERE state <> 'restored')
      GROUP BY data_tenant_id
      ORDER BY min(COALESCE(next_attempt_at, lease_expires_at)), data_tenant_id
      LIMIT $1

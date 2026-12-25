@@ -1,0 +1,968 @@
+//! Deleting a workspace through the real server: who can ask and how, what
+//! stops at once, what undoing brings back, when removal may start and how it
+//! proves itself, and what a deployment restored from an earlier backup does
+//! before it serves anybody.
+
+use std::path::Path;
+use std::time::Duration;
+
+use axum::http::header;
+use secrecy::{ExposeSecret as _, SecretString};
+use wyrd_testing::billing::BillingSimulator;
+use wyrd_testing::principal::within_propagation;
+use wyrd_testing::{StatementCapture, WyrdTestServerBuilder};
+
+use super::super::contacts::relay_to_mailpit;
+use super::super::mail_to;
+use super::subscription::cycles::billed_workspace;
+use super::*;
+
+/// The fixture workspace's key.
+const FIXTURE: &str = "test-tenant-1";
+/// Days the fixture deployment says its backups keep data.
+const BACKUP_DAYS: u32 = 35;
+/// The table every populated workspace holds rows in.
+const TABLE: &str = "deletion_rows";
+/// Longest a background step may take to show.
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// One workspace with an administrator, an API key, rows and an object.
+struct Workspace {
+    /// Its permanent id.
+    id: DataTenantId,
+    /// Its key.
+    slug: String,
+    /// Its administrator's password.
+    password: SecretString,
+    /// Its administrator's User id.
+    admin: Uuid,
+    /// A service key that reads its rows.
+    key: SecretString,
+}
+
+/// Fills `slug` (tenant `id`) with an administrator, a service key, two rows
+/// and one stored object.
+///
+/// # Panics
+/// Panics when any of them is refused.
+async fn populate(srv: &WyrdTestServer, id: DataTenantId, slug: &str) -> Workspace {
+    let (admin, _, password) = srv
+        .bootstrap_password_user_in_tenant(id, "owner", &["admin"])
+        .await
+        .expect("administrator seeds");
+    let key = srv
+        .bootstrap_service_in_tenant(id, "reader", &["admin"])
+        .await
+        .expect("service seeds")
+        .api_key()
+        .expect("a service carries a key")
+        .clone();
+    srv.create_bifrost_table_for_test(bifrost_oracle::catalog::CreateTableRequest {
+        table: bifrost_oracle::catalog::TableRef::new(
+            bifrost_oracle::namespaces::BifrostNamespace::Bifrost,
+            TABLE,
+        ),
+        user_fields: vec![arrow::datatypes::Field::new(
+            "value",
+            arrow::datatypes::DataType::Int64,
+            false,
+        )],
+        tenant: id,
+        attribution: wyrd_spec::auth::Attribution::unresolved(),
+        physical_layout: None,
+    })
+    .await
+    .expect("table registers");
+    srv.seed_bifrost_rows_for_tenant(id, &format!("bifrost.bifrost.{TABLE}"), &[40, 2])
+        .await
+        .expect("rows seed");
+    store(srv, id, "kept.bin").await;
+    Workspace {
+        id,
+        slug: slug.to_owned(),
+        password,
+        admin: admin.as_uuid(),
+        key,
+    }
+}
+
+/// Stores one object of `tenant` named `name`.
+///
+/// # Panics
+/// Panics when storage refuses it.
+async fn store(srv: &WyrdTestServer, tenant: DataTenantId, name: &str) {
+    let card = Uuid::now_v7().to_string();
+    let path = wyrd_storage::ValidatedPath {
+        full: format!("{tenant}/cards/{card}/{name}"),
+        data_tenant_id: tenant,
+        card_uid: card,
+        relative_path: name.to_owned(),
+    };
+    srv.state()
+        .storage
+        .put_object(
+            &path,
+            b"bytes".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
+        .await
+        .expect("object stores");
+}
+
+/// The sum `workspace`'s service key reads from its rows through the Rust SDK,
+/// or the refusal's text.
+///
+/// # Panics
+/// Panics when an accepted answer is not one number.
+async fn sum(srv: &WyrdTestServer, workspace: &Workspace) -> Result<i64, String> {
+    use arrow::array::AsArray as _;
+    use wyrd_client::transport::{GrpcConfig, HttpConfig};
+
+    let client = wyrd_client::WyrdClient::with_config(wyrd_client::config::ClientConfig {
+        http: HttpConfig {
+            base_url: srv.base_url().expect("server is bound").to_owned(),
+            ..HttpConfig::default()
+        },
+        grpc: GrpcConfig {
+            endpoint: srv.grpc_url().expect("server is bound"),
+            ..GrpcConfig::default()
+        },
+        credential: Some(workspace.key.clone()),
+        ..Default::default()
+    })
+    .map_err(|error| error.to_string())?;
+    let bifrost = wyrd_client::Bifrost::connect_with(
+        &client,
+        wyrd_client::bifrost::BifrostOptions::default(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let answer = bifrost
+        .sql(&sum_sql(), &[])
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(answer.batches()[0]
+        .column(0)
+        .as_primitive::<arrow::datatypes::Int64Type>()
+        .value(0))
+}
+
+/// Sums the rows [`populate`] seeds.
+fn sum_sql() -> String {
+    format!("SELECT sum(value) AS n FROM bifrost.bifrost.{TABLE}")
+}
+
+/// The status a query sent with an access token already issued answers.
+///
+/// # Panics
+/// Panics when the route does not respond.
+async fn query_status(srv: &WyrdTestServer, slug: &str, token: &str) -> StatusCode {
+    let request = Request::post(format!("/v1/tenants/{slug}/query"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "sql": sum_sql() }).to_string()))
+        .expect("request builds");
+    srv.oneshot_authenticated(token, request)
+        .await
+        .expect("query responds")
+        .status()
+}
+
+/// Signs `username` in to `slug` and returns the session cookie pair.
+///
+/// # Errors
+/// Returns the refusal's text.
+async fn sign_in(
+    srv: &WyrdTestServer,
+    slug: &str,
+    username: &str,
+    password: &SecretString,
+) -> Result<String, String> {
+    wyrd_testing::human_login::oneshot_password_cookie(
+        srv,
+        &srv.public_origin(),
+        slug,
+        username,
+        password.expose_secret(),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Sends one browser request with `cookie` and returns its status and body.
+///
+/// # Panics
+/// Panics when the route does not respond with JSON.
+async fn browse(
+    srv: &WyrdTestServer,
+    cookie: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::ORIGIN, srv.public_origin())
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .expect("request builds");
+    let response = srv.oneshot(request).await.expect("route responds");
+    (response.status(), body_json(response).await)
+}
+
+/// `slug`'s deletion route.
+fn route(slug: &str) -> String {
+    format!("/v1/tenants/{slug}/tenant/deletion")
+}
+
+/// Schedules `workspace`'s deletion as its freshly signed-in administrator,
+/// naming it as the server does, and returns the accepted status.
+///
+/// # Panics
+/// Panics when it is refused.
+async fn schedule(srv: &WyrdTestServer, workspace: &Workspace) -> Value {
+    let cookie = sign_in(srv, &workspace.slug, "owner", &workspace.password)
+        .await
+        .expect("administrator signs in");
+    let uri = route(&workspace.slug);
+    let (status, before) = browse(srv, &cookie, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let confirmation = json!({
+        "tenant_id": before["tenant_id"],
+        "workspace_name": before["workspace_name"],
+    });
+    let (status, body) = browse(srv, &cookie, Method::POST, &uri, Some(confirmation)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body
+}
+
+/// Runs one statement over `tenant` past row security, as passing time does.
+///
+/// # Panics
+/// Panics when Postgres refuses it.
+async fn run(srv: &WyrdTestServer, tenant: DataTenantId, sql: &'static str) {
+    let pool = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    let mut tx = pool.begin().await.expect("transaction opens");
+    sqlx::query("SET LOCAL app.operator = 'on'")
+        .execute(&mut *tx)
+        .await
+        .expect("operator session");
+    sqlx::query(sql)
+        .bind(tenant.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("statement runs");
+    tx.commit().await.expect("commits");
+}
+
+/// Ends `tenant`'s recovery.
+///
+/// # Panics
+/// Panics when Postgres refuses it.
+async fn end_recovery(srv: &WyrdTestServer, tenant: DataTenantId) {
+    run(
+        srv,
+        tenant,
+        "UPDATE platform.workspace_deletions
+            SET recover_until = statement_timestamp() WHERE data_tenant_id = $1",
+    )
+    .await;
+}
+
+/// The operator's view of `tenant`'s deletion.
+///
+/// # Panics
+/// Panics when the read is refused.
+async fn operator_view(srv: &WyrdTestServer, session: &str, tenant: DataTenantId) -> Value {
+    let uri = format!("/platform/tenants/{tenant}/deletion");
+    let (status, body) = platform(srv, session, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// Makes `tenant`'s deletion due and runs passes until `done` holds for the
+/// operator's view, which it returns.
+///
+/// # Panics
+/// Panics when it never does.
+async fn passed(
+    srv: &WyrdTestServer,
+    session: &str,
+    tenant: DataTenantId,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        run(
+            srv,
+            tenant,
+            "UPDATE platform.workspace_deletions
+                SET next_attempt_at = statement_timestamp() WHERE data_tenant_id = $1",
+        )
+        .await;
+        let state = srv.state().platform_state();
+        state.deletions.pass(state).await.expect("the pass runs");
+        let seen = operator_view(srv, session, tenant).await;
+        if done(&seen) {
+            return seen;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pass never got there: {seen}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// How many files `root` holds for `tenant`, less the accounting and audit
+/// tables a removal keeps.
+///
+/// # Panics
+/// Panics when a directory cannot be read.
+fn stored_files(root: &Path, tenant: DataTenantId) -> usize {
+    /// Counts the files under `dir`, skipping retained tables.
+    fn count(dir: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .map(|entry| entry.expect("entry reads").path())
+            .filter(|path| {
+                ![
+                    "system/usage_hourly",
+                    "system/storage_hourly",
+                    "system/audit_log",
+                ]
+                .iter()
+                .any(|kept| path.ends_with(kept))
+            })
+            .map(|path| if path.is_dir() { count(&path) } else { 1 })
+            .sum()
+    }
+    count(&root.join(tenant.to_string())) + count(&root.join(format!("tenants/{tenant}")))
+}
+
+/// Every table that still holds a row of `tenant`, across all three schemas.
+///
+/// # Panics
+/// Panics when a table cannot be read.
+async fn tables_with_rows(srv: &WyrdTestServer, tenant: DataTenantId) -> Vec<String> {
+    let pool = srv.pg_fixture().superuser_pool().expect("superuser pool");
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_schema || '.' || table_name FROM information_schema.columns
+          WHERE column_name = 'data_tenant_id' AND table_schema IN ('platform', 'wyrd', 'vala')
+            AND (table_schema, table_name) IN (
+                SELECT schemaname, tablename FROM pg_tables)
+          ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("tables list");
+    let mut held = Vec::new();
+    for table in tables {
+        let any: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM {table} WHERE data_tenant_id = $1)"
+        )))
+        .bind(tenant.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("table reads");
+        if any {
+            held.push(table);
+        }
+    }
+    held
+}
+
+/// A bound server that keeps decisions in `journal`.
+fn journaling(journal: &Path) -> WyrdTestServerBuilder {
+    WyrdTestServer::builder().with_deletion_journal_for_test(journal, BACKUP_DAYS)
+}
+
+/// Only an administrator who signed in within five minutes, naming the
+/// workspace exactly, schedules its deletion; every other request changes
+/// nothing. From the answer on, its keys, tokens, sessions and queries are
+/// refused while another workspace works on, administrators are emailed, paid
+/// renewal is off, and only an administrator can look at the recovery. A
+/// restart changes none of it. Undoing brings work back and leaves renewal off.
+///
+/// # Panics
+/// Panics when a response, a message or a stored term differs from that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_administrator_schedules_and_undoes_a_deletion() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let journal = tempfile::tempdir().expect("journal directory");
+    let srv = journaling(journal.path())
+        .with_billing_for_test(&simulator)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let api = relay_to_mailpit(&srv, &session).await;
+    let id = srv.data_tenant_id();
+    let subject = populate(&srv, id, FIXTURE).await;
+    let other_id = srv
+        .seed_tenant("deletion-other")
+        .await
+        .expect("tenant seeds");
+    let other = populate(&srv, other_id, "deletion-other").await;
+    let address = format!("owner-{}@example.com", subject.admin.simple());
+    sqlx::query(
+        "INSERT INTO wyrd.auth_user_contacts (data_tenant_id, user_id, address)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(id.as_uuid())
+    .bind(subject.admin)
+    .bind(&address)
+    .execute(&srv.pg_fixture().superuser_pool().expect("superuser pool"))
+    .await
+    .expect("contact seeds");
+    let (_, _, viewer) = srv
+        .bootstrap_password_user_in_tenant(id, "watcher", &["viewer"])
+        .await
+        .expect("viewer seeds");
+    let bearer = user(&srv, "deletion-bearer", &["admin"]).await;
+    billed_workspace(&srv, &simulator, &bearer).await;
+    let subscription = format!("/v1/tenants/{FIXTURE}/tenant/subscription");
+    let (_, billed) = tenant(&srv, &bearer, Method::GET, &subscription, None).await;
+    assert_eq!(billed["term"]["plan"]["name"], "individual", "{billed}");
+
+    let viewer = sign_in(&srv, FIXTURE, "watcher", &viewer)
+        .await
+        .expect("signs in");
+    let admin = sign_in(&srv, FIXTURE, "owner", &subject.password)
+        .await
+        .expect("signs in");
+    let uri = route(FIXTURE);
+    let (status, before) = browse(&srv, &admin, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["deletion"], Value::Null);
+    let exact = json!({ "tenant_id": id, "workspace_name": before["workspace_name"] });
+    let post = |cookie: &str, body: &Value| {
+        let (cookie, body, uri, srv) = (cookie.to_owned(), body.clone(), uri.clone(), &srv);
+        async move { browse(srv, &cookie, Method::POST, &uri, Some(body)).await }
+    };
+
+    let (status, body) = tenant(&srv, &bearer, Method::POST, &uri, Some(exact.clone())).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "WYRD_AUTH_403_RECENT_LOGIN_REQUIRED")
+    );
+    let (status, body) = post(&viewer, &exact).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "WYRD_PERMISSION_403_DENIED_RBAC")
+    );
+    let mut wrong = exact.clone();
+    wrong["workspace_name"] = json!("test-tenant-1 ");
+    let (status, body) = post(&admin, &wrong).await;
+    assert_eq!(
+        (status, &body["details"]["field"]),
+        (StatusCode::BAD_REQUEST, &json!("workspace_name"))
+    );
+    let mut wrong = exact.clone();
+    wrong["tenant_id"] = json!(other_id);
+    let (status, body) = post(&admin, &wrong).await;
+    assert_eq!(
+        (status, &body["details"]["field"]),
+        (StatusCode::BAD_REQUEST, &json!("tenant_id"))
+    );
+    run(
+        &srv,
+        id,
+        "UPDATE wyrd.auth_browser_sessions
+            SET created_at = created_at - interval '6 minutes',
+                expires_at = expires_at - interval '6 minutes'
+          WHERE data_tenant_id = $1",
+    )
+    .await;
+    let (status, body) = post(&admin, &exact).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "WYRD_AUTH_403_RECENT_LOGIN_REQUIRED")
+    );
+    assert_eq!(sum(&srv, &subject).await, Ok(42), "nothing changed yet");
+
+    let live = srv.exchange_api_key(&subject.key).await.expect("exchanges");
+    assert_eq!(query_status(&srv, FIXTURE, &live).await, StatusCode::OK);
+    let scheduled = schedule(&srv, &subject).await;
+    let recover_until = scheduled["deletion"]["recover_until"].clone();
+    assert_eq!(scheduled["deletion"]["state"], "pending");
+    assert_eq!(scheduled["deletion"]["recoverable"], true);
+    assert!(
+        srv.exchange_api_key(&subject.key).await.is_err(),
+        "keys stop at once"
+    );
+    let refused = within_propagation(&StatusCode::UNAUTHORIZED, async || {
+        query_status(&srv, FIXTURE, &live).await
+    })
+    .await;
+    assert_eq!(refused, StatusCode::UNAUTHORIZED, "issued tokens stop");
+    assert_eq!(
+        sum(&srv, &other).await,
+        Ok(42),
+        "another workspace works on"
+    );
+    let (status, body) = browse(
+        &srv,
+        &admin,
+        Method::GET,
+        &format!("/v1/tenants/{FIXTURE}/tenant/policy"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "WYRD_AUTH_403_WORKSPACE_DELETING")
+    );
+    let (status, listed) = browse(&srv, &admin, Method::GET, "/auth/browser/session", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["sessions"][0]["deleting"], true, "{listed}");
+    let (status, body) = browse(&srv, &viewer, Method::GET, &uri, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "WYRD_PERMISSION_403_DENIED_RBAC")
+    );
+
+    let seen = passed(&srv, &session, id, |_| true).await;
+    assert_eq!(seen["deletion"]["state"], "pending");
+    let mail = mail_to(&api, &address).await;
+    assert_eq!(mail.len(), 1, "told once: {mail:?}");
+    assert!(
+        mail[0].3.contains(&format!("/t/{FIXTURE}")),
+        "{}",
+        mail[0].3
+    );
+
+    let builder = journaling(journal.path()).with_billing_for_test(&simulator);
+    let srv = srv.restart_bound(builder).await.expect("server restarts");
+    let fresh = sign_in(&srv, FIXTURE, "owner", &subject.password)
+        .await
+        .expect("an administrator can still sign in");
+    let (status, body) = browse(&srv, &fresh, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["deletion"]["recover_until"], recover_until,
+        "the clock never restarts"
+    );
+    assert!(sum(&srv, &subject).await.is_err(), "still fenced");
+
+    let undo = format!("{uri}/restore");
+    let (status, _) = browse(&srv, &viewer, Method::POST, &undo, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = browse(&srv, &fresh, Method::POST, &undo, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deletion"]["state"], "restored");
+    let resumed = within_propagation(&Ok(42), async || sum(&srv, &subject).await).await;
+    assert_eq!(resumed, Ok(42), "work resumes");
+    let bearer = srv.exchange_api_key(&subject.key).await.expect("exchanges");
+    let (status, after) = tenant(&srv, &bearer, Method::GET, &subscription, None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["term"]["starts_at"], billed["term"]["starts_at"]);
+    assert_eq!(after["term"]["ends_at"], billed["term"]["ends_at"]);
+    assert_eq!(
+        after["term"]["usage"], billed["term"]["usage"],
+        "use is kept"
+    );
+    assert_eq!(
+        after["term"]["scheduled"]["plan"]["name"], "free",
+        "{after}"
+    );
+    let (status, _) = browse(&srv, &fresh, Method::POST, &undo, None).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "there is nothing left to undo"
+    );
+    srv.shutdown().await.expect("server stops");
+}
+
+/// A deletion past its recovery waits for an operator's hold and names it.
+/// Once released it removes the workspace from Postgres, the catalog and
+/// object storage, and reports so only after a pass that found nothing: an
+/// object written late is removed too. Backups are dated apart. Another
+/// workspace keeps everything.
+///
+/// # Panics
+/// Panics when a response differs or anything of the workspace is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_waits_for_holds_and_proves_every_store_is_empty() {
+    let journal = tempfile::tempdir().expect("journal directory");
+    let srv = journaling(journal.path())
+        .start_bound()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let mut both = Vec::new();
+    for slug in ["deletion-gone", "deletion-stays"] {
+        let id = srv.seed_tenant(slug).await.expect("tenant seeds");
+        both.push(populate(&srv, id, slug).await);
+    }
+    let (gone, stays) = (&both[0], &both[1]);
+    let root = srv.local_storage_root().expect("local storage").to_owned();
+    assert!(
+        stored_files(&root, gone.id) > 1,
+        "rows and an object are stored"
+    );
+
+    let hold = format!("/platform/tenants/{}/holds/{}", gone.id, Uuid::now_v7());
+    let dispute = Some(json!({ "reason": "payment dispute" }));
+    for _ in 0..2 {
+        let request = platform_request(Method::PUT, &hold, &session, dispute.clone());
+        let placed = srv.oneshot(request).await.expect("route responds");
+        assert_eq!(placed.status(), StatusCode::NO_CONTENT, "repeating is safe");
+    }
+    schedule(&srv, gone).await;
+    end_recovery(&srv, gone.id).await;
+    let seen = passed(&srv, &session, gone.id, |seen| {
+        seen["blocked_by"] == json!(["hold"])
+    })
+    .await;
+    assert_eq!(seen["deletion"]["state"], "pending");
+    assert_eq!(seen["holds"].as_array().map(Vec::len), Some(1));
+    let admin = sign_in(&srv, &gone.slug, "owner", &gone.password).await;
+    let undo = format!("{}/restore", route(&gone.slug));
+    let (status, body) = browse(&srv, &admin.expect("signs in"), Method::POST, &undo, None).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "recovery ended, held or not: {body}"
+    );
+    assert!(stored_files(&root, gone.id) > 1, "a hold keeps the data");
+
+    let request = platform_request(Method::DELETE, &hold, &session, None);
+    let released = srv.oneshot(request).await.expect("route responds");
+    assert_eq!(released.status(), StatusCode::NO_CONTENT);
+    passed(&srv, &session, gone.id, |seen| {
+        seen["deletion"]["state"] == "removing"
+    })
+    .await;
+    store(&srv, gone.id, "late.bin").await;
+    let seen = passed(&srv, &session, gone.id, |seen| {
+        seen["deletion"]["state"] == "removed"
+    })
+    .await;
+
+    assert_eq!(stored_files(&root, gone.id), 0, "no object is left");
+    let held = tables_with_rows(&srv, gone.id).await;
+    let kept = [
+        "platform.tenants",
+        "platform.workspace_deletions",
+        "platform.workspace_holds",
+        "vala.",
+        "wyrd.auth_authorization_revisions",
+        "wyrd.tenant_policies",
+        "wyrd.usage_pricing_revisions",
+    ];
+    let surprising: Vec<_> = held
+        .iter()
+        .filter(|table| !kept.iter().any(|kept| table.starts_with(kept)))
+        .collect();
+    assert!(surprising.is_empty(), "rows survived in {surprising:?}");
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT fqn FROM vala.bifrost_tables WHERE data_tenant_id = $1
+         UNION SELECT 'bifrost.' || split_part(table_namespace, '.', 4) || '.' || table_name
+           FROM iceberg_catalog.iceberg_tables WHERE table_namespace LIKE '%' || $1::text || '%'
+         ORDER BY 1",
+    )
+    .bind(gone.id.as_uuid())
+    .fetch_all(&srv.pg_fixture().superuser_pool().expect("superuser pool"))
+    .await
+    .expect("catalog reads");
+    assert_eq!(
+        tables,
+        ["audit_log", "storage_hourly", "usage_hourly"].map(|t| format!("bifrost.system.{t}")),
+        "only accounting and audit stay, until their own retention"
+    );
+    let at = |field: &str| -> chrono::DateTime<chrono::Utc> {
+        serde_json::from_value(seen["deletion"][field].clone()).expect("an instant")
+    };
+    assert_eq!(
+        (at("copies_expire_at") - at("removed_at")).num_days(),
+        i64::from(BACKUP_DAYS)
+    );
+    assert!(
+        sign_in(&srv, &gone.slug, "owner", &gone.password)
+            .await
+            .is_err()
+    );
+    assert!(sum(&srv, gone).await.is_err());
+    let request = platform_request(Method::PUT, &hold, &session, dispute);
+    let late = srv.oneshot(request).await.expect("route responds");
+    assert_eq!(
+        late.status(),
+        StatusCode::CONFLICT,
+        "nothing is left to hold"
+    );
+
+    assert_eq!(
+        sum(&srv, stays).await,
+        Ok(42),
+        "the other workspace is whole"
+    );
+    assert!(stored_files(&root, stays.id) > 1);
+    srv.shutdown().await.expect("server stops");
+}
+
+/// Copies every file under `from` into `to`.
+///
+/// # Panics
+/// Panics when a file cannot be copied.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("directory is made");
+    for entry in std::fs::read_dir(from).expect("directory reads") {
+        let entry = entry.expect("entry reads");
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("file copies");
+        }
+    }
+}
+
+/// Every billing identity `tenant` has: its operations and references, and
+/// each cycle's invoice, corrections and usage.
+///
+/// # Panics
+/// Panics when they cannot be read.
+async fn billing_identities(srv: &WyrdTestServer, tenant: DataTenantId) -> Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'operations', (SELECT jsonb_agg(jsonb_build_array(operation_id, request_id, state,
+                                   provider_reference) ORDER BY operation_id)
+                             FROM wyrd.subscription_operations WHERE data_tenant_id = $1),
+            'cycles', (SELECT jsonb_agg(jsonb_build_array(starts_at, ends_at, segments, invoice,
+                                   credits, undercharge, usage) ORDER BY starts_at)
+                         FROM wyrd.subscription_cycles WHERE data_tenant_id = $1))",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(&srv.pg_fixture().superuser_pool().expect("superuser pool"))
+    .await
+    .expect("billing reads")
+}
+
+/// The bytes the accounting table holds as accepted from each of `workspaces`
+/// between `from` and `to`, read whether or not a workspace is fenced.
+///
+/// # Panics
+/// Panics when the accounting cannot be read.
+async fn metered(
+    srv: &WyrdTestServer,
+    workspaces: [&Workspace; 2],
+    [from, to]: [chrono::DateTime<chrono::Utc>; 2],
+) -> Vec<Vec<u64>> {
+    let reports = wyrd_server_analytics::usage::service::UsageReports::new(srv.state().analytics());
+    let mut bytes = Vec::new();
+    for workspace in workspaces {
+        let usage = reports
+            .accepted_between(workspace.id, &[from, to])
+            .await
+            .expect("accounting reads");
+        bytes.push(usage.accepted_bytes);
+    }
+    bytes
+}
+
+/// A deployment is restored, database, objects and server volume together, from a backup
+/// taken while three populated workspaces were active. Since then one deletion
+/// was scheduled and another finished, which only the journal still knows.
+///
+/// Before the restored server answers anything, both decisions hold again: the
+/// scheduled workspace is fenced with its original deadline and can be undone,
+/// the finished one is inaccessible although the backup brought its data back,
+/// and that data is removed again. The third workspace reads its rows. Every
+/// billing identity and metered byte is the one the backup held. A restored server that cannot
+/// read the journal does not start.
+///
+/// # Panics
+/// Panics when the restored deployment differs from that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_backup_learns_every_later_deletion_before_it_serves() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let journal = tempfile::tempdir().expect("journal directory");
+    let selling = || journaling(journal.path()).with_billing_for_test(&simulator);
+    let srv = selling().start_bound().await.expect("server starts");
+    let root_key = initialize_platform_root(&srv).await.expect("initializes");
+    let pending = populate(&srv, srv.data_tenant_id(), FIXTURE).await;
+    let bearer = srv.exchange_api_key(&pending.key).await.expect("exchanges");
+    billed_workspace(&srv, &simulator, &bearer).await;
+    let id = srv.seed_tenant("restore-gone").await.expect("tenant seeds");
+    let gone = populate(&srv, id, "restore-gone").await;
+    let id = srv
+        .seed_tenant("restore-third")
+        .await
+        .expect("tenant seeds");
+    let third = populate(&srv, id, "restore-third").await;
+    for workspace in [&pending, &gone, &third] {
+        assert_eq!(sum(&srv, workspace).await, Ok(42), "{}", workspace.slug);
+    }
+    srv.flush_bifrost().await.expect("writes land");
+
+    // The rollback point, with nothing running over it.
+    let billed = billing_identities(&srv, pending.id).await;
+    let now = chrono::Utc::now();
+    let range = [
+        now - chrono::TimeDelta::days(60),
+        now + chrono::TimeDelta::hours(1),
+    ];
+    let accepted = metered(&srv, [&pending, &third], range).await;
+    assert!(
+        accepted.iter().flatten().all(|bytes| *bytes > 0),
+        "both workspaces were metered: {accepted:?}"
+    );
+    let stopped = srv.stop_for_test(selling()).await.expect("server stops");
+    let backup = stopped
+        .pg_fixture()
+        .back_up()
+        .await
+        .expect("database copies");
+    let root = stopped
+        .local_storage_root()
+        .expect("local storage")
+        .to_owned();
+    let saved = tempfile::tempdir().expect("backup directory");
+    copy_tree(&root, saved.path());
+    let volume = tempfile::tempdir().expect("volume backup directory");
+    copy_tree(stopped.volume(), volume.path());
+
+    let srv = stopped.start_bound().await.expect("server starts again");
+    let scheduled = schedule(&srv, &pending).await;
+    schedule(&srv, &gone).await;
+    end_recovery(&srv, gone.id).await;
+    let session = platform_session(&srv, root_key.expose_secret()).await;
+    passed(&srv, &session, gone.id, |seen| {
+        seen["deletion"]["state"] == "removed"
+    })
+    .await;
+    // The last decision is kept by the pass after the one that made it.
+    passed(&srv, &session, gone.id, |_| true).await;
+    assert_eq!(stored_files(&root, gone.id), 0);
+
+    // Everything since the backup is lost but the journal.
+    let stopped = srv.stop_for_test(selling()).await.expect("server stops");
+    for entry in std::fs::read_dir(&root).expect("storage reads") {
+        let path = entry.expect("entry reads").path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).expect("directory empties");
+        } else {
+            std::fs::remove_file(path).expect("file is removed");
+        }
+    }
+    copy_tree(saved.path(), &root);
+    assert!(
+        stored_files(&root, gone.id) > 1,
+        "the restore brought its data back"
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT string_agg(DISTINCT status, ',') FROM platform.tenants")
+            .fetch_one(&backup.superuser_pool().expect("superuser pool"))
+            .await
+            .expect("directory reads");
+    assert_eq!(status, "active", "the backup knows of no deletion");
+    let srv = stopped
+        .restored_from(backup, volume.path().to_path_buf())
+        .start_bound()
+        .await
+        .expect("the restored server starts");
+
+    let refused = sign_in(&srv, &gone.slug, "owner", &gone.password).await;
+    assert!(refused.is_err(), "the removed workspace never returns");
+    assert!(sum(&srv, &gone).await.is_err());
+    assert!(sum(&srv, &pending).await.is_err(), "the fence is back");
+    assert_eq!(
+        sum(&srv, &third).await,
+        Ok(42),
+        "the third workspace reads on"
+    );
+    let admin = sign_in(&srv, FIXTURE, "owner", &pending.password)
+        .await
+        .expect("an administrator can recover it");
+    let (code, seen) = browse(&srv, &admin, Method::GET, &route(FIXTURE), None).await;
+    assert_eq!(code, StatusCode::OK, "{seen}");
+    assert_eq!(seen["deletion"], scheduled["deletion"], "deadline and all");
+
+    let session = platform_session(&srv, root_key.expose_secret()).await;
+    passed(&srv, &session, gone.id, |seen| {
+        seen["deletion"]["state"] == "removed"
+    })
+    .await;
+    assert_eq!(stored_files(&root, gone.id), 0, "its data is removed again");
+    assert_eq!(billing_identities(&srv, pending.id).await, billed);
+    assert_eq!(
+        metered(&srv, [&pending, &third], range).await,
+        accepted,
+        "metering is neither lost nor counted twice"
+    );
+
+    let undo = format!("{}/restore", route(FIXTURE));
+    let (code, body) = browse(&srv, &admin, Method::POST, &undo, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let resumed = within_propagation(&Ok(42), async || sum(&srv, &pending).await).await;
+    assert_eq!(resumed, Ok(42), "work resumes");
+
+    std::fs::write(
+        journal
+            .path()
+            .join(format!("workspace-deletions/{}/zzz.json", third.id)),
+        "not a decision",
+    )
+    .or_else(|_| {
+        let dir = journal
+            .path()
+            .join(format!("workspace-deletions/{}", third.id));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("zzz.json"), "not a decision")
+    })
+    .expect("journal is damaged");
+    assert!(
+        srv.restart_bound(selling()).await.is_err(),
+        "a journal that cannot be read stops the start"
+    );
+}
+
+/// Reading a deletion costs the same statements with one hold and one
+/// administrator as with fifty of each.
+///
+/// # Panics
+/// Panics when a read fails or its statements grow.
+#[tokio::test]
+async fn deletion_reads_cost_fixed_statements() {
+    let capture = StatementCapture::installed(&["read_deletion", "read_operator_deletion"]);
+    let srv = WyrdTestServer::builder()
+        .start_in_process()
+        .await
+        .expect("server starts");
+    let session = operator(&srv).await;
+    let admin = user(&srv, "deletion-reader", &["admin"]).await;
+    let id = srv.data_tenant_id();
+    let mut counts = Vec::new();
+    for holds in [1, 50] {
+        sqlx::query(
+            "INSERT INTO platform.workspace_holds (data_tenant_id, hold_id, reason, placed_by, placed_at)
+             SELECT $1, gen_random_uuid(), 'dispute', gen_random_uuid(), statement_timestamp()
+               FROM generate_series((SELECT count(*) FROM platform.workspace_holds) + 1, $2)",
+        )
+        .bind(id.as_uuid())
+        .bind(i64::from(holds))
+        .execute(&srv.pg_fixture().superuser_pool().expect("superuser pool"))
+        .await
+        .expect("holds seed");
+        capture.take();
+        let (status, body) = tenant(&srv, &admin, Method::GET, &route(FIXTURE), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let own = capture.take().len();
+        let seen = operator_view(&srv, &session, id).await;
+        assert_eq!(
+            seen["holds"].as_array().map(Vec::len),
+            usize::try_from(holds).ok()
+        );
+        counts.push((own, capture.take().len()));
+    }
+    assert_eq!(counts[0], counts[1], "statements grow with holds");
+    assert!(
+        counts[0].0 <= 2 && counts[0].1 <= 5,
+        "over budget: {counts:?}"
+    );
+}

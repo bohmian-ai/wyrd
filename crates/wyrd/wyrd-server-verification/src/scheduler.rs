@@ -859,7 +859,8 @@ impl VerificationScheduler {
             Ok(()) => Some(None),
             Err(
                 error @ (WyrdError::ResourceBudgetExceeded { .. }
-                | WyrdError::MemberLimitReached { .. }),
+                | WyrdError::MemberLimitReached { .. }
+                | WyrdError::WorkspaceDeleting { .. }),
             ) => Some(Some(error)),
             Err(error) => {
                 tracing::warn!(%tenant, %error, "tenant policy unavailable; scheduled work stays due");

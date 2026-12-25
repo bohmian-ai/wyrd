@@ -1908,6 +1908,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
 
     // Admission sees NotMeasured and increments staleness accounting on the stale snapshot.
     let stale_budgets = wyrd_server_auth::tenant_policy::TenantBudgets {
+        deleting: false,
         revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
         tenant: rules.clone(),
         operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
@@ -1958,6 +1959,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         fresh_day.measured_at
     );
     let fresh_budgets = wyrd_server_auth::tenant_policy::TenantBudgets {
+        deleting: false,
         revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
         tenant: rules,
         operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),

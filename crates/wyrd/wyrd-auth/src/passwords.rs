@@ -866,7 +866,7 @@ impl BrowserSessions {
     ) -> Result<CreatedBrowserSession, WyrdError> {
         let verified = self
             .issuer
-            .verify(conn, user_id, TenantGrant::PasswordLogin)
+            .verify_sign_in(conn, user_id, TenantGrant::PasswordLogin)
             .await?;
         create_session(conn, verified, BrowserSessionAuthority::Password(revision)).await
     }

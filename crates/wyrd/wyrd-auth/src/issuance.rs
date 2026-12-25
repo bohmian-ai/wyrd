@@ -40,7 +40,7 @@ use wyrd_sql::queries::auth::{
 };
 use wyrd_sql::queries::auth::{SocialAnchor, login_policy};
 use wyrd_sql::queries::platform::social::{login_settings, social_provider};
-use wyrd_sql::queries::platform::tenant_resolver::tenant_admits_credentials;
+use wyrd_sql::queries::platform::tenant_resolver::{tenant_admits_credentials, tenant_is_deleting};
 use wyrd_sql::queries::verification::record_machine_authentication;
 use wyrd_sql::row_types::auth::{HumanLoginAnchor, HumanSessionBinding};
 use wyrd_sql::{OperatorPool, SqlError, TenantConn, WyrdPostgres};
@@ -529,6 +529,16 @@ pub enum IssuanceError {
     UnrepresentableDelegation(#[from] UnrepresentableIntersection),
 }
 
+/// A completed browser sign-in's current authority.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedSignIn {
+    /// The User's authority, as a bearer token for it would verify.
+    pub(crate) token: VerifiedToken,
+    /// Whether the workspace is being deleted, so the session may only
+    /// recover it.
+    pub(crate) deleting: bool,
+}
+
 impl From<IssuanceError> for WyrdError {
     /// Maps each issuance refusal to its public catalog error: inactive
     /// principals and tenants to revoked credentials, an unrepresentable
@@ -803,6 +813,49 @@ impl TenantTokenIssuer {
         grant: TenantGrant,
     ) -> Result<VerifiedToken, IssuanceError> {
         let (principal, context) = self.authorize(conn, principal_id, &grant).await?;
+        self.shape(principal, context, grant)
+    }
+
+    /// Resolve the authority a completed browser sign-in confers on the User
+    /// `principal_id`, also in a workspace that is being deleted.
+    ///
+    /// The one admission a workspace being deleted keeps: its Users can still
+    /// sign in, so an administrator can recover it. The result says so, and
+    /// the browser-session owner confines such a session to recovery. No
+    /// token, key or device ever reaches this.
+    ///
+    /// # Errors
+    /// As [`Self::verify`].
+    pub(crate) async fn verify_sign_in(
+        &self,
+        conn: &mut TenantConn<'_>,
+        principal_id: Uuid,
+        grant: TenantGrant,
+    ) -> Result<VerifiedSignIn, IssuanceError> {
+        let tenant = conn.data_tenant_id();
+        let deleting = !tenant_admits_credentials(conn, tenant).await?;
+        if deleting && !(grant.is_human() && tenant_is_deleting(conn, tenant).await?) {
+            return Err(IssuanceError::TenantNotAdmitting);
+        }
+        let principal = self.resolve_admitted(conn, principal_id, true).await?;
+        let context = ResolvedContext::resolve(conn, None, None).await?;
+        Ok(VerifiedSignIn {
+            token: self.shape(principal, context, grant)?,
+            deleting,
+        })
+    }
+
+    /// Shape one resolved grant into the [`VerifiedToken`] its signed token
+    /// would yield.
+    ///
+    /// # Errors
+    /// As [`Self::verified`], plus [`IssuanceError::UnrepresentableDelegation`].
+    fn shape(
+        &self,
+        principal: ResolvedPrincipal,
+        context: ResolvedContext,
+        grant: TenantGrant,
+    ) -> Result<VerifiedToken, IssuanceError> {
         let authority = principal.permissions.clone();
         let delegated = matches!(grant, TenantGrant::Delegation { .. });
         let access = grant.into_access_grant(
@@ -985,6 +1038,20 @@ impl TenantTokenIssuer {
         if !tenant_admits_credentials(conn, tenant).await? {
             return Err(IssuanceError::TenantNotAdmitting);
         }
+        self.resolve_admitted(conn, principal_id, human).await
+    }
+
+    /// [`Self::resolve`] in a tenant the caller already admitted.
+    ///
+    /// # Errors
+    /// As [`Self::resolve`], less the tenant refusal.
+    async fn resolve_admitted(
+        &self,
+        conn: &mut TenantConn<'_>,
+        principal_id: Uuid,
+        human: bool,
+    ) -> Result<ResolvedPrincipal, IssuanceError> {
+        let tenant = conn.data_tenant_id();
         let (principal, restriction) = if human {
             let user = user_by_id(conn, principal_id)
                 .await?

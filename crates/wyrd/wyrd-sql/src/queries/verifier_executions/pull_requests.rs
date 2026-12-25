@@ -103,7 +103,9 @@ const REQUESTED_SQL: &str = concat!(
 /// Every tenant holding an execution of a PR generation not deactivated.
 const PULL_REQUEST_TENANTS_SQL: &str =
     "SELECT DISTINCT data_tenant_id FROM wyrd.verifier_executions
-      WHERE origin = 'pull_request' AND pr_deactivated_at IS NULL";
+      WHERE origin = 'pull_request' AND pr_deactivated_at IS NULL
+        AND data_tenant_id NOT IN (SELECT data_tenant_id FROM platform.workspace_deletions
+                                    WHERE state <> 'restored')";
 
 /// Every execution of each PR's newest generation that is not deactivated,
 /// oldest observation first.

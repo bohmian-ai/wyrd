@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
@@ -248,6 +248,34 @@ impl PgFixture {
             data_tenant_id,
             tenant_slug,
             assertion_pool,
+            test_db,
+        })
+    }
+
+    /// Copies this whole database, as it is now, into one of its own: a backup
+    /// a restore journey can serve later, whatever happens to this one.
+    ///
+    /// Postgres copies only a database nobody is connected to, so every
+    /// connection to it is ended first. Stop the server that uses it; this
+    /// fixture's own pools reconnect.
+    ///
+    /// # Errors
+    /// Returns [`FixtureError`] when the copy is refused or its pools cannot
+    /// connect.
+    pub async fn back_up(&self) -> Result<Self, FixtureError> {
+        let test_db = self.test_db.copy().await?;
+        // Pools hand out a connection used within the last second unchecked;
+        // past that they notice it was ended and open another.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let handles = test_db.connect_handles().await?;
+        Ok(Self {
+            operator_pool: handles.operator_pool,
+            wyrd: handles.wyrd,
+            vala: handles.vala,
+            catalog_dsn: test_db.resolved_dsns()?.catalog(),
+            data_tenant_id: self.data_tenant_id,
+            tenant_slug: self.tenant_slug.clone(),
+            assertion_pool: test_db.superuser_pool().await?,
             test_db,
         })
     }
@@ -542,6 +570,44 @@ impl TestDatabase {
         })
     }
 
+    /// Copies this database into a new one the caller owns, ending every
+    /// connection to it first.
+    ///
+    /// # Errors
+    /// Returns [`SqlError`] when the admin connection fails or Postgres
+    /// refuses the copy.
+    async fn copy(&self) -> Result<Self, SqlError> {
+        let name = unique_database_name();
+        let admin_pool = build_pool(
+            self.admin_dsn.expose_secret(),
+            PoolConfig::migrator_defaults(),
+        )
+        .await
+        .map_err(SqlError::Connect)?;
+        let copied = async {
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            )
+            .bind(&self.name)
+            .execute(&admin_pool)
+            .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE DATABASE {name} OWNER {PLATFORM_LOGIN} TEMPLATE {}",
+                self.name
+            )))
+            .execute(&admin_pool)
+            .await
+        }
+        .await;
+        admin_pool.close().await;
+        copied.map_err(SqlError::from)?;
+        Ok(Self {
+            name,
+            admin_dsn: self.admin_dsn.clone(),
+            owned: true,
+        })
+    }
+
     /// Acquire [`TEST_TEMPLATE_LOCK_KEY`] on one admin session, lazily
     /// initialize [`TEST_TEMPLATE_DATABASE`] if absent, and clone it into
     /// `name`.
@@ -792,7 +858,12 @@ impl TestDatabase {
     /// cannot connect.
     async fn superuser_pool(&self) -> Result<PgPool, SqlError> {
         let dsn = database_dsn(&self.admin_dsn, &self.name)?;
-        build_pool(dsn.expose_secret(), PoolConfig::migrator_defaults())
+        // A backup ends its connections, so an idle one is checked before use.
+        let config = PoolConfig {
+            test_before_acquire: true,
+            ..PoolConfig::migrator_defaults()
+        };
+        build_pool(dsn.expose_secret(), config)
             .await
             .map_err(SqlError::Connect)
     }

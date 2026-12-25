@@ -15,7 +15,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_sql::TenantConn;
 
 use crate::platform::telemetry::PlatformTelemetry;
-use crate::tenant_policy::Subscriptions;
+use crate::tenant_policy::{Subscriptions, WorkspaceDeletions};
 
 /// Shared handles for the platform domain.
 ///
@@ -53,6 +53,8 @@ pub struct PlatformStateInner {
     /// The deployment's billing authority; `None` when not configured, which
     /// mounts no subscription route.
     pub subscriptions: Option<Arc<Subscriptions>>,
+    /// The owner of workspace deletion and its decision journal.
+    pub deletions: Arc<WorkspaceDeletions>,
 }
 
 impl PlatformState {
@@ -156,6 +158,7 @@ pub(crate) mod test_support {
 
     use super::{PlatformState, PlatformStateInner};
     use crate::platform::telemetry::PlatformTelemetry;
+    use crate::tenant_policy::WorkspaceDeletions;
 
     /// Process-lifetime fixture database, catalog and storage shared by this
     /// crate's unit tests.
@@ -357,6 +360,13 @@ pub(crate) mod test_support {
             )
             .expect("default test gateway builds"),
         );
+        let deletions = Arc::new(WorkspaceDeletions::new(
+            Arc::clone(&postgres),
+            Arc::clone(&storage),
+            Arc::clone(&storage),
+            None,
+            None,
+        ));
         let gateway_state = GatewayState::new(GatewayStateInner {
             settings,
             postgres: Arc::clone(&postgres),
@@ -378,6 +388,7 @@ pub(crate) mod test_support {
             gateway_state,
             platform_telemetry: Arc::new(PlatformTelemetry::default()),
             subscriptions: None,
+            deletions,
         }
     }
 

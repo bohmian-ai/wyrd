@@ -32,6 +32,8 @@ use wyrd_server_bifrost::config::{
 
 mod billing;
 pub use billing::BillingConfig;
+mod deletion;
+pub use deletion::DeletionConfig;
 
 /// Transport-selection configuration.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -1019,6 +1021,9 @@ pub struct WyrdServerConfig {
     /// The deployment's optional billing authority.
     #[serde(default)]
     pub billing: BillingConfig,
+    /// Where workspace deletions are recorded outside the database.
+    #[serde(default)]
+    pub deletion: DeletionConfig,
     /// Operator-registered external MCP servers and their network policy.
     #[serde(default)]
     pub mcp: McpConfig,
@@ -1946,9 +1951,10 @@ impl WyrdServerConfig {
 
         self.verification.resolve_limits()?;
 
-        // github (WYRD_GITHUB_*), billing (WYRD_BILLING_*)
+        // github (WYRD_GITHUB_*), billing (WYRD_BILLING_*), deletion (WYRD_DELETION_*)
         self.github.apply_env()?;
         self.billing.apply_env()?;
+        self.deletion.apply_env()?;
 
         // readiness.tick_ms
         if let Some(val) = env_opt("WYRD_READINESS_TICK_MS")? {
@@ -1996,6 +2002,7 @@ impl WyrdServerConfig {
         self.gateway.validate(production)?;
         self.github.resolve(production)?;
         self.billing.resolve(production)?;
+        self.deletion.validate()?;
         self.social.resolve(production)?;
         self.http.trusted_ingress()?;
         self.http.public_origin()?;

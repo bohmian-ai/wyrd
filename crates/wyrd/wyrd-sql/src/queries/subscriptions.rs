@@ -802,6 +802,48 @@ pub async fn undo(
     Ok(undone)
 }
 
+/// Stops `tenant`'s paid renewals in the caller's operator transaction: `free`
+/// replaces whatever was scheduled for the end of the paid cycle, which keeps
+/// its dates, use and charges. A workspace on no paid plan is unchanged, and
+/// repeating it is safe. Nothing here is undone with a workspace deletion.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects a statement, including outside an
+/// operator session.
+pub async fn stop_renewal(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    by: Uuid,
+    free: &SubscriptionPlan,
+) -> Result<(), Error> {
+    renew(conn, tenant).await?;
+    let Some(cycle) = cycle_at(conn, tenant, DateTime::<Utc>::MAX_UTC).await? else {
+        return Ok(());
+    };
+    let scheduled = cycle.scheduled.as_ref().map(|change| &change.plan);
+    if !scheduled.unwrap_or(&cycle.latest()?.plan).is_paid() {
+        return Ok(());
+    }
+    let created_at = clock(conn).await?;
+    sqlx::query(
+        "UPDATE wyrd.subscription_cycles SET scheduled = $3
+          WHERE data_tenant_id = $1 AND starts_at = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(cycle.starts_at)
+    .bind(Json(ScheduledChange {
+        schedule_id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        created_by: by,
+        plan: free.clone(),
+        created_at,
+    }))
+    .execute(&mut **conn.transaction())
+    .await?;
+    advance(conn, tenant).await?;
+    Ok(())
+}
+
 /// Lists at most `limit` workspaces after `after` with a cycle to look at, in
 /// workspace order.
 ///

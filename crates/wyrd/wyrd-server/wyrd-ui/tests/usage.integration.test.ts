@@ -7,7 +7,8 @@
  * not, then runs this file with the `WYRD_UI_USAGE` fixture: the `available`
  * cases, the `cleanup` cases over a workspace holding 10 GiB of Files, the
  * `measured` case once that storage is measured again, the `hosted` case on a
- * second deployment selling plans through a simulated billing authority, and,
+ * second deployment selling plans through a simulated billing authority, the
+ * `deleting` and `ended` cases over a workspace of that deployment, and,
  * after it makes the deployment's accounting unreadable, the `unavailable`
  * case. Nothing here replaces a server response; one deletion's reply is
  * dropped after the server has answered it.
@@ -32,6 +33,7 @@ type Fixture = {
   storageTenant: string;
   storageAdmin: Member;
   billedTenant: string;
+  staleCookie: string | null;
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture | null;
@@ -559,6 +561,90 @@ test('hosted: a renewed workspace over its seats sees what it paid, what it owes
   await nothingIsClipped(page);
   await capture(page, 'upgrade');
 
+  await page.context().close();
+}, timeout);
+
+test("deleting: an administrator verifies, schedules and undoes a workspace's deletion", async () => {
+  const base = `${origin}/t/${otherTenant}`;
+  const [name, value] = fixture!.staleCookie!.split(/=(.*)/s);
+  const context = await chrome.newContext(browserContext);
+  await context.addCookies([{ name, value, url: origin, httpOnly: true, sameSite: 'Lax' }]);
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  page.on('pageerror', (error) => uncaught.push(String(error)));
+  await page.goto(`${base}/settings`);
+  await page.getByText(/^Review the impact on .* and the 30-day recovery window\.$/).waitFor();
+  await page.waitForLoadState('networkidle');
+  await capture(page, 'deletion-overview');
+  await pressWithKeyboard(page, page.getByRole('link', { name: 'Review deletion' }), 'Enter');
+
+  // A sign-in from six minutes ago shows nothing to confirm until it is repeated, which returns here.
+  await page.getByRole('heading', { name: 'Verify your identity' }).waitFor();
+  expect(await page.getByRole('button', { name: 'Schedule deletion' }).count()).toBe(0);
+  await capture(page, 'deletion-verify');
+  await page.getByRole('link', { name: 'Continue to sign-in' }).click();
+  await submitPasswordLogin(page, admin.username, admin.password);
+  await page.waitForURL(`${base}/settings/delete`);
+
+  // Only the exact name arms the button.
+  const typed = page.getByRole('textbox', { name: /^Type .* to confirm$/ });
+  const workspace = (await typed.evaluate((input) => (input as HTMLInputElement).labels![0].textContent))!.replace(/^Type (.*) to confirm$/s, '$1');
+  const schedule = page.getByRole('button', { name: 'Schedule deletion' });
+  await page.getByText(`${workspace} will stop accepting work immediately.`).waitFor();
+  await page.getByText('Plan renewals stop').waitFor();
+  await typed.fill(`${workspace} `);
+  expect(await schedule.isDisabled()).toBe(true);
+  await typed.fill(workspace);
+  await nothingIsClipped(page);
+  await capture(page, 'deletion-review');
+
+  // A viewer who opens the same address is refused and schedules nothing.
+  const { page: watching } = await signedIn(viewer, otherTenant);
+  await watching.goto(`${base}/settings/delete`);
+  await watching.getByText('Administrator access required').waitFor();
+  expect(await watching.getByRole('button', { name: 'Schedule deletion' }).count()).toBe(0);
+
+  await pressWithKeyboard(page, schedule, 'Enter');
+  await page.getByRole('heading', { name: `${workspace} is scheduled for deletion` }).waitFor();
+  await page.getByText('30 days remaining').waitFor();
+  expect(await page.getByRole('navigation').count(), 'no page of the workspace is offered').toBe(0);
+  await nothingIsClipped(page);
+  await capture(page, 'deletion-pending');
+
+  // Every address of the workspace now leads here, for the viewer without a way to undo it.
+  await watching.goto(`${base}/cards`);
+  await watching.getByRole('heading', { name: 'Administrator access required' }).waitFor();
+  expect(await watching.getByRole('button').count()).toBe(0);
+  await capture(watching, 'deletion-blocked');
+  await page.goto(`${base}/observe`);
+
+  await pressWithKeyboard(page, page.getByRole('button', { name: 'Restore workspace' }), 'Enter');
+  await page.getByRole('heading', { name: `Restore ${workspace}?` }).waitFor();
+  await capture(page, 'deletion-restore');
+  await page.getByRole('button', { name: 'Confirm restore' }).click();
+  await page.getByRole('heading', { name: `${workspace} was restored` }).waitFor();
+  await page.getByText('Paid billing remains off').waitFor();
+  await capture(page, 'deletion-restored');
+  await page.getByRole('button', { name: `Open ${workspace}` }).click();
+  await page.getByRole('navigation').first().waitFor();
+  await watching.goto(`${base}/cards`);
+  await watching.getByRole('navigation').first().waitFor();
+  await watching.context().close();
+
+  // Scheduled again, for the case that finds its recovery over.
+  await page.goto(`${base}/settings/delete`);
+  await typed.fill(workspace);
+  await schedule.click();
+  await page.getByText('30 days remaining').waitFor();
+  await context.close();
+}, timeout);
+
+test('ended: nobody restores a workspace whose recovery is over', async () => {
+  const { page } = await signedIn(admin, otherTenant);
+  await page.getByRole('heading', { name: /^Recovery window ended for / }).waitFor();
+  await page.getByText('Final checks are underway.').waitFor();
+  expect(await page.getByRole('button').count()).toBe(0);
+  await capture(page, 'deletion-ended');
   await page.context().close();
 }, timeout);
 

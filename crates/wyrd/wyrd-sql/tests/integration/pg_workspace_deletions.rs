@@ -1,0 +1,506 @@
+mod pg_tests {
+    //! When a workspace deletion can be undone, what keeps its removal waiting,
+    //! what removal leaves, and how a restored database learns what it lost.
+
+    use std::time::Duration;
+
+    use serde_json::json;
+    use uuid::Uuid;
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_spec::DataTenantId;
+    use wyrd_spec::auth::Permission;
+    use wyrd_sql::queries::auth::SubjectColumns;
+    use wyrd_sql::queries::platform::tenant_resolver::tenant_admits_credentials;
+    use wyrd_sql::queries::workspace_deletions::{
+        self as deletions, DeletionDecision, DeletionState, RemovalStart, RequestOutcome,
+        WorkspaceDeletionRow,
+    };
+
+    /// The recovery every case requests.
+    const WINDOW: Duration = Duration::from_hours(720);
+
+    /// Runs `$call` in one committed operator transaction bound to `$conn`.
+    macro_rules! decide {
+        ($fixture:expr, |$conn:ident| $call:expr) => {{
+            let mut $conn = $fixture
+                .operator_pool()
+                .begin_platform_audited()
+                .await
+                .expect("operator session");
+            let outcome = $call.await.expect("statement runs");
+            $conn.commit().await.expect("commits");
+            outcome
+        }};
+    }
+
+    /// Runs one fixture statement over `tenant` as the operator.
+    ///
+    /// # Panics
+    /// Panics when Postgres refuses it.
+    async fn run(fixture: &PgFixture, tenant: DataTenantId, sql: &'static str) {
+        sqlx::query(sql)
+            .bind(tenant.as_uuid())
+            .execute(fixture.operator_pool().pool())
+            .await
+            .expect("fixture statement runs");
+    }
+
+    /// Ends `tenant`'s recovery window now.
+    ///
+    /// # Panics
+    /// Panics when Postgres refuses the update.
+    async fn end_recovery(fixture: &PgFixture, tenant: DataTenantId) {
+        run(
+            fixture,
+            tenant,
+            "UPDATE platform.workspace_deletions
+                SET recover_until = statement_timestamp() - interval '1 second'
+              WHERE data_tenant_id = $1",
+        )
+        .await;
+    }
+
+    /// `tenant`'s stored deletion and whether it can still be undone.
+    ///
+    /// # Panics
+    /// Panics when it has none.
+    async fn read(fixture: &PgFixture, tenant: DataTenantId) -> (WorkspaceDeletionRow, bool) {
+        deletions::deletion(fixture.operator_pool(), tenant)
+            .await
+            .expect("deletion reads")
+            .expect("a deletion exists")
+    }
+
+    /// `tenant`'s directory status and whether its credentials are admitted.
+    ///
+    /// # Panics
+    /// Panics when a read fails.
+    async fn admission(fixture: &PgFixture, tenant: DataTenantId) -> (String, bool) {
+        let status =
+            sqlx::query_scalar("SELECT status FROM platform.tenants WHERE data_tenant_id = $1")
+                .bind(tenant.as_uuid())
+                .fetch_one(fixture.operator_pool().pool())
+                .await
+                .expect("status reads");
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("connects");
+        let admitted = tenant_admits_credentials(&mut conn, tenant)
+            .await
+            .expect("admission reads");
+        (status, admitted)
+    }
+
+    /// Seeds a workspace called `slug` with an account that has bindings, so
+    /// removal meets rows that reference each other.
+    ///
+    /// # Panics
+    /// Panics when seeding fails.
+    async fn populated(fixture: &PgFixture, slug: &str) -> DataTenantId {
+        let tenant = fixture
+            .seed_additional_tenant(slug)
+            .await
+            .expect("tenant seeds");
+        let user = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wyrd.auth_users (id, data_tenant_id, email, auth_type, status)
+             VALUES ($2, $1, 'owner@example.com', 'password', 'active')",
+        )
+        .bind(tenant.as_uuid())
+        .bind(user)
+        .execute(fixture.operator_pool().pool())
+        .await
+        .expect("user seeds");
+        let mut conn = fixture.tenant_conn_for(tenant).await.expect("connects");
+        wyrd_dev_fixtures::pg::bind_test_permissions(
+            &mut conn,
+            SubjectColumns {
+                user_id: Some(user),
+                ..SubjectColumns::default()
+            },
+            &[Permission::policy_write()],
+        )
+        .await
+        .expect("permissions seed");
+        conn.commit().await.expect("commits");
+        tenant
+    }
+
+    /// The exact name is required; the request stops credentials at its
+    /// commit and is recorded once. It can be undone until the deadline and
+    /// not after, and undoing it admits credentials again.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or an outcome differs.
+    #[tokio::test]
+    async fn a_request_fences_until_it_is_undone_in_time() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = populated(&fixture, "fenced").await;
+        let by = Uuid::now_v7();
+        let name: String = sqlx::query_scalar(
+            "SELECT display_name FROM platform.tenants WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_one(fixture.operator_pool().pool())
+        .await
+        .expect("name reads");
+
+        let typo = name.to_uppercase() + "?";
+        let refused = decide!(fixture, |c| deletions::request(
+            &mut c,
+            tenant,
+            by,
+            &typo,
+            Some(WINDOW)
+        ));
+        assert_eq!(refused, RequestOutcome::NameMismatch);
+        assert_eq!(
+            admission(&fixture, tenant).await,
+            ("active".to_owned(), true)
+        );
+
+        let owner = DataTenantId::SYSTEM_OWNER;
+        let system = decide!(fixture, |c| deletions::request(
+            &mut c,
+            owner,
+            by,
+            "",
+            Some(WINDOW)
+        ));
+        assert_eq!(
+            system,
+            RequestOutcome::Unavailable,
+            "the system owner is protected"
+        );
+
+        let accepted = decide!(fixture, |c| deletions::request(
+            &mut c,
+            tenant,
+            by,
+            &name,
+            Some(WINDOW)
+        ));
+        assert!(matches!(accepted, RequestOutcome::Requested(_)));
+        assert_eq!(
+            admission(&fixture, tenant).await,
+            ("deleting".to_owned(), false)
+        );
+        let again = decide!(fixture, |c| deletions::request(
+            &mut c,
+            tenant,
+            by,
+            &name,
+            Some(WINDOW)
+        ));
+        assert_eq!(again, RequestOutcome::Unavailable);
+
+        assert!(decide!(fixture, |c| deletions::restore(&mut c, tenant, by)).is_some());
+        assert_eq!(
+            admission(&fixture, tenant).await,
+            ("active".to_owned(), true)
+        );
+        assert!(decide!(fixture, |c| deletions::restore(&mut c, tenant, by)).is_none());
+
+        decide!(fixture, |c| deletions::request(
+            &mut c,
+            tenant,
+            by,
+            &name,
+            Some(WINDOW)
+        ));
+        end_recovery(&fixture, tenant).await;
+        assert!(!read(&fixture, tenant).await.1);
+        assert!(decide!(fixture, |c| deletions::restore(&mut c, tenant, by)).is_none());
+        assert_eq!(
+            admission(&fixture, tenant).await,
+            ("deleting".to_owned(), false)
+        );
+    }
+
+    /// Removal waits for the deadline, then for a hold, a paid period and an
+    /// unsettled checkout or cycle, each named; it starts once all are gone.
+    /// A hold placed after that is refused.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or an outcome differs.
+    #[tokio::test]
+    async fn removal_waits_for_holds_and_billing() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = populated(&fixture, "blocked").await;
+        let by = Uuid::now_v7();
+        let hold = Uuid::now_v7();
+        assert!(decide!(fixture, |c| deletions::place_hold(
+            &mut c, tenant, hold, by, "dispute"
+        )));
+        request_named(&fixture, tenant, Some(WINDOW)).await;
+        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        assert_eq!(start, RemovalStart::NotDue, "recovery is still open");
+
+        end_recovery(&fixture, tenant).await;
+        run(
+            &fixture,
+            tenant,
+            "INSERT INTO wyrd.subscription_cycles
+                    (data_tenant_id, starts_at, ends_at, anchor_at, segments, due_at)
+             SELECT $1, at, at + interval '20 days', at,
+                    '[{\"plan\": {\"pricing\": {\"base_fee\": \"15\"}}}]',
+                    at + interval '20 days'
+               FROM (VALUES (statement_timestamp() - interval '30 days'),
+                            (statement_timestamp() - interval '10 days')) AS cycles (at)",
+        )
+        .await;
+        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        assert_eq!(
+            start,
+            RemovalStart::Blocked(vec!["hold".into(), "subscription".into(), "payment".into()])
+        );
+        assert_eq!(read(&fixture, tenant).await.0.blocked_by.len(), 3);
+
+        assert!(decide!(fixture, |c| deletions::release_hold(
+            &mut c, tenant, hold, by
+        )));
+        run(
+            &fixture,
+            tenant,
+            "UPDATE wyrd.subscription_cycles
+                SET due_at = NULL, ends_at = LEAST(ends_at, statement_timestamp())
+              WHERE data_tenant_id = $1",
+        )
+        .await;
+        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        assert!(matches!(start, RemovalStart::Started(_)), "{start:?}");
+        assert!(
+            !decide!(fixture, |c| deletions::place_hold(
+                &mut c,
+                tenant,
+                Uuid::now_v7(),
+                by,
+                "late"
+            )),
+            "a hold cannot stop a removal that began"
+        );
+        assert!(decide!(fixture, |c| deletions::restore(&mut c, tenant, by)).is_none());
+    }
+
+    /// Requests `tenant`'s deletion under its stored name.
+    ///
+    /// # Panics
+    /// Panics when it is not accepted.
+    async fn request_named(fixture: &PgFixture, tenant: DataTenantId, recovery: Option<Duration>) {
+        let name: String = sqlx::query_scalar(
+            "SELECT display_name FROM platform.tenants WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .fetch_one(fixture.operator_pool().pool())
+        .await
+        .expect("name reads");
+        let outcome = decide!(fixture, |c| deletions::request(
+            &mut c,
+            tenant,
+            Uuid::now_v7(),
+            &name,
+            recovery
+        ));
+        assert!(
+            matches!(outcome, RequestOutcome::Requested(_)),
+            "{outcome:?}"
+        );
+    }
+
+    /// An erasure an operator approved has no undo and waits only for writes
+    /// already accepted, also for a suspended workspace. Its removal takes
+    /// every row but the kept accounting, leaves another workspace alone, and
+    /// finishes only from `removing`.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or a row survives.
+    #[tokio::test]
+    async fn an_approved_erasure_removes_one_workspace_only() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = populated(&fixture, "erased").await;
+        let other = populated(&fixture, "untouched").await;
+        run(
+            &fixture,
+            tenant,
+            "UPDATE platform.tenants SET status = 'suspended' WHERE data_tenant_id = $1",
+        )
+        .await;
+        request_named(&fixture, tenant, None).await;
+        assert!(!read(&fixture, tenant).await.1, "nothing to undo");
+        assert!(
+            decide!(fixture, |c| deletions::restore(
+                &mut c,
+                tenant,
+                Uuid::now_v7()
+            ))
+            .is_none()
+        );
+        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        assert_eq!(start, RemovalStart::NotDue, "accepted writes land first");
+        assert!(!decide!(fixture, |c| deletions::finish_removal(
+            &mut c, tenant, None
+        )));
+        run(
+            &fixture,
+            tenant,
+            "UPDATE platform.workspace_deletions
+                SET requested_at = requested_at - interval '1 hour' WHERE data_tenant_id = $1",
+        )
+        .await;
+        let start = decide!(fixture, |c| deletions::start_removal(&mut c, tenant));
+        assert!(matches!(start, RemovalStart::Started(_)), "{start:?}");
+
+        let operator = fixture.operator_pool();
+        assert!(
+            deletions::remove_rows(operator, tenant)
+                .await
+                .expect("removes")
+                > 0
+        );
+        assert_eq!(
+            deletions::remove_rows(operator, tenant)
+                .await
+                .expect("removes"),
+            0
+        );
+        let users: Vec<Uuid> = sqlx::query_scalar("SELECT data_tenant_id FROM wyrd.auth_users")
+            .fetch_all(&fixture.superuser_pool().expect("superuser"))
+            .await
+            .expect("users read");
+        assert_eq!(
+            users,
+            [other.as_uuid()],
+            "only the other workspace keeps its account"
+        );
+
+        assert!(decide!(fixture, |c| deletions::finish_removal(
+            &mut c,
+            tenant,
+            Some(Duration::from_hours(240))
+        )));
+        let (row, _) = read(&fixture, tenant).await;
+        assert_eq!(row.state, DeletionState::Removed);
+        assert_eq!(
+            row.copies_expire_at
+                .zip(row.removed_at)
+                .map(|(end, at)| (end - at).num_days()),
+            Some(10)
+        );
+        assert_eq!(
+            admission(&fixture, tenant).await,
+            ("deleted".to_owned(), false)
+        );
+        assert_eq!(
+            admission(&fixture, other).await,
+            ("active".to_owned(), true)
+        );
+    }
+
+    /// A database that never saw a decision takes it with its original
+    /// deadline and holds, and takes it once. A finished removal starts over
+    /// with the workspace closed. An older decision changes nothing.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or an outcome differs.
+    #[tokio::test]
+    async fn a_lost_decision_is_put_back_as_it_was_made() {
+        let source = PgFixture::start().await.expect("fixture starts");
+        let tenant = populated(&source, "restored").await;
+        let hold = Uuid::now_v7();
+        request_named(&source, tenant, Some(WINDOW)).await;
+        assert!(decide!(source, |c| deletions::place_hold(
+            &mut c,
+            tenant,
+            hold,
+            Uuid::now_v7(),
+            "dispute"
+        )));
+        // The journal holds JSON, so the decision crosses it here too.
+        let decision = DeletionDecision {
+            deletion: read(&source, tenant).await.0,
+            holds: deletions::holds(source.operator_pool(), tenant)
+                .await
+                .expect("holds read"),
+        };
+        let pending: DeletionDecision =
+            serde_json::from_value(json!(decision)).expect("round-trips");
+
+        let older = PgFixture::start().await.expect("fixture starts");
+        older
+            .seed_additional_tenant_with_uuid(tenant, "restored")
+            .await
+            .expect("tenant seeds");
+        assert!(decide!(older, |c| deletions::reapply(&mut c, &pending)));
+        assert!(!decide!(older, |c| deletions::reapply(&mut c, &pending)));
+        let (row, recoverable) = read(&older, tenant).await;
+        assert!(recoverable);
+        assert_eq!(row.recover_until, pending.deletion.recover_until);
+        assert_eq!(
+            admission(&older, tenant).await,
+            ("deleting".to_owned(), false)
+        );
+        let held = deletions::holds(older.operator_pool(), tenant).await;
+        assert_eq!(held.expect("holds read"), pending.holds);
+
+        let mut removed = pending.clone();
+        removed.deletion.revision += 2;
+        removed.deletion.state = DeletionState::Removed;
+        removed.deletion.removing_at = Some(removed.deletion.requested_at);
+        removed.deletion.removed_at = Some(removed.deletion.requested_at);
+        removed.holds.clear();
+        assert!(decide!(older, |c| deletions::reapply(&mut c, &removed)));
+        assert_eq!(read(&older, tenant).await.0.state, DeletionState::Removing);
+        assert_eq!(
+            admission(&older, tenant).await,
+            ("deleted".to_owned(), false)
+        );
+        assert!(!decide!(older, |c| deletions::reapply(&mut c, &pending)));
+
+        let empty = PgFixture::start().await.expect("fixture starts");
+        assert!(
+            !decide!(empty, |c| deletions::reapply(&mut c, &removed)),
+            "a database from before the workspace has nothing to fence"
+        );
+    }
+
+    /// One pass holds a deletion until its lease ends, and a finished one is
+    /// claimed only while its last decision is not kept elsewhere.
+    ///
+    /// # Panics
+    /// Panics when the fixture fails or a claim differs.
+    #[tokio::test]
+    async fn a_claim_is_exclusive_until_its_lease_ends() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = populated(&fixture, "claimed").await;
+        request_named(&fixture, tenant, Some(WINDOW)).await;
+        let operator = fixture.operator_pool();
+        let lease = Duration::from_mins(5);
+        let claimed = deletions::claim(operator, lease).await.expect("claims");
+        let claimed = claimed.expect("a new request is due");
+        assert_eq!(
+            deletions::claim(operator, lease).await.expect("claims"),
+            None
+        );
+
+        decide!(fixture, |c| deletions::restore(
+            &mut c,
+            tenant,
+            Uuid::now_v7()
+        ));
+        let undone = deletions::claim(operator, lease).await.expect("claims");
+        let undone = undone.expect("the undo must be kept too");
+        assert_eq!(undone.revision, claimed.revision + 1);
+        deletions::journaled(operator, tenant, undone.revision)
+            .await
+            .expect("records");
+        run(
+            &fixture,
+            tenant,
+            "UPDATE platform.workspace_deletions SET next_attempt_at = statement_timestamp()
+              WHERE data_tenant_id = $1",
+        )
+        .await;
+        assert_eq!(
+            deletions::claim(operator, lease).await.expect("claims"),
+            None
+        );
+    }
+}

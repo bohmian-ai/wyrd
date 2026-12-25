@@ -138,6 +138,11 @@ function ConfirmDialog({ pending, session, onEnded }: { pending: Pending; sessio
       const problem = shownProblem(cause);
       return refuse(`${problem.title}. ${problemGuidance(problem)}`);
     }
+    await refuseIfLive(message);
+  }
+
+  /** Say why proof was refused, unless the session it was for is over or somebody else's: then the console goes. */
+  async function refuseIfLive(message: string) {
     try {
       const live = await getPlatformSession();
       if (over.current) return;
@@ -155,7 +160,7 @@ function ConfirmDialog({ pending, session, onEnded }: { pending: Pending; sessio
     const stop = onPlatformMessage((message) => {
       if (message.kind !== 'proof' || message.state !== awaited.current) return;
       awaited.current = null;
-      if (!message.accepted) return refuse(wrongPerson);
+      if (!message.accepted) return void refuseIfLive(wrongPerson);
       getPlatformSession().then(resumeAs, (cause: unknown) => afterRefusal(cause, wrongPerson));
     });
     return () => {

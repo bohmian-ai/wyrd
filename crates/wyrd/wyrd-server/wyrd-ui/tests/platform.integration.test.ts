@@ -291,6 +291,7 @@ test('a platform SSO administrator confirms only as themselves and only while th
     await sso.click();
     await confirm.getByText('Sign in as Maya Chen to continue. Nothing was changed.').waitFor();
     expect(await storedLimit()).toBe(before);
+    expect(await drafted(page), 'a live session keeps the draft').toBe(String(before + 3));
     expect(await page.getByText('Maya Chen').first().isVisible()).toBe(true);
 
     // The provider answers only after the change is cancelled: nothing is left to resume.
@@ -327,6 +328,32 @@ test('a platform SSO administrator confirms only as themselves and only while th
     // The same administrator, freshly proven while the change is still pending.
     await sso.click();
     await page.getByText('Settings saved').waitFor();
+    expect(await storedLimit()).toBe(before + 3);
+
+    // The session expires while the provider is still answering: the right person returns to nothing.
+    await age('proof');
+    await draftLimit(page, before + 5);
+    await confirm.waitFor();
+    let answer = () => {};
+    const answering = new Promise<void>((resolve) => (answer = resolve));
+    await context.route(`${provider.issuer}/authorize**`, async (route) => {
+      await answering;
+      await route.continue();
+    });
+    const asked = context.waitForEvent('request', (request) => request.url().startsWith(`${provider.issuer}/authorize`));
+    await sso.click();
+    await asked;
+    await age('session');
+    requests.length = 0;
+    const refused = context.waitForEvent('response', (response) => response.url().endsWith('/oidc/callback'));
+    answer();
+    expect((await refused).status()).toBe(401);
+    await page.waitForURL(`${CONSOLE}/login?ended=true`);
+    await page.getByText('Your platform session ended').waitFor();
+    expect(await page.getByRole('navigation').count(), 'the console is gone').toBe(0);
+    expect(await page.getByRole('dialog').count(), 'and so is the confirmation').toBe(0);
+    await page.waitForLoadState('networkidle');
+    expect(platformCalls(requests).filter((call) => call.startsWith('PUT')), 'the pending change is never sent').toEqual([]);
     expect(await storedLimit()).toBe(before + 3);
   } finally {
     await context.close();

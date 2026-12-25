@@ -60,10 +60,10 @@ import {
   capturedFields,
   fallbackDrafts,
   fallbackPolicy,
+  isExhausted,
   limitKey,
   namedPrincipals,
   periodReset,
-  spentShare,
   subjectKey,
   targetLabel,
   type FallbackDraft,
@@ -641,8 +641,8 @@ function BudgetRow({
   readonly onEdit: () => void;
 }) {
   const spent = quota?.consumed ?? null;
-  const share = spentShare(budget, quota);
-  const exhausted = share !== null && share >= 1;
+  const share = Number(spent) / Number(budget.amount);
+  const exhausted = isExhausted(budget, quota);
   const rejects = budget.on_exhaustion === 'reject';
   const Mode = rejects ? ShieldCheck : Activity;
   const scope = targetLabel(budget.target);
@@ -662,7 +662,7 @@ function BudgetRow({
       </TableCell>
       <TableCell className="pl-9 max-[760px]:pl-[22px]">
         <span className={STACKED_LABEL}>Known cost</span>
-        {spent === null || share === null ? (
+        {spent === null ? (
           // A budget that is not stored yet has no consumption, which is not the same as none.
           <span className="text-[13px] text-[var(--muted)]">{quota ? 'Unknown' : 'Shown after saving'}</span>
         ) : (

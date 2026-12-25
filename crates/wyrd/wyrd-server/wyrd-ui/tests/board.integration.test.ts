@@ -6,7 +6,7 @@
  */
 import { readFile } from 'node:fs/promises';
 import type { Locator } from 'playwright';
-import { expect, test } from 'vitest';
+import { expect, onTestFinished, test } from 'vitest';
 import {
   ANSWER_CHECK,
   attributes,
@@ -4862,57 +4862,92 @@ async function invitedThroughRefusingRelay(api: TenantApi): Promise<void> {
   }
 }
 
+/** Give the tenant an undelivered invitation, an exhausted budget, a refusing deployment and a serving one with recorded calls. */
+async function needingAttention(api: TenantApi, provider: Awaited<ReturnType<typeof startProvider>>) {
+  const [serving, refusing] = [unique('ov-serving'), unique('ov-refusing')];
+  await provider.deploy(api, serving);
+  const credential = unique('ov-revoked');
+  await api.ok('PUT', `/admin/gateway/provider-credentials/${credential}`, {
+    name: credential,
+    provider: 'openai',
+    source: { managed_secret: { secret: 'revoked before use' } },
+  });
+  await api.ok('PUT', `/admin/gateway/provider-deployments/${refusing}`, {
+    name: refusing,
+    adapter: 'openai',
+    auth: { bearer: { credential } },
+    capabilities: ['chat_completions'],
+  });
+  await api.ok('POST', `/admin/gateway/provider-credentials/${credential}/revoke`);
+  await api.ok('POST', '/admin/gateway/model-prices', {
+    model: { deployment: serving, model: 'm' },
+    currency: 'USD',
+    effective_at: '2020-01-01T00:00:00Z',
+    rates: [
+      { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+      { dimension: 'output_tokens', unit: '1m_tokens', price: '0' },
+    ],
+  });
+  await api.ok('PATCH', '/admin/gateway/governance-policy', {
+    limits: [],
+    budgets: [
+      { subject: 'tenant', target: 'all', period: 'calendar_month_utc', amount: '10', currency: 'USD' },
+      { subject: { role: { role_name: 'viewer' } }, target: 'all', period: 'calendar_day_utc', amount: '25', currency: 'USD', on_exhaustion: 'reject' },
+    ],
+  });
+  // One priced call spends $11 of $10, and one unpriced call has no known cost.
+  for (const model of ['m', 'spare']) expect((await callModel(api, `${serving}/${model}`)).status).toBe(200);
+  await callsRecorded(api, serving, 2);
+  type Controls = { quotas: Array<{ consumed: string | null; limit: string }> };
+  const spent = async () => ((await api.ok('GET', '/admin/gateway/views/controls')) as Controls).quotas.find(({ limit }) => Number(limit) === 10)?.consumed;
+  await expect.poll(async () => Number(await spent()), { timeout: 15_000 }).toBeGreaterThanOrEqual(11);
+  await invitedThroughRefusingRelay(api);
+  return { serving, refusing };
+}
+
+/** Everything Overview shows as a link, in page order: its section, name, value and where it leads, less the time window each load moves. */
+async function drawn(j: Journey) {
+  const links = await j.page.getByRole('main').getByRole('region').getByRole('link').evaluateAll((all) =>
+    all.map((link) => {
+      const lines = (link as HTMLElement).innerText.split('\n').filter(Boolean);
+      return [link.closest('[aria-label]')?.getAttribute('aria-label') ?? '', lines[0], lines.at(-1) ?? '', link.getAttribute('href') ?? ''] as const;
+    }),
+  );
+  return links.map(([section, name, value, href]) => ({ section, name, value, leads: href.replace(/([?&])(from|to)=[^&]*/g, '$1') }));
+}
+
+/** The read, as `OVERVIEW_READS` names it, that a drawn link comes from. */
+function sourceOf({ section, name, leads }: Awaited<ReturnType<typeof drawn>>[number]): string {
+  if (leads.includes('tab=invitations')) return 'Invitations';
+  if (leads.includes('tab=controls')) return 'Budgets';
+  if (leads.includes('tab=deployments')) return 'Deployments';
+  if (section === 'Access') return 'Accounts and roles';
+  if (section === 'Security') return name === 'Company SSO' ? 'Company SSO' : 'Sign-in policy';
+  if (section === 'Integrations') return 'GitHub status';
+  return section === 'LLM Gateway' ? 'Gateway totals' : section;
+}
+
 test(
   'Settings Overview matches the pages that own its figures',
   async () => {
     const fixture = loadFixture();
+    const { ingress } = fixture;
+    if (!ingress) throw new Error('WYRD_UI_BOARD is missing the recorded ingress');
     const api = await TenantApi.open(fixture);
     const tenant = api.tenant.key;
     const provider = await startProvider();
     try {
-      const [serving, cooling, refusing] = [unique('ov-serving'), unique('ov-cooling'), unique('ov-refusing')];
-      await provider.deploy(api, serving);
+      const { serving, refusing } = await needingAttention(api, provider);
+      const cooling = unique('ov-cooling');
       await provider.deploy(api, cooling);
-      const credential = unique('ov-revoked');
-      await api.ok('PUT', `/admin/gateway/provider-credentials/${credential}`, {
-        name: credential,
-        provider: 'openai',
-        source: { managed_secret: { secret: 'revoked before use' } },
-      });
-      await api.ok('PUT', `/admin/gateway/provider-deployments/${refusing}`, {
-        name: refusing,
-        adapter: 'openai',
-        auth: { bearer: { credential } },
-        capabilities: ['chat_completions'],
-      });
-      await api.ok('POST', `/admin/gateway/provider-credentials/${credential}/revoke`);
-      await api.ok('POST', '/admin/gateway/model-prices', {
-        model: { deployment: serving, model: 'm' },
-        currency: 'USD',
-        effective_at: '2020-01-01T00:00:00Z',
-        rates: [
-          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
-          { dimension: 'output_tokens', unit: '1m_tokens', price: '0' },
-        ],
-      });
-      await api.ok('PATCH', '/admin/gateway/governance-policy', {
-        limits: [],
-        budgets: [
-          { subject: 'tenant', target: 'all', period: 'calendar_month_utc', amount: '10', currency: 'USD' },
-          { subject: { role: { role_name: 'viewer' } }, target: 'all', period: 'calendar_day_utc', amount: '25', currency: 'USD', on_exhaustion: 'reject' },
-        ],
-      });
-      // One priced call spends $11 of $10, and one unpriced call has no known cost.
-      for (const model of ['m', 'spare']) expect((await callModel(api, `${serving}/${model}`)).status).toBe(200);
-      await callsRecorded(api, serving, 2);
-      type Controls = { quotas: Array<{ consumed: string | null; limit: string }> };
-      const spent = async () => ((await api.ok('GET', '/admin/gateway/views/controls')) as Controls).quotas.find(({ limit }) => Number(limit) === 10)?.consumed;
-      await expect.poll(async () => Number(await spent()), { timeout: 15_000 }).toBeGreaterThanOrEqual(11);
-      await invitedThroughRefusingRelay(api);
       const admin = await api.user('overview-admin');
+      type Usage = { from: string; to: string; total_bytes: number; totals: Array<{ source: string; bytes: number }>; storage: { stored_bytes: number; standalone_bytes: number } | null };
+      const today = new Date();
+      const month = [0, 1].map((ahead) => new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + ahead, 1)).toISOString());
+      const monthly = async () => (await api.ok('GET', `/usage?${new URLSearchParams({ from: month[0], to: month[1], granularity: 'day' })}`)) as Usage;
+      const before = await monthly();
 
       await journey(fixture, async (j) => {
-        type Usage = { from: string; to: string; total_bytes: number; totals: Array<{ source: string; bytes: number }>; storage: { stored_bytes: number; standalone_bytes: number } | null };
         type Gateway = { counts: { requests: number; failed: number; refused: number; unpriced: number }; costs: Array<{ amount: string; currency: string }> };
         type Invitations = { invitations: Array<{ delivery: string }> };
         type Counts = Record<'people' | 'services', { active: number; suspended: number }> & { roles: number };
@@ -4934,7 +4969,9 @@ test(
           const url = new URL((await item.getAttribute('href'))!, fixture.server);
           return [(await item.innerText()).split('\n').filter(Boolean).at(-1), `${url.pathname.split('/settings')[1]}${url.search}`];
         };
-        expect(await issue('1 invitation was not delivered')).toEqual(['People', '/people?tab=invitations']);
+        const undelivered = invited[0].invitations.filter(({ delivery }) => delivery === 'failed').length;
+        expect(undelivered).toBeGreaterThanOrEqual(1);
+        expect(await issue(undelivered === 1 ? '1 invitation was not delivered' : `${undelivered} invitations were not delivered`)).toEqual(['People', '/people?tab=invitations']);
         expect(await issue('Workspace monthly budget is exhausted')).toEqual(['All deployments · Still allowing calls', '/gateway?tab=controls&section=budgets']);
         expect(await issue(`${cooling} is cooling down`)).toEqual(['Deployments', `/gateway?tab=deployments&deployment=${cooling}`]);
         expect(await issue(`${refusing} is refusing calls`)).toEqual(['Deployments', `/gateway?tab=deployments&deployment=${refusing}`]);
@@ -4947,9 +4984,8 @@ test(
         // Access and security.
         const active = ({ active, suspended }: Counts['people']) => `${fmtNumber(active)} active${suspended ? ` · ${suspended} suspended` : ''}`;
         const pending = invited[0].invitations.length;
-        expect(invited[0].invitations.filter(({ delivery }) => delivery === 'failed')).toHaveLength(1);
         expect(await figure(j, 'Access', 'People')).toEqual({ value: active(counted[0].people), leads: '/people' });
-        expect(await figure(j, 'Access', 'Invitations')).toEqual({ value: `${pending} pending · 1 not delivered`, leads: '/people?tab=invitations' });
+        expect(await figure(j, 'Access', 'Invitations')).toEqual({ value: `${pending} pending · ${undelivered} not delivered`, leads: '/people?tab=invitations' });
         expect(await figure(j, 'Access', 'Roles')).toEqual({ value: String(counted[0].roles), leads: '/roles' });
         expect(await figure(j, 'Access', 'Service accounts')).toEqual({ value: active(counted[0].services), leads: '/service-accounts' });
         expect(await figure(j, 'Security', 'Company SSO')).toEqual({ value: 'Not set up', leads: '/sign-in' });
@@ -4957,21 +4993,38 @@ test(
         expect(await figure(j, 'Security', 'Password sign-in')).toEqual({ value: 'Allowed by policy', leads: '/sign-in' });
         expect(await figure(j, 'Integrations', 'GitHub')).toEqual({ value: 'Connected', leads: '/integrations' });
 
-        // Usage covers this UTC month and agrees with the full report for sources nothing else is writing to now.
+        // Usage covers this UTC month, and each named source shows the amount the launcher recorded for it.
         const [usage] = usages;
-        const now = new Date();
-        expect(Date.parse(usage.from)).toBe(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-        expect(Date.parse(usage.to)).toBe(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
-        expect(usage.totals.filter(({ bytes }) => bytes > 0).length).toBeGreaterThanOrEqual(2);
+        expect([usage.from, usage.to].map(Date.parse)).toEqual(month.map(Date.parse));
+        const recorded = Object.values(ingress);
+        const shown = (await drawn(j)).filter(({ section }) => section === 'Usage').map(({ name, value }) => [name, value]);
+        expect(shown).toEqual([
+          ['Accepted this month', fmtBytes(recorded.reduce((sum, bytes) => sum + bytes, 0))],
+          ['Traces', fmtBytes(ingress.traces)],
+          ['Logs', fmtBytes(ingress.logs)],
+          ['Metrics', fmtBytes(ingress.metrics)],
+          ['Verification evidence', fmtBytes(ingress.verification)],
+          ['Gateway', fmtBytes(ingress.gateway)],
+          ['Custom data', fmtBytes(ingress.custom_data)],
+          ['Other managed data', fmtBytes(ingress.other_managed)],
+          ['Storage now · All periods', fmtBytes(usage.storage!.stored_bytes)],
+        ]);
+        expect(await figure(j, 'Usage', 'Accepted this month')).toMatchObject({ leads: '/usage' });
+        expect(await figure(j, 'Usage', 'Storage now · All periods')).toMatchObject({ leads: '/usage' });
+        // Ingress only grows, so to the byte each answer lies between the full reports read before and after it:
+        // equal to both for a source nothing wrote to meanwhile.
+        const after = await monthly();
+        const bytesOf = ({ totals }: Usage) => Object.fromEntries(totals.map(({ source, bytes }) => [source, bytes]));
+        const [low, summary, high] = [before, usage, after].map(bytesOf);
+        for (const each of [low, summary, high]) expect(Object.keys(each).toSorted()).toEqual(Object.keys(ingress).toSorted());
+        for (const [source, bytes] of Object.entries(ingress)) {
+          expect(low[source], source).toBeGreaterThanOrEqual(bytes);
+          expect(summary[source], source).toBeGreaterThanOrEqual(low[source]);
+          expect(summary[source], source).toBeLessThanOrEqual(high[source]);
+        }
         expect(usage.totals.reduce((sum, { bytes }) => sum + bytes, 0)).toBe(usage.total_bytes);
         expect(usage.storage?.standalone_bytes).toBeGreaterThan(0);
-        const report = (await api.ok('GET', `/usage?${new URLSearchParams({ from: usage.from, to: usage.to, granularity: 'day' })}`)) as Usage;
-        expect(report.storage).toEqual(usage.storage);
-        for (const { source, bytes } of report.totals) expect(bytes, source).toBeGreaterThanOrEqual(usage.totals.find((each) => each.source === source)?.bytes ?? 0);
-        expect(await figure(j, 'Usage', 'Accepted this month')).toEqual({ value: fmtBytes(usage.total_bytes), leads: '/usage' });
-        expect(await figure(j, 'Usage', 'Storage now · All periods')).toEqual({ value: fmtBytes(usage.storage!.stored_bytes), leads: '/usage' });
-        const shown = await region(j, 'Usage').getByRole('link').allInnerTexts();
-        expect(shown.slice(1, -1).map((text) => text.split('\n').filter(Boolean).at(-1))).toEqual(usage.totals.map(({ bytes }) => fmtBytes(bytes)));
+        expect(after.storage).toEqual(usage.storage);
 
         // Gateway covers the same seven days its own page opens on.
         const [{ from, to, section }] = windows;
@@ -5033,6 +5086,16 @@ test(
     await api.ok('PUT', `/access/roles/${role}`, {
       operations: ['gateway', 'bifrost_query', 'github_connections', 'table_expiration'].map((resource) => ({ resource, action: 'read' })),
     });
+    const provider = await startProvider();
+    onTestFinished(async () => {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [] });
+      await provider.close();
+    });
+    await needingAttention(api, provider);
+    // A cooldown would end between two loads and change what they show.
+    type Deployments = { deployments: Array<{ cooling_down: boolean }> };
+    const cooling = async () => ((await api.ok('GET', '/admin/gateway/views/deployments')) as Deployments).deployments.some(({ cooling_down }) => cooling_down);
+    await expect.poll(cooling, { timeout: 45_000 }).toBe(false);
     const [admin, reader] = [await api.user('overview-cost'), await api.user('overview-reader', [{ role, scope: 'all' }])];
     const settle = async (j: Journey) => {
       await waitVisible(region(j, 'LLM Gateway'));
@@ -5046,6 +5109,7 @@ test(
       await settle(j);
     };
 
+    let whole: Awaited<ReturnType<typeof drawn>> = [];
     await journey(fixture, async (j) => {
       await j.signIn(admin.username, settings);
       await settle(j);
@@ -5074,12 +5138,15 @@ test(
       expect(j.recorder.byCategory('product')).toEqual([]);
       j.recorder.assertSessionBudget(0);
 
-      // Refusing any one read takes only its own answer away, and asks again for none.
+      // Refusing any one read takes away what it supplied and nothing else, and asks again for none.
+      whole = await drawn(j);
+      expect([...new Set(whole.map(sourceOf))].toSorted()).toEqual(OVERVIEW_READS.map(([, , what]) => what).toSorted());
       for (const [method, path, what] of OVERVIEW_READS) {
         const match = path === '/usage/summary' ? requestTo(method, `${tenant}${path}`) : requestTo(method, path);
         const refusal = await intercept(j.page, match, answerProblem(403, 'WYRD_PERMISSION_403_DENIED_RBAC'));
         await cold(j);
         expect(await j.page.getByText(/requires|unavailable/).allInnerTexts(), what).toEqual([`${what}: requires more access`]);
+        expect(await drawn(j), what).toEqual(whole.filter((each) => sourceOf(each) !== what));
         expect(refusal.hits(), what).toBe(1);
         expect(overviewRoutes(j, tenant), what).toEqual(EXPECTED_ROUTES);
         await refusal.stop();
@@ -5118,9 +5185,8 @@ test(
         'Sign-in policy: requires identity_connections:write',
         'Usage: requires usage:read',
       ]);
-      expect((await figure(j, 'Integrations', 'GitHub')).value).toBe('Connected');
-      await waitVisible(region(j, 'LLM Gateway').getByRole('link', { name: /^Requests/ }));
-      expect(await region(j, 'Needs attention').getByText(/invitation/i).count()).toBe(0);
+      const permitted = ['Deployments', 'Budgets', 'Data expiration', 'GitHub status', 'Gateway totals'];
+      expect(await drawn(j)).toEqual(whole.filter((each) => permitted.includes(sourceOf(each))));
       expect(overviewRoutes(j, tenant)).toEqual(EXPECTED_ROUTES);
       await captureEverywhere(j, 'workspace-overview-restricted', region(j, 'Needs attention'));
     });

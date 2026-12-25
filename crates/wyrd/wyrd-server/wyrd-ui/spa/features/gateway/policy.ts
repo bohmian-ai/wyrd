@@ -137,9 +137,18 @@ export function budgetQuota(quotas: readonly GatewayQuotaView[], budget: Gateway
   return quotas.find(({ scope }) => 'budget' in scope && budgetKey(scope.budget) === key);
 }
 
-/** The share of `budget` its known cost has used, at least 1 once exhausted; null while the cost is unknown. */
-export function spentShare(budget: GatewayBudget, quota: GatewayQuotaView | undefined): number | null {
-  return quota?.consumed == null ? null : Number(quota.consumed) / Number(budget.amount);
+/**
+ * Whether the known cost has reached `budget`; false while the cost is unknown.
+ * Compared digit for digit, because a float cannot tell apart amounts the server can.
+ */
+export function isExhausted(budget: GatewayBudget, quota: GatewayQuotaView | undefined): boolean {
+  if (quota?.consumed == null) return false;
+  // The server keeps at most 64 characters of an amount, so 64 places hold every fraction.
+  const units = (amount: string) => {
+    const [whole, fraction = ''] = amount.split('.');
+    return BigInt(whole + fraction.padEnd(64, '0'));
+  };
+  return units(quota.consumed) >= units(budget.amount);
 }
 
 /** An amount a budget may have: a positive plain decimal of any precision the server stores. */

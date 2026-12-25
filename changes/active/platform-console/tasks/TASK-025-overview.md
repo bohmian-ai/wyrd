@@ -26,8 +26,8 @@ Base `1a87910fa`. No migration, API route or contract was added or changed, so `
 
 | Item | Proof |
 | --- | --- |
-| 1 | `Settings Overview matches the pages that own its figures` (Board): real Gateway calls, two nonzero ingress sources, stored standalone objects and an invitation the server recorded as undelivered because its mail relay refused the connection. It compares the displayed figures with the page's own answers, those answers with the full Usage report and the Gateway counts and costs sections, and checks both time windows, every link, the four kinds of attention item and the Account page. |
-| 1, refusals | `Settings Overview reads once and refuses each section alone` (Board) refuses each of the ten reads in turn and expects only that answer to disappear. A role without the permissions for five of them gets the server's own refusals beside the sections it may read. With invitations, budgets and deployments all refused, the page says they could not be checked. |
+| 1 | `Settings Overview matches the pages that own its figures` (Board): real Gateway calls, a different known amount of ingress for each of the seven sources, stored standalone objects and an invitation the server recorded as undelivered because its mail relay refused the connection. It compares each named source and the total with the recorded amounts, the page's answers with the full Usage report and the Gateway counts and costs sections, and checks both time windows, every link, the four kinds of attention item and the Account page. |
+| 1, refusals | `Settings Overview reads once and refuses each section alone` (Board) refuses each of the ten reads in turn and expects every other figure, link and attention item to stay unchanged. A role without the permissions for five of them gets the server's own refusals beside the sections it may read. With invitations, budgets and deployments all refused, the page says they could not be checked. |
 | 2, browser | The same case: one session read, then ten reads that overlap in one wave, and no other request. Every request the page sends is counted, the shell's included, so an added read fails the case. A fresh return reads nothing. A failing read sends two automatic retries, then one on Retry, and no sibling is read again. |
 | 2, server | `pg_principal_roles::console_overview_owner_costs` pins the reads below at 1 and 50 rows, then issues all ten together. |
 | VIS-1 | Both cases capture the page at 1440, 1280 and 390 in both themes, compared with `design/new_style/workspace-overview`. |
@@ -60,9 +60,21 @@ Base `1a87910fa`. No migration, API route or contract was added or changed, so `
 
 ### Moved with the change
 
-- Usage source labels, deployment status, budget share, GitHub state labels and the retention in force each have one definition, shared with the page that owns them.
+- Usage source labels, deployment status, budget exhaustion, GitHub state labels and the retention in force each have one definition, shared with the page that owns them.
 - The lock probe moved from the Scribe usage test to `wyrd_testing::lock_waits`, and that test uses it there.
 - Two Account cases opened Account through the rail's Settings link and now use the account menu; the visual case expects the rail to open Overview. The warm-return case also waits for Registry's own read before it measures the return.
+
+### Review corrections
+
+The first independent review of `770aada23` returned `FIX_REQUIRED` with three findings.
+
+| Finding | Correction | What fails if it returns |
+| --- | --- | --- |
+| A spend just below its budget was called exhausted, because both amounts were rounded to floats | `isExhausted` in `spa/features/gateway/policy.ts` compares the decimal text exactly. Overview and Controls both use it. Floats remain only in the Controls meter, percentage and remaining tooltip. | `a budget is exhausted once its known cost reaches it, to the last digit` covers `100000` against `100000.000000000001`, equality, one digit over, whole amounts past 2^53 and unknown cost. |
+| Usage proof accepted understated or missing sources and ignored labels | The launcher records 2 to 8 GiB of ingress, a different amount per source. The case expects all seven label and amount pairs and their total. Each source must also lie, to the byte, between full reports read before and after the page. | A swapped label, a missing source or an understated amount. Other journeys may write a few MiB to this tenant. That does not change the displayed decimal place, and a source nobody wrote to must match both reports exactly. |
+| Refusal proof did not check that permitted sections survived | The case records every figure, value, link and attention item on an unrefused page and checks that each of the ten reads supplies at least one. Each refusal must leave exactly the others, in order. The restricted role is held to the same list. | Any refusal that hides or changes another read's figure, including Usage refused beside Gateway totals and the reverse. |
+
+The recorded ingress enters through the outbox emitter Scribe uses when it publishes. Metering of real writes stays covered by the Scribe usage tests.
 
 ### Commands
 
@@ -76,4 +88,14 @@ mise run fmt:check
 mise exec -- git diff --check
 ```
 
-All passed.
+All passed. After the review corrections, these passed again:
+
+```text
+mise run ui:check
+flock /tmp/wyrd-identity-providers.lock env WYRD_UI_VISUAL_OUT_DIR=/tmp/t025-shots WYRD_UI_BOARD_FILTER='^Settings Overview|^Gateway controls' mise run test:board:ui
+mise exec -- cargo clippy --locked -p wyrd-testing --all-targets -- -D warnings
+mise run fmt:check
+mise exec -- git diff --check
+```
+
+The server statement journeys were not repeated, because no server code changed.

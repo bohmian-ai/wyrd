@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import { ROWS } from '@spa/components/settings/controls';
 import { Button, FOCUS, Section, cn } from '@spa/components/ui/core';
-import { budgetQuota, deploymentStatus, spentShare, targetLabel } from '@spa/features/gateway/policy';
+import { budgetQuota, deploymentStatus, isExhausted, targetLabel } from '@spa/features/gateway/policy';
 import { GITHUB_STATES } from '@spa/features/repositories/readiness';
 import type { GatewayPolicySubject, PrincipalStatusCounts } from '@spa/generated/contracts';
 import { inForce } from '@spa/lib/expiration';
@@ -114,7 +114,7 @@ export default function OverviewPage() {
         ]
       : []),
     ...(policies?.budgets ?? []).flatMap((budget, index): Issue[] => {
-      if ((spentShare(budget, budgetQuota(policies?.quotas ?? [], budget)) ?? 0) < 1) return [];
+      if (!isExhausted(budget, budgetQuota(policies?.quotas ?? [], budget))) return [];
       const period = budget.period === 'calendar_day_utc' ? 'daily' : 'monthly';
       return [
         {

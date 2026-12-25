@@ -55,7 +55,7 @@ pub(crate) struct Effect {
     pub(crate) size_bytes: i64,
     /// When it was confirmed.
     pub(crate) recorded_at: DateTime<Utc>,
-    /// The recorder that saw it.
+    /// The recorder whose clock stamped it, nil for the database's.
     pub(crate) recorder: Uuid,
     /// When it was issued; the backend applied it between this and
     /// [`Self::recorded_at`].

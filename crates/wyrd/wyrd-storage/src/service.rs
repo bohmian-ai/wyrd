@@ -686,8 +686,8 @@ struct Completion {
 ///
 /// The inventory fact is reserved before the backend commit, so a full
 /// inventory refuses the completion before anything changes, and staged
-/// once the completion is durable, stamped with its commit instant so a
-/// replay stages the identical intake fact. The returned acknowledgement is
+/// once the completion is durable, stamped with the session's creation and
+/// commit instants so a replay on any server stages the identical intake fact. The returned acknowledgement is
 /// the caller's to wait for.
 ///
 /// # Errors
@@ -749,6 +749,7 @@ async fn finish_upload(
                 sse_marker: stored.sse_marker.clone(),
                 intake_id: Some(upload_id),
                 recorded_at: Some(completed_at),
+                began_at: Some(row.created_at),
             },
         ));
     }

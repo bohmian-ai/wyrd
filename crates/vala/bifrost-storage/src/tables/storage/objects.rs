@@ -34,9 +34,10 @@ use wyrd_spec::vala::api::PhysicalLayoutWire;
 /// content is never ingress, and storage accounting reads each physical
 /// object's latest recorded state. `recorded_at`
 /// is the confirmed-effect instant, preserved by a replayed intake.
-/// `began_at` is when the server issued the mutation and `recorder_id` the
-/// server incarnation that did, which together tell whether two effects on one
-/// object have a provable order. Only the
+/// `began_at` is an instant before which the mutation cannot have happened and
+/// `recorder_id` the server incarnation whose clock stamped both, nil for the
+/// database's, which together tell whether two effects on one object have a
+/// provable order. Only the
 /// server writes the table; Gate refuses public appends.
 pub struct ObjectsTable;
 

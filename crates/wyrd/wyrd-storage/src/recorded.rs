@@ -493,7 +493,9 @@ impl PendingObject {
     ///
     /// The fact is stamped `detail.recorded_at`, else now, and stamped
     /// unresolved when `detail` names no attribution. It began when the
-    /// mutation did, or at that stamp when the stamp is earlier.
+    /// mutation did, or at that stamp when the stamp is earlier; a fact whose
+    /// `detail.began_at` the database stamped takes nothing from this
+    /// recorder, so any server replays it identically.
     pub fn confirm(
         self,
         state: ObjectState,
@@ -502,6 +504,9 @@ impl PendingObject {
     ) -> Option<ObjectAck> {
         let slots = self.slots.0?;
         let recorded_at = detail.recorded_at.unwrap_or_else(Utc::now);
+        let (recorder_id, began_at) = detail
+            .began_at
+            .map_or((self.recorder.id, self.began_at), |at| (Uuid::nil(), at));
         let fact = ObjectFact {
             storage_path: self.path.to_string(),
             backend: self.backend,
@@ -509,8 +514,8 @@ impl PendingObject {
             origin: self.located.origin,
             state,
             recorded_at,
-            recorder_id: self.recorder.id,
-            began_at: self.began_at.min(recorded_at),
+            recorder_id,
+            began_at: began_at.min(recorded_at),
             card_uid: self.located.card_uid,
             relative_path: self.located.relative_path,
             detail: ObjectDetail {
@@ -1136,6 +1141,42 @@ pub(crate) mod tests {
         );
         assert_eq!(fact.detail.upload_id.as_deref(), Some("u1"));
         assert_eq!(fact.detail.attribution, Some(Attribution::unresolved()));
+    }
+
+    /// A completed upload replayed on another server stages the identical
+    /// fact, which its fixed batch identity requires, and names the
+    /// database's clock rather than either server's.
+    ///
+    /// # Panics
+    /// Panics when the two facts differ or name a server's recorder.
+    #[test]
+    fn a_completion_replayed_by_another_server_is_the_identical_fact() {
+        let path = file_path(DataTenantId::new_v7(), "u1");
+        let completed_at = Utc::now() - chrono::TimeDelta::minutes(1);
+        let created_at = completed_at - chrono::TimeDelta::minutes(5);
+        let facts = [recorded(1), recorded(1)].map(|(store, captured)| {
+            store
+                .reserve(&path, ObjectState::Completed)
+                .expect("a slot is free")
+                .expect("a File path is recorded")
+                .confirm(
+                    ObjectState::Completed,
+                    5,
+                    ObjectDetail {
+                        intake_id: Some("u1".to_owned()),
+                        recorded_at: Some(completed_at),
+                        began_at: Some(created_at),
+                        ..ObjectDetail::default()
+                    },
+                )
+                .expect("the fact is staged");
+            captured.facts().remove(0)
+        });
+        assert_eq!(facts[0], facts[1]);
+        assert_eq!(
+            (facts[0].recorder_id, facts[0].began_at),
+            (Uuid::nil(), created_at)
+        );
     }
 
     /// Multipart parts are never objects: only a confirmed completion

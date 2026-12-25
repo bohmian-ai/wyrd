@@ -129,6 +129,11 @@ pub struct ObjectDetail {
     /// The durable confirmed-effect instant an owner already holds, such as
     /// a completed upload's commit time, so a replayed fact is identical.
     pub recorded_at: Option<DateTime<Utc>>,
+    /// The database's instant before which the mutation cannot have happened,
+    /// such as an upload session's creation. Set only beside a `recorded_at`
+    /// the database also stamped: every replay of the fact is then identical
+    /// whichever server records it.
+    pub began_at: Option<DateTime<Utc>>,
 }
 
 /// One confirmed physical lifecycle effect on one managed object.
@@ -151,8 +156,8 @@ pub struct ObjectFact {
     /// The confirmed-effect instant, preserved when the same effect is
     /// recorded again.
     pub recorded_at: DateTime<Utc>,
-    /// The recorder that saw the effect, whose clock ordered it: only its own
-    /// effects are ordered by their instants alone.
+    /// The recorder whose clock stamped the effect, nil for the database's:
+    /// only effects on one clock are ordered by their instants alone.
     pub recorder_id: Uuid,
     /// When the mutation was issued, never after `recorded_at`: the backend
     /// applied it somewhere between the two.

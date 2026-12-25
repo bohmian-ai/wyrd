@@ -1,0 +1,12 @@
+[package]
+name = "wyrd-quickstart"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wyrd-ai = { version = "=0.4.2", features = ["otel"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+serde = { version = "1", features = ["derive"] }
+schemars = "1.2"
+tracing = "0.1"

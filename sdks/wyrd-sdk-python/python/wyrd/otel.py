@@ -342,13 +342,13 @@ def _start_telemetry(
         from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
     except ImportError as missing:
         raise ImportError(_EXPORTER_EXTRA) from missing
-    from opentelemetry._logs._internal import ProxyLoggerProvider
     from opentelemetry.metrics._internal import _ProxyMeterProvider
 
     if not (
         isinstance(_otel_trace.get_tracer_provider(), _otel_trace.ProxyTracerProvider)
         and isinstance(metrics.get_meter_provider(), _ProxyMeterProvider)
-        and isinstance(_logs.get_logger_provider(), ProxyLoggerProvider)
+        # Compared by name: OpenTelemetry 1.46 moved this private class to another module.
+        and type(_logs.get_logger_provider()).__name__ == "ProxyLoggerProvider"
     ):
         return None
     attributes = {"service.name": service_name, "service.version": service_version}

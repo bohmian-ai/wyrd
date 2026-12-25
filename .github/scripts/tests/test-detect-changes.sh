@@ -240,6 +240,9 @@ check_selection "Python example runs Python checks" "full_gate=false python=true
 check_selection "docs example Card runs every language's journeys" \
   "full_gate=false docs=true python=true typescript=true ci_lanes~test:examples ci_lanes~py:test:integration ci_lanes~ts:test:integration" \
   "examples/setup-check/no-refund-promise.yaml"
+check_selection "quickstart file runs the published starter, its console page, and server packaging" \
+  "full_gate=false ui=true package_server=true ci_lanes~test:quickstarts ci_lanes~test:board:ui ci_lanes~test:examples" \
+  "examples/quickstarts/python/table.py"
 check_selection "docs example Rust program runs the examples journeys only" \
   "full_gate=false python=false typescript=false ci_lanes~test:examples ci_lanes~check:examples" \
   "examples/setup-check/check.rs"
@@ -320,7 +323,7 @@ rust:gateway: test:gateway:gate (cache test)
 rust:bifrost: test:bifrost:gate (cache test)
 storage: test:storage:matrix (cache test)
 python: py:test:integration (cache test)
-typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey test:identity:ui test:rust-sdk:journey test:local-dev:journey test:examples (cache journeys-typescript, saves cache, on RunsOn)" \
+typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey test:identity:ui test:rust-sdk:journey test:local-dev:journey test:quickstarts test:examples (cache journeys-typescript, saves cache, on RunsOn)" \
   "$(jobs_for crates/wyrd/wyrd-server/src/state.rs)"
 
 # The complete gate runs every gate shard in mise.toml exactly once: six hosted

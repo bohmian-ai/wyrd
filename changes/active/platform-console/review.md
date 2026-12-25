@@ -235,3 +235,16 @@ Merged cleanly with `8eaa353205` and reverified `codegen:check`, `ui:check`,
 `ui:build:spa`, `fmt:check`, clippy on touched crates, and
 `pg_openapi_contract`. Evidence is recorded in
 [TASK-028-cleanup.md](tasks/TASK-028-cleanup.md).
+
+## TASK-015 · Guides
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+closed Findings 1, 3, and 4 on candidate `d396576b81` (base `deb0346c38`,
+Round-1 `dae8a1b4cc`), and Finding 2 (pre-release `0.4.2` starter verification
+against local workspace artifacts under `RT-7`) was reconciled in
+maintainer-approved PR `#274` (`95d82d7e82`). Verified single-pass trusted
+origin substitution, published starter configuration isolation, keyboard and
+visual study checks, and runnable Python/TypeScript/Rust/YAML quickstarts.
+Merged cleanly with `64e3e3c08a` and reverified focused post-merge checks;
+`test:examples` remains tracked as an integrated acceptance obligation.
+Evidence is recorded in [TASK-015-guides.md](tasks/TASK-015-guides.md).

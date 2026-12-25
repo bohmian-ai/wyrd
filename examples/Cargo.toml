@@ -78,6 +78,22 @@ path = "author-in-code/author.rs"
 name = "support_desk"
 path = "support-desk/rust/main.rs"
 
+[[bin]]
+name = "quickstart_verify"
+path = "quickstarts/rust/src/bin/verify.rs"
+
+[[bin]]
+name = "quickstart_native"
+path = "quickstarts/rust/src/bin/native.rs"
+
+[[bin]]
+name = "quickstart_table"
+path = "quickstarts/rust/src/bin/table.rs"
+
+[[bin]]
+name = "quickstart_telemetry"
+path = "quickstarts/rust/src/bin/telemetry.rs"
+
 [dependencies]
 anyhow = "1"
 axum = { workspace = true }
@@ -88,7 +104,7 @@ schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 wyrd-ai = { path = "../sdks/wyrd-sdk-rust", features = ["otel"] }

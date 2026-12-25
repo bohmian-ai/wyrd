@@ -58,6 +58,7 @@ import {
   type UsageSearch,
   type VerifySearch,
 } from './lib/investigation';
+import { parseGuideSearch } from './features/guides/guide-search';
 import { parseDirectorySearch } from './features/platform/directory-search';
 import { parsePerformanceSearch, parseServerTraceSearch } from './features/platform/performance-search';
 import { selectedSessionQueryOptions } from './lib/queries';
@@ -339,6 +340,15 @@ export function createSpaRouter(controller: SessionController) {
         {() => tenantHomeEntry.render({})}
       </ValidatedSearch>
     ),
+  });
+
+  const guidesEntry = createGuardedLoader(() => import('./features/guides/GuidesPage'), getRouter);
+  const tenantGuidesRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/getting-started',
+    validateSearch: parseGuideSearch,
+    beforeLoad: guidesEntry.guard,
+    component: () => guidesEntry.render({}),
   });
 
   const verifyEntry = createGuardedLoader(() => import('./features/verify/VerifyPage'), getRouter);
@@ -756,6 +766,7 @@ export function createSpaRouter(controller: SessionController) {
     tenantContactVerifyRoute,
     tenantLayoutRoute.addChildren([
       tenantHomeRoute,
+      tenantGuidesRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
       tenantPeopleRoute,

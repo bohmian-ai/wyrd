@@ -147,6 +147,8 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Metrics lifecycle cross-tab logout and Back",
     "Investigation transport retries and cancellation",
     "Verify budgets independent support and probe sensitivity",
+    "Getting started published files and return",
+    "Getting started holds the approved study and works by keyboard",
     "Registry exact Card links and version bindings",
     "Registry file previews and downloads",
     "Registry Service charts and scoped Verify",

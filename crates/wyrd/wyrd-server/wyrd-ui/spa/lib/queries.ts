@@ -24,6 +24,8 @@ import type {
   CurrentUserProfile,
   DashboardDefinition,
   DashboardExecution,
+  DestinationPage,
+  DestinationView,
   DiscoveryPage,
   ExecuteAnalyticsRequest,
   ExecuteDashboardDefinitionRequest,
@@ -150,6 +152,7 @@ import {
   getExecutionPublicationText,
   getExecutionReview,
   getExecutionState,
+  getDestination,
   getGatewayControlsView,
   getGatewayDeploymentsView,
   getGatewayOverviewView,
@@ -167,6 +170,7 @@ import {
   getUsage,
   listAnalyticsAssets,
   listBifrostTables,
+  listDestinations,
   listInvitations,
   listOperatorConnections,
   listPrincipalCredentials,
@@ -298,6 +302,12 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'secrets', owner, after ?? ''] as const,
   providerCredential: (tenantKey: string, viewerId: string, name: string) =>
     ['tenant', tenantKey, viewerId, 'secrets', 'provider', { name }] as const,
+  /** Every cached destination page and detail. */
+  destinationsPrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'destinations'] as const,
+  destinations: (tenantKey: string, viewerId: string, after: string | null) =>
+    ['tenant', tenantKey, viewerId, 'destinations', 'page', after ?? ''] as const,
+  destination: (tenantKey: string, viewerId: string, id: string) =>
+    ['tenant', tenantKey, viewerId, 'destinations', 'one', id] as const,
   /** Every cached page of table expirations. */
   tableExpirationsPrefix: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'expiration', 'tables'] as const,
@@ -649,6 +659,27 @@ export function operatorConnectionsQueryOptions(tenantKey: string, viewerId: str
     queryKey: queryKeys.secrets(tenantKey, viewerId, 'operator', after),
     queryFn: ({ signal }): Promise<OperatorConnectionPage> =>
       listOperatorConnections(tenantKey, { limit: SECRET_PAGE_LIMIT, after }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Rows one page of notification destinations lists. */
+const DESTINATION_PAGE_LIMIT = 50;
+
+/** One page of notification destinations, each with its whole configuration. */
+export function destinationsQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
+  return queryOptions({
+    queryKey: queryKeys.destinations(tenantKey, viewerId, after),
+    queryFn: ({ signal }): Promise<DestinationPage> => listDestinations(tenantKey, { limit: DESTINATION_PAGE_LIMIT, after }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One notification destination, for a link to one beyond the listed page. */
+export function destinationQueryOptions(tenantKey: string, viewerId: string, id: string) {
+  return queryOptions({
+    queryKey: queryKeys.destination(tenantKey, viewerId, id),
+    queryFn: ({ signal }): Promise<DestinationView> => getDestination(tenantKey, id, signal),
     ...CACHE_TIERS.settings,
   });
 }

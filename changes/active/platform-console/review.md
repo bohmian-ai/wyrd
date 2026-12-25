@@ -190,3 +190,18 @@ Board UI (`Repositories|Reviews`, 7/7). Merged cleanly with `95d82d7e82` and
 reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
 `docs:check`, and clippy on touched crates. Evidence is recorded in
 [TASK-018-reviews.md](tasks/TASK-018-reviews.md).
+
+## TASK-016 · Destinations
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed Round-2 candidate `37e661595936acfa7de3255282c01fbc1a92a629` (base
+`deb0346c38`, Round-1 `a3c7183b27`) on all implementation, test, budget, and
+doc findings (`F2`–`F4` closed: invoke-only browser testing matrix, bounded
+100-row default destination pagination, populated 1-vs-50 HTTP/browser budgets
+with 20,300-row EXPLAIN, and `docs:check`). Finding 1 (`wyrd-peer` mTLS
+capture RPC allowlist for `bifrost.system.destination_tests`) was resolved by
+maintainer-approved PR `#274` (`95d82d7e82`) updating
+`architecture/wyrd-security-posture.md`. Merged cleanly with `1a87910faa` and
+reverified `codegen:check`, `ui:check`, `ui:build:spa`, `fmt:check`,
+`docs:check`, clippy on touched crates, and `pg_openapi_contract`. Evidence is
+recorded in [TASK-016-destinations.md](tasks/TASK-016-destinations.md).

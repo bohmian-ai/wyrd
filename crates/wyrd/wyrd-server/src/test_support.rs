@@ -165,6 +165,10 @@ pub fn shell_owners(
         Arc::clone(bifrost.scribe_outbox()),
         None,
         wyrd_server_verification::RuntimeLimits::default().execution_timeout,
+        wyrd_server_verification::operators::OperatorDelivery::new(
+            wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
+            wyrd_server_verification::operators::ProviderEndpoints::default(),
+        ),
     ));
     let auth = AuthHandles::new(
         Arc::clone(&postgres),

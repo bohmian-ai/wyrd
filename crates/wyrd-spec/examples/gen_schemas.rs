@@ -76,6 +76,10 @@ use wyrd_spec::card::service::{
 };
 use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
+use wyrd_spec::destination::{
+    CreateDestinationRequest, DestinationPage, DestinationQuery, DestinationTestRequest,
+    DestinationTestResult, UpdateDestinationRequest,
+};
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::experiment::{
@@ -704,6 +708,12 @@ fn contracts() -> Value {
         (OperatorConnectionView, Both, Output),
         (OperatorConnectionQuery, Spa, Input),
         (OperatorConnectionPage, Spa, Output),
+        (CreateDestinationRequest, Spa, Input),
+        (UpdateDestinationRequest, Spa, Input),
+        (DestinationQuery, Spa, Input),
+        (DestinationPage, Spa, Output),
+        (DestinationTestRequest, Spa, Input),
+        (DestinationTestResult, Spa, Output),
         (GithubConnectResponse, Both, Output),
         (GithubConnectionView, Both, Output),
         (GithubPullRequestReviewRequest, Sdk, Output),

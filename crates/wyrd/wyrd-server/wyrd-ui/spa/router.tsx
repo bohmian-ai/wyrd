@@ -594,6 +594,18 @@ export function createSpaRouter(controller: SessionController) {
     component: () => secretsEntry.render({}),
   });
 
+  const notificationsEntry = createGuardedLoader(() => import('./routes/tenant/NotificationsPage'), getRouter);
+  const tenantNotificationsRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/integrations/notifications',
+    validateSearch: (search: Record<string, unknown>) => ({
+      after: optionalText(search.after),
+      destination: optionalText(search.destination),
+    }),
+    beforeLoad: notificationsEntry.guard,
+    component: () => notificationsEntry.render({}),
+  });
+
   const expirationEntry = createGuardedLoader(() => import('./routes/tenant/ExpirationPage'), getRouter);
   const tenantExpirationRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -752,6 +764,7 @@ export function createSpaRouter(controller: SessionController) {
       tenantGatewayRoute,
       tenantSignInRoute,
       tenantSecretsRoute,
+      tenantNotificationsRoute,
       tenantExpirationRoute,
       tenantIntegrationsRoute,
       tenantUsageRoute,

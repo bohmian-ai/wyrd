@@ -2602,6 +2602,65 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: Value,
     },
+    /// No notification destination with this identity is visible to the
+    /// caller's workspace.
+    #[error("[WYRD_DESTINATION_404_NOT_FOUND] {message}")]
+    #[wyrd_error(
+        code = "WYRD_DESTINATION_404_NOT_FOUND",
+        status = 404,
+        title = "Notification destination not found",
+        remediation = "List GET /v1/tenants/{tenantKey}/destinations in the same workspace and retry with one of those destination IDs."
+    )]
+    DestinationNotFound {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// The workspace already has a destination of this name, or the
+    /// destination changed after the caller read it.
+    #[error("[WYRD_DESTINATION_409_CONFLICT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_DESTINATION_409_CONFLICT",
+        status = 409,
+        title = "Notification destination conflict",
+        remediation = "For a create, choose another name or PATCH the existing destination; for an edit or a test, read the destination again and retry with its current revision."
+    )]
+    DestinationConflict {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// A Card version still references the destination, so it cannot be removed.
+    #[error("[WYRD_DESTINATION_409_IN_USE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_DESTINATION_409_IN_USE",
+        status = 409,
+        title = "Notification destination in use",
+        remediation = "Remove the binding reference before deleting, or PATCH the destination to `disabled` to stop its deliveries."
+    )]
+    DestinationInUse {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
+    /// The workspace sent its allowed number of notification tests in the
+    /// current window; nothing was sent.
+    #[error("[WYRD_DESTINATION_429_TEST_ATTEMPTS] {message}")]
+    #[wyrd_error(
+        code = "WYRD_DESTINATION_429_TEST_ATTEMPTS",
+        status = 429,
+        title = "Too many notification tests",
+        remediation = "Wait `details.retry_after_seconds`, then send the test again."
+    )]
+    DestinationTestAttempts {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: Value,
+    },
     /// No Operator connection with this identity is visible to the caller's tenant.
     #[error("[WYRD_OPERATOR_404_CONNECTION_NOT_FOUND] {message}")]
     #[wyrd_error(
@@ -4689,6 +4748,10 @@ impl WyrdError {
             | Self::SpecInvalidOperator { message, details }
             | Self::SpecOperatorConnectionUnavailable { message, details }
             | Self::SpecDestinationUnavailable { message, details }
+            | Self::DestinationNotFound { message, details }
+            | Self::DestinationConflict { message, details }
+            | Self::DestinationInUse { message, details }
+            | Self::DestinationTestAttempts { message, details }
             | Self::OperatorConnectionNotFound { message, details }
             | Self::OperatorConnectionConflict { message, details }
             | Self::OperatorConnectionInvalid { message, details }

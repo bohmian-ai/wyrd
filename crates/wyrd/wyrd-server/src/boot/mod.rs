@@ -52,6 +52,7 @@ use wyrd_server_github::review_cache::{CodeReviewMetadata, CodeReviewObjects};
 use wyrd_server_mcp::Mcp;
 use wyrd_server_registry::storage::coverage::StorageProducer;
 use wyrd_server_verification::hosted::blocks::HostedBlocks;
+use wyrd_server_verification::operators::{OperatorDelivery, ProviderEndpoints};
 use wyrd_server_verification::{Verification, VerificationRuntime};
 /// External process dependencies prepared before the one Bifrost composition
 /// call: production builds them from the environment, and the test harness
@@ -707,11 +708,15 @@ impl AppState {
             } else {
                 None
             };
+            let endpoints = ProviderEndpoints::default();
+            #[cfg(any(test, feature = "test-support"))]
+            let endpoints = test_hooks.provider_endpoints.clone().unwrap_or(endpoints);
             let verification = Arc::new(Verification::new(
                 dependencies.postgres.wyrd().clone(),
                 Arc::clone(bifrost.scribe_outbox()),
                 blocks,
                 config.verification.runtime.execution_timeout,
+                OperatorDelivery::new(config.deployment_profile.screened_http(), endpoints),
             ));
             let github = config
                 .github

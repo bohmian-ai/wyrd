@@ -35,6 +35,7 @@ use wyrd_spec::card::operator::{
 };
 use wyrd_spec::card::verifier::VerificationBinding;
 use wyrd_spec::envelope::{Spec, SpecHash};
+use wyrd_spec::ids::DestinationTestId;
 use wyrd_spec::operator_connection::{
     ConnectionSecret, HttpsOrigin, OperatorConnectionConfig, OperatorConnectionStatus,
 };
@@ -60,6 +61,9 @@ use wyrd_server_outbox::ScribeOutbox;
 
 mod pager_duty;
 mod slack;
+mod test_send;
+
+pub use test_send::{DestinationTester, TestSendLimit};
 
 /// Audited operation name of one delivery attempt.
 const DELIVER: &str = "verification.reaction.deliver";
@@ -267,7 +271,11 @@ impl OperatorWorker {
             Ok(action) => action,
             Err(attempt) => return attempt,
         };
-        let (secret, origin) = match self.credential(tenant, &action).await {
+        let credentials = CredentialOpener {
+            postgres: &self.postgres,
+            secrets: &self.secrets,
+        };
+        let (secret, origin) = match credentials.open(tenant, &action).await {
             Ok(Some((secret, origin))) => (Some(secret), origin),
             Ok(None) => (None, None),
             Err(attempt) => return attempt,
@@ -407,6 +415,56 @@ impl OperatorWorker {
         .map_err(|_| refused())
     }
 
+    /// Apply one attempt's fenced settlement and return its telemetry label.
+    ///
+    /// A retry waits the server backoff for this attempt number, or longer
+    /// when the provider asked; Postgres clips the next attempt to the
+    /// dispatch deadline and fails the row once the budget or deadline is
+    /// spent.
+    ///
+    /// # Errors
+    /// Returns [`SqlError`] when the tenant transaction or settlement fails.
+    async fn settle(
+        &self,
+        tenant: DataTenantId,
+        dispatch: &ClaimedDispatch,
+        attempt: Attempt,
+    ) -> Result<&'static str, SqlError> {
+        let lease = dispatch.lease;
+        let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let outcome = match attempt {
+            Attempt::Delivered => settled(self.queue.deliver(&mut conn, lease).await?, "delivered"),
+            Attempt::Terminal(error) => {
+                settled(self.queue.fail(&mut conn, lease, &error).await?, "failed")
+            }
+            Attempt::Release => settled(self.queue.release(&mut conn, lease).await?, "released"),
+            Attempt::Retry { error, retry_after } => {
+                let backoff = self.limits.operator_backoff(dispatch.attempt);
+                let delay = retry_after.map_or(backoff, |after| after.max(backoff));
+                match self.queue.retry(&mut conn, lease, &error, delay).await? {
+                    RetryOutcome::Scheduled(_) => "retrying",
+                    RetryOutcome::Exhausted => "failed",
+                    RetryOutcome::StaleLease => "stale_lease",
+                }
+            }
+        };
+        conn.commit().await?;
+        Ok(outcome)
+    }
+}
+
+/// Opener of the stored connection credential one send attaches.
+///
+/// The worker and the notification test share it, so both resolve credentials
+/// here and nowhere else.
+struct CredentialOpener<'a> {
+    /// Wyrd Postgres owner of the stored connections.
+    postgres: &'a WyrdPostgres,
+    /// Credential owner that opens their sealed secrets.
+    secrets: &'a OperatorSecrets,
+}
+
+impl CredentialOpener<'_> {
     /// Re-check the connection authority and decrypt the latest credential.
     ///
     /// Returns the credential with the connection's stored `http` origin
@@ -420,7 +478,7 @@ impl OperatorWorker {
     /// Returns a terminal [`CONNECTION_UNAVAILABLE`] or [`CREDENTIAL_INVALID`],
     /// or a retry [`CREDENTIAL_STORE_UNAVAILABLE`] when Postgres or the key
     /// provider is unavailable.
-    async fn credential(
+    async fn open(
         &self,
         tenant: DataTenantId,
         action: &OperatorAction,
@@ -479,43 +537,6 @@ impl OperatorWorker {
             Attempt::terminal(CREDENTIAL_INVALID, "the stored credential is malformed")
         })?;
         Ok(Some((secret, origin)))
-    }
-
-    /// Apply one attempt's fenced settlement and return its telemetry label.
-    ///
-    /// A retry waits the server backoff for this attempt number, or longer
-    /// when the provider asked; Postgres clips the next attempt to the
-    /// dispatch deadline and fails the row once the budget or deadline is
-    /// spent.
-    ///
-    /// # Errors
-    /// Returns [`SqlError`] when the tenant transaction or settlement fails.
-    async fn settle(
-        &self,
-        tenant: DataTenantId,
-        dispatch: &ClaimedDispatch,
-        attempt: Attempt,
-    ) -> Result<&'static str, SqlError> {
-        let lease = dispatch.lease;
-        let mut conn = self.postgres.tenant_conn(tenant).await?;
-        let outcome = match attempt {
-            Attempt::Delivered => settled(self.queue.deliver(&mut conn, lease).await?, "delivered"),
-            Attempt::Terminal(error) => {
-                settled(self.queue.fail(&mut conn, lease, &error).await?, "failed")
-            }
-            Attempt::Release => settled(self.queue.release(&mut conn, lease).await?, "released"),
-            Attempt::Retry { error, retry_after } => {
-                let backoff = self.limits.operator_backoff(dispatch.attempt);
-                let delay = retry_after.map_or(backoff, |after| after.max(backoff));
-                match self.queue.retry(&mut conn, lease, &error, delay).await? {
-                    RetryOutcome::Scheduled(_) => "retrying",
-                    RetryOutcome::Exhausted => "failed",
-                    RetryOutcome::StaleLease => "stale_lease",
-                }
-            }
-        };
-        conn.commit().await?;
-        Ok(outcome)
     }
 }
 
@@ -727,6 +748,40 @@ impl OperatorDelivery {
                 CREDENTIAL_INVALID,
                 "the stored credential does not fit the Operator's provider",
             ),
+        }
+    }
+
+    /// Send the fixed synthetic test message to `channel`, once.
+    ///
+    /// Only the target's routing and severity are used: its templates are not
+    /// rendered, so the message carries no verification data.
+    ///
+    /// Never fails: every failure is classified into an [`Attempt`], and the
+    /// caller must not resend one it is offered to retry.
+    async fn send_test(
+        &self,
+        channel: &NotifyChannel,
+        secret: &ConnectionSecret,
+        test_id: DestinationTestId,
+        timeout: Duration,
+    ) -> Attempt {
+        let ConnectionSecret::Token { value } = secret else {
+            return Attempt::terminal(
+                CREDENTIAL_INVALID,
+                "the stored credential does not fit the Operator's provider",
+            );
+        };
+        match channel {
+            NotifyChannel::Slack { channel_id, .. } => {
+                self.slack(value, &slack::test_message(channel_id), timeout)
+                    .await
+            }
+            NotifyChannel::PagerDuty {
+                route, severity, ..
+            } => {
+                let body = pager_duty::test_event(value, route, *severity, test_id);
+                self.pager_duty(&body, timeout).await
+            }
         }
     }
 

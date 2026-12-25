@@ -2646,6 +2646,20 @@ export interface CreateAnalyticsAssetRequest {
 }
 
 /**
+ * `POST /v1/tenants/{tenantKey}/destinations` body.
+ */
+export interface CreateDestinationRequest {
+  /**
+   * Connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * Immutable name bindings declare, unique in the workspace.
+   */
+  readonly name: DestinationName;
+}
+
+/**
  * Request to bind one role to one account or group at one scope.
  */
 export interface CreateRoleBindingRequest {
@@ -3562,6 +3576,140 @@ export type DestinationId = string;
  * Immutable tenant-scoped notification destination name.
  */
 export type DestinationName = string;
+
+/**
+ * One page of the workspace's destinations, ordered by name.
+ */
+export interface DestinationPage {
+  /**
+   * Destinations.
+   */
+  readonly destinations: readonly DestinationView[];
+  /**
+   * `after` for the next page; `null` when no further destination exists.
+   */
+  readonly next: DestinationName | null;
+}
+
+/**
+ * Query of `GET /v1/tenants/{tenantKey}/destinations`: keyset paging in name
+ * order. Every reply is one bounded page; follow `next` for the rest.
+ */
+export interface DestinationQuery {
+  /**
+   * Last `name` of the previous page.
+   */
+  readonly after?: DestinationName | null;
+  /**
+   * Page size between 1 and 200; 100 when absent.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * Durable identity of one notification destination test send.
+ *
+ * The server mints it before sending; it is the PagerDuty dedup key of
+ * the test event and the batch identity of the retained test record.
+ */
+export type DestinationTestId = string;
+
+/**
+ * What is known about one test send.
+ */
+export type DestinationTestOutcome = "accepted" | "failed" | "unknown";
+
+/**
+ * `POST /v1/tenants/{tenantKey}/destination-tests` body: the target one
+ * synthetic message is sent to.
+ */
+export type DestinationTestRequest = DestinationTestRequestSaved | DestinationTestRequestDraft;
+
+/**
+ * An unsaved target. Needs workspace `destinations:write` and
+ * `destinations:invoke` plus `connections:use` on its connection, even
+ * when it edits a saved destination. Nothing is saved.
+ */
+export interface DestinationTestRequestDraft {
+  /**
+   * The unsaved connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * The saved destination this draft edits, when there is one.
+   */
+  readonly destination_id?: DestinationId | null;
+  readonly target: "draft";
+}
+
+/**
+ * The saved target, unchanged. Needs only `destinations:invoke` on it.
+ */
+export interface DestinationTestRequestSaved {
+  /**
+   * The destination to test.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * The revision whose target was confirmed; when given, a destination
+   * changed since then is refused instead of sent to.
+   */
+  readonly revision?: number | null;
+  readonly target: "saved";
+}
+
+/**
+ * The result of one test send.
+ */
+export interface DestinationTestResult {
+  /**
+   * What is known about the send.
+   */
+  readonly outcome: DestinationTestOutcome;
+  /**
+   * The provider the message was sent through.
+   */
+  readonly provider: OperatorProvider;
+  /**
+   * Stable reason of a `failed` or `unknown` outcome, such as
+   * `provider_rejected`; never provider response content.
+   */
+  readonly reason: string | null;
+  /**
+   * Identity of this test and its retained record.
+   */
+  readonly test_id: DestinationTestId;
+  /**
+   * When the outcome was known.
+   */
+  readonly tested_at: string;
+}
+
+/**
+ * One workspace destination.
+ */
+export interface DestinationView {
+  /**
+   * Connection, routing, and default message.
+   */
+  readonly channel: NotifyChannel;
+  /**
+   * Destination identity, kept across every edit.
+   */
+  readonly destination_id: DestinationId;
+  /**
+   * Immutable name.
+   */
+  readonly name: DestinationName;
+  /**
+   * Advances by one on every change.
+   */
+  readonly revision: number;
+  /**
+   * Whether bindings, delivery, and tests may use it.
+   */
+  readonly status: OperatorConnectionStatus;
+}
 
 /**
  * One dimension in a field shape.
@@ -8312,6 +8460,62 @@ export interface NonSecretValueStr {
 }
 
 /**
+ * Typed notification target: a connection, non-secret routing, and message
+ * templates.
+ *
+ * A workspace destination stores one as its configuration; a dispatch freezes
+ * the effective one, with any binding message override applied.
+ */
+export type NotifyChannel = NotifyChannelPagerDuty | NotifyChannelSlack;
+
+/**
+ * PagerDuty Events API v2 trigger through a tenant Global Integration key.
+ */
+export interface NotifyChannelPagerDuty {
+  /**
+   * Name of the tenant's `pager_duty` connection.
+   */
+  readonly connection: ConnectionName;
+  /**
+   * Optional de-duplication key template; the dispatch ID when omitted.
+   */
+  readonly dedup_key?: string | null;
+  readonly kind: "pager_duty";
+  /**
+   * Route sent as `payload.custom_details.wyrd_route` for PagerDuty
+   * Service Routes.
+   */
+  readonly route: string;
+  /**
+   * PagerDuty event severity.
+   */
+  readonly severity: PagerDutySeverity;
+  /**
+   * Event summary template.
+   */
+  readonly summary: string;
+}
+
+/**
+ * Slack `chat.postMessage` through a tenant workspace bot token.
+ */
+export interface NotifyChannelSlack {
+  /**
+   * Slack conversation ID the app may post in.
+   */
+  readonly channel_id: string;
+  /**
+   * Name of the tenant's `slack` connection.
+   */
+  readonly connection: ConnectionName;
+  readonly kind: "slack";
+  /**
+   * Message text template.
+   */
+  readonly text: string;
+}
+
+/**
  * Null placement of one declared physical sort key.
  */
 export type NullOrderWire = "first" | "last";
@@ -10121,6 +10325,11 @@ export interface OperatorDispatchState {
 export type OperatorDispatchStatus = "pending" | "running" | "retrying" | "delivered" | "failed";
 
 /**
+ * The closed set of Operator connection providers.
+ */
+export type OperatorProvider = "slack" | "pager_duty" | "http";
+
+/**
  * What a platform operator needs to change one tenant's limits: the
  * operator's own rules at the effective revision, and every source's
  * budgets beside the use they are measured against.
@@ -10237,6 +10446,11 @@ export interface OwnerInvitationView {
    */
   readonly recipient: string;
 }
+
+/**
+ * PagerDuty Events API v2 severities.
+ */
+export type PagerDutySeverity = "critical" | "error" | "warning" | "info";
 
 /**
  * Pandas interface metadata.
@@ -17927,6 +18141,27 @@ export interface UpdateAnalyticsAssetRequest {
 }
 
 /**
+ * `PATCH /v1/tenants/{tenantKey}/destinations/{destination_id}` body.
+ *
+ * Omitted fields are kept. The name is not patchable.
+ */
+export interface UpdateDestinationRequest {
+  /**
+   * Replacement connection, routing, and default message.
+   */
+  readonly channel?: NotifyChannel | null;
+  /**
+   * The revision this edit was prepared from; a destination changed since
+   * then refuses it.
+   */
+  readonly revision: number;
+  /**
+   * New status.
+   */
+  readonly status?: OperatorConnectionStatus | null;
+}
+
+/**
  * `PATCH /v1/tenants/{tenantKey}/operator-connections/{connection_id}` body.
  *
  * Omitted fields are preserved; a supplied secret replaces the encrypted
@@ -19716,6 +19951,10 @@ export type WyrdErrorCode =
   | "WYRD_DATA_400_TARGET_COLUMN_UNKNOWN"
   | "WYRD_DATA_400_UNKNOWN_DATA_TYPE"
   | "WYRD_DATA_400_VALIDATION"
+  | "WYRD_DESTINATION_404_NOT_FOUND"
+  | "WYRD_DESTINATION_409_CONFLICT"
+  | "WYRD_DESTINATION_409_IN_USE"
+  | "WYRD_DESTINATION_429_TEST_ATTEMPTS"
   | "WYRD_DRIFT_400_PROFILE_REQUIRED"
   | "WYRD_DRIFT_400_SIGNAL_METHOD_MISMATCH"
   | "WYRD_DRIFT_400_VALIDATION"

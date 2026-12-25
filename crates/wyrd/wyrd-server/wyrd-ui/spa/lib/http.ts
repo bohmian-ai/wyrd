@@ -43,6 +43,7 @@ import type {
   ContactVerifyRequest,
   Coverage,
   CreateAnalyticsAssetRequest,
+  CreateDestinationRequest,
   CreateRoleBindingRequest,
   CreateServicePrincipalRequest,
   CreateServicePrincipalResponse,
@@ -56,6 +57,12 @@ import type {
   DashboardExecution,
   DataSpec,
   DecideApprovalRequest,
+  DestinationId,
+  DestinationPage,
+  DestinationQuery,
+  DestinationTestRequest,
+  DestinationTestResult,
+  DestinationView,
   DiscoveryPage,
   DiscoveryQuery,
   DiscoveryRequest,
@@ -245,6 +252,7 @@ import type {
   TrustedIssuerQuery,
   TrustedIssuerView,
   UpdateAnalyticsAssetRequest,
+  UpdateDestinationRequest,
   UpdateOperatorConnectionRequest,
   UsageQuery,
   UsageReport,
@@ -2484,6 +2492,54 @@ export async function patchOperatorConnection(
 ): Promise<OperatorConnectionView> {
   const path = tenantApi(tenantKey, `/operator-connections/${encodeURIComponent(id)}`);
   return decodeOperatorConnection(await sendSameOrigin('PATCH', path, 200, { body }), 200);
+}
+
+function destinationPath(tenantKey: string, id: DestinationId): string {
+  return tenantApi(tenantKey, `/destinations/${encodeURIComponent(id)}`);
+}
+
+function decodeDestination(value: unknown, status: number): DestinationView {
+  const raw = expectObject(value, status);
+  if (typeof raw.destination_id !== 'string' || !isRecord(raw.channel)) malformed(status);
+  return raw as unknown as DestinationView;
+}
+
+/** `GET /v1/tenants/{tenantKey}/destinations` (200): one page in name order. */
+export async function listDestinations(tenantKey: string, query: DestinationQuery, signal?: AbortSignal): Promise<DestinationPage> {
+  const qs = encodeQuery([
+    ['limit', query.limit],
+    ['after', query.after],
+  ]);
+  const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, `/destinations${qs}`), 200, { signal }), 200);
+  if (!Array.isArray(raw.destinations)) malformed(200);
+  return raw as unknown as DestinationPage;
+}
+
+/** `GET /v1/tenants/{tenantKey}/destinations/{destinationId}` (200). */
+export async function getDestination(tenantKey: string, id: DestinationId, signal?: AbortSignal): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('GET', destinationPath(tenantKey, id), 200, { signal }), 200);
+}
+
+/** `POST /v1/tenants/{tenantKey}/destinations` (201). */
+export async function postDestination(tenantKey: string, body: CreateDestinationRequest): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('POST', tenantApi(tenantKey, '/destinations'), 201, { body }), 201);
+}
+
+/** `PATCH /v1/tenants/{tenantKey}/destinations/{destinationId}` (200): omitted fields are preserved. */
+export async function patchDestination(tenantKey: string, id: DestinationId, body: UpdateDestinationRequest): Promise<DestinationView> {
+  return decodeDestination(await sendSameOrigin('PATCH', destinationPath(tenantKey, id), 200, { body }), 200);
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/destinations/{destinationId}` (204). */
+export async function deleteDestination(tenantKey: string, id: DestinationId): Promise<void> {
+  await sendSameOrigin('DELETE', destinationPath(tenantKey, id), 204, { expectEmpty: true });
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-tests` (200): sends one real, marked message and saves nothing. */
+export async function postDestinationTest(tenantKey: string, body: DestinationTestRequest): Promise<DestinationTestResult> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-tests'), 200, { body }), 200);
+  if (typeof raw.outcome !== 'string') malformed(200);
+  return raw as unknown as DestinationTestResult;
 }
 
 /** `POST /v1/tenants/{tenantKey}/operator-connections/{connectionId}/renew-encryption` (200). */

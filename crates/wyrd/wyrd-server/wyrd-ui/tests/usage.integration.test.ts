@@ -8,9 +8,9 @@
  * cases, the `cleanup` cases over a workspace holding 10 GiB of Files, the
  * `measured` case once that storage is measured again, the `hosted` case on a
  * second deployment selling plans through a simulated billing authority, the
- * `recovery` cases there as one renewal stays unpaid, and,
- * after it makes the deployment's accounting unreadable, the `unavailable`
- * case. Nothing here replaces a server response; one deletion's reply is
+ * `recovery` cases there as one renewal stays unpaid, the last of them as the
+ * platform operator, and, after it makes the deployment's accounting
+ * unreadable, the `unavailable` case. Nothing here replaces a server response; one deletion's reply is
  * dropped after the server has answered it.
  */
 import { readFile } from 'node:fs/promises';
@@ -33,13 +33,14 @@ type Fixture = {
   storageTenant: string;
   storageAdmin: Member;
   billedTenant: string;
+  operator: Member;
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture | null;
-if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader || !fixture.storageTenant || !fixture.storageAdmin || !fixture.billedTenant) {
+if (!fixture?.origin || !fixture.tenant || !fixture.otherTenant || !fixture.reader || !fixture.viewer || !fixture.admin || !fixture.largeTenant || !fixture.largeReader || !fixture.storageTenant || !fixture.storageAdmin || !fixture.billedTenant || !fixture.operator) {
   throw new Error('WYRD_UI_USAGE fixture is missing required fields');
 }
-const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader, storageTenant, storageAdmin, billedTenant } = fixture;
+const { origin, tenant, otherTenant, reader, viewer, admin, largeTenant, largeReader, storageTenant, storageAdmin, billedTenant, operator } = fixture;
 const usagePage = (workspace: string) => `${origin}/t/${workspace}/settings/usage`;
 const widths = [1440, 1280, 820, 390];
 const timeout = 90_000;
@@ -642,6 +643,31 @@ test('recovery review: an ended recovery offers nothing and says nothing was era
   await nothingIsClipped(page);
   await capture(page, 'review');
   await page.context().close();
+}, timeout);
+
+test('recovery referral: the operator sees which workspace awaits review and since when', async () => {
+  const context = await chrome.newContext(browserContext);
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  page.on('pageerror', (error) => uncaught.push(String(error)));
+  await page.goto(`${origin}/platform/ui/login`);
+  await submitPasswordLogin(page, operator.username, operator.password);
+  await page.getByRole('navigation', { name: 'Platform' }).getByRole('link', { name: 'Workspaces' }).click();
+  await page.getByLabel('Search workspaces').fill(billedTenant);
+  await page.getByText('1 shown').waitFor();
+  await page.getByRole('button', { name: /^Inspect / }).click();
+  await page.getByRole('link', { name: 'Resource limits' }).click();
+  const referral = region(page, 'Unpaid renewal');
+  await referral.getByRole('heading', { name: /^Unpaid renewal · / }).waitFor();
+  await referral.getByText('Self-service recovery ended. Nothing was erased.').waitFor();
+  const day = async (label: string) => Date.parse((await fact(referral, label).textContent())!.replace(' UTC', 'Z').replace(' ', 'T'));
+  const due = await day('Due');
+  for (const [label, days] of [['Restricted', 14], ['Closed', 30], ['Operator review', 90]] as const) {
+    expect(await day(label), label).toBe(due + days * 86_400_000);
+  }
+  await nothingIsClipped(page);
+  await capture(page, 'referral');
+  await context.close();
 }, timeout);
 
 test('unavailable: unreadable accounting is a problem, never zero', async () => {

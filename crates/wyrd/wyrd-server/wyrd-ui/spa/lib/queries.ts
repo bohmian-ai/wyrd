@@ -1654,15 +1654,26 @@ export function storedObjectsQueryOptions(tenantKey: string, viewerId: string) {
 export const isUnpaid = ({ delinquency }: SubscriptionStatus) => delinquency != null && delinquency.settled_at == null;
 
 /**
+ * Whether an unpaid workspace has something its administrators can still pay:
+ * its failed renewal until the subscription closes, then the invoice shown, and
+ * nothing once it waits for operator review.
+ */
+export function owesPayment(status: SubscriptionStatus): boolean {
+  const { delinquency, invoice } = status;
+  if (!isUnpaid(status) || delinquency?.stage === 'review') return false;
+  return delinquency?.stage !== 'closed' || (invoice != null && Number(invoice.subtotal) > 0 && invoice.receipt?.paid_at == null);
+}
+
+/**
  * The workspace's subscription; read again every five seconds while a payment
- * is waiting to be confirmed, which for an unpaid renewal is after the browser
+ * is waiting to be confirmed, which for an unpaid invoice is after the browser
  * `returned` from the billing portal.
  */
 export function subscriptionQueryOptions(tenantKey: string, viewerId: string, returned = false) {
   return queryOptions({
     queryKey: queryKeys.subscription(tenantKey, viewerId),
     queryFn: ({ signal }): Promise<SubscriptionStatus> => getSubscription(tenantKey, signal),
-    refetchInterval: ({ state: { data } }) => (data && (data.pending || (returned && isUnpaid(data))) ? 5_000 : false),
+    refetchInterval: ({ state: { data } }) => (data && (data.pending || (returned && owesPayment(data))) ? 5_000 : false),
     ...CACHE_TIERS.settings,
   });
 }

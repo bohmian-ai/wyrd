@@ -684,6 +684,22 @@ pub(super) fn claim_notices(
     claimed
 }
 
+/// The cycle of `row` whose invoice the workspace is shown: the latest, or the
+/// oldest it still owes while an unpaid renewal holds it back. A running cycle
+/// has no invoice, so the latest is normally the previous one's; a closed
+/// subscription's last cycle also bills its excess.
+pub(super) fn invoiced(row: &SubscriptionStatusRow) -> Option<&SubscriptionCycleRow> {
+    let charged = |cycle: &&SubscriptionCycleRow| {
+        let invoice = cycle.invoice.as_ref();
+        invoice.is_some_and(|invoice| !invoice.subtotal.is_zero())
+    };
+    row.owed
+        .as_deref()
+        .filter(|_| row.delinquency.is_some())
+        .or_else(|| row.cycle().filter(charged))
+        .or_else(|| row.cycles.get(1))
+}
+
 /// The failed renewal the workspace of `row` must resolve, or the latest one it
 /// paid; `None` without either.
 pub(super) fn delinquency(row: &SubscriptionStatusRow) -> Option<SubscriptionDelinquency> {
@@ -1045,5 +1061,47 @@ mod tests {
             settle(&mut last, None, next, true, hour(800)).expect("settles");
             assert_eq!(amounts(&last), [(InvoiceLineKind::Excess, "1")]);
         }
+    }
+
+    /// The invoice shown is the latest that charged for anything: a closed
+    /// subscription's last excess, but never its last invoice for nothing. An
+    /// older one still owed comes first only while an unpaid renewal holds the
+    /// workspace back.
+    ///
+    /// # Panics
+    /// Panics when a paid or empty invoice hides the one to show.
+    #[test]
+    fn an_unpaid_workspace_is_shown_what_it_owes_before_its_latest_invoice() {
+        let (mut renewal, running) = refused(744);
+        follow(&mut renewal, Some(hour(744)), false, hour(744));
+        let shown = |last: &SubscriptionCycleRow, owed: Option<&SubscriptionCycleRow>, held| {
+            let row = SubscriptionStatusRow {
+                policy_revision: Uuid::nil(),
+                read_at: hour(1600),
+                resources: Json::default(),
+                operator_resources: Json::default(),
+                pending: None,
+                cycles: Json(vec![last.clone(), renewal.clone()]),
+                owed: owed.cloned().map(Json),
+                delinquency: renewal.delinquency.clone().filter(|_| held),
+                members: 1,
+                standalone_bytes: None,
+            };
+            invoiced(&row).map(|cycle| cycle.starts_at)
+        };
+        let closed = |excess| {
+            let mut last = running.clone();
+            measure(&mut last, excess, true);
+            settle(&mut last, None, None, true, hour(1600)).expect("settles");
+            last
+        };
+        let (previous, latest) = (Some(renewal.starts_at), Some(running.starts_at));
+        let older = cycle(-5);
+        let oldest = Some(older.starts_at);
+        assert_eq!(shown(&running, None, true), previous, "still running");
+        assert_eq!(shown(&closed(GIB), None, true), latest, "its last excess");
+        assert_eq!(shown(&closed(0), None, true), previous, "nothing charged");
+        assert_eq!(shown(&closed(GIB), Some(&older), true), oldest);
+        assert_eq!(shown(&running, Some(&older), false), previous, "not held");
     }
 }

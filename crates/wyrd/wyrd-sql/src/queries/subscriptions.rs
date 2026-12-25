@@ -190,8 +190,9 @@ SELECT * FROM wyrd.subscription_operations WHERE data_tenant_id = $1 AND request
 
 /// Everything a subscription view needs, in one row: the policy with its limit
 /// sources, the pending operation, the two latest cycles, newest first, the
-/// unpaid renewal holding the workspace back, and the workspace's members and standalone storage. The cycles come off their
-/// primary key in order.
+/// oldest one whose invoice is still owed, the unpaid renewal holding the
+/// workspace back, and the workspace's members and standalone storage. The
+/// cycles come off their primary key in order.
 const STATUS_SQL: &str = "
 SELECT p.revision AS policy_revision, statement_timestamp() AS read_at,
        p.resources, p.operator_resources,
@@ -201,6 +202,11 @@ SELECT p.revision AS policy_revision, statement_timestamp() AS read_at,
            SELECT * FROM wyrd.subscription_cycles
             WHERE data_tenant_id = p.data_tenant_id
             ORDER BY starts_at DESC LIMIT 2) c) AS cycles,
+       (SELECT to_jsonb(w) FROM wyrd.subscription_cycles w
+         WHERE w.data_tenant_id = p.data_tenant_id
+           AND (w.invoice->>'subtotal')::numeric > 0
+           AND w.invoice->'receipt'->>'paid_at' IS NULL
+         ORDER BY w.starts_at LIMIT 1) AS owed,
        (SELECT d.delinquency FROM wyrd.subscription_cycles d
          WHERE d.data_tenant_id = p.data_tenant_id
            AND d.delinquency IS NOT NULL AND d.delinquency->>'ended' IS NULL) AS delinquency,
@@ -401,6 +407,9 @@ pub struct SubscriptionStatusRow {
     pub pending: Option<Json<SubscriptionOperationRow>>,
     /// The two latest cycles, newest first.
     pub cycles: Json<Vec<SubscriptionCycleRow>>,
+    /// The oldest cycle whose invoice asks for money not yet paid, however long
+    /// ago it ended.
+    pub owed: Option<Json<SubscriptionCycleRow>>,
     /// The unpaid renewal holding the workspace back; absent once it ended.
     pub delinquency: Option<Json<CycleDelinquency>>,
     /// Members with access; one whose access was revoked holds no seat.
@@ -497,9 +506,11 @@ pub struct Payment {
 /// An upgrade adds its pinned grant to the cycle it was paid in, from the
 /// payment on; learned of only after a renewal, it also raises the renewed
 /// cycle to the paid plan. The plan's default limits, a new policy revision and
-/// the settled operation commit together. Operator overrides and the
-/// workspace's own limits are kept. Returns `false`, changing nothing, when the
-/// operation already settled or does not exist.
+/// the settled operation commit together. A first plan paid for after an unpaid
+/// workspace went to operator review is recorded as paid, but the review stands
+/// and keeps the workspace shut. Operator overrides and the workspace's own
+/// limits are kept. Returns `false`, changing nothing, when the operation
+/// already settled or does not exist.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement, including outside
@@ -549,9 +560,7 @@ pub async fn confirm(
         .bind(segment.effective_at)
         .execute(&mut **conn.transaction())
         .await?;
-        // A new subscription is how a workspace comes back after closure; what
-        // the old one owes stays owed.
-        end_delinquency(conn, tenant).await?;
+        end_delinquency(conn, tenant, payment.confirmed_at).await?;
         let previous = cycle_at(conn, tenant, DateTime::<Utc>::MAX_UTC).await?;
         if let Some(previous) = &previous {
             if previous.latest()?.plan.is_paid() {
@@ -801,13 +810,25 @@ pub async fn invoiced(
         .await
 }
 
-/// Ends `tenant`'s unpaid renewal because a new subscription was paid for, in
-/// the caller's operator transaction.
+/// Ends `tenant`'s unpaid renewal because a new subscription was paid for at
+/// `paid_at`, in the caller's operator transaction. That is how a workspace
+/// comes back after closure; what the old subscription owes stays owed.
+///
+/// Only a payment made before self-service recovery ended does this, however
+/// late Wyrd learns of it. A later one leaves the workspace to the operator.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement.
-async fn end_delinquency(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<(), Error> {
-    let Some(cycle) = delinquent(conn, tenant).await? else {
+async fn end_delinquency(
+    conn: &mut TenantConn<'_>,
+    tenant: DataTenantId,
+    paid_at: DateTime<Utc>,
+) -> Result<(), Error> {
+    let in_time = |cycle: &SubscriptionCycleRow| {
+        let unpaid = cycle.delinquency.as_ref();
+        unpaid.is_some_and(|unpaid| paid_at < unpaid.starts(DelinquencyStage::Review))
+    };
+    let Some(cycle) = delinquent(conn, tenant).await?.filter(in_time) else {
         return Ok(());
     };
     let at = clock(conn).await?;
@@ -1030,7 +1051,9 @@ mod pg_tests {
     use uuid::Uuid;
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::{CYCLE_AT_SQL, DELINQUENT_SQL, DUE_SQL, OWN_SQL, PENDING_SQL, STATUS_SQL};
+    use super::{
+        CYCLE_AT_SQL, DELINQUENT_SQL, DUE_SQL, INVOICED_SQL, OWN_SQL, PENDING_SQL, STATUS_SQL,
+    };
 
     /// Status, reservation and the background pages each seek their rows
     /// through a tenant-leading index, with 5,000 workspaces holding settled
@@ -1092,6 +1115,7 @@ mod pg_tests {
             ("own", OWN_SQL),
             ("cycle", CYCLE_AT_SQL),
             ("delinquent", DELINQUENT_SQL),
+            ("invoiced", INVOICED_SQL),
             ("pending", PENDING_SQL),
             ("due", DUE_SQL),
         ] {
@@ -1100,6 +1124,7 @@ mod pg_tests {
             let plan = match name {
                 "status" | "delinquent" => query.bind(busiest),
                 "own" => query.bind(busiest).bind(Uuid::now_v7()),
+                "invoiced" => query.bind(busiest).bind(Uuid::now_v7().to_string()),
                 "cycle" => query.bind(busiest).bind(chrono::Utc::now()),
                 _ => query.bind(Uuid::nil()).bind(64_i64),
             }

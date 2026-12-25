@@ -309,8 +309,9 @@ impl Subscriptions {
         Self::settle(state, tenant, &record).await
     }
 
-    /// Reads one invoice's canonical receipt and applies it, whatever told Wyrd
-    /// to look; an invoice already settled asks nothing.
+    /// Reads one invoice's canonical receipt, applies it and mails what it made
+    /// due, whatever told Wyrd to look; an invoice already settled asks nothing.
+    /// A message the relay does not take is left to the background pass.
     ///
     /// # Errors
     /// Returns `NotFound` when `tenant` has no such invoice and
@@ -335,11 +336,11 @@ impl Subscriptions {
             })?;
         conn.commit().await.map_err(unavailable)?;
         let open = cycles::open(&cycle).any(|id| id == invoice);
-        let (answered, _) = self.collect(state, tenant, cycle).await?;
+        let (answered, cycle) = self.collect(state, tenant, cycle).await?;
         if open && !answered {
             return Err(authority_unavailable("the invoice was not answered for"));
         }
-        Ok(())
+        self.send_notices(state, tenant, &cycle).await
     }
 
     /// Reconciles every pending operation once, one at a time.
@@ -449,14 +450,8 @@ impl Subscriptions {
                     }
                 })
                 .await?;
-            let (answered, settled) = self.collect(state, tenant, settled).await?;
-            // While paying could still end it, a notice needs a current answer
-            // that says it is owed.
-            if cycles::active(&settled)
-                .is_some_and(|unpaid| answered || unpaid.stage >= DelinquencyStage::Closed)
-            {
-                self.send_notices(state, tenant, &settled).await?;
-            }
+            let (_, settled) = self.collect(state, tenant, settled).await?;
+            self.send_notices(state, tenant, &settled).await?;
         }
         Ok(())
     }
@@ -514,7 +509,10 @@ impl Subscriptions {
     /// billing administrators, one message each. The claim commits first and
     /// what the relay accepted is recorded after, so no transaction waits on
     /// mail, no other pass sends the same notice, and a failed message is tried
-    /// again alone. Nothing about the clock waits for mail.
+    /// again alone. Nothing about the clock waits for mail, and mail waits for no
+    /// further answer: the failure the authority confirmed stands until it says
+    /// the invoice was paid, so an outage hides no deadline. Does nothing without
+    /// an unpaid renewal.
     ///
     /// # Errors
     /// Returns `ServiceUnavailable` when the store fails.
@@ -524,6 +522,9 @@ impl Subscriptions {
         tenant: DataTenantId,
         cycle: &SubscriptionCycleRow,
     ) -> Result<(), WyrdError> {
+        if cycles::active(cycle).is_none() {
+            return Ok(());
+        }
         let mut claimed = Vec::new();
         let (_, cycle) = self
             .settle_cycle(state, tenant, cycle, None, |fresh, now| {
@@ -849,6 +850,7 @@ async fn read_subscription(
     conn.commit().await.map_err(unavailable)?;
     let catalog = &billing.settings.catalog;
     let previous = row.cycles.get(1);
+    let invoiced = cycles::invoiced(&row);
     let count = |value: i64| u64::try_from(value).unwrap_or(0);
     Ok(Json(SubscriptionStatus {
         policy_revision: stored(TenantPolicyRevisionId::new(row.policy_revision))?,
@@ -856,8 +858,8 @@ async fn read_subscription(
         quoted_at: row.read_at,
         offers: cycles::offers(catalog, &row)?,
         term: cycles::term(&row)?,
-        invoice: previous.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.0.clone())),
-        credits: previous.map_or_else(Vec::new, |cycle| cycle.credits.0.clone()),
+        invoice: invoiced.and_then(|cycle| cycle.invoice.as_ref().map(|invoice| invoice.0.clone())),
+        credits: invoiced.map_or_else(Vec::new, |cycle| cycle.credits.0.clone()),
         // Once the next invoice carries it, its line shows it instead.
         undercharge: previous
             .filter(|_| row.cycle().is_some_and(|cycle| cycle.invoice.is_none()))

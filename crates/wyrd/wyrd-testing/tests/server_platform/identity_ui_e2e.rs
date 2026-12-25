@@ -412,6 +412,10 @@ const USAGE_RECOVERY_CASES: &[&str] = &[
     "recovery review: an ended recovery offers nothing and says nothing was erased",
 ];
 
+/// The platform operator's view of that workspace once it awaits review.
+const USAGE_REFERRAL_CASES: &[&str] =
+    &["recovery referral: the operator sees which workspace awaits review and since when"];
+
 /// Active usage Chromium cases that read a deployment without accounting.
 const USAGE_UNAVAILABLE_CASES: &[&str] =
     &["unavailable: unreadable accounting is a problem, never zero"];
@@ -429,6 +433,7 @@ fn identity_family() -> Vec<&'static str> {
         USAGE_UNAVAILABLE_CASES,
         USAGE_HOSTED_CASES,
         USAGE_RECOVERY_CASES,
+        USAGE_REFERRAL_CASES,
     ]
     .concat()
 }
@@ -1228,6 +1233,7 @@ async fn run_usage_cases(origin: &str, cases: &[&str]) -> Result<bool, String> {
             "storageTenant": "ui-usage-storage",
             "storageAdmin": member("ui-usage-storage-human"),
             "billedTenant": "test-tenant-1",
+            "operator": member("ui-usage-operator"),
         }),
         filter: Some(&exact),
         required_cases: &selected,
@@ -1670,6 +1676,18 @@ async fn hosted_usage_cases() {
         recovery.push(run_usage_cases(&origin, &[*case]).await);
         simulator.set_outage(false);
     }
+    // The page signs in as an operator, who the deployment has to have first.
+    let operator = operator_token(&srv, &origin).await;
+    call(
+        &origin,
+        &http_addr.to_string(),
+        &operator,
+        reqwest::Method::POST,
+        "/platform/admins",
+        json!({ "name": "ui-usage-operator", "password": USAGE_PASSWORD }),
+    )
+    .await;
+    recovery.push(run_usage_cases(&origin, USAGE_REFERRAL_CASES).await);
     srv.shutdown().await.expect("server shuts down");
     if hosted.expect("hosted usage UI journey passes") {
         let charged: Vec<_> = charges

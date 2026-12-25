@@ -31,7 +31,7 @@ import { fmtHorizon } from '@spa/lib/expiration';
 import { fmtExact, fmtInstant, fmtMoney, fmtNumber } from '@spa/lib/format';
 import { deleteScheduledSubscription, postBillingPortal, postSubscription } from '@spa/lib/http';
 import { problemGuidance, shownProblem } from '@spa/lib/problems';
-import { isUnpaid, queryKeys, subscriptionQueryOptions } from '@spa/lib/queries';
+import { isUnpaid, owesPayment, queryKeys, subscriptionQueryOptions } from '@spa/lib/queries';
 import { fmtCapacity } from '@spa/lib/quota';
 
 const NOTE = 'm-0 text-[13px] text-[var(--muted)]';
@@ -259,7 +259,7 @@ function Recovery({
   const { term, invoice } = status;
   const { stage, settled_at: settled } = delinquency;
   const by = (at: string) => fmtInstant(Date.parse(at));
-  const paid = invoice?.receipt?.paid_at != null;
+  const owes = owesPayment(status);
   if (settled) {
     return (
       <Notice
@@ -288,14 +288,14 @@ function Recovery({
     ],
     closed: [
       'Subscription closed',
-      `Normal access ended ${by(delinquency.closes_at)}. Administrators can export remaining data${paid ? '' : ' and resolve payment'} through ${by(delinquency.review_at)}. Existing retention policies continue. Resuming service requires a new subscription.`,
+      `Normal access ended ${by(delinquency.closes_at)}. Administrators can export remaining data${owes ? ' and resolve payment' : ''} through ${by(delinquency.review_at)}. Existing retention policies continue. Resuming service requires a new subscription.`,
     ],
   }[stage];
-  const verifying = returned && !paid;
+  const verifying = returned && owes;
   return (
     <div className="mb-4 grid gap-3">
       <Notice tone="warn" title={title} detail={detail}>
-        {!paid && (
+        {owes && (
           <Button type="button" variant="primary" size="xs" disabled={portal.isPending || portal.isError} onClick={() => portal.mutate()}>
             {portal.isPending ? 'Opening…' : stage === 'closed' ? 'Review outstanding invoice' : 'Resolve payment'}
             <ArrowUpRight size={14} aria-hidden="true" />

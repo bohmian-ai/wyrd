@@ -200,6 +200,34 @@ test('coming back from the portal confirms nothing, and settlement restores acce
   expect(button('Check status')).toBeUndefined();
 });
 
+test('a closed subscription offers payment and watches for it only while something is owed', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+  const read = vi.fn(() => new Promise<Response>(() => {}));
+  const closed = { ...UNPAID, stage: 'closed' as const };
+  try {
+    for (const [invoice, owed] of [
+      [FAILED, true],
+      [{ ...FAILED!, receipt: null }, true],
+      [{ ...FAILED!, receipt: PAID }, false],
+      [{ ...FAILED!, subtotal: '0', receipt: null }, false],
+      [null, false],
+    ] as const) {
+      vi.stubGlobal('fetch', read);
+      read.mockClear();
+      const { host, button } = await shown({ term: TERM, invoice, delinquency: closed }, true);
+      expect(host.textContent).toContain('Subscription closed');
+      expect(button('Review outstanding invoice') !== undefined).toBe(owed);
+      expect(button('Check status') !== undefined).toBe(owed);
+      expect(host.textContent?.includes('and resolve payment')).toBe(owed);
+      await act(async () => vi.advanceTimersByTimeAsync(11_000));
+      expect(read.mock.calls.length > 0).toBe(owed);
+      await unmount();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('a portal that cannot be opened leaves the status as it was', async () => {
   const refused = { type: 'about:blank', title: 'Service unavailable', status: 503, code: 'WYRD_SERVER_503_SERVICE_UNAVAILABLE', detail: '', instance: '', request_id: '', remediation: '' };
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(refused), { status: 503, headers: { 'content-type': 'application/problem+json' } })));

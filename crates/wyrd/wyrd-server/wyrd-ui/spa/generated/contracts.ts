@@ -18542,8 +18542,10 @@ export interface SubscriptionStatus {
    */
   readonly delinquency?: SubscriptionDelinquency | null;
   /**
-   * The latest invoice, for the previous cycle's excess and this cycle's
-   * price; absent until it is issued a day after renewal.
+   * The latest invoice: for the previous cycle's excess and this cycle's
+   * price, or a closed subscription's last excess. While an unpaid renewal
+   * holds the workspace back, the oldest one still owed instead. Absent until
+   * one is issued, a day after its cycle ended.
    */
   readonly invoice?: CycleInvoice | null;
   /**

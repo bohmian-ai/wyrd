@@ -9,14 +9,16 @@
 //! notices do.
 
 use chrono::{SubsecRound as _, TimeDelta};
-use wyrd_spec::subscription::{DelinquencyStage, SubscriptionChange, SubscriptionDelinquency};
+use wyrd_spec::subscription::{
+    DelinquencyStage, InvoiceLineKind, SubscriptionChange, SubscriptionDelinquency,
+};
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_sql::queries::auth::contacts::insert_verified_contact;
 use wyrd_tonic::error::WYRD_ERROR_HEADER;
 use wyrd_tonic::wyrd::v1::bifrost_query_service_client::BifrostQueryServiceClient;
 
 use super::cycles::{
-    GIB, accept, accepted, age, answered, change, mcp, offer, pay, receipt, reconciled, subscribe,
+    GIB, accept, accepted, age, answered, change, mcp, offer, receipt, reconciled, subscribe,
 };
 use super::*;
 use crate::platform_admin_e2e::contacts::relay_to_mailpit;
@@ -149,6 +151,30 @@ pub(crate) async fn unpaid_workspace(
     }
 }
 
+/// Makes one Gateway call as `admin`; returns its status and stable code.
+///
+/// # Panics
+/// Panics when the Gateway does not respond.
+async fn gateway_call(srv: &WyrdTestServer, admin: &str) -> (StatusCode, Value) {
+    let base = srv.base_url().expect("bound");
+    let called = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(admin)
+        .json(
+            &json!({ "model": "openai/gpt-4o", "max_completion_tokens": 16, "messages": [
+            { "role": "system", "content": "be brief" }, { "role": "user", "content": "hi" }
+        ] }),
+        )
+        .send()
+        .await
+        .expect("the Gateway responds");
+    let status = StatusCode::from_u16(called.status().as_u16()).expect("a status");
+    let text = called.text().await.expect("the answer reads");
+    let refused = [UNPAID, "WYRD_USAGE_429_BUDGET_EXCEEDED"];
+    let named = refused.into_iter().find(|code| text.contains(code));
+    (status, json!({ "code": named }))
+}
+
 /// One new request at each boundary a restricted workspace loses, as the status
 /// and stable code it was answered with: ingest, a direct and a queued
 /// execution, an upload, and a Gateway call.
@@ -177,23 +203,7 @@ async fn new_work(
         let answer = tenant(srv, admin, Method::POST, &uri, Some(body)).await;
         answers.push((name, answer));
     }
-    let base = srv.base_url().expect("bound");
-    let called = reqwest::Client::new()
-        .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth(admin)
-        .json(
-            &json!({ "model": "openai/gpt-4o", "max_completion_tokens": 16, "messages": [
-            { "role": "system", "content": "be brief" }, { "role": "user", "content": "hi" }
-        ] }),
-        )
-        .send()
-        .await
-        .expect("the Gateway responds");
-    let status = StatusCode::from_u16(called.status().as_u16()).expect("a status");
-    let text = called.text().await.expect("the answer reads");
-    let refused = [UNPAID, "WYRD_USAGE_429_BUDGET_EXCEEDED"];
-    let named = refused.into_iter().find(|code| text.contains(code));
-    answers.push(("gateway", (status, json!({ "code": named }))));
+    answers.push(("gateway", gateway_call(srv, admin).await));
     answers
         .into_iter()
         .map(|(name, (status, body))| (name, status, code(&body).to_owned()))
@@ -270,10 +280,65 @@ async fn refused_over_grpc(srv: &WyrdTestServer, jwt: &str, table: &str) -> Opti
     Some(code(&problem).to_owned())
 }
 
+/// The date `days` after the renewal that began `seen`'s term was due, a day
+/// after it, as mail writes it. It owes nothing to the unpaid clock itself.
+///
+/// # Panics
+/// Panics when `seen` shows no term.
+fn on_day(seen: &SubscriptionStatus, days: i64) -> String {
+    let renewed = seen.term.as_ref().expect("the renewed term").starts_at;
+    let at = renewed + TimeDelta::hours(24) + TimeDelta::days(days);
+    at.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+/// Asserts that the newest message `address` received contains each of `parts`.
+///
+/// # Panics
+/// Panics when one is missing.
+async fn newest_says(api: &str, address: &str, parts: &[String]) {
+    let text = mail_to(api, address).await.remove(0).3;
+    for part in parts {
+        assert!(text.contains(part.as_str()), "{part}: {text}");
+    }
+}
+
+/// Presses `outcome` on the authority's own checkout `page` and returns the
+/// status it answers with.
+///
+/// # Panics
+/// Panics when the page is unreachable.
+async fn at_checkout(page: &str, outcome: &str) -> u16 {
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client builds");
+    let pressed = browser.post(format!("{page}/settle"));
+    let answer = pressed.form(&[("outcome", outcome)]).send().await;
+    answer.expect("the checkout answers").status().as_u16()
+}
+
+/// Opens the billing portal as `admin` and pays everything outstanding there.
+///
+/// # Panics
+/// Panics when the portal does not open on the authority or refuses.
+async fn pay_at_portal(srv: &WyrdTestServer, simulator: &BillingSimulator, admin: &str) {
+    let portal = format!("{SUBSCRIPTION}/portal");
+    let (code_, body) = tenant(srv, admin, Method::POST, &portal, None).await;
+    assert_eq!(code_, StatusCode::CREATED, "{body}");
+    let page = body["url"].as_str().expect("a portal page");
+    assert!(page.starts_with(simulator.origin().as_str()), "{page}");
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client builds");
+    let paid = browser.post(format!("{page}/pay")).send().await;
+    assert_eq!(paid.expect("the portal answers").status().as_u16(), 303);
+}
+
 /// An invoice the authority is only slow to collect, or an authority that is
-/// out, restricts nobody. A confirmed failure mails both administrators at once
-/// with the deadline, and again on days 7 and 13, while every kind of work goes
-/// on. After day 14 an outage still holds the restriction off; the first answer
+/// out, restricts nobody. A confirmed failure alone mails both administrators at
+/// once with the deadline, though the authority goes out right after, and again
+/// on days 7, during another outage, and 13, while every kind of work goes on. After day 14 an outage still holds the restriction off; the first answer
 /// that the invoice is unpaid then stops new ingest, uploads, executions and
 /// Gateway calls while reading, cleanup and access administration work and
 /// nothing renews. Repeated notices never move a date or repeat mail. Paying on
@@ -320,8 +385,11 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
     for _ in 0..2 {
         assert_eq!(notify().await, [StatusCode::NO_CONTENT]);
     }
-    let failed = at_stage(srv, &admin, DelinquencyStage::Grace).await;
+    // Nothing but the notices has run, and nobody can ask again.
+    simulator.set_outage(true);
+    let failed = status(srv, &admin).await;
     let due = unpaid(&failed);
+    assert_eq!(due.stage, DelinquencyStage::Grace);
     assert_eq!(due.due_at, renewed_at + TimeDelta::hours(24));
     assert_eq!(due.restricts_at, due.due_at + TimeDelta::days(14));
     let name = display_name(srv).await;
@@ -330,15 +398,13 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
     for to in [&address, &second] {
         assert_eq!(subjects(&api, to).await, expected);
     }
-    let text = mail_to(&api, &address).await.remove(0).3;
-    let deadline = due.restricts_at.format("%Y-%m-%d %H:%M UTC").to_string();
-    for part in [
-        deadline.as_str(),
-        "metered charges continue",
-        "/t/test-tenant-1/settings/usage",
-    ] {
-        assert!(text.contains(part), "{part}: {text}");
-    }
+    let parts = [
+        format!("due {}", on_day(&failed, 0)),
+        format!("until {}", on_day(&failed, 14)),
+        "metered charges continue".to_owned(),
+        "/t/test-tenant-1/settings/usage".to_owned(),
+    ];
+    newest_says(&api, &address, &parts).await;
 
     accept(srv, Utc::now(), 1, 3 * GIB).await;
     for (day, subject) in [
@@ -346,12 +412,22 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
         (13, format!("Last day before {name} is restricted on Wyrd")),
     ] {
         reach_day(srv, &admin, day).await;
+        // The outage of the failure lasts through the first reminder.
+        let answer = if day == 7 {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::NO_CONTENT
+        };
         for _ in 0..2 {
-            assert_eq!(notify().await, [StatusCode::NO_CONTENT]);
+            assert_eq!(notify().await, [answer]);
             reconciled(srv, &admin, |_| true).await;
         }
+        simulator.set_outage(false);
         expected.push(subject);
         assert_eq!(subjects(&api, &address).await, expected);
+        let seen = status(srv, &admin).await;
+        let until = format!("until {}", on_day(&seen, 14));
+        newest_says(&api, &address, &[until]).await;
     }
     assert_eq!(new_work(srv, &admin, &work).await, admitted(), "day 13");
 
@@ -363,6 +439,12 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
     let held = at_stage(srv, &admin, DelinquencyStage::Restricted).await;
     expected.push(format!("{name} is restricted on Wyrd"));
     assert_eq!(subjects(&api, &address).await, expected);
+    let parts = [
+        format!("stopped {}", on_day(&held, 14)),
+        format!("closes {}", on_day(&held, 30)),
+        format!("until {}", on_day(&held, 90)),
+    ];
+    newest_says(&api, &address, &parts).await;
     let probe = || new_work(srv, &admin, &work);
     assert_eq!(within_propagation(&refused(), probe).await, refused());
     assert!(held.offers.is_empty(), "it pays its invoice instead");
@@ -392,18 +474,7 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
         )
         .await;
     simulator.send_notices_to(Some(&base));
-    let portal = format!("{SUBSCRIPTION}/portal");
-    let (code_, body) = tenant(srv, &admin, Method::POST, &portal, None).await;
-    assert_eq!(code_, StatusCode::CREATED, "{body}");
-    let page = body["url"].as_str().expect("a portal page");
-    assert!(page.starts_with(simulator.origin().as_str()), "{page}");
-    let browser = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("client builds");
-    let paid = browser.post(format!("{page}/pay")).send().await;
-    assert_eq!(paid.expect("the portal answers").status().as_u16(), 303);
-
+    pay_at_portal(srv, &simulator, &admin).await;
     let recovered = status(srv, &admin).await;
     assert!(unpaid(&recovered).settled_at.is_some(), "settled at once");
     let mut limited = admitted();
@@ -433,11 +504,14 @@ async fn an_unpaid_renewal_restricts_after_two_weeks_and_payment_restores_it() {
 /// A failure confirmed only on day 8 keeps the original deadlines. Still unpaid
 /// on day 30 the subscription closes: a member is refused even reading, over
 /// HTTP, gRPC and MCP, while an administrator reads, exports and cleans up. An outage
-/// on day 30 closes nothing, and paying the old invoice after closure reopens
-/// nothing: only a new subscription does. The last call goes out on day 83. On
-/// day 90 the operator is shown the workspace for review and administrators
-/// keep only that status. Plan limits, retention and data are untouched
-/// throughout, and a purchase begun in time still reopens the workspace.
+/// on day 30 closes nothing, and the anniversary that passed meanwhile renewed
+/// nothing. Paying the old invoice after closure reopens nothing, and the last
+/// period's excess, invoiced after that, is shown and paid the same way. The
+/// last call goes out on day 83. On day 90 the operator is shown the workspace
+/// for review and administrators keep only that status; a checkout begun before
+/// takes no payment from then on. Plan limits, retention and data are untouched
+/// throughout. Only a new subscription reopens the workspace: here one paid for
+/// a minute before the deadline that Wyrd learns of after it.
 ///
 /// # Panics
 /// Panics when a date moves, access is wider or narrower than its stage, or
@@ -480,10 +554,20 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
 
     reach_day(&srv, &admin, 14).await;
     at_stage(&srv, &admin, DelinquencyStage::Restricted).await;
+    // Beyond Team's 100 GiB, and still inside the period when it closes.
+    let used = Utc::now() - TimeDelta::days(5);
+    accept(&srv, used, 1, 110 * GIB).await;
     simulator.set_outage(true);
     reach_day(&srv, &admin, 30).await;
     let blind = reconciled(&srv, &admin, |_| true).await;
     assert_eq!(unpaid(&blind).stage, DelinquencyStage::Restricted);
+    let over = blind.term.as_ref().expect("the restricted term");
+    assert!(over.ends_at <= blind.quoted_at, "the anniversary passed");
+    assert_eq!(
+        over.starts_at + TimeDelta::hours(24),
+        unpaid(&blind).due_at,
+        "and opened no period"
+    );
     assert!(counted(&srv, &member, spans).await.is_ok());
     simulator.set_outage(false);
     let closed = at_stage(&srv, &admin, DelinquencyStage::Closed).await;
@@ -493,9 +577,11 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     expected.push(format!("{name} is restricted on Wyrd"));
     expected.push(format!("The {name} subscription is closed on Wyrd"));
     assert_eq!(subjects(&api, &address).await, expected);
-    let text = mail_to(&api, &address).await.remove(0).3;
-    let review = dates.review_at.format("%Y-%m-%d %H:%M UTC").to_string();
-    assert!(text.contains(&review), "{text}");
+    let parts = [
+        format!("closed after {}", on_day(&closed, 30)),
+        format!("until {}", on_day(&closed, 90)),
+    ];
+    newest_says(&api, &address, &parts).await;
 
     let turned_away = Err(StatusCode::PAYMENT_REQUIRED);
     let member_reads = || counted(&srv, &member, spans);
@@ -531,13 +617,44 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert_eq!(offer(&paid, "team").amount_due.as_str(), "49");
     assert!(paid.offers.iter().all(|offer| offer.plan.name != "free"));
 
+    simulator.collect_later();
+    let settled = paid.invoice.expect("the paid renewal").invoice_id;
+    age(&srv, TimeDelta::hours(25)).await;
+    let last = reconciled(&srv, &admin, |seen| {
+        receipt(seen).is_some_and(|receipt| receipt.paid_at.is_none())
+    })
+    .await;
+    let excess = last.invoice.expect("the last invoice");
+    assert_ne!(excess.invoice_id, settled);
+    let kinds: Vec<_> = excess.lines.iter().map(|line| line.kind).collect();
+    assert_eq!(kinds, [InvoiceLineKind::Excess]);
+    simulator.send_notices_to(Some(srv.base_url().expect("bound")));
+    pay_at_portal(&srv, &simulator, &admin).await;
+    let clear = status(&srv, &admin).await;
+    let shown = clear.invoice.as_ref().expect("the last invoice");
+    assert_eq!(shown.invoice_id, excess.invoice_id);
+    assert!(receipt(&clear).is_some_and(|receipt| receipt.paid_at.is_some()));
+    assert_eq!(unpaid(&clear).stage, DelinquencyStage::Closed);
+
     reach_day(&srv, &admin, 83).await;
     let last = reconciled(&srv, &admin, |_| true).await;
     expected.push(format!(
         "Seven days left to export data from {name} on Wyrd"
     ));
     assert_eq!(subjects(&api, &address).await, expected);
-    let again = started(change(&srv, &admin, &last, "team").await);
+    let ends = format!("ends {}", on_day(&last, 90));
+    newest_says(&api, &address, &[ends]).await;
+    // Begun an hour before the deadline; from the deadline on it takes nothing.
+    let deadline = unpaid(&last).review_at;
+    simulator.set_now(deadline - TimeDelta::hours(1));
+    let (code_, body) = change(&srv, &admin, &last, "team").await;
+    let checkout = body["checkout"]["url"].as_str().expect("a checkout page");
+    let checkout = checkout.to_owned();
+    let again = started((code_, body));
+    let charged = simulator.charges();
+    simulator.set_now(deadline);
+    assert_eq!(at_checkout(&checkout, "confirm").await, 410);
+    assert_eq!(simulator.charges(), charged);
 
     reach_day(&srv, &admin, 90).await;
     let review = at_stage(&srv, &admin, DelinquencyStage::Review).await;
@@ -554,8 +671,15 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert_eq!(plan_defaults(&srv).await, limits, "no demotion");
     assert_eq!(subjects(&api, &address).await, expected);
 
-    simulator.set_now(Utc::now().trunc_subsecs(6));
-    pay(&srv, &simulator, again).await;
+    // The same deadline, now a minute ago: paid just before it, with no notice.
+    let paid_at = unpaid(&review).review_at - TimeDelta::minutes(1);
+    simulator.set_now(paid_at);
+    assert_eq!(at_checkout(&checkout, "delay").await, 303);
+    assert_eq!(
+        unpaid(&status(&srv, &admin).await).stage,
+        DelinquencyStage::Review
+    );
+    reconciled(&srv, &admin, |seen| seen.delinquency.is_none()).await;
     let reads = || counted(&srv, &member, spans);
     let same = Ok(rows);
     assert_eq!(
@@ -567,6 +691,88 @@ async fn a_closed_workspace_is_left_to_administrators_and_then_to_the_operator()
     assert_eq!(reopened.delinquency, None);
     let fresh = reopened.term.expect("a new term");
     assert_eq!(fresh.operation_id, Some(again));
-    assert!(fresh.starts_at >= term.ends_at);
+    assert_eq!(fresh.starts_at, paid_at, "from the payment");
     assert_eq!(export(&srv, &admin).await.0, StatusCode::OK);
+}
+
+/// On a deployment that sells plans, the check for an unpaid subscription costs
+/// a known workspace no PostgreSQL statement at any boundary it was added to. A
+/// replica that forgot the workspace reads its policy once, which the capture
+/// sees; the next call at the same boundary reads none, and a query, a direct
+/// execution, a Gateway call and a gRPC query then read nothing from PostgreSQL
+/// at all.
+///
+/// # Panics
+/// Panics when a boundary refuses, its cold read is not observed, or it never
+/// answers from memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_workspace_is_admitted_from_memory_at_every_boundary() {
+    let statements =
+        StatementCapture::installed(&["request", "gateway.invoke", "grpc.native.admission"]);
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let capture = GatewayCapture::start_with(
+        WyrdTestServer::builder()
+            .with_verification_runtime_for_test()
+            .with_billing_for_test(&simulator),
+    )
+    .await
+    .expect("server starts");
+    let srv = &capture.server;
+    let admin = user(srv, "warm-admin", &["admin"]).await;
+    let (_, judged) = judgeable(srv).await;
+    capture.capture_call().await.expect("the Gateway answers");
+    let results = "bifrost.verification.results";
+    let policies = &srv.state().tenant_policies;
+    policies.listening_for_test().await;
+    let call = async |boundary: &str| match boundary {
+        "query" => assert!(counted(srv, &admin, results).await.is_ok()),
+        "execute" => {
+            let uri = "/v1/tenants/test-tenant-1/verification/execute";
+            let (code_, body) = tenant(srv, &admin, Method::POST, uri, Some(judged.clone())).await;
+            assert_eq!(code_, StatusCode::OK, "{body}");
+        }
+        "gateway" => assert_eq!(gateway_call(srv, &admin).await.0, StatusCode::OK),
+        "grpc" => assert_eq!(refused_over_grpc(srv, &admin, results).await, None),
+        "ingest" => assert_eq!(export(srv, &admin).await.0, StatusCode::OK),
+        _ => {
+            let list = "operator_connections.list";
+            let answer = mcp(srv, &admin, "wyrd.read", list, json!({})).await;
+            assert_eq!(answer["error"], Value::Null, "{answer}");
+        }
+    };
+    let policy = |ran: &[(String, String)]| {
+        ran.iter()
+            .filter(|(_, sql)| sql.contains("wyrd.tenant_policies"))
+            .count()
+    };
+    // Ingest commits its batch, and this MCP operation reads its own rows.
+    for (boundary, reads_its_own) in [
+        ("query", false),
+        ("execute", false),
+        ("gateway", false),
+        ("grpc", false),
+        ("ingest", true),
+        ("mcp", true),
+    ] {
+        policies.forget_for_test();
+        statements.take();
+        call(boundary).await;
+        let cold = statements.take();
+        assert_eq!(policy(&cold), 1, "{boundary} is checked: {cold:?}");
+        let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
+        loop {
+            call(boundary).await;
+            let warm = statements.take();
+            assert_eq!(policy(&warm), 0, "{boundary}: {warm:?}");
+            if reads_its_own || warm.is_empty() {
+                break;
+            }
+            // Another cache, such as the caller's authority, is still filling.
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{boundary}: {warm:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }

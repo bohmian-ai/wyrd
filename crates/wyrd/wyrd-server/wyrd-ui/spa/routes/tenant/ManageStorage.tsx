@@ -12,14 +12,14 @@ import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-q
 import { NextPageButton, PagedRead } from '@spa/components/library';
 import { Refused } from '@spa/components/settings/controls';
 import { Button, Modal, Notice, Table, TableCell, TableHead, TableHeaderCell, TableRow, cn } from '@spa/components/ui/core';
-import type { StoredObject, StoredObjectKind } from '@spa/generated/contracts';
+import type { StoredObject } from '@spa/generated/contracts';
 import { fmtBytes, fmtCardRef, fmtInstant, fmtNumber } from '@spa/lib/format';
 import { deleteStoredFile } from '@spa/lib/http';
 import { shownProblem, SpaHttpError } from '@spa/lib/problems';
 import { queryKeys, storedObjectsQueryOptions } from '@spa/lib/queries';
 import { useTenantSession } from './TenantLayout';
 
-const KINDS: Record<StoredObjectKind, string> = {
+const KINDS: Record<StoredObject['kind'], string> = {
   file: 'File',
   card_file: 'Card file',
   card_definition: 'Card definition',
@@ -27,9 +27,19 @@ const KINDS: Record<StoredObjectKind, string> = {
 const NOTE = 'm-0 text-[13px] text-[var(--muted)]';
 const WIDE = 'hidden sm:table-cell';
 
-const ownerOf = ({ owner }: StoredObject) => owner && fmtCardRef({ ...owner, uid: null });
-const nameOf = (object: StoredObject) =>
-  object.path ?? (object.sha256 ? `sha256:${object.sha256.slice(0, 12)}…` : (ownerOf(object) ?? KINDS[object.kind]));
+type StoredFile = Extract<StoredObject, { kind: 'file' }>;
+
+const ownerOf = (object: StoredObject) => (object.kind !== 'file' && object.owner ? fmtCardRef({ ...object.owner, uid: null }) : null);
+function nameOf(object: StoredObject): string {
+  switch (object.kind) {
+    case 'file':
+      return `sha256:${object.sha256.slice(0, 12)}…`;
+    case 'card_file':
+      return object.path;
+    case 'card_definition':
+      return ownerOf(object) ?? KINDS.card_definition;
+  }
+}
 
 /** Whether the server answered `cause` with a refusal; any other failure leaves the deletion's outcome unknown. */
 const isRefusal = (cause: unknown): cause is SpaHttpError => cause instanceof SpaHttpError && cause.status >= 400 && cause.status < 500;
@@ -38,7 +48,7 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
   const { tenant, principal_id: viewer } = useTenantSession();
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
-  const [target, setTarget] = useState<StoredObject | null>(null);
+  const [target, setTarget] = useState<StoredFile | null>(null);
   const [outcomes, setOutcomes] = useState<ReadonlyMap<string, 'deleted' | 'unknown'>>(new Map());
 
   const query = useInfiniteQuery({ ...storedObjectsQueryOptions(tenant, viewer), enabled: open });
@@ -61,7 +71,7 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
   const listed = pages.flatMap(({ items }) => items);
   const pendingUntil = Math.max(0, ...pages.map(({ capacity_pending_until: at }) => (at ? Date.parse(at) : 0)));
   const pending =
-    listed.some(({ upload_id: id }) => id && outcomes.get(id) === 'deleted') || (measuredAt !== undefined && pendingUntil >= Date.parse(measuredAt));
+    listed.some((object) => object.kind === 'file' && outcomes.get(object.upload_id) === 'deleted') || (measuredAt !== undefined && pendingUntil >= Date.parse(measuredAt));
   const refused = isRefusal(remove.error) && remove.error.status !== 404;
 
   function refresh() {
@@ -95,7 +105,7 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
               <Button type="button" autoFocus disabled={remove.isPending} onClick={() => setTarget(null)}>
                 Cancel
               </Button>
-              <Button type="button" variant="danger" disabled={remove.isPending} onClick={() => remove.mutate(target.upload_id!)}>
+              <Button type="button" variant="danger" disabled={remove.isPending} onClick={() => remove.mutate(target.upload_id)}>
                 {remove.isPending ? 'Deleting…' : 'Delete File'}
               </Button>
             </>
@@ -139,14 +149,14 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
                       </TableHead>
                       <tbody>
                         {listed.map((object, row) => (
-                          <TableRow key={object.upload_id ?? row}>
+                          <TableRow key={row}>
                             <TableCell className="text-[13px] [overflow-wrap:anywhere]">
                               {nameOf(object)}
                               <span className="block text-[var(--muted)]">
                                 {KINDS[object.kind]}
                                 {object.content_type && ` · ${object.content_type}`}
                               </span>
-                              {object.path && object.owner && <span className="block text-[var(--muted)] sm:hidden">{ownerOf(object)}</span>}
+                              {object.kind === 'card_file' && <span className="block text-[var(--muted)] sm:hidden">{ownerOf(object)}</span>}
                             </TableCell>
                             <TableCell className={cn('text-[13px] [overflow-wrap:anywhere]', WIDE)}>
                               {ownerOf(object) ?? '—'}
@@ -156,7 +166,11 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
                               {fmtBytes(object.size_bytes)}
                             </TableCell>
                             <TableCell className="text-[13px]">
-                              <Action object={object} outcome={object.upload_id ? outcomes.get(object.upload_id) : undefined} onDelete={() => setTarget(object)} />
+                              {object.kind === 'file' ? (
+                                <DeleteFile file={object} outcome={outcomes.get(object.upload_id)} onDelete={() => setTarget(object)} />
+                              ) : (
+                                <span className="text-[var(--muted)]">Deleted with its Card</span>
+                              )}
                             </TableCell>
                           </TableRow>
                         ))}
@@ -183,14 +197,13 @@ export function ManageStorage({ measuredAt }: { readonly measuredAt: string | un
   );
 }
 
-/** What can be done with one object, or what became of its deletion. */
-function Action({ object, outcome, onDelete }: { readonly object: StoredObject; readonly outcome?: 'deleted' | 'unknown'; readonly onDelete: () => void }) {
-  if (object.kind !== 'file') return <span className="text-[var(--muted)]">Deleted with its Card</span>;
+/** Deletes one File, or says what became of its deletion. */
+function DeleteFile({ file, outcome, onDelete }: { readonly file: StoredFile; readonly outcome?: 'deleted' | 'unknown'; readonly onDelete: () => void }) {
   if (outcome === 'deleted') return <span>Deleted</span>;
   return (
     <span className="grid justify-items-start gap-1">
       {outcome === 'unknown' && <span role="alert">Outcome unknown. Deleting again is safe.</span>}
-      <Button type="button" size="xs" variant="danger" aria-label={`Delete ${nameOf(object)}, ${fmtBytes(object.size_bytes)}`} onClick={onDelete}>
+      <Button type="button" size="xs" variant="danger" aria-label={`Delete ${nameOf(file)}, ${fmtBytes(file.size_bytes)}`} onClick={onDelete}>
         {outcome === 'unknown' ? 'Delete again' : 'Delete'}
       </Button>
     </span>

@@ -790,10 +790,9 @@ async fn listed(server: &WyrdTestServer, jwt: &str, limit: usize) -> Vec<StoredO
 fn files(objects: &[StoredObject]) -> BTreeSet<String> {
     objects
         .iter()
-        .filter(|object| object.kind == StoredObjectKind::File)
-        .map(|object| {
-            let upload = object.upload_id.as_ref();
-            upload.expect("a File has an upload").to_string()
+        .filter_map(|object| match &object.kind {
+            StoredObjectKind::File { upload_id, .. } => Some(upload_id.to_string()),
+            _ => None,
         })
         .collect()
 }
@@ -810,7 +809,11 @@ fn upload_of(path: &str) -> String {
 fn owners(objects: &[StoredObject]) -> (usize, BTreeSet<String>) {
     let named: Vec<_> = objects
         .iter()
-        .filter_map(|object| object.owner.as_ref())
+        .filter_map(|object| match &object.kind {
+            StoredObjectKind::CardFile { owner, .. }
+            | StoredObjectKind::CardDefinition { owner } => owner.as_ref(),
+            StoredObjectKind::File { .. } => None,
+        })
         .map(|owner| owner.name.to_string())
         .collect();
     (named.len(), named.into_iter().collect())
@@ -918,21 +921,11 @@ async fn stored_objects_are_scoped_and_eligible_before_they_are_paged() {
         expected.len() + card_rows,
         "an object is listed once, and every Card item names its Card"
     );
-    assert!(
-        all.iter()
-            .all(|object| (object.kind == StoredObjectKind::File) == object.owner.is_none())
-    );
     assert!(all.is_sorted_by(|a, b| a.recorded_at >= b.recorded_at));
     let paths = |objects: &[StoredObject]| -> Vec<_> {
         objects
             .iter()
-            .map(|object| {
-                (
-                    object.recorded_at,
-                    object.upload_id.clone(),
-                    object.path.clone(),
-                )
-            })
+            .map(|object| (object.recorded_at, object.kind.clone()))
             .collect()
     };
     assert_eq!(

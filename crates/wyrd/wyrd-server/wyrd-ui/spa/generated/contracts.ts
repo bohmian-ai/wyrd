@@ -13624,46 +13624,84 @@ export type StepStatus = "succeeded" | "failed" | "skipped";
 /**
  * One stored standalone object the caller may see.
  */
-export interface StoredObject {
+export type StoredObject = StoredObjectFile | StoredObjectCardFile | StoredObjectCardDefinition;
+
+/**
+ * A Card's stored definition, deleted only with that Card.
+ */
+export interface StoredObjectCardDefinition {
   /**
    * The content type, when recorded.
    */
   readonly content_type?: string | null;
+  readonly kind: "card_definition";
   /**
-   * What the object is.
-   */
-  readonly kind: StoredObjectKind;
-  /**
-   * The owning Card; `None` for a File, or for a Card no longer registered.
+   * The owning Card; `None` once it is no longer registered.
    */
   readonly owner?: CardRef | null;
-  /**
-   * The path a Card file has inside its Card.
-   */
-  readonly path?: string | null;
   /**
    * The instant the object was confirmed stored.
    */
   readonly recorded_at: string;
   /**
-   * The declared SHA-256 as lowercase hex, when recorded.
+   * Stored bytes.
    */
-  readonly sha256?: string | null;
+  readonly size_bytes: number | bigint;
+}
+
+/**
+ * A file a Card declared, deleted only with that Card.
+ */
+export interface StoredObjectCardFile {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "card_file";
+  /**
+   * The owning Card; `None` once it is no longer registered.
+   */
+  readonly owner?: CardRef | null;
+  /**
+   * The path the file has inside its Card.
+   */
+  readonly path: string;
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * Stored bytes.
+   */
+  readonly size_bytes: number | bigint;
+}
+
+/**
+ * A standalone verification File bound to no Card.
+ */
+export interface StoredObjectFile {
+  /**
+   * The content type, when recorded.
+   */
+  readonly content_type?: string | null;
+  readonly kind: "file";
+  /**
+   * The instant the object was confirmed stored.
+   */
+  readonly recorded_at: string;
+  /**
+   * The content's SHA-256 as lowercase hex.
+   */
+  readonly sha256: string;
   /**
    * Stored bytes.
    */
   readonly size_bytes: number | bigint;
   /**
-   * The id that deletes a [`StoredObjectKind::File`]; `None` for an object
-   * deleted with its Card.
+   * The id that deletes the File.
    */
-  readonly upload_id?: UploadId | null;
+  readonly upload_id: UploadId;
 }
-
-/**
- * What a listed stored object is, which decides how it is deleted.
- */
-export type StoredObjectKind = "file" | "card_file" | "card_definition";
 
 /**
  * One page of the stored objects the caller may see, newest first.

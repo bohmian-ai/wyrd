@@ -155,7 +155,7 @@ fn page_sql(scope: &str, after: Option<&str>, rows: u32) -> String {
          last_value(origin ORDER BY recorded_at) AS origin, \
          last_value(size_bytes ORDER BY recorded_at) AS size_bytes, \
          max({SUBJECT_CARD_UID}) AS card_uid, max(relative_path) AS relative_path, \
-         max(sha256) AS sha256, max(content_type) AS content_type \
+         max(content_type) AS content_type \
          FROM {OBJECTS} WHERE state = 'completed' AND recorded_at >= $1 \
          AND recorded_at <= $2 AND (recorded_at < $2{tied}) AND ({scope}) \
          GROUP BY backend, storage_path), \
@@ -511,9 +511,14 @@ impl<'s> ObjectInventory<'s> {
         }
         page.items = rows
             .into_iter()
-            .map(|row| StoredObject {
-                owner: row.card.and_then(|uid| owners.cards.get(&uid).cloned()),
-                ..row.object
+            .map(|row| {
+                let mut object = row.object;
+                if let StoredObjectKind::CardFile { owner, .. }
+                | StoredObjectKind::CardDefinition { owner } = &mut object.kind
+                {
+                    *owner = row.card.and_then(|uid| owners.cards.get(&uid).cloned());
+                }
+                object
             })
             .collect();
         Ok(page)
@@ -990,25 +995,26 @@ impl ListedRow {
         };
         let origin = text("origin")?.and_then(|origin| ObjectOrigin::parse(&origin));
         let kind = match origin {
-            Some(ObjectOrigin::FileUpload) => StoredObjectKind::File,
-            Some(ObjectOrigin::CardFile) => StoredObjectKind::CardFile,
-            Some(ObjectOrigin::CardEnvelope) => StoredObjectKind::CardDefinition,
-            _ => return Err(malformed("origin")),
-        };
-        // A File's path names its digest and upload, which a record the
-        // storage reconciler restored does not repeat.
-        let file = (kind == StoredObjectKind::File)
-            .then(|| {
+            // A File's path names its upload and digest, which a record the
+            // storage reconciler restored does not repeat.
+            Some(ObjectOrigin::FileUpload) => {
                 let path = tenant_path::validate_evidence(&storage_path, tenant).ok();
                 path.and_then(|path| {
                     let mut segments = path.full.rsplit('/');
-                    let upload_id = segments.next()?.parse::<UploadId>().ok()?;
-                    Some((upload_id, segments.next()?.to_owned()))
+                    Some(StoredObjectKind::File {
+                        upload_id: segments.next()?.parse().ok()?,
+                        sha256: segments.next()?.to_owned(),
+                    })
                 })
-                .ok_or_else(|| malformed("storage_path"))
-            })
-            .transpose()?;
-        let (upload_id, digest) = file.unzip();
+                .ok_or_else(|| malformed("storage_path"))?
+            }
+            Some(ObjectOrigin::CardFile) => StoredObjectKind::CardFile {
+                path: text("relative_path")?.ok_or_else(|| malformed("relative_path"))?,
+                owner: None,
+            },
+            Some(ObjectOrigin::CardEnvelope) => StoredObjectKind::CardDefinition { owner: None },
+            _ => return Err(malformed("origin")),
+        };
         let card = text("card_uid")?
             .map(|uid| CardUid::new(&uid).map_err(|_| malformed("card_uid")))
             .transpose()?;
@@ -1017,9 +1023,6 @@ impl ListedRow {
             card,
             object: StoredObject {
                 kind,
-                upload_id,
-                path: text("relative_path")?,
-                sha256: text("sha256")?.or(digest),
                 content_type: text("content_type")?,
                 size_bytes: u64::try_from(size).map_err(|_| malformed("size_bytes"))?,
                 recorded_at: at_micros(cell::<TimestampMicrosecondType>(
@@ -1027,7 +1030,6 @@ impl ListedRow {
                     "recorded_at",
                     row,
                 )?)?,
-                owner: None,
             },
             storage_path,
         }))

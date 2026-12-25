@@ -10,32 +10,38 @@ use crate::storage::UploadId;
 pub const MAX_STORED_OBJECT_PAGE: u32 = 100;
 
 /// What a listed stored object is, which decides how it is deleted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoredObjectKind {
-    /// A standalone verification File bound to no Card, deleted by its
-    /// `upload_id`.
-    File,
+    /// A standalone verification File bound to no Card.
+    File {
+        /// The id that deletes the File.
+        upload_id: UploadId,
+        /// The content's SHA-256 as lowercase hex.
+        sha256: String,
+    },
     /// A file a Card declared, deleted only with that Card.
-    CardFile,
+    CardFile {
+        /// The path the file has inside its Card.
+        path: String,
+        /// The owning Card; `None` once it is no longer registered.
+        owner: Option<CardRef>,
+    },
     /// A Card's stored definition, deleted only with that Card.
-    CardDefinition,
+    CardDefinition {
+        /// The owning Card; `None` once it is no longer registered.
+        owner: Option<CardRef>,
+    },
 }
 
 /// One stored standalone object the caller may see.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct StoredObject {
-    /// What the object is.
+    /// What the object is, with what only that kind has.
+    #[serde(flatten)]
     pub kind: StoredObjectKind,
-    /// The id that deletes a [`StoredObjectKind::File`]; `None` for an object
-    /// deleted with its Card.
-    pub upload_id: Option<UploadId>,
-    /// The path a Card file has inside its Card.
-    pub path: Option<String>,
-    /// The declared SHA-256 as lowercase hex, when recorded.
-    pub sha256: Option<String>,
     /// The content type, when recorded.
     pub content_type: Option<String>,
     /// Stored bytes.
@@ -43,8 +49,6 @@ pub struct StoredObject {
     pub size_bytes: u64,
     /// The instant the object was confirmed stored.
     pub recorded_at: DateTime<Utc>,
-    /// The owning Card; `None` for a File, or for a Card no longer registered.
-    pub owner: Option<CardRef>,
 }
 
 /// Position and size of one stored-object page.

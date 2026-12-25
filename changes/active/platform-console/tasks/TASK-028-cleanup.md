@@ -61,7 +61,7 @@ flock /tmp/wyrd-identity-providers.lock env WYRD_UI_FILTER='^(available|cleanup|
 flock /tmp/wyrd-identity-providers.lock env WYRD_UI_FILTER='^(cleanup|measured): ' mise run test:identity:ui
 ```
 
-The second browser run repeats the storage cases on the final code, after the owner was added to narrow rows and the pending rule gained its clock bound. Clippy, codegen, formatting and the two new journeys were also repeated after that rule; the other checks ran before it. Captures were taken at 1440, 1280, 820 and 390 pixels, light and dark. The finalized design has no picture of this dialog.
+The second browser run repeats the storage cases on the final code. Clippy, codegen, formatting, `ui:check`, the OpenAPI contract and the two new journeys also ran on the final code; the other checks ran before the pending rule gained its clock bound and the listed object became a tagged union. Captures were taken at 1440, 1280, 820 and 390 pixels, light and dark. The finalized design has no picture of this dialog.
 
 ### Limits
 

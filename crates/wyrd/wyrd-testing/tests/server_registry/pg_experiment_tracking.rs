@@ -54,7 +54,7 @@ async fn tracking(builder: WyrdTestServerBuilder) -> (WyrdTestServer, Experiment
 /// # Panics
 /// Panics when the server, the administrator, or the client cannot start.
 async fn connected(builder: WyrdTestServerBuilder) -> (WyrdTestServer, WyrdClient) {
-    let (server, _, client) = authenticated(builder).await;
+    let (server, _, client) = Box::pin(authenticated(builder)).await;
     (server, client)
 }
 

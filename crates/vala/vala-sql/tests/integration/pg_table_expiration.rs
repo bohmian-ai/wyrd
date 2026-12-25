@@ -450,7 +450,33 @@ mod pg_tests {
                 .1,
             (None, Vec::new())
         );
+        sqlx::query(
+            "UPDATE wyrd.tenant_policies
+                SET plan_resources = '{\"default_retention\": {\"amount\": 30, \"unit\": \"days\"}}'
+              WHERE data_tenant_id = $1",
+        )
+        .bind(mine.as_uuid())
+        .execute(&mut **operator.transaction())
+        .await
+        .expect("a plan with a default retention");
         operator.commit().await.expect("commit");
+
+        let mut conn = TenantConn::acquire(fixture.app_pool(), mine)
+            .await
+            .expect("tenant connection");
+        assert_eq!(
+            stored_retention(&mut conn, "bifrost.datasets.events")
+                .await
+                .expect("read")
+                .operator_default,
+            Some(ExpirationHorizon::days(30)),
+            "the plan's default applies once the operator sets none"
+        );
+        drop(conn);
+        let listed = list_expiration_candidates_for_operator(fixture.operator_pool(), &[])
+            .await
+            .expect("candidates");
+        assert_eq!(listed.len(), 2, "and expiration maintenance finds it");
     }
 
     /// Seeds one tenant with a fresh id and returns it.

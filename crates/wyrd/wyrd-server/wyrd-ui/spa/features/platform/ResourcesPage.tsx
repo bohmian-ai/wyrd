@@ -12,13 +12,13 @@ import { useState, type FormEvent } from 'react';
 import { Link, useParams } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Activity, ArrowRight, ChevronRight, CircleAlert, CircleCheck, Database, X } from 'lucide-react';
-import type { BudgetedResource, OperatorResourcesView, ResourceBudgetStatus } from '@spa/generated/contracts';
-import { Button, FOCUS, Field, Input, LINK, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
-import { fmtInstant } from '@spa/lib/format';
+import type { BudgetedResource, OperatorResourcesView, ResourceBudgetStatus, SubscriptionTerm } from '@spa/generated/contracts';
+import { Button, FOCUS, Field, Input, KeyValueList, LINK, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
+import { fmtInstant, fmtMoney } from '@spa/lib/format';
 import { putTenantResources } from '@spa/lib/http';
 import { PLATFORM_TENANTS, platformKeys, tenantResourcesOptions } from '@spa/lib/platform';
 import { shownProblem, type ShownProblem } from '@spa/lib/problems';
-import { budgetOf, fmtCapacity, gibText, limitPeriod, outcomeOf, parseGib, usedBytes, withLimit, type Outcome } from '@spa/lib/quota';
+import { budgetOf, fmtCapacity, gibText, ingressFor, limitPeriod, outcomeOf, parseGib, usedBytes, withLimit, type Outcome } from '@spa/lib/quota';
 import { useSend } from './confirm';
 import { PlatformPage, ReadProblem, ShellSlot } from './PlatformShell';
 
@@ -128,8 +128,10 @@ function Resources({ tenantId }: { tenantId: string }) {
               />
             ))}
             <p className="m-0 text-[13px] text-[var(--muted)]">
-              Monthly ingress resets {DAY.format(nextMonth())} at 00:00 UTC. Storage reflects the latest measurement.
+              Monthly ingress resets {DAY.format(nextMonth())} at 00:00 UTC{view.subscription && ', a plan allowance when its billing period ends'}. Storage
+              reflects the latest measurement.
             </p>
+            {view.subscription && <Subscription term={view.subscription} />}
           </section>
           {editing && (
             <Editor
@@ -156,6 +158,26 @@ function Resources({ tenantId }: { tenantId: string }) {
   );
 }
 
+/** The workspace's current billing period, as its own administrators see it. */
+function Subscription({ term }: { term: SubscriptionTerm }) {
+  const { plan, usage } = term;
+  const { currency } = plan.pricing;
+  return (
+    <section aria-label="Subscription" className="grid gap-2 rounded-lg border border-[var(--border)] p-3 sm:p-[18px]">
+      <h2 className="m-0 text-[14px] font-semibold">Subscription · {plan.label}</h2>
+      <KeyValueList
+        items={[
+          { label: 'Billing period', value: `${fmtInstant(Date.parse(term.starts_at))} to ${fmtInstant(Date.parse(term.ends_at))}` },
+          { label: 'Included left', value: usage ? `${fmtCapacity(usage.remaining_bytes)} of ${fmtCapacity(term.included_bytes)}` : 'Not measured yet' },
+          { label: 'Past allowance', value: usage ? fmtMoney(usage.excess_amount, currency) : 'Not measured yet' },
+          { label: 'Total before tax', value: usage ? fmtMoney(usage.total_amount, currency) : 'Not measured yet' },
+          ...(term.scheduled ? [{ label: 'At renewal', value: term.scheduled.plan.label }] : []),
+        ]}
+      />
+    </section>
+  );
+}
+
 function nextMonth(): Date {
   const now = new Date();
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
@@ -175,9 +197,8 @@ function Limit({
 }) {
   const limiting = view.budgets.find((budget) => budget.resource === resource && budget.limiting);
   const period = limiting ? limiting.period : limitPeriod(view, resource);
-  const used = usedBytes(view, resource, period);
-  const { ingress_day, ingress_month, storage } = view.usage;
-  const measured = resource === 'object_storage' ? storage?.measured_at : (period === 'calendar_day_utc' ? ingress_day : ingress_month)?.measured_at;
+  const used = usedBytes(view, resource, period, limiting?.origin);
+  const measured = resource === 'object_storage' ? view.usage.storage?.measured_at : ingressFor(view, period, limiting?.origin)?.measured_at;
   const [state, ink] = limiting ? STATE[limiting.state] : ['No limit', 'text-[var(--muted)]'];
   const share = limiting && used !== null && limiting.state !== 'not_measured' ? Math.min(100, (Number(used) / Number(limiting.limit_bytes)) * 100) : 0;
   const title = titleOf(resource, period);

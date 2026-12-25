@@ -403,15 +403,18 @@ test('measured: capacity falls by the deleted Files once measured, and nothing i
 }, timeout);
 
 test('available: an administrator of a deployment that sells nothing is offered nothing', async () => {
-  const { page, recorder } = await signedIn(admin);
-  await page.goto(usagePage(tenant));
-  await region(page, 'Accepted ingress').waitFor();
-  await settledReads(recorder, 1, { cold: true });
-  expect(await region(page, 'Subscription').count()).toBe(0);
-  await page.context().close();
+  // With usage prices set, and with none.
+  for (const workspace of [tenant, otherTenant]) {
+    const { page, recorder } = await signedIn(admin, workspace);
+    await page.goto(usagePage(workspace));
+    await region(page, 'Accepted ingress').waitFor();
+    await settledReads(recorder, 1, { cold: true, workspace });
+    expect(await region(page, 'Subscription').count()).toBe(0);
+    await page.context().close();
+  }
 }, timeout);
 
-test('hosted: an administrator buys a plan through the simulated checkout', async () => {
+test('hosted: an administrator buys, upgrades and cancels a plan through the simulated checkout', async () => {
   const { page, recorder } = await signedIn(admin);
   await page.goto(usagePage(tenant));
   const subscription = region(page, 'Subscription');
@@ -420,19 +423,39 @@ test('hosted: an administrator buys a plan through the simulated checkout', asyn
   await nothingIsClipped(page);
   await capture(page, 'plans');
   const checkout = page.getByRole('heading', { name: 'Simulated checkout' });
-  const choose = subscription.getByRole('button', { name: 'Choose Individual' });
+  /** Previews `plan` and accepts what it costs, and its shorter retention where it has one. */
+  const accept = async (plan: string, accepting: string) => {
+    await subscription.getByRole('button', { name: plan }).click();
+    const understood = subscription.getByRole('checkbox', { name: 'I understand' });
+    const proceed = subscription.getByRole('button', { name: accepting });
+    if (await understood.count()) {
+      expect(await proceed.isDisabled()).toBe(true);
+      await understood.check();
+    }
+    await proceed.click();
+  };
+
+  // Looking at what a plan costs sends nothing, and a keyboard reaches all of it.
+  await pressWithKeyboard(page, subscription.getByRole('button', { name: 'Choose Individual' }), 'Enter');
+  const preview = subscription.getByRole('region', { name: 'Change to Individual' });
+  await preview.getByText('$15.00 before tax').waitFor();
+  await preview.getByText('Data is kept for 30 days').waitFor();
+  expect(recorder.byCategory('product')).toEqual([]);
+  await nothingIsClipped(page);
+  await capture(page, 'preview');
 
   // A refused payment comes back to the same offer.
-  await pressWithKeyboard(page, choose, 'Enter');
+  await pressWithKeyboard(page, subscription.getByRole('checkbox', { name: 'I understand' }), 'Space');
+  await pressWithKeyboard(page, preview.getByRole('button', { name: 'Continue to payment' }), 'Enter');
   await checkout.waitFor();
   await page.getByRole('button', { name: 'Refuse payment' }).click();
   await subscription.getByText('No paid plan.').waitFor();
 
   // Leaving the payment page neither pays nor loses the change, which is the only one there can be.
-  await choose.click();
+  await accept('Choose Individual', 'Continue to payment');
   await checkout.waitFor();
   await page.goBack();
-  await subscription.getByText('Waiting for payment of Individual · $15.00 per month').waitFor();
+  await subscription.getByText('Waiting for payment of Individual · $15.00 now, before tax').waitFor();
   expect(await subscription.getByRole('button', { name: /^Choose/ }).count()).toBe(0);
   await capture(page, 'waiting');
   await subscription.getByRole('button', { name: 'Continue to payment' }).click();
@@ -443,9 +466,46 @@ test('hosted: an administrator buys a plan through the simulated checkout', asyn
   await subscription.getByText('25 GiB ingress, then $1.00 per 1 GiB · 10 GiB standalone storage · 1 member', { exact: true }).waitFor();
   const [starts, ends] = await subscription.locator('time').evaluateAll((times) => times.map((time) => new Date(time.getAttribute('datetime') ?? '')));
   expect(ends.getTime() - starts.getTime()).toBeGreaterThanOrEqual(28 * 24 * 60 * 60_000);
-  expect(await subscription.getByRole('button').count()).toBe(0);
+  await subscription.getByText('Not available yet').waitFor();
   await nothingIsClipped(page);
   await capture(page, 'subscribed');
+
+  // Upgrading moments later costs the whole difference and keeps the dates.
+  await accept('Choose Team', 'Continue to payment');
+  await page.getByText('34 USD now').waitFor();
+  await page.getByRole('button', { name: 'Confirm payment' }).click();
+  await subscription.getByText('Team · $49.00 per month', { exact: true }).waitFor();
+  const kept = await subscription.locator('time').evaluateAll((times) => times.map((time) => new Date(time.getAttribute('datetime') ?? '')));
+  expect(kept).toEqual([starts, ends]);
+
+  // Cancelling is scheduled here, survives a refresh and can be undone.
+  await accept('Cancel plan', 'Schedule cancellation');
+  await subscription.getByText(/^Free starts /).waitFor();
+  await page.reload();
+  await subscription.getByText(/^Free starts /).waitFor();
+  await subscription.getByText('Team · $49.00 per month', { exact: true }).waitFor();
+  await capture(page, 'scheduled');
+  await subscription.getByRole('button', { name: 'Keep Team' }).click();
+  await subscription.getByRole('button', { name: 'Cancel plan' }).waitFor();
+  expect(await subscription.getByText(/^Free starts /).count()).toBe(0);
+
+  // Another workspace in the same browser shows its own subscription.
+  await page.goto(`${origin}/t/${otherTenant}/login`);
+  await submitPasswordLogin(page, admin.username, admin.password);
+  await page.waitForURL((url) => !url.pathname.endsWith('/login'));
+  await page.goto(usagePage(otherTenant));
+  await subscription.getByText('No paid plan.').waitFor();
+  expect(await subscription.getByText(/Team · \$49\.00 per month$/).count(), 'only the offer').toBe(1);
+  await page.goto(usagePage(tenant));
+  await subscription.getByText('Billing period').waitFor();
+
+  // Signed out, the page and its subscription are gone.
+  await page.goto(`${origin}/t/${tenant}/settings/account`);
+  await page.getByRole('region', { name: 'Session' }).getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenant}/login`);
+  await page.goBack();
+  await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenant}/login`);
+  expect(await subscription.count()).toBe(0);
   await page.context().close();
 }, timeout);
 

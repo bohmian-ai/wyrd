@@ -711,7 +711,10 @@ impl<'a> GithubPullRequests<'a> {
             .await
         {
             Ok(()) => Ok(()),
-            Err(error @ WyrdError::ResourceBudgetExceeded { .. }) => Err(error),
+            Err(
+                error @ (WyrdError::ResourceBudgetExceeded { .. }
+                | WyrdError::MemberLimitReached { .. }),
+            ) => Err(error),
             Err(error) => return Err(error),
         };
         let refused = |error: &WyrdError| VerificationError {

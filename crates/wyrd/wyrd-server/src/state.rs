@@ -152,6 +152,21 @@ impl AppState {
         &self.0.platform_state
     }
 
+    /// The usage owner's measurement of accepted ingress, as the subscription
+    /// worker bills it.
+    #[must_use]
+    pub fn subscription_meter(&self) -> wyrd_server_platform::SubscriptionMeter {
+        let analytics = self.analytics().clone();
+        Arc::new(move |tenant, bounds| {
+            let analytics = analytics.clone();
+            Box::pin(async move {
+                wyrd_server_analytics::usage::service::UsageReports::new(&analytics)
+                    .accepted_between(tenant, &bounds)
+                    .await
+            })
+        })
+    }
+
     /// Borrow the shared [`wyrd_server_mcp::McpState`] constructed once at composition.
     #[must_use]
     pub fn mcp_state(&self) -> &wyrd_server_mcp::McpState {

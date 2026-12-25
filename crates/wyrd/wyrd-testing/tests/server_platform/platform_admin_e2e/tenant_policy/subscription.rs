@@ -16,6 +16,9 @@ use wyrd_testing::principal::within_propagation;
 
 use super::*;
 
+/// Upgrades, renewals, invoices and scheduled changes.
+mod cycles;
+
 /// The fixture workspace's subscription route.
 const SUBSCRIPTION: &str = "/v1/tenants/test-tenant-1/tenant/subscription";
 /// The fixture workspace's policy route.
@@ -45,13 +48,25 @@ async fn status(srv: &WyrdTestServer, admin: &str) -> SubscriptionStatus {
     serde_json::from_value(body).expect("the status decodes")
 }
 
-/// A start request for `plan` at the quote `quoted` shows.
+/// What `seen` holds the workspace to, without what every read prices or
+/// measures again.
+fn settled_terms(seen: &SubscriptionStatus) -> Value {
+    let mut term = json!(seen.term);
+    if let Some(term) = term.as_object_mut() {
+        term.remove("usage");
+    }
+    json!([seen.policy_revision, term, seen.pending, seen.invoice])
+}
+
+/// A request for `plan` at the quote `quoted` shows, accepting its retention.
 fn quote(quoted: &SubscriptionStatus, plan: &str) -> Value {
     json!({
         "request_id": Uuid::now_v7(),
         "plan": plan,
         "catalog_revision": quoted.catalog_revision,
         "expected_revision": quoted.policy_revision,
+        "quoted_at": quoted.quoted_at,
+        "acknowledge_shorter_retention": true,
     })
 }
 
@@ -76,7 +91,7 @@ async fn start(srv: &WyrdTestServer, admin: &str, request: &Value) -> (StatusCod
 /// Panics when the start was refused.
 fn started((status, body): (StatusCode, Value)) -> SubscriptionOperationId {
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    serde_json::from_value(body["operation_id"].clone()).expect("an operation id")
+    serde_json::from_value(body["checkout"]["operation_id"].clone()).expect("an operation id")
 }
 
 /// The effective policy document.
@@ -144,12 +159,21 @@ async fn racing_administrators_reserve_one_change_and_only_the_authority_grants_
     }
     let quoted = status(&srv, &first).await;
     let accepted = quoted
-        .plans
+        .offers
         .iter()
-        .find(|plan| plan.name == "individual")
+        .find(|offer| offer.plan.name == "individual")
         .expect("Individual is offered")
         .clone();
-    assert_eq!(quoted.plans, fixture_catalog().plans);
+    let offered: Vec<_> = quoted.offers.iter().map(|o| o.plan.clone()).collect();
+    assert_eq!(offered, fixture_catalog().plans);
+    assert_eq!(accepted.amount_due.as_str(), "15");
+    assert_eq!(
+        accepted.limits.member_limit,
+        Some(30),
+        "the operator's limit replaces the plan's one seat"
+    );
+    assert!(accepted.shorter_retention.is_some());
+    let accepted = accepted.plan;
     assert!(quoted.term.is_none() && quoted.pending.is_none());
     for (field, value) in [
         ("expected_revision", stale),
@@ -161,6 +185,11 @@ async fn racing_administrators_reserve_one_change_and_only_the_authority_grants_
         let (code_, body) = start(&srv, &first, &request).await;
         assert_eq!(code_, StatusCode::CONFLICT, "a stale {field}: {body}");
     }
+    let mut silent = quote(&quoted, "individual");
+    silent["acknowledge_shorter_retention"] = json!(false);
+    let (code_, body) = start(&srv, &first, &silent).await;
+    assert_eq!(code_, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["details"]["field"], "acknowledge_shorter_retention");
     let mut priced = quote(&quoted, "individual");
     priced["base_fee"] = json!("1");
     assert_eq!(
@@ -178,7 +207,7 @@ async fn racing_administrators_reserve_one_change_and_only_the_authority_grants_
         let seen = status(&srv, &second).await;
         let pending = seen.pending.expect("the reservation is committed");
         assert_eq!(pending.plan, accepted, "the reservation pins the quote");
-        assert!(seen.plans.is_empty(), "nothing else can be started");
+        assert!(seen.offers.is_empty(), "nothing else can be started");
         sqlx::query(
             "SELECT 1 FROM wyrd.tenant_policies WHERE data_tenant_id = $1 FOR UPDATE NOWAIT",
         )
@@ -200,7 +229,7 @@ async fn racing_administrators_reserve_one_change_and_only_the_authority_grants_
     };
     assert_eq!(lost.0, StatusCode::CONFLICT, "{}", lost.1);
     assert_eq!(code(&lost.1), "WYRD_SPEC_409_CONFLICT");
-    let checkout = won.1["checkout_url"]
+    let checkout = won.1["checkout"]["url"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
@@ -289,7 +318,7 @@ async fn racing_administrators_reserve_one_change_and_only_the_authority_grants_
         StatusCode::NO_CONTENT
     );
     let term = status(&srv, &second).await.term.expect("the paid term");
-    assert_eq!(term.operation_id, operation);
+    assert_eq!(term.operation_id, Some(operation));
     assert_eq!(term.plan, accepted, "the term is the accepted quote");
     let ends: DateTime<Utc> = "2027-02-28T09:30:00Z".parse().expect("an instant");
     assert_eq!(
@@ -306,7 +335,7 @@ async fn racing_administrators_reserve_one_change_and_only_the_authority_grants_
     assert_eq!(body["resources"]["member_limit"], 30);
     assert_eq!(simulator.charges().len(), 1);
     let (code_, body) = start(&srv, &first, &quote(&quoted, "team")).await;
-    assert_eq!(code_, StatusCode::CONFLICT, "already subscribed: {body}");
+    assert_eq!(code_, StatusCode::CONFLICT, "the quote is stale: {body}");
     assert_eq!(submissions().len(), 2, "one submission and its retry");
 }
 
@@ -380,7 +409,7 @@ async fn a_confirmation_interrupted_before_commit_is_applied_once_after_restart(
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     let term = granted.term.clone().expect("the paid term");
-    assert_eq!(term.operation_id, operation);
+    assert_eq!(term.operation_id, Some(operation));
     assert_eq!(
         (&term.plan.pricing, &term.plan.resources),
         (&accepted.pricing, &accepted.resources),
@@ -405,8 +434,8 @@ async fn a_confirmation_interrupted_before_commit_is_applied_once_after_restart(
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        status(&srv, &jwt).await,
-        granted,
+        settled_terms(&status(&srv, &jwt).await),
+        settled_terms(&granted),
         "neither replay nor an outage changes the term or its revision"
     );
     assert_eq!(
@@ -470,8 +499,8 @@ async fn an_outage_pauses_only_checkout() {
         );
     }
     assert_eq!(
-        status(&srv, &admin).await,
-        quoted,
+        settled_terms(&status(&srv, &admin).await),
+        settled_terms(&quoted),
         "a refused payment leaves the workspace as it was"
     );
     let again = started(start(&srv, &admin, &quote(&quoted, "individual")).await);
@@ -480,15 +509,11 @@ async fn an_outage_pauses_only_checkout() {
     assert_eq!(bystander.requests(), [], "simulators share nothing");
 }
 
-/// Drives one request through every live boundary of a workspace as its
-/// administrator, each answered with its ordinary success: an OTLP export, a
-/// query, a direct and a queued verification, an upload admitted against the
-/// storage budget, and a model call the Gateway's provider answers.
+/// Exports one OTLP span as `admin` and returns the answer.
 ///
 /// # Panics
-/// Panics when any of them is refused.
-async fn live_work(capture: &GatewayCapture, admin: &str) {
-    let srv = &capture.server;
+/// Panics when the route does not respond.
+async fn export(srv: &WyrdTestServer, admin: &str) -> (StatusCode, Value) {
     let now = Utc::now()
         .timestamp_nanos_opt()
         .expect("now fits")
@@ -506,7 +531,19 @@ async fn live_work(capture: &GatewayCapture, admin: &str) {
             "endTimeUnixNano": now,
         }] }],
     }] });
-    let (code_, body) = tenant(srv, admin, Method::POST, "/v1/traces", Some(traces)).await;
+    tenant(srv, admin, Method::POST, "/v1/traces", Some(traces)).await
+}
+
+/// Drives one request through every live boundary of a workspace as its
+/// administrator, each answered with its ordinary success: an OTLP export, a
+/// query, a direct and a queued verification, an upload admitted against the
+/// storage budget, and a model call the Gateway's provider answers.
+///
+/// # Panics
+/// Panics when any of them is refused.
+async fn live_work(capture: &GatewayCapture, admin: &str) {
+    let srv = &capture.server;
+    let (code_, body) = export(srv, admin).await;
     assert_eq!(code_, StatusCode::OK, "ingest: {body}");
     let query = Request::post("/v1/tenants/test-tenant-1/query")
         .header("content-type", "application/json")
@@ -651,7 +688,10 @@ async fn live_work_never_asks_the_billing_authority() {
     simulator.set_outage(true);
     live_work(&capture, &admin).await;
     assert_eq!(simulator.requests(), asked, "live work asked the authority");
-    assert_eq!(status(srv, &admin).await, paid);
+    assert_eq!(
+        settled_terms(&status(srv, &admin).await),
+        settled_terms(&paid)
+    );
 }
 
 /// A checkout link stops working after its short life, charging and granting
@@ -685,7 +725,7 @@ async fn an_expired_checkout_continues_under_the_same_operation() {
         answer.status().as_u16()
     };
     let link = |(code_, body): (StatusCode, Value)| {
-        let url = body["checkout_url"].as_str().map(str::to_owned);
+        let url = body["checkout"]["url"].as_str().map(str::to_owned);
         (started((code_, body)), url.expect("a checkout link"))
     };
 
@@ -715,7 +755,7 @@ async fn an_expired_checkout_continues_under_the_same_operation() {
     assert_eq!(simulator.charges(), []);
     assert_eq!((pay(&second).await, pay(&second).await), (303, 303));
     let term = status(&srv, &admin).await.term.expect("the paid term");
-    assert_eq!(term.operation_id, operation);
+    assert_eq!(term.operation_id, Some(operation));
     assert_eq!(simulator.charges().len(), 1);
 }
 
@@ -783,6 +823,10 @@ async fn only_a_configured_authority_makes_a_deployment_commercial() {
         for (method, uri) in [
             (Method::GET, SUBSCRIPTION),
             (Method::POST, SUBSCRIPTION),
+            (
+                Method::DELETE,
+                "/v1/tenants/test-tenant-1/tenant/subscription/scheduled",
+            ),
             (Method::POST, "/v1/billing/notices"),
         ] {
             let (code_, body) =
@@ -815,18 +859,19 @@ async fn the_status_read_costs_one_statement_however_long_the_history() {
         .expect("superuser pool opens");
     for (first, last) in [(1, 1), (2, 50)] {
         let mut history = superuser.begin().await.expect("transaction opens");
-        sqlx::raw_sql("ALTER TABLE wyrd.subscription_operations DISABLE TRIGGER USER")
+        sqlx::query("SET LOCAL app.operator = 'on'")
             .execute(&mut *history)
             .await
-            .expect("history is seeded as settled");
+            .expect("an operator session");
         sqlx::query(
-            "INSERT INTO wyrd.subscription_operations
-                    (data_tenant_id, operation_id, request_id, created_by_principal_id,
-                     expected_revision, catalog_revision, plan, state, provider_reference,
-                     confirmation_version, settled_at, starts_at, ends_at)
-             SELECT $1, wyrd.uuid_v7(), wyrd.uuid_v7(), wyrd.uuid_v7(), wyrd.uuid_v7(), 'fixture-1',
-                    $2, 'confirmed', 'sim', 2, now(), 'epoch'::timestamptz + make_interval(months => g),
-                    'epoch'::timestamptz + make_interval(months => g + 1)
+            "INSERT INTO wyrd.subscription_cycles
+                    (data_tenant_id, starts_at, ends_at, anchor_at, segments)
+             SELECT $1, 'epoch'::timestamptz + make_interval(months => g),
+                    'epoch'::timestamptz + make_interval(months => g + 1), 'epoch',
+                    jsonb_build_array(jsonb_build_object(
+                        'operation_id', NULL, 'plan', $2, 'base_amount', '15',
+                        'effective_at', 'epoch'::timestamptz + make_interval(months => g),
+                        'added_bytes', 0, 'tax', NULL))
                FROM generate_series($3::int, $4::int) g",
         )
         .bind(srv.data_tenant_id().as_uuid())
@@ -836,10 +881,6 @@ async fn the_status_read_costs_one_statement_however_long_the_history() {
         .execute(&mut *history)
         .await
         .expect("history seeds");
-        sqlx::raw_sql("ALTER TABLE wyrd.subscription_operations ENABLE TRIGGER USER")
-            .execute(&mut *history)
-            .await
-            .expect("the guard returns");
         history.commit().await.expect("history commits");
         capture.take();
         let _ = capture.take_submissions();
@@ -858,7 +899,7 @@ async fn the_status_read_costs_one_statement_however_long_the_history() {
             let sql = sql.trim();
             sql != "COMMIT" && !sql.starts_with("SELECT set_config('app.current_tenant'")
         });
-        assert_eq!(statements.len(), 1, "{last} operations: {statements:?}");
+        assert_eq!(statements.len(), 1, "{last} cycles: {statements:?}");
         assert_eq!(capture.take_submissions(), 0);
     }
     assert_eq!(simulator.requests(), []);

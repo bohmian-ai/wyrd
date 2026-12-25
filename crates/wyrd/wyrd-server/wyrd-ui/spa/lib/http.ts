@@ -27,6 +27,8 @@ import type {
   BrowserSessionsResponse,
   BrowserSessionView,
   CancelExecutionResponse,
+  ChangeSubscriptionRequest,
+  ChangeSubscriptionResponse,
   CardFilePreview,
   CardFilePreviewRequest,
   CardInventoryResponse,
@@ -226,8 +228,6 @@ import type {
   SignupCompleteRequest,
   SignupCompleteResponse,
   SignupProofResponse,
-  StartSubscriptionRequest,
-  StartSubscriptionResponse,
   SubscriptionStatus,
   SignupVerifyRequest,
   SocialProvider,
@@ -1549,15 +1549,20 @@ export async function deleteStoredFile(tenantKey: string, uploadId: string): Pro
 /** `GET /v1/tenants/{tenantKey}/tenant/subscription` (200): only where the session says the deployment sells plans. */
 export async function getSubscription(tenantKey: string, signal?: AbortSignal): Promise<SubscriptionStatus> {
   const raw = expectObject(await sendSameOrigin('GET', tenantApi(tenantKey, '/tenant/subscription'), 200, { signal }), 200);
-  if (!Array.isArray(raw.plans)) malformed(200);
+  if (!Array.isArray(raw.offers)) malformed(200);
   return raw as unknown as SubscriptionStatus;
 }
 
 /** `POST /v1/tenants/{tenantKey}/tenant/subscription` (201): the same request again continues the same change. */
-export async function postSubscription(tenantKey: string, body: StartSubscriptionRequest): Promise<StartSubscriptionResponse> {
+export async function postSubscription(tenantKey: string, body: ChangeSubscriptionRequest): Promise<ChangeSubscriptionResponse> {
   const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/tenant/subscription'), 201, { body }), 201);
-  if (typeof raw.checkout_url !== 'string') malformed(201);
-  return raw as unknown as StartSubscriptionResponse;
+  if (raw.checkout === undefined) malformed(201);
+  return raw as unknown as ChangeSubscriptionResponse;
+}
+
+/** `DELETE /v1/tenants/{tenantKey}/tenant/subscription/scheduled` (204): keeps the current plan past the end of its cycle. */
+export async function deleteScheduledSubscription(tenantKey: string): Promise<void> {
+  await sendSameOrigin('DELETE', tenantApi(tenantKey, '/tenant/subscription/scheduled'), 204, { expectEmpty: true });
 }
 
 /** `GET /v1/tenants/{tenantKey}/analytics/assets` (200). */

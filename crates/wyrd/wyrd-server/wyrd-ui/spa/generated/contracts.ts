@@ -1291,6 +1291,21 @@ export interface BifrostTableScope {
 }
 
 /**
+ * The billing authority's acceptance of an invoice or a credit.
+ */
+export interface BillingReceipt {
+  /**
+   * The authority's own name for the document.
+   */
+  readonly provider_reference: string;
+  /**
+   * Tax the authority calculated; absent while it is unknown, which is
+   * never a confirmed zero.
+   */
+  readonly tax?: Decimal | null;
+}
+
+/**
  * Durable identity of one projected verification binding.
  *
  * A binding is an inline `verified_by` entry on a Service, one of its
@@ -1971,6 +1986,55 @@ export interface CatboostMeta {
    * Concrete model subtype, when known.
    */
   readonly model_subtype?: string | null;
+}
+
+/**
+ * Move a workspace to another plan.
+ *
+ * A dearer plan is paid for now and applies once payment is confirmed. A
+ * cheaper one, or the free one, is scheduled for the end of the cycle and
+ * charges nothing now. Every value but `request_id` and the acknowledgment is
+ * what the administrator was quoted; the change is refused when any of them
+ * no longer holds. Sending the same request again continues the same change.
+ */
+export interface ChangeSubscriptionRequest {
+  /**
+   * Whether the administrator accepted that older data may be permanently
+   * removed; required for a change that shortens retention.
+   */
+  readonly acknowledge_shorter_retention?: boolean;
+  /**
+   * Catalog revision the plan was read at.
+   */
+  readonly catalog_revision: string;
+  /**
+   * Policy revision the quote was read at.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * Name of the chosen plan.
+   */
+  readonly plan: string;
+  /**
+   * [`SubscriptionStatus::quoted_at`] of the quote, which fixes how much of
+   * the cycle an upgrade pays for.
+   */
+  readonly quoted_at: string;
+  /**
+   * Client-minted identity of this request.
+   */
+  readonly request_id: string;
+}
+
+/**
+ * What a plan change needs next.
+ */
+export interface ChangeSubscriptionResponse {
+  /**
+   * The payment to confirm; absent for a change scheduled for the end of
+   * the cycle, which charges nothing.
+   */
+  readonly checkout?: SubscriptionCheckout | null;
 }
 
 /**
@@ -3039,6 +3103,79 @@ export interface CustomMeta {
    * Optional informational subtype string.
    */
   readonly model_subtype?: string | null;
+}
+
+/**
+ * One reduction of an issued invoice.
+ */
+export interface CycleCredit {
+  /**
+   * Amount returned, before tax.
+   */
+  readonly amount: Decimal;
+  /**
+   * When the overcharge was found.
+   */
+  readonly created_at: string;
+  /**
+   * Identity shared with the billing authority.
+   */
+  readonly credit_id: string;
+  /**
+   * The billing authority's receipt; absent until it accepted the credit.
+   */
+  readonly receipt?: BillingReceipt | null;
+}
+
+/**
+ * One issued invoice. Its lines never change; later corrections are
+ * credits or the next invoice's prior-period line.
+ */
+export interface CycleInvoice {
+  /**
+   * Currency of every amount.
+   */
+  readonly currency: CurrencyCode;
+  /**
+   * Whether the closed cycle's excess was left out because its usage could
+   * not be verified in time.
+   */
+  readonly excess_withheld: boolean;
+  /**
+   * Identity shared with the billing authority.
+   */
+  readonly invoice_id: string;
+  /**
+   * When it was issued.
+   */
+  readonly issued_at: string;
+  /**
+   * What it charges for.
+   */
+  readonly lines: readonly InvoiceLine[];
+  /**
+   * The billing authority's receipt; absent until it accepted the invoice.
+   */
+  readonly receipt?: BillingReceipt | null;
+  /**
+   * Sum of the lines, before tax.
+   */
+  readonly subtotal: Decimal;
+}
+
+/**
+ * A shortfall found after an invoice was issued.
+ */
+export interface CycleUndercharge {
+  /**
+   * Amount the next invoice adds, before tax.
+   */
+  readonly amount: Decimal;
+  /**
+   * When administrators could first see it, before the cycle it is added to
+   * ended.
+   */
+  readonly noticed_at: string;
 }
 
 /**
@@ -7326,6 +7463,41 @@ export interface InvocationPage {
 }
 
 /**
+ * One invoice line, rounded to the currency's smallest unit.
+ */
+export interface InvoiceLine {
+  /**
+   * Amount before tax.
+   */
+  readonly amount: Decimal;
+  /**
+   * Excess bytes charged; absent on other lines.
+   */
+  readonly bytes?: number | null;
+  /**
+   * Start of the period it charges for.
+   */
+  readonly from: string;
+  /**
+   * What it charges for.
+   */
+  readonly kind: InvoiceLineKind;
+  /**
+   * Name of the plan whose price or rate applies.
+   */
+  readonly plan: string;
+  /**
+   * Exclusive end of that period.
+   */
+  readonly to: string;
+}
+
+/**
+ * What one invoice line charges for.
+ */
+export type InvoiceLineKind = "renewal" | "excess" | "prior_period";
+
+/**
  * A newly issued credential for an existing principal.
  */
 export interface IssuedCredential {
@@ -10400,6 +10572,11 @@ export interface OperatorResourcesView {
    */
   readonly revision: TenantPolicyRevisionId;
   /**
+   * The hosted subscription's current cycle, as the workspace's
+   * administrators see it; absent without one.
+   */
+  readonly subscription?: SubscriptionTerm | null;
+  /**
    * Tenant the rules apply to.
    */
   readonly tenant_id: DataTenantId;
@@ -11035,7 +11212,7 @@ export interface PasswordSignupRequest {
  * One subscription change reserved but not yet confirmed.
  *
  * Any workspace administrator continues it by sending these values back as a
- * [`StartSubscriptionRequest`].
+ * [`ChangeSubscriptionRequest`].
  */
 export interface PendingSubscription {
   /**
@@ -11058,6 +11235,10 @@ export interface PendingSubscription {
    * The pinned terms.
    */
   readonly plan: SubscriptionPlan;
+  /**
+   * The pinned price and grant.
+   */
+  readonly quote: SubscriptionQuote;
   /**
    * Request that reserved it.
    */
@@ -13931,6 +14112,11 @@ export interface ResourceBudgetStatus {
  */
 export interface ResourceUsage {
   /**
+   * Accepted ingress in the subscription's current cycle, which a plan's
+   * monthly allowance is measured against; absent without a subscription.
+   */
+  readonly ingress_cycle?: IngressUsage | null;
+  /**
    * Accepted ingress in the current UTC day.
    */
   readonly ingress_day?: IngressUsage | null;
@@ -15540,6 +15726,28 @@ export interface SaveFindingFeedbackRequest {
 export type ScalarType = "string" | "integer" | "float" | "boolean";
 
 /**
+ * A plan change waiting for the end of the cycle.
+ */
+export interface ScheduledChange {
+  /**
+   * When it was scheduled.
+   */
+  readonly created_at: string;
+  /**
+   * Administrator who scheduled it.
+   */
+  readonly created_by: string;
+  /**
+   * The terms the next cycle starts with.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * Request that scheduled it.
+   */
+  readonly request_id: string;
+}
+
+/**
  * One role assigned at one explicit scope, before it has a subject.
  *
  * Used by invitations, account creation, and binding creation. The scope is
@@ -16813,47 +17021,6 @@ export interface Stage {
 }
 
 /**
- * Start a workspace's first paid term.
- *
- * Every value but `request_id` is what the administrator was quoted; the
- * start is refused when any of them has changed. Sending the same request
- * again continues the same operation.
- */
-export interface StartSubscriptionRequest {
-  /**
-   * Catalog revision the plan was read at.
-   */
-  readonly catalog_revision: string;
-  /**
-   * Policy revision the quote was read at.
-   */
-  readonly expected_revision: TenantPolicyRevisionId;
-  /**
-   * Name of the chosen plan.
-   */
-  readonly plan: string;
-  /**
-   * Client-minted identity of this request.
-   */
-  readonly request_id: string;
-}
-
-/**
- * Where to confirm a started subscription.
- */
-export interface StartSubscriptionResponse {
-  /**
-   * The billing authority's checkout page for it. The link is short-lived;
-   * send the same request again for a new one to the same operation.
-   */
-  readonly checkout_url: string;
-  /**
-   * The reserved operation.
-   */
-  readonly operation_id: SubscriptionOperationId;
-}
-
-/**
  * Server-derived Card status.
  */
 export interface Status {
@@ -17187,6 +17354,77 @@ export interface StoredObjectQuery {
 }
 
 /**
+ * What moving to a plan does.
+ */
+export type SubscriptionChange = "start" | "upgrade" | "downgrade" | "cancel";
+
+/**
+ * One payment to confirm.
+ */
+export interface SubscriptionCheckout {
+  /**
+   * The reserved operation.
+   */
+  readonly operation_id: SubscriptionOperationId;
+  /**
+   * The billing authority's checkout page for it. The link is short-lived;
+   * send the same request again for a new one to the same operation.
+   */
+  readonly url: string;
+}
+
+/**
+ * The limits a workspace is held to under one plan; an absent one is
+ * unlimited.
+ */
+export interface SubscriptionLimits {
+  /**
+   * Most members before normal writes stop.
+   */
+  readonly member_limit?: number | null;
+  /**
+   * Standalone storage before new objects are refused.
+   */
+  readonly object_storage_bytes?: number | null;
+}
+
+/**
+ * One plan the workspace can move to, at its quoted price.
+ */
+export interface SubscriptionOffer {
+  /**
+   * Ingress bytes the cycle gains once the payment is confirmed.
+   */
+  readonly added_bytes: number;
+  /**
+   * Charged now, before tax; zero for a change at the end of the cycle.
+   */
+  readonly amount_due: Decimal;
+  /**
+   * What moving to it does.
+   */
+  readonly change: SubscriptionChange;
+  /**
+   * When the change applies; absent when it applies once paid.
+   */
+  readonly effective_at?: string | null;
+  /**
+   * Limits then in force, with the operator's overrides and the
+   * workspace's own tighter limits.
+   */
+  readonly limits: SubscriptionLimits;
+  /**
+   * The plan.
+   */
+  readonly plan: SubscriptionPlan;
+  /**
+   * The plan's retention, when it is shorter than the current plan's: older
+   * data may then be permanently removed, which the request acknowledges.
+   */
+  readonly shorter_retention?: ExpirationHorizon | null;
+}
+
+/**
  * Server-minted identity of one subscription change.
  *
  * Reserved before the billing authority is asked to charge, and reused by
@@ -17195,10 +17433,10 @@ export interface StoredObjectQuery {
 export type SubscriptionOperationId = string;
 
 /**
- * One paid plan: what it costs and what it grants.
+ * One plan: what it costs and what it grants.
  *
- * `pricing.bifrost_ingress.included_bytes` is the full monthly allowance a
- * first paid term grants.
+ * `pricing.bifrost_ingress.included_bytes` is the full allowance of one
+ * monthly cycle.
  */
 export interface SubscriptionPlan {
   /**
@@ -17221,52 +17459,159 @@ export interface SubscriptionPlan {
 }
 
 /**
+ * What a pending change was quoted, pinned when it was reserved.
+ */
+export interface SubscriptionQuote {
+  /**
+   * Ingress bytes the cycle gains.
+   */
+  readonly added_bytes: number;
+  /**
+   * Charged once, before tax.
+   */
+  readonly amount_due: Decimal;
+  /**
+   * What the change does.
+   */
+  readonly change: SubscriptionChange;
+  /**
+   * When the quote can no longer be paid: the end of the cycle an upgrade
+   * was priced for.
+   */
+  readonly expires_at?: string | null;
+  /**
+   * When it was priced.
+   */
+  readonly quoted_at: string;
+}
+
+/**
  * The workspace's subscription, from locally confirmed terms.
  */
 export interface SubscriptionStatus {
   /**
-   * Current catalog revision, which a start request names.
+   * Current catalog revision, which a change request names.
    */
   readonly catalog_revision: string;
+  /**
+   * Credits and refunds of that invoice.
+   */
+  readonly credits: readonly CycleCredit[];
+  /**
+   * The latest invoice, for the previous cycle's excess and this cycle's
+   * price; absent until it is issued a day after renewal.
+   */
+  readonly invoice?: CycleInvoice | null;
+  /**
+   * The limits in force now, with the operator's overrides and the
+   * workspace's own tighter limits.
+   */
+  readonly limits: SubscriptionLimits;
+  /**
+   * Members the workspace has now.
+   */
+  readonly members: number;
+  /**
+   * Plans this workspace can move to now; empty while a change is pending
+   * or scheduled.
+   */
+  readonly offers: readonly SubscriptionOffer[];
   /**
    * The change waiting for the billing authority.
    */
   readonly pending?: PendingSubscription | null;
   /**
-   * Plans this workspace can start now; empty while a change is pending
-   * or a paid term exists.
-   */
-  readonly plans: readonly SubscriptionPlan[];
-  /**
-   * Effective policy revision, which a start request names.
+   * Effective policy revision, which a change request names.
    */
   readonly policy_revision: TenantPolicyRevisionId;
   /**
-   * The latest confirmed paid term; absent on the free plan.
+   * When the offers were priced, by the server's clock; a change request
+   * names it and is refused once the quote is too old.
+   */
+  readonly quoted_at: string;
+  /**
+   * Latest measured standalone storage; absent until measured.
+   */
+  readonly standalone_bytes?: number | null;
+  /**
+   * The current cycle; absent for a workspace that never had a paid plan.
    */
   readonly term?: SubscriptionTerm | null;
+  /**
+   * The previous cycle's confirmed shortfall, added to the next invoice.
+   */
+  readonly undercharge?: CycleUndercharge | null;
 }
 
 /**
- * One confirmed paid term at the price and allowance it was sold at.
+ * One monthly cycle at the prices and allowances it was sold at.
  */
 export interface SubscriptionTerm {
   /**
-   * Exclusive end of the term, clamped to the last day of a short month.
+   * This cycle's price before tax, with every upgrade's addition.
+   */
+  readonly base_amount: Decimal;
+  /**
+   * Tax the billing authority reported on `base_amount`; absent while it is
+   * unknown, which is never a confirmed zero.
+   */
+  readonly base_tax?: Decimal | null;
+  /**
+   * Exclusive end of the cycle: the subscription's own UTC day and time,
+   * clamped to the last day of a short month.
    */
   readonly ends_at: string;
   /**
-   * The operation that granted it.
+   * Bytes included in this cycle, with every upgrade's addition.
    */
-  readonly operation_id: SubscriptionOperationId;
+  readonly included_bytes: number;
+  /**
+   * The operation that granted the plan; absent on the free plan.
+   */
+  readonly operation_id?: SubscriptionOperationId | null;
   /**
    * The pinned terms, whatever the catalog offers now.
    */
   readonly plan: SubscriptionPlan;
   /**
-   * When the term began; monthly renewals keep this UTC day and time.
+   * The change that replaces the plan when the cycle ends.
+   */
+  readonly scheduled?: ScheduledChange | null;
+  /**
+   * When the cycle began.
    */
   readonly starts_at: string;
+  /**
+   * Use measured so far; absent until measured.
+   */
+  readonly usage?: SubscriptionUsage | null;
+}
+
+/**
+ * One cycle's measured ingress and what it costs before tax.
+ */
+export interface SubscriptionUsage {
+  /**
+   * Accepted bytes in the cycle.
+   */
+  readonly accepted_bytes: number;
+  /**
+   * Price of the bytes beyond the allowance, each at the rate in effect
+   * when it was accepted.
+   */
+  readonly excess_amount: Decimal;
+  /**
+   * When the bytes were measured.
+   */
+  readonly measured_at: string;
+  /**
+   * Included bytes not yet used.
+   */
+  readonly remaining_bytes: number;
+  /**
+   * `base_amount` and `excess_amount` together.
+   */
+  readonly total_amount: Decimal;
 }
 
 /**

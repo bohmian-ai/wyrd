@@ -20,6 +20,7 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Error};
 use uuid::Uuid;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::subscription::CycleUsage;
 use wyrd_spec::tenant_policy::{TenantResourcePolicyV1, UsagePricingDocument};
 
 use crate::{OperatorPool, TenantConn};
@@ -75,6 +76,15 @@ pub struct TenantPolicyEntryRow {
     pub storage_stored_bytes: Option<i64>,
     /// Real reconciliation timestamp of the storage summary, when present.
     pub storage_measured_at: Option<DateTime<Utc>>,
+    /// Whether the tenant holds more members than its plan, or the operator's
+    /// override of the plan, allows.
+    pub over_seat_limit: bool,
+    /// Start of the subscription's current cycle; absent without one.
+    pub cycle_starts_at: Option<DateTime<Utc>>,
+    /// Exclusive end of that cycle.
+    pub cycle_ends_at: Option<DateTime<Utc>>,
+    /// Ingress measured in that cycle, once measured.
+    pub cycle_usage: Option<Json<CycleUsage>>,
 }
 
 /// One tenant's cache entry with what the operator's view adds to it.
@@ -145,7 +155,14 @@ SELECT p.data_tenant_id, p.revision, p.has_budget,
        i.ingress_month_bytes, i.ingress_month_measured_at,
        s.standalone_bytes AS storage_standalone_bytes,
        s.stored_bytes AS storage_stored_bytes,
-       s.measured_at AS storage_measured_at
+       s.measured_at AS storage_measured_at,
+       p.plan_resources->>'member_limit' IS NOT NULL AND EXISTS (
+           SELECT 1 FROM wyrd.auth_users m
+            WHERE m.data_tenant_id = p.data_tenant_id AND m.status <> 'deleted'
+           OFFSET COALESCE((p.operator_resources->>'member_limit')::integer,
+                           (p.plan_resources->>'member_limit')::integer) LIMIT 1
+       ) AS over_seat_limit,
+       c.starts_at AS cycle_starts_at, c.ends_at AS cycle_ends_at, c.usage AS cycle_usage
   FROM wyrd.tenant_policies p
   CROSS JOIN (
       SELECT date_trunc('day', statement_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS day_start,
@@ -174,6 +191,11 @@ SELECT p.data_tenant_id, p.revision, p.has_budget,
   LEFT JOIN wyrd.tenant_storage_summary s
     ON s.data_tenant_id = p.data_tenant_id
    AND s.data_tenant_id = ANY($1)
+  LEFT JOIN LATERAL (
+      SELECT starts_at, ends_at, usage FROM wyrd.subscription_cycles
+       WHERE data_tenant_id = p.data_tenant_id
+       ORDER BY starts_at DESC LIMIT 1
+  ) c ON true
  WHERE p.data_tenant_id = ANY($1)";
 
 /// One tenant's [`ENTRIES_SQL`] entry with its effective time and name, for

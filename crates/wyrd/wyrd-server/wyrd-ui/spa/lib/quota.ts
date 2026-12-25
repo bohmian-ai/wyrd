@@ -9,6 +9,7 @@ import type {
   AccountingPeriod,
   BudgetExhaustionAction,
   BudgetedResource,
+  IngressUsage,
   OperatorResourcesView,
   ResourceBudgetStatus,
   TenantResourcePolicyV1,
@@ -55,11 +56,24 @@ function limitAction(view: OperatorResourcesView, resource: BudgetedResource): B
   return set?.on_exhaustion ?? 'reject';
 }
 
-/** Bytes used against a budget over `period`, or `null` when they were never measured. */
-export function usedBytes(view: OperatorResourcesView, resource: BudgetedResource, period: AccountingPeriod | null | undefined): bigint | null {
-  const { ingress_day, ingress_month, storage } = view.usage;
-  const bytes =
-    resource === 'object_storage' ? storage?.standalone_bytes : (period === 'calendar_day_utc' ? ingress_day : ingress_month)?.bytes;
+/** The ingress a budget is held to: a plan's monthly allowance covers the subscription's own cycle, every other budget the UTC calendar. */
+export function ingressFor(
+  { usage }: OperatorResourcesView,
+  period: AccountingPeriod | null | undefined,
+  origin?: ResourceBudgetStatus['origin'],
+): IngressUsage | null | undefined {
+  if (period === 'calendar_day_utc') return usage.ingress_day;
+  return (origin === 'plan' && usage.ingress_cycle) || usage.ingress_month;
+}
+
+/** Bytes used against `origin`'s budget over `period`, or `null` when they were never measured. */
+export function usedBytes(
+  view: OperatorResourcesView,
+  resource: BudgetedResource,
+  period: AccountingPeriod | null | undefined,
+  origin?: ResourceBudgetStatus['origin'],
+): bigint | null {
+  const bytes = resource === 'object_storage' ? view.usage.storage?.standalone_bytes : ingressFor(view, period, origin)?.bytes;
   return bytes === undefined ? null : BigInt(bytes);
 }
 
@@ -95,7 +109,7 @@ export function outcomeOf(view: OperatorResourcesView, resource: BudgetedResourc
   const outcomes = candidates.map((budget): Outcome => {
     const covers = (each: ResourceBudgetStatus) => each.resource === resource && (each.period ?? null) === (budget.period ?? null);
     const measured = view.budgets.some((each) => covers(each) && each.state !== 'not_measured');
-    const used = measured ? usedBytes(view, resource, budget.period) : null;
+    const used = measured ? usedBytes(view, resource, budget.period, budget.origin) : null;
     const limit = BigInt(budget.limit_bytes);
     return {
       origin: budget.origin,

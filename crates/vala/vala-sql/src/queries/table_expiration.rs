@@ -2,7 +2,9 @@
 //! `vala.table_expiration_policies` (the tenant's exact table rules),
 //! `vala.tenant_expiration_defaults` (the tenant default), and the operator's
 //! ceilings in `vala.operator_expiration_rules` and
-//! `vala.operator_expiration_defaults`.
+//! `vala.operator_expiration_defaults`. The default retention of the tenant's
+//! plan, in `wyrd.tenant_policies`, stands in for an operator default until one
+//! is set.
 //!
 //! Every statement carries an explicit `data_tenant_id` predicate under FORCE
 //! RLS. A tenant rule row exists only for an active registered table: writes
@@ -28,14 +30,18 @@ macro_rules! inherited_columns {
         "d.horizon_amount AS default_amount, d.horizon_unit AS default_unit, \
          o.fqn IS NOT NULL AS has_operator_rule, \
          o.horizon_amount AS operator_amount, o.horizon_unit AS operator_unit, \
-         od.horizon_amount AS operator_default_amount, \
-         od.horizon_unit AS operator_default_unit"
+         COALESCE(od.horizon_amount, \
+                  (tp.plan_resources #>> '{default_retention,amount}')::integer) \
+             AS operator_default_amount, \
+         COALESCE(od.horizon_unit, tp.plan_resources #>> '{default_retention,unit}') \
+             AS operator_default_unit"
     };
 }
 pub(crate) use inherited_columns;
 
-/// Joins of the tenant default and the operator's rule and default for the
-/// table aliased `t`, each on its primary key.
+/// Joins of the tenant default, the operator's rule and default, and the policy
+/// whose plan supplies the default the operator leaves unset, for the table
+/// aliased `t`, each on its primary key.
 macro_rules! inherited_joins {
     () => {
         " LEFT JOIN vala.tenant_expiration_defaults d \
@@ -43,7 +49,9 @@ macro_rules! inherited_joins {
           LEFT JOIN vala.operator_expiration_rules o \
             ON o.data_tenant_id = t.data_tenant_id AND o.fqn = t.fqn \
           LEFT JOIN vala.operator_expiration_defaults od \
-            ON od.data_tenant_id = t.data_tenant_id "
+            ON od.data_tenant_id = t.data_tenant_id \
+          LEFT JOIN wyrd.tenant_policies tp \
+            ON tp.data_tenant_id = t.data_tenant_id "
     };
 }
 pub(crate) use inherited_joins;
@@ -354,9 +362,9 @@ pub(crate) struct InheritedRow {
     operator_amount: Option<i32>,
     /// Operator rule unit, `NULL` without a rule or for no ceiling.
     operator_unit: Option<String>,
-    /// Operator default amount, `NULL` without one.
+    /// Operator default amount, or the plan's; `NULL` without either.
     operator_default_amount: Option<i32>,
-    /// Operator default unit, `NULL` without one.
+    /// Operator default unit, or the plan's; `NULL` without either.
     operator_default_unit: Option<String>,
 }
 

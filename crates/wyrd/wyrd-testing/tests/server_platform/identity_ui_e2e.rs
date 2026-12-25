@@ -382,7 +382,7 @@ const USAGE_MEASURED_CASES: &[&str] =
 
 /// Active usage Chromium cases that read a deployment selling the fixture plans.
 const USAGE_HOSTED_CASES: &[&str] =
-    &["hosted: an administrator buys a plan through the simulated checkout"];
+    &["hosted: an administrator buys, upgrades and cancels a plan through the simulated checkout"];
 
 /// Active usage Chromium cases that read a deployment without accounting.
 const USAGE_UNAVAILABLE_CASES: &[&str] =
@@ -1313,9 +1313,15 @@ async fn usage_ui_journey() {
         .expect("server starts");
     let server = srv.base_url().expect("bound server has a URL").to_owned();
     let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
-    srv.seed_tenant("ui-usage-other")
+    let other = srv
+        .seed_tenant("ui-usage-other")
         .await
         .expect("tenant seeds");
+    let other_admin = srv
+        .bootstrap_service_in_tenant(other, "ui-usage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let other_key = other_admin.api_key().expect("admin key").expose_secret();
     let admin_key = srv
         .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
         .await
@@ -1337,6 +1343,7 @@ async fn usage_ui_journey() {
     let tokens = [
         ("ui-usage", access_token(&server, &admin_key).await),
         ("ui-usage-large", access_token(&server, large_key).await),
+        ("ui-usage-other", access_token(&server, other_key).await),
     ];
     for (key, token) in &tokens {
         call(
@@ -1354,6 +1361,7 @@ async fn usage_ui_journey() {
         (&tokens[0], "ui-usage-admin-human", "admin"),
         (&tokens[0], "ui-usage-reader-human", "usage_reader"),
         (&tokens[1], "ui-usage-large-human", "usage_reader"),
+        (&tokens[2], "ui-usage-admin-human", "admin"),
     ] {
         call(
             &server,
@@ -1580,8 +1588,8 @@ async fn usage_ui_journey() {
 /// authority is a [`BillingSimulator`], then check what it charged.
 ///
 /// # Panics
-/// Panics when seeding or a browser case fails, or when the purchase was not
-/// charged exactly once.
+/// Panics when seeding or a browser case fails, or when the purchase or
+/// the upgrade was not charged exactly once.
 async fn hosted_usage_cases() {
     let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -1595,33 +1603,41 @@ async fn hosted_usage_cases() {
         .start_bound()
         .await
         .expect("server starts");
-    let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
-    let admin = srv
-        .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
-        .await
-        .expect("admin bootstraps");
-    let key = admin.api_key().expect("admin key").expose_secret();
-    call(
-        &origin,
-        &http_addr.to_string(),
-        &access_token(&origin, key).await,
-        reqwest::Method::POST,
-        "/v1/tenants/ui-usage/principals/users",
-        json!({
-            "username": "ui-usage-admin-human",
-            "password": USAGE_PASSWORD,
-            "assignments": [{ "role": "admin", "scope": "all" }],
-        }),
-    )
-    .await;
+    let mut tenants = Vec::new();
+    for slug in ["ui-usage", "ui-usage-other"] {
+        let tenant = srv.seed_tenant(slug).await.expect("tenant seeds");
+        tenants.push(tenant);
+        let admin = srv
+            .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
+            .await
+            .expect("admin bootstraps");
+        let key = admin.api_key().expect("admin key").expose_secret();
+        call(
+            &origin,
+            &http_addr.to_string(),
+            &access_token(&origin, key).await,
+            reqwest::Method::POST,
+            &format!("/v1/tenants/{slug}/principals/users"),
+            json!({
+                "username": "ui-usage-admin-human",
+                "password": USAGE_PASSWORD,
+                "assignments": [{ "role": "admin", "scope": "all" }],
+            }),
+        )
+        .await;
+    }
     let hosted = run_usage_cases(&origin, USAGE_HOSTED_CASES).await;
     let charges = simulator.charges();
     srv.shutdown().await.expect("server shuts down");
     if hosted.expect("hosted usage UI journey passes") {
-        assert_eq!(charges.len(), 1, "one purchase is one charge: {charges:?}");
+        let charged: Vec<_> = charges
+            .iter()
+            .map(|charge| (charge.tenant, charge.amount.as_str()))
+            .collect();
         assert_eq!(
-            (charges[0].tenant, charges[0].amount.as_str()),
-            (tenant, "15")
+            charged,
+            [(tenants[0], "15"), (tenants[0], "34")],
+            "a purchase and an upgrade are one charge each"
         );
     }
 }

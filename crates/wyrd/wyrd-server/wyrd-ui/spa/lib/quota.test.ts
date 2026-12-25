@@ -35,6 +35,13 @@ describe('a platform limit', () => {
     expect(outcomeOf(held, 'bifrost_ingress', null)).toMatchObject({ origin: 'plan', left: 0n });
   });
 
+  it('counts a plan’s allowance over the subscription’s cycle and an override over the month', () => {
+    const calendar = view([ingress('plan', 5)]);
+    const held = { ...calendar, usage: { ...calendar.usage, ingress_cycle: { ...month, bytes: 4 * GIB } } };
+    expect(outcomeOf(held, 'bifrost_ingress', null)).toMatchObject({ origin: 'plan', left: BigInt(GIB) });
+    expect(outcomeOf(held, 'bifrost_ingress', 8 * GIB)).toMatchObject({ origin: 'operator', left: BigInt(3 * GIB) });
+  });
+
   it('never lifts a tighter workspace budget', () => {
     const held = view([ingress('tenant', 5), ingress('plan', 5)]);
     expect(outcomeOf(held, 'bifrost_ingress', 8 * GIB)).toMatchObject({ origin: 'tenant', left: 0n });

@@ -332,7 +332,8 @@ pub struct TenantRetention {
     pub default: Option<ExpirationHorizon>,
     /// The operator's rule for the table, read like `rule`.
     pub operator_rule: Option<Option<ExpirationHorizon>>,
-    /// The operator's default ceiling; `None` stores none.
+    /// The operator's default ceiling, or the tenant's plan's where the
+    /// operator sets none; `None` imposes none.
     pub operator_default: Option<ExpirationHorizon>,
 }
 

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::accounting::{AccountingPeriod, BudgetExhaustionAction, Decimal};
 use crate::gateway::{CurrencyCode, GatewayContractError, GatewayGovernancePolicy};
 use crate::ids::{DataTenantId, TenantPolicyRevisionId, UsagePricingRevisionId};
+use crate::subscription::SubscriptionTerm;
 use crate::usage::UsageStorage;
 use crate::vala::expiration::ExpirationHorizon;
 
@@ -307,8 +308,9 @@ pub struct ResourceBudgetViolation {
     pub limit_bytes: u64,
     /// When the measured use was taken.
     pub measured_at: DateTime<Utc>,
-    /// The ingress budget's period; absent for object capacity, which has
-    /// none.
+    /// The ingress budget's calendar period; absent for object capacity,
+    /// which has none, and for a plan allowance measured over the
+    /// subscription's own cycle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<AccountingPeriod>,
     /// Inclusive start of the measured period; absent for object capacity.
@@ -536,6 +538,9 @@ pub struct OperatorResourcesView {
     pub budgets: Vec<ResourceBudgetStatus>,
     /// Latest measured use, whether or not a budget covers it.
     pub usage: ResourceUsage,
+    /// The hosted subscription's current cycle, as the workspace's
+    /// administrators see it; absent without one.
+    pub subscription: Option<SubscriptionTerm>,
 }
 
 /// The latest measured use of each budgeted resource.
@@ -550,6 +555,9 @@ pub struct ResourceUsage {
     pub ingress_day: Option<IngressUsage>,
     /// Accepted ingress in the current UTC month.
     pub ingress_month: Option<IngressUsage>,
+    /// Accepted ingress in the subscription's current cycle, which a plan's
+    /// monthly allowance is measured against; absent without a subscription.
+    pub ingress_cycle: Option<IngressUsage>,
     /// Current retained storage.
     pub storage: Option<UsageStorage>,
 }
@@ -597,6 +605,9 @@ pub struct TenantPolicySnapshotV1 {
     pub ingress_day: Option<IngressUsage>,
     /// Accepted ingress in the current UTC month.
     pub ingress_month: Option<IngressUsage>,
+    /// Accepted ingress in the subscription's current cycle, which a plan's
+    /// monthly allowance is measured against; absent without a subscription.
+    pub ingress_cycle: Option<IngressUsage>,
     /// Current retained storage.
     pub storage: Option<UsageStorage>,
 }
@@ -855,6 +866,7 @@ mod tests {
             "ingress_day": null,
             "ingress_month": {"from": "2026-11-01T00:00:00Z", "to": "2026-12-01T00:00:00Z",
                 "bytes": 42, "measured_at": "2026-11-30T12:00:00Z", "provisional": true},
+            "ingress_cycle": null,
             "storage": null,
         }});
         let decoded: TenantPolicySnapshot =

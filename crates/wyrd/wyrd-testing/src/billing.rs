@@ -28,10 +28,11 @@ use url::Url;
 use uuid::Uuid;
 use wyrd_server::config::BillingConfig;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::ids::SubscriptionOperationId;
 use wyrd_spec::subscription::{
-    AuthorityOperation, AuthorityOutcome, AuthorityRequest, NOTICE_SIGNATURE_HEADER,
-    SubscriptionCatalog, SubscriptionNotice,
+    AuthorityCredit, AuthorityInvoice, AuthorityOperation, AuthorityOutcome, AuthorityReceipt,
+    AuthorityRequest, NOTICE_SIGNATURE_HEADER, SubscriptionCatalog, SubscriptionNotice,
 };
 
 use crate::github::HeldAnswer;
@@ -43,8 +44,8 @@ pub const CHECKOUT_LIFETIME: TimeDelta = TimeDelta::minutes(30);
 /// One GiB in bytes.
 const GIB: u64 = 1 << 30;
 
-/// The fixture plans at catalog revision `fixture-1`: Individual, Team and
-/// Growth.
+/// The fixture plans at catalog revision `fixture-1`: Free, Individual, Team
+/// and Growth.
 ///
 /// # Panics
 /// Panics when the fixture is not a valid catalog.
@@ -56,8 +57,9 @@ pub fn fixture_catalog() -> SubscriptionCatalog {
                 included: u64,
                 rate: &str,
                 storage: u64,
-                members: Option<u32>| {
-        json!({
+                members: Option<u32>,
+                retention: u32| {
+        let mut plan = json!({
             "name": name,
             "label": label,
             "pricing": {
@@ -70,16 +72,24 @@ pub fn fixture_catalog() -> SubscriptionCatalog {
             },
             "resources": {
                 "object_storage": { "bytes": storage * GIB, "on_exhaustion": "reject" },
-                "member_limit": members
+                "member_limit": members,
+                "default_retention": { "amount": retention, "unit": "days" }
             }
-        })
+        });
+        if fee == "0" {
+            plan["resources"]["bifrost_ingress"] = json!({
+                "period": "calendar_month_utc", "bytes": included * GIB, "on_exhaustion": "reject"
+            });
+        }
+        plan
     };
     let catalog: SubscriptionCatalog = serde_json::from_value(json!({
         "revision": "fixture-1",
+        "free": plan("free", "Free", "0", 5, "0", 1, Some(1), 7),
         "plans": [
-            plan("individual", "Individual", "15", 25, "1", 10, Some(1)),
-            plan("team", "Team", "49", 100, "1", 50, None),
-            plan("growth", "Growth", "249", 500, "0.75", 250, None),
+            plan("individual", "Individual", "15", 25, "1", 10, Some(1), 30),
+            plan("team", "Team", "49", 100, "1", 50, None, 30),
+            plan("growth", "Growth", "249", 500, "0.75", 250, None, 90),
         ]
     }))
     .expect("the fixture catalog decodes");
@@ -109,6 +119,15 @@ pub struct BillingCharge {
     pub amount: String,
 }
 
+/// One invoice or credit the simulator accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BillingDocument {
+    /// An invoice, collected as sent.
+    Invoice(AuthorityInvoice),
+    /// A credit of an accepted invoice.
+    Credit(AuthorityCredit),
+}
+
 /// One operation and where its checkout returns.
 #[derive(Debug, Clone)]
 struct Account {
@@ -129,6 +148,10 @@ struct SimulatorState {
     accounts: BTreeMap<SubscriptionOperationId, Account>,
     /// Every charge, in order.
     charges: Vec<BillingCharge>,
+    /// Invoices and credits in the order they were accepted, by identity.
+    documents: Vec<(Uuid, BillingDocument)>,
+    /// Flat tax added to every nonzero amount; unknown when unset.
+    tax: Option<Decimal>,
     /// Every server-to-server request, in order.
     requests: Vec<BillingRequest>,
     /// The provider's clock; the host's when unset.
@@ -161,11 +184,12 @@ impl SimulatorState {
             return;
         }
         account.record.outcome = AuthorityOutcome::Confirmed { confirmed_at };
+        account.record.tax.clone_from(&self.tax);
         account.record.version += 1;
         let charge = BillingCharge {
             tenant: account.record.tenant_id,
             operation,
-            amount: account.record.plan.pricing.base_fee.as_str().to_owned(),
+            amount: account.record.amount_due.as_str().to_owned(),
         };
         self.charges.push(charge);
     }
@@ -342,6 +366,26 @@ impl BillingSimulator {
         self.state().outage = outage;
     }
 
+    /// Calculate `tax` on every later payment, invoice and credit; `None` leaves
+    /// it unknown, as when the calculation is unavailable.
+    ///
+    /// # Panics
+    /// Panics when `tax` is not a decimal.
+    pub fn set_tax(&self, tax: Option<&str>) {
+        self.state().tax = tax.map(|tax| tax.parse().expect("a decimal"));
+    }
+
+    /// Every invoice and credit accepted so far, in order.
+    #[must_use]
+    pub fn documents(&self) -> Vec<BillingDocument> {
+        let state = self.state();
+        state
+            .documents
+            .iter()
+            .map(|(_, document)| document.clone())
+            .collect()
+    }
+
     /// Hold the next server-to-server answer, computed when its request arrives.
     #[must_use]
     pub fn hold_next_answer(&self) -> HeldAnswer {
@@ -488,6 +532,8 @@ fn router(inner: std::sync::Weak<Inner>) -> Router {
             "/v1/subscription-operations/{operation}",
             put(submit).get(read),
         )
+        .route("/v1/invoices/{document}", put(invoice))
+        .route("/v1/credits/{document}", put(credit))
         .route("/checkout/{operation}/{checkout}", get(checkout))
         .route("/checkout/{operation}/{checkout}/settle", post(settle))
         .route("/outage", post(outage))
@@ -563,13 +609,16 @@ async fn submit(
             .join(&format!("/checkout/{operation}/{checkout}"))
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let mut state = simulator.state();
-        let checkout_expires_at = state.clock() + CHECKOUT_LIFETIME;
+        let checkout_expires_at = (state.clock() + CHECKOUT_LIFETIME)
+            .min(request.expires_at.unwrap_or(DateTime::<Utc>::MAX_UTC));
         let account = state.accounts.entry(operation).or_insert_with(|| Account {
             record: AuthorityOperation {
                 operation_id: operation,
                 tenant_id: request.tenant_id,
                 catalog_revision: request.catalog_revision.clone(),
                 plan: request.plan.clone(),
+                amount_due: request.amount_due.clone(),
+                tax: None,
                 provider_reference: format!("sim_{}", operation.as_uuid().simple()),
                 checkout_url: checkout_url.to_string(),
                 version: 1,
@@ -579,7 +628,10 @@ async fn submit(
             checkout,
             checkout_expires_at,
         });
-        if account.record.tenant_id != request.tenant_id || account.record.plan != request.plan {
+        if account.record.tenant_id != request.tenant_id
+            || account.record.plan != request.plan
+            || account.record.amount_due != request.amount_due
+        {
             return Err(StatusCode::CONFLICT);
         }
         if account.record.outcome == AuthorityOutcome::Pending {
@@ -590,6 +642,77 @@ async fn submit(
         Ok(account.record.clone())
     });
     Ok(simulator.answer("PUT", operation, answer).await)
+}
+
+impl BillingSimulator {
+    /// Accept `document` as `id`, or return the receipt of the one already
+    /// accepted with that identity; another document under it is refused.
+    ///
+    /// # Errors
+    /// Returns the status to refuse with.
+    fn accept(
+        &self,
+        headers: &HeaderMap,
+        id: Uuid,
+        document: BillingDocument,
+    ) -> Result<Json<AuthorityReceipt>, StatusCode> {
+        self.admit(headers)?;
+        let mut state = self.state();
+        match state.documents.iter().find(|(known, _)| *known == id) {
+            Some((_, known)) if *known != document => return Err(StatusCode::CONFLICT),
+            Some(_) => {}
+            None => {
+                if let BillingDocument::Credit(credit) = &document
+                    && !state
+                        .documents
+                        .iter()
+                        .any(|(known, _)| *known == credit.invoice_id)
+                {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                state.documents.push((id, document.clone()));
+            }
+        }
+        let (tenant_id, amount) = match document {
+            BillingDocument::Invoice(invoice) => (invoice.tenant_id, invoice.subtotal),
+            BillingDocument::Credit(credit) => (credit.tenant_id, credit.amount),
+        };
+        Ok(Json(AuthorityReceipt {
+            document_id: id,
+            tenant_id,
+            amount,
+            provider_reference: format!("sim_{}", id.simple()),
+            tax: state.tax.clone(),
+        }))
+    }
+}
+
+/// Collect an invoice once.
+///
+/// # Errors
+/// Returns the status [`BillingSimulator::accept`] refuses with, and `503` once
+/// every handle dropped.
+async fn invoice(
+    State(inner): Shared,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(invoice): Json<AuthorityInvoice>,
+) -> Result<Json<AuthorityReceipt>, StatusCode> {
+    alive(&inner)?.accept(&headers, id, BillingDocument::Invoice(invoice))
+}
+
+/// Apply a credit once.
+///
+/// # Errors
+/// Returns the status [`BillingSimulator::accept`] refuses with, and `503` once
+/// every handle dropped.
+async fn credit(
+    State(inner): Shared,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(credit): Json<AuthorityCredit>,
+) -> Result<Json<AuthorityReceipt>, StatusCode> {
+    alive(&inner)?.accept(&headers, id, BillingDocument::Credit(credit))
 }
 
 /// The canonical record.
@@ -634,10 +757,11 @@ async fn checkout(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
          <title>Simulated checkout</title><h1>Simulated checkout</h1>\
          <p>Local billing simulation. No payment is taken.</p>\
-         <p>{label}: {fee} {currency} per month</p>\
+         <p>{label}: {due} {currency} now, then {fee} {currency} per month</p>\
          <form method=\"post\" action=\"/checkout/{operation}/{checkout}/settle\">{confirm}{duplicate}{silent}{decline}{cancel}</form>\
          <form method=\"post\" action=\"/outage\"><button name=\"outage\" value=\"{toggle}\">{toggle_label}</button></form></html>",
         label = record.plan.label,
+        due = record.amount_due.as_str(),
         fee = record.plan.pricing.base_fee.as_str(),
         currency = record.plan.pricing.currency.as_str(),
         confirm = button("confirm", "Confirm payment"),

@@ -12,8 +12,8 @@ mod pg_tests {
     use wyrd_sql::queries::auth::SubjectColumns;
     use wyrd_sql::queries::platform::tenant_resolver::tenant_admits_credentials;
     use wyrd_sql::queries::workspace_deletions::{
-        self as deletions, DeletionDecision, DeletionState, RemovalStart, RequestOutcome,
-        WorkspaceDeletionRow,
+        self as deletions, DeletionDecision, DeletionState, Reapplied, RemovalStart,
+        RequestOutcome, WorkspaceDeletionRow,
     };
 
     /// The recovery every case requests.
@@ -425,8 +425,14 @@ mod pg_tests {
             .seed_additional_tenant_with_uuid(tenant, "restored")
             .await
             .expect("tenant seeds");
-        assert!(decide!(older, |c| deletions::reapply(&mut c, &pending)));
-        assert!(!decide!(older, |c| deletions::reapply(&mut c, &pending)));
+        assert_eq!(
+            decide!(older, |c| deletions::reapply(&mut c, &pending)),
+            Reapplied::Request
+        );
+        assert_eq!(
+            decide!(older, |c| deletions::reapply(&mut c, &pending)),
+            Reapplied::Nothing
+        );
         let (row, recoverable) = read(&older, tenant).await;
         assert!(recoverable);
         assert_eq!(row.recover_until, pending.deletion.recover_until);
@@ -458,7 +464,10 @@ mod pg_tests {
         let mut later = pending.clone();
         later.deletion.recover_until = Some(later.deletion.requested_at);
         assert!(!later.same_as(&pending), "so is another deadline");
-        assert!(decide!(older, |c| deletions::reapply(&mut c, &released)));
+        assert_eq!(
+            decide!(older, |c| deletions::reapply(&mut c, &released)),
+            Reapplied::Decision
+        );
         let known = decide!(older, |c| deletions::decision(&mut c, tenant));
         assert_eq!(known.expect("a decision").holds, released.holds);
         end_recovery(&older, tenant).await;
@@ -475,17 +484,24 @@ mod pg_tests {
         removed.deletion.state = DeletionState::Removed;
         removed.deletion.removing_at = Some(removed.deletion.requested_at);
         removed.deletion.removed_at = Some(removed.deletion.requested_at);
-        assert!(decide!(older, |c| deletions::reapply(&mut c, &removed)));
+        assert_eq!(
+            decide!(older, |c| deletions::reapply(&mut c, &removed)),
+            Reapplied::Decision
+        );
         assert_eq!(read(&older, tenant).await.0.state, DeletionState::Removing);
         assert_eq!(
             admission(&older, tenant).await,
             ("deleted".to_owned(), false)
         );
-        assert!(!decide!(older, |c| deletions::reapply(&mut c, &pending)));
+        assert_eq!(
+            decide!(older, |c| deletions::reapply(&mut c, &pending)),
+            Reapplied::Nothing
+        );
 
         let empty = PgFixture::start().await.expect("fixture starts");
-        assert!(
-            !decide!(empty, |c| deletions::reapply(&mut c, &removed)),
+        assert_eq!(
+            decide!(empty, |c| deletions::reapply(&mut c, &removed)),
+            Reapplied::Nothing,
             "a database from before the workspace has nothing to fence"
         );
     }
@@ -567,7 +583,10 @@ mod pg_tests {
         } else {
             first
         };
-        assert!(decide!(older, |c| deletions::reapply(&mut c, &journaled)));
+        assert_eq!(
+            decide!(older, |c| deletions::reapply(&mut c, &journaled)),
+            Reapplied::Request
+        );
         let held = deletions::holds(older.operator_pool(), tenant).await;
         assert_eq!(held.expect("holds read"), [], "the release was lost");
         end_recovery(&older, tenant).await;

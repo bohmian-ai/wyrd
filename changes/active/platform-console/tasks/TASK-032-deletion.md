@@ -39,6 +39,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 - Removal runs in passes: Bifrost catalog, Postgres rows, objects. A pass can be repeated after a crash. The first pass that removes nothing marks the workspace `removed`. The date its last backup copy expires is a separate field, absent while the operator has not said how long backups are kept.
 - Every decision is also written as a new object outside the database, with every hold and its release. A request, an undo and a hold change are confirmed only once that write succeeded, and irreversible work starts only then.
 - A request, an undo, a hold change, the end of a removal and a replay each lock the workspace's directory row first, so a hold changed while the first deletion is being scheduled is always in the journal, and no two of them wait for each other. A hold changed after an undo is a new decision too.
+- Replaying a decision stops renewals only when the database had lost the deletion request itself, as the request did. An undo or hold change replayed over a known request leaves billing alone, so a plan bought since keeps renewing. Replay takes the billing row before the directory row, as scheduling does.
 - If the write fails the change has still taken effect, but the caller gets a 503 with reason `not_recorded`, and so does every read of the deletion until the background pass has written it, about 15 seconds after the journal is back. An entry that already exists for the same revision must hold the same decision, holds and deadline included; only who was told may differ.
 - At start the server puts back any decision its database lacks, before any role runs. If it cannot read them it does not start.
 - That place is `WYRD_DELETION_JOURNAL_URL` and has no default. Without it the server refuses to schedule a deletion with a 409 naming the setting. If it names the deployment's own bucket or directory, also through a link or a parent directory, or a path that cannot be resolved, the server does not start.
@@ -66,6 +67,7 @@ An administrator opens Settings, reviews what deleting the workspace means, sign
 | 4. No confirmed decision is lost | `only_a_recorded_decision_is_confirmed_and_survives_a_restore`: with the journal broken, a request, an undo and the reads after them answer 503; once recorded, a database restored from before each one learns it |
 | 4. Released holds | `a_lost_decision_is_put_back_as_it_was_made`: a hold in the backup and released afterwards no longer blocks removal |
 | 4. Hold changes racing the first request | `a_release_racing_the_first_request_survives_a_restore`: the release is open while the request runs; the first journal entry per revision is replayed into a database where the hold is in force, and removal starts. `a_hold_changed_after_an_undo_is_a_new_decision` |
+| 4. Later purchases kept | `a_replayed_hold_leaves_a_plan_bought_after_the_undo_renewing`: undo, buy Team, back up, place a hold, restore. The restored server has the hold, and Team has no scheduled change. A lost request still stops renewals: `a_restored_backup_learns_every_later_deletion_before_it_serves` ends in Free |
 | 4. Fails closed | same journey: a damaged journal entry stops the start |
 | 4. No deletion a restore could undo | `nothing_is_deleted_without_a_separate_journal`; `overlapping_stores_are_recognized`, with links, nested directories and paths that cannot be resolved |
 | Shared removal for operator approval | `an_approved_erasure_removes_one_workspace_only` |
@@ -147,3 +149,13 @@ After the second review (hold changes racing the first request):
 | `cargo nextest run -p wyrd-sql -E 'test(workspace_deletion)'` | pass, 8 of 8 |
 | `wyrd-testing` journeys `tenant_policy::deletion` | pass, 7 of 7 |
 | Clippy, all targets, `-D warnings`, on `wyrd-sql` and `wyrd-server-platform`; `docs:check`, `fmt:check`, `scripts/check_tenant_isolation.py` | pass |
+
+After the third review (a replayed hold cancelled a later purchase):
+
+| Command | Outcome |
+|---|---|
+| the new journey with replay stopping renewals every time, as before | fails: Free is scheduled after Team |
+| the restore journey with replay never stopping renewals | fails: nothing is scheduled |
+| `cargo nextest run -p wyrd-sql -E 'test(workspace_deletion)'` | pass, 8 of 8 |
+| `wyrd-testing` journeys `tenant_policy::deletion` | pass, 8 of 8 |
+| Clippy, all targets, `-D warnings`, on `wyrd-sql`, `wyrd-server-platform` and `wyrd-testing`; `docs:check`, `fmt:check`, `scripts/check_tenant_isolation.py` | pass |

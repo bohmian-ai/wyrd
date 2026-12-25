@@ -43,7 +43,7 @@ use wyrd_spec::workspace_deletion::{
 use wyrd_sql::OperatorPool;
 use wyrd_sql::queries::subscriptions;
 use wyrd_sql::queries::workspace_deletions::{
-    self as deletions, DeletionDecision, DeletionState, RemovalStart, RequestOutcome,
+    self as deletions, DeletionDecision, DeletionState, Reapplied, RemovalStart, RequestOutcome,
     WorkspaceDeletionRow,
 };
 use wyrd_storage::{StorageHandle, ValidatedPath};
@@ -351,13 +351,14 @@ impl WorkspaceDeletions {
                 .begin_platform_audited()
                 .await
                 .map_err(unavailable)?;
-            if !deletions::reapply(&mut conn, &decision)
+            let reapplied = deletions::reapply(&mut conn, &decision)
                 .await
-                .map_err(unavailable)?
-            {
+                .map_err(unavailable)?;
+            if reapplied == Reapplied::Nothing {
                 continue;
             }
-            if let Some(free) = &self.free_plan
+            if reapplied == Reapplied::Request
+                && let Some(free) = &self.free_plan
                 && matches!(
                     decision.deletion.state,
                     DeletionState::Pending | DeletionState::Restored

@@ -958,6 +958,14 @@ async fn a_restored_backup_learns_every_later_deletion_before_it_serves() {
         billed_rows,
         "every delivery kept its identity and amounts"
     );
+    let bearer = srv.exchange_api_key(&pending.key).await.expect("exchanges");
+    let after = subscription(&srv, &bearer).await;
+    let next = after.term.and_then(|term| term.scheduled);
+    assert_eq!(
+        next.map(|change| change.plan.name).as_deref(),
+        Some("free"),
+        "the replayed request stopped renewals again"
+    );
 
     std::fs::write(
         journal
@@ -1136,6 +1144,63 @@ async fn a_checkout_from_before_a_deletion_never_restarts_renewals() {
     let term = chosen.term.as_ref().expect("a period runs");
     assert_eq!(term.plan.name, "team");
     assert!(term.scheduled.is_none(), "a new choice renews: {term:?}");
+    srv.shutdown().await.expect("server stops");
+}
+
+/// A plan bought after an undo still renews when a backup taken after the
+/// purchase is restored and the journal holds a hold placed since. The hold is
+/// back too.
+///
+/// # Panics
+/// Panics when the restored server drops the hold or schedules another plan.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_hold_leaves_a_plan_bought_after_the_undo_renewing() {
+    let simulator = BillingSimulator::start().expect("simulator starts");
+    let journal = tempfile::tempdir().expect("journal directory");
+    let selling = || journaling(journal.path()).with_billing_for_test(&simulator);
+    let srv = selling().start_bound().await.expect("server starts");
+    let root_key = initialize_platform_root(&srv).await.expect("initializes");
+    let subject = populate(&srv, srv.data_tenant_id(), FIXTURE).await;
+    schedule(&srv, &subject).await;
+    let admin = sign_in(&srv, FIXTURE, "owner", &subject.password)
+        .await
+        .expect("signs in");
+    let undo = format!("{}/restore", route(FIXTURE));
+    let (status, body) = browse(&srv, &admin, Method::POST, &undo, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let works = async || srv.exchange_api_key(&subject.key).await.is_ok();
+    assert!(within_propagation(&true, works).await, "the key works");
+    let bearer = srv.exchange_api_key(&subject.key).await.expect("exchanges");
+    let quoted = subscription(&srv, &bearer).await;
+    let team = started(start(&srv, &bearer, &quote(&quoted, "team")).await);
+    pay(&srv, &simulator, team).await;
+
+    let stopped = srv.stop_for_test(selling()).await.expect("server stops");
+    let backup = stopped.pg_fixture().back_up().await.expect("copies");
+    let volume = tempfile::tempdir().expect("volume directory");
+    copy_tree(stopped.volume(), volume.path());
+    let srv = stopped.start_bound().await.expect("server starts");
+    let session = platform_session(&srv, root_key.expose_secret()).await;
+    let hold = format!("/platform/tenants/{}/holds/{}", subject.id, Uuid::now_v7());
+    let reason = Some(json!({ "reason": "payment dispute" }));
+    let request = platform_request(Method::PUT, &hold, &session, reason);
+    let placed = srv.oneshot(request).await.expect("route responds");
+    assert_eq!(placed.status(), StatusCode::NO_CONTENT);
+
+    let stopped = srv.stop_for_test(selling()).await.expect("server stops");
+    let srv = stopped
+        .restored_from(backup, volume.path().to_path_buf())
+        .start_bound()
+        .await
+        .expect("the restored server starts");
+    let session = platform_session(&srv, root_key.expose_secret()).await;
+    let seen = operator_view(&srv, &session, subject.id).await;
+    assert_eq!(seen["holds"].as_array().map(Vec::len), Some(1), "{seen}");
+    let bearer = srv.exchange_api_key(&subject.key).await.expect("exchanges");
+    let kept = subscription(&srv, &bearer).await;
+    let term = kept.term.as_ref().expect("a period runs");
+    assert_eq!(term.plan.name, "team");
+    assert!(term.scheduled.is_none(), "it still renews: {term:?}");
     srv.shutdown().await.expect("server stops");
 }
 

@@ -221,6 +221,19 @@ async fn move_status(
         .is_some())
 }
 
+/// Takes the policy row that every billing write takes first. A transition
+/// that also changes billing takes it before [`lock_workspace`].
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the statement.
+async fn lock_billing(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Result<(), Error> {
+    sqlx::query("SELECT 1 FROM wyrd.tenant_policies WHERE data_tenant_id = $1 FOR UPDATE")
+        .bind(tenant.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .map(|_| ())
+}
+
 /// Makes the caller's transaction the only one changing `tenant`'s deletion or
 /// holds until it ends, also while there is no deletion row to lock yet.
 ///
@@ -711,12 +724,8 @@ pub async fn start_removal(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
 ) -> Result<RemovalStart, Error> {
-    // Billing writes take the policy row first; taking it here too keeps a
-    // payment from settling between the check and the commit.
-    sqlx::query("SELECT 1 FROM wyrd.tenant_policies WHERE data_tenant_id = $1 FOR UPDATE")
-        .bind(tenant.as_uuid())
-        .execute(&mut **conn.transaction())
-        .await?;
+    // Keeps a payment from settling between the check and the commit.
+    lock_billing(conn, tenant).await?;
     let due: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM platform.workspace_deletions
           WHERE data_tenant_id = $1 AND state = 'pending'
@@ -871,21 +880,33 @@ pub async fn remove_rows(operator: &OperatorPool, tenant: DataTenantId) -> Resul
     Ok(removed)
 }
 
+/// What [`reapply`] put back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reapplied {
+    /// Nothing: the database already has that decision or a later one, or
+    /// never had the workspace.
+    Nothing,
+    /// A later decision on a request the database already had, and with it
+    /// what that request did to billing. Plans chosen since stand.
+    Decision,
+    /// The request itself, so the caller also stops the subscription's
+    /// renewal, as the request did.
+    Request,
+}
+
 /// Puts back one decision a restored database lost, in the caller's operator
-/// transaction, and fences the workspace as it stood. Returns `false`, changing
-/// nothing, when the database already has that decision or a later one, or
-/// never had the workspace.
+/// transaction, and fences the workspace as it stood.
 ///
 /// A pending deletion keeps its original recovery deadline. A finished one is
 /// removed again, because the restore brought its data back, and its directory
-/// entry is closed at once. The caller also stops the subscription's renewal.
+/// entry is closed at once.
 ///
 /// # Errors
 /// Returns a SQLx error when Postgres rejects a statement.
 pub async fn reapply(
     conn: &mut TenantConn<'_>,
     decision: &DeletionDecision,
-) -> Result<bool, Error> {
+) -> Result<Reapplied, Error> {
     let DeletionDecision { deletion, holds } = decision;
     let tenant = DataTenantId::new(deletion.data_tenant_id)
         .map_err(|error| Error::Decode(Box::new(error)))?;
@@ -893,7 +914,14 @@ pub async fn reapply(
         deletion.state,
         DeletionState::Removing | DeletionState::Removed
     );
+    lock_billing(conn, tenant).await?;
     lock_workspace(conn, tenant).await?;
+    let known: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT requested_at FROM platform.workspace_deletions WHERE data_tenant_id = $1",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_optional(&mut **conn.transaction())
+    .await?;
     let applied = sqlx::query(
         "INSERT INTO platform.workspace_deletions AS d
                 (data_tenant_id, revision, journaled_revision, origin, state, requested_by,
@@ -933,8 +961,13 @@ pub async fn reapply(
     .rows_affected()
         > 0;
     if !applied {
-        return Ok(false);
+        return Ok(Reapplied::Nothing);
     }
+    let reapplied = if known == Some(deletion.requested_at) {
+        Reapplied::Decision
+    } else {
+        Reapplied::Request
+    };
     for hold in holds {
         sqlx::query(
             "INSERT INTO platform.workspace_holds
@@ -961,7 +994,7 @@ pub async fn reapply(
     }
     if deletion.state == DeletionState::Restored {
         move_status(conn, tenant, &["deleting"], "active").await?;
-        return Ok(true);
+        return Ok(reapplied);
     }
     sqlx::query(STOP_WORK_SQL)
         .bind(tenant.as_uuid())
@@ -969,7 +1002,7 @@ pub async fn reapply(
         .await?;
     let to = if removing { "deleted" } else { "deleting" };
     move_status(conn, tenant, &["active", "suspended", "deleting"], to).await?;
-    Ok(true)
+    Ok(reapplied)
 }
 
 #[cfg(test)]

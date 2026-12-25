@@ -14,36 +14,47 @@
 //! No read consults the coordination row, so a Run is absent from reads until
 //! its first revision is visible.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::Schema;
 use base64::Engine as _;
 use bifrost_oracle::catalog::TableRef;
 use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::managed_columns::is_reserved_column;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use wyrd_queue::json_result::{DEFAULT_MAX_BYTES, JsonResultBuilder};
 use wyrd_runtime::Permission;
 use wyrd_semver::VersionRange;
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
-    DescriptionChange, EndRunRequest, ExperimentSelector, ExperimentSource, HardwareLimitation,
-    HardwareRecording, MetricHistoryQuery, MetricPoint, Page, PageRequest, RecordArtifact,
-    RecordRunRequest, RecordRunResponse, RunArtifact, RunArtifactsQuery, RunCardAssociation,
-    RunFile, RunFilesQuery, RunQuery, RunRecord, RunSort, RunStatus, RunSummary, SortDirection,
-    StartRunRequest,
+    CompareRunsRequest, CompareRunsResponse, ComparedRun, DescriptionChange, EndRunRequest,
+    ExperimentSelector, ExperimentSource, HARDWARE_PAGE, HardwareLimitation, HardwareRecording,
+    HardwareSample, MAX_PAGE_LIMIT, MetricHistoriesRequest, MetricHistoriesResponse,
+    MetricHistoryQuery, MetricPoint, MetricSeriesOutcome, MetricSeriesPage, Page, PageRequest,
+    RUN_TABLE_PAGE, RecordArtifact, RecordRunRequest, RecordRunResponse, RunArtifact,
+    RunArtifactsQuery, RunCardAssociation, RunFile, RunFilesQuery, RunHardwareRequest, RunQuery,
+    RunRecord, RunSort, RunStatus, RunSummary, RunTable, RunTablePreview, RunTablePreviewRequest,
+    RunTablesRequest, SortDirection, StartRunRequest, TABLE_OUTPUT_IDENTITY_COLUMNS,
+    TABLE_PREVIEW_ROWS,
 };
 use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::metadata::Labels;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::DeclareCardRequest;
+use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::BifrostError;
+use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam, QueryTerminalOutcome};
 use wyrd_spec::vala::ids::RunId;
+use wyrd_spec::vala::managed_columns::RUN_ID;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::cards::{
     get_card_by_ref, get_card_by_uid, get_cards_by_uids, get_latest_card_by_range,
@@ -56,14 +67,15 @@ use wyrd_sql::row_types::cards::ParsedCardRow;
 
 use super::history::{
     ArtifactRow, ArtifactTarget, FilePage, HistoryOrder, HistoryReader, Interval, MetricRow,
-    Operation, OrderBy, RecordedMetric, RecordedRun, Revision, RunCardRow, RunHistory, Selection,
-    SeriesPredicate, SortKey, StoredFile,
+    Operation, OrderBy, RecordedArtifact, RecordedMetric, RecordedRun, Revision, RunCardRow,
+    RunHistory, Selection, SeriesPage, SeriesPredicate, SortKey, StoredFile, TablePaths,
 };
 use crate::cards::resolve::ReactionResources;
 use crate::cards::service as cards;
 use crate::state::RegistryState;
 use wyrd_server_auth::Caller;
 use wyrd_server_auth::SystemReadAuthority;
+use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_foundation::registry_db_error;
 use wyrd_server_outbox::{ScribeTable, ScribeWrite};
 
@@ -303,6 +315,139 @@ struct HistoryPosition {
     query: String,
     /// The order keys of the previous page's last observation.
     after: [i64; 4],
+}
+
+/// The content identity of `query`'s read of `run_id`'s metric `name`,
+/// without its paging, and the order keys its cursor continues after.
+///
+/// # Errors
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a malformed cursor or one
+/// of another read.
+fn history_position(
+    run_id: &RunId,
+    name: &str,
+    query: &MetricHistoryQuery,
+) -> Result<(String, Option<[i64; 4]>), WyrdError> {
+    let identity = digest(&(
+        run_id,
+        name,
+        MetricHistoryQuery {
+            cursor: None,
+            limit: None,
+            ..query.clone()
+        },
+    ))?;
+    let Some(cursor) = &query.cursor else {
+        return Ok((identity, None));
+    };
+    let position: HistoryPosition = position(cursor)?;
+    if position.query != identity {
+        return Err(WyrdError::experiment_invalid_input(
+            "cursor",
+            "belongs to another read",
+        ));
+    }
+    Ok((identity, Some(position.after)))
+}
+
+/// The first `size` of `points` and, when more were read, the cursor of the
+/// read `identity` after the last of them.
+///
+/// # Errors
+/// Returns an internal error when the cursor cannot be encoded.
+fn history_page(
+    mut points: Vec<RecordedMetric>,
+    size: usize,
+    identity: String,
+    order: HistoryOrder,
+) -> Result<(Vec<MetricPoint>, Option<String>), WyrdError> {
+    let more = points.len() > size;
+    points.truncate(size);
+    let next_cursor = match points.last() {
+        Some(last) if more => Some(cursor(&HistoryPosition {
+            query: identity,
+            after: order.key(last),
+        })?),
+        _ => None,
+    };
+    Ok((points.iter().map(point).collect(), next_cursor))
+}
+
+/// Where `cursor` continues a listing of `run_id`: the position it holds
+/// beside the Run it was returned for.
+///
+/// # Errors
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a malformed cursor or one
+/// of another Run.
+fn run_position<T: serde::de::DeserializeOwned>(
+    run_id: &RunId,
+    cursor: Option<&str>,
+) -> Result<Option<T>, WyrdError> {
+    let Some((run, after)) = cursor.map(position::<(String, T)>).transpose()? else {
+        return Ok(None);
+    };
+    if run != run_id.as_str() {
+        return Err(WyrdError::experiment_invalid_input(
+            "cursor",
+            "belongs to another Run",
+        ));
+    }
+    Ok(Some(after))
+}
+
+/// The indices of `schema`'s columns an output table's author declared,
+/// leaving out the identity columns Wyrd adds to every output row.
+fn authored_columns(schema: &Schema) -> Vec<usize> {
+    let managed =
+        |name: &str| is_reserved_column(name) || TABLE_OUTPUT_IDENTITY_COLUMNS.contains(&name);
+    (0..schema.fields().len())
+        .filter(|index| !managed(schema.field(*index).name()))
+        .collect()
+}
+
+/// `runs` in full, in order: their parameters, latest metrics, registered
+/// Cards and hardware state, each read once for all of them.
+///
+/// # Errors
+/// Returns the query error when a read fails and an internal error when a
+/// recorded identity is malformed.
+async fn records(
+    reader: &HistoryReader,
+    runs: Vec<RecordedRun>,
+) -> Result<Vec<RunRecord>, WyrdError> {
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = runs.iter().map(|run| run.run_id).collect();
+    let starts: Vec<(Uuid, DateTime<Utc>)> = runs
+        .iter()
+        .map(|run| (run.run_id, run.revision.started_at))
+        .collect();
+    let mut histories = reader.histories(&ids, Interval::default()).await?;
+    let mut run_cards = reader.run_cards(&starts).await?;
+    let mut measurements = reader.hardware_measurements(&ids).await?;
+    runs.into_iter()
+        .map(|run| {
+            let history = histories.remove(&run.run_id).unwrap_or_default();
+            let summary = Tracking::summarize(&run, &history)?;
+            let mut cards: Vec<RunCardAssociation> = Vec::new();
+            for row in run_cards.remove(&run.run_id).unwrap_or_default() {
+                let association = RunCardAssociation { card: row.card()? };
+                if !cards.contains(&association) {
+                    cards.push(association);
+                }
+            }
+            Ok(RunRecord {
+                summary,
+                cards,
+                hardware: HardwareRecording {
+                    enabled: run.revision.hardware_enabled,
+                    measurements: measurements.remove(&run.run_id).unwrap_or_default(),
+                    limitations: run.revision.hardware_limitations,
+                },
+            })
+        })
+        .collect()
 }
 
 /// Experiment tracking for one caller.
@@ -1156,32 +1301,86 @@ impl<'a> Tracking<'a> {
     #[tracing::instrument(skip_all, fields(operation = "experiment.run.read", %run_id))]
     pub async fn get(&self, run_id: &RunId) -> Result<RunRecord, WyrdError> {
         let (reader, run) = self.read(run_id, "experiment.run.read").await?;
-        let history = reader
-            .histories(&[run.run_id], Interval::default())
+        let record = records(&reader, vec![run])
             .await?
-            .remove(&run.run_id)
-            .unwrap_or_default();
-        let run_cards = reader
-            .run_cards(run.run_id, run.revision.started_at)
+            .pop()
+            .ok_or_else(|| WyrdError::internal("a recorded Run has a record"))?;
+        reader.release(record).await
+    }
+
+    /// Read the selected Runs of one Experiment side by side, each detail
+    /// read once for the whole selection.
+    ///
+    /// A Run the Experiment does not hold is that Run's own outcome and
+    /// never fails the others.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid selection,
+    /// the permission denial, and read errors.
+    #[tracing::instrument(skip_all, fields(operation = "experiment.run.compare"))]
+    pub async fn compare(
+        &self,
+        request: &CompareRunsRequest,
+    ) -> Result<CompareRunsResponse, WyrdError> {
+        request.validate()?;
+        let (reader, recorded) = self
+            .read_all(request.run_ids.iter(), "experiment.run.compare")
             .await?;
-        let measurements = reader.hardware_measurements(run.run_id).await?;
-        let summary = Self::summarize(&run, &history)?;
-        let mut cards = Vec::with_capacity(run_cards.len());
-        for row in run_cards {
-            let association = RunCardAssociation { card: row.card()? };
-            if !cards.contains(&association) {
-                cards.push(association);
+        let selected = recorded
+            .into_values()
+            .filter(|run| run.experiment_uid == request.experiment_uid.as_str())
+            .collect();
+        let mut records: HashMap<String, RunRecord> = records(&reader, selected)
+            .await?
+            .into_iter()
+            .map(|record| (record.summary.run_id.to_string(), record))
+            .collect();
+        let runs = request
+            .run_ids
+            .iter()
+            .map(|run_id| match records.remove(run_id.as_str()) {
+                Some(record) => ComparedRun::Run(Box::new(record)),
+                None => ComparedRun::Problem(
+                    WyrdError::experiment_run_not_found(run_id.as_str()).problem(),
+                ),
+            })
+            .collect();
+        reader.release(CompareRunsResponse { runs }).await
+    }
+
+    /// The Runs `run_ids` Bifrost shows, by id, and the reader that read
+    /// them, after the caller's read of each is authorized and audited as
+    /// `operation`. A Run with no visible revision is absent.
+    ///
+    /// # Errors
+    /// Returns the permission denial and read errors.
+    async fn read_all<'r>(
+        &self,
+        run_ids: impl Iterator<Item = &'r RunId>,
+        operation: &str,
+    ) -> Result<(HistoryReader, HashMap<Uuid, RecordedRun>), WyrdError> {
+        let mut named = BTreeSet::new();
+        for run_id in run_ids {
+            if named.insert(run_id.as_str()) {
+                self.authorize(
+                    &Permission::card_read(),
+                    operation,
+                    &format!("run:{run_id}"),
+                )?;
             }
         }
-        Ok(RunRecord {
-            summary,
-            cards,
-            hardware: HardwareRecording {
-                enabled: run.revision.hardware_enabled,
-                measurements,
-                limitations: run.revision.hardware_limitations,
-            },
-        })
+        let ids: Vec<Uuid> = named
+            .into_iter()
+            .filter_map(|run_id| Uuid::parse_str(run_id).ok())
+            .collect();
+        let reader = HistoryReader::open_for(self.state, self.caller).await?;
+        let recorded = reader
+            .recorded(&ids)
+            .await?
+            .into_iter()
+            .map(|run| (run.run_id, run))
+            .collect();
+        Ok((reader, recorded))
     }
 
     /// The Run `run_id` as Bifrost shows it and the reader that read it,
@@ -1203,7 +1402,7 @@ impl<'a> Tracking<'a> {
             &format!("run:{run_id}"),
         )?;
         let run = run_uuid(run_id)?;
-        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
+        let reader = HistoryReader::open_for(self.state, self.caller).await?;
         let recorded = reader
             .recorded(&[run])
             .await?
@@ -1370,7 +1569,7 @@ impl<'a> Tracking<'a> {
             limit: size + 1,
         };
 
-        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
+        let reader = HistoryReader::open_for(self.state, self.caller).await?;
         let mut selected = reader.select(&selection).await?;
         let more = selected.len() > size;
         selected.truncate(size);
@@ -1399,7 +1598,7 @@ impl<'a> Tracking<'a> {
             let history = histories.remove(id).unwrap_or_default();
             items.push(Self::summarize(&run, &history)?);
         }
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 
     /// One page of the Run `run_id`'s observations of metric `name` inside
@@ -1423,28 +1622,7 @@ impl<'a> Tracking<'a> {
             limit: query.limit,
         }
         .page_size()?;
-        let identity = digest(&(
-            run_id,
-            name,
-            MetricHistoryQuery {
-                cursor: None,
-                limit: None,
-                ..query.clone()
-            },
-        ))?;
-        let after = match &query.cursor {
-            Some(cursor) => {
-                let position: HistoryPosition = position(cursor)?;
-                if position.query != identity {
-                    return Err(WyrdError::experiment_invalid_input(
-                        "cursor",
-                        "belongs to another read",
-                    ));
-                }
-                Some(position.after)
-            }
-            None => None,
-        };
+        let (identity, after) = history_position(run_id, name, query)?;
         let order = HistoryOrder {
             keys: query.order.unwrap_or_default(),
             direction: query.direction.unwrap_or(SortDirection::Asc),
@@ -1454,7 +1632,7 @@ impl<'a> Tracking<'a> {
             before: query.observed_before,
         };
         let (reader, run) = self.read(run_id, "experiment.run.metrics").await?;
-        let mut points = reader
+        let points = reader
             .metric_history(
                 run.run_id,
                 name,
@@ -1463,18 +1641,267 @@ impl<'a> Tracking<'a> {
                 size + 1,
             )
             .await?;
-        let more = points.len() > size;
-        points.truncate(size);
-        let next_cursor = match points.last() {
-            Some(last) if more => Some(cursor(&HistoryPosition {
-                query: identity,
-                after: order.key(last),
-            })?),
+        let (items, next_cursor) = history_page(points, size, identity, order)?;
+        reader.release(Page { items, next_cursor }).await
+    }
+
+    /// The next page of each requested metric series, read by one statement
+    /// after one resolution of their Runs.
+    ///
+    /// A missing Run or a cursor of another series is that series' own
+    /// outcome and never fails the others.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid batch, the
+    /// permission denial, and read errors.
+    #[tracing::instrument(skip_all, fields(operation = "experiment.run.metrics"))]
+    pub async fn metric_histories(
+        &self,
+        request: &MetricHistoriesRequest,
+    ) -> Result<MetricHistoriesResponse, WyrdError> {
+        request.validate()?;
+        let size = MAX_PAGE_LIMIT as usize;
+        let order = HistoryOrder {
+            keys: request.order.unwrap_or_default(),
+            direction: request.direction.unwrap_or(SortDirection::Asc),
+        };
+        let (reader, recorded) = self
+            .read_all(
+                request.series.iter().map(|series| &series.run_id),
+                "experiment.run.metrics",
+            )
+            .await?;
+        // Each series' content identity and page, or why it has none.
+        let planned: Vec<Result<(String, SeriesPage<'_>), WyrdError>> = request
+            .series
+            .iter()
+            .map(|series| {
+                let run = run_uuid(&series.run_id)?;
+                if !recorded.contains_key(&run) {
+                    return Err(WyrdError::experiment_run_not_found(series.run_id.as_str()));
+                }
+                let query = MetricHistoryQuery {
+                    order: request.order,
+                    direction: request.direction,
+                    cursor: series.cursor.clone(),
+                    ..MetricHistoryQuery::default()
+                };
+                let (identity, after) = history_position(&series.run_id, &series.name, &query)?;
+                let page = SeriesPage {
+                    run,
+                    name: &series.name,
+                    after,
+                };
+                Ok((identity, page))
+            })
+            .collect();
+        let pages: Vec<SeriesPage<'_>> = planned
+            .iter()
+            .filter_map(|series| series.as_ref().ok().map(|(_, page)| *page))
+            .collect();
+        let mut histories = reader
+            .metric_histories(&pages, order, size + 1)
+            .await?
+            .into_iter();
+        let mut series = Vec::with_capacity(planned.len());
+        for planned in planned {
+            series.push(match planned {
+                Ok((identity, _)) => {
+                    let (points, next_cursor) =
+                        history_page(histories.next().unwrap_or_default(), size, identity, order)?;
+                    MetricSeriesOutcome::Page(MetricSeriesPage {
+                        points,
+                        next_cursor,
+                    })
+                }
+                Err(error) => MetricSeriesOutcome::Problem(error.problem()),
+            });
+        }
+        reader.release(MetricHistoriesResponse { series }).await
+    }
+
+    /// One page of the Run `run_id`'s hardware samples in observation,
+    /// sequence and ordinal order. A Run that recorded no hardware answers an
+    /// empty page without reading samples.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a cursor of another
+    /// Run, `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`, the permission denial, and
+    /// read errors.
+    #[tracing::instrument(skip_all, fields(operation = "experiment.run.hardware", %run_id))]
+    pub async fn hardware(
+        &self,
+        run_id: &RunId,
+        request: &RunHardwareRequest,
+    ) -> Result<Page<HardwareSample>, WyrdError> {
+        let after = run_position(run_id, request.cursor.as_deref())?;
+        let (reader, run) = self.read(run_id, "experiment.run.hardware").await?;
+        let mut items = if run.revision.hardware_enabled {
+            reader
+                .hardware_samples(&run, after, HARDWARE_PAGE + 1)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let more = items.len() > HARDWARE_PAGE;
+        items.truncate(HARDWARE_PAGE);
+        let next_cursor = match items.last() {
+            Some(last) if more => Some(cursor(&(
+                run_id.as_str(),
+                [
+                    last.observed_at.timestamp_micros(),
+                    last.run_sequence,
+                    last.record_ordinal,
+                ],
+            ))?),
             _ => None,
         };
-        Ok(Page {
-            items: points.iter().map(point).collect(),
-            next_cursor,
+        reader.release(Page { items, next_cursor }).await
+    }
+
+    /// The Run `run_id`'s paths whose current output is a native table: one
+    /// page in path order, or the one exact path `request` names.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a malformed path or a
+    /// cursor of another Run, `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`, the
+    /// permission denial, and read errors.
+    #[tracing::instrument(skip_all, fields(operation = "experiment.run.tables", %run_id))]
+    pub async fn tables(
+        &self,
+        run_id: &RunId,
+        request: &RunTablesRequest,
+    ) -> Result<Page<RunTable>, WyrdError> {
+        request.validate()?;
+        let after: Option<String> = run_position(run_id, request.cursor.as_deref())?;
+        let (reader, run) = self.read(run_id, "experiment.run.tables").await?;
+        let paths = match &request.path {
+            Some(path) => TablePaths::At(path),
+            None => TablePaths::After(after.as_deref()),
+        };
+        let mut tables = reader.tables(&run, paths, RUN_TABLE_PAGE + 1).await?;
+        let more = tables.len() > RUN_TABLE_PAGE;
+        tables.truncate(RUN_TABLE_PAGE);
+        let next_cursor = match tables.last() {
+            Some(last) if more => Some(cursor(&(run_id.as_str(), &last.path))?),
+            _ => None,
+        };
+        let items = tables
+            .into_iter()
+            .map(|table| RunTable {
+                path: table.path,
+                table_uid: table.table_uid,
+                table_name: table.table_name,
+                recorded_at: table.recorded_at,
+                run_sequence: table.sequence,
+                record_ordinal: table.ordinal,
+            })
+            .collect();
+        reader.release(Page { items, next_cursor }).await
+    }
+
+    /// The first rows the Run `run_id` wrote to the native table its output
+    /// path currently holds, read with the caller's own table access.
+    ///
+    /// The path is resolved again here, so a table replaced since the caller
+    /// listed it is refused before any of its rows are read.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the path no longer
+    /// holds the table `request` names, `WYRD_EXPERIMENT_404_RUN_NOT_FOUND`,
+    /// the permission denial of the Run or of the table, and read errors.
+    #[tracing::instrument(skip_all, fields(operation = "experiment.run.table_preview", %run_id))]
+    pub async fn table_preview(
+        &self,
+        run_id: &RunId,
+        request: &RunTablePreviewRequest,
+    ) -> Result<RunTablePreview, WyrdError> {
+        request.validate()?;
+        let (reader, run) = self.read(run_id, "experiment.run.table_preview").await?;
+        let current = reader
+            .tables(&run, TablePaths::At(&request.path), 1)
+            .await?
+            .pop()
+            .filter(|table| table.table_uid == request.table_uid)
+            .ok_or_else(|| {
+                WyrdError::experiment_invalid_input(
+                    "table_uid",
+                    "the output path no longer holds this table; list the Run's tables again",
+                )
+            })?;
+        let table = TableRef::parse_fqn(&current.table_name)
+            .filter(|table| table.namespace == BifrostNamespace::Datasets)
+            .ok_or_else(|| WyrdError::internal("a recorded output table name is malformed"))?;
+        let preview = self.output_rows(&run, &table).await?;
+        reader.release(preview).await
+    }
+
+    /// Up to [`TABLE_PREVIEW_ROWS`] rows `run` wrote to `table`, read as the
+    /// caller.
+    ///
+    /// # Errors
+    /// Returns the table's own permission denial, query errors, and
+    /// `WYRD_VALA_413_QUERY_RESULT_TOO_LARGE` past the preview's byte ceiling.
+    async fn output_rows(
+        &self,
+        run: &RecordedRun,
+        table: &TableRef,
+    ) -> Result<RunTablePreview, WyrdError> {
+        // Oracle tracks a running query by request identity, which the Run
+        // reads of this request already hold.
+        let reader = Caller {
+            request_id: RequestId::now_v7(),
+            ..self.caller.clone()
+        };
+        let runner = AuthorizedQueryRunner::new(
+            Arc::clone(&self.state.bifrost),
+            reader.query_context(None)?,
+            CancellationToken::new(),
+        );
+        let [experiment, ..] = TABLE_OUTPUT_IDENTITY_COLUMNS;
+        let budget = self.state.settings.limits.timeout / 2;
+        let mut result = JsonResultBuilder::new(TABLE_PREVIEW_ROWS, DEFAULT_MAX_BYTES);
+        let mut held = 0;
+        let outcome = runner
+            .run_with(
+                BifrostQueryRequest {
+                    sql: format!(
+                        "SELECT * FROM {} WHERE {experiment} = $1 AND {RUN_ID} = $2 LIMIT {}",
+                        table.fqn(),
+                        TABLE_PREVIEW_ROWS + 1
+                    ),
+                    params: vec![
+                        QueryParam::String(run.experiment_uid.clone()),
+                        QueryParam::String(run.run_id.to_string()),
+                    ],
+                    deadline_ms: Some(i64::try_from(budget.as_millis()).unwrap_or(i64::MAX)),
+                    profile: false,
+                    row_limit: None,
+                },
+                |batch| {
+                    let shown = batch.num_rows().min(TABLE_PREVIEW_ROWS - held);
+                    held += shown;
+                    let authored = batch
+                        .project(&authored_columns(&batch.schema()))
+                        .map_err(|error| WyrdError::internal(error.to_string()))?;
+                    result.accept_batch(&authored.slice(0, shown))
+                },
+            )
+            .await?;
+        if outcome.terminal.outcome == QueryTerminalOutcome::Degraded {
+            return Err(BifrostError::QueryVisibilityUnavailable.into());
+        }
+        let authored = outcome
+            .schema
+            .project(&authored_columns(&outcome.schema))
+            .map_err(|error| WyrdError::internal(error.to_string()))?;
+        result.accept_schema(&authored)?;
+        let mut preview = result.finish(&outcome.terminal)?;
+        let malformed = |error: serde_json::Error| WyrdError::internal(error.to_string());
+        Ok(RunTablePreview {
+            columns: serde_json::from_value(preview["columns"].take()).map_err(malformed)?,
+            rows: serde_json::from_value(preview["rows"].take()).map_err(malformed)?,
+            truncated: outcome.rows > TABLE_PREVIEW_ROWS as u64,
         })
     }
 
@@ -1602,7 +2029,7 @@ impl<'a> Tracking<'a> {
                 },
             )
             .collect();
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 
     /// Resolve exact [`CardRef`]s for a page of [`StoredFile`]s using
@@ -1653,7 +2080,7 @@ impl<'a> Tracking<'a> {
 
     /// One page of the completed files of the Run `run_id`'s current file
     /// outputs, joined with `bifrost.storage.objects` by `storage_path`, in
-    /// Run-relative path order.
+    /// Run-relative path order, or the one file at the query's exact path.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a malformed page size
@@ -1665,6 +2092,7 @@ impl<'a> Tracking<'a> {
         run_id: &RunId,
         query: &RunFilesQuery,
     ) -> Result<Page<RunFile>, WyrdError> {
+        query.validate()?;
         let size = PageRequest {
             cursor: None,
             limit: query.limit,
@@ -1689,13 +2117,14 @@ impl<'a> Tracking<'a> {
             .await?;
         // Artifacts are sorted by `(sequence, ordinal)`, so the last entry
         // per path is its current selection.
-        let mut current: BTreeMap<&str, &ArtifactRow> = BTreeMap::new();
+        let mut current: BTreeMap<&str, &RecordedArtifact> = BTreeMap::new();
         for artifact in &artifacts {
-            current.insert(artifact.row.path.as_str(), &artifact.row);
+            current.insert(artifact.row.path.as_str(), artifact);
         }
         let bound: Vec<(&str, &str)> = current
             .iter()
-            .filter_map(|(path, row)| match &row.target {
+            .filter(|(path, _)| query.path.as_deref().is_none_or(|exact| exact == **path))
+            .filter_map(|(path, artifact)| match &artifact.row.target {
                 ArtifactTarget::File { storage_path } => Some((storage_path.as_str(), *path)),
                 ArtifactTarget::Table { .. } => None,
             })
@@ -1729,6 +2158,9 @@ impl<'a> Tracking<'a> {
                 .get(&file.card_uid)
                 .cloned()
                 .ok_or_else(|| WyrdError::internal("a listed file has no resolved Card"))?;
+            let bound = current
+                .get(file.output_path.as_str())
+                .ok_or_else(|| WyrdError::internal("a listed file has no output reference"))?;
             items.push(RunFile {
                 path: file.path,
                 output_path: file.output_path,
@@ -1738,9 +2170,11 @@ impl<'a> Tracking<'a> {
                 content_type: file.content_type,
                 sha256: file.sha256,
                 recorded_at: file.recorded_at,
+                run_sequence: bound.sequence,
+                record_ordinal: bound.ordinal,
             });
         }
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 }
 

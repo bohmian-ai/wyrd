@@ -248,3 +248,17 @@ visual study checks, and runnable Python/TypeScript/Rust/YAML quickstarts.
 Merged cleanly with `64e3e3c08a` and reverified focused post-merge checks;
 `test:examples` remains tracked as an integrated acceptance obligation.
 Evidence is recorded in [TASK-015-guides.md](tasks/TASK-015-guides.md).
+
+## TASK-014 · Runs
+
+**PASS.** Independent read-only Codex (`gpt-6.3-astra`, medium) `$wyrd-task-review`
+passed candidate `108e9e031d` (base `e08e54fa16`, Round-1 `1bc850d03c`) after
+closing all four Round-1 findings (mid-read authorization revalidation across
+all ten HTTP reads with frozen hosted execution authority preserved, Run
+sequence and record ordinal conflict ordering for files and tables, pagination
+cancellation in Chromium, and unfiltered product request count assertions),
+with `runs/{runId}/hardware` authorized in maintainer-approved PR `#274`
+(`95d82d7e82`). Merged cleanly with `676e8127e5` and reverified `codegen:check`,
+`ui:check`, `ui:build:spa`, `fmt:check`, clippy on touched crates, and
+`pg_openapi_contract`. Evidence is recorded in
+[TASK-014-runs.md](tasks/TASK-014-runs.md).

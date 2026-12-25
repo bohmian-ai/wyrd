@@ -174,6 +174,8 @@ pub(crate) enum ActiveUiSuite {
     Account,
     /// Embedded investigation workbench journeys (`tests/board.integration.test.ts`).
     Board,
+    /// Recorded Run journeys (`tests/experiment.integration.test.ts`).
+    Experiment,
     /// Mailpit and Google/Turnstile onboarding journeys (`tests/onboarding.integration.test.ts`).
     Onboarding,
     /// Platform console journeys (`tests/platform.integration.test.ts`).
@@ -190,6 +192,7 @@ impl ActiveUiSuite {
         match self {
             Self::Account => "tests/account.integration.test.ts",
             Self::Board => "tests/board.integration.test.ts",
+            Self::Experiment => "tests/experiment.integration.test.ts",
             Self::Onboarding => "tests/onboarding.integration.test.ts",
             Self::Platform => "tests/platform.integration.test.ts",
             Self::ProductionAuth => "tests/production-auth.integration.test.ts",
@@ -201,6 +204,7 @@ impl ActiveUiSuite {
     pub(crate) const fn fixture_env(self) -> &'static str {
         match self {
             Self::Account | Self::Board => "WYRD_UI_BOARD",
+            Self::Experiment => "WYRD_UI_EXPERIMENT",
             Self::Onboarding => "WYRD_UI_ONBOARDING",
             Self::Platform => "WYRD_UI_PLATFORM",
             Self::ProductionAuth => "WYRD_UI_JOURNEY",
@@ -298,7 +302,7 @@ pub(crate) struct UiVitestRequest<'a> {
 ///
 /// # Panics
 /// Panics when no port can be bound.
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     free_addr().port()
 }
 

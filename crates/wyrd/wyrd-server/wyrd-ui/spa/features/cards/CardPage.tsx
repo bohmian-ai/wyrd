@@ -31,6 +31,9 @@ import { shownProblem } from '@spa/lib/problems';
 import { cardListQueryOptions, exactCardQueryOptions, inboundCardsQueryOptions } from '@spa/lib/queries';
 import { fmtTimestamp, readTimeZoneMode } from '@spa/lib/time';
 import { TopBarActions, TopBarTitle, useRecordRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
+import { Compare } from '@spa/features/experiments/Compare';
+import { RunPage } from '@spa/features/experiments/RunPage';
+import { Runs } from '@spa/features/experiments/Runs';
 import { KindSidebar } from './CardsPage';
 import { Files } from './Files';
 import { KindBody } from './KindBody';
@@ -38,6 +41,7 @@ import { Band, CopyIcon, Lifecycle, NOTE, PAD } from './parts';
 import { ServiceCharts } from './ServiceCharts';
 
 const TAB_LABELS: Readonly<Record<CardTab, string>> = {
+  runs: 'Runs',
   overview: 'Overview',
   charts: 'Charts',
   versions: 'Versions',
@@ -117,17 +121,22 @@ function Loaded({ response, search }: { readonly response: GetCardResponse; read
     });
   }, [kind, name, recordRecent, tenant, uid, version]);
 
-  const apply = (change: Partial<CardSearch>) =>
-    void navigate({ to: '.', search: { ...search, ...change } as never, resetScroll: false });
-  /** Another version keeps the tab, list and range; a binding, file or comparison belongs to the version it was chosen in. */
+  const apply = (change: Partial<CardSearch>, replace = false) =>
+    void navigate({ to: '.', search: { ...search, ...change } as never, replace, resetScroll: false });
+  /** Another version keeps the tab, list and range; a binding, file, Run or comparison belongs to the version it was chosen in. */
   const openVersion = (next: string) =>
     void navigate({
       to: '.',
       search: { kind, name, version: next, tab: search.tab, list: search.list, from: search.from, to: search.to } as never,
     });
 
-  const tabs = (Object.keys(TAB_LABELS) as CardTab[]).filter((each) => each !== 'charts' || kind === 'Service');
-  const tab = search.tab && tabs.includes(search.tab) ? search.tab : 'overview';
+  const tabs = (Object.keys(TAB_LABELS) as CardTab[]).filter(
+    (each) => (each !== 'charts' || kind === 'Service') && (each !== 'runs' || kind === 'Experiment'),
+  );
+  /** The first tab, which a link need not name. */
+  const [landing] = tabs;
+  const tab = search.tab && tabs.includes(search.tab) ? search.tab : landing;
+  const runs = kind === 'Experiment' && uid ? { experiment: { kind, name, version, uid }, search, apply } : null;
 
   return (
     <article aria-label={cardRef} data-card-uid={uid} className="flex min-h-full flex-col">
@@ -147,49 +156,58 @@ function Loaded({ response, search }: { readonly response: GetCardResponse; read
       <TopBarActions>
         <CopyButton text={cardRef} label="Copy ref" />
       </TopBarActions>
-      <div className={cn(PAD, 'flex shrink-0 items-center gap-4 border-b border-[var(--border)] bg-[var(--surface-2)]')}>
-        <Tabs
-          aria-label="Card views"
-          className="min-w-0 flex-1 border-b-0"
-          value={tab}
-          onChange={(next) => apply({ tab: next === 'overview' ? undefined : next })}
-          tabs={tabs.map((id) => ({ id, label: TAB_LABELS[id] }))}
-        />
-        <p className="m-0 flex shrink-0 items-center gap-4 text-[13px] text-[var(--muted)] max-[1000px]:hidden">
-          <span className="inline-flex items-center gap-1.5">
-            <Icon size={14} aria-hidden="true" />
-            {kind}
-          </span>
-          {uid && (
-            <span className="inline-flex items-center gap-1.5" title={uid}>
-              UID <span className="font-mono text-[12px]">{fmtShortId(uid)}</span>
-              <CopyIcon text={uid} label="Copy UID" />
-            </span>
-          )}
-          <span title={fmtTimestamp(created_at, timeZone)}>Registered {fmtAgo(Date.parse(created_at))}</span>
-        </p>
-      </div>
-
-      {tab === 'overview' && (
+      {runs && search.run ? (
+        <RunPage runId={search.run} {...runs} />
+      ) : runs && search.view === 'compare' ? (
+        <Compare {...runs} />
+      ) : (
         <>
-          {card.status?.message && (
-            <div className={cn(PAD, 'py-3')}>
-              <Notice tone="info" title={card.status.message} />
+          <div className={cn(PAD, 'flex shrink-0 items-center gap-4 border-b border-[var(--border)] bg-[var(--surface-2)]')}>
+            <Tabs
+              aria-label="Card views"
+              className="min-w-0 flex-1 border-b-0"
+              value={tab}
+              onChange={(next) => apply({ tab: next === landing ? undefined : next })}
+              tabs={tabs.map((id) => ({ id, label: TAB_LABELS[id] }))}
+            />
+            <p className="m-0 flex shrink-0 items-center gap-4 text-[13px] text-[var(--muted)] max-[1000px]:hidden">
+              <span className="inline-flex items-center gap-1.5">
+                <Icon size={14} aria-hidden="true" />
+                {kind}
+              </span>
+              {uid && (
+                <span className="inline-flex items-center gap-1.5" title={uid}>
+                  UID <span className="font-mono text-[12px]">{fmtShortId(uid)}</span>
+                  <CopyIcon text={uid} label="Copy UID" />
+                </span>
+              )}
+              <span title={fmtTimestamp(created_at, timeZone)}>Registered {fmtAgo(Date.parse(created_at))}</span>
+            </p>
+          </div>
+
+          {tab === 'runs' && (runs ? <Runs {...runs} /> : <NoUid />)}
+          {tab === 'overview' && (
+            <>
+              {card.status?.message && (
+                <div className={cn(PAD, 'py-3')}>
+                  <Notice tone="info" title={card.status.message} />
+                </div>
+              )}
+              <KindBody key={`${name}@${version}`} card={card} search={search} apply={apply} />
+              <RelationshipsBand card={card} />
+              <MetadataBand response={response} />
+            </>
+          )}
+          {tab === 'charts' &&
+            (uid ? <ServiceCharts uid={uid} name={name} version={version} search={search} apply={apply} /> : <NoUid />)}
+          {tab === 'versions' && <Versions card={card} compare={search.compare} onCompare={(compare) => apply({ compare })} />}
+          {tab === 'files' && (uid ? <Files uid={uid} file={search.file} onSelect={(file) => apply({ file })} /> : <NoUid />)}
+          {tab === 'yaml' && (
+            <div className={cn(PAD, 'py-4')}>
+              <CodeBlock code={fmtYaml(card)} language="yaml" label={cardRef} copyable maxHeight="max-h-none" />
             </div>
           )}
-          <KindBody key={`${name}@${version}`} card={card} search={search} apply={apply} />
-          <RelationshipsBand card={card} />
-          <MetadataBand response={response} />
         </>
-      )}
-      {tab === 'charts' &&
-        (uid ? <ServiceCharts uid={uid} name={name} version={version} search={search} apply={apply} /> : <NoUid />)}
-      {tab === 'versions' && <Versions card={card} compare={search.compare} onCompare={(compare) => apply({ compare })} />}
-      {tab === 'files' && (uid ? <Files uid={uid} file={search.file} onSelect={(file) => apply({ file })} /> : <NoUid />)}
-      {tab === 'yaml' && (
-        <div className={cn(PAD, 'py-4')}>
-          <CodeBlock code={fmtYaml(card)} language="yaml" label={cardRef} copyable maxHeight="max-h-none" />
-        </div>
       )}
     </article>
   );

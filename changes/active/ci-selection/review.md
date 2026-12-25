@@ -2,36 +2,37 @@
 
 ## TASK-001 — Verify the candidate and enforce the dispatch plan
 
-- **Status:** `PASS` (Local, Round 3)
-- **Base revision:** `main` at `3cc1b11a9c`
-- **Branch:** `feat/ci-selection-task-001`
+- **Status:** `PASS` (Local — Codex `gpt-6.3-astra` medium, Round 8)
+- **Reviewed revision:** `3cc1b11a9c..cf00406fb3` (branch `feat/ci-selection-task-001`, PR #294)
 
 ### Covered obligations
 
 `REQ-001` (PR merge candidate verification, checkout binding, summary SHAs/plan),
-`REQ-002` (single effective plan, direct dispatch, paginated reconciliation,
-future `partition` support, partial-rerun continuity), `REQ-004` (direct SDK
-matrices and `matrix-plan` retirement), and local `REQ-005` checks.
+`REQ-002` (single effective plan, direct dispatch, owner-derived targets/features/filters,
+paginated reconciliation, future `partition` support, partial-rerun continuity),
+`REQ-004` (direct SDK matrices and `matrix-plan` retirement), and local `REQ-005`
+checks.
 
-### Verification evidence
+### Verification evidence (`cf00406fb3`)
 
 - `mise exec -- git diff --check`: exit 0
-- `mise run check:ci-selection`: exit 0
-  - `.github/scripts/tests/test-detect-changes.sh`: 101 passed, 0 failed
+- `mise run check:ci-selection` (both normal shell and simulated PR CI environment `GITHUB_EVENT_NAME=pull_request GITHUB_SHA=... GITHUB_RUN_ID=99999 GITHUB_RUN_ATTEMPT=1`): exit 0
+  - `.github/scripts/tests/test-detect-changes.sh`: 102 passed, 0 failed
   - `scripts/test-family-runner.sh`: 14/14 passed
   - `scripts/test-rust-disk.py`: PASS
-  - `.github/scripts/tests/test-verify-required-jobs.sh` (`test_verify_required_jobs.py`): CLI usage + 10 passed, 0 failed
-  - `.github/scripts/tests/test_ci_report.py`: 17 passed
+  - `.github/scripts/tests/test-verify-required-jobs.sh` (`test_verify_required_jobs.py`): CLI usage + 18 passed, 0 failed
+  - `.github/scripts/tests/test_ci_report.py`: 18 passed
   - `.github/scripts/tests/test_ci_cases.py`: 15 passed
 
-### Resolved findings (Round 1 → Round 3)
+### Resolved findings (Codex `gpt-6.3-astra` medium Rounds 1 → 8)
 
-1. **Closed — Complete rerun wedge after untimed failed/cancelled attempt-1 `detect changes`** (`.github/scripts/verify_required_jobs.py`, `_detect_execution_attempts`): skips non-successful attempts before enforcing multi-attempt timestamp/carried-copy continuity checks; pinned by `test_complete_rerun_after_untimed_failed_or_cancelled_detect_passes` in `.github/scripts/tests/test_verify_required_jobs.py`.
-2. **Closed — Task/requirement citations in production scripts** (`.github/scripts/detect-changes.sh`, `.github/scripts/select-ci.py`): removed `TASK-002` and `REQ-004` references; audited remaining production scripts/workflow clean.
-3. **Hardening & DRY consolidation — `WYRD_TESTED_SHA` checkout verification** (`.github/scripts/ci_report.py`, `.github/scripts/verify-checkout.sh`): `run_lanes` delegates directly to `.github/scripts/verify-checkout.sh`; `verify-checkout.sh` passes `-c "safe.directory=${PWD}"` for container jobs (`rockylinux:9`) and surfaces git stderr on resolution failure. Covered in `.github/scripts/tests/test_ci_report.py` and `.github/scripts/tests/test_verify_required_jobs.py`.
+1. **PR CI env isolation (`test-detect-changes.sh`):** isolated all `detect-changes.sh` invocations from ambient `GITHUB_*`/`WYRD_*` env vars, fixed zero-base push test (`WYRD_EVENT_NAME=push`), moved real-Git acceptance subshell outside `&&` (`errexit` intact + `GIT_TEST_ASSUME_DIFFERENT_OWNER=1`).
+2. **Explicit attempt evidence & canonical execution origins (`ci_report.py`, `verify_required_jobs.py`):** stored raw `run_attempt: int | None`, consolidated `execution_identity` / `resolve_execution_origins` in `ci_report.py`, required explicit positive `run_attempt` and current-attempt presence, and rejected carried results superseded by newer intervening executions.
+3. **Canonical plan schema & owner-derived selections (`ci_plan.py`, `select-ci.py`, `verify_required_jobs.py`):** introduced frozen `CiPlan` / `PlannedJob` (`MappingProxyType` matrix, shared `__post_init__` invariants rejecting contradictory empty plans), delegated checkout verification to `verify-checkout.sh`, and extracted concrete owner-derived targets/features/filters via a single quote- and escape-aware POSIX shell tokenizer + command-head dispatcher (covering `mise.toml`, `run-family-tests.sh`, `run-bifrost-*.sh`, `lints-test.yml`, `deps.sh` loops, `test-startup-*.sh` functions, `run_unit_tests.py`, and `install_dev_extension.py` features).
+4. **Nonempty producer→consumer proof (`test_verify_required_jobs.py`):** real `select-ci.py` → `verify-required-jobs.sh` CLI round-trips across scoped and full routes on PR and push plus mutation-verified digest sensitivity.
 
 ### Open pre-merge / live CI gates (distinct from local `PASS`)
 
 1. **AC 1 (`REQ-005`, `REQ-002`):** Live fork-PR `GITHUB_TOKEN` (`actions: read`) lookup proof via an authorized normal fork PR workflow before relying on lookup enforcement (repository history has 0 fork PRs across 169 PRs).
-2. **AC 6 (`REQ-002`, `REQ-005`):** Live PR CI run on the `TASK-001` PR comparing expanded job identities, candidate metadata, retained `ci-plan-attempt-*` artifacts, and final `ci complete` verdict to GitHub Actions records before merge and before starting `TASK-002`.
+2. **AC 6 (`REQ-002`, `REQ-005`):** Live PR #294 CI run on the final revision comparing expanded job identities, candidate metadata, retained `ci-plan-attempt-*` artifacts, and final `ci complete` verdict to GitHub Actions records before merge and before starting `TASK-002`.
 3. **Merge requirements:** Green required checks and human approval on the final committed PR revision.

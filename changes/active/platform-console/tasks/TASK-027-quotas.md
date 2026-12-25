@@ -51,16 +51,17 @@ The page costs one policy request. After authorization commits, the server runs 
 - `policy_reads_cost_fixed_statements_however_many_rules` counts them with 1 rule and with 50, and counts Oracle submissions. A real query first shows that the same probe sees one.
 - `the_operator_read_is_one_wave` locks the policy table and requires both statements to be waiting on it at once.
 - `policy_reads_return_one_revision_while_retention_changes` writes between the two reads and requires one policy. Each statement returns the revision it saw, and the server reads both again when they differ.
-- `retention_reads_seek_by_key_without_sorting` and `cache_and_policy_reads_use_their_indexes` cover the plans.
+- `the_operator_listing_seeks_by_key_among_many_tenants` plans the retention read over 2,000 tenants with ten rules each, analyzed, with the planner's own settings and on the operator connection. It uses the primary keys of all three tables, with no full scan or sort. `cache_and_policy_reads_use_their_indexes` does the same for the policy read over 5,000 tenants.
 - The browser case records every request the page sends, whatever its path, and pins the full list and its waves for warm entry, cold entry, editing, conflict, reload and confirmed change.
 
 ### Review findings closed
 
-| Round 1 finding | Fix | Proof |
+| Finding | Fix | Proof |
 |---|---|---|
 | The operator read ran its statements one after another | Two statements run together and prove their shared revision by returning it, so the re-read is gone | `the_operator_read_is_one_wave`, and the revision race test |
 | Free overshoot was not exercised | The journey meters ingress past 5 GiB under Free pricing with a zero overage rate | `an_operator_raises_a_plan_allowance_without_resetting_usage` |
 | The request evidence hid other paths and lacked Oracle and wave counts | The browser case uses the shared recorder over all traffic; the server tests count submissions and waves | the browser case and the two tests above |
+| Round 2: the retention plan was checked on empty tables with sequential scans disabled | The operator read has its own test over seeded, analyzed tables with default planner settings | `the_operator_listing_seeks_by_key_among_many_tenants` |
 
 Recording every request also showed that a saved change left its response unread, so the browser kept that request open. `putTenantResources` now reads the answer.
 
@@ -78,11 +79,15 @@ mise exec -- cargo clippy --locked -p vala-sql -p wyrd-server-platform -p wyrd-t
 mise run dev:test -- wyrd-server-auth 'test(tenant_policy::tests)'
 scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-sql --lib --test integration --run-ignored=all --no-tests=fail -E "test(/pg_tenant_policies::/) | test(/tenant_policies::pg_tests::/)"'
 scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p vala-sql --lib --test integration --run-ignored=all --no-tests=fail -E "test(/pg_table_expiration::/) | test(/table_expiration::pg_tests::/)"'
+mise exec -- cargo clippy --locked -p vala-sql --all-targets -- -D warnings
+scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p vala-sql --lib --run-ignored=all --no-tests=fail -E "test(/table_expiration::pg_tests::/)"'
 mise run dev:journey -- server_platform 'test(platform_admin_e2e::tenant_policy)'
 flock /tmp/wyrd-identity-providers.lock env WYRD_UI_VISUAL_OUT_DIR=/tmp/task-027-shots WYRD_UI_FILTER="a platform operator raises a workspace's limit without resetting its use" mise run test:identity:ui
 ```
 
-Round 1 repair, on the final code: 8 retention SQL tests, 9 server journeys, 120 UI tests, the Resources Chromium case, clippy, format and tenant isolation passed. The Chromium run also covers the earlier-year measurement date fix. The 7 policy unit tests, 14 policy SQL tests and `codegen:check` passed on the first candidate; the repair changes no code or contract they cover.
+Round 2 repair, which changes only tests: both `table_expiration::pg_tests` cases, `clippy -p vala-sql` and format passed.
+
+Round 1 repair: 8 retention SQL tests, 9 server journeys, 120 UI tests, the Resources Chromium case, clippy, format and tenant isolation passed. The Chromium run also covers the earlier-year measurement date fix. The 7 policy unit tests, 14 policy SQL tests and `codegen:check` passed on the first candidate; the repair changes no code or contract they cover.
 
 | Browser step | Requests, one per wave | First render | Settled (650 ms quiet period included) |
 |---|---|---|---|
@@ -104,5 +109,6 @@ Compared at 1440, 1280 and 390 pixels, light and dark, with `design/new_style/qu
 ### Limits
 
 - Nothing in production writes `plan_resources` yet. Until a plan owner does, the column is empty and behavior is unchanged. Tests write it through `ResourceWrite::Plan`.
+- The tenant's own rule listing, which this task does not change, sorts that tenant's rules after an index lookup when planned over the same kind of seeded data. Its existing test disables sequential scans on empty tables, so it does not show this.
 - The preview is computed in the browser from the policy it read. The server alone decides admission.
 - The page raises or removes a limit. It refuses a total at or below the plan allowance, as the study does. The API still accepts one.

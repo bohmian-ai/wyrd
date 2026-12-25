@@ -2,7 +2,7 @@
 
 Status: finalized
 
-Start with the [roadmap](roadmap.md) for the current design scope and priorities. This design owns shared decisions across changes. [Revision 2](requirements.md) retains the approved runtime and coverage obligations. The [original design and audits](research/notes.md) explain their rationale.
+Start with the [roadmap](roadmap.md) for the current design scope and priorities. This design owns shared decisions across changes. [Revision 3](requirements.md) retains the approved runtime and coverage obligations. The [original design and audits](research/notes.md) explain their rationale.
 
 ## Outcome
 
@@ -146,7 +146,7 @@ Measure where the last job spends time before adding shared infrastructure. [Com
 - Retire a duplicate with the proof that survives it. Consolidate a journey with its labeled triggers, assertions and selectors. Retain disputed cases. The [52 deletion and 990 consolidation candidates](research/reduction-candidates.csv) overlap the journey audit. Avoided starts and repeated executions do not reduce source counts.
 - Share a fixture with one real consumer first. Keep installed CLI databases empty at startup for migration and restart. Python and TypeScript retain framework fixtures and named outcomes. Only [eligible Rust SDK journeys](../../../TESTING.md#tenant-isolation-for-rust-sdk-journeys) can share a deployment. Give each attempt its own tenant and Service key. Keep global controls, cold state, concurrency probes and recovery isolated.
 - The invocation owner releases processes, listeners, databases and temporary state on success, failure and cancellation. Failed setup fails its selection. Preserve the original error alongside cleanup failures. Revert an unsafe sharing optimization to isolated execution through a reviewed change.
-- [Partition Rust families](research/workflow.md#distributing-rust-family-tests) by measured finish times across compatible existing workers. Use the same assignment for full PRs and nightly, restricted to selected packages for scoped runs. Compare ordinary and ignored cases, features and boot counts with the recovered coverage. Keep the existing runner budget. Only consider [one extra installed CLI worker](requirements.md#monorepo-and-ci-workflow) if the combined journey job still causes the full run to miss the hour.
+- [Partition Rust families](research/workflow.md#distributing-rust-family-tests) by measured finish times across compatible standard GitHub-hosted workers, and split the combined TypeScript and Rust journey job off AWS RunsOn onto standard GitHub-hosted `ubuntu-24.04` runners so normal PR, push, and nightly CI incur zero RunsOn spend. Reserve AWS RunsOn strictly for `--profile dist` LTO builds where standard hosted runners time out. Use the same assignment for full PRs and nightly, restricted to selected packages for scoped runs. Compare ordinary and ignored cases, features and boot counts with the recovered coverage within the [runner budget](requirements.md#monorepo-and-ci-workflow).
 
 ## Release and verification
 

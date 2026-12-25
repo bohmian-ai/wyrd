@@ -39,6 +39,9 @@ use wyrd_testing::StatementCapture;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
 use wyrd_testing::gateway_harness;
+use wyrd_testing::lock_waits::{
+    READ_CUT, await_waiting_readers, forget_read_cuts, hold, lock_pool,
+};
 
 use bifrost_oracle::scribe::persistence::PersistenceFaults;
 
@@ -650,52 +653,6 @@ const SUMMARY_METADATA: [&str; 3] = [
     "wyrd.storage_coverage",
 ];
 
-/// The table every Oracle read cut waits at.
-const READ_CUT: &str = "vala.bifrost_table_publication_revisions";
-
-/// Holds an exclusive lock on `tables`, so any read of one waits for it.
-///
-/// # Panics
-/// Panics when the lock cannot be taken.
-async fn hold(pool: &sqlx::PgPool, tables: &[&str]) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    let mut lock = pool.begin().await.expect("the lock transaction begins");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
-        tables.join(", ")
-    )))
-    .execute(&mut *lock)
-    .await
-    .expect("the tables lock");
-    lock
-}
-
-/// Waits until `readers` backends wait to read `tables`, one per table when
-/// there are several, all at the same instant.
-///
-/// # Panics
-/// Panics when they never wait together, as reads issued one after another
-/// do not.
-async fn await_waiting_readers(pool: &sqlx::PgPool, tables: &[&str], readers: i64) {
-    let mut waiting = (0, 0);
-    for _ in 0..200 {
-        waiting = sqlx::query_as(
-            "SELECT count(DISTINCT pid), count(DISTINCT relation) FROM pg_locks \
-              WHERE NOT granted AND mode = 'AccessShareLock' \
-                AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-                AND relation = ANY($1::text[]::regclass[])",
-        )
-        .bind(tables)
-        .fetch_one(pool)
-        .await
-        .expect("lock waiters read");
-        if waiting.0 >= readers && waiting.1 == i64::try_from(tables.len()).expect("a count") {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("{readers} reads of {tables:?} never waited together, only {waiting:?}");
-}
-
 /// A report's four metadata reads wait together, and only once all four
 /// answered do its two aggregates start, which then also wait together. A
 /// summary's three wait together too, before its one aggregate. A caller that
@@ -724,16 +681,7 @@ async fn a_reports_metadata_and_aggregates_each_run_as_one_wave() {
     project_until(&server, &usage, BYTES).await;
     record_objects(&server, tenant, 1, 100).await;
     server.flush_bifrost().await.expect("accepted rows publish");
-    let fixture = server
-        .pg_fixture()
-        .superuser_pool()
-        .expect("superuser pool");
-    // Two locks are held while a third connection watches their waiters.
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(3)
-        .connect_with((*fixture.connect_options()).clone())
-        .await
-        .expect("the lock pool connects");
+    let pool = lock_pool(&server).await;
 
     let _ = statements.take_submissions();
     let metadata = hold(&pool, &REPORT_METADATA).await;
@@ -754,12 +702,8 @@ async fn a_reports_metadata_and_aggregates_each_run_as_one_wave() {
         "a caller that left during the metadata wave starts no aggregate"
     );
 
-    // Every node forgets its read cuts, so both aggregates must read one.
-    sqlx::query("SELECT pg_notify('bifrost_cut', '')")
-        .execute(&pool)
-        .await
-        .expect("the cut caches reset");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Both aggregates must read a cut.
+    forget_read_cuts(&pool).await;
     let cuts = hold(&pool, &[READ_CUT]).await;
     let metadata = hold(&pool, &REPORT_METADATA).await;
     let report = tokio::spawn({

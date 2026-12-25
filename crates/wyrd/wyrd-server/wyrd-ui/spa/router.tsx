@@ -472,16 +472,15 @@ export function createSpaRouter(controller: SessionController) {
     ),
   });
 
-  const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
+  const overviewEntry = createGuardedLoader(() => import('./routes/tenant/OverviewPage'), getRouter);
   const tenantSettingsIndexRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/settings',
-    validateSearch: (search: Record<string, unknown>) => ({
-      after: typeof search.after === 'string' ? search.after : undefined,
-    }),
-    beforeLoad: accountEntry.guard,
-    component: () => accountEntry.render({ controller }),
+    beforeLoad: overviewEntry.guard,
+    component: () => overviewEntry.render({}),
   });
+
+  const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
   const tenantAccountRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/settings/account',

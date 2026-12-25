@@ -166,12 +166,12 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
   {
     id: 'settings',
     label: 'Settings',
-    suffix: '/settings/account',
-    owns: ['/settings'],
+    suffix: '/settings',
     icon: Settings,
     sections: [
       { label: 'Account', suffix: '/settings/account', icon: User, scope: 'Account' },
-      { label: 'People', suffix: '/settings/people', icon: Users, scope: 'Workspace' },
+      { label: 'Overview', suffix: '/settings', icon: LayoutGrid, scope: 'Workspace' },
+      { label: 'People', suffix: '/settings/people', icon: Users, scope: 'Workspace', divided: true },
       { label: 'Roles', suffix: '/settings/roles', icon: ShieldCheck, scope: 'Workspace' },
       { label: 'Service accounts', suffix: '/settings/service-accounts', icon: Server, scope: 'Workspace' },
       { label: 'Sign-in', suffix: '/settings/sign-in', icon: Fingerprint, scope: 'Workspace', divided: true },
@@ -194,7 +194,11 @@ function productAt(path: string): RailProduct | undefined {
 function sectionAt(product: RailProduct | undefined, path: string, tab: unknown): ShellSection | undefined {
   if (product?.id === 'bifrost') return product.sections.find((section) => section.tab === (tab ?? 'workbench'));
   if (product?.id === 'gateway') return product.sections.find((section) => section.tab === (tab ?? 'overview'));
-  if (product?.id === 'settings' || product?.id === 'review') return product.sections.find((section) => under(path, section.suffix)) ?? product.sections[0];
+  if (product?.id === 'settings' || product?.id === 'review') {
+    // Overview's path contains every other Settings path, so the longest match is the open section.
+    const open = product.sections.filter((section) => under(path, section.suffix));
+    return open.sort((a, b) => b.suffix.length - a.suffix.length)[0] ?? product.sections[0];
+  }
   if (product?.id !== 'observe') return product?.sections[0];
   if (under(path, '/dashboards')) return product.sections.find((section) => section.suffix === '/dashboards');
   const shown = under(path, '/observe/traces') ? 'traces' : (tab ?? 'overview');

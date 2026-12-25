@@ -152,6 +152,8 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Reviews open from Verify and an execution at the admitting set",
     "Reviews deny a Repository outside the reader's scope",
     "Reviews follow a newer review under another policy version",
+    "Settings Overview matches the pages that own its figures",
+    "Settings Overview reads once and refuses each section alone",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.
@@ -2661,6 +2663,14 @@ async fn board_ui_journey() {
         github_app.add_user("beta-owner", &[202]);
         github_app.sign_in("beta-owner");
         github_app.install_target(202);
+        if selected_board
+            .iter()
+            .any(|case| case.starts_with("Settings Overview"))
+        {
+            // Accepted ingress is published in the background and storage is
+            // measured hourly; the journey reads what the seeds above cost.
+            srv.project_usage().await.expect("usage is recorded");
+        }
         let reviews = if selected_board
             .iter()
             .any(|case| case.starts_with("Reviews "))

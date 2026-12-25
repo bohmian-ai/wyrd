@@ -112,6 +112,7 @@ import type {
   TrustedIssuerPage,
   UsageQuery,
   UsageReport,
+  UsageSummary,
   UserInvitationList,
   VerificationDetails,
   VerificationExecutionState,
@@ -165,6 +166,7 @@ import {
   getShortLink,
   getTraceSpanDetail,
   getUsage,
+  getUsageSummary,
   listAnalyticsAssets,
   listBifrostTables,
   listInvitations,
@@ -431,6 +433,7 @@ export const queryKeys = {
     ['tenant', tenantKey, viewerId, 'principals', 'names', ids] as const,
   // Home, Analytics, Dashboards, Bifrost, Cards, Short Links
   usage: (tenantKey: string, viewerId: string, query: UsageQuery) => ['tenant', tenantKey, viewerId, 'usage', query] as const,
+  usageSummary: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'usage', 'summary'] as const,
   homeSelection: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'home', 'selection'] as const,
   homeServices: (tenantKey: string, viewerId: string, req: HomeServicesRequest) =>
@@ -1439,6 +1442,15 @@ export function usageQueryOptions(tenantKey: string, viewerId: string, query: Us
   return queryOptions({
     queryKey: queryKeys.usage(tenantKey, viewerId, query),
     queryFn: ({ signal }): Promise<UsageReport> => getUsage(tenantKey, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** Accepted ingress this UTC month and storage now, without the full report. */
+export function usageSummaryQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.usageSummary(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<UsageSummary> => getUsageSummary(tenantKey, signal),
     ...CACHE_TIERS.analytical,
   });
 }

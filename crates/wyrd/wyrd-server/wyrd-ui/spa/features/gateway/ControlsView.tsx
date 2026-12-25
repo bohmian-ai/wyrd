@@ -63,6 +63,7 @@ import {
   limitKey,
   namedPrincipals,
   periodReset,
+  spentShare,
   subjectKey,
   targetLabel,
   type FallbackDraft,
@@ -640,7 +641,7 @@ function BudgetRow({
   readonly onEdit: () => void;
 }) {
   const spent = quota?.consumed ?? null;
-  const share = spent === null ? null : Number(spent) / Number(budget.amount);
+  const share = spentShare(budget, quota);
   const exhausted = share !== null && share >= 1;
   const rejects = budget.on_exhaustion === 'reject';
   const Mode = rejects ? ShieldCheck : Activity;

@@ -9,17 +9,12 @@ import { IconButton } from '@spa/features/observe/shared';
 import type { FallbackRule, GatewayDeploymentState, GatewayFallbackPolicy } from '@spa/generated/contracts';
 import type { GatewaySearch } from '@spa/lib/investigation';
 import { gatewayDeploymentsViewQueryOptions } from '@spa/lib/queries';
-import { OPERATION_LABEL, adapterLabel, credentialName, modelAddress } from './policy';
+import { OPERATION_LABEL, adapterLabel, credentialName, deploymentStatus, modelAddress } from './policy';
 import { useGatewayNavigate, type GatewayPageProps } from './shared';
 
-/** A deployment whose credential is missing or revoked cannot reach its provider at all. */
-const refuses = ({ deployment, credential_state }: GatewayDeploymentState): boolean =>
-  credentialName(deployment) !== null && credential_state !== 'active';
-
 function DeploymentStatus({ state }: { readonly state: GatewayDeploymentState }) {
-  if (refuses(state)) return <StatusBadge tone="danger">Refusing calls</StatusBadge>;
-  if (state.cooling_down) return <StatusBadge tone="warn">Cooling down</StatusBadge>;
-  return <StatusBadge tone="ok">Admitting calls</StatusBadge>;
+  const { tone, label } = deploymentStatus(state);
+  return <StatusBadge tone={tone}>{label}</StatusBadge>;
 }
 
 const rowId = (name: string) => `gateway-deployment-${name}`;
@@ -204,7 +199,7 @@ function Inspector({
       <section className={BLOCK}>
         <DeploymentStatus state={state} />
         <p className="m-0 text-[var(--muted)]">
-          {refuses(state)
+          {deploymentStatus(state).tone === 'danger'
             ? 'The credential is missing or revoked, so calls cannot reach the provider.'
             : cooling_down
               ? 'After five consecutive qualifying failures, this server tries healthy candidates first for 30 seconds. A successful call clears cooldown.'

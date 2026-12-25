@@ -15,18 +15,12 @@ import { DANGER, Mark, PRIMARY, Refused } from '@spa/components/settings/control
 import { Facts, PageBand } from '@spa/components/settings/inspector';
 import { Button, CONTROL, LINK, Modal, Notice, StatusBadge, TableHead, TableRow, cn } from '@spa/components/ui/core';
 import type { GithubConnectionView } from '@spa/generated/contracts';
-import { READINESS } from '@spa/features/repositories/readiness';
+import { GITHUB_STATES, READINESS } from '@spa/features/repositories/readiness';
 import { formatAccountTimestamp, holdsPermission } from '@spa/lib/account';
 import { deleteGithubConnection, postGithubConnect } from '@spa/lib/http';
 import { shownProblem } from '@spa/lib/problems';
 import { githubConnectionQueryOptions, queryKeys, repositoriesQueryOptions } from '@spa/lib/queries';
 import { useTenantSession } from './TenantLayout';
-
-const STATES = {
-  active: { tone: 'ok', label: 'Connected' },
-  suspended: { tone: 'warn', label: 'Suspended on GitHub' },
-  not_connected: { tone: 'neutral', label: 'Not connected' },
-} as const;
 
 export default function IntegrationsPage() {
   const { tenant, principal_id, permissions } = useTenantSession();
@@ -41,7 +35,7 @@ export default function IntegrationsPage() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageBand title="GitHub" detail="Pull request verification">
-        {connection.data && <StatusBadge {...STATES[connection.data.state]}>{STATES[connection.data.state].label}</StatusBadge>}
+        {connection.data && <StatusBadge {...GITHUB_STATES[connection.data.state]}>{GITHUB_STATES[connection.data.state].label}</StatusBadge>}
         <Button type="button" size="xs" disabled={connection.isFetching} onClick={() => void refresh()}>
           <RefreshCw size={14} aria-hidden="true" />
           Refresh

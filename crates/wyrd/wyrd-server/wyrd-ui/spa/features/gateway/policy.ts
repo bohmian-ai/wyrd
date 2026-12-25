@@ -11,6 +11,7 @@ import type {
   GatewayCapturePolicy,
   GatewayCapturePolicyWrite,
   GatewayControlsView,
+  GatewayDeploymentState,
   GatewayFallbackPolicy,
   GatewayLimit,
   GatewayOperation,
@@ -136,6 +137,11 @@ export function budgetQuota(quotas: readonly GatewayQuotaView[], budget: Gateway
   return quotas.find(({ scope }) => 'budget' in scope && budgetKey(scope.budget) === key);
 }
 
+/** The share of `budget` its known cost has used, at least 1 once exhausted; null while the cost is unknown. */
+export function spentShare(budget: GatewayBudget, quota: GatewayQuotaView | undefined): number | null {
+  return quota?.consumed == null ? null : Number(quota.consumed) / Number(budget.amount);
+}
+
 /** An amount a budget may have: a positive plain decimal of any precision the server stores. */
 export const isBudgetAmount = (text: string): boolean => /^\d+(\.\d+)?$/.test(text) && /[1-9]/.test(text) && text.length <= 64;
 
@@ -248,6 +254,15 @@ export function adapterLabel(adapter: ProviderAdapter): string {
 export function credentialName({ auth }: Pick<ProviderDeployment, 'auth'>): string | null {
   if (auth === 'none') return null;
   return 'bearer' in auth ? auth.bearer.credential : auth.api_key_header.credential;
+}
+
+/** Whether a deployment admits calls. One whose credential is missing or revoked cannot reach its provider at all. */
+export function deploymentStatus({ deployment, credential_state, cooling_down }: GatewayDeploymentState): {
+  readonly tone: 'ok' | 'warn' | 'danger';
+  readonly label: 'Admitting calls' | 'Cooling down' | 'Refusing calls';
+} {
+  if (credentialName(deployment) !== null && credential_state !== 'active') return { tone: 'danger', label: 'Refusing calls' };
+  return cooling_down ? { tone: 'warn', label: 'Cooling down' } : { tone: 'ok', label: 'Admitting calls' };
 }
 
 /* ── Capture ───────────────────────────────────────────────────────────── */

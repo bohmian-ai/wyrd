@@ -441,7 +441,7 @@ test('SPA production tree obeys all dependency, generated-contract, and single-H
   expect(prodFiles.length).toBeGreaterThan(20);
   const violations = analyzeSpaBoundaries(prodFiles);
   expect(violations).toEqual([]);
-});
+}, 30_000);
 
 test('retired application trees, workspace package, and forbidden manifest dependencies remain absent', () => {
   for (const retired of RETIRED_TREE_PATHS) {

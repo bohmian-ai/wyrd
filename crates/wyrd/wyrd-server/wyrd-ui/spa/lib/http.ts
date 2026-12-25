@@ -123,6 +123,8 @@ import type {
   PasswordSignupRequest,
   PlatformBrowserSessionView,
   PlatformCallbackRequest,
+  MetricsQueryRequest,
+  MetricsQueryResponse,
   PlatformOverview,
   PlatformPasswordLoginRequest,
   PlatformPasswordReauthRequest,
@@ -169,8 +171,12 @@ import type {
   TableExpirationListQuery,
   TableExpirationView,
   TenantDefaultRetention,
+  ServerTraceDetail,
+  TelemetryStatus,
   TenantListQuery,
   TenantListResponse,
+  TraceSearchRequest,
+  TraceSearchResponse,
   TraceSpanDetailResponse,
   TraceSpansPageRequest,
   TraceSpansPageResponse,
@@ -1762,6 +1768,48 @@ export async function getPlatformOverview(signal?: AbortSignal): Promise<Platfor
   if (typeof raw.active_workspaces !== 'number' || typeof raw.mail_relay_configured !== 'boolean') malformed(200);
   decodeLoginSettings(raw.login_settings);
   return raw as unknown as PlatformOverview;
+}
+
+const PLATFORM_TELEMETRY = '/platform/telemetry';
+
+/** `GET /platform/telemetry/status` (200). */
+export async function getTelemetryStatus(signal?: AbortSignal): Promise<TelemetryStatus> {
+  const raw = expectObject(await sendSameOrigin('GET', `${PLATFORM_TELEMETRY}/status`, 200, { signal }), 200);
+  if (typeof raw.metrics !== 'string' || !isRecord(raw.traces) || typeof raw.traces.state !== 'string') malformed(200);
+  return raw as unknown as TelemetryStatus;
+}
+
+/** `POST /platform/telemetry/metrics/query` (200): one answer per requested panel, in request order. */
+export async function postMetricsQuery(body: MetricsQueryRequest, signal?: AbortSignal): Promise<MetricsQueryResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', `${PLATFORM_TELEMETRY}/metrics/query`, 200, { body, signal }), 200);
+  if (
+    typeof raw.from !== 'string' ||
+    typeof raw.to !== 'string' ||
+    typeof raw.step_seconds !== 'number' ||
+    !Array.isArray(raw.panels) ||
+    !raw.panels.every((panel) => isRecord(panel) && isRecord(panel.outcome))
+  ) {
+    malformed(200);
+  }
+  return raw as unknown as MetricsQueryResponse;
+}
+
+/** `POST /platform/telemetry/traces/search` (200). */
+export async function postServerTraceSearch(body: TraceSearchRequest, signal?: AbortSignal): Promise<TraceSearchResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', `${PLATFORM_TELEMETRY}/traces/search`, 200, { body, signal }), 200);
+  if (typeof raw.from !== 'string' || typeof raw.to !== 'string' || !Array.isArray(raw.traces)) malformed(200);
+  return raw as unknown as TraceSearchResponse;
+}
+
+/** `GET /platform/telemetry/traces/{traceId}` (200): one page of its server spans. */
+export async function getServerTrace(traceId: string, cursor?: string, signal?: AbortSignal): Promise<ServerTraceDetail> {
+  const page = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+  const raw = expectObject(
+    await sendSameOrigin('GET', `${PLATFORM_TELEMETRY}/traces/${encodeURIComponent(traceId)}${page}`, 200, { signal }),
+    200,
+  );
+  if (!Array.isArray(raw.spans) || !isRecord(raw.coverage)) malformed(200);
+  return raw as unknown as ServerTraceDetail;
 }
 
 /** `PUT /platform/login-settings` (200). */

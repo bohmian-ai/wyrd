@@ -356,7 +356,7 @@ export default function ExpirationPage() {
           )}
         </InspectorLayout>
       )}
-      {editingDefault && stored && <DefaultDialog stored={stored.horizon ?? null} onClose={() => setEditingDefault(false)} />}
+      {editingDefault && stored && editable && <DefaultDialog stored={stored.horizon ?? null} onClose={() => setEditingDefault(false)} />}
     </div>
   );
 }

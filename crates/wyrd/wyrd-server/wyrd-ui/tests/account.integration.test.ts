@@ -2344,17 +2344,40 @@ test('Secrets adds, replaces, renews and revokes a provider key without ever sho
     await page.getByText(`Encryption renewed for ${name}. Its value is unchanged.`).waitFor();
     await page.waitForLoadState('networkidle');
 
-    // A change whose reread fails leaves nothing to act on until that owner is read again.
+    const rereadsOnlyKeys = () => expect(sent.filter((request) => request.startsWith('GET')).every((request) => /gateway/.test(request)), sent.join('\n')).toBe(true);
+    rereadsOnlyKeys();
+
+    // Linked from a page that does not list it, the key is looked up by name; the first page then lists it itself.
     const inventory = /\/views\/credentials/;
-    await page.route(inventory, (route) => route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) }));
+    await page.goto(new URL(`${path}?keys=${name}&secret=provider:${name}`, fixture.server).href);
+    await inspector.getByRole('button', { name: 'Revoke', exact: true }).waitFor();
+    expect(await row.count()).toBe(0);
+    await group('Gateway provider keys').getByRole('link', { name: 'First page' }).click();
+    await row.waitFor();
+    await page.waitForLoadState('networkidle');
+
+    // When a change's reread fails, neither that earlier lookup nor an open confirmation keeps the key within reach.
+    let fail = () => {};
+    const failing = new Promise<void>((resolve) => (fail = resolve));
+    await page.route(inventory, async (route) => {
+      await failing;
+      await route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) });
+    });
     await inspector.getByRole('button', { name: 'Renew encryption' }).click();
     await dialog.getByRole('button', { name: 'Renew encryption' }).click();
-    const reread = page.getByRole('button', { name: 'Retry: Gateway provider keys unavailable' });
+    await page.getByText(`Encryption renewed for ${name}. Its value is unchanged.`).waitFor();
+    await inspector.getByRole('button', { name: 'Revoke', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Revoke key' }).waitFor();
+    fail();
+    const reread = page.getByRole('button', { name: 'Retry: Gateway provider keys unavailable', includeHidden: true });
     await reread.waitFor();
-    expect([await inspector.count(), await dialog.count(), await row.count()]).toEqual([0, 0, 0]);
+    await dialog.waitFor({ state: 'detached' });
+    expect([await inspector.count(), await row.count()]).toEqual([0, 0]);
     await page.unroute(inventory);
+    sent.length = 0;
     await reread.click();
     await row.waitFor();
+    expect(await dialog.count()).toBe(0);
     await inspector.getByRole('button', { name: 'Revoke', exact: true }).click();
     expect(await dialog.innerText()).toContain('Revocation is permanent.');
     await dialog.getByRole('button', { name: 'Revoke key' }).click();
@@ -2363,7 +2386,7 @@ test('Secrets adds, replaces, renews and revokes a provider key without ever sho
 
     // Each change rereads only the gateway keys.
     await page.waitForLoadState('networkidle');
-    expect(sent.filter((request) => request.startsWith('GET')).every((request) => /gateway/.test(request)), sent.join('\n')).toBe(true);
+    rereadsOnlyKeys();
     await expectNotKept(page, values);
     await repliesHoldNoSecret();
     expect(errors).toEqual([]);

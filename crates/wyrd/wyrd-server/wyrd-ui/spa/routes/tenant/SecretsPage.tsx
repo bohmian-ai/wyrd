@@ -437,10 +437,10 @@ export default function SecretsPage() {
 
   // A link may name a provider key beyond the listed page; only then is that one key read.
   const linked = search.secret?.startsWith('provider:') ? search.secret.slice('provider:'.length) : '';
-  const beyond = useQuery({
-    ...providerCredentialQueryOptions(tenant, viewer, linked),
-    enabled: linked !== '' && providers.isSuccess && !providers.data.credentials.some(({ credential }) => credential.name === linked),
-  });
+  const isBeyond = linked !== '' && providers.isSuccess && !providers.data.credentials.some(({ credential }) => credential.name === linked);
+  const lookup = useQuery({ ...providerCredentialQueryOptions(tenant, viewer, linked), enabled: isBeyond });
+  // A lookup that no longer applies still holds its cached answer, which must not stand in for the listed page.
+  const beyond = isBeyond ? lookup : null;
 
   // A failed reread leaves no row, inspector or dialog acting on what was read before it.
   const company = currentData(connections);
@@ -455,9 +455,12 @@ export default function SecretsPage() {
     },
     { owner: 'issuer', read: issuers, rows: currentData(issuers)?.issuers.map(issuerSecret), page: 'issuers', next: currentData(issuers)?.next },
   ] as const;
-  const selected = [...groups.flatMap(({ rows }) => rows ?? []), ...(currentData(beyond)?.credentials.map(providerSecret) ?? [])].find(
+  const selected = [...groups.flatMap(({ rows }) => rows ?? []), ...((beyond && currentData(beyond)?.credentials.map(providerSecret)) ?? [])].find(
     (secret) => secretId(secret) === search.secret,
   );
+
+  // A confirmation closes with the secret it was opened for, and does not reopen by itself.
+  if (dialog && dialog !== 'add' && !selected) setDialog(null);
 
   const select = (secret?: string) => {
     setSaid(null);
@@ -472,7 +475,7 @@ export default function SecretsPage() {
   const inspector = selected ? (
     <SecretInspector secret={selected} onChange={setDialog} onClose={() => select()} />
   ) : (
-    beyond.error && (
+    beyond?.error && (
       <>
         <InspectorHeading title={linked} icon={KeyRound} onClose={() => select()}>
           {GROUPS.provider}

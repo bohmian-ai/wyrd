@@ -25,6 +25,7 @@ import {
   Filter,
   type LucideIcon,
 } from 'lucide-react';
+import { CardLink, type NamedCard } from '@spa/components/CardLink';
 import { TimelineChart } from '@spa/components/Charts';
 import {
   FacetRail,
@@ -981,13 +982,28 @@ function ExecutionsTable({
 }
 
 /** A name with its exact version, which stays whole while a long name truncates; below it on a phone. */
-function Versioned({ version, children }: { readonly version?: string | null; readonly children: ReactNode }) {
+function Versioned({
+  version,
+  card,
+  children,
+}: {
+  readonly version?: string | null;
+  /** The exact Card the version belongs to, opened from the version. */
+  readonly card?: NamedCard;
+  readonly children: ReactNode;
+}) {
   return (
     <div className="flex items-baseline gap-1.5 max-[1320px]:gap-1 max-[521px]:block max-[521px]:leading-[16px]">
       {children}
       {version && (
         <span className="shrink-0 text-[12px] tracking-[-0.02em] text-[var(--muted)] max-[521px]:block max-[521px]:text-[11px]">
-          v{version}
+          {card ? (
+            <CardLink card={card} className="font-normal text-[var(--muted)] hover:text-[var(--declare)]">
+              v{version}
+            </CardLink>
+          ) : (
+            `v${version}`
+          )}
         </span>
       )}
     </div>
@@ -1062,7 +1078,19 @@ function ExecutionTableRow({
           row.verifier_name ?? (row.verifier_card_uid ? fmtShortId(row.verifier_card_uid) : 'Unknown Verifier');
         return (
           <td key={id} className={cn(CELL, PAD)}>
-            <Versioned version={row.verifier_version}>
+            <Versioned
+              version={row.verifier_version}
+              card={
+                row.verifier_name && row.verifier_version
+                  ? {
+                      kind: 'Verifier',
+                      name: row.verifier_name,
+                      version: row.verifier_version,
+                      uid: row.verifier_card_uid,
+                    }
+                  : undefined
+              }
+            >
               <Link
                 {...target}
                 onMouseEnter={() => onPrefetch(row)}

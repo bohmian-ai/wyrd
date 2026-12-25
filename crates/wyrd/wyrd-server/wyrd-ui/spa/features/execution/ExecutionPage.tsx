@@ -7,7 +7,7 @@
  * through typed inspect/text/download endpoints, and coordinates Cancel and
  * Approval mutations through one bounded recovery state machine.
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { useQuery, useQueryClient, type QueryClient, type UseQueryResult } from '@tanstack/react-query';
 import {
@@ -18,11 +18,6 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
-  CircleCheck,
-  CircleDashed,
-  CircleSlash,
-  CircleX,
-  Clock,
   FileCheck,
   FileText,
   Link2,
@@ -31,8 +26,11 @@ import {
   Network,
   type LucideIcon,
 } from 'lucide-react';
+import { CardLink } from '@spa/components/CardLink';
+import { NO_OUTCOME, OUTCOMES, Outcome } from '@spa/components/Outcome';
 import { ShareDialog } from '@spa/components/ShareDialog';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
+import { VerifierGraph, actionLabel, extractDependsOn, layVerifierGraph } from '@spa/components/VerifierGraph';
 import {
   Button,
   CONTROL,
@@ -60,7 +58,6 @@ import type {
   Check,
   Citation,
   CodeReviewReport,
-  DependsOn,
   ExecutionDetailTab,
   ExecutionPublicationLinkSelection,
   ExecutionShortLinkState,
@@ -86,7 +83,7 @@ import { fmtBytes, fmtCode, fmtDuration, fmtShortId } from '@spa/lib/format';
 import { languageOfPath, quoteRanges } from '@spa/lib/highlight';
 import {
   narrowCodeReviewReport,
-  narrowVerifierSpec,
+  narrowSpec,
   postCancelExecution,
   postDecideApproval,
   postExecutionPublicationDownload,
@@ -107,17 +104,6 @@ import {
   executionStateQueryOptions,
 } from '@spa/lib/queries';
 import { fmtTimestamp, readTimeZoneMode } from '@spa/lib/time';
-import {
-  FRAME_HEAD,
-  layoutDefinition,
-  REQ_PAD,
-  type DefinitionEdge,
-  type DefinitionGraph,
-  type DefinitionInput,
-  type DefinitionRequirement,
-  type DefinitionStep,
-  type LaidDefinition,
-} from '@spa/lib/verifier-layout';
 import { SidebarExtra, TopBarActions, useRecordRecent, useTenantSession } from '@spa/routes/tenant/TenantLayout';
 
 export interface ExecutionRouteSearch {
@@ -371,107 +357,6 @@ function selectionToShortLinkState(sel: ExecutionSelection): ExecutionShortLinkS
     ...(sel.pubCursor ? { pub_cursor: sel.pubCursor } : {}),
     ...(sel.feedbackCursor ? { feedback_cursor: sel.feedbackCursor } : {}),
   };
-}
-
-function extractDependsOn(dependsOn: DependsOn | undefined): {
-  readonly steps: readonly string[];
-  readonly anySucceeded: boolean;
-} {
-  if (!dependsOn) return { steps: [], anySucceeded: false };
-  if ('any_succeeded' in dependsOn) {
-    return { steps: dependsOn.any_succeeded, anySucceeded: true };
-  }
-  return { steps: dependsOn, anySucceeded: false };
-}
-
-function actionLabel(step: Step): { readonly kind: string; readonly detail: string } {
-  const act = step.action;
-  if ('extract' in act) return { kind: 'extract', detail: 'extract' };
-  if ('agent' in act) return { kind: 'agent', detail: 'agent' };
-  if ('code' in act) return { kind: 'code', detail: 'code' };
-  if ('approval' in act) {
-    const msg =
-      act.approval && typeof act.approval === 'object' && 'message' in act.approval
-        ? String((act.approval as { message?: unknown }).message ?? '')
-        : '';
-    return { kind: 'approval', detail: msg || 'approval' };
-  }
-  return { kind: 'action', detail: 'action' };
-}
-
-function buildVerifierGraph(spec: VerifierSpec): DefinitionGraph {
-  const inputs: DefinitionInput[] = Object.entries(spec.inputs ?? {}).map(([id, decl]) => ({
-    key: `input:${id}`,
-    id,
-    kind: typeof decl === 'object' && decl !== null && 'type' in decl ? String(decl.type) : 'source',
-    detail:
-      typeof decl === 'object' && decl !== null && 'description' in decl && decl.description
-        ? String(decl.description)
-        : typeof decl === 'string'
-          ? decl
-          : 'Declared input slot',
-  }));
-
-  const declaredSteps: readonly Step[] = spec.steps ?? [];
-  const edges: DefinitionEdge[] = [];
-  const steps: DefinitionStep[] = declaredSteps.map((step) => {
-    const dep = extractDependsOn(step.depends_on);
-    for (const pred of dep.steps) {
-      edges.push({
-        source: `step:${pred}`,
-        target: `step:${step.id}`,
-        ...(dep.anySucceeded ? { label: 'any succeeded' } : {}),
-      });
-    }
-    if (dep.steps.length === 0) {
-      for (const inp of inputs) {
-        edges.push({ source: inp.key, target: `step:${step.id}` });
-      }
-    }
-    const { kind, detail } = actionLabel(step);
-    const chips: string[] = [];
-    if (step.foreach) chips.push('foreach');
-    if (step.repeat) chips.push('repeat');
-    if (step.speculative) chips.push('speculative');
-    if (dep.anySucceeded) chips.push('any_succeeded');
-    const stepRequirements: DefinitionRequirement[] = (step.requirements ?? []).map((r) => ({
-      key: `req:${r.id}`,
-      id: r.id,
-      kind: r.check.kind,
-      statement: r.statement,
-      step: step.id,
-    }));
-    return {
-      key: `step:${step.id}`,
-      id: step.id,
-      kind,
-      detail,
-      needs: dep.steps,
-      chips,
-      requirements: stepRequirements,
-    };
-  });
-
-  const requirements: DefinitionRequirement[] = (spec.requirements ?? []).map((r) => {
-    const key = `req:${r.id}`;
-    if (steps.length > 0) {
-      for (const st of steps) {
-        edges.push({ source: st.key, target: key });
-      }
-    } else {
-      for (const inp of inputs) {
-        edges.push({ source: inp.key, target: key });
-      }
-    }
-    return {
-      key,
-      id: r.id,
-      kind: r.check.kind,
-      statement: r.statement,
-    };
-  });
-
-  return { inputs, steps, requirements, edges };
 }
 
 function resolveSelectedReport(
@@ -856,17 +741,10 @@ export default function ExecutionPage({
   });
 
   const verifierSpec: VerifierSpec | null = verifierCardQuery.data
-    ? narrowVerifierSpec(verifierCardQuery.data.card)
+    ? narrowSpec(verifierCardQuery.data.card, 'Verifier')
     : null;
 
-  const laidGraph = useMemo(() => {
-    if (!verifierSpec) return null;
-    const graph = buildVerifierGraph(verifierSpec);
-    if (graph.inputs.length === 0 && graph.steps.length === 0 && graph.requirements.length === 0) {
-      return null;
-    }
-    return { graph, laid: layoutDefinition(graph) };
-  }, [verifierSpec]);
+  const laidGraph = useMemo(() => verifierSpec && layVerifierGraph(verifierSpec), [verifierSpec]);
 
   function isSameScope(
     client: QueryClient,
@@ -1366,15 +1244,41 @@ export default function ExecutionPage({
 
   /* ── Reading pane ──────────────────────────────────────────────────── */
 
-  const graph = (
+  const graph = verifierCardQuery.isError ? (
+    <Notice
+      tone="info"
+      title="Verifier definition unavailable — showing recorded execution evidence"
+      detail="The Verifier Card may have been removed or is not readable under your current grant."
+    />
+  ) : verifierUid !== null && verifierCardQuery.isPending ? (
+    <p className={PENDING}>Loading exact Verifier definition…</p>
+  ) : !laidGraph ? (
+    <p className={PENDING}>No multi-step graph declared on this Verifier.</p>
+  ) : (
     <VerifierGraph
-      unavailable={verifierCardQuery.isError}
-      loading={verifierUid !== null && verifierCardQuery.isPending}
       laidGraph={laidGraph}
-      rows={rows}
-      steps={steps}
-      selected={selected}
-      onSelect={select}
+      selected={
+        selected?.kind === 'requirement'
+          ? `req:${rows[selected.index]?.id}`
+          : selected?.kind === 'step'
+            ? `step:${selected.id}`
+            : selected?.kind === 'input'
+              ? `input:${selected.slot}`
+              : null
+      }
+      outcomeOf={(type, id) =>
+        type === 'req'
+          ? rows[requirementIndex(rows, id)]?.outcome
+          : steps.find((each) => each.id === id)?.recorded?.status
+      }
+      onSelect={(type, id) => {
+        if (type === 'step') select({ kind: 'step', id });
+        else if (type === 'input') select({ kind: 'input', slot: id });
+        else {
+          const index = requirementIndex(rows, id);
+          if (index >= 0) select({ kind: 'requirement', index });
+        }
+      }}
     />
   );
 
@@ -1827,7 +1731,17 @@ export default function ExecutionPage({
             {verifierName ?? fmtShortId(exec.execution_id)}
             {verifierName && verifierVersion && (
               <span className="ml-1.5 text-[16px] font-normal tracking-[-0.015em] text-[var(--muted)]">
-                v{String(verifierVersion)}
+                <CardLink
+                  card={{
+                    kind: 'Verifier',
+                    name: verifierName,
+                    version: String(verifierVersion),
+                    uid: exec.verifier_card_uid,
+                  }}
+                  className="font-normal"
+                >
+                  v{String(verifierVersion)}
+                </CardLink>
               </span>
             )}
           </h1>
@@ -2314,36 +2228,6 @@ function verdictSummary(rows: readonly RequirementRow[]): string {
   if (count('inconclusive') > 0) return `${count('inconclusive')} of ${rows.length} ${noun} inconclusive`;
   if (count('passed') === 0) return 'No requirement applied';
   return count('not_applicable') > 0 ? 'All applicable requirements passed' : 'All requirements passed';
-}
-
-const OUTCOMES: Readonly<Record<string, { readonly Icon: LucideIcon; readonly ink: string }>> = {
-  passed: { Icon: CircleCheck, ink: 'text-[var(--ok-text)]' },
-  succeeded: { Icon: CircleCheck, ink: 'text-[var(--ok-text)]' },
-  failed: { Icon: CircleX, ink: 'text-[var(--danger-text)]' },
-  errored: { Icon: CircleX, ink: 'text-[var(--danger-text)]' },
-  timed_out: { Icon: Clock, ink: 'text-[var(--danger-text)]' },
-  inconclusive: { Icon: CircleSlash, ink: 'text-[var(--warn-text)]' },
-  waiting: { Icon: Clock, ink: 'text-[var(--warn-text)]' },
-};
-const NO_OUTCOME = { Icon: CircleDashed, ink: 'text-[var(--muted)]' };
-
-/** An outcome or status as a glyph and a word, so color never carries it alone. */
-function Outcome({
-  value,
-  label,
-  className,
-}: {
-  readonly value: string;
-  readonly label?: string;
-  readonly className?: string;
-}) {
-  const { Icon, ink } = OUTCOMES[value] ?? NO_OUTCOME;
-  return (
-    <span className={cn('inline-flex shrink-0 items-center gap-1.5 text-[13px] font-medium whitespace-nowrap', ink, className)}>
-      <Icon size={16} aria-hidden="true" className="shrink-0" />
-      {label ?? fmtCode(value)}
-    </span>
-  );
 }
 
 function Strip({
@@ -3116,214 +3000,5 @@ function StepTimeline({
         );
       })}
     </section>
-  );
-}
-
-/** Keeps borders and arrowheads inside the drawing. */
-const GRAPH_INSET = 4;
-/** The smallest legible scale; a wider graph scrolls sideways instead of shrinking further. */
-const GRAPH_MIN_ZOOM = 0.55;
-/** Pane width left free beside a shrunk graph, so its last node clears the divider. */
-const GRAPH_GUTTER = 24;
-
-/**
- * The declared Verifier graph with whatever has been recorded so far drawn on
- * its nodes. It shrinks to fit its pane, so no node is cut at the divider.
- */
-function VerifierGraph({
-  unavailable,
-  loading,
-  laidGraph,
-  rows,
-  steps,
-  selected,
-  onSelect,
-}: {
-  readonly unavailable: boolean;
-  readonly loading: boolean;
-  readonly laidGraph: { readonly graph: DefinitionGraph; readonly laid: LaidDefinition } | null;
-  readonly rows: readonly RequirementRow[];
-  readonly steps: readonly StepRow[];
-  readonly selected: Selected | null;
-  readonly onSelect: (next: Selected) => void;
-}) {
-  const arrow = useId();
-  const [room, setRoom] = useState<number>();
-  const measure = useCallback((pane: HTMLDivElement | null) => {
-    if (!pane) return undefined;
-    const observer = new ResizeObserver(() => setRoom(pane.clientWidth));
-    observer.observe(pane);
-    return () => observer.disconnect();
-  }, []);
-  if (unavailable) {
-    return (
-      <Notice
-        tone="info"
-        title="Verifier definition unavailable — showing recorded execution evidence"
-        detail="The Verifier Card may have been removed or is not readable under your current grant."
-      />
-    );
-  }
-  if (loading) return <p className={PENDING}>Loading exact Verifier definition…</p>;
-  if (!laidGraph) return <p className={PENDING}>No multi-step graph declared on this Verifier.</p>;
-
-  const { graph, laid } = laidGraph;
-  const width = laid.width + GRAPH_INSET * 2;
-  const height = laid.height + GRAPH_INSET * 2;
-  const zoom = room === undefined ? 1 : Math.max(GRAPH_MIN_ZOOM, Math.min(1, (room - GRAPH_GUTTER) / width));
-  const selectedRequirement = selected?.kind === 'requirement' ? rows[selected.index]?.id : undefined;
-  const outcomeOf = (id: string) => rows[requirementIndex(rows, id)]?.outcome;
-  const selectRequirement = (id: string) => {
-    const index = requirementIndex(rows, id);
-    if (index >= 0) onSelect({ kind: 'requirement', index });
-  };
-
-  return (
-    <div ref={measure} data-fit-graph="" className="wyrd-graph-canvas overflow-x-auto">
-      <div className="relative mx-auto" style={{ width, height, zoom }}>
-        <svg
-          role="img"
-          aria-label="Authored Verifier definition graph"
-          width={width}
-          height={height}
-          className="pointer-events-none absolute inset-0"
-        >
-          <defs>
-            <marker
-              id={arrow}
-              viewBox="0 0 8 8"
-              refX="8"
-              refY="4"
-              markerWidth="8"
-              markerHeight="8"
-              markerUnits="userSpaceOnUse"
-              orient="auto"
-            >
-              <path d="M0 0 L8 4 L0 8 Z" className="fill-[var(--muted)]" />
-            </marker>
-          </defs>
-          {laid.frames.map((frame) => (
-            <g key={frame.text}>
-              <rect
-                x={frame.x + GRAPH_INSET}
-                y={frame.y + GRAPH_INSET}
-                width={frame.width}
-                height={frame.height}
-                rx="8"
-                className="fill-none stroke-[var(--border)]"
-              />
-              <text
-                x={frame.x + GRAPH_INSET + 12}
-                y={frame.y + GRAPH_INSET + FRAME_HEAD / 2 + 4}
-                className="fill-[var(--muted)] font-sans text-[12px] font-medium"
-              >
-                {frame.text}
-              </text>
-            </g>
-          ))}
-          {laid.edges.map((edge) => (
-            <g key={edge.id} data-edge-id={edge.id} data-edge-label={edge.label ?? ''}>
-              <polyline
-                points={edge.points.map(([x, y]) => `${x + GRAPH_INSET},${y + GRAPH_INSET}`).join(' ')}
-                markerEnd={`url(#${arrow})`}
-                fill="none"
-                strokeWidth="1"
-                className="stroke-[var(--muted)]"
-              />
-              {edge.label && edge.labelAt && (
-                <text
-                  x={edge.labelAt.x + GRAPH_INSET}
-                  y={edge.labelAt.y + GRAPH_INSET}
-                  className="fill-[var(--muted)] font-sans text-[12px]"
-                >
-                  {edge.label}
-                </text>
-              )}
-            </g>
-          ))}
-        </svg>
-        {laid.nodes.map((node) => {
-          const id = node.key.slice(node.key.indexOf(':') + 1);
-          const step = node.type === 'step' ? graph.steps.find((each) => each.key === node.key) : undefined;
-          const active =
-            (node.type === 'req' && selectedRequirement === id) ||
-            (node.type === 'step' && selected?.kind === 'step' && selected.id === id) ||
-            (node.type === 'input' && selected?.kind === 'input' && selected.slot === id);
-          const outcome =
-            node.type === 'req'
-              ? outcomeOf(id)
-              : node.type === 'step'
-                ? steps.find((each) => each.id === id)?.recorded?.status
-                : undefined;
-          return (
-            <div
-              key={node.key}
-              data-graph-node={node.key}
-              style={{
-                left: node.x + GRAPH_INSET,
-                top: node.y + GRAPH_INSET,
-                width: node.width,
-                height: node.height,
-                paddingBottom: step?.requirements.length ? REQ_PAD : undefined,
-              }}
-              className={cn(
-                'absolute flex flex-col overflow-hidden rounded-md border text-left text-[var(--text)]',
-                active
-                  ? 'border-[var(--declare)] bg-[var(--declare-soft)] shadow-[0_0_0_1px_var(--declare)]'
-                  : 'border-[var(--border)] bg-[var(--surface-2)]',
-              )}
-            >
-              <button
-                type="button"
-                title={id}
-                aria-current={active ? 'true' : undefined}
-                onClick={() => {
-                  if (node.type === 'req') selectRequirement(id);
-                  else onSelect(node.type === 'step' ? { kind: 'step', id } : { kind: 'input', slot: id });
-                }}
-                className={cn(
-                  'flex min-h-0 w-full flex-1 cursor-pointer flex-col justify-center px-2.5 text-left',
-                  !active && 'hover:bg-[var(--surface-hover)]',
-                  FOCUS,
-                  'focus-visible:-outline-offset-2',
-                )}
-              >
-                <span className="flex w-full items-center justify-between gap-2">
-                  <span className="truncate font-mono text-[13px] font-medium">{id}</span>
-                  {outcome && <Outcome value={outcome} className="text-[12px]" />}
-                </span>
-                <span className="w-full truncate text-[12px] text-[var(--muted)]">
-                  {step ? [step.kind, ...step.chips].join(' · ') : node.type === 'req' ? 'requirement' : 'input'}
-                </span>
-              </button>
-              {step?.requirements.map((each) => {
-                const judged = outcomeOf(each.id);
-                const current = selectedRequirement === each.id;
-                return (
-                  <button
-                    key={each.id}
-                    type="button"
-                    data-step-requirement={each.id}
-                    title={each.id}
-                    aria-current={current ? 'true' : undefined}
-                    onClick={() => selectRequirement(each.id)}
-                    className={cn(
-                      'flex h-7 w-full shrink-0 cursor-pointer items-center justify-between gap-2 border-t border-[var(--border)] px-2.5 text-left font-mono text-[12px] hover:bg-[var(--surface-hover)]',
-                      FOCUS,
-                      'focus-visible:-outline-offset-2',
-                      current &&
-                        'bg-[var(--declare-soft)] font-semibold text-[var(--declare)] shadow-[inset_3px_0_0_var(--declare)] hover:bg-[var(--declare-soft)]',
-                    )}
-                  >
-                    <span className="truncate">{each.id}</span>
-                    {judged && <Outcome value={judged} className="font-sans text-[12px]" />}
-                  </button>
-                );
-              })}
-            </div>
-          );
-        })}
-      </div>
-    </div>
   );
 }

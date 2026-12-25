@@ -4,6 +4,7 @@
  * run alone or in any order. Faults and holds sit on the browser's side of the
  * wire; every successful answer comes from the server.
  */
+import { readFile } from 'node:fs/promises';
 import type { Locator } from 'playwright';
 import { expect, test } from 'vitest';
 import {
@@ -33,6 +34,7 @@ import {
   loseReply,
   requestTo,
 } from './support/holds';
+import { callModel, callsRecorded, each, startProvider } from './support/gateway';
 import { assertIntervalsOverlap } from './support/recorder';
 import { readSamples, type Sample } from './support/charts';
 
@@ -2951,6 +2953,1172 @@ test(
       await waitVisible(j.page.getByText('3 executions', { exact: true }));
       await waitVisible(facet(j, 'verdict').getByText('3', { exact: true }));
     });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Registry ──────────────────────────────────────────────────────────── */
+
+const cardPath = (tenant: string, card: Readonly<Record<string, string>>) => consolePath(tenant, '/cards/detail', card);
+const openedCard = (j: Journey) => j.page.locator('article[data-card-uid]');
+const bindingRows = (j: Journey) => j.page.locator('tr[data-binding]');
+
+/** Wait for the page of exactly this version. */
+async function expectCard(j: Journey, uid: string, version: string): Promise<void> {
+  await expect.poll(() => attributes(openedCard(j), 'data-card-uid'), { timeout: 15_000 }).toEqual([uid]);
+  await waitVisible(j.page.getByRole('button', { name: `Version ${version}`, exact: true }));
+}
+
+/** One Drift Verifier spec a schedule can start: it judges recorded samples. */
+const LATENCY_DRIFT = {
+  inputs: { samples: { type: 'samples', features: ['latency_ms'] } },
+  requirements: [
+    {
+      id: 'latency-stable',
+      statement: 'Latency keeps its baseline',
+      check: {
+        kind: 'drift',
+        on: 'inputs.samples',
+        method: 'Custom',
+        signal: { kind: 'Metric', name: 'latency_ms' },
+        condition: { kind: 'Statistical' },
+        profile: { kind: 'Custom', metric_name: 'latency_ms', baseline_value: 100, alert_threshold: 10 },
+      },
+    },
+  ],
+};
+
+test(
+  'Registry exact Card links and version bindings',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const names = {
+      prompt: unique('reg-prompt'),
+      verifier: unique('reg-check'),
+      drift: unique('reg-drift'),
+      agent: unique('reg-agent'),
+      repository: unique('reg-repository'),
+      data: unique('reg-data'),
+      mcp: unique('reg-mcp'),
+    };
+    const answer = { inputs: { answer: { type: 'json' } }, requirements: [ANSWER_CHECK] };
+    const ref = (kind: string, name: string, version = '1.0.0') => ({ kind, name, version });
+
+    await api.prompt(names.prompt);
+    const verifier = await api.card('Verifier', names.verifier, answer);
+    await api.card('Verifier', names.verifier, answer, '2.0.0');
+    await api.card('Verifier', names.verifier, answer, '3.0.0-rc.1');
+    await api.card('Verifier', names.drift, LATENCY_DRIFT);
+    await api.card('Data', names.data, {
+      interface: { kind: 'Sql', meta: { dialect: 'postgres' } },
+      schema: { columns: [{ name: 'order_total', dtype: 'float64' }] },
+      stats: { row_count: 7, col_count: 1, byte_count: 56, sha256: 'ab'.repeat(32) },
+      sql: { queries: { orders: 'SELECT order_total FROM orders' }, default_query: 'orders' },
+    });
+    await api.card('Mcp', names.mcp, { transport: 'http', url: 'https://example.com/mcp', scopes: ['issues:read', 'issues:write'] });
+    await api.card('Repository', names.repository, { provider: 'github', repository_id: '836214729', verified_by: [] });
+    const agent = (verified_by: unknown) => ({
+      prompt: ref('Prompt', names.prompt),
+      execution_route: { kind: 'wyrd_gateway', deployment: 'openai' },
+      run_config: { max_iterations: 6 },
+      verified_by,
+    });
+    const override = 'Check {{subject_ref}} before release.';
+    const first = await api.card(
+      'Agent',
+      names.agent,
+      agent([
+        {
+          verifier: ref('Verifier', names.verifier),
+          on_failure: [{ kind: 'destination', destination: 'board-alerts', message: override }],
+        },
+        { verifier: ref('Verifier', names.drift), runs_on: { kind: 'schedule', cron: '0 2 * * *', tz: 'Europe/Berlin' } },
+      ]),
+    );
+    const second = await api.card(
+      'Agent',
+      names.agent,
+      agent([
+        { verifier: ref('Verifier', names.verifier, '2.0.0'), on_failure: [{ kind: 'destination', destination: 'board-alerts' }] },
+      ]),
+      '2.0.0',
+    );
+    const execution = await api.execute(verifier, first, true);
+    await expect.poll(async () => (await api.newestExecutions(first)).length, { timeout: 30_000, interval: 250 }).toBe(1);
+    const admin = await api.user('registry-admin');
+
+    await journey(fixture, async (j) => {
+      // Home names exact versions: the kind link lists prereleases, and a recent registration opens itself.
+      await j.signIn(admin.username, consolePath(tenant, ''));
+      const cards = j.page.locator('[aria-label="Cards by kind"]');
+      await cards.getByRole('link', { name: names.agent, exact: true }).first().click();
+      await expectCard(j, second, '2.0.0');
+      await waitVisible(j.page.getByRole('heading', { level: 1, name: names.agent }));
+      await j.page.goBack();
+      await cards.getByRole('link', { name: /^Verifier/ }).click();
+      await j.page.getByLabel('Filter Cards').fill(names.verifier);
+      const listed = j.page.locator('table[aria-label="Cards"] tbody tr');
+      await expect.poll(() => listed.allInnerTexts().then((rows) => rows.map((row) => /\d+\.\d+\.\d+\S*/.exec(row)?.[0]))).toEqual([
+        '1.0.0',
+        '2.0.0',
+        '3.0.0-rc.1',
+      ]);
+      expect([j.param('kind'), j.param('prerelease')]).toEqual(['Verifier', '1']);
+
+      // Verify and the execution both open the version that ran, though two newer ones exist.
+      await j.open(consolePath(tenant, '/verify', { ...bounds, subject: [names.agent] }));
+      await expectVerifyIds(j, [execution]);
+      const ran = () => j.page.getByRole('link', { name: 'v1.0.0', exact: true }).first();
+      await ran().click();
+      await expectCard(j, verifier, '1.0.0');
+      await waitVisible(j.page.getByText('Answer equals 1'));
+      await waitVisible(j.page.getByRole('region', { name: 'Metadata' }).getByText(verifier));
+      await j.page.goBack();
+      await expectVerifyIds(j, [execution]);
+      await j.open(consolePath(tenant, `/verify/executions/${execution}`));
+      await ran().click();
+      await expectCard(j, verifier, '1.0.0');
+
+      // Its relationships lead to the Agent version that binds it, and only that one.
+      const usedBy = j.page.getByRole('region', { name: 'Used by' });
+      await waitVisible(usedBy.getByRole('link'));
+      expect(await usedBy.getByRole('link').allInnerTexts()).toEqual([`${names.agent} v1.0.0`]);
+      await usedBy.getByRole('link').click();
+      await expectCard(j, first, '1.0.0');
+      const uses = j.page.getByRole('region', { name: 'Uses' });
+      expect((await uses.getByRole('link').allInnerTexts()).toSorted()).toEqual(
+        [`${names.prompt} v1.0.0`, `${names.verifier} v1.0.0`, `${names.drift} v1.0.0`].toSorted(),
+      );
+      await waitVisible(j.page.getByRole('region', { name: 'Prompt', exact: true }).getByText('{{name}}'));
+
+      // Each binding shows what this version declared, and the open one survives a reload.
+      const checkKey = `${names.verifier}@1.0.0`;
+      const driftKey = `${names.drift}@1.0.0`;
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([checkKey, driftKey]);
+      const binding = (key: string) => j.page.getByRole('region', { name: `Binding ${key}` });
+      await button(j, names.drift).click();
+      await waitVisible(binding(driftKey).getByText('0 2 * * * · Europe/Berlin'));
+      await button(j, names.verifier).click();
+      await waitVisible(binding(checkKey).getByText('Override'));
+      expect(await binding(checkKey).innerText()).toContain(override);
+      expect(await binding(checkKey).innerText()).toContain('board-alerts');
+      await j.page.reload();
+      await waitVisible(binding(checkKey).getByText('Override'));
+
+      // Another version drops the selection and shows its own binding; Back returns to the first.
+      await button(j, 'Version 1.0.0').click();
+      await button(j, 'v2.0.0').click();
+      await expectCard(j, second, '2.0.0');
+      expect(j.param('binding')).toBeNull();
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([`${names.verifier}@2.0.0`]);
+      expect(await j.page.getByText(override).count()).toBe(0);
+      await button(j, names.verifier).click();
+      await waitVisible(binding(`${names.verifier}@2.0.0`).getByText('Default', { exact: true }));
+      await j.page.goBack();
+      await j.page.goBack();
+      await expectCard(j, first, '1.0.0');
+      await waitVisible(binding(checkKey).getByText('Override'));
+
+      // A stale selection and a UID of another version are named, never silently repaired.
+      const agentLink = { kind: 'Agent', name: names.agent };
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', binding: checkKey }));
+      await waitVisible(j.page.getByText(`This version declares no binding ${checkKey}.`));
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', uid: first }));
+      await waitVisible(alertWith(j, 'This link contradicts itself'));
+      expect(await openedCard(j).count()).toBe(0);
+
+      // Versions compares two declarations.
+      await j.open(cardPath(tenant, { ...agentLink, version: '2.0.0', tab: 'versions', compare: '1.0.0' }));
+      await waitVisible(j.page.locator('pre[aria-label="Spec changes"]').getByText(override));
+
+      // Each kind shows its own declaration: source, variables, scopes and Repository identity.
+      const shows = async (kind: string, name: string, ...texts: string[]) => {
+        await j.open(cardPath(tenant, { kind, name, version: '1.0.0' }));
+        for (const text of texts) await expect.poll(() => openedCard(j).innerText().catch(() => ''), { timeout: 15_000 }).toContain(text);
+      };
+      await shows('Data', names.data, 'SELECT order_total FROM orders', 'float64');
+      await shows('Mcp', names.mcp, 'https://example.com/mcp', 'issues:read', 'issues:write');
+      await shows('Prompt', names.prompt, 'gpt-4o', 'hello {{name}}');
+      await shows('Repository', names.repository, '836214729', 'acme/board');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Registry file previews and downloads',
+  async () => {
+    const fixture = loadFixture();
+    const [api, foreign] = await Promise.all([TenantApi.open(fixture), TenantApi.open(fixture, 1)]);
+    const tenant = api.tenant.key;
+    const spec = {
+      interface: { kind: 'Custom', meta: { framework_version: '0.1.0', loader_module: 'risk', loader_class: 'Risk' } },
+      task_type: 'BinaryClassification',
+      signature: {
+        inputs: [{ name: 'order_total', dtype: 'float32' }],
+        outputs: [{ name: 'will_return', dtype: 'bool' }],
+      },
+    };
+    const files = {
+      'notes.txt': new TextEncoder().encode('threshold 0.5\n<script>document.title = "ran"</script>\n'),
+      'weights.bin': Uint8Array.from({ length: 512 }, (_, index) => (index * 37) % 256),
+    };
+    const [model, agentName, promptName] = [unique('reg-model'), unique('reg-reader'), unique('reg-hidden')];
+    const uid = await api.card('Model', model, spec, '1.0.0', files);
+    await api.card('Model', model, spec, '2.0.0');
+    const foreignUid = await foreign.card('Model', model, spec, '1.0.0', files);
+    await api.prompt(promptName);
+    const agent = await api.card('Agent', agentName, {
+      prompt: { kind: 'Prompt', name: promptName, version: '1.0.0' },
+      execution_route: { kind: 'native' },
+    });
+    const [admin, ungranted, reader] = await Promise.all([
+      api.user('files-admin'),
+      api.user('files-ungranted', []),
+      api.user('files-reader', [{ role: 'viewer', scope: { card: { family: { kind: 'Agent', name: agentName } } } }]),
+    ]);
+    const link = { kind: 'Model', name: model, version: '1.0.0' };
+
+    await journey(fixture, async (j) => {
+      /** Press Download and return the bytes Chromium saved, after checking the headers it was served. */
+      const download = async () => {
+        const served = j.context.waitForEvent('response', (response) => /\/cards\/.*(notes\.txt|weights\.bin)/.test(decodeURIComponent(response.url())));
+        const saved = j.page.waitForEvent('download');
+        await button(j, 'Download').click();
+        const [response, file] = await Promise.all([served, saved]);
+        expect(response.status()).toBe(200);
+        expect(await response.headerValue('x-content-type-options')).toBe('nosniff');
+        expect(await response.headerValue('content-disposition')).toMatch(/^attachment/);
+        expect(file.url()).toBe(response.url());
+        return new Uint8Array(await readFile(await file.path()));
+      };
+
+      await j.signIn(admin.username, cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      expect(await attributes(j.page.locator('tr[data-field]'), 'data-field')).toEqual(['order_total', 'will_return']);
+      await button(j, 'Files').click();
+      await j.page.getByRole('button', { name: /^notes\.txt/ }).click();
+      const text = j.page.getByRole('region', { name: 'File notes.txt' });
+      await waitVisible(text.locator('pre'));
+      const shown = (await text.locator('pre').innerText()).trimEnd();
+      expect(shown).toBe(new TextDecoder().decode(files['notes.txt']).trimEnd());
+      expect(await j.page.title()).not.toBe('ran');
+      expect(await download()).toEqual(files['notes.txt']);
+
+      // A binary file is refused as a preview and still downloads whole.
+      const previewed = j.page.waitForResponse((response) => response.url().endsWith('/cards/preview'));
+      await j.open(cardPath(tenant, { ...link, tab: 'files', file: 'weights.bin' }));
+      const binary = j.page.getByRole('region', { name: 'File weights.bin' });
+      await waitVisible(binary.getByText('No preview'));
+      const preview = await previewed;
+      expect(preview.status()).toBe(200);
+      const { content, limitations } = (await preview.json()) as { content: unknown; limitations: string[] };
+      expect(content).toBeNull();
+      expect(limitations).toEqual([expect.stringContaining('unknown format')]);
+      await waitVisible(binary.getByText(limitations.join(' ')));
+      expect(await binary.locator('pre, table, img').count()).toBe(0);
+      expect(await download()).toEqual(files['weights.bin']);
+
+      // The version without files offers none of the other's.
+      await j.open(cardPath(tenant, { ...link, version: '2.0.0', tab: 'files', file: 'notes.txt' }));
+      await waitVisible(j.page.getByText('This version stores no files.'));
+
+      // Another workspace's UID is unknown here, and this session cannot ask there.
+      await j.open(cardPath(tenant, { kind: 'Model', uid: foreignUid }));
+      await waitVisible(j.page.getByText('Model unavailable'));
+      const ask = async (workspace: string, action: 'preview' | 'download/init', card_uid: string) => {
+        const response = await j.context.request.post(`${fixture.server}/v1/tenants/${workspace}/cards/${action}`, {
+          headers: { origin: fixture.server },
+          data: { card_uid, relative_path: 'notes.txt', ...(action === 'preview' && { selection: 'auto' }) },
+        });
+        expect(await response.text()).not.toContain('threshold');
+        return response.status();
+      };
+      expect([await ask(tenant, 'preview', foreignUid), await ask(tenant, 'download/init', foreignUid)]).toEqual([404, 404]);
+      expect(await ask(foreign.tenant.key, 'preview', foreignUid)).toBe(401);
+
+      // A reader of the Agent alone sees it, but not the Prompt it links or the Model's files.
+      await j.signOut(tenant);
+      await j.signIn(reader.username, cardPath(tenant, { kind: 'Agent', name: agentName, version: '1.0.0' }));
+      await expectCard(j, agent, '1.0.0');
+      await waitVisible(alertWith(j, 'Prompt unavailable'));
+      expect(await openedCard(j).innerText()).not.toContain('hello');
+      expect([await ask(tenant, 'preview', uid), await ask(tenant, 'download/init', uid)]).toEqual([404, 404]);
+      await j.open(cardPath(tenant, { ...link, tab: 'files' }));
+      await waitVisible(j.page.getByText('Model unavailable'));
+
+      // A person without any Card permission is refused outright.
+      await j.signOut(tenant);
+      await j.signIn(ungranted.username, cardPath(tenant, { ...link, tab: 'files' }));
+      await waitVisible(j.page.getByRole('alert'));
+      expect(await j.page.getByText('notes.txt').count()).toBe(0);
+      expect([await ask(tenant, 'preview', uid), await ask(tenant, 'download/init', uid)]).toEqual([403, 403]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Registry Service charts and scoped Verify',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [service, other] = [unique('reg-service'), unique('reg-other')];
+    const count = (name: string, sql: string) => ({
+      name,
+      title: name,
+      chart: { visualization: { type: 'stat', y: 'n' }, query: { inline: { sql, parameters: [] } } },
+    });
+    const spans = 'SELECT count(*) AS n FROM bifrost.traces.spans';
+    const verifierName = unique('reg-service-check');
+    const verifier = await api.verifier(verifierName);
+    const uid = await api.card('Service', service, {
+      service_type: 'agent',
+      charts: [count('all-spans', spans), count('broken', 'SELECT missing AS n FROM bifrost.traces.spans'), count('same-spans', spans)],
+      verified_by: [{ verifier: { kind: 'Verifier', name: verifierName, version: '1.0.0' } }],
+    });
+    const otherUid = await api.card('Service', other, { service_type: 'agent' });
+    const at = Date.now() - 10 * 60_000;
+    const seed = (index: number) => ({
+      traceId: newTraceId(),
+      spanId: newTraceId().slice(0, 16),
+      name: 'answer',
+      startMs: at + index * 1_000,
+      durationMs: 40,
+    });
+    await api.spans(service, [seed(0), seed(1), seed(2)]);
+    await api.spans(other, [seed(3)]);
+    const ran = await (await api.asService(service, uid)).execute(verifier, uid, false);
+    await (await api.asService(other, otherUid)).execute(verifier, otherUid, true);
+    for (const subject of [uid, otherUid]) {
+      await expect.poll(async () => (await api.newestExecutions(subject)).length, { timeout: 30_000, interval: 250 }).toBe(1);
+    }
+    await expect
+      .poll(async () => Number((await api.rows(`${spans} WHERE service_name = '${service}'`))[0]?.[0]), { timeout: 30_000, interval: 250 })
+      .toBe(3);
+    const admin = await api.user('charts-admin');
+    const link = { kind: 'Service', name: service, version: '1.0.0' };
+
+    await journey(fixture, async (j) => {
+      const panel = (id: string) => j.page.locator(`[data-panel="${id}"]`);
+      const runs = () => j.requests('POST', '/analytics/dashboards/execute').length;
+      const cardReads = () => j.requests('GET', '/cards/by-ref').length + j.requests('GET', `/cards/by-uid/Service/${uid}`).length;
+
+      await j.signIn(admin.username, cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      expect(runs()).toBe(0);
+      await j.page.getByRole('region', { name: 'Uses' }).getByRole('link', { name: verifierName }).click();
+      await expectCard(j, verifier, '1.0.0');
+      await j.page.goBack();
+      await expectCard(j, uid, '1.0.0');
+
+      // Back restores the list a binding was opened in, and then the list without it.
+      const bindingKey = `${verifierName}@1.0.0`;
+      const opened = openedCard(j).getByRole('region', { name: `Binding ${bindingKey}` });
+      const noComponents = openedCard(j).getByText('This version declares no components.');
+      await openedCard(j).getByRole('button', { name: /^Verification/ }).click();
+      await button(j, verifierName).click();
+      await waitVisible(opened);
+      await openedCard(j).getByRole('button', { name: /^Components/ }).click();
+      await waitVisible(noComponents);
+      expect(j.param('binding')).toBeNull();
+      await j.page.goBack();
+      await waitVisible(opened);
+      expect(j.param('binding')).toBe(bindingKey);
+      await j.page.goBack();
+      await expect.poll(() => opened.count()).toBe(0);
+      expect(await attributes(bindingRows(j), 'data-binding')).toEqual([bindingKey]);
+      await j.page.goBack();
+      await waitVisible(noComponents);
+      const before = cardReads();
+      const answered = j.page.waitForResponse((response) => response.url().endsWith('/analytics/dashboards/execute'));
+      await button(j, 'Charts').click();
+      await waitVisible(panel('verification'));
+      expect(await attributes(j.page.locator('[data-panel]'), 'data-panel')).toEqual([
+        'all-spans',
+        'broken',
+        'same-spans',
+        'operations',
+        'errors',
+        'duration',
+        'verification',
+      ]);
+      // One chart fails alone; every other chart holds this Service's rows and no other's.
+      for (const id of ['all-spans', 'same-spans']) await waitVisible(panel(id).getByText('3', { exact: true }));
+      expect(await panel('broken').getByRole('alert').count()).toBe(1);
+      for (const id of ['operations', 'errors', 'duration', 'verification']) {
+        expect(await panel(id).getByRole('alert').count(), id).toBe(0);
+        await waitVisible(panel(id).locator('[role="img"], canvas, svg'));
+      }
+      expect([runs(), cardReads()]).toEqual([1, before]);
+
+      // A chart hands Query the SQL and binds that ran; nothing runs until asked, and then it runs as is.
+      const { family } = (await (await answered).json()) as {
+        family: { panels: Array<{ id: string; executed: { sql: string; params: unknown[] } }> };
+      };
+      const ranChart = family.panels.find(({ id }) => id === 'operations')?.executed;
+      expect(ranChart?.params).toHaveLength(3);
+      await panel('operations').getByRole('link', { name: /^Open in Query/ }).click();
+      await waitVisible(button(j, 'Run query'));
+      expect(j.param('sql')).toBe(ranChart?.sql);
+      // The router writes this JSON text as a JSON string.
+      expect(JSON.parse(JSON.parse(j.param('params') ?? 'null') as string)).toEqual(ranChart?.params);
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', '/analytics/execute')).toEqual([]);
+      const rerun = j.page.waitForResponse((response) => response.url().endsWith('/analytics/execute'));
+      await button(j, 'Run query').click();
+      expect(await (await rerun).json()).toMatchObject({ outcome: { state: 'populated' } });
+      await j.page.goBack();
+      await waitVisible(panel('operations'));
+
+      // The Service's own results, over the range on screen.
+      await j.page.getByRole('link', { name: 'View verification' }).click();
+      await expectVerifyIds(j, [ran]);
+      expect(j.param('service')).toBe(JSON.stringify([service]));
+      await j.page.goBack();
+      await waitVisible(panel('operations'));
+
+      // Once the family saves a dashboard, it replaces the starters.
+      await api.asset(`${service} board`, {
+        kind: 'dashboard',
+        spec: {
+          default_range: { last: '1h' },
+          panels: [
+            {
+              id: 'saved-spans',
+              title: 'Saved spans',
+              layout: { x: 0, y: 0, w: 12, h: 4 },
+              chart: { inline: count('saved', spans).chart },
+            },
+          ],
+        },
+      }, { service_family: { name: service } });
+      await j.page.reload();
+      await waitVisible(panel('saved-spans').getByText('3', { exact: true }));
+      expect(await panel('operations').count()).toBe(0);
+      await waitVisible(j.page.getByRole('link', { name: 'Open revision 1' }));
+
+      // Overview reaches the same results without a chart read.
+      await j.open(cardPath(tenant, link));
+      await expectCard(j, uid, '1.0.0');
+      await j.page.getByRole('link', { name: 'View verification' }).click();
+      await expectVerifyIds(j, [ran]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Gateway ───────────────────────────────────────────────────────────── */
+
+const gatewayPath = (tenant: string, search: Readonly<Record<string, unknown>>) => consolePath(tenant, '/settings/gateway', search);
+const usageSummary = '/admin/gateway/usage/summary';
+const usageModels = '/admin/gateway/usage/models';
+/** Every request from now on whose URL contains `part`, in order. */
+function urlsWith(j: Journey, part: string): string[] {
+  const urls: string[] = [];
+  j.page.on('request', (request) => {
+    if (request.url().includes(part)) urls.push(request.url());
+  });
+  return urls;
+}
+
+/** The JSON of every answer from now on to a request whose URL contains `part`, in order. */
+function answersTo<T>(j: Journey, part: string): T[] {
+  const answers: T[] = [];
+  j.page.on('response', async (response) => {
+    if (response.url().includes(part) && response.ok()) answers.push((await response.json()) as T);
+  });
+  return answers;
+}
+
+type ChoicePage = { readonly choices: ReadonlyArray<{ principal_id: string; kind: string; label: string }>; readonly next: string | null };
+
+/** A new Service account holding `roles`, with its first API key. */
+async function serviceAccount(api: TenantApi, name: string, roles: readonly string[] = []) {
+  const created = await api.ok('POST', '/principals', { name, assignments: roles.map((role) => ({ role, scope: 'all' })) });
+  return { id: String(created.principal_id), key: String(created.credential) };
+}
+
+test(
+  'Gateway overview frozen window and independent sections',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const deployment = unique('usage');
+      await provider.deploy(api, deployment);
+      const models = Array.from({ length: 50 }, (_, index) => `m${String(index).padStart(2, '0')}`);
+      await api.ok('POST', '/admin/gateway/model-prices', {
+        model: { deployment, model: 'm00' },
+        currency: 'USD',
+        effective_at: '2020-01-01T00:00:00Z',
+        rates: [
+          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+          { dimension: 'output_tokens', unit: '1m_tokens', price: '2000000' },
+        ],
+      });
+      // 50 answered models, one of them priced, and a failed one that sorts after the first page of 50.
+      await each(models, 10, async (model) => expect((await callModel(api, `${deployment}/${model}`)).status).toBe(200));
+      expect((await callModel(api, `${deployment}/z-down`)).status).toBeGreaterThanOrEqual(500);
+      await callsRecorded(api, deployment, 51);
+      const admin = await api.user('gateway-overview');
+
+      await journey(fixture, async (j) => {
+        type Read = { from: string; to: string; section?: string; deployment?: string; cursor?: string };
+        const summaries = j.bodies<Read>(usageSummary);
+        const pages = j.bodies<Read>(usageModels);
+        const pageAnswers = answersTo<{ next: string | null }>(j, usageModels);
+        const views = urlsWith(j, '/admin/gateway/views/');
+        const model = (name: string) => j.page.locator(`tr[data-model="${deployment}/${name}"]`);
+        const total = (label: string) => j.page.getByRole('region', { name: 'Totals' }).locator('div', { has: j.page.getByText(label, { exact: true }) }).locator('dd');
+
+        const costs = await holdRequest(j.page, requestTo('POST', usageSummary, '"costs"'));
+        const table = await holdRequest(j.page, requestTo('POST', usageModels));
+        const latency = await intercept(j.page, requestTo('POST', usageSummary, '"latency"'), answerProblem(403, 'WYRD_VALA_403_QUERY_FORBIDDEN'), 1);
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'overview', deployment }));
+        await Promise.all([costs.arrived, table.arrived]);
+
+        // Two reads are still held and one is refused; everything else is already drawn.
+        await expect.poll(() => total('Requests').textContent()).toBe('51');
+        expect(await total('Unpriced calls').textContent()).toBe('49');
+        expect(await total('Failed').textContent()).toBe('1.96%1 call');
+        await waitVisible(plot(j, 'Successful calls'));
+        await waitVisible(plot(j, 'Failures and refusals'));
+        await waitVisible(alertWith(j, 'Latency unavailable for this window'));
+        expect(latency.hits()).toBe(1);
+        await waitVisible(j.page.getByLabel('Loading Known cost'));
+        await waitVisible(j.page.getByText('Loading deployment models…'));
+
+        // The model table settles while the cost total is still held.
+        table.release();
+        await waitVisible(model('m00'));
+        expect(await model('m49').count()).toBe(1);
+        expect(await model('z-down').count()).toBe(0);
+        expect(await model('m00').innerText()).toContain('$19.00');
+        expect(await model('m01').innerText()).toContain('Unknown');
+        expect(await j.page.getByLabel('Loading Known cost').count()).toBe(1);
+        costs.release();
+        await expect.poll(() => total('Known cost · USD').textContent()).toBe('$19.00');
+
+        // The refused section recovers alone, over the same bounds.
+        await alertWith(j, 'Latency unavailable').getByRole('button', { name: 'Retry' }).click();
+        await waitVisible(plot(j, 'Latency'));
+        expect(summaries.map(({ section }) => section).toSorted()).toEqual(['costs', 'counts', 'latency', 'latency', 'outcomes']);
+        const [{ from, to }] = pages;
+        for (const read of [...summaries, ...pages]) expect(read).toMatchObject({ from, to, deployment });
+        expect([j.param('from'), j.param('to')]).toEqual([from, to]);
+        expect(views).toHaveLength(1);
+
+        // The next page of models reads that page alone; Back reads nothing.
+        const next = button(j, 'Next models');
+        await next.click();
+        await waitVisible(model('z-down'));
+        expect(await model('m00').count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect([summaries.length, pages.length, views.length]).toEqual([5, 2, 1]);
+        expect(pages[1]).toMatchObject({ from, to, deployment, cursor: pageAnswers[0].next });
+        expect(pages[1].cursor).toBeTruthy();
+        await j.page.goBack();
+        await waitVisible(model('m00'));
+        expect(await model('z-down').count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect([summaries.length, pages.length, views.length]).toEqual([5, 2, 1]);
+
+        // A page that answers after the window changed belongs to the window left behind.
+        await j.open(gatewayPath(tenant, { tab: 'overview', deployment, from, to }));
+        await waitVisible(model('m00'));
+        const late = await holdResponse(j.page, requestTo('POST', usageModels, '"cursor"'));
+        await next.click();
+        expect((await late.fetched).status).toBe(200);
+        await button(j, '24h').click();
+        await expect.poll(() => j.param('cursor')).toBeNull();
+        await waitVisible(model('m00'));
+        late.release();
+        await late.outcome;
+        await j.recorder.waitForSettled();
+        expect(await model('m00').count()).toBe(1);
+        expect(await model('z-down').count()).toBe(0);
+        expect(Date.parse(j.param('to') ?? '') - Date.parse(j.param('from') ?? '')).toBe(24 * 3_600_000);
+      });
+    } finally {
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway controls independent drafts and principal budgets',
+  async () => {
+    const fixture = loadFixture();
+    // The other workspace, whose policies no other case reads.
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const deployment = unique('budget');
+      const target = `${deployment}/m`;
+      await provider.deploy(api, deployment, ['m', 'spare']);
+      await api.ok('POST', '/admin/gateway/model-prices', {
+        model: { deployment, model: 'm' },
+        currency: 'USD',
+        effective_at: '2020-01-01T00:00:00Z',
+        rates: [
+          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+          { dimension: 'output_tokens', unit: '1m_tokens', price: '0' },
+        ],
+      });
+      const all = (amount: string, on_exhaustion?: string) => ({
+        subject: 'tenant',
+        target: 'all',
+        period: 'calendar_month_utc',
+        amount,
+        currency: 'USD',
+        ...(on_exhaustion && { on_exhaustion }),
+      });
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [all('10')], unknown_cost: 'allow_unpriced' });
+      await api.ok('PUT', '/admin/gateway/fallback-policy', { rules: [] });
+      // The first call spends $11 of $10: a budget that only reports never refuses the second.
+      for (let call = 0; call < 2; call += 1) expect((await callModel(api, target)).status).toBe(200);
+      const controls = () => api.ok('GET', '/admin/gateway/views/controls');
+      await expect.poll(async () => ((await controls()).quotas as Array<{ consumed: string }>)[0]?.consumed, { timeout: 15_000 }).toBe('22');
+      await each(Array.from({ length: 101 }, (_, index) => index), 8, () => api.user('gateway-viewer', [{ role: 'viewer', scope: 'all' }]));
+      const admin = await api.user('gateway-controls');
+      const caller = `${tenant}-admin`;
+      // Budgeted below, and holding no Role that may call a model.
+      const outsiderName = unique('gateway-outsider');
+      const outsider = await serviceAccount(api, outsiderName);
+      // A server shows no refresh time before it has loaded what others spent.
+      const quotas = async () => (await controls()).quotas as Array<{ scope: { budget?: { subject: unknown } }; consumed: string; refreshed_at: string | null }>;
+      await expect.poll(async () => (await quotas()).every(({ refreshed_at }) => refreshed_at), { timeout: 20_000 }).toBe(true);
+
+      await journey(fixture, async (j) => {
+        const patches = j.bodies('/admin/gateway/governance-policy');
+        const fallbacks = j.bodies('/admin/gateway/fallback-policy');
+        const reads = urlsWith(j, '/v1/tenants/');
+        const people = answersTo<ChoicePage>(j, '/principals/choices');
+        const views = answersTo<{ quotas: Array<{ refreshed_at: string }> }>(j, '/admin/gateway/views/controls');
+        const section = (name: string) => j.page.getByRole('region', { name, exact: true });
+        const openSection = (name: string) => section(name).getByRole('button', { name: new RegExp(`^${name}`) }).click();
+        const dialog = j.page.getByRole('dialog', { name: /budget$/ });
+        const within = (name: string) => dialog.getByRole('button', { name, exact: true });
+
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'controls' }));
+        const workspace = j.page.getByRole('row', { name: /Whole workspace/ });
+        await waitVisible(workspace);
+        expect(await workspace.innerText()).toMatch(/\$10\.00[\s\S]*\$22\.00[\s\S]*220%[\s\S]*Report only[\s\S]*Exhausted · still allowing calls/);
+        await j.recorder.waitForSettled();
+        const oldest = views[0].quotas.map(({ refreshed_at }) => refreshed_at).toSorted()[0];
+        expect(await section('Budgets').innerText()).toContain(`Refreshed at ${new Date(oldest).toISOString().slice(11, 16)} UTC`);
+
+        // Another page of people reads that page alone and offers exactly its Users with those before.
+        reads.length = 0;
+        await button(j, 'Add budget').click();
+        expect(await dialog.getByRole('radio', { name: /Report only/ }).isChecked()).toBe(true);
+        await within('User').click();
+        await within('More people and service accounts').click();
+        await expect.poll(() => people.length).toBe(2);
+        await j.recorder.waitForSettled();
+        expect(reads).toHaveLength(1);
+        expect(new URL(reads[0]).searchParams.get('after')).toBe(people[0].next);
+        expect(people[0].next).toBeTruthy();
+        const users = people.flatMap(({ choices }) => choices).filter(({ kind }) => kind === 'user');
+        const appended = people[1].choices.findLast(({ kind }) => kind === 'user')!;
+        await dialog.getByRole('button', { name: /^User / }).click();
+        expect((await j.page.getByRole('option').allInnerTexts()).toSorted()).toEqual(users.map(({ label }) => label).toSorted());
+        await j.page.getByRole('option', { name: appended.label, exact: true }).click();
+        await dialog.getByLabel('Amount · USD').fill('0');
+        await within('Apply to draft').click();
+        await waitVisible(dialog.getByText('Enter an amount above zero, such as 500 or 0.25.'));
+        await dialog.getByLabel('Amount · USD').fill('3');
+        await within('Apply to draft').click();
+        await expect.poll(() => dialog.count()).toBe(0);
+
+        await button(j, 'Add budget').click();
+        await within('Role').click();
+        await dialog.getByRole('button', { name: /^Role / }).click();
+        await j.page.getByRole('option', { name: 'viewer', exact: true }).click();
+        await dialog.getByLabel('Amount · USD').fill('4');
+        await dialog.getByRole('radio', { name: /Reject/ }).check();
+        await waitVisible(dialog.getByText('Other eligible fallbacks can still run.'));
+        await within('Apply to draft').click();
+        await expect.poll(() => dialog.count()).toBe(0);
+
+        const addServiceBudget = async (name: string, amount: string) => {
+          await button(j, 'Add budget').click();
+          await within('Service account').click();
+          await dialog.getByRole('button', { name: /^Service account / }).click();
+          // Users are never offered as service accounts.
+          expect(await j.page.getByRole('option', { name: appended.label }).count()).toBe(0);
+          await j.page.getByRole('option', { name, exact: true }).click();
+          await within('Deployment').click();
+          await dialog.getByRole('button', { name: /^Deployment / }).click();
+          await j.page.getByRole('option', { name: deployment, exact: true }).click();
+          await dialog.getByLabel('Amount · USD').fill(amount);
+          await within('Apply to draft').click();
+          await expect.poll(() => dialog.count()).toBe(0);
+        };
+        await addServiceBudget(caller, '5');
+        await addServiceBudget(outsiderName, '6');
+        const budget = j.page.getByRole('row', { name: new RegExp(caller) });
+        expect(await budget.innerText()).toContain('Shown after saving');
+
+        // The same identity, target and period cannot be budgeted twice.
+        await button(j, 'Add budget').click();
+        await dialog.getByLabel('Amount · USD').fill('7');
+        await within('Apply to draft').click();
+        await waitVisible(alertWith(j, 'A budget already covers this identity, target and period.'));
+        await within('Cancel').click();
+
+        // A fallback draft is checked where it is wrong, and survives the budget save beside it.
+        await openSection('Fallback');
+        await button(j, 'Add rule').click();
+        await j.page.getByLabel('Requested model').fill(target);
+        await j.page.getByLabel('Candidate 1', { exact: true }).fill(target);
+        await button(j, 'Save fallback').click();
+        await waitVisible(alertWith(j, 'A model cannot fall back to itself.'));
+        await j.page.getByLabel('Candidate 1', { exact: true }).fill(`${deployment}/spare`);
+        await button(j, 'Add candidate').click();
+        await j.page.getByLabel('Candidate 2', { exact: true }).fill('elsewhere/m');
+        await button(j, 'Move candidate 2 up').click();
+        await j.page.getByRole('link', { name: 'Pricing', exact: true }).click();
+        await waitVisible(j.page.getByRole('heading', { name: 'Model prices' }));
+        await j.page.getByRole('link', { name: 'Controls', exact: true }).click();
+        await waitVisible(section('Fallback').getByText('Unsaved', { exact: true }));
+
+        // A refused save keeps its draft; the retry sends budgets alone.
+        await intercept(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'), answerProblem(403, 'WYRD_PERMISSION_403_DENIED_RBAC', 'Not permitted'), 1);
+        await button(j, 'Save budgets').click();
+        await waitVisible(alertWith(j, 'Nothing was changed'));
+        expect(await budget.count()).toBe(1);
+        expect(((await controls()).budgets as unknown[]).length).toBe(1);
+        await button(j, 'Save budgets').click();
+        await expect.poll(async () => ((await controls()).budgets as unknown[]).length).toBe(5);
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(patches).toHaveLength(2);
+        const callerId = people.flatMap(({ choices }) => choices).find(({ label }) => label === caller)!.principal_id;
+        const held = (subject: unknown, amount: string, change = {}) => ({ ...all(amount, 'allow_and_report'), subject, ...change });
+        const inDeployment = { target: { deployment: { deployment } } };
+        const saved = [
+          all('10', 'allow_and_report'),
+          held({ principal: { principal_id: appended.principal_id } }, '3'),
+          held({ role: { role_name: 'viewer' } }, '4', { on_exhaustion: 'reject' }),
+          held({ principal: { principal_id: callerId } }, '5', inDeployment),
+          held({ principal: { principal_id: outsider.id } }, '6', inDeployment),
+        ];
+        expect(patches[1]).toEqual({ unknown_cost: 'allow_unpriced', budgets: saved });
+        expect((await controls()).budgets).toEqual(expect.arrayContaining(saved));
+        // A budget never gives anyone access to a model.
+        expect(await callModel(api, target, outsider.key)).toMatchObject({ status: 403 });
+        expect(fallbacks).toEqual([]);
+        await waitVisible(section('Fallback').getByText('Unsaved', { exact: true }));
+        await openSection('Fallback');
+        await button(j, 'Save fallback').click();
+        await expect.poll(async () => (await controls()).fallback).toEqual({
+          rules: [
+            {
+              scope: { model: { model: { deployment, model: 'm' } } },
+              candidates: [
+                { deployment: 'elsewhere', model: 'm' },
+                { deployment, model: 'spare' },
+              ],
+            },
+          ],
+        });
+        await expect.poll(() => section('Fallback').getByText('Unsaved', { exact: true }).count()).toBe(0);
+        expect(patches).toHaveLength(2);
+        await api.ok('PUT', '/admin/gateway/fallback-policy', { rules: [] });
+
+        // Overspending the reporting budget refuses nothing until it is switched to Reject.
+        const spent = async () => (await quotas()).find(({ scope }) => JSON.stringify(scope.budget?.subject).includes(callerId));
+        await expect
+          .poll(async () => (await callModel(api, target)).status === 200 && Number((await spent())?.consumed) > 5, { timeout: 20_000, interval: 500 })
+          .toBe(true);
+        await j.open(gatewayPath(tenant, { tab: 'controls' }));
+        await waitVisible(budget);
+        expect(await budget.innerText()).toContain('Exhausted · still allowing calls');
+        await budget.getByRole('button', { name: /^Edit/ }).click();
+        await dialog.getByRole('radio', { name: /Reject/ }).check();
+        await within('Apply to draft').click();
+        await button(j, 'Save budgets').click();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        const answers: Array<{ status: number; code?: string }> = [];
+        await expect
+          .poll(async () => answers.push(await callModel(api, target)) && answers.at(-1), { timeout: 20_000, interval: 250 })
+          .toMatchObject({ status: 429, code: 'WYRD_GATEWAY_429_BUDGET_EXCEEDED' });
+        await j.open(gatewayPath(tenant, { tab: 'controls' }));
+        await waitVisible(budget);
+        expect(await budget.innerText()).toContain('Exhausted · refusing calls');
+        expect(await workspace.innerText()).toContain('Exhausted · still allowing calls');
+        // A phone still reaches every budget's editor without scrolling sideways.
+        await j.page.setViewportSize({ width: 390, height: 844 });
+        const edit = await budget.getByRole('button', { name: /^Edit/ }).boundingBox();
+        expect(edit!.x + edit!.width).toBeLessThanOrEqual(390);
+      });
+    } finally {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [] });
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway controls two waves, exact amounts and newer edits',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const numbers = (count: number) => Array.from({ length: count }, (_, index) => index);
+    const fill = unique('fill');
+    // Choices page by age: these fill the first page, and the stored policies name only later accounts.
+    await each(numbers(100), 8, (index) => serviceAccount(api, `${fill}-first-${index}`));
+    const limited: string[] = [];
+    await each(numbers(101), 8, async (index) => {
+      limited.push((await serviceAccount(api, `${fill}-later-${index}`)).id);
+    });
+    // The newest of all, so a batch cut at 100 names would lose this User.
+    const person = await api.user('gateway-person', [{ role: 'viewer', scope: 'all' }]);
+    const admin = await api.user('gateway-waves');
+    const first = (await api.ok('GET', '/principals/choices?limit=100')) as unknown as ChoicePage;
+    expect(first.choices.filter(({ principal_id }) => [person.principalId, ...limited].includes(principal_id))).toEqual([]);
+    const small = {
+      subject: { principal: { principal_id: person.principalId } },
+      target: 'all',
+      period: 'calendar_month_utc',
+      amount: '0.000001',
+      currency: 'USD',
+      on_exhaustion: 'allow_and_report',
+    };
+    try {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', {
+        limits: limited.map((principal_id) => ({ subject: { principal: { principal_id } }, target: 'all', requests_per_minute: 1000 })),
+        budgets: [small],
+        unknown_cost: 'allow_unpriced',
+      });
+      const stored = () => api.ok('GET', '/admin/gateway/views/controls');
+
+      await journey(fixture, async (j) => {
+        const isNames = (url: string) => new URL(url).searchParams.has('ids');
+        const reads: string[] = [];
+        const answered: string[] = [];
+        const kind = (url: string) =>
+          isNames(url) ? 'names' : /(views\/controls|principals\/choices|usage\/summary)$/.exec(new URL(url).pathname)?.[1];
+        j.page.on('request', (request) => kind(request.url()) && reads.push(kind(request.url())!));
+        j.page.on('requestfinished', (request) => kind(request.url()) && answered.push(kind(request.url())!));
+        const configuration = await holdRequest(j.page, requestTo('GET', '/admin/gateway/views/controls'));
+        const names = await holdRequest(j.page, (request) => isNames(request.url()));
+        const namesUrl = urlsWith(j, 'ids=');
+        const patches = j.bodies('/admin/gateway/governance-policy');
+
+        // The independent reads finish while configuration is still held; only names wait for it.
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'controls' }));
+        await configuration.arrived;
+        await expect.poll(() => answered.toSorted()).toEqual(['principals/choices', 'usage/summary']);
+        expect(reads.toSorted()).toEqual(['principals/choices', 'usage/summary', 'views/controls']);
+        configuration.release();
+        await names.arrived;
+        const params = new URL(namesUrl[0]).searchParams;
+        expect(params.get('limit')).toBe('200');
+        expect(params.get('ids')!.split(',')).toHaveLength(102);
+
+        // Until the principal is known the editor calls it neither a User nor a Service account.
+        const dialog = j.page.getByRole('dialog', { name: 'Edit budget' });
+        const applies = dialog.getByRole('group', { name: 'Budget applies to' });
+        const budget = j.page.locator(`[data-budget="principal:${person.principalId}"]`);
+        await waitVisible(budget);
+        expect(await budget.innerText()).toContain('$0.000001');
+        await budget.getByRole('button', { name: /^Edit/ }).click();
+        await waitVisible(dialog.getByText('Identifying the current principal…'));
+        expect(await applies.getByRole('button', { pressed: true }).count()).toBe(0);
+        names.release();
+        await expect.poll(() => applies.getByRole('button', { pressed: true }).allInnerTexts()).toEqual(['User']);
+        await waitVisible(dialog.getByRole('button', { name: new RegExp(person.username) }));
+        expect(await budget.innerText()).toContain(person.username);
+        await j.recorder.waitForSettled();
+        expect(reads.toSorted()).toEqual(['names', 'principals/choices', 'usage/summary', 'views/controls']);
+
+        // The untouched amount and identity are saved as they were stored.
+        expect(await dialog.getByLabel('Amount · USD').inputValue()).toBe('0.000001');
+        await dialog.getByRole('radio', { name: /Reject/ }).check();
+        await dialog.getByRole('button', { name: 'Apply to draft' }).click();
+        const reply = await holdResponse(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'));
+        await button(j, 'Save budgets').click();
+        expect((await reply.fetched).status).toBeLessThan(300);
+        const rejecting = { ...small, on_exhaustion: 'reject' };
+        expect(patches).toEqual([{ unknown_cost: 'allow_unpriced', budgets: [rejecting] }]);
+
+        // An edit made before that reply arrives is newer than what was stored, so it stays.
+        const refuse = j.page.getByRole('radio', { name: 'Refuse unpriced calls' });
+        await refuse.check();
+        reply.release();
+        expect(await reply.outcome).toBe('received');
+        await waitVisible(j.page.getByText('Unsaved changes'));
+        await j.recorder.waitForSettled();
+        expect(await refuse.isChecked()).toBe(true);
+        expect(await stored()).toMatchObject({ unknown_cost: 'allow_unpriced', budgets: [rejecting] });
+        await button(j, 'Save budgets').click();
+        await waitVisible(j.page.getByRole('region', { name: 'Budgets', exact: true }).getByText('Saved', { exact: true }));
+        expect(await stored()).toMatchObject({ unknown_cost: 'reject', budgets: [rejecting] });
+
+        // A save not yet sent stays under way across sections and pages: nothing else is sent before it.
+        const section = (name: string) => j.page.getByRole('region', { name, exact: true });
+        const save = button(j, 'Save budgets');
+        const link = (name: string) => j.page.getByRole('link', { name, exact: true }).first().click();
+        const allow = j.page.getByRole('radio', { name: /^Allow unless/ });
+        const older = await holdRequest(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'));
+        await allow.check();
+        await save.click();
+        await older.arrived;
+        await section('Limits').getByRole('button', { name: /^Limits/ }).click();
+        await expect.poll(() => save.count()).toBe(0);
+        await link('Deployments');
+        await expect.poll(() => section('Budgets').count()).toBe(0);
+        await link('Controls');
+        await waitVisible(save);
+        await refuse.check();
+        await waitVisible(section('Budgets').getByText('Saving…', { exact: true }));
+        expect(await save.isDisabled()).toBe(true);
+        const sent = patches.length;
+        older.release();
+        await waitVisible(j.page.getByText('Unsaved changes'));
+        expect(await refuse.isChecked()).toBe(true);
+        expect(await stored()).toMatchObject({ unknown_cost: 'allow_unpriced' });
+        await save.click();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(await stored()).toMatchObject({ unknown_cost: 'reject' });
+        expect(patches).toHaveLength(sent + 1);
+
+        // Leaving Gateway drops the drafts, but a save made after returning still waits for the older one.
+        const oldest = await holdRequest(j.page, requestTo('PATCH', '/admin/gateway/governance-policy'));
+        await allow.check();
+        await save.click();
+        await oldest.arrived;
+        await link('Registry');
+        await expect.poll(() => save.count()).toBe(0);
+        await link('Gateway');
+        await link('Controls');
+        await budget.getByRole('button', { name: /^Edit/ }).click();
+        await dialog.getByLabel('Amount · USD').fill('2');
+        await dialog.getByRole('button', { name: 'Apply to draft' }).click();
+        await save.click();
+        await waitVisible(section('Budgets').getByText('Saving…', { exact: true }));
+        await j.page.waitForTimeout(500);
+        expect(patches).toHaveLength(sent + 2);
+        oldest.release();
+        await waitVisible(section('Budgets').getByText('Saved', { exact: true }));
+        expect(await stored()).toMatchObject({ unknown_cost: 'reject', budgets: [{ ...rejecting, amount: '2' }] });
+        expect(patches).toHaveLength(sent + 3);
+
+        // Every stored limit has its account's name.
+        await j.page.getByRole('button', { name: /^Limits/ }).click();
+        await expect.poll(() => j.page.getByRole('row', { name: new RegExp(`^${fill}-later-`) }).count()).toBe(101);
+      });
+    } finally {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [], unknown_cost: 'allow_unpriced' });
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway pages at every width and theme',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    const shots = process.env.WYRD_UI_VISUAL_OUT_DIR;
+    try {
+      const deployment = unique('visual');
+      const address = `${deployment}/m`;
+      // A name with nowhere to break must not widen the narrow list.
+      await provider.deploy(api, unique('visualinternalevaluationprovider'));
+      await provider.deploy(api, deployment, ['m', 'spare', 'z-down']);
+      await api.ok('POST', '/admin/gateway/model-prices', {
+        model: { deployment, model: 'm' },
+        currency: 'USD',
+        effective_at: '2020-01-01T00:00:00Z',
+        rates: [
+          { dimension: 'input_tokens', unit: '1m_tokens', price: '1000000' },
+          { dimension: 'output_tokens', unit: '1m_tokens', price: '2000000' },
+        ],
+      });
+      await api.ok('PATCH', '/admin/gateway/governance-policy', {
+        limits: [],
+        budgets: [
+          { subject: 'tenant', target: 'all', period: 'calendar_month_utc', amount: '5000', currency: 'USD' },
+          { subject: { role: { role_name: 'viewer' } }, target: { deployment: { deployment } }, period: 'calendar_day_utc', amount: '25', currency: 'USD', on_exhaustion: 'reject' },
+        ],
+      });
+      for (const model of ['m', 'spare', 'z-down']) await callModel(api, `${deployment}/${model}`);
+      await callsRecorded(api, deployment, 3);
+      const admin = await api.user('gateway-visual');
+
+      await journey(fixture, async (j) => {
+        // The model table alone may scroll sideways, inside its own box.
+        const capture = async (name: string, shown: Locator, scrolls = false) => {
+          for (const theme of ['light', 'dark'] as const) {
+            await j.page.evaluate((mode) => document.documentElement.classList.toggle('dark', mode === 'dark'), theme);
+            for (const [width, height] of [
+              [1440, 900],
+              [1280, 800],
+              [390, 844],
+            ] as const) {
+              await j.page.setViewportSize({ width, height });
+              const at = `${name} ${theme} ${width}`;
+              await waitVisible(shown);
+              // The shell swaps its layout just after the resize, so wait for the settled one.
+              await expect
+                .poll(
+                  async () => {
+                    const page = await j.page.evaluate(() => document.documentElement.scrollWidth);
+                    const box = (await shown.first().boundingBox())!;
+                    return [page <= width, box.x >= 0, scrolls || box.x + box.width <= width];
+                  },
+                  { message: at },
+                )
+                .toEqual([true, true, true]);
+              if (shots) await j.page.screenshot({ path: `${shots}/${name}-${theme}-${width}.png`, animations: 'disabled' });
+            }
+          }
+          await j.page.setViewportSize({ width: 1440, height: 900 });
+        };
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'overview', deployment }));
+        await waitVisible(plot(j, 'Latency'));
+        await capture('gateway-overview', j.page.locator(`tr[data-model="${address}"]`), true);
+        await j.open(gatewayPath(tenant, { tab: 'deployments' }));
+        await capture('gateway-deployments', j.page.getByRole('row').nth(1));
+        await button(j, deployment).click();
+        await capture('gateway-deployment-inspector', j.page.getByRole('complementary', { name: `Deployment ${deployment}` }));
+        await j.open(gatewayPath(tenant, { tab: 'controls' }));
+        const role = j.page.getByRole('row', { name: /Role · viewer/ });
+        await capture('gateway-controls', role);
+        await role.getByRole('button', { name: /^Edit/ }).click();
+        await capture('budget-editor', j.page.getByRole('dialog', { name: 'Edit budget' }));
+        await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
+        await waitVisible(j.page.getByRole('list', { name: 'Price versions' }));
+        await capture('gateway-pricing', j.page.getByRole('button', { name: `Price history of ${address}` }));
+      });
+    } finally {
+      await api.ok('PATCH', '/admin/gateway/governance-policy', { limits: [], budgets: [] });
+      await provider.close();
+    }
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Gateway deployments and negotiated prices',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture, 1);
+    const tenant = api.tenant.key;
+    const provider = await startProvider();
+    try {
+      const prefix = unique('zz-fleet');
+      const names = Array.from({ length: 201 }, (_, index) => `${prefix}-${String(index).padStart(3, '0')}`);
+      const last = names[200];
+      await each(names, 8, (name) => provider.deploy(api, name, name === last ? ['m'] : undefined));
+      const admin = await api.user('gateway-pricing');
+
+      await journey(fixture, async (j) => {
+        const gateway = urlsWith(j, '/admin/gateway/');
+        const fleet = answersTo<{ next: string | null }>(j, '/admin/gateway/views/deployments');
+        const row = (name: string) => j.page.getByRole('row').filter({ has: button(j, name) });
+
+        // Configuration alone fills the page: no recorded usage is read for it.
+        await j.signIn(admin.username, gatewayPath(tenant, { tab: 'deployments' }));
+        await waitVisible(row(names[0]));
+        expect(await row(last).count()).toBe(0);
+        await j.recorder.waitForSettled();
+        expect(gateway).toHaveLength(1);
+        await button(j, 'More deployments').click();
+        await waitVisible(row(last));
+        await j.recorder.waitForSettled();
+        expect(gateway).toHaveLength(2);
+        expect(new URL(gateway[1]).searchParams.get('after')).toBe(fleet[0].next);
+        expect(fleet[0].next).toBeTruthy();
+        await button(j, last).click();
+        const inspector = j.page.getByRole('complementary', { name: `Deployment ${last}` });
+        await waitVisible(inspector.getByText(`${last}/m`, { exact: true }));
+        await waitVisible(inspector.getByText('Admitting calls'));
+        await j.page.keyboard.press('Escape');
+        await expect.poll(() => inspector.count()).toBe(0);
+        expect(await button(j, last).evaluate((element) => element === document.activeElement)).toBe(true);
+        await j.recorder.waitForSettled();
+        expect(gateway).toHaveLength(2);
+
+        // A model without a price says so until a negotiated version is added.
+        const address = `${last}/m`;
+        const writes = j.bodies('/admin/gateway/model-prices');
+        await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
+        const price = j.page.getByRole('row').filter({ has: button(j, `Price history of ${address}`) });
+        await waitVisible(price);
+        expect(await price.innerText()).toMatch(/Unpriced[\s\S]*Unknown/);
+        const dialog = j.page.getByRole('dialog');
+        const addVersion = async (date: string, input: string) => {
+          await button(j, 'Add price version').click();
+          await dialog.getByLabel('Applies from (UTC)').fill(date);
+          await dialog.getByLabel('Input', { exact: true }).fill(input);
+          await dialog.getByRole('button', { name: 'Save version' }).click();
+          await expect.poll(() => dialog.count()).toBe(0);
+        };
+        await addVersion('2020-01-01', '2.4');
+        const versions = j.page.getByRole('list', { name: 'Price versions' }).getByRole('listitem');
+        expect(await price.innerText()).toMatch(/Negotiated[\s\S]*2\.40[\s\S]*Same/);
+        expect(await versions.allInnerTexts()).toEqual([expect.stringMatching(/2020-01-01[\s\S]*Input 2\.40[\s\S]*New calls · Budgets/)]);
+        expect(writes).toEqual([
+          {
+            model: { deployment: last, model: 'm' },
+            currency: 'USD',
+            effective_at: '2020-01-01T00:00:00Z',
+            rates: [{ dimension: 'input_tokens', unit: '1m_tokens', price: '2.4' }],
+          },
+        ]);
+
+        // A later version waits its turn and leaves the current one in force.
+        await addVersion('2099-01-01', '3');
+        expect(await price.innerText()).toContain('2.40');
+        expect(await versions.allInnerTexts()).toEqual([
+          expect.stringMatching(/2099-01-01[\s\S]*Input 3\.00[\s\S]*Scheduled/),
+          expect.stringMatching(/2020-01-01[\s\S]*New calls · Budgets/),
+        ]);
+
+        // A price per token with more digits than a float holds is offered and saved to the last one.
+        await api.ok('POST', '/admin/gateway/model-prices', {
+          model: { deployment: last, model: 'm' },
+          currency: 'USD',
+          effective_at: '2021-01-01T00:00:00Z',
+          rates: [{ dimension: 'input_tokens', unit: 'tokens', price: '0.0000012345678901234567' }],
+        });
+        await j.open(gatewayPath(tenant, { tab: 'pricing', model: address }));
+        await waitVisible(price);
+        expect(await price.innerText()).toContain('1.2345678901234567');
+        await button(j, 'Add price version').click();
+        expect(await dialog.getByLabel('Input', { exact: true }).inputValue()).toBe('1.2345678901234567');
+        await dialog.getByLabel('Applies from (UTC)').fill('2022-01-01');
+        await dialog.getByRole('button', { name: 'Save version' }).click();
+        await expect.poll(() => dialog.count()).toBe(0);
+        expect(writes.at(-1)).toMatchObject({ rates: [{ dimension: 'input_tokens', unit: '1m_tokens', price: '1.2345678901234567' }] });
+        expect(await price.innerText()).toContain('1.2345678901234567');
+
+        // Removing the override ends every version and keeps the history.
+        await button(j, 'Remove override').click();
+        await dialog.getByRole('button', { name: 'Remove prices' }).click();
+        await expect.poll(() => dialog.count()).toBe(0);
+        expect(await price.innerText()).toMatch(/Unpriced[\s\S]*Unknown/);
+        expect(await versions.allInnerTexts()).toEqual(['2099', '2022', '2021', '2020'].map((year) => expect.stringMatching(new RegExp(`${year}[\\s\\S]*Removed`))));
+      });
+    } finally {
+      await provider.close();
+    }
   },
   CASE_TIMEOUT,
 );

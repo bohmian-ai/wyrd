@@ -2795,7 +2795,8 @@ export interface DashboardExecution {
   readonly dashboard?: AssetRevisionRef | null;
   /**
    * The Service family dashboard's execution an unsaved execution asked
-   * for with `family`, absent when the family has none.
+   * for with `family`, absent when the family has none. A Service preset
+   * always answers it: without an `asset`, its panels are the starters.
    */
   readonly family?: DashboardExecution | null;
   /**
@@ -2834,7 +2835,19 @@ export interface DashboardPanel {
  * Named built-in dashboard presets executed by Rust without sending raw SQL
  * from the browser.
  */
-export type DashboardPreset = "home_starters";
+export type DashboardPreset = "home_starters" | DashboardPresetService;
+
+/**
+ * The charts of one exact Service version: those the version declares, in
+ * order and with their declared names as panel ids, then as `family` the
+ * Service family's latest saved dashboard, or four starter charts when
+ * the family has saved none. Every scan reads the family's population:
+ * rows recorded under the Service name, across its versions. The range
+ * defaults to the last 24 hours.
+ */
+export interface DashboardPresetService {
+  readonly service: ServiceScope;
+}
 
 /**
  * One dashboard-level scalar variable whose selection binds every panel
@@ -8161,6 +8174,10 @@ export interface PreviewMedia {
  * One assignable principal as a choice list shows it.
  */
 export interface PrincipalChoice {
+  /**
+   * Whether the principal is a User or a Service account.
+   */
+  readonly kind: PrincipalKindTag;
   /**
    * Display name, else account name, else email, else the id.
    */
@@ -13594,8 +13611,8 @@ export interface TenantResourcePolicyV1Input {
 /**
  * One source of a tenant's resource rules at the effective revision.
  *
- * The platform operator reads and writes its own protected rules through
- * this shape; the tenant's view is [`TenantPolicyRevision`].
+ * Answers a write of either source. The operator reads its rules as
+ * [`OperatorResourcesView`]; the tenant's view is [`TenantPolicyRevision`].
  */
 export interface TenantResourcesRevision {
   /**

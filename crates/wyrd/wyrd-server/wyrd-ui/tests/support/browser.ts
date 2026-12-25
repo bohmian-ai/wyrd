@@ -20,13 +20,14 @@ export type CreatedHumanUser = {
 };
 
 /** Exchange a tenant API key for a short-lived bearer access token. */
-export async function exchangeApiKey(serverUrl: string, apiKey: string): Promise<string> {
+export async function exchangeApiKey(serverUrl: string, apiKey: string, workloadUid?: string): Promise<string> {
   const exchanged = await fetch(`${serverUrl}/auth/token`, {
     method: 'POST',
     body: new URLSearchParams({
       grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
       subject_token: apiKey,
       subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
+      ...(workloadUid && { workload_uid: workloadUid }),
     }),
   });
   if (exchanged.status !== 200) {

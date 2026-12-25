@@ -56,4 +56,4 @@ One migration: `20261203100000_versioned_bindings.sql` (STORE-1, "Registry and d
 
 **Checks** — on `517ea37abfa2631c509462137ad4aa97098eef3a`: `mise run` `fmt:check`, `lints`, `codegen:check`, `ui:check`, `check:deps`, `check:tenant-isolation`, `check:examples`, `docs:check`, `ts:typecheck`, `ts:napi:check`, `ts:pack:check`; `cargo nextest` over the `wyrd-sql` library and integration targets and the touched crates' libraries; the `server_registry`, `server_platform`, `server_verification` and `server_transport` journeys; the Rust, Python and TypeScript SDK journeys and the CLI suite; and `git diff --check`.
 
-**Second review, F-06** — `08e45d88b6c8e242e37330a79468f0323d3220c7` changes tests only, so the results above still stand. Run on it: the three changed tests and `fmt:check`.
+**Second review, F-06** — `c0ca72e6d10f21d10c0a383895c7b2b1003953ab` changes tests only, so the results above still stand. Run for it: the two query-plan tests, the cost journey (unchanged since `08e45d88b`) and `fmt:check`.

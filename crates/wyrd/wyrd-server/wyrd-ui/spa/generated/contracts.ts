@@ -33,6 +33,11 @@ export type AccessLevel = "read" | "edit" | "manage";
 export type AccountAuthentication = "password" | "google" | "github" | "sso";
 
 /**
+ * UTC calendar accounting period of a budget or measurement.
+ */
+export type AccountingPeriod = "calendar_day_utc" | "calendar_month_utc";
+
+/**
  * A data-producing step action. Actions read and compute only.
  */
 export type Action = ActionExtract | ActionAgent | ActionCode | ActionApproval;
@@ -1268,6 +1273,33 @@ export interface BrowserSessionsResponse {
    */
   readonly sessions: readonly BrowserSessionView[];
 }
+
+/**
+ * What admission does once a budget's measured use reaches its limit.
+ *
+ * Budgets are optional; an omitted action tracks and reports without
+ * refusing. Only an explicit `reject` refuses new covered work, and
+ * work already accepted always finishes.
+ */
+export type BudgetExhaustionAction = "allow_and_report" | "reject";
+
+/**
+ * Which rule source a budget comes from: the tenant's own rules, the
+ * operator's protected rules, or the plan's default allowance.
+ */
+export type BudgetOrigin = "tenant" | "operator" | "plan";
+
+/**
+ * How one budget stands against the latest measured use.
+ */
+export type BudgetState = "within" | "not_measured" | "exhausted_reported" | "rejected";
+
+/**
+ * A resource a tenant budget covers, named by the operation admitting new
+ * work: Bifrost data ingestion checks `bifrost_ingress`, standalone object
+ * creation checks `object_storage`.
+ */
+export type BudgetedResource = "bifrost_ingress" | "object_storage";
 
 /**
  * One server-owned built-in Agent tool.
@@ -5176,6 +5208,76 @@ export interface ImageMeta {
 export type Inequality = "Eq" | "Ne" | "Gt" | "Ge" | "Lt" | "Le" | "In";
 
 /**
+ * Budget on accepted logical Bifrost ingress in one UTC calendar period.
+ *
+ * Counts accepted Bifrost data once; standalone uploads, physical
+ * persistence, and compaction are excluded. Policy edits never reset the
+ * period's measured use.
+ */
+export interface IngressBudget {
+  /**
+   * Accepted bytes allowed per period.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+  /**
+   * Calendar period the bytes accrue over.
+   */
+  readonly period: AccountingPeriod;
+}
+
+/**
+ * Budget on accepted logical Bifrost ingress in one UTC calendar period.
+ *
+ * Counts accepted Bifrost data once; standalone uploads, physical
+ * persistence, and compaction are excluded. Policy edits never reset the
+ * period's measured use.
+ */
+export interface IngressBudgetInput {
+  /**
+   * Accepted bytes allowed per period.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion?: BudgetExhaustionAction;
+  /**
+   * Calendar period the bytes accrue over.
+   */
+  readonly period: AccountingPeriod;
+}
+
+/**
+ * Accepted ingress measured over one period.
+ */
+export interface IngressUsage {
+  /**
+   * Accepted logical bytes measured in the period.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * Inclusive period start.
+   */
+  readonly from: string;
+  /**
+   * When the measurement was taken.
+   */
+  readonly measured_at: string;
+  /**
+   * Whether the measurement may still grow.
+   */
+  readonly provisional: boolean;
+  /**
+   * Exclusive period end.
+   */
+  readonly to: string;
+}
+
+/**
  * A reference position that may carry an embedded child spec.
  *
  * Loaders rewrite `Path` values to `Sibling` values before submitting a request;
@@ -8068,6 +8170,47 @@ export interface OperatorDispatchState {
 export type OperatorDispatchStatus = "pending" | "running" | "retrying" | "delivered" | "failed";
 
 /**
+ * What a platform operator needs to change one tenant's limits: the
+ * operator's own rules at the effective revision, and every source's
+ * budgets beside the use they are measured against.
+ *
+ * Carries limits and byte totals only, never the tenant's files or evidence.
+ * `resources` is the exact body to edit and send back, so rules the operator
+ * does not touch are preserved.
+ */
+export interface OperatorResourcesView {
+  /**
+   * Every source's budgets, those not in effect included.
+   */
+  readonly budgets: readonly ResourceBudgetStatus[];
+  /**
+   * The tenant's display name.
+   */
+  readonly display_name: string;
+  /**
+   * Instant the revision became effective.
+   */
+  readonly effective_from: string;
+  /**
+   * The operator's rules, retention ceilings included.
+   */
+  readonly resources: TenantResourcePolicyV1;
+  /**
+   * Effective revision of the whole tenant policy; the expected revision
+   * of the next write.
+   */
+  readonly revision: TenantPolicyRevisionId;
+  /**
+   * Tenant the rules apply to.
+   */
+  readonly tenant_id: DataTenantId;
+  /**
+   * Latest measured use, whether or not a budget covers it.
+   */
+  readonly usage: ResourceUsage;
+}
+
+/**
  * Group source-list order: recorded_at (server-recorded input time, the default) or inputs.<slot> with .field and [n] selectors naming a sortable key of a source slot that reads a source input. Ties order by recorded_at, then execution ID.
  */
 export type OrderBy = string;
@@ -9786,6 +9929,31 @@ export interface PutTableExpirationRequest {
 }
 
 /**
+ * Replace one source of a tenant's resource rules, guarded by the
+ * effective revision.
+ *
+ * A tenant administrator replaces the tenant's own rules; a platform
+ * operator replaces the separately protected operator rules. Either write
+ * preserves the other source, and a stale `expected_revision` changes
+ * nothing. A tenant administers its retention through the Bifrost table
+ * expiration routes, so its request carries none ([`Self::validate`]); an
+ * operator's request carries its retention ceilings, which cap the
+ * tenant's horizons, and is checked by
+ * [`TenantResourcePolicyV1::validate`] alone.
+ */
+export interface PutTenantResourcesRequest {
+  /**
+   * Revision the caller read; the write is refused once it is replaced.
+   */
+  readonly expected_revision: TenantPolicyRevisionId;
+  /**
+   * Budgets and member limit replacing this source's rules, and for the
+   * operator its retention ceilings.
+   */
+  readonly resources: TenantResourcePolicyV1Input;
+}
+
+/**
  * A reusable query: one read-only statement and its positional bindings.
  *
  * `parameters[i]` binds placeholder `$(i + 1)`. The statement's highest
@@ -10833,6 +11001,68 @@ export type Resource = "cards" | "services" | "destinations" | "connections" | "
  */
 export interface ResourceAnyOf {
   readonly any_of: readonly Resource[];
+}
+
+/**
+ * One source's budget on one resource, as the policy owner evaluates it.
+ */
+export interface ResourceBudgetStatus {
+  /**
+   * Whether admission applies this budget. `false` only for a plan
+   * default an operator budget replaces.
+   */
+  readonly in_effect: boolean;
+  /**
+   * The budget's limit, in bytes.
+   */
+  readonly limit_bytes: number | bigint;
+  /**
+   * Whether this is the budget that limits the resource: of those in
+   * effect, the rejecting one with the least remaining capacity, or the
+   * reporting one when none rejects. At most one per resource.
+   */
+  readonly limiting: boolean;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+  /**
+   * Rule source of the budget.
+   */
+  readonly origin: BudgetOrigin;
+  /**
+   * The ingress budget's period; `null` for object capacity.
+   */
+  readonly period?: AccountingPeriod | null;
+  /**
+   * Resource the budget covers.
+   */
+  readonly resource: BudgetedResource;
+  /**
+   * How the budget stands now.
+   */
+  readonly state: BudgetState;
+}
+
+/**
+ * The latest measured use of each budgeted resource.
+ *
+ * An absent slot is unknown, never zero. Each carries its real measurement
+ * time; a change of policy never resets one.
+ */
+export interface ResourceUsage {
+  /**
+   * Accepted ingress in the current UTC day.
+   */
+  readonly ingress_day?: IngressUsage | null;
+  /**
+   * Accepted ingress in the current UTC month.
+   */
+  readonly ingress_month?: IngressUsage | null;
+  /**
+   * Current retained storage.
+   */
+  readonly storage?: UsageStorage | null;
 }
 
 /**
@@ -13622,6 +13852,40 @@ export interface StepResult {
 export type StepStatus = "succeeded" | "failed" | "skipped";
 
 /**
+ * Budget on current retained standalone-object bytes.
+ *
+ * Has no period: confirmed deletion frees capacity once measurement
+ * refreshes. Bifrost-owned data and metadata files do not count.
+ */
+export interface StorageCapacityBudget {
+  /**
+   * Retained standalone-object bytes allowed.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion: BudgetExhaustionAction;
+}
+
+/**
+ * Budget on current retained standalone-object bytes.
+ *
+ * Has no period: confirmed deletion frees capacity once measurement
+ * refreshes. Bifrost-owned data and metadata files do not count.
+ */
+export interface StorageCapacityBudgetInput {
+  /**
+   * Retained standalone-object bytes allowed.
+   */
+  readonly bytes: number | bigint;
+  /**
+   * What admission does once the budget is exhausted.
+   */
+  readonly on_exhaustion?: BudgetExhaustionAction;
+}
+
+/**
  * The Wyrd subsystem a registered server operation belongs to.
  */
 export type Subsystem = "http" | "verification" | "gateway" | "bifrost" | "otlp";
@@ -13733,6 +13997,26 @@ export interface TableExpirationView {
 }
 
 /**
+ * Retention override for one exact fully qualified Bifrost table.
+ *
+ * `Some(horizon)` selects that horizon; a present rule with `null` explicitly
+ * retains; a table without a rule inherits `default_retention`.
+ */
+export interface TableRetentionRule {
+  /**
+   * Horizon for the table, or `null` to retain it explicitly.
+   */
+  readonly horizon?: ExpirationHorizon | null;
+  /**
+   * Exact fully qualified Bifrost table name; no wildcards.
+   *
+   * The server write path validates the name with the existing Bifrost
+   * table-name owner; this contract checks only that it is not repeated.
+   */
+  readonly table: string;
+}
+
+/**
  * Lifecycle status of a registered Bifrost table.
  */
 export type TableStatus = "Active" | "Deprecated" | "Quarantined";
@@ -13821,6 +14105,79 @@ export interface TenantListResponse {
    * Tenants newest first.
    */
   readonly tenants: readonly ProvisionedTenant[];
+}
+
+/**
+ * Server-minted identity of one immutable tenant policy revision.
+ *
+ * The effective revision pins the tenant's complete evaluated policy,
+ * including protected operator rules, so a change from either source
+ * mints a new one. Distinct from the document's `schema_version`.
+ */
+export type TenantPolicyRevisionId = string;
+
+/**
+ * Resource budgets, Bifrost retention, and the tenant member limit.
+ *
+ * Every field is optional: an absent budget is not configured, an absent
+ * `default_retention` retains, and an absent `member_limit` is unlimited.
+ * Retention applies only to eligible Bifrost tables and never expires Cards
+ * or standalone Files.
+ */
+export interface TenantResourcePolicyV1 {
+  /**
+   * Budget on accepted logical Bifrost ingress per UTC calendar period.
+   */
+  readonly bifrost_ingress?: IngressBudget | null;
+  /**
+   * Horizon for eligible tables without a rule; absent retains.
+   */
+  readonly default_retention?: ExpirationHorizon | null;
+  /**
+   * Most tenant members the provisioning owner admits; absent is
+   * unlimited. Not a byte counter.
+   */
+  readonly member_limit?: number | null;
+  /**
+   * Budget on current retained standalone-object bytes.
+   */
+  readonly object_storage?: StorageCapacityBudget | null;
+  /**
+   * Exact per-table overrides; at most one rule per table.
+   */
+  readonly retention: readonly TableRetentionRule[];
+}
+
+/**
+ * Resource budgets, Bifrost retention, and the tenant member limit.
+ *
+ * Every field is optional: an absent budget is not configured, an absent
+ * `default_retention` retains, and an absent `member_limit` is unlimited.
+ * Retention applies only to eligible Bifrost tables and never expires Cards
+ * or standalone Files.
+ */
+export interface TenantResourcePolicyV1Input {
+  /**
+   * Budget on accepted logical Bifrost ingress per UTC calendar period.
+   */
+  readonly bifrost_ingress?: IngressBudgetInput | null;
+  /**
+   * Horizon for eligible tables without a rule; absent retains.
+   */
+  readonly default_retention?: ExpirationHorizon | null;
+  /**
+   * Most tenant members the provisioning owner admits; absent is
+   * unlimited. Not a byte counter.
+   */
+  readonly member_limit?: number | null;
+  /**
+   * Budget on current retained standalone-object bytes.
+   */
+  readonly object_storage?: StorageCapacityBudgetInput | null;
+  /**
+   * Exact per-table overrides; at most one rule per table.
+   */
+  readonly retention?: readonly TableRetentionRule[];
 }
 
 /**

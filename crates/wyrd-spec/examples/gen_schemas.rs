@@ -155,8 +155,8 @@ use wyrd_spec::storage::{
     UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
 };
 use wyrd_spec::tenant_policy::{
-    PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision, TenantResourcesRevision,
-    UsagePricingDocument, UsagePricingRevision,
+    OperatorResourcesView, PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision,
+    TenantResourcesRevision, UsagePricingDocument, UsagePricingRevision,
 };
 use wyrd_spec::usage::{UsageQuery, UsageReport, UsageSummary};
 use wyrd_spec::vala::BifrostError;
@@ -688,7 +688,8 @@ fn contracts() -> Value {
         (UsageSummary, Spa, Output),
         (TenantPolicyDocument, Sdk, SplitInput),
         (TenantPolicyRevision, Sdk, Output),
-        (PutTenantResourcesRequest, Sdk, SplitInput),
+        (OperatorResourcesView, Spa, Output),
+        (PutTenantResourcesRequest, Both, SplitInput),
         (TenantResourcesRevision, Sdk, Output),
         (UsagePricingDocument, Sdk, SplitInput),
         (UsagePricingRevision, Sdk, Output),

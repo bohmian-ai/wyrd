@@ -28,21 +28,21 @@ use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::gateway::GatewayGovernancePolicy;
 use wyrd_spec::ids::TenantPolicyRevisionId;
 use wyrd_spec::tenant_policy::{
-    PutTenantResourcesRequest, TableRetentionRule, TenantPolicyDocument, TenantPolicyError,
-    TenantPolicyRevision, TenantPolicyV1, TenantResourcesRevision, UsagePricingDocument,
-    UsagePricingRevision, UsagePricingSchedule,
+    OperatorResourcesView, PutTenantResourcesRequest, ResourceUsage, TableRetentionRule,
+    TenantPolicyDocument, TenantPolicyError, TenantPolicyRevision, TenantPolicyV1,
+    TenantResourcesRevision, UsagePricingDocument, UsagePricingRevision, UsagePricingSchedule,
 };
 use wyrd_spec::vala::expiration::ExpirationHorizon;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::tenant_policies::{
-    ResourceWrite, TenantPolicyRow, put_usage_pricing, tenant_policy, usage_pricing_schedule,
-    write_resources,
+    OperatorPolicyRow, ResourceWrite, TenantPolicyRow, operator_policy, put_usage_pricing,
+    tenant_policy, usage_pricing_schedule, write_resources,
 };
 
 use crate::state::PlatformState;
 use wyrd_server_auth::PlatformCaller;
 use wyrd_server_auth::audit;
-use wyrd_server_auth::tenant_policy::unavailable;
+use wyrd_server_auth::tenant_policy::{TenantBudgets, unavailable};
 use wyrd_server_gateway::load_governance;
 use wyrd_server_http::{WyrdErrorResponse, path_rejection};
 
@@ -183,7 +183,10 @@ async fn put_resources(
 }
 
 /// Read one tenant's operator resource rules, retention ceilings included,
-/// at its effective revision.
+/// at its effective revision, beside every source's budgets, which of them
+/// limits each resource, and the latest measured use.
+///
+/// The answer carries limits and byte totals, never the tenant's content.
 ///
 /// # Errors
 /// Returns a stable Wyrd error without `tenants:read`, for no such tenant,
@@ -193,7 +196,8 @@ async fn put_resources(
     path = "/platform/tenants/{tenant_id}/policy",
     params(("tenant_id" = DataTenantId, Path, description = "Tenant whose operator rules to read")),
     responses(
-        (status = 200, description = "The operator's rules at the effective revision", body = TenantResourcesRevision),
+        (status = 200, description = "The operator's rules, every source's budgets and measured use at \
+          the effective revision", body = OperatorResourcesView),
         (status = 400, description = "A path identifier is not a valid UUID \
           (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "Platform session required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
@@ -209,19 +213,41 @@ async fn read_operator_resources(
     State(state): State<PlatformState>,
     wyrd_server_http::HttpPlatformCaller(caller): wyrd_server_http::HttpPlatformCaller,
     tenant_id: Result<Path<DataTenantId>, PathRejection>,
-) -> Result<Json<TenantResourcesRevision>, WyrdErrorResponse> {
+) -> Result<Json<OperatorResourcesView>, WyrdErrorResponse> {
     let Path(tenant) = tenant_id.map_err(|rejection| path_rejection(&rejection))?;
     let authz = platform(&state)?;
     let mut decision = decide(&authz, &caller, &Permission::tenant_read(), tenant).await?;
     let (row, (default_retention, rules)) = operator_sections(&mut decision, tenant).await?;
     decision.commit().await.map_err(unavailable)?;
-    let mut revision = source(row, true)?;
-    revision.resources.default_retention = default_retention;
-    revision.resources.retention = rules
+    let OperatorPolicyRow {
+        entry,
+        effective_from,
+        display_name,
+    } = row;
+    let policy = TenantBudgets::measured(entry)?;
+    let budgets = policy.statuses(Utc::now());
+    let mut resources = policy.operator;
+    resources.default_retention = default_retention;
+    resources.retention = rules
         .into_iter()
         .map(|(table, horizon)| TableRetentionRule { table, horizon })
         .collect();
-    Ok(Json(revision))
+    let usage = policy
+        .snapshot
+        .map_or_else(ResourceUsage::default, |measured| ResourceUsage {
+            ingress_day: measured.ingress_day,
+            ingress_month: measured.ingress_month,
+            storage: measured.storage,
+        });
+    Ok(Json(OperatorResourcesView {
+        tenant_id: tenant,
+        display_name,
+        revision: policy.revision,
+        effective_from,
+        resources,
+        budgets,
+        usage,
+    }))
 }
 
 /// Replace one tenant's operator resource rules when `expected_revision` is
@@ -541,8 +567,8 @@ async fn tenant_sections(
     Err(unavailable("tenant policy kept changing during the read"))
 }
 
-/// The tenant's policy row and operator retention ceilings, as of one
-/// committed revision, as [`tenant_sections`] proves it.
+/// The tenant's rules and measurements and the operator's retention
+/// ceilings, as of one committed revision, as [`tenant_sections`] proves it.
 ///
 /// # Errors
 /// Returns `NotFound` for no such tenant and `ServiceUnavailable` when the
@@ -550,16 +576,16 @@ async fn tenant_sections(
 async fn operator_sections(
     conn: &mut TenantConn<'_>,
     tenant: DataTenantId,
-) -> Result<(TenantPolicyRow, table_expiration::OperatorRetention), WyrdError> {
+) -> Result<(OperatorPolicyRow, table_expiration::OperatorRetention), WyrdError> {
     for _ in 0..SECTION_READ_ATTEMPTS {
-        let row = tenant_policy(conn, tenant)
+        let row = operator_policy(conn, tenant)
             .await
             .map_err(unavailable)?
             .ok_or_else(no_tenant)?;
         let retention = table_expiration::operator_retention(conn, tenant)
             .await
             .map_err(unavailable)?;
-        if still_effective(conn, tenant, row.revision).await? {
+        if still_effective(conn, tenant, row.entry.revision).await? {
             return Ok((row, retention));
         }
     }

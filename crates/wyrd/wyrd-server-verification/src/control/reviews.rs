@@ -117,16 +117,27 @@ pub fn build_reviews_sql(
 }
 
 /// One page of exactly one review's members, each row repeating the
-/// review's facts and the counts of its whole membership.
+/// review's facts and the counts of its whole membership. The page is the
+/// first, the one after the cursor, or the one holding a named execution.
 ///
 /// # Errors
 /// Returns [`WyrdError::Validation`] for a page size outside
-/// `1..=REVIEW_PAGE_MAX`, or a malformed or foreign cursor.
+/// `1..=REVIEW_PAGE_MAX`, a malformed or foreign cursor, or a cursor beside a
+/// named execution.
 pub fn build_members_sql(
     tenant: &str,
     request: &PullRequestReviewMembersRequest,
 ) -> Result<Statement, WyrdError> {
+    /// The order members page in.
+    const ORDER: &str = "verifier_name, verifier_version, verifier_card_uid, execution_id";
+
     let limit = page_limit(request.limit)?;
+    if request.cursor.is_some() && request.execution_id.is_some() {
+        return Err(WyrdError::Validation {
+            message: "`cursor` and `execution_id` each choose a page; send one".to_owned(),
+            details: serde_json::json!({ "field": "execution_id" }),
+        });
+    }
     let mut params = Vec::new();
     let pull_request = pull_request_clause(&mut params, &request.pull_request)?;
     let generation = bind_str(&mut params, request.generation.as_str());
@@ -146,6 +157,27 @@ pub fn build_members_sql(
                 )
             }
         };
+    // Pages hold `limit` members each, so a member's place names its page.
+    let (located, source, continuation) = match request.execution_id {
+        None => (String::new(), "counted", continuation),
+        Some(execution_id) => {
+            let execution_id = bind_str(&mut params, execution_id.to_string());
+            (
+                format!(
+                    ", placed AS (\
+                       SELECT *, CAST(row_number() OVER (ORDER BY {ORDER}) AS BIGINT) - 1 AS place \
+                       FROM counted\
+                     ), located AS (\
+                       SELECT *, coalesce(max(CASE WHEN execution_id = {execution_id} \
+                         THEN place END) OVER (), 0) AS wanted \
+                       FROM placed\
+                     )"
+                ),
+                "located",
+                format!(" WHERE place >= wanted - wanted % {limit}"),
+            )
+        }
+    };
     Ok(Statement::new(
         format!(
             "WITH members AS (\
@@ -162,10 +194,8 @@ pub fn build_members_sql(
                  sum(CASE WHEN admission_disposition = 'refused' THEN 1 ELSE 0 END) \
                    OVER () AS refused \
                FROM members\
-             ) \
-             SELECT * FROM counted{continuation} \
-             ORDER BY verifier_name, verifier_version, verifier_card_uid, execution_id \
-             LIMIT {}",
+             ){located} \
+             SELECT * FROM {source}{continuation} ORDER BY {ORDER} LIMIT {}",
             limit + 1
         ),
         params,

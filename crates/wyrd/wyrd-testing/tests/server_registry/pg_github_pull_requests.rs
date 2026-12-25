@@ -4401,6 +4401,8 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
     // Each review pages its own 50 + 1 members.
     let mut executions = std::collections::BTreeSet::new();
     let mut member_cursor = Value::Null;
+    let mut last_execution = Value::Null;
+    let unknown = wyrd_spec::ids::ExecutionId::new_v7().to_string();
     for generation in [&older, &newer] {
         let select = json!({ "pull_request": pull_request, "generation": generation });
         let (status, first) = as_reader("members", select.clone()).await;
@@ -4419,6 +4421,21 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
             (&json!(2), &json!(49)),
             "counts cover the whole review on every page"
         );
+        // A named execution opens the page that holds it, and pages on from there.
+        for (named, page) in [
+            (&rest["items"][0]["execution_id"], &rest),
+            (&first["items"][49]["execution_id"], &first),
+            (&json!(unknown), &first),
+        ] {
+            let (status, located) = as_reader(
+                "members",
+                json!({ "pull_request": pull_request, "generation": generation, "execution_id": named }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{located}");
+            assert_eq!(&located, page, "{named}");
+        }
+        last_execution = rest["items"][0]["execution_id"].clone();
         let first = first["items"].as_array().expect("items");
         let rest = rest["items"].as_array().expect("items");
         assert_eq!((first.len(), rest.len()), (50, 1));
@@ -4480,6 +4497,11 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
             "members",
             json!({ "pull_request": pull_request, "generation": older, "limit": 51 }),
         ),
+        (
+            "members",
+            json!({ "pull_request": pull_request, "generation": newer, "cursor": member_cursor,
+                    "execution_id": last_execution }),
+        ),
     ] {
         let (status, answer) = as_reader(read, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
@@ -4500,6 +4522,12 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
         ),
         // The last member was refused, so no judgment is read.
         ("members", last, 2, [50, 50]),
+        (
+            "members",
+            json!({ "pull_request": pull_request, "generation": newer, "execution_id": last_execution }),
+            2,
+            [1, 50],
+        ),
     ] {
         for limit in limits {
             if body["cursor"].is_null() {

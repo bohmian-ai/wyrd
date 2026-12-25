@@ -3,7 +3,8 @@
  *
  * The URL either pins one review by its generation or follows the latest. A
  * pinned review reads its history and Verifiers together; the latest is only
- * known from the history, so its Verifiers follow. Choosing a Verifier reads
+ * known from the history, so its Verifiers follow, and what was chosen in an
+ * earlier latest review is dropped once a newer one arrives. Choosing a Verifier reads
  * nothing: its report is a separate read the reader asks for.
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
@@ -55,7 +56,7 @@ function memberOutcome({ admission, execution }: PullRequestReviewMember): { rea
 /** A completed execution is the only one whose report can be read. */
 const previewable = ({ execution }: PullRequestReviewMember) => execution?.status === 'completed' && Boolean(execution.result_id);
 
-export default function PullPage({ route, search }: { readonly route: PullRoute; readonly search: PullSearch }) {
+export default function PullPage({ route, search: requested }: { readonly route: PullRoute; readonly search: PullSearch }) {
   const { tenant, principal_id } = useTenantSession();
   const navigate = useNavigate();
   const recordRecent = useRecordRecent();
@@ -70,11 +71,13 @@ export default function PullPage({ route, search }: { readonly route: PullRoute;
     reviewSearchQueryOptions(tenant, principal_id, {
       scope: { kind: 'pull_request', pull_request: pull },
       limit: LIST_PAGE_ROWS,
-      ...(search.history && { cursor: search.history }),
+      ...(requested.history && { cursor: requested.history }),
     }),
   );
   const reviews = history.data?.items ?? [];
-  const latest = search.history === undefined ? reviews[0]?.generation : undefined;
+  const latest = requested.history === undefined ? reviews[0]?.generation : undefined;
+  const superseded = requested.latest !== undefined && latest !== undefined && requested.latest !== latest;
+  const search: PullSearch = superseded ? {} : requested;
   const generation = search.generation ?? latest;
   const members = useQuery({
     ...reviewMembersQueryOptions(tenant, principal_id, {
@@ -82,22 +85,42 @@ export default function PullPage({ route, search }: { readonly route: PullRoute;
       generation: generation ?? '',
       limit: LIST_PAGE_ROWS,
       ...(search.members && { cursor: search.members }),
+      ...(search.around && { execution_id: search.around }),
     }),
-    enabled: generation !== undefined,
+    // While the history is being read again, the latest review is not known yet.
+    enabled: generation !== undefined && (search.generation !== undefined || !history.isFetching),
   });
   const review = members.data?.review ?? reviews.find((each) => each.generation === generation);
   const items = members.data?.items ?? [];
   const member = items.find(({ execution_id }) => execution_id === search.execution);
 
-  const show = (next: PullSearch) => void navigate({ to: '.', search: next as never, resetScroll: false });
+  /** Following the latest, a choice inside it names it, so it cannot carry over to the next review. */
+  const show = (next: PullSearch) => {
+    const inside = next.members ?? next.around ?? next.execution;
+    const search = { ...next, latest: next.generation === undefined && inside !== undefined ? latest : undefined };
+    void navigate({ to: '.', search: search as never, resetScroll: false });
+  };
+  useEffect(() => {
+    if (superseded) void navigate({ to: '.', search: {} as never, replace: true, resetScroll: false });
+  }, [navigate, superseded]);
+  const refresh = async () => {
+    if (search.generation !== undefined) {
+      await Promise.all([history.refetch(), members.refetch()]);
+      return;
+    }
+    const { data } = await history.refetch();
+    // Another latest review reads its own Verifiers.
+    if (generation !== undefined && data?.items[0]?.generation === generation) await members.refetch({ cancelRefetch: false });
+  };
   /** Another review keeps the page of history it was chosen from and nothing of the previous review. */
   const reviewSearch = (each: PullRequestReview): PullSearch =>
     each.generation === latest ? {} : { generation: each.generation, ...(search.history && { history: search.history }) };
-  const { generation: pinned, history: historyCursor, members: membersCursor } = search;
+  const { generation: pinned, history: historyCursor, members: membersCursor, around } = search;
   const place: PullSearch = {
     ...(pinned && { generation: pinned }),
     ...(historyCursor && { history: historyCursor }),
     ...(membersCursor && { members: membersCursor }),
+    ...(around && { around }),
   };
 
   const name = review ? `${review.full_name} #${route.number}` : `#${route.number}`;
@@ -122,10 +145,7 @@ export default function PullPage({ route, search }: { readonly route: PullRoute;
           size="xs"
           variant="ghost"
           disabled={history.isFetching || members.isFetching}
-          onClick={() => {
-            void history.refetch();
-            if (generation !== undefined) void members.refetch();
-          }}
+          onClick={() => void refresh()}
         >
           <RefreshCw size={14} aria-hidden="true" />
           Refresh
@@ -248,19 +268,19 @@ export default function PullPage({ route, search }: { readonly route: PullRoute;
                     )}
                   </>
                 )}
-                {search.execution === undefined && (membersCursor || page.next_cursor) && (
+                {search.execution === undefined && (membersCursor || around || page.next_cursor) && (
                   <div className={cn(PAD, 'flex items-center gap-2 py-2 text-[13px] text-[var(--muted)]')}>
                     <span role="status" className="mr-auto">
                       {page.items.length} of {page.review.admitted + page.review.refused} Verifiers
                     </span>
-                    <Button type="button" size="xs" disabled={!membersCursor} onClick={() => show({ ...place, members: undefined })}>
+                    <Button type="button" size="xs" disabled={!membersCursor && !around} onClick={() => show({ ...place, members: undefined, around: undefined })}>
                       First page
                     </Button>
                     <Button
                       type="button"
                       size="xs"
                       disabled={!page.next_cursor}
-                      onClick={() => page.next_cursor && show({ ...place, members: page.next_cursor })}
+                      onClick={() => page.next_cursor && show({ ...place, members: page.next_cursor, around: undefined })}
                     >
                       More Verifiers
                     </Button>

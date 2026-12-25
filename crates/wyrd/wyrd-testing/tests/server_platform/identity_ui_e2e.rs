@@ -145,6 +145,7 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Reviews keep completed reports, feedback and Verify in agreement",
     "Reviews open from Verify and an execution at the admitting set",
     "Reviews deny a Repository outside the reader's scope",
+    "Reviews follow a newer review under another policy version",
 ];
 
 /// Active Vitest integration suites under `wyrd-ui/tests/`.

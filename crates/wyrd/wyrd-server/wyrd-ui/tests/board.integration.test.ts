@@ -4142,6 +4142,11 @@ test(
       api.user('cards-reader', [{ role: 'viewer', scope: { card: { family: { kind: 'Repository', name: 'storefront' } } } }]),
     ]);
     const row = (j: Journey, repository: string) => j.page.locator(`tr[data-repository="${repository}"]`);
+    /** Follow the console's own links to the directory, so it answers from whatever the console has kept. */
+    const directory = async (j: Journey) => {
+      await j.page.getByRole('link', { name: 'Review', exact: true }).click();
+      await j.page.getByRole('link', { name: 'Repositories', exact: true }).click();
+    };
 
     await journey(fixture, async (j) => {
       await j.signIn(admin.username, consolePath(tenant, '/repositories'));
@@ -4160,8 +4165,8 @@ test(
       await expect.poll(() => reachable.count(), { timeout: 15_000 }).toBe(2);
       await captureEverywhere(j, 'github-integration', reachable);
 
-      // Reachable is not verifying: without a Card nothing starts.
-      await j.open(consolePath(tenant, '/repositories'));
+      // Reachable is not verifying: without a Card nothing starts. The directory read before connecting is not reused.
+      await directory(j);
       await expect.poll(() => row(j, '5252').getAttribute('data-readiness')).toBe('undeclared');
       await captureEverywhere(j, 'repository-list', row(j, '5252'));
       await row(j, '5252').getByRole('link', { name: 'Declare beta/storefront' }).click();
@@ -4178,7 +4183,6 @@ test(
       await button(j, 'Check again').click();
       await waitVisible(j.page.getByText('This repository has a Card'));
       await j.page.getByRole('link', { name: 'Back to repositories' }).click();
-      await j.page.reload();
       await expect.poll(() => row(j, 'storefront').getAttribute('data-readiness')).toBe('none');
       await api.card(
         'Repository',
@@ -4186,7 +4190,10 @@ test(
         spec([{ verifier: { kind: 'Verifier', name: verifier, version: '1.0.0' }, runs_on: { kind: 'pull_request' } }]),
         '1.1.0',
       );
-      await j.page.reload();
+      await j.page.getByRole('link', { name: 'GitHub connection', exact: true }).click();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => reachable.filter({ hasText: 'beta/storefront' }).innerText()).toContain('Ready');
+      await directory(j);
       await expect.poll(() => row(j, 'storefront').getAttribute('data-readiness')).toBe('ready');
       await waitVisible(row(j, 'storefront').getByText('v1.1.0'));
       await waitVisible(row(j, '5353'));
@@ -4538,7 +4545,22 @@ test(
         await expect.poll(() => j.location().pathname).toBe(executionPath);
       }
 
-      // The Repository's own page previews executions of every version in one filtered page.
+      // A Verifier past the first page opens on the page that holds it, in one read, and leaving it reads nothing.
+      const last = newer[50]!.execution;
+      await j.open(consolePath(tenant, `/verify/executions/${last}`, { tab: 'review' }));
+      const link = j.page.getByRole('link', { name: 'Open this review' });
+      await waitVisible(link);
+      j.recorder.reset();
+      await link.click();
+      await waitVisible(j.page.locator(`[data-open-member="${last}"]`));
+      await button(j, 'All Verifiers').click();
+      await expect.poll(() => memberIds(j)).toEqual([last]);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      await button(j, 'First page').click();
+      await expect.poll(() => memberIds(j)).toEqual(newer.slice(0, 50).map(({ execution }) => execution));
+
+      // The Repository's own page previews executions in one filtered page, each opening its own review.
       j.recorder.reset();
       await j.open(cardPath(tenant, { kind: 'Repository', name: 'policy', version: '1.1.0' }));
       await waitVisible(j.page.locator('[data-readiness="ready"]'));
@@ -4601,6 +4623,78 @@ test(
         expect(seen, hidden).not.toContain(hidden);
       }
       expect(seen).not.toMatch(/"(admitted|refused)":/);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+// Runs last: it reviews the shared pull request again, which the journeys above count twice.
+test(
+  'Reviews follow a newer review under another policy version',
+  async () => {
+    const { fixture, reviews } = reviewsFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const newer = await recordedMembers(api, reviews.newer);
+    const admin = await api.user('review-advance');
+
+    await journey(fixture, async (j) => {
+      // Two choices inside the latest review: its second page, and a Verifier open on it.
+      await j.signIn(admin.username, pullPath(tenant, reviews));
+      await waitVisible(memberRows(j));
+      await button(j, 'More Verifiers').click();
+      await expect.poll(() => memberIds(j)).toEqual([newer[50]!.execution]);
+      await memberRows(j).getByRole('button').click();
+      await waitVisible(j.page.locator(`[data-open-member="${newer[50]!.execution}"]`));
+      await j.recorder.waitForSettled();
+      const chosen = j.page.url();
+
+      const verified_by = ['advisory-review', 'clean-review', 'partial-review'].map((name) => ({
+        verifier: { kind: 'Verifier', name, version: '1.0.0' },
+        runs_on: { kind: 'pull_request' },
+      }));
+      const repository = { provider: 'github', host: reviews.host, repository_id: reviews.repositoryId };
+      await api.card('Repository', 'policy', { ...repository, verified_by }, '1.2.0');
+      const { generation } = (await api.ok('POST', '/integrations/github/pull-requests/reviews', {
+        host: reviews.host,
+        repository_id: reviews.repositoryId,
+        number: reviews.number,
+      })) as { generation: string };
+      await expect.poll(async () => (await recordedMembers(api, generation)).length, { timeout: 30_000 }).toBe(3);
+      const newest = (await recordedMembers(api, generation)).map(({ execution }) => execution);
+
+      // Refresh finds the newer review first, then reads only its Verifiers, from their first page.
+      j.recorder.reset();
+      await button(j, 'Refresh').click();
+      await expect.poll(() => shownReview(j)).toBe(generation);
+      await expect.poll(() => memberIds(j)).toEqual(newest);
+      await j.recorder.waitForSettled();
+      expect(reviewReads(j)).toEqual({ history: 1, members: 1, details: 0, feedback: 0 });
+      expect(j.location().search).toBe('');
+
+      // The address of a choice in the earlier review follows the latest instead of failing.
+      await j.open(chosen);
+      await expect.poll(() => memberIds(j), { timeout: 15_000 }).toEqual(newest);
+      expect(await shownReview(j)).toBe(generation);
+
+      // Whichever version is open, its preview is the newest executions of both, each under its own review.
+      const newestEight = () =>
+        api.rows(
+          "SELECT i.execution_id, r.generation, r.repository_policy_ref['version'] AS version " +
+            'FROM bifrost.verification.execution_inputs i JOIN bifrost.github.pull_request_reviews r ON r.execution_id = i.execution_id ' +
+            'ORDER BY i.recorded_at DESC, i.execution_id DESC LIMIT 8',
+        );
+      const versions = async () => (await newestEight()).map(([, , version]) => String(version)).toSorted();
+      await expect.poll(versions, { timeout: 30_000 }).toEqual([...Array(5).fill('1.1.0'), ...Array(3).fill('1.2.0')]);
+      const expected = (await newestEight()).map(([execution, set]) =>
+        pullPath(tenant, reviews, { generation: set, execution, around: execution }),
+      );
+      for (const version of ['1.1.0', '1.2.0']) {
+        await j.open(cardPath(tenant, { kind: 'Repository', name: 'policy', version }));
+        const links = j.page.locator('table[aria-label="Review executions"] tbody a[href*="/pulls/"]');
+        await waitVisible(links);
+        expect(await attributes(links, 'href'), version).toEqual(expected);
+      }
     });
   },
   CASE_TIMEOUT,

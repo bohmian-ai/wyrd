@@ -296,9 +296,11 @@ export const queryKeys = {
   reviewSearch: (tenantKey: string, viewerId: string, req: SearchPullRequestReviewsRequest) =>
     ['tenant', tenantKey, viewerId, 'reviews', 'search', req] as const,
   reviewMembers: (tenantKey: string, viewerId: string, req: PullRequestReviewMembersRequest) =>
-    ['tenant', tenantKey, viewerId, 'reviews', 'members', req.pull_request, req.generation, req.cursor ?? ''] as const,
+    ['tenant', tenantKey, viewerId, 'reviews', 'members', req] as const,
   githubConnection: (tenantKey: string, viewerId: string) =>
     ['tenant', tenantKey, viewerId, 'integrations', 'github'] as const,
+  /** Every cached repository list; connecting GitHub or declaring a Card changes them all. */
+  repositoriesPrefix: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'repositories'] as const,
   repositories: (tenantKey: string, viewerId: string, query: ListRepositoriesRequest) =>
     ['tenant', tenantKey, viewerId, 'repositories', query] as const,
   executionState: (tenantKey: string, viewerId: string, executionId: string, resultId: string | null) =>

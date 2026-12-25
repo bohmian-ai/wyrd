@@ -6,13 +6,13 @@
  */
 import type { ReactNode } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, RefreshCw } from 'lucide-react';
 import { CardLink } from '@spa/components/CardLink';
 import { ReadState } from '@spa/components/FacetRail';
 import { CodeBlock } from '@spa/components/ui/CodeBlock';
 import { Button, LINK, Notice, StatusBadge, cn } from '@spa/components/ui/core';
-import { githubConnectionQueryOptions, repositoriesQueryOptions } from '@spa/lib/queries';
+import { githubConnectionQueryOptions, queryKeys, repositoriesQueryOptions } from '@spa/lib/queries';
 import { TopBarTitle, useTenantSession } from '@spa/routes/tenant/TenantLayout';
 
 const WYRD_TOML = `# wyrd.toml at the repository root. provider, host and repository_id
@@ -26,6 +26,7 @@ runs_on = { kind = "pull_request" }
 
 export default function DeclarePage({ repositoryId }: { readonly repositoryId: string }) {
   const { tenant, principal_id } = useTenantSession();
+  const client = useQueryClient();
   const base = `/t/${encodeURIComponent(tenant)}`;
   const connection = useQuery(githubConnectionQueryOptions(tenant, principal_id));
   const repository = connection.data?.repositories.find((each) => each.repository_id === repositoryId);
@@ -95,7 +96,11 @@ export default function DeclarePage({ repositoryId }: { readonly repositoryId: s
                 </ol>
               )}
               <div className="flex flex-wrap gap-3">
-                <Button type="button" disabled={declared.isFetching} onClick={() => void declared.refetch()}>
+                <Button
+                  type="button"
+                  disabled={declared.isFetching}
+                  onClick={() => void client.invalidateQueries({ queryKey: queryKeys.repositoriesPrefix(tenant, principal_id) })}
+                >
                   <RefreshCw size={14} aria-hidden="true" />
                   Check again
                 </Button>

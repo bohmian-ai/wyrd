@@ -11590,6 +11590,11 @@ export interface PullRequestReviewMembersRequest {
    */
   readonly cursor?: string | null;
   /**
+   * Open the page holding this execution instead of the first, or the first
+   * when the review holds no readable such member. Excludes `cursor`.
+   */
+  readonly execution_id?: ExecutionId | null;
+  /**
    * The exact review; there is no implicit latest.
    */
   readonly generation: string;

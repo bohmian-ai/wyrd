@@ -1080,11 +1080,19 @@ export interface PullRoute {
   readonly number: number;
 }
 
-/** What one pull request's page shows; without `generation` it follows the latest review. */
+/**
+ * What one pull request's page shows; without `generation` it follows the
+ * latest review. A choice made inside a review names that review, as
+ * `generation` or, while following, as `latest`: it means nothing in another.
+ */
 export interface PullSearch {
   generation?: string;
+  latest?: string;
   history?: string;
+  /** The page of Verifiers after this cursor. */
   members?: string;
+  /** The page of Verifiers holding this execution. */
+  around?: string;
   execution?: string;
   report?: 1;
   finding?: string;
@@ -1103,8 +1111,10 @@ export function parsePullSearch(raw: RawSearch): SearchResult<PullSearch> {
   return attempt(() => {
     const search = closed<PullSearch>(raw, {
       generation: text(raw, 'generation'),
+      latest: text(raw, 'latest'),
       history: cursor(raw, 'history'),
       members: cursor(raw, 'members'),
+      around: uuid(raw, 'around'),
       execution: uuid(raw, 'execution'),
       report: setFlag(raw, 'report'),
       finding: text(raw, 'finding'),
@@ -1112,6 +1122,12 @@ export function parsePullSearch(raw: RawSearch): SearchResult<PullSearch> {
     });
     // The latest review is on the first page, so an older page keeps the review it was opened beside.
     if (search.history !== undefined && search.generation === undefined) refuse('history', 'needs `generation`.');
+    if (search.generation !== undefined && search.latest !== undefined) refuse('latest', 'excludes `generation`.');
+    if (search.members !== undefined && search.around !== undefined) refuse('around', 'excludes `members`.');
+    const reviewed = search.generation ?? search.latest;
+    for (const field of ['members', 'around', 'execution'] as const) {
+      if (search[field] !== undefined && reviewed === undefined) refuse(field, 'needs `generation` or `latest`.');
+    }
     if (search.report !== undefined && search.execution === undefined) refuse('report', 'needs `execution`.');
     if (search.finding !== undefined && search.report === undefined) refuse('finding', 'needs `report=1`.');
     if (search.feedbackCursor !== undefined && search.finding === undefined) refuse('feedbackCursor', 'needs `finding`.');

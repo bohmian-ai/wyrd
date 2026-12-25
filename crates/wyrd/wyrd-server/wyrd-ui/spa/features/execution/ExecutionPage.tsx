@@ -76,7 +76,7 @@ import type {
   VerifierSpec,
   VerifySearchResponse,
 } from '@spa/generated/contracts';
-import { PullLink } from '@spa/features/reviews/links';
+import { PullLink, memberSearch } from '@spa/features/reviews/links';
 import { fmtBytes, fmtCode, fmtDuration, fmtShortId } from '@spa/lib/format';
 import { languageOfPath, quoteRanges } from '@spa/lib/highlight';
 import {
@@ -2001,7 +2001,7 @@ export default function ExecutionPage({
                       repository_id: reviewQuery.data.repository_id,
                       number: reviewQuery.data.pr_number,
                     }}
-                    search={{ generation: reviewQuery.data.generation, execution: executionId }}
+                    search={memberSearch(reviewQuery.data.generation, executionId)}
                   >
                     Open this review
                   </PullLink>

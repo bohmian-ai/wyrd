@@ -30,13 +30,19 @@ const STATES = {
 
 export default function IntegrationsPage() {
   const { tenant, principal_id, permissions } = useTenantSession();
+  const client = useQueryClient();
   const connection = useQuery(githubConnectionQueryOptions(tenant, principal_id));
+  // GitHub changes the installation in its own tab, and with it which repositories are reachable.
+  const refresh = async () => {
+    await connection.refetch();
+    await client.invalidateQueries({ queryKey: queryKeys.repositoriesPrefix(tenant, principal_id) });
+  };
   const manages = holdsPermission(permissions, 'github_connections:write');
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageBand title="GitHub" detail="Pull request verification">
         {connection.data && <StatusBadge {...STATES[connection.data.state]}>{STATES[connection.data.state].label}</StatusBadge>}
-        <Button type="button" size="xs" disabled={connection.isFetching} onClick={() => void connection.refetch()}>
+        <Button type="button" size="xs" disabled={connection.isFetching} onClick={() => void refresh()}>
           <RefreshCw size={14} aria-hidden="true" />
           Refresh
         </Button>
@@ -95,7 +101,7 @@ function Connected({ view, manages }: { readonly view: GithubConnectionView; rea
       setConfirming(false);
       client.setQueryData(githubConnectionQueryOptions(tenant, principal_id).queryKey, left);
       // Readiness and reachability both follow the connection.
-      void client.invalidateQueries({ queryKey: queryKeys.repositories(tenant, principal_id, {}).slice(0, -1) });
+      void client.invalidateQueries({ queryKey: queryKeys.repositoriesPrefix(tenant, principal_id) });
     },
   });
   const base = `/t/${encodeURIComponent(tenant)}`;

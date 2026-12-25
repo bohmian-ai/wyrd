@@ -1967,6 +1967,12 @@ async fn verify_review_plans(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) {
+    const MEMBER_ORDER: [&str; 4] = [
+        "verifier_name ASC",
+        "verifier_version ASC",
+        "verifier_card_uid ASC",
+        "execution_id ASC",
+    ];
     let tenant = caller.data_tenant_id.to_string();
     let pull_request = ReviewedPullRequest {
         host: "github.com".to_owned(),
@@ -1984,16 +1990,20 @@ async fn verify_review_plans(
         )
         .expect("review statement")
     };
-    let members = build_members_sql(
-        &tenant,
-        &PullRequestReviewMembersRequest {
-            pull_request: pull_request.clone(),
-            generation: "generation-1".to_owned(),
-            limit: Some(50),
-            cursor: None,
-        },
-    )
-    .expect("member statement");
+    let members = |execution_id| {
+        build_members_sql(
+            &tenant,
+            &PullRequestReviewMembersRequest {
+                pull_request: pull_request.clone(),
+                generation: "generation-1".to_owned(),
+                limit: Some(50),
+                cursor: None,
+                execution_id,
+            },
+        )
+        .expect("member statement")
+    };
+    let (first_page, located_page) = (members(None), members(Some(ExecutionId::new_v7())));
     let selected: &[&str] = &["repository_id", "pr_number"];
     for (label, statement, equals, ranged) in [
         (
@@ -2004,13 +2014,21 @@ async fn verify_review_plans(
         ),
         (
             "history",
-            list(ReviewScope::PullRequest { pull_request }),
+            list(ReviewScope::PullRequest {
+                pull_request: pull_request.clone(),
+            }),
             selected,
             false,
         ),
         (
             "members",
-            members,
+            first_page,
+            &["repository_id", "pr_number", "generation"][..],
+            false,
+        ),
+        (
+            "located members",
+            located_page,
             &["repository_id", "pr_number", "generation"][..],
             false,
         ),
@@ -2038,13 +2056,21 @@ async fn verify_review_plans(
                     );
                 }
             }
+            let nodes = || paths.iter().filter_map(|path| path.last());
+            // Numbering one review's members already orders them, so that page
+            // only stops at its limit.
+            let numbered = label == "located members";
             assert!(
-                paths.iter().filter_map(|path| path.last()).any(|node| {
+                nodes().any(|node| {
                     ["Sort", "TopK"]
                         .iter()
                         .any(|name| node.operator.contains(name))
-                        && fetches(&node.attrs, 51)
-                }),
+                        && if numbered {
+                            orders_by(&node.attrs, &MEMBER_ORDER)
+                        } else {
+                            fetches(&node.attrs, 51)
+                        }
+                }) && nodes().any(|node| fetches(&node.attrs, 51)),
                 "{layer} {label} is not ordered within its page: {root:#?}"
             );
         }

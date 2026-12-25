@@ -57,3 +57,19 @@ Browser journeys are in `tests/board.integration.test.ts`. The review journeys u
 | `WYRD_REQUIRE_SPA=1 mise exec -- cargo clippy --locked -p wyrd-testing --test server_platform --test server_registry --test server_transport --test server_verification --no-deps -- -D warnings` | passed |
 | `mise run codegen:check`, `mise run ui:check`, `mise run fmt:check` | passed |
 | `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_BOARD_SUITE=account 'WYRD_UI_BOARD_FILTER=^(Repositories\|Reviews\|Registry exact\|Gateway pages) ?' mise run test:board:ui` | 8 passed |
+
+### Review round 1 corrections (on `3efb0a64b`)
+
+1. **Refresh with a newer review.** Following the latest, Refresh reads the history first and then only the latest review's Verifiers. A choice made inside a review now names that review in the URL (`latest=` while following), so a cursor, open Verifier or report from an earlier review is dropped, including from a saved address. `Reviews follow a newer review under another policy version` admits a third review while the second page is open: one history read, one member read, and an empty query string.
+2. **Stale directory.** Refresh on Integrations, Check again on the declare page and Disconnect invalidate every cached repository list. The connection journey now moves through console links with no reload.
+3. **Member 51.** The members read takes an optional `execution_id` and answers with the page holding it, in the same single membership statement. It excludes `cursor`, and an unknown or unreadable execution opens the first page. Execution and Repository preview links use it. The journey opens member 51 from its execution in one read; `typed_review_reads_keep_each_review_apart_within_budget` compares located pages with cursor pages and holds the statement budget at 1 and 50 rows, and the plan test covers the statement.
+4. **Cross-version preview.** The same new journey reviews under `policy@1.2.0` after `1.1.0`. Opened from either version, the preview links equal the eight newest recorded executions: three of `1.2.0` and five of `1.1.0`.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey server_verification 'test(verify_statements_bound_every_scan_and_sort)'` | passed |
+| `mise run dev:journey server_registry 'test(typed_review_reads_keep_each_review_apart_within_budget)'` | passed |
+| `mise run dev:lint wyrd-spec`, `mise run dev:lint wyrd-server-verification` | passed |
+| `WYRD_REQUIRE_SPA=1 mise exec -- cargo clippy --locked -p wyrd-testing --test server_platform --test server_registry --test server_verification --no-deps -- -D warnings` | passed |
+| `mise run codegen:check`, `mise run ui:check`, `mise run fmt:check` | passed |
+| `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_BOARD_SUITE=account 'WYRD_UI_BOARD_FILTER=^(Repositories\|Reviews) ?' mise run test:board:ui` | 7 passed |

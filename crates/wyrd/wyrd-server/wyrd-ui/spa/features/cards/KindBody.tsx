@@ -30,7 +30,7 @@ import type {
   VerifierSpec,
 } from '@spa/generated/contracts';
 import { READINESS } from '@spa/features/repositories/readiness';
-import { PullLink } from '@spa/features/reviews/links';
+import { PullLink, memberSearch } from '@spa/features/reviews/links';
 import { fmtBytes, fmtCode, fmtNumber, fmtShortId, fmtYaml } from '@spa/lib/format';
 import { narrowSpec } from '@spa/lib/http';
 import { PULLS_DEFAULT_RANGE_MS, VERIFY_DEFAULT_RANGE_MS, type CardSearch, type VerifySearch } from '@spa/lib/investigation';
@@ -1003,7 +1003,7 @@ function ReviewExecutions({ repository }: { readonly repository: string }) {
                   {row.pr_number != null && row.review_set && row.review_host && row.review_repository_id ? (
                     <PullLink
                       pull={{ host: row.review_host, repository_id: row.review_repository_id, number: row.pr_number }}
-                      search={{ generation: row.review_set, execution: row.execution_id }}
+                      search={memberSearch(row.review_set, row.execution_id)}
                       className="text-[13px]"
                     >
                       #{row.pr_number}

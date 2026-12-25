@@ -118,6 +118,10 @@ pub struct PullRequestReviewMembersRequest {
     /// Opaque cursor from the previous page of the same review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Open the page holding this execution instead of the first, or the first
+    /// when the review holds no readable such member. Excludes `cursor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<ExecutionId>,
 }
 
 /// Whether admission accepted a Verifier execution.

@@ -132,6 +132,31 @@ impl Journey {
         if let Some(kms) = kms {
             builder = builder.with_kms_for_test(kms);
         }
+        Self::boot(builder, upstream, catalog).await
+    }
+
+    /// Boots like [`Self::start`] with the smallest Scribe outbox a server
+    /// accepts, so a journey fills its staging share with a few calls.
+    ///
+    /// # Panics
+    /// Panics when startup, role seeding, bootstrap, or token exchange fails.
+    pub async fn start_with_smallest_outbox() -> Self {
+        let upstream = MockServer::start().await;
+        let builder = Self::builder(&upstream, None).with_scribe_outbox_capacity_for_test(
+            WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY,
+        );
+        Self::boot(builder, upstream, None).await
+    }
+
+    /// Starts `builder`'s server and provisions the journey's principals.
+    ///
+    /// # Panics
+    /// Panics when startup, role seeding, bootstrap, or token exchange fails.
+    async fn boot(
+        builder: WyrdTestServerBuilder,
+        upstream: MockServer,
+        catalog: Option<Url>,
+    ) -> Self {
         let server = Box::pin(builder.start_bound())
             .await
             .expect("test server starts");

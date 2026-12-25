@@ -603,8 +603,10 @@ limitations. Simplified stored samples use Run/name/value/observed_at plus
 sequence/ordinal ties. get_run supplies enabled state/limitations; charts use
 existing authenticated Bifrost queries with optional name/observation bounds,
 bounded pages and deterministic observed_at/sequence/ordinal ordering. Native
-outputs use that same query machinery; no hardware-only endpoint or UI-owned
-tracking stream is added. The console uses paged typed reads, loaded-data
+outputs use that same query machinery; the console's typed
+`runs/{runId}/hardware` endpoint reads through Bifrost so built-in SQL stays
+out of TypeScript, and no separate tracking stream or UI-owned store is added.
+The console uses paged typed reads, loaded-data
 reuse, lazy previews, cancellation and targeted refresh.
 
 ### Console reads

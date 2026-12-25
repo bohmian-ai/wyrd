@@ -111,8 +111,7 @@ impl WyrdGatewayCaller for ServerWyrdGatewayCaller {
     /// the call returns. Its deadline is fixed before the wait and bounds the
     /// gateway's snapshot, authorization, and routing as well, so no
     /// admission step restarts it and a call admitted to its lane reaches the
-    /// provider with that same deadline; it never waits for a capture slot. The
-    /// request is projected before admission, so an unservable dialect
+    /// provider with that same deadline. The request is projected before admission, so an unservable dialect
     /// reaches no gateway decision. The gateway evaluates and audits the captured caller's invoke permission
     /// for the requested model and every fallback candidate. Its cancellation
     /// is a child of `cancellation`; the gateway owns any settlement that

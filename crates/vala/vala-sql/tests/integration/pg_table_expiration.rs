@@ -379,7 +379,16 @@ mod pg_tests {
             .await
             .expect("tenant connection");
         let (read, log) = StatementLog::capture(operator_retention(&mut conn, mine)).await;
-        assert_eq!(read.expect("read"), (Some(sixty), rules.clone()));
+        let (revision, ceilings) = read.expect("read");
+        assert_eq!(ceilings, (Some(sixty), rules.clone()));
+        let effective: uuid::Uuid = sqlx::query_scalar(
+            "SELECT revision FROM wyrd.tenant_policies WHERE data_tenant_id = $1",
+        )
+        .bind(mine.as_uuid())
+        .fetch_one(fixture.operator_pool().pool())
+        .await
+        .expect("policy revision");
+        assert_eq!(revision, Some(effective), "ceilings name their revision");
         assert_eq!(log.count(""), 1, "a ceiling read is one statement");
         assert_eq!(
             stored_retention(&mut conn, "bifrost.datasets.events")
@@ -409,8 +418,8 @@ mod pg_tests {
             .expect("tenant connection");
         assert_eq!(
             operator_retention(&mut theirs, mine).await.expect("read"),
-            (None, Vec::new()),
-            "RLS hides another tenant's ceilings"
+            (None, (None, Vec::new())),
+            "RLS hides another tenant's ceilings and revision"
         );
         drop(theirs);
 
@@ -435,7 +444,10 @@ mod pg_tests {
             .await
             .expect("clear ceilings");
         assert_eq!(
-            operator_retention(&mut operator, mine).await.expect("read"),
+            operator_retention(&mut operator, mine)
+                .await
+                .expect("read")
+                .1,
             (None, Vec::new())
         );
         operator.commit().await.expect("commit");

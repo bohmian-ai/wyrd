@@ -75,6 +75,12 @@ impl SpaAssets {
                 "/t/{tenantKey}/settings/account",
                 get(serve_tenant_document),
             )
+            .route("/t/{tenantKey}/settings/people", get(serve_tenant_document))
+            .route("/t/{tenantKey}/settings/roles", get(serve_tenant_document))
+            .route(
+                "/t/{tenantKey}/settings/service-accounts",
+                get(serve_tenant_document),
+            )
             .route(
                 "/t/{tenantKey}/settings/sign-in",
                 get(serve_tenant_document),
@@ -737,6 +743,9 @@ mod tests {
             "/t/acme/repositories",
             "/t/acme/repositories/declare/4242",
             "/t/acme/settings/integrations",
+            "/t/acme/settings/people",
+            "/t/acme/settings/roles",
+            "/t/acme/settings/service-accounts",
             "/t/acme/settings/sign-in",
             "/t/acme/settings/secrets",
             "/t/acme/settings/expiration",

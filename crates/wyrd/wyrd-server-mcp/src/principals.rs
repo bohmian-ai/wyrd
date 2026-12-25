@@ -471,6 +471,7 @@ impl WyrdMcpHandler {
                         state(),
                         caller,
                         Ok(Path((IgnoredAny, args.role))),
+                        axum::http::HeaderMap::new(),
                         Ok(Json(body)),
                     )
                     .await,

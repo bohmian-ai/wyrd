@@ -1177,6 +1177,24 @@ export function useSettled(value: string): string {
   return settled;
 }
 
+/**
+ * Text typed into a search box whose applied value lives in the URL: `apply`
+ * runs once typing pauses, and a navigation elsewhere replaces what was typed.
+ */
+export function useSearchText(applied: string | undefined, apply: (q: string | undefined) => void) {
+  const [text, setText] = useState(applied ?? '');
+  const [shown, setShown] = useState(applied);
+  if (applied !== shown) {
+    setShown(applied);
+    if ((applied ?? '') !== text.trim()) setText(applied ?? '');
+  }
+  const settled = useSettled(text);
+  useEffect(() => {
+    if (settled === text && settled.trim() !== (applied ?? '')) apply(settled.trim() || undefined);
+  }, [settled]);
+  return [text, setText] as const;
+}
+
 /* ── Lifecycle ─────────────────────────────────────────────────────────── */
 
 const LIVE_INTERVAL_MS = 10_000;

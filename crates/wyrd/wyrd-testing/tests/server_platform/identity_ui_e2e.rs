@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use wyrd_auth_oidc::{ClientAuth, IssuerConfigResolver as _, TrustedIssuer};
 use wyrd_kms::{SecretContext, SecretPurpose, SecretScope};
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_sql::queries::gateway::gateway_credential_secret;
 use wyrd_sql::queries::operator_connections::{get_connection, list_connections};
 use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
@@ -85,6 +86,10 @@ const ACCOUNT_CORE_CASES: &[&str] = &[
     "Data expiration sets and clears one table rule with one request each and rereads nothing",
     "Secrets adds, replaces, renews and revokes a provider key without ever showing its value",
     "Settings security studies hold at 1280, 1440, and 390 in both themes",
+    "A viewer reads People on the next request after an administrator grants a scoped role",
+    "Service accounts are created with or without one scoped role and refresh their counts once",
+    "Role pickers reach roles past the first page of 50",
+    "Access studies hold at 1280, 1440, and 390 in both themes",
 ];
 
 /// Provider-dependent Account cases run under `test:identity:ui`.
@@ -137,6 +142,7 @@ const BOARD_INVESTIGATION_CASES: &[&str] = &[
     "Gateway overview frozen window and independent sections",
     "Gateway controls independent drafts and principal budgets",
     "Gateway controls two waves, exact amounts and newer edits",
+    "Gateway capture records exactly the chosen content of later calls",
     "Gateway pages at every width and theme",
     "Gateway deployments and negotiated prices",
     "Repositories connect through GitHub to a declared Card",
@@ -320,6 +326,7 @@ const PLATFORM_CASES: &[&str] = &[
     "a platform read that keeps failing offers a retry",
     "an operator hands over, replaces, mails and resends a first administrator's invitation",
     "platform directories page, filter and administer from one bounded read",
+    "a platform operator raises a workspace's limit without resetting its use",
     "a shared provider is offered only after its exact revision is tested and turned on",
     "configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view",
     "unconfigured telemetry: the page says so and reads nothing more",
@@ -2696,8 +2703,9 @@ async fn board_ui_journey() {
 /// browser meets the server's real five-minute and expiry rules without
 /// waiting for them. `POST /telemetry/{what}` withdraws (`off`) or gives back
 /// (`on`) every platform grant's telemetry read, so a refusal is the server's
-/// own. Loopback and test-only.
-fn serve_platform_clock(listener: tokio::net::TcpListener, pool: sqlx::PgPool) {
+/// own. `POST /quota/{tenant}` puts a tenant at its plan's 5 GiB monthly
+/// ingress as measured now. Loopback and test-only.
+fn serve_platform_clock(listener: tokio::net::TcpListener, operator: wyrd_sql::OperatorPool) {
     async fn change(pool: sqlx::PgPool, statement: &'static str) -> axum::http::StatusCode {
         let changed = sqlx::query(statement)
             .execute(&pool)
@@ -2709,6 +2717,7 @@ fn serve_platform_clock(listener: tokio::net::TcpListener, pool: sqlx::PgPool) {
         );
         axum::http::StatusCode::NO_CONTENT
     }
+    let pool = operator.pool().clone();
     let sessions = pool.clone();
     let age = move |axum::extract::Path(what): axum::extract::Path<String>| {
         let statement = match what.as_str() {
@@ -2743,10 +2752,74 @@ fn serve_platform_clock(listener: tokio::net::TcpListener, pool: sqlx::PgPool) {
         };
         change(pool, statement)
     };
+    let quota = move |axum::extract::Path(tenant): axum::extract::Path<DataTenantId>| async move {
+        hold_at_plan(&operator, tenant).await;
+        axum::http::StatusCode::NO_CONTENT
+    };
     let app = axum::Router::new()
+        .route("/quota/{tenant}", axum::routing::post(quota))
         .route("/age/{what}", axum::routing::post(age))
         .route("/telemetry/{what}", axum::routing::post(telemetry));
     tokio::spawn(async move { axum::serve(listener, app).await });
+}
+
+/// Grants `tenant` a plan of 5 GiB monthly ingress and 1 GiB storage, and
+/// records 5 GiB of ingress this month, measured now.
+///
+/// # Panics
+/// Panics when a write fails.
+async fn hold_at_plan(operator: &wyrd_sql::OperatorPool, tenant: DataTenantId) {
+    use wyrd_sql::queries::tenant_policies::{
+        IngressBudgetWrite, ResourceWrite, operator_policy, sync_tenant_ingress_budget_usage,
+        write_resources,
+    };
+
+    const GIB: u64 = 1 << 30;
+    let now = chrono::Utc::now();
+    let [(day, _), (month, _)] = [
+        AccountingPeriod::CalendarDayUtc,
+        AccountingPeriod::CalendarMonthUtc,
+    ]
+    .map(|period| period.bounds(now).expect("period bounds"));
+    sync_tenant_ingress_budget_usage(
+        operator,
+        uuid::Uuid::now_v7(),
+        &[IngressBudgetWrite {
+            data_tenant_id: tenant.as_uuid(),
+            period_kind: "calendar_month_utc",
+            period_start: month,
+            bytes: i64::try_from(5 * GIB).expect("fits"),
+        }],
+        day,
+        month,
+    )
+    .await
+    .expect("the month's ingress is recorded");
+    let plan = serde_json::from_value(json!({
+        "bifrost_ingress": {
+            "period": "calendar_month_utc", "bytes": 5 * GIB, "on_exhaustion": "reject",
+        },
+        "object_storage": { "bytes": GIB, "on_exhaustion": "reject" },
+    }))
+    .expect("the plan decodes");
+    let mut conn = operator
+        .begin_platform_audited()
+        .await
+        .expect("an operator connection opens");
+    let current = operator_policy(&mut conn, tenant)
+        .await
+        .expect("the policy reads")
+        .expect("the tenant has a policy");
+    write_resources(
+        &mut conn,
+        tenant,
+        current.entry.revision,
+        ResourceWrite::Plan(&plan),
+    )
+    .await
+    .expect("the plan writes")
+    .expect("the revision is current");
+    conn.commit().await.expect("the plan commits");
 }
 
 /// The replicas [`fleet_backend`] answers for.
@@ -3047,7 +3120,7 @@ async fn platform_ui_journey() {
             .local_addr()
             .expect("the platform clock has an address")
     );
-    serve_platform_clock(clock, srv.operator_pool().pool().clone());
+    serve_platform_clock(clock, srv.operator_pool());
     let operator = operator_token(&srv, &origin).await;
     let observed_http = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let observed_grpc = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));

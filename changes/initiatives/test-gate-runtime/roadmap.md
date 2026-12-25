@@ -4,7 +4,7 @@ Status: finalized
 
 **[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification.
 
-**[CI recovery](../../active/ci-recovery/spec.md) closed on December 25, 2026 under a maintainer waiver.** The [landed evidence](#landed-evidence) has the runs, coverage, cost and open failures. The packet stays active until its final change review. [Selection](#2-selection) is next.
+**[CI recovery](../../completed/2026/ci-recovery.md) closed on December 25, 2026 under a maintainer waiver.** The [landed evidence](#landed-evidence) has the runs, coverage, cost and open failures. [Selection](#2-selection) is next.
 
 ## How to use this roadmap
 
@@ -26,7 +26,7 @@ Land each independently verified repair as soon as its outcome is proven. Follow
 
 ### Landed evidence
 
-[TASK-009](../../active/ci-recovery/tasks/TASK-009-nightly-and-recovery-exit.md#execution-record) holds the full record.
+The [completion record](../../completed/2026/ci-recovery.md) holds the full record.
 
 - **Repairs.** PRs [#253](https://github.com/bohmian-ai/wyrd/pull/253), [#254](https://github.com/bohmian-ai/wyrd/pull/254), [#255](https://github.com/bohmian-ai/wyrd/pull/255), [#256](https://github.com/bohmian-ai/wyrd/pull/256), [#257](https://github.com/bohmian-ai/wyrd/pull/257), [#258](https://github.com/bohmian-ai/wyrd/pull/258), [#259](https://github.com/bohmian-ai/wyrd/pull/259), [#260](https://github.com/bohmian-ai/wyrd/pull/260) and [#276](https://github.com/bohmian-ai/wyrd/pull/276) are on `main`.
 - **Normal PR CI passed.** Full runs [51780746690](https://github.com/bohmian-ai/wyrd/actions/runs/51780746690) (tree of `b78fdb0316`) and [51716181998](https://github.com/bohmian-ai/wyrd/actions/runs/51716181998) (tree of `f671ec7e72`) each passed all 19 required jobs, including SDK platforms and images.

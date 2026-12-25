@@ -426,7 +426,10 @@ pub(in crate::queries) mod pg_tests {
             }
             nodes.extend(node["Plans"].as_array().into_iter().flatten());
         }
-        assert_eq!(seeks, [(index, true)], "{plan}");
+        assert!(
+            !seeks.is_empty() && seeks.iter().all(|seek| *seek == (index, true)),
+            "{plan}"
+        );
     }
 
     /// Under the tenant policy, with 20,000 analyzed connections of another

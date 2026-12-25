@@ -3,6 +3,7 @@
 //! [`service::VerificationControl`] owns the operations; HTTP and MCP are thin
 //! projections of it.
 
+pub mod deliveries;
 pub mod reviews;
 pub mod routes;
 pub mod search;

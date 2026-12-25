@@ -30,23 +30,33 @@ use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeWrite};
 use wyrd_server_registry::cards::resolve::ReactionResources;
 use wyrd_server_registry::cards::service::declare_card;
+use wyrd_server_verification::engines::EngineOutcome;
 use wyrd_server_verification::hosted::HostedLimits;
 use wyrd_server_verification::hosted::publications::{Publications, PublishCall};
 use wyrd_server_verification::hosted::workspace::Workspace;
 use wyrd_server_verification::inputs::InputResolver;
 use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::runner::EngineScript;
 use wyrd_server_verification::state::{RunState, StateError, StateRow, approval_id};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PermissionScope};
+use wyrd_spec::card::drift::DriftMethod;
 use wyrd_spec::card::operator::{NotifyChannel, Reaction};
-use wyrd_spec::card::verifier::{OWNER_OCCURRENCE_KEY, VerifierSpec};
+use wyrd_spec::card::verifier::{Check, OWNER_OCCURRENCE_KEY, VerifierSpec};
 use wyrd_spec::envelope::{Card, CardKind, SpecHash};
-use wyrd_spec::ids::{ApprovalId, BindingId, CardUid, DestinationName, ExecutionId, SlotName};
+use wyrd_spec::ids::{
+    ApprovalId, BindingId, CardUid, DestinationName, ExecutionId, FeatureName, SlotName,
+};
 use wyrd_spec::registry::{DeclarationOperationId, DeclareCardRequest};
 use wyrd_spec::request_id::RequestId;
-use wyrd_spec::verification::execution::{InputDeclaration, Producer, VerificationRequest};
+use wyrd_spec::verification::execution::{
+    ExecutedOutcome, ExecutedRequirement, InputDeclaration, Producer, RequirementDetail,
+    RequirementOutcome, RequirementResult, VerificationRequest,
+};
 use wyrd_spec::verification::state::{ApprovalOccurrence, ExecutionIdentity, ExecutionState};
-use wyrd_spec::verification::{PublicationName, TaskId};
+use wyrd_spec::verification::{
+    DriftReport, DriftVerdict, FeatureDriftReport, PublicationName, TaskId, VerificationVerdict,
+};
 use wyrd_sql::queries::cards::{
     NewCardRow, NewDeclarationOperation, get_card_by_uid, insert_card_row,
     insert_declaration_operation,
@@ -62,6 +72,66 @@ use wyrd_sql::queries::verifier_executions::{
 };
 use wyrd_sql::row_types::cards::CardStatus;
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
+
+/// A script whose next `runs` executions each return a failed outcome whose
+/// one drift requirement scored `latency` as drifted.
+///
+/// # Panics
+/// Panics when a static feature name, task id, or check is invalid.
+#[must_use]
+pub fn failing_script(runs: usize) -> EngineScript {
+    let feature = FeatureName::new("latency").expect("feature name");
+    let report = DriftReport {
+        method: DriftMethod::Custom,
+        features: [(
+            feature.clone(),
+            FeatureDriftReport {
+                feature,
+                score: Some(3.0),
+                threshold: Some(1.0),
+                verdict: DriftVerdict::Drift,
+                evidence: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        verdict: DriftVerdict::Drift,
+    };
+    let outcome = ExecutedOutcome {
+        verdict: VerificationVerdict::Failed,
+        requirements: vec![ExecutedRequirement {
+            result: RequirementResult {
+                id: TaskId::new("drift").expect("task id"),
+                step: None,
+                item_index: None,
+                iteration_index: None,
+                statement: "The window does not drift.".to_owned(),
+                outcome: RequirementOutcome::Failed,
+                reason: "latency drifted".to_owned(),
+                actual: None,
+                citations: Vec::new(),
+                rejected_citations: Vec::new(),
+                data: None,
+                detail: Some(RequirementDetail::Drift(report)),
+            },
+            check: serde_json::from_value::<Check>(serde_json::json!({
+                "kind": "drift", "on": "inputs.samples", "method": "Custom",
+                "signal": { "kind": "Metric", "name": "latency_ms" },
+                "condition": { "kind": "Above", "limit": 250.0 }
+            }))
+            .expect("drift check decodes"),
+            provenance: None,
+            tool_calls: Vec::new(),
+        }],
+        steps: Vec::new(),
+        evidence: BTreeMap::new(),
+    };
+    let script = EngineScript::default();
+    for _ in 0..runs {
+        script.push(EngineOutcome::Completed(outcome.clone().into()));
+    }
+    script
+}
 
 /// Failure seeding or reading verification state.
 #[derive(Debug, thiserror::Error)]

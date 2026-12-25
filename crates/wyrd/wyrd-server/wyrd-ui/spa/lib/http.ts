@@ -57,6 +57,7 @@ import type {
   DashboardExecution,
   DataSpec,
   DecideApprovalRequest,
+  DestinationDeliveryDetail,
   DestinationId,
   DestinationPage,
   DestinationQuery,
@@ -112,6 +113,8 @@ import type {
   IssuedUserInvitation,
   IssuedUserInvitations,
   JsonValue,
+  LatestDeliveriesRequest,
+  LatestDeliveriesResponse,
   ListAnalyticsAssetsQuery,
   ListCardsRequest,
   ListCardsResponse,
@@ -161,6 +164,7 @@ import type {
   OperatorConnectionPage,
   OperatorConnectionQuery,
   OperatorConnectionView,
+  OperatorDispatchId,
   OperatorResourcesView,
   PasswordChangeRequest,
   PasswordLoginRequest,
@@ -213,6 +217,12 @@ import type {
   RumExplorer,
   RumExplorerQuery,
   SaveFindingFeedbackRequest,
+  SearchDeliveriesRequest,
+  SearchDeliveriesResponse,
+  SearchDestinationReferencesRequest,
+  SearchDestinationReferencesResponse,
+  SearchDestinationTestsRequest,
+  SearchDestinationTestsResponse,
   SearchPullRequestReviewsRequest,
   SearchPullRequestReviewsResponse,
   SelectAnalyticsHomeRequest,
@@ -2540,6 +2550,58 @@ export async function postDestinationTest(tenantKey: string, body: DestinationTe
   const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-tests'), 200, { body }), 200);
   if (typeof raw.outcome !== 'string') malformed(200);
   return raw as unknown as DestinationTestResult;
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-references/search` (200): one page of the Card versions that send to a destination. */
+export async function postDestinationReferenceSearch(
+  tenantKey: string,
+  body: SearchDestinationReferencesRequest,
+  signal?: AbortSignal,
+): Promise<SearchDestinationReferencesResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-references/search'), 200, { body, signal }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchDestinationReferencesResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-tests/search` (200): one page of recorded test sends, newest first. */
+export async function postDestinationTestSearch(
+  tenantKey: string,
+  body: SearchDestinationTestsRequest,
+  signal?: AbortSignal,
+): Promise<SearchDestinationTestsResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-tests/search'), 200, { body, signal }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchDestinationTestsResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-deliveries/latest` (200): the newest outcome of each named destination that has one. */
+export async function postLatestDeliveries(
+  tenantKey: string,
+  body: LatestDeliveriesRequest,
+  signal?: AbortSignal,
+): Promise<LatestDeliveriesResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-deliveries/latest'), 200, { body, signal }), 200);
+  if (!Array.isArray(raw.deliveries)) malformed(200);
+  return raw as unknown as LatestDeliveriesResponse;
+}
+
+/** `POST /v1/tenants/{tenantKey}/destination-deliveries/search` (200): one page of dispatches at their latest outcome, newest first. */
+export async function postDeliverySearch(
+  tenantKey: string,
+  body: SearchDeliveriesRequest,
+  signal?: AbortSignal,
+): Promise<SearchDeliveriesResponse> {
+  const raw = expectObject(await sendSameOrigin('POST', tenantApi(tenantKey, '/destination-deliveries/search'), 200, { body, signal }), 200);
+  if (!Array.isArray(raw.items)) malformed(200);
+  return raw as unknown as SearchDeliveriesResponse;
+}
+
+/** `GET /v1/tenants/{tenantKey}/destination-deliveries/{dispatchId}` (200): one dispatch and its execution's other reactions. */
+export async function getDelivery(tenantKey: string, id: OperatorDispatchId, signal?: AbortSignal): Promise<DestinationDeliveryDetail> {
+  const path = tenantApi(tenantKey, `/destination-deliveries/${encodeURIComponent(id)}`);
+  const raw = expectObject(await sendSameOrigin('GET', path, 200, { signal }), 200);
+  if (!Array.isArray(raw.attempts) || !raw.attempts.length || !Array.isArray(raw.siblings)) malformed(200);
+  return raw as unknown as DestinationDeliveryDetail;
 }
 
 /** `POST /v1/tenants/{tenantKey}/operator-connections/{connectionId}/renew-encryption` (200). */

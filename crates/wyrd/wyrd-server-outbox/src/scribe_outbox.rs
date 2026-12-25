@@ -88,10 +88,10 @@ use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use bifrost_oracle::tables::storage::{INTAKE_ID, ObjectsTable};
 use bifrost_oracle::tables::traces::project_resource_spans;
 use bifrost_oracle::tables::{
-    ApprovalsTable, AuditLogTable, DestinationTestsTable, DomainTable, EvidenceTable,
-    ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable,
-    QueryProfilesTable, ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable,
-    UsageHourlyTable,
+    ApprovalsTable, AuditLogTable, DeliveriesTable, DestinationTestsTable, DomainTable,
+    EvidenceTable, ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable,
+    PullRequestReviewsTable, QueryProfilesTable, ResultsTable, RumEventsTable, SpansTable,
+    StorageHourlyTable, UsageHourlyTable,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -374,8 +374,9 @@ pub enum ScribeWrite {
     /// ([`ScribeTable::Evidence`]), a decision of an approval occurrence
     /// ([`ScribeTable::Approvals`]), a GitHub delivery outcome
     /// ([`ScribeTable::ExecutionEvents`]), one execution admitted for a pull
-    /// request review generation ([`ScribeTable::PullRequestReviews`]), or one
-    /// notification test send ([`ScribeTable::DestinationTests`]).
+    /// request review generation ([`ScribeTable::PullRequestReviews`]), one
+    /// notification test send ([`ScribeTable::DestinationTests`]), or one
+    /// settled delivery attempt ([`ScribeTable::Deliveries`]).
     ///
     /// The acceptance is its own frame and its own Scribe batch, identified
     /// by `batch`, which the accepted identity derives, so a resubmission
@@ -910,6 +911,8 @@ pub enum ScribeTable {
     /// `bifrost.verification.approvals`, one row per decided approval
     /// occurrence.
     Approvals,
+    /// `bifrost.verification.deliveries`, one row per settled delivery attempt.
+    Deliveries,
     /// `bifrost.experiments.runs`, one row per Run revision.
     ExperimentRuns,
     /// `bifrost.experiments.parameters`, one row per fixed parameter.
@@ -939,7 +942,7 @@ pub enum ScribeTable {
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -951,6 +954,7 @@ impl ScribeTable {
         Self::ExecutionEvents,
         Self::Evidence,
         Self::Approvals,
+        Self::Deliveries,
         Self::ExperimentRuns,
         Self::ExperimentParameters,
         Self::ExperimentMetrics,
@@ -979,6 +983,7 @@ impl ScribeTable {
             Self::ExecutionEvents => "bifrost.verification.execution_events",
             Self::Evidence => "bifrost.verification.evidence",
             Self::Approvals => "bifrost.verification.approvals",
+            Self::Deliveries => "bifrost.verification.deliveries",
             Self::ExperimentRuns => "bifrost.experiments.runs",
             Self::ExperimentParameters => "bifrost.experiments.parameters",
             Self::ExperimentMetrics => "bifrost.experiments.metrics",
@@ -1026,6 +1031,9 @@ impl ScribeTable {
             }
             Self::Evidence => TableRef::new(BifrostNamespace::Verification, EvidenceTable::NAME),
             Self::Approvals => TableRef::new(BifrostNamespace::Verification, ApprovalsTable::NAME),
+            Self::Deliveries => {
+                TableRef::new(BifrostNamespace::Verification, DeliveriesTable::NAME)
+            }
             Self::ExperimentRuns => TableRef::new(BifrostNamespace::Experiments, RunsTable::NAME),
             Self::ExperimentParameters => {
                 TableRef::new(BifrostNamespace::Experiments, ParametersTable::NAME)

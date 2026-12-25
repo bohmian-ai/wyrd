@@ -11,6 +11,7 @@ import {
   ANSWER_CHECK,
   attributes,
   consolePath,
+  deliveriesFixture,
   Journey,
   journey,
   loadFixture,
@@ -3183,6 +3184,83 @@ test(
 );
 
 test(
+  'Registry edits one binding and keeps its sibling and prior version',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [prompt, check, drift, agent] = [unique('edit-prompt'), unique('edit-check'), unique('edit-drift'), unique('edit-agent')];
+    const ref = (kind: string, name: string) => ({ kind, name, version: '1.0.0' });
+    await api.prompt(prompt);
+    await api.card('Verifier', check, { inputs: { answer: { type: 'json' } }, requirements: [ANSWER_CHECK] });
+    await api.card('Verifier', drift, LATENCY_DRIFT);
+    /** The Agent with `message` on its first binding; the second never changes. */
+    const declare = (version: string, message: string) =>
+      api.card(
+        'Agent',
+        agent,
+        {
+          prompt: ref('Prompt', prompt),
+          execution_route: { kind: 'wyrd_gateway', deployment: 'openai' },
+          run_config: { max_iterations: 6 },
+          verified_by: [
+            { verifier: ref('Verifier', check), on_failure: [{ kind: 'destination', destination: 'board-alerts', message }] },
+            {
+              verifier: ref('Verifier', drift),
+              runs_on: { kind: 'schedule', cron: '0 2 * * *', tz: 'Europe/Berlin' },
+              on_failure: [{ kind: 'destination', destination: 'board-alerts' }],
+            },
+          ],
+        },
+        version,
+      );
+    const [before, after] = ['Before the edit {{subject_ref}}.', 'After the edit {{subject_ref}}.'];
+    const [checkKey, driftKey] = [`${check}@1.0.0`, `${drift}@1.0.0`];
+    const first = await declare('1.0.0', before);
+    const admin = await api.user('binding-editor');
+
+    await journey(fixture, async (j) => {
+      const binding = (key: string) => j.page.getByRole('region', { name: `Binding ${key}` });
+      const card = { kind: 'Agent', name: agent };
+      const shows = async (uid: string, version: string, effective: string, other: string) => {
+        await expectCard(j, uid, version);
+        expect(await attributes(bindingRows(j), 'data-binding')).toEqual([checkKey, driftKey]);
+        await waitVisible(binding(checkKey).getByText('Override'));
+        expect(await binding(checkKey).innerText()).toContain(effective);
+        expect(await binding(checkKey).innerText()).not.toContain(other);
+        await button(j, drift).click();
+        await waitVisible(binding(driftKey).getByText('0 2 * * * · Europe/Berlin'));
+        await waitVisible(binding(driftKey).getByText('Default', { exact: true }));
+        await button(j, check).click();
+        await waitVisible(binding(checkKey).getByText('Override'));
+      };
+      await j.signIn(admin.username, cardPath(tenant, { ...card, version: '1.0.0', binding: checkKey }));
+      await shows(first, '1.0.0', before, after);
+
+      // A Card version never changes, so an edit is the next version with one message replaced.
+      const second = await declare('2.0.0', after);
+      await j.page.reload();
+      await shows(first, '1.0.0', before, after);
+      await button(j, 'Version 1.0.0').click();
+      await button(j, 'v2.0.0').click();
+      await expectCard(j, second, '2.0.0');
+      await button(j, check).click();
+      await shows(second, '2.0.0', after, before);
+      await j.page.reload();
+      await shows(second, '2.0.0', after, before);
+
+      // The comparison holds the one edited message and nothing of the sibling.
+      await j.open(cardPath(tenant, { ...card, version: '2.0.0', tab: 'versions', compare: '1.0.0' }));
+      const changes = j.page.locator('pre[aria-label="Spec changes"]');
+      await waitVisible(changes.getByText(before));
+      const edited = (await changes.innerText()).split('\n').filter((line) => /^[+-] /.test(line));
+      expect(edited.map((line) => line.includes(before) || line.includes(after))).toEqual([true, true]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
   'Registry file previews and downloads',
   async () => {
     const fixture = loadFixture();
@@ -4798,6 +4876,241 @@ test(
         await waitVisible(links);
         expect(await attributes(links, 'href'), version).toEqual(expected);
       }
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Deliveries ────────────────────────────────────────────────────────── */
+
+const notificationsPath = (tenant: string, search: Readonly<Record<string, unknown>> = {}) =>
+  consolePath(tenant, '/settings/integrations/notifications', search);
+const notificationsTab = (j: Journey, name: string) =>
+  j.page.getByRole('navigation', { name: 'Notification views' }).getByRole('button', { name, exact: true });
+const deliveryRows = (j: Journey) => j.page.getByRole('table', { name: 'Delivery history' }).locator('tbody tr');
+const deliveryDetail = (j: Journey) => j.page.getByRole('complementary', { name: 'Delivery details' });
+/** What the page has read of what was sent, since the recorder was last reset. */
+const deliveryReads = (j: Journey) => ({
+  destinations: j.requests('GET', '/destinations').length,
+  latest: j.requests('POST', '/destination-deliveries/latest').length,
+  history: j.requests('POST', '/destination-deliveries/search').length,
+  detail: j.recorder.all().filter(({ method, path }) => method === 'GET' && path.includes('/destination-deliveries/')).length,
+  tests: j.requests('POST', '/destination-tests/search').length,
+  references: j.requests('POST', '/destination-references/search').length,
+});
+const NO_READS = { destinations: 0, latest: 0, history: 0, detail: 0, tests: 0, references: 0 };
+
+test(
+  'Deliveries page outcomes, keep tests apart and hide unreadable rows',
+  async () => {
+    const { fixture, deliveries } = deliveriesFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const stored = (await api.ok('GET', '/destinations')).destinations as { destination_id: string; name: string }[];
+    const idOf = (name: string) => stored.find((each) => each.name === name)!.destination_id;
+    for (const [role, resource] of [
+      ['sent_destinations', 'destinations'],
+      ['sent_executions', 'executions'],
+    ] as const) {
+      await api.ok('PUT', `/access/roles/${role}`, { operations: [{ resource, action: 'read' }] });
+    }
+    const [admin, configured, limited] = await Promise.all([
+      api.user('delivery-admin'),
+      api.user('delivery-config', [{ role: 'sent_destinations', scope: 'all' }]),
+      api.user('delivery-limited', [
+        { role: 'sent_destinations', scope: { destination: idOf('audit-trail') } },
+        { role: 'sent_executions', scope: 'all' },
+      ]),
+    ]);
+
+    await journey(fixture, async (j) => {
+      // The directory reads its page, then the latest outcome of all it shows at once.
+      await j.signIn(admin.username, notificationsPath(tenant));
+      const directory = j.page.getByRole('table', { name: 'Destinations' }).locator('tbody tr');
+      await expect.poll(() => directory.filter({ hasText: 'audit-trail' }).innerText()).toContain('Delivered');
+      await j.recorder.waitForSettled();
+      expect(deliveryReads(j)).toEqual({ ...NO_READS, destinations: 1, latest: 1 });
+
+      // History holds one row for each dispatch, newest first, and pages without repeating one.
+      j.recorder.reset();
+      await notificationsTab(j, 'Delivery history').click();
+      await expect.poll(() => deliveryRows(j).count()).toBe(50);
+      await j.recorder.waitForSettled();
+      expect(deliveryReads(j)).toEqual({ ...NO_READS, history: 1 });
+      const names = await deliveryRows(j).locator('button span.font-semibold').allInnerTexts();
+      expect(names.slice(0, 3).toSorted()).toEqual(['audit-trail', 'payments-on-call', 'release-alerts']);
+      expect(new Set(names.slice(3))).toEqual(new Set(['HTTP request']));
+      await button(j, 'More deliveries').click();
+      await expect.poll(() => deliveryRows(j).count()).toBe(deliveries.earlier + 3);
+      expect(await button(j, 'More deliveries').count()).toBe(0);
+      await j.recorder.waitForSettled();
+      expect(deliveryReads(j)).toEqual({ ...NO_READS, history: 2 });
+
+      // Selecting a row reads that delivery alone; its message is the binding's own.
+      j.recorder.reset();
+      await deliveryRows(j).filter({ hasText: 'audit-trail' }).click();
+      await waitVisible(deliveryDetail(j).getByText('Slack confirmed the message was posted.'));
+      await j.recorder.waitForSettled();
+      expect(deliveryReads(j)).toEqual({ ...NO_READS, detail: 1 });
+      const shown = await deliveryDetail(j).innerText();
+      for (const text of ['C-AUDIT', 'Binding override', 'Record {{execution_id}}.']) expect(shown).toContain(text);
+      expect(shown).not.toContain('default text');
+      const siblings = deliveryDetail(j).getByRole('list', { name: 'Same execution' }).getByRole('listitem');
+      expect((await siblings.allInnerTexts()).map((text) => text.split('\n')[0]!.trim()).toSorted()).toEqual(['payments-on-call', 'release-alerts']);
+
+      // Filters narrow the rows, and one that matches nothing says so.
+      await pick(j, 'Destination', 'audit-trail');
+      await expect.poll(() => deliveryRows(j).count()).toBe(1);
+      await pick(j, 'Destination', 'All destinations');
+      await expect.poll(() => deliveryRows(j).count()).toBe(deliveries.earlier + 3);
+
+      // A test send is listed apart and adds nothing to deliveries.
+      await notificationsTab(j, 'Destinations').click();
+      await directory.filter({ hasText: 'audit-trail' }).click();
+      const inspector = j.page.getByRole('complementary', { name: 'Destination details' });
+      // Its details name the Card that keeps it, and whose message is sent.
+      const usedBy = inspector.getByRole('list', { name: 'Used by' }).getByRole('listitem');
+      await expect.poll(() => usedBy.allInnerTexts()).toEqual([expect.stringMatching(/^payments-service v1\.0\.0\s+On failure · Message override$/)]);
+      await directory.filter({ hasText: 'release-alerts' }).click();
+      await expect.poll(() => usedBy.allInnerTexts()).toEqual([expect.stringMatching(/^payments-service v1\.0\.0\s+On failure · Uses default$/)]);
+      await directory.filter({ hasText: 'audit-trail' }).click();
+      await inspector.getByRole('button', { name: 'Test', exact: true }).click();
+      await button(j, 'Send test notification').click();
+      await waitVisible(j.page.getByText('Slack confirmed that the test message was posted.'));
+      await j.page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).last().click();
+      const tested = async () => ((await api.ok('POST', '/destination-tests/search', recentBounds())).items as unknown[]).length;
+      await expect.poll(tested, { timeout: 30_000 }).toBe(1);
+      j.recorder.reset();
+      await notificationsTab(j, 'Test sends').click();
+      const tests = j.page.getByRole('table', { name: 'Test sends' });
+      await expect.poll(() => tests.locator('tbody tr').count()).toBe(1);
+      for (const text of ['audit-trail', 'Delivered']) expect(await tests.locator('tbody tr').innerText()).toContain(text);
+      expect(deliveryReads(j)).toEqual({ ...NO_READS, tests: 1 });
+      await captureEverywhere(j, 'delivery-tests', tests);
+      await notificationsTab(j, 'Destinations').click();
+      await directory.filter({ hasText: 'audit-trail' }).click();
+      await inspector.getByRole('button', { name: 'Delivery history' }).click();
+      await expect.poll(() => deliveryRows(j).count()).toBe(1);
+      expect(j.param('destination')).toBe(idOf('audit-trail'));
+    });
+
+    // Reading destinations alone shows their settings, and says outcomes are refused rather than absent.
+    await journey(fixture, async (j) => {
+      await j.signIn(configured.username, notificationsPath(tenant));
+      await waitVisible(j.page.getByText('Latest outcomes unavailable'));
+      const row = j.page.getByRole('table', { name: 'Destinations' }).getByRole('row').filter({ hasText: 'audit-trail' });
+      expect(await row.innerText()).toContain('Unavailable');
+      await row.click();
+      await waitVisible(j.page.getByText('References unavailable'));
+      expect(await j.page.getByText('payments-service').count()).toBe(0);
+      await notificationsTab(j, 'Delivery history').click();
+      await waitVisible(j.page.getByText('Delivery history unavailable'));
+      expect(await j.page.getByText('No deliveries').count()).toBe(0);
+    });
+
+    // One destination's reader sees its deliveries, and neither their siblings nor another's.
+    const found = await api.ok('POST', '/destination-deliveries/search', { ...recentBounds(), destination_id: idOf('release-alerts') });
+    const [other] = found.items as { dispatch_id: string }[];
+    await journey(fixture, async (j) => {
+      await j.signIn(limited.username, notificationsPath(tenant, { view: 'history' }));
+      await expect.poll(() => deliveryRows(j).count()).toBe(1);
+      await deliveryRows(j).click();
+      await waitVisible(deliveryDetail(j).getByText('C-AUDIT'));
+      expect(await deliveryDetail(j).getByText('Same execution').count()).toBe(0);
+      await j.open(notificationsPath(tenant, { view: 'history', delivery: other!.dispatch_id }));
+      await waitVisible(j.page.getByText('This delivery could not be read'));
+      expect(await j.page.getByText('release-alerts').count()).toBe(0);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Deliveries retry the target they froze and stop at a disabled destination',
+  async () => {
+    const { fixture, deliveries } = deliveriesFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const admin = await api.user('delivery-retry');
+
+    await journey(fixture, async (j) => {
+      const replies: Promise<string>[] = [];
+      j.page.on('response', (response) => {
+        if (response.url().includes('/destination-deliveries')) replies.push(response.text().catch(() => ''));
+      });
+      const directory = j.page.getByRole('table', { name: 'Destinations' }).locator('tbody tr');
+      const inspector = j.page.getByRole('complementary', { name: 'Destination details' });
+      const editing = j.page.getByRole('complementary', { name: 'Destination editor' });
+      const outcomes = async () =>
+        Object.fromEntries(
+          await Promise.all(
+            ['audit-trail', 'payments-on-call', 'release-alerts'].map(async (name) => {
+              const [, , , outcome] = (await directory.filter({ hasText: name }).innerText()).split(/[\n\t]+/).map((cell) => cell.trim());
+              return [name, outcome];
+            }),
+          ),
+        );
+      await j.signIn(admin.username, notificationsPath(tenant));
+      await expect.poll(outcomes, { timeout: 15_000 }).toEqual({
+        'audit-trail': 'Delivered',
+        'payments-on-call': 'Retry scheduled',
+        'release-alerts': 'Retry scheduled',
+      });
+      await captureEverywhere(j, 'delivery-destinations', directory);
+
+      // Between attempts, one destination moves to another route and message, and the other is disabled.
+      await directory.filter({ hasText: 'payments-on-call' }).click();
+      await inspector.getByRole('button', { name: 'Edit' }).click();
+      await editing.getByLabel('Route').fill('payments-primary');
+      await editing.getByLabel('Default summary').fill('An edited summary.');
+      await editing.getByRole('button', { name: 'Save changes' }).click();
+      await waitVisible(j.page.getByText('payments-on-call saved.'));
+      await directory.filter({ hasText: 'release-alerts' }).click();
+      await inspector.getByRole('button', { name: 'Disable' }).click();
+      await waitVisible(j.page.getByText('release-alerts disabled.'));
+
+      await notificationsTab(j, 'Delivery history').click();
+      await deliveryRows(j).filter({ hasText: 'payments-on-call' }).click();
+      const waiting = deliveryDetail(j);
+      await waitVisible(waiting.getByText('This retry keeps the original target and message.'));
+      const text = await waiting.innerText();
+      for (const part of ['PagerDuty was temporarily unable to take this. Wyrd will retry it automatically.', 'provider_transient', 'payments-east', 'Current route', 'payments-primary']) {
+        expect(text).toContain(part);
+      }
+      expect(text).not.toContain('An edited summary.');
+      expect(await waiting.getByRole('button', { name: /^(retry|send|resend)/i }).count()).toBe(0);
+      const dispatch = j.param('delivery');
+      await captureEverywhere(j, 'delivery-history', waiting, true);
+
+      const retried = await fetch(deliveries.retryUrl, { method: 'POST' });
+      expect(retried.status).toBe(204);
+      const settled = async () =>
+        ((await api.ok('GET', `/destination-deliveries/${dispatch}`)).attempts as { outcome: string }[]).map((each) => each.outcome);
+      await expect.poll(settled, { timeout: 30_000 }).toEqual(['delivered', 'retrying']);
+
+      // The same dispatch was accepted at the target it froze.
+      await j.page.reload();
+      await waitVisible(waiting.getByText('PagerDuty accepted the event.'));
+      expect(j.param('delivery')).toBe(dispatch);
+      const accepted = await waiting.innerText();
+      expect(accepted).toContain('payments-east');
+      expect(await waiting.getByRole('list', { name: 'Attempts' }).getByRole('listitem').count()).toBe(2);
+
+      // The disabled one stopped without another send, and is named as the reason.
+      await waiting.getByRole('button', { name: /^release-alerts/ }).click();
+      await waitVisible(waiting.getByText('The destination was disabled or removed. Nothing was sent. Wyrd will not retry it.'));
+      expect(await waiting.innerText()).toContain('destination_unavailable');
+
+      // It appears wherever the outcome does, and no reply held what the provider said.
+      await pick(j, 'Outcome', 'Failed');
+      await expect.poll(() => deliveryRows(j).locator('button span.font-semibold').allInnerTexts()).toEqual(['release-alerts']);
+      await notificationsTab(j, 'Destinations').click();
+      await expect.poll(outcomes, { timeout: 15_000 }).toEqual({
+        'audit-trail': 'Delivered',
+        'payments-on-call': 'Accepted',
+        'release-alerts': 'Failed',
+      });
+      expect((await Promise.all(replies)).join('')).not.toContain('raw-provider-body');
     });
   },
   CASE_TIMEOUT,

@@ -2,25 +2,52 @@
  * Settings › Integrations › Notifications (`/t/$tenantKey/settings/integrations/notifications`),
  * matching `design/new_style/notifications`. The workspace destinations that
  * bindings notify, with the selected one's settings or its editor beside the
- * list. Opening the page reads one page of destinations; connections are read
- * only when an editor needs them. A test names the exact target it sends to,
+ * list. Opening the page reads one page of destinations and, in one more read,
+ * the latest outcome of each; connections are read only when an editor needs
+ * them. Selecting a destination reads what uses it. Delivery history and test sends are separate views. A test names the exact target it sends to,
  * saves nothing, and is sent only when its confirmation is pressed. Testing and
  * creating need no read grant, so a refused list still offers both by ID.
  */
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bell, ChevronRight, Hash, Play, Plus } from 'lucide-react';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Bell, History, Play, Plus } from 'lucide-react';
+import { CardLink } from '@spa/components/CardLink';
 import { ReadFailed, Refused } from '@spa/components/settings/controls';
-import { Button, EmptyState, Field, Input, LINK, Modal, Notice, SelectMenu, StatusBadge, Textarea, cn } from '@spa/components/ui/core';
+import { Button, EmptyState, Field, Input, LINK, Modal, Notice, SelectMenu, Tabs, Textarea, cn } from '@spa/components/ui/core';
+import { DeliveryHistory, TestHistory, type HistorySearch } from '@spa/features/notifications/DeliveryHistory';
+import {
+  CARD,
+  Facts,
+  HEAD,
+  HEADING,
+  INSPECTOR,
+  ListRow,
+  OutcomeCells,
+  OutcomeHeads,
+  PROVIDERS,
+  ProviderIcon,
+  Template,
+  messageOf,
+  routingOf,
+  spare,
+  split,
+  type Fact,
+} from '@spa/features/notifications/shared';
 import type { DestinationId, DestinationTestRequest, DestinationTestResult, DestinationView, NotifyChannel, PagerDutySeverity } from '@spa/generated/contracts';
 import { deleteDestination, patchDestination, postDestination, postDestinationTest } from '@spa/lib/http';
 import { problemGuidance, shownProblem, type ShownProblem } from '@spa/lib/problems';
 import { currentData } from '@spa/lib/query';
-import { destinationQueryOptions, destinationsQueryOptions, operatorConnectionsQueryOptions, queryKeys } from '@spa/lib/queries';
+import { DELIVERY_DAYS, destinationQueryOptions, destinationReferencesQueryOptions, destinationsQueryOptions, latestDeliveriesQueryOptions, operatorConnectionsQueryOptions, queryKeys } from '@spa/lib/queries';
 import { useTenantSession } from './TenantLayout';
 
-type Search = { after?: string; destination?: string };
+type View = 'history' | 'tests';
+type Search = HistorySearch & { readonly after?: string; readonly view?: View };
+const VIEWS = [
+  { id: 'destinations', label: 'Destinations' },
+  { id: 'history', label: 'Delivery history' },
+  { id: 'tests', label: 'Test sends' },
+] as const;
 /** The channel being edited, with both providers' routing under one name. */
 type Draft = {
   readonly kind: NotifyChannel['kind'];
@@ -36,10 +63,6 @@ type Target =
   /** A saved destination whose settings the viewer may not read. */
   | { readonly channel?: undefined; readonly request: Extract<DestinationTestRequest, { target: 'saved' }> };
 
-const PROVIDERS = {
-  slack: { label: 'Slack', routing: 'Channel ID', message: 'Default message', icon: Hash },
-  pager_duty: { label: 'PagerDuty', routing: 'Route', message: 'Default summary', icon: Bell },
-} as const;
 const PROVIDER_OPTIONS = [
   { value: 'slack', label: 'Slack' },
   { value: 'pager_duty', label: 'PagerDuty' },
@@ -51,11 +74,6 @@ const SEVERITIES = [
   { value: 'info', label: 'Info' },
 ] as const;
 const DEFAULT_MESSAGE = '{{verifier_ref}} failed on {{subject_ref}}.';
-const CARD = 'rounded-lg border border-[var(--border)]';
-
-const routingOf = (channel: NotifyChannel) => (channel.kind === 'slack' ? channel.channel_id : channel.route);
-const messageOf = (channel: NotifyChannel) => (channel.kind === 'slack' ? channel.text : channel.summary);
-
 function draftOf(channel?: NotifyChannel): Draft {
   if (!channel) return { kind: 'slack', connection: '', routing: '', severity: 'error', dedup: '', message: DEFAULT_MESSAGE };
   return {
@@ -89,21 +107,6 @@ function useDestinationsChanged(): () => void {
   const { tenant, principal_id: viewer } = useTenantSession();
   const queryClient = useQueryClient();
   return () => void queryClient.invalidateQueries({ queryKey: queryKeys.destinationsPrefix(tenant, viewer) });
-}
-
-function ProviderIcon({ kind }: { kind: NotifyChannel['kind'] }) {
-  const Icon = PROVIDERS[kind].icon;
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        'inline-flex h-[31px] w-[31px] shrink-0 items-center justify-center rounded-lg',
-        kind === 'slack' ? 'bg-[var(--declare-soft)] text-[var(--declare)]' : 'bg-[var(--ok-soft)] text-[var(--ok-text)]',
-      )}
-    >
-      <Icon size={16} />
-    </span>
-  );
 }
 
 /** Whether the request may have reached the provider although no result came back. */
@@ -365,12 +368,38 @@ function TestById({ id, onTest, onEdit }: { id: string; onTest: (target: Target)
   );
 }
 
-/** A default message with its template fields set apart from its words. */
-function Template({ text }: { text: string }) {
+/** The Card versions whose bindings send to the destination, which keep it from being deleted. */
+function UsedBy({ id }: { id: DestinationId }) {
+  const { tenant, principal_id: viewer } = useTenantSession();
+  const read = useInfiniteQuery(destinationReferencesQueryOptions(tenant, viewer, id));
+  const references = read.data?.pages.flatMap((page) => page.items) ?? [];
   return (
-    <p className="m-0 rounded-md bg-[var(--surface-2)] p-3 font-mono text-[12px] leading-[1.6] whitespace-pre-wrap [overflow-wrap:anywhere]">
-      {text.split(/(\{\{[^{}]*\}\})/).map((part, index) => (index % 2 ? <span key={index} className="text-[var(--declare)]">{part}</span> : part))}
-    </p>
+    <>
+      <h3 className={HEADING}>Used by</h3>
+      {references.length > 0 && (
+        <ul aria-label="Used by" className="m-0 mb-2 grid list-none gap-2 p-0">
+          {references.map(({ card_ref: card, message_source: source }) => (
+            <li key={`${card.uid}-${source}`} className="grid min-w-0 justify-items-start">
+              <CardLink card={card} className="max-w-full" />
+              <span className="text-[12px] text-[var(--muted)]">On failure · {source === 'binding' ? 'Message override' : 'Uses default'}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {read.error ? (
+        <ReadFailed read={read.data ? { error: read.error, refetch: read.fetchNextPage } : read} title="References unavailable" />
+      ) : read.isPending ? (
+        <p className="m-0 text-[var(--muted)]">Reading…</p>
+      ) : !references.length ? (
+        <p className="m-0 text-[var(--muted)]">No Card you may read uses it.</p>
+      ) : (
+        read.hasNextPage && (
+          <Button type="button" size="xs" disabled={read.isFetchingNextPage} onClick={() => void read.fetchNextPage()}>
+            {read.isFetchingNextPage ? 'Reading…' : 'More references'}
+          </Button>
+        )
+      )}
+    </>
   );
 }
 
@@ -379,12 +408,14 @@ function DestinationDetail({
   onTest,
   onEdit,
   onSaid,
+  onHistory,
   onRemoved,
 }: {
   view: DestinationView;
   onTest: (target: Target) => void;
   onEdit: () => void;
   onSaid: (said: string) => void;
+  onHistory: () => void;
   onRemoved: () => void;
 }) {
   const { tenant } = useTenantSession();
@@ -407,7 +438,7 @@ function DestinationDetail({
       changed();
     },
   });
-  const facts: readonly (readonly [string, string, boolean?])[] = [
+  const facts: readonly Fact[] = [
     ['Connection', channel.connection],
     [routing, routingOf(channel), true],
     ...(channel.kind === 'pager_duty'
@@ -434,24 +465,22 @@ function DestinationDetail({
         </Button>
       </div>
       {!isActive && <Notice className="mt-4" title="Disabled" detail="Bindings that use this destination send nothing, and it cannot be tested." />}
-      <h3 className="m-0 mt-[19px] mb-2 text-[13px] font-semibold">Delivery settings</h3>
-      <dl className="m-0">
-        {facts.map(([term, value, isCode]) => (
-          <div key={term} className="flex items-baseline justify-between gap-4 border-b border-[var(--border)] py-1.5 text-[12px]">
-            <dt className="shrink-0 text-[var(--muted)]">{term}</dt>
-            <dd className={cn('m-0 min-w-0 text-right [overflow-wrap:anywhere]', isCode && 'font-mono')}>{value}</dd>
-          </div>
-        ))}
-      </dl>
-      <h3 className="m-0 mt-[19px] mb-2 text-[13px] font-semibold">{message}</h3>
+      <h3 className={HEADING}>Delivery settings</h3>
+      <Facts facts={facts} />
+      <h3 className={HEADING}>{message}</h3>
       <Template text={messageOf(channel)} />
+      <UsedBy key={id} id={id} />
       <div className="mt-[19px] grid gap-3 border-t border-[var(--border)] pt-[15px]">
         {toggle.error && <Refused problem={shownProblem(toggle.error)} />}
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" onClick={onHistory}>
+            <History size={14} aria-hidden="true" />
+            Delivery history
+          </Button>
           <Button type="button" disabled={toggle.isPending} onClick={() => toggle.mutate()}>
             {isActive ? 'Disable' : 'Enable'}
           </Button>
-          <Button type="button" variant="ghost" className="text-[var(--danger-text)]" onClick={() => setIsRemoving(true)}>
+          <Button type="button" variant="ghost" className="ml-auto text-[var(--danger-text)]" onClick={() => setIsRemoving(true)}>
             Delete
           </Button>
         </div>
@@ -498,11 +527,20 @@ export default function NotificationsPage() {
   const lookup = useQuery({ ...destinationQueryOptions(tenant, viewer, search.destination ?? ''), enabled: isBeyond });
   const selected = listed ?? (isBeyond ? currentData(lookup) : undefined);
 
-  const select = (destination?: string) => {
+  const destinations = page?.destinations ?? [];
+  const latest = useQuery({
+    ...latestDeliveriesQueryOptions(tenant, viewer, destinations.map((view) => view.destination_id)),
+    enabled: !search.view && destinations.length > 0,
+  });
+  const outcomes = currentData(latest)?.deliveries;
+
+  const show = (next: Search, replace = true) => {
     setEditor(null);
     setSaid(null);
-    void navigate({ to: base, search: { ...search, destination } as never, replace: true, resetScroll: false });
+    void navigate({ to: base, search: next as never, replace, resetScroll: false });
   };
+  const select = (destination?: string) => show({ ...search, destination });
+  const change = (next: HistorySearch) => show({ ...search, ...next });
 
   const detail = editor ? (
     <DestinationEditor
@@ -526,6 +564,7 @@ export default function NotificationsPage() {
         setEditor({ stored: selected });
       }}
       onSaid={setSaid}
+      onHistory={() => show({ view: 'history', destination: selected.destination_id }, false)}
       onRemoved={() => {
         select();
         setSaid(`${selected.name} deleted.`);
@@ -545,7 +584,7 @@ export default function NotificationsPage() {
     <div className="@container px-[22px] py-5">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="m-0 text-[18px] font-semibold tracking-[-0.025em]">Notifications</h1>
-        {(page || isListRefused) && (
+        {!search.view && (page || isListRefused) && (
           <Button
             type="button"
             variant="primary"
@@ -559,101 +598,106 @@ export default function NotificationsPage() {
           </Button>
         )}
       </header>
-      <p className="m-0 mt-3 mb-4 text-[13px] text-[var(--muted)]">
-        Bindings send notifications to these workspace destinations. Select a destination to review its settings.
-      </p>
+      <Tabs
+        aria-label="Notification views"
+        tabs={VIEWS}
+        value={search.view ?? 'destinations'}
+        onChange={(id) => show(id === 'destinations' ? {} : { view: id }, false)}
+        className="mb-4"
+      />
       {said && <Notice tone="ok" title={said} className="mb-4" />}
-      <div className={cn('grid items-start gap-[18px]', detail && '@min-[831px]:grid-cols-[minmax(0,1fr)_345px]')}>
-        {list.error ? (
-          <div className="grid min-w-0 gap-[18px]">
-            <ReadFailed read={list} title="Destinations unavailable" />
-            {isListRefused && (
-              <TestById
-                key={search.destination ?? ''}
-                id={search.destination ?? ''}
-                onTest={setTarget}
-                onEdit={(unread) => {
-                  setSaid(null);
-                  setEditor({ unread });
-                }}
-              />
-            )}
-          </div>
-        ) : (
-          <div className={cn(CARD, 'min-w-0 overflow-hidden')}>
-            <table aria-label="Destinations" className="w-full table-fixed border-collapse text-[13px]">
-              <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-left text-[12px] text-[var(--muted)]">
-                <tr className="h-9">
-                  <th scope="col" className="px-3.5 font-normal">
-                    Destination
-                  </th>
-                  <th scope="col" className={cn('px-3.5 font-normal @max-[600px]:hidden', detail && '@max-[1000px]:hidden')}>
-                    Connection
-                  </th>
-                  <th scope="col" className="w-[120px] px-3.5 font-normal">
-                    Status
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {page?.destinations.map((view) => (
-                  <tr
-                    key={view.destination_id}
-                    aria-selected={view === selected}
-                    onClick={() => select(view.destination_id)}
-                    className={cn(
-                      'h-[63px] cursor-pointer border-b border-[var(--border)] last:border-0 hover:bg-[var(--surface-hover)]',
-                      view === selected && 'bg-[var(--selected)] shadow-[inset_3px_0_0_var(--declare)]',
-                    )}
-                  >
-                    <td className="px-3.5">
-                      <button type="button" className={cn(LINK, 'flex w-full items-center gap-2.5 text-left text-[var(--text)]')}>
-                        <ProviderIcon kind={view.channel.kind} />
-                        <span className="min-w-0">
-                          <span className="block font-semibold [overflow-wrap:anywhere]">{view.name}</span>
-                          <span className="block text-[12px] font-normal text-[var(--muted)]">{PROVIDERS[view.channel.kind].label}</span>
-                        </span>
-                      </button>
-                    </td>
-                    <td className={cn('px-3.5 text-[var(--muted)] [overflow-wrap:anywhere] @max-[600px]:hidden', detail && '@max-[1000px]:hidden')}>
-                      {view.channel.connection}
-                    </td>
-                    <td className="px-3.5">
-                      <span className="flex items-center justify-between gap-2">
-                        <StatusBadge tone={view.status === 'active' ? 'ok' : 'neutral'}>{view.status === 'active' ? 'Active' : 'Disabled'}</StatusBadge>
-                        <ChevronRight size={14} aria-hidden="true" className="shrink-0" />
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {!page && <p className="m-0 p-4 text-[13px] text-[var(--muted)]">Reading…</p>}
-            {page?.destinations.length === 0 && (
-              <EmptyState icon={<Bell size={18} />} title="No destinations" description="Create one so that bindings can notify Slack or PagerDuty." />
-            )}
-            {(search.after || page?.next) && (
-              <div className="flex gap-4 border-t border-[var(--border)] px-3.5 py-3 text-[13px]">
-                {search.after && (
-                  <Link to={base} search={{ destination: search.destination } as never} resetScroll={false} className={LINK}>
-                    First page
-                  </Link>
+      {search.view === 'history' ? (
+        <DeliveryHistory search={search} destinations={destinations} onChange={change} />
+      ) : search.view === 'tests' ? (
+        <TestHistory search={search} destinations={destinations} onChange={change} />
+      ) : (
+        <>
+          <p className="m-0 mb-4 text-[13px] text-[var(--muted)]">
+            Bindings send notifications to these workspace destinations. Outcomes are from the last {DELIVERY_DAYS} days.
+          </p>
+          {latest.error && (
+            <div className="mb-4">
+              <ReadFailed read={latest} title="Latest outcomes unavailable" />
+            </div>
+          )}
+          <div className={split(Boolean(detail))}>
+            {list.error ? (
+              <div className="grid min-w-0 gap-[18px]">
+                <ReadFailed read={list} title="Destinations unavailable" />
+                {isListRefused && (
+                  <TestById
+                    key={search.destination ?? ''}
+                    id={search.destination ?? ''}
+                    onTest={setTarget}
+                    onEdit={(unread) => {
+                      setSaid(null);
+                      setEditor({ unread });
+                    }}
+                  />
                 )}
-                {page?.next && (
-                  <Link to={base} search={{ ...search, after: page.next } as never} resetScroll={false} className={LINK}>
-                    More destinations
-                  </Link>
+              </div>
+            ) : (
+              <div className={cn(CARD, 'min-w-0 overflow-hidden')}>
+                <table aria-label="Destinations" className="w-full table-fixed border-collapse text-[13px]">
+                  <thead className={HEAD}>
+                    <tr className="h-9">
+                      <th scope="col" className="px-3.5 font-normal">
+                        Destination
+                      </th>
+                      <th scope="col" className={cn(spare(Boolean(detail)), 'font-normal')}>
+                        Connection
+                      </th>
+                      <OutcomeHeads outcome="Last outcome" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {destinations.map((view) => {
+                      const last = outcomes?.find((delivery) => delivery.target?.destination_id === view.destination_id);
+                      const none = latest.isPending ? 'Reading…' : latest.error ? 'Unavailable' : 'None';
+                      return (
+                        <ListRow
+                          key={view.destination_id}
+                          kind={view.channel.kind}
+                          name={view.name}
+                          detail={`${PROVIDERS[view.channel.kind].label}${view.status === 'active' ? '' : ' · Disabled'}`}
+                          selected={view === selected}
+                          onSelect={() => select(view.destination_id)}
+                        >
+                          <td className={cn(spare(Boolean(detail)), 'text-[var(--muted)] [overflow-wrap:anywhere]')}>{view.channel.connection}</td>
+                          <OutcomeCells delivery={last} none={none} />
+                        </ListRow>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                {!page && <p className="m-0 p-4 text-[13px] text-[var(--muted)]">Reading…</p>}
+                {page?.destinations.length === 0 && (
+                  <EmptyState icon={<Bell size={18} />} title="No destinations" description="Create one so that bindings can notify Slack or PagerDuty." />
+                )}
+                {(search.after || page?.next) && (
+                  <div className="flex gap-4 border-t border-[var(--border)] px-3.5 py-3 text-[13px]">
+                    {search.after && (
+                      <Link to={base} search={{ destination: search.destination } as never} resetScroll={false} className={LINK}>
+                        First page
+                      </Link>
+                    )}
+                    {page?.next && (
+                      <Link to={base} search={{ ...search, after: page.next } as never} resetScroll={false} className={LINK}>
+                        More destinations
+                      </Link>
+                    )}
+                  </div>
                 )}
               </div>
             )}
+            {detail && (
+              <aside aria-label={editor ? 'Destination editor' : 'Destination details'} className={INSPECTOR}>
+                {detail}
+              </aside>
+            )}
           </div>
-        )}
-        {detail && (
-          <aside aria-label={editor ? 'Destination editor' : 'Destination details'} className={cn(CARD, 'min-w-0 @max-[830px]:row-start-1')}>
-            {detail}
-          </aside>
-        )}
-      </div>
+        </>
+      )}
       {target && <TestDialog target={target} onClose={() => setTarget(null)} />}
     </div>
   );

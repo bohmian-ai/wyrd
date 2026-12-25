@@ -6,7 +6,7 @@ import { createContext, use, useEffect, useId, useLayoutEffect, useRef, useState
 import type { ComponentProps, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as RTabs from '@radix-ui/react-tabs';
-import { Check, ChevronDown, CircleCheck, CircleDashed, CircleX, Info, TriangleAlert, X } from 'lucide-react';
+import { Check, ChevronDown, CircleCheck, CircleDashed, CircleX, Info, TriangleAlert, X, type LucideIcon } from 'lucide-react';
 import { clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { problemGuidance, type ShownProblem } from '@spa/lib/problems';
@@ -71,8 +71,20 @@ const STATUS = {
 } as const;
 
 /** A verdict or status as a glyph and a word, so color never carries it alone. */
-export function StatusBadge({ tone, children, className }: { tone: keyof typeof STATUS; children: ReactNode; className?: string }) {
-  const { Icon, ink } = STATUS[tone];
+export function StatusBadge({
+  tone,
+  icon,
+  children,
+  className,
+}: {
+  tone: keyof typeof STATUS;
+  /** Replaces the tone's glyph. */
+  icon?: LucideIcon;
+  children: ReactNode;
+  className?: string;
+}) {
+  const { ink } = STATUS[tone];
+  const Icon = icon ?? STATUS[tone].Icon;
   return (
     <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap', ink, className)}>
       <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />

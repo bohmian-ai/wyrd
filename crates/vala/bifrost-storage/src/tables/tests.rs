@@ -280,6 +280,7 @@ fn verification_contracts() -> Vec<VerificationContract> {
         verification_execution_events_contract(),
         verification_evidence_contract(),
         verification_approvals_contract(),
+        verification_deliveries_contract(),
     ]
 }
 
@@ -485,6 +486,48 @@ fn verification_approvals_contract() -> VerificationContract {
             RUN_ID,
             "approval_id",
             "execution_id",
+        ],
+    }
+}
+
+/// The approved contract for `verification.deliveries`.
+fn verification_deliveries_contract() -> VerificationContract {
+    VerificationContract {
+        namespace: "verification",
+        name: "deliveries",
+        columns: vec![
+            utf8("dispatch_id", false),
+            utf8("execution_id", false),
+            utf8("binding_id", false),
+            utf8("verifier_card_uid", false),
+            utf8("verifier_ref", false),
+            utf8("subject_ref", false),
+            utf8("destination_id", true),
+            utf8("destination_name", true),
+            int64("destination_revision", true),
+            utf8("message_source", true),
+            utf8("channel", true),
+            int64("attempt", false),
+            utf8("outcome", false),
+            utf8("reason", true),
+            ts_us_utc("next_attempt_at", true),
+            ts_us_utc("occurred_at", false),
+            utf8("service_name", true),
+            utf8("service_version", true),
+            utf8("deployment_environment", true),
+            utf8("subject_kind", true),
+            utf8("subject_name", true),
+            utf8("subject_version", true),
+        ],
+        blooms: &[
+            "service_name",
+            "subject_name",
+            WORKLOAD_CARD_UID,
+            SUBJECT_CARD_UID,
+            RUN_ID,
+            "dispatch_id",
+            "execution_id",
+            "destination_id",
         ],
     }
 }

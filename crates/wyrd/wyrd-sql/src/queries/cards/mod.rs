@@ -47,6 +47,7 @@ pub use lifecycle::{
     record_card_reconciliation_failure, reschedule_card_reconciliation,
     schedule_card_reconciliation,
 };
+pub(crate) use list::push_visible_as;
 pub use list::{
     CardInventory, CardQuery, ListCursor, ListOrder, ListPage, ListPosition, MAX_LIST_LIMIT,
     card_inventory, check_uid_exists, find_card_by_spec_hash, query_cards,

@@ -10,8 +10,8 @@ pub(super) const PRE_TENANT_MOUNT_OPERATIONS: &str =
 /// discovery and permissions, cancelling a platform re-authentication,
 /// workspace reservation, the Home, Gateway usage, Observe, usage summary and
 /// Verify reads, short links, Bifrost bulk load, and notification
-/// destinations with their test send.
-pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 45] = [
+/// destinations with their test send, references and delivery history.
+pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 50] = [
     "GET /auth/tenant",
     "DELETE /platform/browser/oidc/reauth",
     "POST /platform/tenants/reservations",
@@ -22,7 +22,12 @@ pub(super) const POST_TENANT_MOUNT_OPERATIONS: [&str; 45] = [
     "POST /v1/tenants/{tenantKey}/admin/gateway/usage/summary",
     "POST /v1/tenants/{tenantKey}/analytics/home/services",
     "POST /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/bulk-load",
+    "POST /v1/tenants/{tenantKey}/destination-deliveries/latest",
+    "POST /v1/tenants/{tenantKey}/destination-deliveries/search",
+    "GET /v1/tenants/{tenantKey}/destination-deliveries/{dispatch_id}",
+    "POST /v1/tenants/{tenantKey}/destination-references/search",
     "POST /v1/tenants/{tenantKey}/destination-tests",
+    "POST /v1/tenants/{tenantKey}/destination-tests/search",
     "GET /v1/tenants/{tenantKey}/destinations",
     "POST /v1/tenants/{tenantKey}/destinations",
     "DELETE /v1/tenants/{tenantKey}/destinations/{destination_id}",

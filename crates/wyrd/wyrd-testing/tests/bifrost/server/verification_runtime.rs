@@ -1176,8 +1176,8 @@ async fn typed_builtin_payloads_are_queryable() -> Result<(), ServerJourneyError
 /// retired `card_uid`/`owner_card_uid` name among its own fields. A dynamic
 /// table describes its two declared fields and the same correlation inputs,
 /// and no shared dimension. Every table but the System-only
-/// `bifrost.system.query_profiles` and `bifrost.system.destination_tests`
-/// plans a read of the managed columns, and
+/// `bifrost.system.query_profiles`, `bifrost.system.destination_tests`, and
+/// `bifrost.verification.deliveries` plans a read of the managed columns, and
 /// the dynamic table refuses a read of a shared dimension.
 /// Rows written by three producers carry their own origin: a verification
 /// result names its binding owner as workload and its subject Card, written
@@ -1309,12 +1309,13 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
         .map(|column| column.field.name)
         .collect::<Vec<_>>()
         .join(", ");
-    // Oracle refuses a direct query of executed query profiles and of
-    // notification tests to all but the System principal, so those tables'
-    // envelopes are only described.
+    // Oracle refuses a direct query of executed query profiles, notification
+    // tests, and delivery outcomes to all but the System principal, so those
+    // tables' envelopes are only described.
     let system_only = [
         "bifrost.system.query_profiles",
         "bifrost.system.destination_tests",
+        "bifrost.verification.deliveries",
     ];
     for fqn in fqns
         .iter()

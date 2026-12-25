@@ -2736,7 +2736,13 @@ test('Notifications reads one page however many destinations it holds', async ()
       const { firstUsefulRenderMs, settledMs, sessionCount, productCount, productWaves } = recorder.summary();
       const cost = { step, count, firstUsefulRenderMs, settledMs, sessionCount, productCount, waves: productWaves.length };
       console.info(`notifications read cost ${JSON.stringify(cost)}`);
-      return { destinations: sent.filter((request) => request.includes('/destinations')), sessionCount, productCount, waves: productWaves.length };
+      return {
+        destinations: sent.filter((request) => request.includes('/destinations')),
+        outcomes: sent.filter((request) => request.includes('/destination-deliveries')),
+        sessionCount,
+        productCount,
+        waves: productWaves.length,
+      };
     };
 
     const measured = [];
@@ -2746,12 +2752,18 @@ test('Notifications reads one page however many destinations it holds', async ()
       const listed = () => expect.poll(names).toEqual(expected);
       const cold = await enter('cold', count, () => page.goto(new URL(path, fixture.server).href), listed);
       expect(cold.destinations, `cold ${count}`).toEqual([`GET ${api}?limit=50`]);
+      // One read holds the latest outcome of every destination shown.
+      expect(cold.outcomes, `cold ${count}`).toEqual([`POST /v1/tenants/${tenant.key}/destination-deliveries/latest`]);
+      // That read names the rows the list returned, so it follows the list. An
+      // unrelated read can overlap both, so the waves have a ceiling, not a count.
+      recorder.assertProductBudget({ maxWaves: 2, maxRequests: 3 });
       expect(await page.getByText('More destinations').count()).toBe(0);
 
-      // The row already carries its settings, so choosing it reads nothing.
+      // The row already carries its settings, so choosing it reads only what uses it.
       const last = count - 1;
       const chosen = await enter('select', count, () => rows.nth(last).click(), () => detail.getByText(`C-${last}`, { exact: true }).waitFor());
-      expect(chosen, `select ${count}`).toEqual({ destinations: [], sessionCount: 0, productCount: 0, waves: 0 });
+      expect(chosen, `select ${count}`).toEqual({ destinations: [], outcomes: [], sessionCount: 0, productCount: 1, waves: 1 });
+      expect(sent, `select ${count}`).toEqual([`POST /v1/tenants/${tenant.key}/destination-references/search`]);
       expect(new URL(page.url()).searchParams.get('destination')).toBe(ids[last]);
 
       // Leaving and returning while the page is fresh reads nothing again.
@@ -2761,7 +2773,7 @@ test('Notifications reads one page however many destinations it holds', async ()
       await recorder.waitForSettled();
       const warm = await enter('warm', count, () => link('Integrations').click(), listed);
       expect(warm.destinations, `warm ${count}`).toEqual([]);
-      measured.push([cold, warm].map(({ sessionCount, productCount, waves }) => ({ sessionCount, productCount, waves })));
+      measured.push([cold, warm].map(({ sessionCount, productCount }) => ({ sessionCount, productCount })));
     }
     expect(measured[1]).toEqual(measured[0]);
 

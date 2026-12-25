@@ -40,6 +40,7 @@ use wyrd_spec::experiment::{
 };
 use wyrd_spec::metadata::Labels;
 
+use wyrd_testing::principal::within_propagation;
 use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer, WyrdTestServerBuilder};
 
 /// How long a read may take to show records the server accepted.
@@ -1290,6 +1291,14 @@ async fn runs_compare_and_show_current_outputs_at_a_fixed_cost() {
     let (status, file) = files(&server, &jwt, &next_id, "path=swap").await;
     assert_eq!(status, StatusCode::OK, "{file}");
     assert_eq!(paths(&file), ["swap"]);
+    // The file's own reference is the later one, whenever its bytes were stored.
+    let order = |output: &Value| {
+        ["run_sequence", "record_ordinal"].map(|key| output[key].as_i64().expect("a position"))
+    };
+    assert!(
+        order(&file["items"][0]) > order(&last["items"][0]),
+        "{file} follows {last}"
+    );
     assert_eq!(capture.take_submissions(), 3);
     let (status, mixed) = files(&server, &jwt, &next_id, "path=swap&limit=1").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{mixed}");
@@ -1419,5 +1428,145 @@ async fn runs_compare_and_show_current_outputs_at_a_fixed_cost() {
             StatusCode::NOT_FOUND
         };
         assert_eq!(status, expected, "{path}: {text}");
+    }
+}
+
+/// A caller whose grant is revoked while Bifrost is still answering receives
+/// none of what was read: every protected Run read is refused, although each
+/// passed its permission check and reads under the SYSTEM principal.
+///
+/// # Panics
+/// Panics when a granted read fails, or a read that outlives its caller's
+/// grant answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_outlives_its_callers_grant_answers_nothing() {
+    let (server, client) = connected(WyrdTestServer::builder()).await;
+    let experiments = Experiments::connect_with(&client)
+        .await
+        .expect("handle connects");
+    let run = trial(&experiments, "guarded").await;
+    let run_id = run.run_id().clone();
+    let table = run
+        .log_table("predictions", &labelled("guarded", 3), None)
+        .await
+        .expect("a table logs");
+    run.log_text("a file", "notes").await.expect("a file logs");
+    experiments
+        .record(
+            &run_id,
+            &RecordRunRequest {
+                metrics: samples("loss", 3),
+                hardware: Some(HardwareRecording {
+                    enabled: true,
+                    ..HardwareRecording::default()
+                }),
+                hardware_measurements: vec![HardwareMeasurement {
+                    name: "cpu.utilization".to_owned(),
+                    value: 0.5,
+                    observed_at: at(0),
+                }],
+                ..batch()
+            },
+        )
+        .await
+        .expect("the history records");
+    run.end(RunStatus::Finished).await.expect("the Run ends");
+    let experiment = complete(&experiments, &run_id)
+        .await
+        .summary
+        .experiment_ref
+        .uid
+        .expect("a UID");
+    server.flush_bifrost().await.expect("Bifrost flushes");
+
+    server
+        .seed_role(
+            "tracking_guarded",
+            &[Permission::card_read(), Permission::bifrost_query_read()],
+        )
+        .await
+        .expect("role seeds");
+    let principal = server
+        .bootstrap_user("tracking-guarded", &[])
+        .await
+        .expect("a reader bootstraps");
+    let Bootstrap::User { jwt, .. } = &principal else {
+        panic!("user bootstrap returned a machine principal");
+    };
+    let send = async |path: &str, body: Option<&Value>| {
+        let uri = format!("/v1/tenants/test-tenant-1/experiments/runs/{path}");
+        let request = match body {
+            None => Request::get(uri).body(Body::empty()),
+            Some(body) => Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())),
+        };
+        let response = server
+            .oneshot_authenticated(jwt, request.expect("a request"))
+            .await
+            .expect("route responds");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("the body reads");
+        (
+            status,
+            serde_json::from_slice::<Value>(&body).expect("the body is JSON"),
+        )
+    };
+    let reads = [
+        (String::new(), None),
+        ("/metrics/loss".to_owned(), None),
+        ("/artifacts".to_owned(), None),
+        ("/files".to_owned(), None),
+        ("/hardware".to_owned(), Some(json!({}))),
+        ("/tables".to_owned(), Some(json!({}))),
+        (
+            "/table-preview".to_owned(),
+            Some(json!({"path": "predictions", "table_uid": table.table_uid})),
+        ),
+    ]
+    .map(|(suffix, body)| (format!("{run_id}{suffix}"), body))
+    .into_iter()
+    .chain([
+        ("search".to_owned(), Some(json!({}))),
+        (
+            "compare".to_owned(),
+            Some(json!({"experiment_uid": experiment, "run_ids": [run_id, Uuid::now_v7()]})),
+        ),
+        (
+            "metric-histories".to_owned(),
+            Some(json!({"series": [{"run_id": run_id, "name": "loss"}]})),
+        ),
+    ]);
+    for (path, body) in reads {
+        server
+            .grant_role(&principal, "tracking_guarded")
+            .await
+            .expect("the role is granted");
+        let granted =
+            within_propagation(&StatusCode::OK, async || send(&path, body.as_ref()).await.0).await;
+        assert_eq!(granted, StatusCode::OK, "{path}");
+
+        let park = server.park_next_query_after_rows().expect("park");
+        let ((status, answer), ()) = tokio::join!(send(&path, body.as_ref()), async {
+            tokio::time::timeout(VISIBLE, park.wait_entered())
+                .await
+                .expect("the read reaches its rows");
+            server
+                .revoke_role(&principal, "tracking_guarded")
+                .await
+                .expect("the role is revoked");
+            // A new request is refused once this server knows of the revocation.
+            let refused = within_propagation(&StatusCode::FORBIDDEN, async || {
+                send(&path, body.as_ref()).await.0
+            })
+            .await;
+            park.resume();
+            assert_eq!(refused, StatusCode::FORBIDDEN, "{path}");
+        });
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {answer}");
+        assert_eq!(answer["code"], "WYRD_PERMISSION_401_UNAUTHENTICATED");
+        assert_eq!(answer["details"]["reason"], "authority_changed");
     }
 }

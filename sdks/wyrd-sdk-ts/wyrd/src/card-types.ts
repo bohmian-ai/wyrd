@@ -12042,13 +12042,23 @@ export interface RunFile {
    */
   readonly path: string;
   /**
-   * When storage recorded the completed object.
+   * Position within that operation. Of two outputs read for one path, the
+   * one with the greater `(run_sequence, record_ordinal)` is current.
+   */
+  readonly record_ordinal: number;
+  /**
+   * When storage recorded the completed object, which can precede the
+   * Run's reference to it.
    */
   readonly recorded_at: string;
   /**
    * The file's path inside the Artifact.
    */
   readonly relative_path: string;
+  /**
+   * Sequence of the Run operation that bound the file at `output_path`.
+   */
+  readonly run_sequence: number;
   /**
    * Lowercase hex SHA-256 of the stored bytes.
    */

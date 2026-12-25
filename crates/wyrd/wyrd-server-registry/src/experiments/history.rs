@@ -49,7 +49,7 @@ use wyrd_spec::vala::managed_columns::{
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
 
 use crate::state::RegistryState;
-use wyrd_server_auth::SystemReadAuthority;
+use wyrd_server_auth::{Caller, StreamAuthority, SystemReadAuthority};
 use wyrd_server_bifrost::{AuthorizedQueryRunner, TABLE_NOT_FOUND};
 
 /// One accepted Run operation, the identity every row it records carries.
@@ -582,6 +582,10 @@ pub(super) struct TableOutput {
     pub table_name: String,
     /// When the server recorded the reference.
     pub recorded_at: DateTime<Utc>,
+    /// Sequence of the operation that recorded it.
+    pub sequence: i64,
+    /// Position within that operation.
+    pub ordinal: i64,
 }
 
 /// Which of a Run's paths a [`TableOutput`] read is about.
@@ -855,9 +859,43 @@ pub(super) struct HistoryReader {
     query: AuthorizedQueryRunner,
     /// Longest one query may run.
     budget: Duration,
+    /// The live authority of the caller this read answers, when it answers one.
+    caller: Option<StreamAuthority>,
 }
 
 impl HistoryReader {
+    /// A reader whose answer goes to `caller`, whose authority is admitted
+    /// before anything is read. Hand every answer over with [`Self::release`].
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::open`], and `WYRD_PERMISSION_401_UNAUTHENTICATED`
+    /// or `WYRD_AUTH_503_AUTHORIZATION_UNAVAILABLE` when the caller's authority
+    /// changed since the request was authenticated or cannot be confirmed.
+    pub(super) async fn open_for(
+        state: &RegistryState,
+        caller: &Caller,
+    ) -> Result<Self, WyrdError> {
+        let authority = state.auth.admit_stream(caller).await?;
+        Ok(Self {
+            caller: authority,
+            ..Self::open(state, caller.data_tenant_id).await?
+        })
+    }
+
+    /// `answer`, once the caller's authority is confirmed unchanged since the
+    /// reader opened. The SYSTEM reads behind it cannot notice a revocation.
+    ///
+    /// # Errors
+    /// Returns `WYRD_PERMISSION_401_UNAUTHENTICATED` when the caller's
+    /// authority changed while the answer was read, and
+    /// `WYRD_AUTH_503_AUTHORIZATION_UNAVAILABLE` when it cannot be confirmed.
+    pub(super) async fn release<T>(self, answer: T) -> Result<T, WyrdError> {
+        if let Some(mut authority) = self.caller {
+            authority.revalidate().await?;
+        }
+        Ok(answer)
+    }
+
     /// A reader of `tenant`'s tracking tables through `state`.
     ///
     /// # Errors
@@ -906,6 +944,7 @@ impl HistoryReader {
                 CancellationToken::new(),
             ),
             budget: state.settings.limits.timeout / 2,
+            caller: None,
         }
     }
 
@@ -1141,6 +1180,8 @@ impl HistoryReader {
                     table_uid: required(batch, "table_uid", row)?,
                     table_name: required(batch, "table_name", row)?,
                     recorded_at: instant(batch, "recorded_at", row)?,
+                    sequence: int(batch, RUN_SEQUENCE, row)?,
+                    ordinal: int(batch, RECORD_ORDINAL, row)?,
                 });
             }
         }
@@ -1424,8 +1465,9 @@ impl HistoryReader {
             TablePaths::After(None) => {}
         }
         let sql = format!(
-            "SELECT path, table_uid, table_name, recorded_at \
+            "SELECT path, table_uid, table_name, recorded_at, {RUN_SEQUENCE}, {RECORD_ORDINAL} \
                FROM (SELECT path, kind, table_uid, table_name, recorded_at, \
+                            {RUN_SEQUENCE}, {RECORD_ORDINAL}, \
                             row_number() OVER (PARTITION BY path \
                                 ORDER BY {RUN_SEQUENCE} DESC, {RECORD_ORDINAL} DESC) AS pick \
                        FROM bifrost.experiments.artifacts AS history WHERE {}) AS outputs \

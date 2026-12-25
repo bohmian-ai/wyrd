@@ -3,7 +3,7 @@
  * that draws the same curve reuses the pages already read. Curves asked for
  * together are read together: a view costs one request however many it draws.
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import type { MetricPoint } from '@spa/generated/contracts';
 import { getMetricHistory, postMetricHistories } from '@spa/lib/http';
@@ -46,6 +46,7 @@ function readPage(wanted: Omit<Waiting, 'resolve' | 'reject'>): Promise<History>
 }
 
 function readWaiting() {
+  for (const { signal, reject } of waiting) if (signal?.aborted) reject(signal.reason);
   const wanted = waiting.filter(({ signal }) => !signal?.aborted);
   waiting = [];
   for (const tenant of new Set(wanted.map((each) => each.tenant))) {
@@ -115,6 +116,16 @@ export function useCurves(wanted: readonly CurveOf[]) {
     })),
   });
   const [more, setMore] = useState<{ readonly loading: boolean; readonly problem?: ShownProblem }>({ loading: false });
+  // Points of curves no longer drawn are not waited for.
+  const paging = useRef<AbortController>(undefined);
+  const drawn = JSON.stringify(wanted.map(key));
+  useEffect(
+    () => () => {
+      paging.current?.abort();
+      setMore({ loading: false });
+    },
+    [drawn],
+  );
   const curves = wanted.map((each, index): LoadedCurve => {
     const { data, error } = reads[index];
     return { ...each, history: data, ...(error && { problem: shownProblem(error) }) };
@@ -122,16 +133,18 @@ export function useCurves(wanted: readonly CurveOf[]) {
   const partial = curves.filter(({ history }) => history?.next_cursor);
 
   async function loadMore() {
+    const { signal } = (paging.current = new AbortController());
     setMore({ loading: true });
     const pages = await Promise.allSettled(
       partial.map(async ({ runId, name, history }) => {
-        const page = await readPage({ tenant, runId, name, cursor: history?.next_cursor });
+        const page = await readPage({ tenant, runId, name, cursor: history?.next_cursor, signal });
         // A refresh meanwhile replaced what this page continues, so it no longer belongs.
         client.setQueryData<History>(key({ runId, name }), (current) =>
           current && current === history ? { ...page, points: [...current.points, ...page.points] } : current,
         );
       }),
     );
+    if (signal.aborted) return;
     const refused = pages.find((page) => page.status === 'rejected');
     setMore({ loading: false, ...(refused && { problem: shownProblem(refused.reason) }) });
   }

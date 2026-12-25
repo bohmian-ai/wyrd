@@ -14,7 +14,7 @@ import { afterAll, beforeAll, expect, test } from 'vitest';
 import { consolePath, waitVisible } from './support/board';
 import { browserContext, createHumanUser, exchangeApiKey, submitPasswordLogin } from './support/browser';
 import { readSamples } from './support/charts';
-import { answerProblem, holdResponse, intercept, requestTo } from './support/holds';
+import { answerProblem, holdRequest, holdResponse, intercept, requestTo } from './support/holds';
 import { SpaRequestRecorder } from './support/recorder';
 
 type CardFixture = { kind: string; name: string; version: string; uid: string };
@@ -120,14 +120,13 @@ class Visit {
     await this.page.getByRole('button', { name: new RegExp(`^${run.runName}`) }).click();
   }
 
-  /** The Run and file reads sent since the last call, once the page has settled, with the most waves they may take. */
+  /** Every product request sent since the last call, once the page has settled, with the most waves they may take. */
   async reads(maxWaves: number): Promise<string[]> {
     await this.recorder.waitForSettled();
     this.recorder.assertProductBudget({ maxWaves });
     const sent = this.recorder
       .byCategory('product')
       .map(({ method, path }) => `${method} ${path.split('?')[0].replace(`/v1/tenants/${A.key}/`, '')}`)
-      .filter((read) => /experiments\/runs|cards\/preview|verification/.test(read))
       .map((read) => read.replace(alpha.runId, 'ALPHA').replace(beta.runId, 'BETA').replace(live.runId, 'LIVE').replace('experiments/runs/', ''));
     this.recorder.reset();
     return sent.sort();
@@ -191,6 +190,21 @@ async function visit(username: string, path: string, journey: (v: Visit) => Prom
   }
 }
 
+/** What loading the document reads for the Card page itself: its exact Card and who is signed in. */
+const CARD_PAGE = ['GET cards/by-ref', 'GET principals/me'];
+
+/** Sends `body` to, or without one reads, an operation on tenant A's Runs as its administrator. */
+async function asAdmin(path: string, body?: unknown) {
+  const response = await fetch(`${origin}/v1/tenants/${A.key}/experiments/runs/${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(origin, A.adminKey)}` },
+    ...(body !== undefined && { body: JSON.stringify(body) }),
+  });
+  const text = await response.text();
+  expect(response.status, text).toBeLessThan(300);
+  return JSON.parse(text);
+}
+
 /** One curve as a keyboard user reads it. */
 const curve = async (scope: Locator, label: string, run: string) =>
   (await readSamples(scope.getByLabel(label, { exact: true }))).flatMap(({ values }) => values[run] ?? []);
@@ -212,7 +226,7 @@ test(
     await visit('runs-reader', runsPath(), async (v) => {
       const row = (run: RunFixture) => v.page.locator(`tr[data-run-id="${run.runId}"]`);
       await waitVisible(row(alpha));
-      expect(await v.reads(2)).toEqual(['POST search']);
+      expect(await v.reads(2)).toEqual([...CARD_PAGE, 'POST search']);
       expect((await v.rowIds('Recorded Runs')).length).toBe(50);
       // A Run still recording is provisional, zero is a value, and nothing recorded is neither.
       expect(await row(live).innerText()).toContain('Provisional');
@@ -324,15 +338,10 @@ test(
       const auc = v.page.getByRole('figure', { name: 'val_auc', exact: true });
       await waitVisible(auc.getByText('0.8', { exact: true }));
       await waitVisible(v.page.getByText('Provisional'));
-      const recorded = await fetch(`${origin}/v1/tenants/${A.key}/experiments/runs/${live.runId}/records`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-wyrd-access-token': `Bearer ${await exchangeApiKey(origin, A.adminKey)}` },
-        body: JSON.stringify({
-          idempotency_key: crypto.randomUUID(),
-          metrics: [{ name: 'val_auc', value: 0.945, step: 3, timestamp: new Date().toISOString() }],
-        }),
+      await asAdmin(`${live.runId}/records`, {
+        idempotency_key: crypto.randomUUID(),
+        metrics: [{ name: 'val_auc', value: 0.945, step: 3, timestamp: new Date().toISOString() }],
       });
-      expect(recorded.status, await recorded.text()).toBeLessThan(300);
       await expect
         .poll(async () => {
           await v.button('Refresh').click();
@@ -423,6 +432,26 @@ test(
         expect.stringMatching(/^label /),
         expect.stringMatching(/^score /),
       ]);
+
+      // A file stored long ago takes a table's path between the page's two reads: the later reference is what opens.
+      const output = async (run: string, path: string) => (await asAdmin(`${run}/artifacts?path=${encodeURIComponent(path)}`)).items.at(0);
+      const [{ table_uid, table_name }, { storage_path }] = [await output(alpha.runId, 'predictions'), await output(alpha.runId, files.text)];
+      const bind = async (artifact: { kind: string; [field: string]: string }) => {
+        await asAdmin(`${live.runId}/records`, { idempotency_key: crypto.randomUUID(), artifacts: [{ path: 'handover', ...artifact }] });
+        await expect.poll(async () => (await output(live.runId, 'handover'))?.kind, POLL).toBe(artifact.kind);
+      };
+      await bind({ kind: 'table', table_uid, table_name });
+      const [table] = (await asAdmin(`${live.runId}/tables`, {})).items;
+      const listing = await holdRequest(v.page, requestTo('GET', `/${live.runId}/files`));
+      await v.open(runsPath({ run: live.runId, view: 'artifacts', path: 'handover' }));
+      await listing.arrived;
+      await waitVisible(v.region('Table handover'));
+      await bind({ kind: 'file', storage_path });
+      listing.release();
+      expect((await file('handover').locator('pre').innerText()).trimEnd()).toBe(files.textContent.trimEnd());
+      expect(await v.region('Table handover').count()).toBe(0);
+      const [stored] = (await asAdmin(`${live.runId}/files`)).items;
+      expect(Date.parse(stored.recorded_at), 'storage time cannot order the two').toBeLessThan(Date.parse(table.recorded_at));
     });
   },
   CASE_TIMEOUT,
@@ -494,7 +523,7 @@ test(
       v.recorder.reset();
       await v.open(runsPath({ run: alpha.runId }));
       await waitVisible(v.page.getByText('Primary trial with full artifacts, tables, and hardware'));
-      expect(await v.reads(4)).toEqual(['GET ALPHA', 'POST metric-histories', 'POST search']);
+      expect(await v.reads(4)).toEqual(['GET ALPHA', ...CARD_PAGE, 'POST metric-histories', 'POST search']);
       await v.view('Metrics');
       await waitVisible(v.page.getByRole('list', { name: 'Metrics' }));
       await v.view('Parameters');
@@ -522,6 +551,7 @@ test(
       expect(await v.reads(5), 'the listed pages, then the exact path in both, then its preview').toEqual([
         'GET ALPHA/files',
         'GET ALPHA/files',
+        ...CARD_PAGE,
         'POST ALPHA/tables',
         'POST ALPHA/tables',
         'POST cards/preview',
@@ -540,6 +570,15 @@ test(
       await expect.poll(() => v.button('Load more points').count(), POLL).toBe(0);
       expect(await v.reads(1)).toEqual(['GET LIVE/metrics/sweep']);
       await v.open(runsPath({ run: live.runId, view: 'metrics', metric: 'sweep' }));
+      await waitVisible(v.page.getByText(/200 points loaded/));
+      // Points still on their way when the reader leaves are no longer asked for.
+      const left = await holdResponse(v.page, requestTo('GET', '/metrics/sweep'));
+      await v.button('Load more points').click();
+      expect((await left.fetched).status).toBe(200);
+      await v.view('Parameters');
+      expect(await left.outcome).toBe('aborted');
+      left.release();
+      await v.page.goBack();
       await waitVisible(v.page.getByText(/200 points loaded/));
       await v.button('Load more points').click();
       await waitVisible(v.page.getByText(/250 points loaded/));

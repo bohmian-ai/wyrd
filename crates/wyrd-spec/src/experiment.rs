@@ -1014,8 +1014,14 @@ pub struct RunFile {
     pub content_type: Option<String>,
     /// Lowercase hex SHA-256 of the stored bytes.
     pub sha256: String,
-    /// When storage recorded the completed object.
+    /// When storage recorded the completed object, which can precede the
+    /// Run's reference to it.
     pub recorded_at: DateTime<Utc>,
+    /// Sequence of the Run operation that bound the file at `output_path`.
+    pub run_sequence: i64,
+    /// Position within that operation. Of two outputs read for one path, the
+    /// one with the greater `(run_sequence, record_ordinal)` is current.
+    pub record_ordinal: i64,
 }
 
 /// A Run with its current metadata, parameters, and latest metrics.
@@ -1731,6 +1737,11 @@ pub struct RunTable {
     pub table_name: String,
     /// When the server recorded the reference.
     pub recorded_at: DateTime<Utc>,
+    /// Sequence of the Run operation that recorded the reference.
+    pub run_sequence: i64,
+    /// Position within that operation. Of two outputs read for one path, the
+    /// one with the greater `(run_sequence, record_ordinal)` is current.
+    pub record_ordinal: i64,
 }
 
 /// Request to preview the native table a Run currently holds at one path.

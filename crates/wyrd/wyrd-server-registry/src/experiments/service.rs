@@ -67,8 +67,8 @@ use wyrd_sql::row_types::cards::ParsedCardRow;
 
 use super::history::{
     ArtifactRow, ArtifactTarget, FilePage, HistoryOrder, HistoryReader, Interval, MetricRow,
-    Operation, OrderBy, RecordedMetric, RecordedRun, Revision, RunCardRow, RunHistory, Selection,
-    SeriesPage, SeriesPredicate, SortKey, StoredFile, TablePaths,
+    Operation, OrderBy, RecordedArtifact, RecordedMetric, RecordedRun, Revision, RunCardRow,
+    RunHistory, Selection, SeriesPage, SeriesPredicate, SortKey, StoredFile, TablePaths,
 };
 use crate::cards::resolve::ReactionResources;
 use crate::cards::service as cards;
@@ -1301,10 +1301,11 @@ impl<'a> Tracking<'a> {
     #[tracing::instrument(skip_all, fields(operation = "experiment.run.read", %run_id))]
     pub async fn get(&self, run_id: &RunId) -> Result<RunRecord, WyrdError> {
         let (reader, run) = self.read(run_id, "experiment.run.read").await?;
-        records(&reader, vec![run])
+        let record = records(&reader, vec![run])
             .await?
             .pop()
-            .ok_or_else(|| WyrdError::internal("a recorded Run has a record"))
+            .ok_or_else(|| WyrdError::internal("a recorded Run has a record"))?;
+        reader.release(record).await
     }
 
     /// Read the selected Runs of one Experiment side by side, each detail
@@ -1344,7 +1345,7 @@ impl<'a> Tracking<'a> {
                 ),
             })
             .collect();
-        Ok(CompareRunsResponse { runs })
+        reader.release(CompareRunsResponse { runs }).await
     }
 
     /// The Runs `run_ids` Bifrost shows, by id, and the reader that read
@@ -1372,7 +1373,7 @@ impl<'a> Tracking<'a> {
             .into_iter()
             .filter_map(|run_id| Uuid::parse_str(run_id).ok())
             .collect();
-        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
+        let reader = HistoryReader::open_for(self.state, self.caller).await?;
         let recorded = reader
             .recorded(&ids)
             .await?
@@ -1401,7 +1402,7 @@ impl<'a> Tracking<'a> {
             &format!("run:{run_id}"),
         )?;
         let run = run_uuid(run_id)?;
-        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
+        let reader = HistoryReader::open_for(self.state, self.caller).await?;
         let recorded = reader
             .recorded(&[run])
             .await?
@@ -1568,7 +1569,7 @@ impl<'a> Tracking<'a> {
             limit: size + 1,
         };
 
-        let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
+        let reader = HistoryReader::open_for(self.state, self.caller).await?;
         let mut selected = reader.select(&selection).await?;
         let more = selected.len() > size;
         selected.truncate(size);
@@ -1597,7 +1598,7 @@ impl<'a> Tracking<'a> {
             let history = histories.remove(id).unwrap_or_default();
             items.push(Self::summarize(&run, &history)?);
         }
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 
     /// One page of the Run `run_id`'s observations of metric `name` inside
@@ -1641,7 +1642,7 @@ impl<'a> Tracking<'a> {
             )
             .await?;
         let (items, next_cursor) = history_page(points, size, identity, order)?;
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 
     /// The next page of each requested metric series, read by one statement
@@ -1716,7 +1717,7 @@ impl<'a> Tracking<'a> {
                 Err(error) => MetricSeriesOutcome::Problem(error.problem()),
             });
         }
-        Ok(MetricHistoriesResponse { series })
+        reader.release(MetricHistoriesResponse { series }).await
     }
 
     /// One page of the Run `run_id`'s hardware samples in observation,
@@ -1755,7 +1756,7 @@ impl<'a> Tracking<'a> {
             ))?),
             _ => None,
         };
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 
     /// The Run `run_id`'s paths whose current output is a native table: one
@@ -1792,9 +1793,11 @@ impl<'a> Tracking<'a> {
                 table_uid: table.table_uid,
                 table_name: table.table_name,
                 recorded_at: table.recorded_at,
+                run_sequence: table.sequence,
+                record_ordinal: table.ordinal,
             })
             .collect();
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 
     /// The first rows the Run `run_id` wrote to the native table its output
@@ -1829,11 +1832,12 @@ impl<'a> Tracking<'a> {
         let table = TableRef::parse_fqn(&current.table_name)
             .filter(|table| table.namespace == BifrostNamespace::Datasets)
             .ok_or_else(|| WyrdError::internal("a recorded output table name is malformed"))?;
-        self.output_rows(&run, &table).await
+        let preview = self.output_rows(&run, &table).await?;
+        reader.release(preview).await
     }
 
     /// Up to [`TABLE_PREVIEW_ROWS`] rows `run` wrote to `table`, read as the
-    /// caller and released only while the caller's authority still stands.
+    /// caller.
     ///
     /// # Errors
     /// Returns the table's own permission denial, query errors, and
@@ -1849,7 +1853,6 @@ impl<'a> Tracking<'a> {
             request_id: RequestId::now_v7(),
             ..self.caller.clone()
         };
-        let authority = self.state.auth.admit_stream(&reader).await?;
         let runner = AuthorizedQueryRunner::new(
             Arc::clone(&self.state.bifrost),
             reader.query_context(None)?,
@@ -1893,9 +1896,6 @@ impl<'a> Tracking<'a> {
             .project(&authored_columns(&outcome.schema))
             .map_err(|error| WyrdError::internal(error.to_string()))?;
         result.accept_schema(&authored)?;
-        if let Some(mut authority) = authority {
-            authority.revalidate().await?;
-        }
         let mut preview = result.finish(&outcome.terminal)?;
         let malformed = |error: serde_json::Error| WyrdError::internal(error.to_string());
         Ok(RunTablePreview {
@@ -2029,7 +2029,7 @@ impl<'a> Tracking<'a> {
                 },
             )
             .collect();
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 
     /// Resolve exact [`CardRef`]s for a page of [`StoredFile`]s using
@@ -2117,14 +2117,14 @@ impl<'a> Tracking<'a> {
             .await?;
         // Artifacts are sorted by `(sequence, ordinal)`, so the last entry
         // per path is its current selection.
-        let mut current: BTreeMap<&str, &ArtifactRow> = BTreeMap::new();
+        let mut current: BTreeMap<&str, &RecordedArtifact> = BTreeMap::new();
         for artifact in &artifacts {
-            current.insert(artifact.row.path.as_str(), &artifact.row);
+            current.insert(artifact.row.path.as_str(), artifact);
         }
         let bound: Vec<(&str, &str)> = current
             .iter()
             .filter(|(path, _)| query.path.as_deref().is_none_or(|exact| exact == **path))
-            .filter_map(|(path, row)| match &row.target {
+            .filter_map(|(path, artifact)| match &artifact.row.target {
                 ArtifactTarget::File { storage_path } => Some((storage_path.as_str(), *path)),
                 ArtifactTarget::Table { .. } => None,
             })
@@ -2158,6 +2158,9 @@ impl<'a> Tracking<'a> {
                 .get(&file.card_uid)
                 .cloned()
                 .ok_or_else(|| WyrdError::internal("a listed file has no resolved Card"))?;
+            let bound = current
+                .get(file.output_path.as_str())
+                .ok_or_else(|| WyrdError::internal("a listed file has no output reference"))?;
             items.push(RunFile {
                 path: file.path,
                 output_path: file.output_path,
@@ -2167,9 +2170,11 @@ impl<'a> Tracking<'a> {
                 content_type: file.content_type,
                 sha256: file.sha256,
                 recorded_at: file.recorded_at,
+                run_sequence: bound.sequence,
+                record_ordinal: bound.ordinal,
             });
         }
-        Ok(Page { items, next_cursor })
+        reader.release(Page { items, next_cursor }).await
     }
 }
 

@@ -52,22 +52,27 @@ New reads under `/v1/tenants/{tenantKey}/experiments/runs`: `POST compare`, `POS
 
 **Visual check** — list, comparison and all seven Run views captured at 1440, 1280 and 390 in both themes. No page is wider than its viewport. A representative set was inspected against the studies.
 
+**Review round 1 corrections**
+
+- **READ-2, live authorization** — Run reads are answered by SYSTEM queries, so a grant revoked mid-read went unnoticed. `HistoryReader::open_for` now admits the caller's stream authority and `HistoryReader::release` confirms it before any answer leaves. That covers Run detail, search, comparison, both metric reads, hardware, artifacts, files, tables and table preview over HTTP, MCP and hosted tools. `a_read_that_outlives_its_callers_grant_answers_nothing` parks each of the ten reads after its first rows, revokes the grant, and requires 401 `authority_changed`.
+- **REG-3, current output** — `RunFile` and `RunTable` now carry the reference's `run_sequence` and `record_ordinal`, and the page opens the later one. Storage time no longer decides. In Chromium, an older stored file takes a table's path between the page's two reads.
+- **PERF-1, cancellation** — loading more points is aborted when the view or its curves change. In Chromium, the held request ends as `aborted` after the server answered it, and the points load on return.
+- **Assertions** — the request checks count every product request, with no path filter. A full page load also reads its exact Card and the signed-in viewer, which the filter had hidden; actions inside the page read neither.
+
 **Hot paths** — no wait is added or moved on verification, gateway, Scribe append or Oracle. The scheduled query outcome now also returns the schema it already decoded.
 
 **Checks**
 
 - `mise run dev:test -- wyrd-spec 'test(experiment::)'` — 6 passed
 - `mise run dev:test -- wyrd-server-registry 'test(experiments::)'` — 12 passed
-- `mise run dev:journey -- server_registry 'test(pg_experiment_tracking)'` — 9 passed
+- `mise run dev:journey -- server_registry 'test(pg_experiment_tracking)'` — 10 passed
 - `pg_experiment_ui_e2e::experiment_ui_journey` by the [Experiment browser selection](../acceptance.md#experiment-browser-selection), that case only — passed with its 4 Chromium cases
-- `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_BOARD_FILTER='^(Registry exact Card links and version bindings|Registry file previews and downloads)$' mise run test:board:ui` — 2 passed; they cover the shared Card page and file viewer
+- `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_BOARD_FILTER='^(Registry exact Card links and version bindings|Registry file previews and downloads)$' mise run test:board:ui` — 2 passed; they cover the shared Card page and file viewer; not rerun for the review corrections, which do not touch either
 - `mise run ui:check` — 140 passed
 - `mise run codegen:check`, `mise run fmt:check`, `git diff --check` — clean
-- `mise run dev:lint --` `wyrd-spec`, `wyrd-server-bifrost`, `wyrd-server-registry`; Clippy with `-D warnings` on the `server_platform` and `server_registry` test targets and the `gen_schemas` example — clean
+- `mise run dev:lint --` `wyrd-spec`, `wyrd-server-auth`, `wyrd-server-bifrost`, `wyrd-server-registry`; Clippy with `-D warnings` on the `server_platform` and `server_registry` test targets and the `gen_schemas` example — clean
 
 **Not clean**
 
 - `lint:workspace:governance`, an optional check here, already fails on the base. `history.rs` is back under the line limit after its tests moved to `history/tests.rs`; `identity_ui_e2e.rs`, already over it, grew by four lines.
 - One `test:board:ui` run was started with the wrong filter variable, so Account cases ran unfiltered until it was stopped. It showed `Account cold load overlaps session and route module, …` failing, and it fails alone too: it expects opening Registry to read nothing, while Registry lists Cards (`GET cards?limit=50`). This change does not touch that page or read. The base was not run to confirm it.
-
-**Unresolved: `SPEC_REVISION_REQUIRED`** — this candidate adds `POST {run_id}/hardware`, as the [Experiments design](../design/product-reads.md#experiments) requires. Two architecture sections forbid it: `architecture/bifrost-design.md` ("No hardware-only route or browser-owned data store is added") and `architecture/wyrd-design.md` ("no hardware-only endpoint or UI-owned tracking stream is added"). The Console reads section allows typed domain reads but does not mention hardware or lift that rule. The maintainer must either revise the architecture or remove the route from the design. Architecture was not edited.

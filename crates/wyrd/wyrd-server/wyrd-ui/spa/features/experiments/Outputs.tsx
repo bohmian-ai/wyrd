@@ -44,7 +44,7 @@ export function Artifacts({ run, search, apply }: RunViewProps) {
   let viewer: ReactNode;
   if (path === undefined) {
     viewer = <EmptyState title="No output open" description="Choose a table or a file to see what this Run recorded there." />;
-  } else if (table && (!file || file.recorded_at < table.recorded_at)) {
+  } else if (table && (!file || replaces(table, file))) {
     viewer = <OpenTable key={`${path} ${table.table_uid}`} runId={run.run_id} table={table} onReload={() => void Promise.all([tables.refetch(), files.refetch()])} />;
   } else if (file) {
     viewer = <OpenRunFile key={`${path} ${file.sha256}`} file={file} />;
@@ -129,6 +129,10 @@ export function Artifacts({ run, search, apply }: RunViewProps) {
     </div>
   );
 }
+
+/** Whether `output` was recorded for its path after `other`. The two listings are read apart, so both may name one path. */
+const replaces = (output: RunTable | RunFile, other: RunTable | RunFile) =>
+  output.run_sequence === other.run_sequence ? output.record_ordinal > other.record_ordinal : output.run_sequence > other.run_sequence;
 
 const folderOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
 

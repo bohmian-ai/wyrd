@@ -4401,6 +4401,7 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
     // Each review pages its own 50 + 1 members.
     let mut executions = std::collections::BTreeSet::new();
     let mut member_cursor = Value::Null;
+    let mut first_execution = Value::Null;
     let mut last_execution = Value::Null;
     let unknown = wyrd_spec::ids::ExecutionId::new_v7().to_string();
     for generation in [&older, &newer] {
@@ -4435,6 +4436,7 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
             assert_eq!(status, StatusCode::OK, "{located}");
             assert_eq!(&located, page, "{named}");
         }
+        first_execution = first["items"][0]["execution_id"].clone();
         last_execution = rest["items"][0]["execution_id"].clone();
         let first = first["items"].as_array().expect("items");
         let rest = rest["items"].as_array().expect("items");
@@ -4511,25 +4513,39 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
     // Budgets hold at 1 and at 50 rows.
     let mut last = json!({ "pull_request": pull_request, "generation": newer });
     last["cursor"] = member_cursor;
-    for (read, mut body, submissions, limits) in [
-        ("search", json!({ "scope": window }), 1, [1, 50]),
-        ("search", json!({ "scope": history }), 1, [1, 50]),
+    let mut long_history = history.clone();
+    long_history["pull_request"]["number"] = json!(71);
+    for (read, mut body, submissions, sizes) in [
+        ("search", json!({ "scope": window }), 1, [(1, 1), (50, 50)]),
+        (
+            "search",
+            json!({ "scope": long_history }),
+            1,
+            [(1, 1), (50, 50)],
+        ),
         (
             "members",
             json!({ "pull_request": pull_request, "generation": newer }),
             3,
-            [1, 50],
+            [(1, 1), (50, 50)],
         ),
-        // The last member was refused, so no judgment is read.
-        ("members", last, 2, [50, 50]),
+        (
+            "members",
+            json!({ "pull_request": pull_request, "generation": newer, "execution_id": first_execution }),
+            3,
+            [(1, 1), (50, 50)],
+        ),
+        // The last member is alone on its page and was refused, so no judgment
+        // is read.
+        ("members", last, 2, [(50, 1), (50, 1)]),
         (
             "members",
             json!({ "pull_request": pull_request, "generation": newer, "execution_id": last_execution }),
             2,
-            [1, 50],
+            [(1, 1), (50, 1)],
         ),
     ] {
-        for limit in limits {
+        for (limit, rows) in sizes {
             if body["cursor"].is_null() {
                 body["limit"] = json!(limit);
             }
@@ -4539,6 +4555,11 @@ async fn typed_review_reads_keep_each_review_apart_within_budget() {
                 let _ = capture.take_submissions();
                 let (status, answer) = as_reader(read, body.clone()).await;
                 assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(
+                    answer["items"].as_array().map(Vec::len),
+                    Some(rows),
+                    "{read} {body}"
+                );
                 assert_eq!(capture.take_submissions(), submissions, "{read} {body}");
                 let product: Vec<String> = capture
                     .take()

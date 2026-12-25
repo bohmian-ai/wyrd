@@ -73,3 +73,13 @@ Browser journeys are in `tests/board.integration.test.ts`. The review journeys u
 | `WYRD_REQUIRE_SPA=1 mise exec -- cargo clippy --locked -p wyrd-testing --test server_platform --test server_registry --test server_verification --no-deps -- -D warnings` | passed |
 | `mise run codegen:check`, `mise run ui:check`, `mise run fmt:check` | passed |
 | `flock /tmp/wyrd-identity-providers.lock env WYRD_UI_BOARD_SUITE=account 'WYRD_UI_BOARD_FILTER=^(Repositories\|Reviews) ?' mise run test:board:ui` | 7 passed |
+
+### Review round 2 correction (on `e7eb13095`)
+
+**Member lookup measured at one size.** `typed_review_reads_keep_each_review_apart_within_budget` now locates the first member at limits 1 and 50, which returns 1 and 50 rows for three statements each. The member-51 case stays, at one row and two statements. Every budget case asserts how many rows it returned. That also exposed the history case, whose pull request had only two reviews; it now reads one with 51.
+
+| Command | Result |
+|---|---|
+| `mise run dev:journey server_registry 'test(typed_review_reads_keep_each_review_apart_within_budget)'` | passed |
+| `WYRD_REQUIRE_SPA=1 mise exec -- cargo clippy --locked -p wyrd-testing --test server_registry --no-deps -- -D warnings` | passed |
+| `mise run fmt:check` | passed |

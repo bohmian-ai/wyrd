@@ -30,7 +30,8 @@ use wyrd_sql::queries::platform::console::{
 };
 use wyrd_sql::queries::platform::credentials::platform_credential_by_id;
 use wyrd_sql::queries::platform::identity::{
-    finish_platform_login_state_tx, pin_platform_identity, platform_identity_by_subject_tx,
+    cancel_platform_reauth, finish_platform_login_state_tx, pin_platform_identity,
+    platform_identity_by_subject_tx,
 };
 use wyrd_sql::queries::platform::principals::{
     PlatformPrincipalRow, platform_principal_by_id, platform_principal_by_id_tx,
@@ -93,6 +94,23 @@ impl PlatformBrowserSession {
                 idle_expires_at: row.idle_expires_at,
                 recent: row.recent,
             },
+        }
+    }
+
+    /// Refuse unless this session was signed in by `method`, the only one whose
+    /// proof may refresh it.
+    ///
+    /// # Errors
+    /// Returns [`PlatformSessionError::Invalid`] when it was signed in another
+    /// way.
+    pub(crate) fn require_method(
+        &self,
+        method: PlatformBrowserMethod,
+    ) -> Result<(), PlatformSessionError> {
+        if self.view.method == method {
+            Ok(())
+        } else {
+            Err(PlatformSessionError::Invalid)
         }
     }
 }
@@ -514,12 +532,14 @@ impl PlatformSessions {
     }
 
     /// Record fresh proof on `session` after its own principal's
-    /// platform-user password verifies again.
+    /// platform-user password verifies again. Only a session signed in by
+    /// password takes this proof.
     ///
     /// # Errors
-    /// Returns [`PlatformSessionError::Invalid`] when the principal has no
-    /// password, the password does not match, or the session is no longer
-    /// live; [`PlatformSessionError::Key`] when derivation cannot run; and
+    /// Returns [`PlatformSessionError::Invalid`] when the session was signed
+    /// in through the platform IdP, the principal has no password, the
+    /// password does not match, or the session is no longer live;
+    /// [`PlatformSessionError::Key`] when derivation cannot run; and
     /// [`PlatformSessionError::Store`] when the store fails.
     #[tracing::instrument(level = "debug", skip_all, err)]
     pub async fn reauthenticate_password(
@@ -527,6 +547,7 @@ impl PlatformSessions {
         session: &PlatformBrowserSession,
         password: &SecretString,
     ) -> Result<(), PlatformSessionError> {
+        session.require_method(PlatformBrowserMethod::Password)?;
         let password = crate::passwords::presented_password(password)
             .map_err(|_| PlatformSessionError::Invalid)?;
         let stored = platform_password_by_id(&self.pool, session.principal_id.as_uuid()).await?;
@@ -544,14 +565,17 @@ impl PlatformSessions {
     /// authenticated `subject` at `issuer`, which must be the identity
     /// already pinned to the session's own principal, finishing the claimed
     /// login state `login_state`. Re-authentication never pins: an unpinned
-    /// or another operator's identity refreshes nothing. Finishing the login
-    /// and the refresh commit together, so a connection removed meanwhile
-    /// either deleted the login first or revokes the refreshed session after.
+    /// or another operator's identity refreshes nothing. Only a session signed
+    /// in through the platform IdP takes this proof. Finishing the login and
+    /// the refresh commit together, so a connection removed or a
+    /// re-authentication cancelled meanwhile deleted the login first and
+    /// refreshes nothing, or waits for this commit.
     ///
     /// # Errors
-    /// Returns [`PlatformSessionError::Invalid`] when the login is gone, the
-    /// identity is not the session principal's or the session is no longer
-    /// live, and [`PlatformSessionError::Store`] when the store fails.
+    /// Returns [`PlatformSessionError::Invalid`] when the session was signed
+    /// in by password, the login is gone, the identity is not the session
+    /// principal's or the session is no longer live, and
+    /// [`PlatformSessionError::Store`] when the store fails.
     #[tracing::instrument(level = "debug", skip(self, login_state, session), err)]
     pub async fn reauthenticate_federated(
         &self,
@@ -560,6 +584,7 @@ impl PlatformSessions {
         issuer: &str,
         subject: &str,
     ) -> Result<(), PlatformSessionError> {
+        session.require_method(PlatformBrowserMethod::Oidc)?;
         let mut conn = self.pool.begin_platform_audited().await?;
         if !finish_platform_login_state_tx(&mut conn, login_state).await? {
             return Err(PlatformSessionError::Invalid);
@@ -570,6 +595,22 @@ impl PlatformSessions {
             }
             _ => Err(PlatformSessionError::Invalid),
         }
+    }
+
+    /// Cancel every re-authentication `session` has begun and not finished.
+    ///
+    /// A provider return that arrives later, or is still being verified, finds
+    /// its login gone and refreshes nothing. Cancelling when nothing is pending
+    /// changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`PlatformSessionError::Store`] when the store fails.
+    #[tracing::instrument(level = "debug", skip_all, err)]
+    pub async fn cancel_reauthentication(
+        &self,
+        session: &PlatformBrowserSession,
+    ) -> Result<(), PlatformSessionError> {
+        Ok(cancel_platform_reauth(&self.pool, session.id).await?)
     }
 
     /// Remove one bounded batch of ended platform browser sessions,

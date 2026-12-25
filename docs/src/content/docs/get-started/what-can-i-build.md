@@ -48,7 +48,7 @@ Every workflow uses the same parts. Cards declare exact versions of what you shi
 
 **Problem.** Inputs, outputs, or model behavior shift slowly, and no single request fails.
 
-**Workflow.** Declare a baseline as a Data Card, record samples from your code, and run a [drift](/build-and-verify/verify/verifier-recipes/#drift) Verifier on a schedule. An Operator on that binding can notify Slack or PagerDuty when a window fails; [React to a failure](/build-and-verify/declare/bind-a-verifier/#3-react-to-a-failure) adds one.
+**Workflow.** Declare a baseline as a Data Card, record samples from your code, and run a [drift](/build-and-verify/verify/verifier-recipes/#drift) Verifier on a schedule. A reaction on that binding can notify Slack or PagerDuty when a window fails; [React to a failure](/build-and-verify/declare/bind-a-verifier/#3-react-to-a-failure) adds one.
 
 ## Next
 

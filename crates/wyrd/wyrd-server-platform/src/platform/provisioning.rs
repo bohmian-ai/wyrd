@@ -15,7 +15,9 @@
 
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
-use wyrd_auth::passwords::{canonical_username, hash_password, is_email_address, new_password};
+use wyrd_auth::passwords::{
+    canonical_username, enrollment_code, hash_password, is_email_address, new_password,
+};
 use wyrd_auth::platform_authz::{
     PLATFORM_TENANTS_RESOURCE, PlatformAuthorization, PlatformAuthzError, tenant_resource,
     tenant_slug_resource,
@@ -23,12 +25,19 @@ use wyrd_auth::platform_authz::{
 use wyrd_auth::seed::seed_builtin_roles_for_tenant;
 use wyrd_auth::social::SignupCredential;
 use wyrd_runtime::Permission;
-use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{
-    Attribution, CreateTenantRequest, CreateTenantResponse, ProvisionedHumanAdmin,
-    ProvisionedTenant, ProvisionedTenantAdmin, SecretBearer, TenantHumanAdmin, TenantListResponse,
+    Attribution, CreateTenantRequest, CreateTenantResponse, InvitationDelivery,
+    OwnerInvitationView, PermissionScope, ProvisionedHumanAdmin, ProvisionedTenant,
+    ProvisionedTenantAdmin, ScopedRoleAssignment, SecretBearer, Sha256Hex, TenantHumanAdmin,
+    TenantListResponse, TenantStatusFilter,
 };
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::{DataTenantId, TenantSlug};
+use wyrd_sql::queries::auth::owner_invitations::{
+    DirectoryTenantRow, OwnerInvitationRow, OwnerLink, directory_tenant, list_tenants,
+    record_owner_invitation_delivery, replace_owner_invitation, reserve_for_owner,
+    revoke_owner_invitation,
+};
 use wyrd_sql::queries::auth::{
     SubjectColumns, advance_authorization_revision, insert_api_key, insert_role_binding,
     insert_service_account, list_api_key_metadata, provision_system_principal, revoke_api_key,
@@ -39,11 +48,10 @@ use wyrd_sql::queries::auth::{
     insert_verified_contact, linked_identity, set_password_hash,
 };
 use wyrd_sql::queries::platform::provisioning::{
-    claim_signup_tenant, insert_provisioning_tenant, mark_tenant_active, mark_tenant_failed,
-    set_tenant_suspended,
+    TenantClaim, claim_signup_tenant, hold_creation_attempt, insert_provisioning_tenant,
+    mark_tenant_active, mark_tenant_failed, set_tenant_suspended,
 };
-use wyrd_sql::queries::platform::tenants::{count_active_tenants, list_tenants, tenant_by_id};
-use wyrd_sql::row_types::platform::TenantRow;
+use wyrd_sql::queries::platform::tenants::count_active_tenants;
 use wyrd_sql::{OperatorPool, SqlError, TenantConn};
 
 use crate::platform::builtins::BuiltinTables;
@@ -107,6 +115,10 @@ pub enum ProvisionError {
     /// discover which tenants exist.
     #[error("no active tenant to act on")]
     TenantUnavailable,
+    /// The named tenant is not waiting for its first administrator, so there
+    /// is no invitation to replace or revoke.
+    #[error("the tenant has no pending first administrator invitation")]
+    NotReserved,
     /// The signup's creator already owns the owned-workspace cap of
     /// unretired signup-created tenants.
     #[error("the owned-workspace cap is reached")]
@@ -299,21 +311,23 @@ impl TenantProvisioning {
     /// The authorization decision is staged on the process audit outbox before
     /// the directory row is written. On
     /// return the tenant exists but is not usable; the caller acquires a
-    /// [`TenantConn`] for the returned id and passes it to [`Self::provision`],
-    /// which owns every outcome from here including marking the tenant failed.
+    /// [`TenantConn`] for the claimed tenant and passes both to
+    /// [`Self::provision`], or [`Self::reserve`], which owns every outcome from
+    /// here including marking the tenant failed. The claim names a new creation
+    /// attempt; once another attempt claims the tenant, this one can no longer
+    /// write to it, reserve it, promote it or mark it failed.
     ///
     /// # Errors
     /// Returns [`ProvisionError::Denied`] when the caller lacks
     /// `tenants:write`, [`ProvisionError::SlugTaken`] when the slug is in use,
     /// and [`ProvisionError::Store`] when a write fails.
-    #[tracing::instrument(level = "info", skip(self, caller), fields(slug = %request.slug), err)]
+    #[tracing::instrument(level = "info", skip(self, caller, display_name), err)]
     pub async fn claim(
         &self,
         caller: &PlatformCaller,
-        request: &CreateTenantRequest,
-    ) -> Result<DataTenantId, ProvisionError> {
-        let data_tenant_id = DataTenantId::new_v7();
-
+        slug: &TenantSlug,
+        display_name: &str,
+    ) -> Result<TenantClaim, ProvisionError> {
         // The handle must outlive the transaction it lends out.
         let authz = PlatformAuthorization::new(self.operator.clone(), Arc::clone(&self.audit) as _);
         let mut conn = authz
@@ -321,7 +335,7 @@ impl TenantProvisioning {
                 &caller.context,
                 &Permission::tenant_create(),
                 caller.request_id.as_str(),
-                &tenant_slug_resource(request.slug.as_str()),
+                &tenant_slug_resource(slug.as_str()),
             )
             .await?;
 
@@ -329,26 +343,20 @@ impl TenantProvisioning {
         // tenant id rather than refused. Keeping the original id matters: the
         // failed attempt may already have written tenant-scoped rows, and a
         // second id would orphan them.
-        let claim = insert_provisioning_tenant(
-            &mut conn,
-            data_tenant_id,
-            request.slug.as_str(),
-            &request.display_name,
-        )
-        .await
-        .map_err(slug_or_store)?;
-        let data_tenant_id = claim.tenant_id(data_tenant_id);
+        let claim = insert_provisioning_tenant(&mut conn, slug.as_str(), display_name)
+            .await
+            .map_err(slug_or_store)?;
         conn.commit()
             .await
             .map_err(|e| ProvisionError::Store(e.to_string()))?;
-        Ok(data_tenant_id)
+        Ok(claim)
     }
 
     /// Make a claimed tenant usable and return its one-time admin credential,
     /// creating `human_admin` as a local administrator User when given.
     ///
     /// The second phase, run against the tenant connection the caller acquired
-    /// for the id [`Self::claim`] returned. The tenant-scoped work commits on
+    /// for the tenant [`Self::claim`] returned. The tenant-scoped work commits on
     /// its own boundary, and only then is the tenant promoted to active. Any
     /// failure — including a failure to acquire the connection at all — marks
     /// the tenant failed rather than leaving it to look live, which is why the
@@ -357,20 +365,22 @@ impl TenantProvisioning {
     /// it.
     ///
     /// # Errors
-    /// Returns [`ProvisionError::Store`] when the tenant connection could not
-    /// be acquired, when any tenant-scoped write fails, or when the tenant
-    /// could not be promoted. A store failure that also could not be recorded
+    /// Returns [`ProvisionError::SlugTaken`] when another attempt has claimed
+    /// the tenant since, which changes nothing it owns, and
+    /// [`ProvisionError::Store`] when the tenant connection could not be
+    /// acquired, when any tenant-scoped write fails, or when the tenant could
+    /// not be promoted. A store failure that also could not be recorded
     /// against the directory row names both causes.
     #[tracing::instrument(
         level = "info",
         skip(self, caller, human_admin, conn),
-        fields(tenant = %data_tenant_id, slug = %request.slug),
+        fields(tenant = %claim.tenant_id, slug = %request.slug),
         err
     )]
     pub async fn provision(
         &self,
         caller: &PlatformCaller,
-        data_tenant_id: DataTenantId,
+        claim: TenantClaim,
         request: CreateTenantRequest,
         human_admin: Option<LocalAdmin>,
         conn: Result<TenantConn<'_>, SqlError>,
@@ -379,13 +389,13 @@ impl TenantProvisioning {
             Ok(conn) => conn,
             Err(error) => {
                 return Err(self
-                    .retire(data_tenant_id, ProvisionError::Store(error.to_string()))
+                    .retire(claim, ProvisionError::Store(error.to_string()))
                     .await);
             }
         };
         let established = self
             .complete(
-                data_tenant_id,
+                claim,
                 conn,
                 TenantOwner::Bootstrap(human_admin.as_ref()),
                 Attribution::direct(caller.principal_id()),
@@ -398,14 +408,213 @@ impl TenantProvisioning {
         };
         Ok(CreateTenantResponse {
             tenant: ProvisionedTenant {
-                id: data_tenant_id,
+                id: claim.tenant_id,
                 slug: request.slug,
                 display_name: request.display_name,
                 status: "active".to_owned(),
+                protected: false,
+                owner_invitation: None,
             },
             admin,
             human_admin,
         })
+    }
+
+    /// Initialize a claimed tenant and reserve it for the first administrator
+    /// `recipient`, returning the invitation and its one-time code.
+    ///
+    /// The tenant receives its roles and built-in tables but no administrator
+    /// and no credential, and stays `provisioning`: only redeeming the
+    /// invitation activates it. A claim adopted from an interrupted headless
+    /// creation is refused as taken, because that attempt's administrator may
+    /// already exist and would share the tenant with the invited one.
+    ///
+    /// Any failure marks the tenant failed, exactly as in [`Self::provision`],
+    /// so the slug can be reserved again.
+    ///
+    /// # Errors
+    /// Returns [`ProvisionError::SlugTaken`] for such an adopted claim and when
+    /// another attempt has claimed the tenant since, and
+    /// [`ProvisionError::Store`] when the tenant connection could not be
+    /// acquired or a write fails.
+    #[tracing::instrument(
+        level = "info",
+        skip(self, caller, recipient, conn),
+        fields(tenant = %claim.tenant_id),
+        err
+    )]
+    pub async fn reserve(
+        &self,
+        caller: &PlatformCaller,
+        claim: TenantClaim,
+        recipient: &str,
+        conn: Result<TenantConn<'_>, SqlError>,
+    ) -> Result<(OwnerInvitationRow, SecretBearer), ProvisionError> {
+        match self
+            .initialize_and_reserve(caller, claim, recipient, conn)
+            .await
+        {
+            Ok(reserved) => Ok(reserved),
+            Err(error) => Err(self.retire(claim, error).await),
+        }
+    }
+
+    /// The work of [`Self::reserve`], without its failure handling.
+    ///
+    /// # Errors
+    /// As [`Self::reserve`].
+    async fn initialize_and_reserve(
+        &self,
+        caller: &PlatformCaller,
+        claim: TenantClaim,
+        recipient: &str,
+        conn: Result<TenantConn<'_>, SqlError>,
+    ) -> Result<(OwnerInvitationRow, SecretBearer), ProvisionError> {
+        let attribution = Attribution::direct(caller.principal_id());
+        let mut conn = conn.map_err(|e| ProvisionError::Store(e.to_string()))?;
+        hold(&mut conn, claim).await?;
+        if tenant_admin_principal_id(&mut conn)
+            .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?
+            .is_some()
+        {
+            return Err(ProvisionError::SlugTaken);
+        }
+        seed_tenant(&mut conn, claim.tenant_id, attribution).await?;
+        conn.commit()
+            .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        self.builtins
+            .ensure_tenant(claim.tenant_id, attribution)
+            .await
+            .map_err(|error| ProvisionError::Store(error.to_string()))?;
+
+        let (code, code_hash) = enrollment_code();
+        let mut conn = self
+            .operator
+            .begin_platform_audited()
+            .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        let invitation = reserve_for_owner(
+            &mut conn,
+            claim,
+            recipient,
+            &[ScopedRoleAssignment {
+                role: TENANT_ADMIN_ROLE.to_owned(),
+                scope: PermissionScope::All,
+            }],
+            OwnerLink {
+                code_hash: &code_hash,
+                issuer: caller.principal_id().as_uuid(),
+            },
+        )
+        .await
+        .map_err(|e| ProvisionError::Store(e.to_string()))?
+        .ok_or(ProvisionError::SlugTaken)?;
+        conn.commit()
+            .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        Ok((invitation, code))
+    }
+
+    /// Replace the pending first-administrator invitation of a reserved
+    /// tenant, for `recipient` when given, returning it with its new one-time
+    /// code. The previous link stops working.
+    ///
+    /// # Errors
+    /// Returns [`ProvisionError::Denied`] when the caller lacks
+    /// `tenants:write`, [`ProvisionError::NotReserved`] when the tenant is not
+    /// waiting for its first administrator, and [`ProvisionError::Store`] when
+    /// the write fails.
+    #[tracing::instrument(level = "info", skip(self, caller, recipient), fields(tenant = %tenant_id), err)]
+    pub async fn replace_owner_invitation(
+        &self,
+        caller: &PlatformCaller,
+        tenant_id: DataTenantId,
+        recipient: Option<&str>,
+    ) -> Result<(OwnerInvitationRow, SecretBearer), ProvisionError> {
+        // The handle must outlive the transaction it lends out.
+        let authz = PlatformAuthorization::new(self.operator.clone(), Arc::clone(&self.audit) as _);
+        let mut decision = authz
+            .authorize(
+                &caller.context,
+                &Permission::tenant_create(),
+                caller.request_id.as_str(),
+                &tenant_resource(tenant_id),
+            )
+            .await?;
+        let (code, code_hash) = enrollment_code();
+        let replaced = replace_owner_invitation(
+            &mut decision,
+            tenant_id,
+            recipient,
+            OwnerLink {
+                code_hash: &code_hash,
+                issuer: caller.principal_id().as_uuid(),
+            },
+        )
+        .await
+        .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        decision
+            .commit()
+            .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        replaced
+            .map(|invitation| (invitation, code))
+            .ok_or(ProvisionError::NotReserved)
+    }
+
+    /// Revoke the pending first-administrator invitation of a reserved tenant
+    /// and mark the tenant failed, which frees its slug for another attempt.
+    ///
+    /// # Errors
+    /// As [`Self::replace_owner_invitation`].
+    #[tracing::instrument(level = "info", skip(self, caller), fields(tenant = %tenant_id), err)]
+    pub async fn revoke_owner_invitation(
+        &self,
+        caller: &PlatformCaller,
+        tenant_id: DataTenantId,
+    ) -> Result<(), ProvisionError> {
+        // The handle must outlive the transaction it lends out.
+        let authz = PlatformAuthorization::new(self.operator.clone(), Arc::clone(&self.audit) as _);
+        let mut decision = authz
+            .authorize(
+                &caller.context,
+                &Permission::tenant_create(),
+                caller.request_id.as_str(),
+                &tenant_resource(tenant_id),
+            )
+            .await?;
+        let revoked = revoke_owner_invitation(&mut decision, tenant_id)
+            .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        decision
+            .commit()
+            .await
+            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        if revoked {
+            Ok(())
+        } else {
+            Err(ProvisionError::NotReserved)
+        }
+    }
+
+    /// Record what became of emailing a tenant's first-administrator link.
+    ///
+    /// The mail was already sent or refused, so a failure is logged and the
+    /// response still reports the outcome.
+    pub async fn record_owner_delivery(
+        &self,
+        tenant_id: DataTenantId,
+        code: &SecretBearer,
+        delivery: InvitationDelivery,
+    ) {
+        let code_hash = Sha256Hex::digest(code.expose().as_bytes());
+        if let Err(error) =
+            record_owner_invitation_delivery(&self.operator, tenant_id, &code_hash, delivery).await
+        {
+            tracing::error!(error = %error, "the invitation send outcome was not recorded");
+        }
     }
 
     /// Claim `request`'s slug for the public signup `owner.attempt`, or
@@ -415,25 +624,23 @@ impl TenantProvisioning {
     /// confers exactly the authority to create this one tenant.
     ///
     /// # Errors
-    /// Returns [`ProvisionError::SlugTaken`] when the slug belongs to
-    /// another tenant or claim or is reserved, [`ProvisionError::WorkspaceLimit`] when the
-    /// creator is at the owned-workspace cap, and [`ProvisionError::Store`]
-    /// when the write fails.
+    /// Returns [`ProvisionError::SlugTaken`] when the slug belongs to another
+    /// tenant or claim or is reserved, [`ProvisionError::WorkspaceLimit`] when
+    /// the creator is at the owned-workspace cap, and
+    /// [`ProvisionError::Store`] when the write fails.
     #[tracing::instrument(level = "info", skip(self, owner), fields(slug = %request.slug), err)]
     pub async fn claim_for_signup(
         &self,
         owner: &HumanOwner<'_>,
         request: &CreateTenantRequest,
-    ) -> Result<DataTenantId, ProvisionError> {
+    ) -> Result<TenantClaim, ProvisionError> {
         // A reserved slug answers exactly as a taken one, so a refusal says
         // only that the name is unavailable.
         if RESERVED_SIGNUP_SLUGS.contains(&request.slug.as_str()) {
             return Err(ProvisionError::SlugTaken);
         }
-        let proposed = DataTenantId::new_v7();
         claim_signup_tenant(
             &self.operator,
-            proposed,
             request.slug.as_str(),
             &request.display_name,
             owner.attempt,
@@ -441,7 +648,6 @@ impl TenantProvisioning {
         )
         .await
         .map_err(slug_or_store)?
-        .map(|claim| claim.tenant_id(proposed))
         .ok_or(ProvisionError::WorkspaceLimit)
     }
 
@@ -456,10 +662,10 @@ impl TenantProvisioning {
     ///
     /// # Errors
     /// As [`Self::provision`].
-    #[tracing::instrument(level = "info", skip(self, owner, conn), fields(tenant = %data_tenant_id), err)]
+    #[tracing::instrument(level = "info", skip(self, owner, conn), fields(tenant = %claim.tenant_id), err)]
     pub async fn provision_for_signup(
         &self,
-        data_tenant_id: DataTenantId,
+        claim: TenantClaim,
         owner: HumanOwner<'_>,
         conn: Result<TenantConn<'_>, SqlError>,
     ) -> Result<(Uuid, Option<Uuid>), ProvisionError> {
@@ -472,14 +678,14 @@ impl TenantProvisioning {
         };
         let (conn, linked) = match resumed {
             Ok(resumed) => resumed,
-            Err(error) => return Err(self.retire(data_tenant_id, error).await),
+            Err(error) => return Err(self.retire(claim, error).await),
         };
         // The creator is the attributed author of everything initialized
         // for it, on a resumed attempt as on the first.
         let user_id = linked.map_or_else(Uuid::now_v7, |(user_id, _)| user_id);
         let attribution = Attribution::direct(wyrd_spec::auth::PrincipalId::new(user_id));
         match self
-            .complete(data_tenant_id, conn, TenantOwner::Human(owner), attribution)
+            .complete(claim, conn, TenantOwner::Human(owner), attribution)
             .await?
         {
             Established::Human {
@@ -495,21 +701,22 @@ impl TenantProvisioning {
     /// Establish `owner` and promote the tenant, or mark it failed.
     ///
     /// # Errors
-    /// Returns [`ProvisionError::Store`] when any stage fails, after
-    /// [`Self::retire`].
+    /// Returns [`ProvisionError::SlugTaken`] when another attempt has claimed
+    /// the tenant since and [`ProvisionError::Store`] when any stage fails,
+    /// after [`Self::retire`].
     async fn complete(
         &self,
-        data_tenant_id: DataTenantId,
+        claim: TenantClaim,
         conn: TenantConn<'_>,
         owner: TenantOwner<'_>,
         attribution: Attribution,
     ) -> Result<Established, ProvisionError> {
         match self
-            .establish_and_promote(conn, data_tenant_id, owner, attribution)
+            .establish_and_promote(conn, claim, owner, attribution)
             .await
         {
             Ok(established) => Ok(established),
-            Err(error) => Err(self.retire(data_tenant_id, error).await),
+            Err(error) => Err(self.retire(claim, error).await),
         }
     }
 
@@ -518,13 +725,14 @@ impl TenantProvisioning {
     ///
     /// Any failure — including a failure to acquire the connection at all —
     /// marks the tenant failed rather than leaving it to look live; the row
-    /// is already committed, and only this owner knows how to retire it.
-    async fn retire(&self, data_tenant_id: DataTenantId, error: ProvisionError) -> ProvisionError {
+    /// is already committed, and only this owner knows how to retire it. A
+    /// tenant another attempt has claimed since is left to that attempt.
+    async fn retire(&self, claim: TenantClaim, error: ProvisionError) -> ProvisionError {
         // Marking the tenant failed is what makes the slug retryable, so
         // failing to record it is surfaced rather than swallowed: the caller
         // otherwise retries against a row that will not be adopted until it
         // goes stale.
-        match mark_tenant_failed(&self.operator, data_tenant_id, &error.to_string()).await {
+        match mark_tenant_failed(&self.operator, claim, &error.to_string()).await {
             Ok(()) => error,
             Err(mark) => ProvisionError::Store(format!(
                 "{error}; the tenant could not be marked failed: {mark}"
@@ -541,35 +749,34 @@ impl TenantProvisioning {
     /// failure reaches the caller's single failure path.
     ///
     /// # Errors
-    /// Returns [`ProvisionError::Store`] when a tenant-scoped write fails,
-    /// when a built-in table cannot be ensured, when the directory row left
-    /// `provisioning` before it could be promoted, or when the promotion write
-    /// fails.
+    /// Returns [`ProvisionError::SlugTaken`] when another attempt has claimed
+    /// the tenant since, and [`ProvisionError::Store`] when a tenant-scoped
+    /// write fails, when a built-in table cannot be ensured, or when the
+    /// promotion write fails.
     async fn establish_and_promote(
         &self,
         conn: TenantConn<'_>,
-        data_tenant_id: DataTenantId,
+        claim: TenantClaim,
         owner: TenantOwner<'_>,
         attribution: Attribution,
     ) -> Result<Established, ProvisionError> {
         let admin = self
-            .establish_tenant_administration(conn, data_tenant_id, owner, attribution)
+            .establish_tenant_administration(conn, claim, owner, attribution)
             .await?;
         self.builtins
-            .ensure_tenant(data_tenant_id, attribution)
+            .ensure_tenant(claim.tenant_id, attribution)
             .await
             .map_err(|error| ProvisionError::Store(error.to_string()))?;
-        match mark_tenant_active(&self.operator, data_tenant_id).await {
+        match mark_tenant_active(&self.operator, claim).await {
             Ok(true) => Ok(admin),
-            Ok(false) => Err(ProvisionError::Store(
-                "tenant left provisioning before it could be promoted".to_owned(),
-            )),
+            Ok(false) => Err(ProvisionError::SlugTaken),
             Err(error) => Err(ProvisionError::Store(error.to_string())),
         }
     }
 
     /// List the tenant directory an operator administers, newest first: every
-    /// live tenant, or one page after the tenant `after` names.
+    /// live tenant matching the filters, or one page of them after the tenant
+    /// `after` names. `search` and `status` apply before paging.
     ///
     /// Every lifecycle state is included, because the states an operator needs
     /// to see are precisely the non-active ones. Reading the directory is an
@@ -584,14 +791,24 @@ impl TenantProvisioning {
         caller: &PlatformCaller,
         after: Option<DataTenantId>,
         limit: DirectoryLimit,
+        search: Option<&str>,
+        status: Option<TenantStatusFilter>,
     ) -> Result<TenantListResponse, ProvisionError> {
         self.authorize_read(caller, PLATFORM_TENANTS_RESOURCE)
             .await?;
-        let mut rows = list_tenants(&self.operator, after, limit.fetch())
-            .await
-            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        let mut rows = list_tenants(
+            &self.operator,
+            after,
+            limit.fetch(),
+            search,
+            status.map(TenantStatusFilter::as_str),
+        )
+        .await
+        .map_err(|e| ProvisionError::Store(e.to_string()))?;
         let next = limit
-            .page(&mut rows, |row| DataTenantId::new(row.data_tenant_id))
+            .page(&mut rows, |row| {
+                DataTenantId::new(row.tenant.data_tenant_id)
+            })
             .transpose()
             .map_err(|e| ProvisionError::Store(e.to_string()))?;
         Ok(TenantListResponse {
@@ -641,7 +858,7 @@ impl TenantProvisioning {
     ) -> Result<ProvisionedTenant, ProvisionError> {
         self.authorize_read(caller, &tenant_resource(tenant_id))
             .await?;
-        tenant_by_id(&self.operator, tenant_id)
+        directory_tenant(&self.operator, tenant_id)
             .await
             .map_err(|e| ProvisionError::Store(e.to_string()))?
             .ok_or(ProvisionError::TenantUnavailable)
@@ -745,24 +962,22 @@ impl TenantProvisioning {
     /// writer a failed one already created.
     ///
     /// # Errors
-    /// Returns [`ProvisionError::Store`] when any write fails.
+    /// Returns [`ProvisionError::SlugTaken`], writing nothing, when another
+    /// attempt has claimed the tenant since, and [`ProvisionError::Store`] when
+    /// any write fails.
     async fn establish_tenant_administration(
         &self,
         mut conn: TenantConn<'_>,
-        data_tenant_id: DataTenantId,
+        claim: TenantClaim,
         owner: TenantOwner<'_>,
         attribution: Attribution,
     ) -> Result<Established, ProvisionError> {
-        seed_builtin_roles_for_tenant(&mut conn, data_tenant_id)
-            .await
-            .map_err(|e| ProvisionError::Store(e.to_string()))?;
-        provision_system_principal(&mut conn, attribution)
-            .await
-            .map_err(|e| ProvisionError::Store(e.to_string()))?;
+        hold(&mut conn, claim).await?;
+        seed_tenant(&mut conn, claim.tenant_id, attribution).await?;
         let owner = match owner {
             TenantOwner::Bootstrap(human) => {
                 return self
-                    .establish_bootstrap_admin(conn, data_tenant_id, human, attribution)
+                    .establish_bootstrap_admin(conn, claim.tenant_id, human, attribution)
                     .await
                     .map(|(admin, human)| Established::Bootstrap(admin, human));
             }
@@ -1005,6 +1220,42 @@ impl TenantProvisioning {
     }
 }
 
+/// Keep the tenant on `conn` for `claim` until that transaction ends, so the
+/// attempt that made it is the only one writing to the tenant.
+///
+/// # Errors
+/// Returns [`ProvisionError::SlugTaken`] when another attempt has claimed the
+/// tenant since, and [`ProvisionError::Store`] when the check fails.
+async fn hold(conn: &mut TenantConn<'_>, claim: TenantClaim) -> Result<(), ProvisionError> {
+    if hold_creation_attempt(conn, claim)
+        .await
+        .map_err(|e| ProvisionError::Store(e.to_string()))?
+    {
+        Ok(())
+    } else {
+        Err(ProvisionError::SlugTaken)
+    }
+}
+
+/// Give the tenant on `conn` its builtin roles and credentialless SYSTEM
+/// writer. Idempotent, so a resumed attempt repeats it; the caller commits.
+///
+/// # Errors
+/// Returns [`ProvisionError::Store`] when a write fails.
+async fn seed_tenant(
+    conn: &mut TenantConn<'_>,
+    data_tenant_id: DataTenantId,
+    attribution: Attribution,
+) -> Result<(), ProvisionError> {
+    seed_builtin_roles_for_tenant(conn, data_tenant_id)
+        .await
+        .map_err(|e| ProvisionError::Store(e.to_string()))?;
+    provision_system_principal(conn, attribution)
+        .await
+        .map_err(|e| ProvisionError::Store(e.to_string()))?;
+    Ok(())
+}
+
 /// Distinguish a taken slug from a genuine store failure.
 ///
 /// A slug collision is how two concurrent creations for the same tenant
@@ -1028,16 +1279,38 @@ fn slug_or_store(error: SqlError) -> ProvisionError {
 /// # Errors
 /// Returns [`ProvisionError::Store`] when the stored id is not a Wyrd tenant id
 /// or the stored slug is not a valid slug.
-fn summarize(row: TenantRow) -> Result<ProvisionedTenant, ProvisionError> {
+fn summarize(row: DirectoryTenantRow) -> Result<ProvisionedTenant, ProvisionError> {
+    let id = DataTenantId::new(row.tenant.data_tenant_id)
+        .map_err(|e| ProvisionError::Store(e.to_string()))?;
+    let owner_invitation = match (
+        row.owner_recipient,
+        row.owner_invited_at,
+        row.owner_expires_at,
+    ) {
+        (Some(recipient), Some(created_at), Some(expires_at)) => Some(OwnerInvitationView {
+            recipient,
+            // The column's check admits only the three known labels.
+            delivery: row
+                .owner_delivery
+                .as_deref()
+                .and_then(InvitationDelivery::parse)
+                .unwrap_or(InvitationDelivery::NotEmailed),
+            created_at,
+            expires_at,
+        }),
+        _ => None,
+    };
     Ok(ProvisionedTenant {
-        id: DataTenantId::new(row.data_tenant_id)
-            .map_err(|e| ProvisionError::Store(e.to_string()))?,
+        id,
         slug: row
+            .tenant
             .slug
             .parse()
             .map_err(|e: wyrd_spec::ids::IdError| ProvisionError::Store(e.to_string()))?,
-        display_name: row.display_name,
-        status: row.status,
+        display_name: row.tenant.display_name,
+        status: row.tenant.status,
+        protected: id == DataTenantId::SYSTEM_OWNER,
+        owner_invitation,
     })
 }
 

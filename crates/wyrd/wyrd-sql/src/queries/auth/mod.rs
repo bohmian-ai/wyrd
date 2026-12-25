@@ -16,6 +16,9 @@ pub mod human_connections;
 pub mod local_passwords;
 pub mod login_policy;
 pub mod login_state;
+/// The invitation that enrolls a reserved tenant's first administrator, and
+/// the operator's tenant directory that shows it.
+pub mod owner_invitations;
 /// Discovery of the users and Service or Agent principals a tenant
 /// administrator can assign Roles to.
 pub mod principal_directory;

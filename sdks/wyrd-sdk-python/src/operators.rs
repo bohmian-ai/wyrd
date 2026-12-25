@@ -118,7 +118,7 @@ impl OperatorConnections {
     ///
     /// # Errors
     /// Raises `WyrdError` when `request` does not match the wire contract, the
-    /// caller lacks `operators:write`, the name is taken, no key is
+    /// caller lacks `connections:write`, the name is taken, no key is
     /// available, or the request fails.
     fn create(&self, py: Python<'_>, request: &Bound<'_, PyAny>) -> WyrdPyResult<Py<PyAny>> {
         let request: CreateOperatorConnectionRequest =
@@ -130,7 +130,7 @@ impl OperatorConnections {
     /// List the caller tenant's connections as redacted dicts.
     ///
     /// # Errors
-    /// Raises `WyrdError` when the caller lacks `operators:read` or the
+    /// Raises `WyrdError` when the caller lacks `connections:read` or the
     /// request fails.
     fn list(&self, py: Python<'_>) -> WyrdPyResult<Py<PyAny>> {
         let views = crate::trace::block_on(py, self.handle(py)?.list())?;
@@ -141,7 +141,7 @@ impl OperatorConnections {
     ///
     /// # Errors
     /// Raises `WyrdError` when `connection_id` is not a `UUIDv7`, the caller
-    /// lacks `operators:read`, the connection is unknown in the caller's
+    /// lacks `connections:read`, the connection is unknown in the caller's
     /// tenant, or the request fails.
     fn get(&self, py: Python<'_>, connection_id: &str) -> WyrdPyResult<Py<PyAny>> {
         let id: OperatorConnectionId = decode("connection_id", Value::from(connection_id))?;
@@ -153,7 +153,7 @@ impl OperatorConnections {
     ///
     /// # Errors
     /// Raises `WyrdError` when an argument does not match the wire contract,
-    /// the caller lacks `operators:write`, the connection is unknown, the
+    /// the caller lacks `connections:write`, the connection is unknown, the
     /// provider differs, no key is available, or the request fails.
     fn update(
         &self,
@@ -172,7 +172,7 @@ impl OperatorConnections {
     ///
     /// # Errors
     /// Raises `WyrdError` when `connection_id` is not a `UUIDv7`, the caller
-    /// lacks `operators:write`, the connection is unknown, or the request
+    /// lacks `connections:write`, the connection is unknown, or the request
     /// fails.
     fn disable(&self, py: Python<'_>, connection_id: &str) -> WyrdPyResult<Py<PyAny>> {
         let id: OperatorConnectionId = decode("connection_id", Value::from(connection_id))?;

@@ -103,7 +103,8 @@ pub(crate) async fn available_methods(
 /// Finish a sign-in the shared provider returned to its fixed callback.
 ///
 /// An operator provider test marks its exact revision tested and answers a
-/// short page the operator can close. A tenant sign-in completes only for the
+/// short page the operator can close, which tells an open platform console in
+/// the same browser to re-read its providers. A tenant sign-in completes only for the
 /// browser that began it
 /// ([`wyrd_auth::browser_sessions::BrowserSessions::complete_social`]); a refusal
 /// sends the browser back to the tenant's sign-in page, with account guidance
@@ -159,9 +160,13 @@ pub async fn callback(
         .complete_test(provider, response, &query.state, query.iss.as_deref())
         .await?
     {
+        // The console that opened this window re-reads the provider's state on
+        // this credential-free signal.
         let mut page = Html(format!(
             "<!doctype html><title>Wyrd</title><p>The {provider} sign-in test passed. \
-             Return to Wyrd to enable it.</p>"
+             Return to Wyrd to enable it.</p>\
+             <script>new BroadcastChannel('wyrd-platform')\
+             .postMessage({{ kind: 'provider-tested' }})</script>"
         ))
         .into_response();
         page.headers_mut()
@@ -581,12 +586,12 @@ pub async fn signup_complete(
         human_admin: None,
     };
     let provisioned = match provisioning.claim_for_signup(&owner, &tenant_request).await {
-        Ok(tenant) => {
-            let conn = state.postgres.tenant_conn(tenant).await;
+        Ok(claim) => {
+            let conn = state.postgres.tenant_conn(claim.tenant_id).await;
             provisioning
-                .provision_for_signup(tenant, owner, conn)
+                .provision_for_signup(claim, owner, conn)
                 .await
-                .map(|owner| (tenant, owner))
+                .map(|owner| (claim.tenant_id, owner))
         }
         Err(error) => Err(error),
     };

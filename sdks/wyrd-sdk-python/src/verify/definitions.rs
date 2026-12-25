@@ -28,10 +28,9 @@ use serde_json::{Value, json};
 use wyrd_cards::card_ref::CardRefPy;
 use wyrd_client::cards::Declarable;
 use wyrd_client::verify::{
-    Action, Agent, AgentRunConfigSpec, Artifact, ArtifactFile, Audit, Binding, CardDefinition,
-    CardRef, Check, CodeSource, ComparisonOperator, Component, Data, Experiment, FieldValue,
-    InputSlot, Mcp, Model, Operator, Requirement, Service, Step, Table, Trigger, VerdictTransform,
-    Verifier,
+    Action, Agent, AgentRunConfigSpec, Artifact, ArtifactFile, Binding, CardDefinition, CardRef,
+    Check, CodeSource, ComparisonOperator, Component, Data, Experiment, FieldValue, InputSlot, Mcp,
+    Model, Reaction, Requirement, Service, Step, Table, Trigger, VerdictTransform, Verifier,
 };
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::{ExecutionRoute, ToolSource};
@@ -190,10 +189,7 @@ pub(crate) fn definition(value: &Bound<'_, PyAny>) -> Option<CardDefinition> {
         PyModel,
         PyData,
         PyExperiment,
-        PyMcp,
-        PyAudit,
-        PyTrigger,
-        PyOperator
+        PyMcp
     );
     None
 }
@@ -270,6 +266,8 @@ fn nested(field: &str, value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Field
         PyComponent,
         PyTable,
         PyBinding,
+        PyTrigger,
+        PyReaction,
         PyStep,
         PyRequirement,
         PyInputSlot,
@@ -327,7 +325,7 @@ fn object(
 }
 
 /// A verification binding: a `Binding`, or a Verifier, `CardRef` or YAML
-/// path bound with no trigger or Operators, or a canonical binding mapping
+/// path bound with no activation or reactions, or a canonical binding mapping
 /// whose values convert as [`field`] converts them.
 ///
 /// # Errors
@@ -372,6 +370,8 @@ canonical!(
     requirement: PyRequirement => Requirement,
     action: PyAction => Action,
     check: PyCheck => Check,
+    trigger: PyTrigger => Trigger,
+    reaction: PyReaction => Reaction,
 );
 
 /// The items of a list field, each converted by `convert`.
@@ -817,37 +817,6 @@ card_class! {
     }
 }
 
-card_class! {
-    /// An Audit Card: subjects, policies, and evidence.
-    PyAudit(Audit) = "Audit" {
-        one { description: json }
-        list {
-            subject_refs, add_subject_ref: field, policy_refs, add_policy_ref: field,
-            evidence_refs, add_evidence_ref: field,
-        }
-        map { details, add_detail: json }
-    }
-}
-
-card_class! {
-    /// A Trigger Card: when a binding's Verifier runs.
-    PyTrigger(Trigger) = "Trigger" {
-        one { description: json, kind: json, cron: json, tz: json, after: json }
-        list {}
-        map {}
-    }
-}
-
-card_class! {
-    /// An Operator Card: what runs when a binding's Verifier fails or changes
-    /// verdict.
-    PyOperator(Operator) = "Operator" {
-        one { description: json, action: json, budget: json }
-        list {}
-        map {}
-    }
-}
-
 definition_class! {
     /// One Service component: an alias for a referenced Card and the
     /// Verifiers that check it.
@@ -901,11 +870,108 @@ impl PyTable {
 }
 
 definition_class! {
+    /// When a binding's Verifier runs, authored inline on its `runs_on`.
+    PyTrigger(Trigger) = "Trigger" {
+        one { description: json }
+        list {}
+        map {}
+    }
+
+    /// Run on each occurrence of the five-field `cron` expression, in UTC
+    /// unless `tz` names a zone.
+    ///
+    /// # Errors
+    /// As the field setters.
+    #[staticmethod]
+    #[pyo3(signature = (cron, tz = None, **fields))]
+    fn schedule(
+        cron: String,
+        tz: Option<String>,
+        fields: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let mut trigger = Trigger::schedule(cron);
+        if let Some(tz) = tz {
+            trigger = trigger.tz(tz);
+        }
+        Ok(Self {
+            inner: Self::with_fields(trigger, fields)?,
+        })
+    }
+
+    /// Run once per group, the duration `after`, such as `30m`, past its
+    /// latest acknowledged evidence.
+    ///
+    /// # Errors
+    /// As the field setters.
+    #[staticmethod]
+    #[pyo3(signature = (after, **fields))]
+    fn group_end(after: String, fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        Ok(Self {
+            inner: Self::with_fields(Trigger::group_end(after), fields)?,
+        })
+    }
+
+    /// Run on each eligible pull request event of the owning Repository.
+    ///
+    /// # Errors
+    /// As the field setters.
+    #[staticmethod]
+    #[pyo3(signature = (**fields))]
+    fn pull_request(fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        Ok(Self {
+            inner: Self::with_fields(Trigger::pull_request(), fields)?,
+        })
+    }
+}
+
+definition_class! {
+    /// What a binding does when its Verifier fails or a group changes
+    /// verdict.
+    PyReaction(Reaction) = "Reaction" {
+        one {
+            message: json, description: json, body: json, auth: json, timeout_seconds: json,
+            expect_status: json, budget: json,
+        }
+        list {}
+        map { headers, add_header: json }
+    }
+
+    /// Send through the workspace notification destination `name`, with
+    /// `message` in place of its default when given.
+    ///
+    /// # Errors
+    /// As the field setters.
+    #[staticmethod]
+    #[pyo3(signature = (name, **fields))]
+    fn destination(name: String, fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        Ok(Self {
+            inner: Self::with_fields(Reaction::destination(name), fields)?,
+        })
+    }
+
+    /// Send an HTTP request to `url` with `method`, such as `post`, with any
+    /// other fields given as keywords.
+    ///
+    /// # Errors
+    /// As the field setters.
+    #[staticmethod]
+    #[pyo3(signature = (method, url, **fields))]
+    fn http(method: String, url: String, fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        Ok(Self {
+            inner: Self::with_fields(Reaction::http(method, url), fields)?,
+        })
+    }
+}
+
+definition_class! {
     /// One verification binding: the Verifier to run, when it runs, and the
-    /// Operators that react to its verdicts.
+    /// reactions to its verdicts.
     PyBinding(Binding) = "Binding" {
-        one { runs_on: field }
-        list { on_failure, add_on_failure: field, on_verdict_change, add_on_verdict_change: field }
+        one { runs_on: trigger }
+        list {
+            on_failure, add_on_failure: reaction,
+            on_verdict_change, add_on_verdict_change: reaction,
+        }
         map {}
     }
 
@@ -1287,10 +1353,7 @@ card_ref_shorthands!(
     agent => Agent,
     mcp => Mcp,
     service => Service,
-    audit => Audit,
     verifier => Verifier,
-    trigger => Trigger,
-    operator => Operator,
 );
 
 /// A fixed file or directory prefix of one exact Artifact version, mounted
@@ -1649,9 +1712,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyData>()?;
     module.add_class::<PyExperiment>()?;
     module.add_class::<PyMcp>()?;
-    module.add_class::<PyAudit>()?;
     module.add_class::<PyTrigger>()?;
-    module.add_class::<PyOperator>()?;
+    module.add_class::<PyReaction>()?;
     module.add_class::<PyComponent>()?;
     module.add_class::<PyTable>()?;
     module.add_class::<PyBinding>()?;

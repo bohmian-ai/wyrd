@@ -80,3 +80,17 @@ export const IDENTITY_SOURCE_LABEL: Record<Exclude<AccountAuthentication, 'passw
 export function formatAccountTimestamp(value: string | null | undefined): string {
   return value ? new Date(value).toISOString().slice(0, 16).replace('T', ' ') : '—';
 }
+
+/** An identity provider as people recognize it: its issuer's host. */
+export function issuerHost(issuer: string): string {
+  return URL.canParse(issuer) ? new URL(issuer).host : issuer;
+}
+
+/** Whether reported permission names cover `resource:action`. An administrator's grant is reported as `wildcard:wildcard`. */
+export function holdsPermission(permissions: readonly string[], permission: string): boolean {
+  const [resource, action] = permission.split(':');
+  return permissions.some((held) => {
+    const [heldResource, heldAction] = held.split(':');
+    return (heldResource === resource || heldResource === 'wildcard') && (heldAction === action || heldAction === 'wildcard');
+  });
+}

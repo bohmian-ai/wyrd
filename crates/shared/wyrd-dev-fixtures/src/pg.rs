@@ -1,5 +1,6 @@
 //! Shared Postgres fixtures for SQL integration tests.
 
+use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::hash::{Hash, Hasher};
@@ -9,6 +10,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgPool};
 use url::Url;
 use vala_sql::ValaPostgres;
@@ -37,6 +39,40 @@ const TEST_TEMPLATE_DATABASE: &str = "wyrd_test_template";
 /// Session advisory lock key (`"wyrdtmpl"` in ASCII) serializing lazy creation
 /// and `CREATE DATABASE ... TEMPLATE` clones of [`TEST_TEMPLATE_DATABASE`].
 const TEST_TEMPLATE_LOCK_KEY: i64 = 0x7779_7264_746d_706c;
+
+/// Every node of an `EXPLAIN (FORMAT JSON)` `plan`, depth first.
+#[must_use]
+pub fn plan_nodes(plan: &Value) -> Vec<&Value> {
+    let mut all = Vec::new();
+    let mut stack = vec![&plan[0]["Plan"]];
+    while let Some(node) = stack.pop() {
+        all.push(node);
+        stack.extend(node["Plans"].as_array().into_iter().flatten());
+    }
+    all
+}
+
+/// The distinct indexes `plan` reads, in name order, after asserting it reads
+/// no table sequentially and, when `ordered`, never sorts.
+///
+/// # Panics
+/// Panics when the plan scans a table sequentially, or sorts when `ordered`.
+#[must_use]
+pub fn plan_indexes(plan: &Value, ordered: bool) -> Vec<&str> {
+    let nodes = plan_nodes(plan);
+    let has = |kind: &str| nodes.iter().any(|node| node["Node Type"] == kind);
+    assert!(!has("Seq Scan"), "the plan scans a table: {plan}");
+    assert!(
+        !ordered || !(has("Sort") || has("Incremental Sort")),
+        "the plan sorts: {plan}"
+    );
+    nodes
+        .iter()
+        .filter_map(|node| node["Index Name"].as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
 
 /// Return the bound tenant's Active human connection binding, seeding a public
 /// Active connection when the tenant has none.

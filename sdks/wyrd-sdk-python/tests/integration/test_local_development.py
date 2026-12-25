@@ -1344,7 +1344,7 @@ HOOK_TOKEN = "on-call-hook-token"
 """The bearer token the reader stores on the on-call-hooks connection."""
 
 HOOK_PATH = "/hooks/checkout-latency"
-"""The path on the connection's origin that ``page-on-call.yaml`` posts to."""
+"""The path on the connection's origin that the binding posts to."""
 
 
 def record_slow_requests(reader: Path, env: dict[str, str], runtime_key: str) -> None:
@@ -1404,7 +1404,7 @@ def test_failed_verification_pages_on_call_across_restart(
     guide's Service, and creates its runtime account. Slow requests recorded
     with that account fail the every-minute window, and ``dispatches.py``
     prints the ``failed`` verdict and a ``delivered`` dispatch; the hook
-    receives the Operator's body with the stored token. After ``wyrd init``
+    receives the reaction's body with the stored token. After ``wyrd init``
     restarts with the saved setup, the same stored connection pages again.
     """
     root = Path(__file__).resolve().parents[4]

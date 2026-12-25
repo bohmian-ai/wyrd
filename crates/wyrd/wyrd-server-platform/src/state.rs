@@ -514,6 +514,18 @@ pub(crate) mod test_support {
             (output, Self(statements))
         }
 
+        /// Every statement the work itself issued, whatever it reads.
+        ///
+        /// Only the one leading `COMMIT` of the permission decision that
+        /// admits the caller is left out, so any read, write or further
+        /// transaction is counted.
+        pub(crate) fn product(&self) -> &[String] {
+            match self.0.split_first() {
+                Some((decision, work)) if decision == "COMMIT" => work,
+                _ => &self.0,
+            }
+        }
+
         /// The statements naming any of `tables`.
         pub(crate) fn naming(&self, tables: &[&str]) -> Vec<&str> {
             self.0

@@ -1,6 +1,6 @@
 //! Card declaration service orchestration.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -14,9 +14,10 @@ use uuid::Uuid;
 use wyrd_runtime::{Permission, PermissionSet, Principal, PrincipalKind};
 use wyrd_semver::{VersionBlock, VersionRange, VersionSpec};
 use wyrd_spec::api_version::ApiVersion;
-use wyrd_spec::auth::{CardPermissionScope, PLATFORM_AUDIT_PRINCIPAL};
+use wyrd_spec::auth::{Action as GrantAction, CardPermissionScope, PLATFORM_AUDIT_PRINCIPAL};
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::drift::DriftSignal;
+use wyrd_spec::card::operator::Reaction;
 use wyrd_spec::card::repository::infer_card_name;
 use wyrd_spec::card::trigger::TriggerActivation;
 use wyrd_spec::card::verifier::{
@@ -24,7 +25,7 @@ use wyrd_spec::card::verifier::{
     VerificationStatus, VerifierSpec,
 };
 use wyrd_spec::envelope::{
-    Card, CardKind, Metadata, Relationships, RepositoryStatus, Spec, Status,
+    Card, CardKind, Metadata, Relationships, RepositoryStatus, Spec, SpecHash, Status,
 };
 use wyrd_spec::error::{WyrdError, storage::WyrdStorageError};
 use wyrd_spec::graph::{
@@ -36,6 +37,7 @@ use wyrd_spec::ids::{CardName, CardUid, RepositoryId, SlotName};
 
 use crate::storage::inventory::ObjectInventory;
 use wyrd_spec::metadata::{Annotations, Labels};
+use wyrd_spec::operator_connection::OperatorProvider;
 use wyrd_spec::reference::{CardRef, CardRefIdentity, InlineableRef, scope_child_card_refs};
 use wyrd_spec::registry::{
     ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome,
@@ -76,7 +78,8 @@ use wyrd_sql::queries::cards::{
 use wyrd_sql::queries::drift_baselines::DriftBaselineQueue;
 use wyrd_sql::queries::storage::multipart_uploads;
 use wyrd_sql::queries::verification::{
-    BindingActivation, FrozenTarget, NewBinding, owner_binding_ids, project_bindings,
+    BindingActivation, NewBinding, NewDestinationReference, owner_binding_ids, project_bindings,
+    reference_destinations,
 };
 use wyrd_sql::row_types::cards::{CardSummaryRow, ParsedCardRow};
 use wyrd_storage::service::{reconcile_upload, upload_abort, upload_init};
@@ -87,8 +90,8 @@ use wyrd_types::json_schema_to_fieldspec;
 use crate::cards::mapping::{existing_row_to_response, lifecycle_status, outcome_row_to_response};
 use crate::cards::operations::authorize_card_at;
 use crate::cards::resolve::{
-    EffectiveSpecs, GroupSite, ResolvedRefs, ambiguous_source, bind_card_references,
-    sibling_identities, site_subjects, source_binding, validate_and_collect_refs,
+    EffectiveSpecs, GroupSite, ReactionResources, ResolvedRefs, ambiguous_source,
+    bind_card_references, sibling_identities, source_binding, validate_and_collect_refs,
 };
 use crate::state::RegistryState;
 use crate::storage::routes::{minting_storage_caller, storage_caller};
@@ -789,6 +792,8 @@ struct DeclarationPlan {
     order: TopoOrder,
     root: RootPick,
     external_refs: ResolvedRefs,
+    /// The destinations and connections its reactions were authorized for.
+    reactions: ReactionResources,
 }
 
 /// Existing row plus the outcome implied by the authored version mode.
@@ -803,8 +808,10 @@ struct ExistingNode {
 /// declaration transaction, and initializes any artifact uploads.
 ///
 /// The route has already staged its allowed verdicts (`card:write`, plus
-/// `operators:invoke` for an Operator-bearing request) on the process audit
-/// outbox, so no outcome here records them again.
+/// `destinations:invoke` for a request with reactions) on the process audit
+/// outbox, so no outcome here records them again. `reactions` holds what
+/// [`authorize_reactions`] decided on; an internal declaration without
+/// reactions passes the default.
 ///
 /// # Errors
 /// Returns the validation, idempotency, dependency, registry, or upload
@@ -815,53 +822,56 @@ pub async fn declare_card(
     caller: &Caller,
     idempotency_key: &str,
     mut request: DeclareCardRequest,
+    reactions: ReactionResources,
 ) -> Result<DeclareCardResponse, WyrdError> {
     let request_hash = hash_request(&request)?;
-    let (operation_id, seed) =
-        if let Some(replayed) = replay(state, caller, idempotency_key, &request_hash).await? {
-            replayed
-        } else {
-            // A new declaration stores Card envelopes and attached files:
-            // standalone objects, never Bifrost ingress.
-            state
-                .admit(
-                    caller.data_tenant_id,
-                    &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
-                )
-                .await?;
-            resolve_repositories(state, caller, &mut request).await?;
-            validate_request(&request)?;
-            let tables = declared_tables(&request.submissions)?;
-            let (order, root, graph_submissions) = plan_declaration_graph(&request.submissions)?;
-            let external_refs = resolve_external(state, caller, &graph_submissions).await?;
-            for table in tables {
-                let fqn_for_audit = format!("{}.{}", table.namespace, table.name);
-                state.authorize(
-                    caller,
-                    &Permission::bifrost_table_write(),
-                    "bifrost.bifrost.register",
-                    &fqn_for_audit,
-                )?;
-                wyrd_server_bifrost::register_dataset_table(
-                    &state.bifrost,
-                    caller.data_tenant_id,
-                    caller.attribution(),
-                    table,
-                )
-                .await?;
-            }
-            let plan = DeclarationPlan {
-                submissions: request.submissions,
-                graph_submissions,
-                request_hash,
-                order,
-                root,
-                external_refs,
-            };
-            DeclarationWriter { state, caller }
-                .write(idempotency_key, plan)
-                .await?
+    let (operation_id, seed) = if let Some(replayed) =
+        replay(state, caller, idempotency_key, &request_hash).await?
+    {
+        replayed
+    } else {
+        // A new declaration stores Card envelopes and attached files:
+        // standalone objects, never Bifrost ingress.
+        state
+            .admit(
+                caller.data_tenant_id,
+                &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+            )
+            .await?;
+        resolve_repositories(state, caller, &mut request).await?;
+        validate_request(&request)?;
+        let tables = declared_tables(&request.submissions)?;
+        let (order, root, graph_submissions) = plan_declaration_graph(&request.submissions)?;
+        let external_refs = resolve_external(state, caller, &graph_submissions, &reactions).await?;
+        for table in tables {
+            let fqn_for_audit = format!("{}.{}", table.namespace, table.name);
+            state.authorize(
+                caller,
+                &Permission::bifrost_table_write(),
+                "bifrost.bifrost.register",
+                &fqn_for_audit,
+            )?;
+            wyrd_server_bifrost::register_dataset_table(
+                &state.bifrost,
+                caller.data_tenant_id,
+                caller.attribution(),
+                table,
+            )
+            .await?;
+        }
+        let plan = DeclarationPlan {
+            submissions: request.submissions,
+            graph_submissions,
+            request_hash,
+            order,
+            root,
+            external_refs,
+            reactions,
         };
+        DeclarationWriter { state, caller }
+            .write(idempotency_key, plan)
+            .await?
+    };
     initialize_uploads(state, caller, operation_id, seed, idempotency_key).await
 }
 
@@ -1128,23 +1138,97 @@ fn authorize_family_write(
     )
 }
 
-/// Whether any submitted verification binding names an `on_failure` Operator.
+/// Resolve every reaction the submitted bindings declare, then decide and
+/// audit each.
 ///
-/// Declaration needs `operators:invoke` in addition to `card:write` exactly
-/// when this holds, inline or referenced alike, because the frozen Operator is
-/// later dispatched without another end-user decision. Only top-level binding
-/// sites count; nested sites and undecodable specs are refused by validation
-/// before anything is persisted, so they can never freeze an Operator.
-pub fn dispatches_operators(request: &DeclareCardRequest) -> bool {
-    request.submissions.iter().any(|submission| {
-        Spec::from_kind_and_value(&submission.kind, submission.spec.clone()).is_ok_and(|spec| {
-            spec.binding_sites()
-                .iter()
-                .filter(|site| !site.nested)
-                .flat_map(|site| site.bindings)
-                .any(|binding| !binding.on_failure.is_empty())
-        })
-    })
+/// The system later dispatches a declared reaction without another end-user
+/// decision, so the declaring caller must hold its authority: each named
+/// workspace destination needs `destinations:invoke` on that destination, an
+/// inline HTTP request needs it at workspace scope, and an authenticated one
+/// also needs `connections:use` on its connection. A destination or
+/// connection the tenant does not have is decided at workspace scope, so a
+/// caller limited to single objects gets the same denial as for one it may
+/// not use. Only top-level binding sites count; nested sites and undecodable
+/// specs are refused by validation before anything is persisted. Returns the
+/// objects decided on, which [`declare_card`] validates and persists the
+/// reactions against. Costs at most two reads however many reactions are
+/// declared, and none without any.
+///
+/// # Errors
+/// Returns the public permission error for the first reaction the caller may
+/// not declare, and a registry error when the read fails.
+pub async fn authorize_reactions(
+    state: &RegistryState,
+    caller: &Caller,
+    request: &DeclareCardRequest,
+) -> Result<ReactionResources, WyrdError> {
+    let mut destinations = BTreeSet::new();
+    let mut connections = BTreeSet::new();
+    let mut http = false;
+    for submission in &request.submissions {
+        let Ok(spec) = Spec::from_kind_and_value(&submission.kind, submission.spec.clone()) else {
+            continue;
+        };
+        let sites = spec.binding_sites();
+        let bindings = sites
+            .iter()
+            .filter(|site| !site.nested)
+            .flat_map(|site| site.bindings);
+        for (_, reaction) in bindings.flat_map(VerificationBinding::reactions) {
+            match reaction {
+                Reaction::Destination(reaction) => {
+                    destinations.insert(reaction.destination.clone());
+                }
+                Reaction::Http(action) => {
+                    http = true;
+                    connections.extend(action.auth.as_ref().map(|auth| auth.connection().clone()));
+                }
+            }
+        }
+    }
+    if destinations.is_empty() && !http {
+        return Ok(ReactionResources::default());
+    }
+    let named: Vec<_> = connections
+        .iter()
+        .map(|name| (OperatorProvider::Http, name.clone()))
+        .collect();
+    let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
+    let resources = ReactionResources::load(&mut conn, &destinations, &named).await?;
+    conn.commit().await.map_err(registry_db_error)?;
+
+    let held = &caller.principal.effective_permissions;
+    let invoke = Permission::destinations_invoke();
+    if http || held.contains(&invoke) {
+        state.authorize(caller, &invoke, DECLARE, "destinations")?;
+    } else {
+        for name in &destinations {
+            let (required, resource) = match resources.destination(name) {
+                Some(stored) => (
+                    Permission::destination(stored.destination_id, GrantAction::Invoke),
+                    format!("destination:{}", stored.destination_id),
+                ),
+                None => (invoke.clone(), "destinations".to_owned()),
+            };
+            state.authorize(caller, &required, DECLARE, &resource)?;
+        }
+    }
+    let attach = Permission::connections_use();
+    if !connections.is_empty() && held.contains(&attach) {
+        state.authorize(caller, &attach, DECLARE, "connections")?;
+    } else {
+        for name in &connections {
+            let (required, resource) = match resources.http_connection(name) {
+                Some(stored) => (
+                    Permission::connection(stored.connection_id, GrantAction::Use),
+                    format!("connection:{}", stored.connection_id),
+                ),
+                None => (attach.clone(), "connections".to_owned()),
+            };
+            state.authorize(caller, &required, DECLARE, &resource)?;
+        }
+    }
+    Ok(resources)
 }
 
 /// Return a committed response for an identical idempotency key.
@@ -1582,9 +1666,10 @@ async fn resolve_external(
     state: &RegistryState,
     caller: &Caller,
     submissions: &[CardSubmission],
+    reactions: &ReactionResources,
 ) -> Result<ResolvedRefs, WyrdError> {
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
-    let resolved = EffectiveSpecs::resolve(&mut conn, submissions).await?;
+    let resolved = EffectiveSpecs::resolve(&mut conn, submissions, reactions).await?;
     conn.commit().await.map_err(registry_db_error)?;
     Ok(resolved)
 }
@@ -1596,7 +1681,7 @@ async fn resolve_external(
 /// A sibling no submission matched is refused here, before it can leave a
 /// disconnected graph. Binding validation runs again on the matched specs,
 /// because an omitted and an explicit sibling naming one submitted Verifier
-/// or Operator only converge once matched.
+/// only converge once matched.
 ///
 /// # Errors
 /// Returns `WYRD_REGISTRY_*_UNRESOLVED_DEPENDENCY` for a sibling that names
@@ -1644,12 +1729,14 @@ impl DeclarationWriter<'_> {
     ///
     /// A lost idempotency race rolls the attempt back and returns the winner's
     /// replay instead. Each external dependency must still be the exact Active UID preflight
-    /// validated; a replacement at the same identity is refused, not bound.
+    /// validated, and each destination and connection its reactions name the exact
+    /// active object authorization decided on; a replacement at the same identity
+    /// is refused, not bound.
     /// Cancellation before commit rolls the whole transaction back.
     ///
     /// # Errors
     /// Returns `WYRD_REGISTRY_422_UNRESOLVED_DEPENDENCY` when a preflight-validated UID is
-    /// no longer Active, the binding refusal of `spec_binding_errors` when
+    /// no longer Active, the refusals of [`ReactionResources::fence`], the binding refusal of `spec_binding_errors` when
     /// selected versions make two binding targets one exact Card, the
     /// grouped-source refusal of [`BindingProjector::freeze`] when they make
     /// two sites' subjects one Card, and the idempotency, validation, or
@@ -1671,6 +1758,7 @@ impl DeclarationWriter<'_> {
         // The row locks remain held while cards and relationships are written below.
         admit_repository_identities(self.state, &mut conn, &plan.submissions).await?;
         plan.external_refs = recheck_active_card_refs(&mut conn, &plan.external_refs).await?;
+        plan.reactions.fence(&mut conn).await?;
         let inserted = insert_declaration_operation(
             &mut conn,
             NewDeclarationOperation {
@@ -1730,6 +1818,7 @@ impl DeclarationWriter<'_> {
                     self.caller,
                     operation_id,
                     &mut prompt_submission,
+                    &plan.reactions,
                 )
                 .await?;
                 agent.prompt = InlineableRef::Ref(outcome.card_ref.clone());
@@ -1748,6 +1837,7 @@ impl DeclarationWriter<'_> {
                 self.caller,
                 operation_id,
                 &mut submission,
+                &plan.reactions,
             )
             .await?;
             if outcome.card_ref.uid.is_none() {
@@ -1816,6 +1906,7 @@ async fn persist_node(
     caller: &Caller,
     operation_id: DeclarationOperationId,
     submission: &mut CardSubmission,
+    resources: &ReactionResources,
 ) -> Result<CardDeclarationOutcome, WyrdError> {
     let mut card = submission_card(submission)?;
     let outbound_refs = scope_child_card_refs(&card.spec);
@@ -1874,7 +1965,7 @@ async fn persist_node(
         CardKind::Service | CardKind::Agent | CardKind::Repository
     ) {
         BindingProjector::new(conn)
-            .project(&row.card_uid, &card.kind, &card.spec)
+            .project(&row.card_uid, &card.kind, &card.spec, resources)
             .await?;
     }
     if let Spec::Verifier(verifier) = &card.spec {
@@ -1900,8 +1991,8 @@ async fn persist_node(
 /// caller-owned [`TenantConn`], after the owner Card is written, so the Card
 /// and binding rows commit or roll back together. It never commits.
 struct BindingProjector<'a, 'c> {
-    /// The declaration transaction; sibling Cards persisted earlier in it,
-    /// such as a referenced Trigger, are visible here.
+    /// The declaration transaction; sibling Cards persisted earlier in it
+    /// are visible here.
     conn: &'a mut TenantConn<'c>,
 }
 
@@ -1913,9 +2004,10 @@ impl<'a, 'c> BindingProjector<'a, 'c> {
 
     /// Freeze and project an owner Card version's effective bindings.
     ///
-    /// Freezes every binding through [`BindingProjector::freeze`] and persists
-    /// the rows with [`project_bindings`] under their natural keys, so a
-    /// re-projection of the same immutable Card keeps its binding IDs.
+    /// Freezes every binding through [`BindingProjector::freeze`], persists
+    /// the activated ones with [`project_bindings`] under their natural keys,
+    /// so a re-projection of the same immutable Card keeps its binding IDs,
+    /// and references the destinations of all of them.
     ///
     /// # Errors
     /// Returns the freeze errors documented on [`BindingProjector::freeze`]
@@ -1926,92 +2018,91 @@ impl<'a, 'c> BindingProjector<'a, 'c> {
         owner: &CardUid,
         kind: &CardKind,
         spec: &Spec,
+        resources: &ReactionResources,
     ) -> Result<(), WyrdError> {
-        let bindings = self.freeze(owner, spec).await?;
+        let (bindings, references) = self.freeze(owner, spec, resources).await?;
         project_bindings(self.conn, owner, kind, &bindings)
             .await
             .map_err(registry_db_error)?;
-        Ok(())
+        reference_destinations(self.conn, owner, &references)
+            .await
+            .map_err(registry_db_error)
     }
 
-    /// Freeze a bound Service, Agent or Repository spec's effective
-    /// verification bindings.
+    /// Freeze a bound Service, Agent or Repository spec's verification
+    /// bindings and the destinations they react through.
     ///
-    /// Walks the legal owner locations — Service level, standalone Agent and
-    /// Repository (keyed by [`OWNER_OCCURRENCE_KEY`]) and each Service component
-    /// occurrence (keyed by its alias) — of a spec whose refs resolution
-    /// already pinned to exact UIDs. A referenced Trigger is read back by UID
-    /// inside this transaction (a sibling Trigger was persisted earlier in it)
-    /// so its schedule is frozen with the binding; an inline Trigger or
-    /// Operator is frozen as its canonical spec digest. A binding without
-    /// `runs_on` is explicit-only and has no activation to project, so it is
-    /// not frozen; a client selects its Verifier through the Card's
-    /// `verified_by` instead.
+    /// Walks the legal owner locations of [`Spec::binding_sites`] — Service
+    /// level, standalone Agent and Repository (keyed by
+    /// [`OWNER_OCCURRENCE_KEY`]) and each Service component occurrence (keyed
+    /// by its alias) — of a spec whose refs resolution already pinned to exact
+    /// UIDs. The inline activation and each reaction are frozen by the
+    /// canonical digest of their typed body; a destination reaction also
+    /// references the fenced destination its name resolved to. A binding
+    /// without `runs_on` is explicit-only: it has no activation to project, so
+    /// it yields no [`NewBinding`] and nothing schedules it, while a client
+    /// selects its Verifier through the Card's `verified_by`. Its destinations
+    /// are referenced like any other binding's.
     ///
     /// # Errors
     /// Returns the grouped-source refusal of [`Self::group_sources`],
-    /// `WYRD_INTERNAL` when a bound ref lacks its pinned UID or a
-    /// referenced Trigger UID names another kind, the canonicalization error
-    /// for an inline body that cannot be hashed, and the registry error from
-    /// reading a referenced Trigger.
-    async fn freeze(&mut self, owner: &CardUid, spec: &Spec) -> Result<Vec<NewBinding>, WyrdError> {
-        let mut sites: Vec<(&str, CardUid, &[VerificationBinding])> = Vec::new();
-        match spec {
-            Spec::Agent(agent) => {
-                sites.push((OWNER_OCCURRENCE_KEY, owner.clone(), &agent.verified_by));
-            }
-            Spec::Repository(repository) => {
-                sites.push((OWNER_OCCURRENCE_KEY, owner.clone(), &repository.verified_by));
-            }
-            Spec::Service(service) => {
-                sites.push((OWNER_OCCURRENCE_KEY, owner.clone(), &service.verified_by));
-                for component in &service.components {
-                    let subject = pinned_uid(component.card_ref.as_card_ref())?;
-                    sites.push((&component.alias, subject, &component.verified_by));
-                }
-            }
-            _ => {}
-        }
-        let binding_sites: Vec<_> = spec
+    /// `WYRD_INTERNAL` when a bound ref lacks its pinned UID, the
+    /// canonicalization error for a body that cannot be hashed, and
+    /// `WYRD_SPEC_400_DESTINATION_UNAVAILABLE` for a destination `resources`
+    /// does not hold active.
+    async fn freeze(
+        &mut self,
+        owner: &CardUid,
+        spec: &Spec,
+        resources: &ReactionResources,
+    ) -> Result<(Vec<NewBinding>, Vec<NewDestinationReference>), WyrdError> {
+        let sites: Vec<_> = spec
             .binding_sites()
             .into_iter()
             .filter(|site| !site.nested)
             .collect();
-        let subjects = site_subjects(spec);
         let mut bindings = Vec::new();
-        for (site_index, (occurrence, subject, site)) in sites.into_iter().enumerate() {
-            for (binding_index, binding) in site.iter().enumerate() {
+        let mut references = Vec::new();
+        for (site_index, site) in sites.iter().enumerate() {
+            let (occurrence, subject) = match site.component {
+                Some(component) => (
+                    component.alias.as_str(),
+                    pinned_uid(component.card_ref.as_card_ref())?,
+                ),
+                None => (OWNER_OCCURRENCE_KEY, owner.clone()),
+            };
+            for (binding_index, binding) in site.bindings.iter().enumerate() {
+                let field = format!("{}[{binding_index}]", site.field);
+                // Registration admits only the list its activation reacts
+                // through, so chaining both freezes exactly that one.
+                let mut reactions = Vec::new();
+                for (at, reaction) in binding.reactions() {
+                    let digest = body_digest(reaction)?;
+                    if let Reaction::Destination(reaction) = reaction {
+                        let stored = resources
+                            .active_destination(&reaction.destination, &format!("{field}.{at}"))?;
+                        references.push(NewDestinationReference {
+                            reaction_digest: digest.clone(),
+                            destination_id: stored.destination_id,
+                            message: reaction.message.clone(),
+                        });
+                    }
+                    reactions.push(digest);
+                }
                 let Some(runs_on) = &binding.runs_on else {
                     continue;
                 };
-                let (trigger, activation) = match runs_on {
-                    InlineableRef::Inline(trigger) => {
-                        let body = Spec::Trigger((**trigger).clone());
-                        (inline_digest(&body)?, trigger.activation.clone())
-                    }
-                    reference => {
-                        let uid = pinned_uid(reference.as_card_ref())?;
-                        let Spec::Trigger(trigger) =
-                            sql_get_card_by_uid(self.conn, &uid).await?.spec
-                        else {
-                            return Err(WyrdError::internal("runs_on UID is not a Trigger Card"));
-                        };
-                        (FrozenTarget::Uid(uid), trigger.activation)
-                    }
-                };
                 let verifier_card_uid = pinned_uid(binding.verifier.as_card_ref())?;
-                let activation = match activation {
+                let activation = match runs_on.activation.clone() {
                     TriggerActivation::Schedule { cron, tz } => {
                         BindingActivation::Schedule { cron, tz }
                     }
                     TriggerActivation::PullRequest {} => BindingActivation::PullRequest,
                     TriggerActivation::GroupEnd { after } => {
                         let group = GroupSite {
-                            sites: &binding_sites,
-                            subjects: &subjects,
+                            sites: &sites,
                             site: site_index,
                         };
-                        let field = format!("{}[{binding_index}]", binding_sites[site_index].field);
                         let (sources, order_by) = self
                             .group_sources(occurrence, &subject, group, &field, &verifier_card_uid)
                             .await?;
@@ -2022,30 +2113,17 @@ impl<'a, 'c> BindingProjector<'a, 'c> {
                         })
                     }
                 };
-                // Registration admits only the list its activation reacts
-                // through, so chaining both freezes exactly that one.
-                let operators = binding
-                    .operator_lists()
-                    .into_iter()
-                    .flat_map(|(_, operators)| operators)
-                    .map(|operator| match operator {
-                        InlineableRef::Inline(body) => {
-                            inline_digest(&Spec::Operator((**body).clone()))
-                        }
-                        reference => pinned_uid(reference.as_card_ref()).map(FrozenTarget::Uid),
-                    })
-                    .collect::<Result<_, _>>()?;
                 bindings.push(NewBinding {
                     subject_occurrence_key: occurrence.to_owned(),
                     card_uid: subject.clone(),
                     verifier_card_uid,
-                    trigger,
-                    operators,
+                    trigger_digest: body_digest(runs_on)?,
+                    reactions,
                     activation,
                 });
             }
         }
-        Ok(bindings)
+        Ok((bindings, references))
     }
 
     /// Pin each source input of a `group_end` binding's Verifier to the exact
@@ -2260,15 +2338,14 @@ async fn validate_registered_transforms(
     })
 }
 
-/// Freeze an inline Trigger or Operator body as its canonical spec digest.
+/// The canonical digest that freezes one inline activation or reaction body.
 ///
 /// # Errors
 /// Returns the canonicalization error when the body cannot be hashed.
-fn inline_digest(body: &Spec) -> Result<FrozenTarget, WyrdError> {
-    let digest = body
-        .canonical_hash()
-        .map_err(WyrdError::from_spec_canonicalization)?;
-    Ok(FrozenTarget::Digest(digest.to_string()))
+fn body_digest<T: Serialize>(body: &T) -> Result<String, WyrdError> {
+    SpecHash::of(body)
+        .map(|digest| digest.to_string())
+        .map_err(WyrdError::from_spec_canonicalization)
 }
 
 /// Return an identical existing row or pin the fresh resolved version on the card.

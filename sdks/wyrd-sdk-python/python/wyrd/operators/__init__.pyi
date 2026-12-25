@@ -232,7 +232,7 @@ class OperatorConnections:
                 such as an invalid name or origin;
                 ``WYRD_OPERATOR_400_INVALID_CONNECTION`` for an empty secret or
                 workspace ID or an invalid header name;
-                ``WYRD_PERMISSION_403_DENIED_RBAC`` without ``operators:write``;
+                ``WYRD_PERMISSION_403_DENIED_RBAC`` without ``connections:write``;
                 ``WYRD_OPERATOR_409_CONNECTION_CONFLICT`` for a taken provider
                 and name; ``WYRD_OPERATOR_503_KEY_UNAVAILABLE`` when the server
                 has no usable encryption key.
@@ -244,7 +244,7 @@ class OperatorConnections:
         """List the caller tenant's connections.
 
         Raises:
-            WyrdError: ``WYRD_PERMISSION_403_DENIED_RBAC`` without ``operators:read``.
+            WyrdError: ``WYRD_PERMISSION_403_DENIED_RBAC`` without ``connections:read``.
 
         """
         ...
@@ -258,7 +258,7 @@ class OperatorConnections:
         Raises:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` when ``connection_id`` is
                 not a UUIDv7, ``WYRD_PERMISSION_403_DENIED_RBAC`` without
-                ``operators:read``, and ``WYRD_OPERATOR_404_CONNECTION_NOT_FOUND``
+                ``connections:read``, and ``WYRD_OPERATOR_404_CONNECTION_NOT_FOUND``
                 for an unknown connection in the caller's tenant.
 
         """
@@ -278,7 +278,7 @@ class OperatorConnections:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` for an off-contract argument,
                 ``WYRD_OPERATOR_400_INVALID_CONNECTION`` when ``provider``
                 differs from the stored one or a supplied value is invalid,
-                ``WYRD_PERMISSION_403_DENIED_RBAC`` without ``operators:write``,
+                ``WYRD_PERMISSION_403_DENIED_RBAC`` without ``connections:write``,
                 ``WYRD_OPERATOR_404_CONNECTION_NOT_FOUND`` for an unknown
                 connection, and ``WYRD_OPERATOR_503_KEY_UNAVAILABLE`` when a
                 new secret cannot be encrypted.
@@ -296,7 +296,7 @@ class OperatorConnections:
         Raises:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` when ``connection_id`` is
                 not a UUIDv7, ``WYRD_PERMISSION_403_DENIED_RBAC`` without
-                ``operators:write``, and ``WYRD_OPERATOR_404_CONNECTION_NOT_FOUND``
+                ``connections:write``, and ``WYRD_OPERATOR_404_CONNECTION_NOT_FOUND``
                 for an unknown connection.
 
         """

@@ -40,6 +40,35 @@ pub(crate) async fn resolve_by_slug(
         .map_err(SqlError::InvalidDataTenantId)
 }
 
+/// Resolve a URL tenant slug to the tenant an invitation link may enroll in:
+/// a live tenant, or one reserved for its invited first administrator.
+///
+/// Only redeeming an invitation code admits anyone, so a reserved tenant
+/// resolved here still has no other way in.
+///
+/// # Errors
+/// Returns [`SqlError::Query`] when Postgres rejects the read, and
+/// [`SqlError::InvalidDataTenantId`] when the stored id is not a Wyrd tenant
+/// id.
+pub(crate) async fn resolve_enrollment_by_slug(
+    operator: &OperatorPool,
+    slug: &TenantSlug,
+) -> Result<Option<DataTenantId>, SqlError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT data_tenant_id FROM platform.tenants
+          WHERE slug = $1 AND deleted_at IS NULL
+            AND (status = 'active'
+                 OR (status = 'provisioning' AND owner_attempt_id IS NOT NULL))",
+    )
+    .bind(slug.as_str())
+    .fetch_optional(operator.pool())
+    .await
+    .map_err(SqlError::from)?
+    .map(DataTenantId::new)
+    .transpose()
+    .map_err(SqlError::InvalidDataTenantId)
+}
+
 /// Report whether a tenant's lifecycle state admits its credentials.
 ///
 /// The authentication path's one question about the tenant directory, answered

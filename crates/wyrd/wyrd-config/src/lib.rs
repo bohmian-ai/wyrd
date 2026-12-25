@@ -144,7 +144,7 @@ env = "production"
 domain = "ml"
 env = "ml-prod"
 
-[kind.Policy]
+[kind.Prompt]
 "#;
 
     fn load_fixture() -> WyrdConfig {
@@ -210,10 +210,10 @@ env = "ml-prod"
     }
 
     #[test]
-    fn e2e_policy_card_gets_default_labels() {
+    fn e2e_prompt_card_gets_default_labels() {
         let cfg = load_fixture();
         let mut meta = fresh_meta("data-retention");
-        apply_defaults(&mut meta, &CardKind::Policy, &cfg);
+        apply_defaults(&mut meta, &CardKind::Prompt, &cfg);
 
         assert_eq!(
             meta.labels.get(&lk("team")).map(LabelValue::as_str),

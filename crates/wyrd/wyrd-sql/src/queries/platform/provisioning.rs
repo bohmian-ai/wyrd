@@ -8,12 +8,19 @@
 //! first and only promoted once the tenant-scoped work has committed. A failure
 //! anywhere in between leaves a tenant that is visibly incomplete rather than
 //! one that looks live but has no way in.
+//!
+//! Every claim names a new creation attempt, and every later step of that
+//! creation is conditional on it. An attempt that stalls long enough to be
+//! taken over therefore cannot initialize, reserve, promote or fail the tenant
+//! the next attempt now owns.
 
+use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 
 use crate::{OperatorPool, SqlError, TenantConn};
 
-/// Create a tenant directory row in the provisioning state.
+/// Create a tenant directory row in the provisioning state, owned by a new
+/// creation attempt.
 ///
 /// Takes the caller's transaction so the row is created in the same transaction
 /// that recorded the authorization decision permitting it. The tenant is not
@@ -25,10 +32,10 @@ use crate::{OperatorPool, SqlError, TenantConn};
 /// converges on one row rather than two.
 pub async fn insert_provisioning_tenant(
     conn: &mut TenantConn<'_>,
-    data_tenant_id: DataTenantId,
     slug: &str,
     display_name: &str,
 ) -> Result<TenantClaim, SqlError> {
+    let attempt = Uuid::now_v7();
     // An interrupted provisioning is resumable, so its slug is adopted rather
     // than refused. Without this a single failure would burn the slug
     // permanently: the row exists, the insert conflicts, and every retry of the
@@ -44,47 +51,39 @@ pub async fn insert_provisioning_tenant(
     // moving, are genuine collisions and still conflict. So is any claim a
     // public signup made: only its own attempt may resume it, through
     // `claim_signup_tenant`, and its creator key marks it after the attempt
-    // is purged.
-    let adopted = sqlx::query_scalar::<_, uuid::Uuid>(
-        "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
-         VALUES ($1, $2, $3, 'provisioning')
+    // is purged. A reservation waiting for its invited first administrator is
+    // complete, not interrupted, however long it waits; revoking that
+    // invitation fails the row, which releases the slug here.
+    let claimed = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO platform.tenants
+             (data_tenant_id, slug, display_name, status, creation_attempt_id)
+         VALUES ($1, $2, $3, 'provisioning', $4)
          ON CONFLICT (slug) DO UPDATE
             SET data_tenant_id            = platform.tenants.data_tenant_id,
                 display_name              = EXCLUDED.display_name,
                 status                    = 'provisioning',
                 provisioning_failed_reason = NULL,
+                creation_attempt_id       = EXCLUDED.creation_attempt_id,
+                owner_attempt_id          = NULL,
                 updated_at                = now()
           WHERE platform.tenants.signup_creator_key IS NULL
             AND (platform.tenants.status = 'failed'
                  OR (platform.tenants.status = 'provisioning'
+                     AND platform.tenants.owner_attempt_id IS NULL
                      AND platform.tenants.updated_at < now() - interval '15 minutes'))
          RETURNING data_tenant_id",
     )
-    .bind(data_tenant_id.as_uuid())
+    .bind(DataTenantId::new_v7().as_uuid())
     .bind(slug)
     .bind(display_name)
+    .bind(attempt)
     .fetch_optional(&mut **conn.transaction())
     .await
     .map_err(SqlError::from)?;
-
-    // `ON CONFLICT ... WHERE` that matches nothing returns no row rather than
-    // raising, so an occupied slug is this absence, not an error.
-    let Some(claimed) = adopted else {
-        return Err(SqlError::UniqueViolation {
-            constraint: "tenants_slug_key".to_owned(),
-        });
-    };
-
-    Ok(if claimed == data_tenant_id.as_uuid() {
-        TenantClaim::Created
-    } else {
-        TenantClaim::Resumed(
-            DataTenantId::try_from(claimed).map_err(SqlError::InvalidDataTenantId)?,
-        )
-    })
+    TenantClaim::of(claimed, attempt)
 }
 
-/// Claim `slug` for the public signup `attempt` by the identity whose keyed
+/// Claim `slug` for the public signup attempt `signup` by the identity whose keyed
 /// pseudonym is `creator`, or resume that attempt's own interrupted claim of
 /// it. The creator key stays on the tenant after the attempt is purged.
 ///
@@ -105,10 +104,9 @@ pub async fn insert_provisioning_tenant(
 /// tenant or claim, and [`SqlError::Query`] when the insert fails.
 pub async fn claim_signup_tenant(
     pool: &OperatorPool,
-    data_tenant_id: DataTenantId,
     slug: &str,
     display_name: &str,
-    attempt: uuid::Uuid,
+    signup: Uuid,
     creator: &[u8; 32],
 ) -> Result<Option<TenantClaim>, SqlError> {
     let mut tx = pool.pool().begin().await.map_err(SqlError::from)?;
@@ -127,22 +125,24 @@ pub async fn claim_signup_tenant(
                    < (SELECT signup_workspace_cap FROM platform.login_settings)",
     )
     .bind(creator.as_slice())
-    .bind(attempt)
+    .bind(signup)
     .fetch_one(&mut *tx)
     .await
     .map_err(SqlError::from)?;
     if !admitted {
         return Ok(None);
     }
-    let adopted = sqlx::query_scalar::<_, uuid::Uuid>(
+    let attempt = Uuid::now_v7();
+    let claimed = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO platform.tenants
              (data_tenant_id, slug, display_name, status, signup_attempt_id,
-              signup_creator_key)
-         VALUES ($1, $2, $3, 'provisioning', $4, $5)
+              signup_creator_key, creation_attempt_id)
+         VALUES ($1, $2, $3, 'provisioning', $4, $5, $6)
          ON CONFLICT (slug) DO UPDATE
             SET display_name               = EXCLUDED.display_name,
                 status                     = 'provisioning',
                 provisioning_failed_reason = NULL,
+                creation_attempt_id        = EXCLUDED.creation_attempt_id,
                 updated_at                 = now()
           WHERE platform.tenants.signup_attempt_id = EXCLUDED.signup_attempt_id
             AND (platform.tenants.status = 'failed'
@@ -150,97 +150,121 @@ pub async fn claim_signup_tenant(
                      AND platform.tenants.updated_at < now() - interval '2 minutes'))
          RETURNING data_tenant_id",
     )
-    .bind(data_tenant_id.as_uuid())
+    .bind(DataTenantId::new_v7().as_uuid())
     .bind(slug)
     .bind(display_name)
-    .bind(attempt)
+    .bind(signup)
     .bind(creator.as_slice())
+    .bind(attempt)
     .fetch_optional(&mut *tx)
     .await
     .map_err(SqlError::from)?;
-    let Some(claimed) = adopted else {
-        return Err(SqlError::UniqueViolation {
-            constraint: "tenants_slug_key".to_owned(),
-        });
-    };
+    let claim = TenantClaim::of(claimed, attempt)?;
     tx.commit().await.map_err(SqlError::from)?;
-    Ok(Some(if claimed == data_tenant_id.as_uuid() {
-        TenantClaim::Created
-    } else {
-        TenantClaim::Resumed(
-            DataTenantId::try_from(claimed).map_err(SqlError::InvalidDataTenantId)?,
-        )
-    }))
+    Ok(Some(claim))
 }
 
-/// Which tenant row a provisioning attempt ended up owning.
+/// A tenant row one creation attempt owns, until another attempt claims it.
 ///
 /// Resuming keeps the original tenant id, because a failed attempt may already
 /// have written tenant-scoped rows under it. Handing back a second id would
-/// orphan them.
+/// orphan them. The attempt is new for every claim, a resumed one included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TenantClaim {
-    /// A new tenant row was created under the caller's proposed id.
-    Created,
-    /// An interrupted tenant was adopted; work continues under its id.
-    Resumed(DataTenantId),
+pub struct TenantClaim {
+    /// The tenant this attempt provisions: new, or the interrupted one it
+    /// resumes.
+    pub tenant_id: DataTenantId,
+    /// The creation attempt every later step names.
+    pub attempt: Uuid,
 }
 
 impl TenantClaim {
-    /// The tenant id this attempt must actually provision under.
-    #[must_use]
-    pub fn tenant_id(self, proposed: DataTenantId) -> DataTenantId {
-        match self {
-            Self::Created => proposed,
-            Self::Resumed(existing) => existing,
-        }
+    /// The claim `attempt` made on the row `claimed` names.
+    ///
+    /// `ON CONFLICT ... WHERE` that matches nothing returns no row rather than
+    /// raising, so an occupied slug is an absent `claimed`, not an error.
+    ///
+    /// # Errors
+    /// Returns [`SqlError::UniqueViolation`] when nothing was claimed, and
+    /// [`SqlError::InvalidDataTenantId`] when the stored id is not a tenant id.
+    fn of(claimed: Option<Uuid>, attempt: Uuid) -> Result<Self, SqlError> {
+        let claimed = claimed.ok_or_else(|| SqlError::UniqueViolation {
+            constraint: "tenants_slug_key".to_owned(),
+        })?;
+        Ok(Self {
+            tenant_id: DataTenantId::try_from(claimed).map_err(SqlError::InvalidDataTenantId)?,
+            attempt,
+        })
     }
 }
 
-/// Promote a provisioning tenant to active.
+/// Whether `claim` still owns the creation of the tenant `conn` is bound to,
+/// holding it for the rest of that transaction so no other attempt can take
+/// the tenant over between this answer and the commit.
 ///
-/// Only a tenant still in the provisioning state is promoted, so a retry that
+/// On `false` the caller must drop `conn` uncommitted.
+///
+/// # Errors
+/// Returns [`SqlError::Query`] when the call fails.
+pub async fn hold_creation_attempt(
+    conn: &mut TenantConn<'_>,
+    claim: TenantClaim,
+) -> Result<bool, SqlError> {
+    sqlx::query_scalar("SELECT platform.hold_creation_attempt($1)")
+        .bind(claim.attempt)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .map_err(SqlError::from)
+}
+
+/// Promote the provisioning tenant `claim` owns to active.
+///
+/// Only a tenant still in the provisioning state under that same attempt is
+/// promoted, so a retry that
 /// races a completed attempt promotes nothing rather than resurrecting a
-/// suspended or failed tenant. Returns whether this call performed the
-/// promotion.
+/// suspended or failed tenant. A tenant reserved for an invited first
+/// administrator is never promoted here: only that enrollment activates it.
+/// Returns whether this call performed the promotion.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when the update fails.
-pub async fn mark_tenant_active(
-    pool: &OperatorPool,
-    data_tenant_id: DataTenantId,
-) -> Result<bool, SqlError> {
+pub async fn mark_tenant_active(pool: &OperatorPool, claim: TenantClaim) -> Result<bool, SqlError> {
     let result = sqlx::query(
         "UPDATE platform.tenants
             SET status = 'active', updated_at = now()
-          WHERE data_tenant_id = $1 AND status = 'provisioning'",
+          WHERE data_tenant_id = $1 AND status = 'provisioning'
+            AND creation_attempt_id = $2 AND owner_attempt_id IS NULL",
     )
-    .bind(data_tenant_id.as_uuid())
+    .bind(claim.tenant_id.as_uuid())
+    .bind(claim.attempt)
     .execute(pool.pool())
     .await
     .map_err(SqlError::from)?;
     Ok(result.rows_affected() == 1)
 }
 
-/// Record that provisioning did not complete.
+/// Record that the creation `claim` names did not complete.
 ///
 /// Leaves the tenant visibly incomplete with the reason attached, so an
 /// operator can see why it never became usable and a retry knows it is resuming
-/// rather than starting fresh.
+/// rather than starting fresh. A completed reservation is left alone, and so is
+/// a tenant another attempt has claimed since.
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when the update fails.
 pub async fn mark_tenant_failed(
     pool: &OperatorPool,
-    data_tenant_id: DataTenantId,
+    claim: TenantClaim,
     reason: &str,
 ) -> Result<(), SqlError> {
     sqlx::query(
         "UPDATE platform.tenants
-            SET status = 'failed', provisioning_failed_reason = $2, updated_at = now()
-          WHERE data_tenant_id = $1 AND status = 'provisioning'",
+            SET status = 'failed', provisioning_failed_reason = $3, updated_at = now()
+          WHERE data_tenant_id = $1 AND status = 'provisioning'
+            AND creation_attempt_id = $2 AND owner_attempt_id IS NULL",
     )
-    .bind(data_tenant_id.as_uuid())
+    .bind(claim.tenant_id.as_uuid())
+    .bind(claim.attempt)
     .bind(reason)
     .execute(pool.pool())
     .await

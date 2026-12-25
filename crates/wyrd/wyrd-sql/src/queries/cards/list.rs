@@ -501,14 +501,14 @@ mod pg_tests {
     use serde_json::{Value, json};
     use sqlx::types::Json;
     use uuid::Uuid;
-    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_dev_fixtures::pg::{PgFixture, plan_nodes};
     use wyrd_semver::VersionBlock;
     use wyrd_spec::auth::CardPermissionScope;
     use wyrd_spec::envelope::CardKind;
     use wyrd_spec::ids::{CardName, CardUid};
 
     use super::{CardQuery, ListCursor, ListOrder, ListPage, list_statement, query_cards};
-    use crate::queries::cards::lookup::pg_tests::{capture, nodes, seed, superuser};
+    use crate::queries::cards::lookup::pg_tests::{capture, seed, superuser};
     use crate::row_types::cards::CardSummaryRow;
     use crate::tenant_conn::TenantConn;
 
@@ -880,7 +880,7 @@ mod pg_tests {
     /// # Panics
     /// Panics when the plan scans the table or sorts.
     fn ordered_indexes(plan: &Value) -> Vec<String> {
-        let nodes = nodes(plan);
+        let nodes = plan_nodes(plan);
         assert!(
             !nodes.iter().any(|node| node["Node Type"] == "Seq Scan"
                 || node["Node Type"] == "Sort"

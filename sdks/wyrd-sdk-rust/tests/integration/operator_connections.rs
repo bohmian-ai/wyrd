@@ -1,4 +1,4 @@
-//! A tenant administrator keeps the connections its Operators deliver
+//! A tenant administrator keeps the connections its reactions deliver
 //! through; no view or refusal ever carries a connection secret.
 
 use std::fmt::Debug;
@@ -212,7 +212,7 @@ async fn other_tenant_sees_nothing() {
     deployment.shutdown().await;
 }
 
-/// A caller holding only `operators:read` reads a connection exactly as the
+/// A caller holding only `connections:read` reads a connection exactly as the
 /// administrator does but cannot disable it.
 ///
 /// # Panics
@@ -226,7 +226,7 @@ async fn reader_cannot_disable_a_connection() {
     let reader = OperatorConnections::connect_with(
         &deployment.client(
             &deployment
-                .scoped_key("operator_reader", &["operators:read"])
+                .scoped_key("operator_reader", &["connections:read"])
                 .await,
         ),
     )

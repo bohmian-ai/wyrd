@@ -117,6 +117,11 @@ id_type!(
     "Immutable tenant-scoped Operator connection name, unique per provider.",
     validate_token
 );
+id_type!(
+    DestinationName,
+    "Immutable tenant-scoped notification destination name.",
+    validate_token
+);
 id_type!(ColumnName, "DataCard column name.", validate_card_token);
 id_type!(
     FeatureName,
@@ -436,7 +441,7 @@ uuid7_id_type!(
     /// Durable identity of one Operator dispatch in `wyrd.operator_dispatches`.
     ///
     /// Settlement of a failed binding-created run mints one per distinct
-    /// configured Operator. Every delivery retry keeps it, so it is also the
+    /// configured reaction. Every delivery retry keeps it, so it is also the
     /// idempotency key an external destination may honor.
     OperatorDispatchId
 );
@@ -445,9 +450,17 @@ uuid7_id_type!(
     /// Durable identity of one tenant Operator connection.
     ///
     /// The server mints it on create; secret rotation, metadata updates,
-    /// disable, and re-enable keep it, so Cards name the connection by its
+    /// disable, and re-enable keep it, so destinations and HTTP reactions name the connection by its
     /// immutable name while management surfaces address it by this ID.
     OperatorConnectionId
+);
+
+uuid7_id_type!(
+    /// Durable identity of one tenant notification destination.
+    ///
+    /// Bindings name a destination by its immutable name; declaration pins
+    /// this ID, and grants and dispatch provenance address it.
+    DestinationId
 );
 
 uuid7_id_type!(

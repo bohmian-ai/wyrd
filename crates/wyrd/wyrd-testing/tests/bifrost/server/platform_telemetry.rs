@@ -41,6 +41,10 @@ use super::query::{ServerJourneyError, client_for};
 /// stored diagnostics or a platform response.
 const TENANT_SECRET: &str = "zqtenantsecret7319";
 
+/// Trace and span id of a span a tenant's own application exported.
+const CUSTOMER_TRACE: &str = "c0570e4a11ce4c0dba5e5ca1ab1e0001";
+const CUSTOMER_SPAN: &str = "c0570e4a11ce0001";
+
 /// Longest a journey waits for the outbox to make a diagnostic readable.
 const VISIBLE_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -180,9 +184,11 @@ async fn await_trace(
 /// trace that a platform administrator reads with no tenant credential.
 ///
 /// The tenant injects a recognizable value through SQL, a table name, a URL
-/// path and query, baggage, trace state and a fake service name. Neither the
-/// stored rows nor any platform response carries it; every stored span is a
-/// catalog operation of `wyrd-server`. Reading diagnostics stages no
+/// path and query, baggage, trace state and a fake service name, and exports a
+/// span of its own application carrying it. Neither the stored rows nor any
+/// platform response carries it; every stored span is a catalog operation of
+/// `wyrd-server`, and the tenant's exported trace does not exist to the
+/// platform. Reading diagnostics stages no
 /// diagnostic of the read itself, while the read's audit decisions remain.
 ///
 /// # Errors
@@ -250,8 +256,77 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             .await?;
     }
 
+    // A trace whose first entry is quick and whose later one is the slowest of
+    // all, and a trace whose only entry is in between. Each request lasts at
+    // least as long as its body takes to arrive.
+    let lasting = |trace: TraceId, wait: Duration| {
+        http.post(format!("{base}/v1/tenants/test-tenant-1/cards"))
+            .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
+            .header("content-type", "application/json")
+            .header(
+                "traceparent",
+                format!("00-{}-3333333333333333-01", trace.to_hex()),
+            )
+            .body(reqwest::Body::wrap_stream(futures_util::stream::once(
+                async move {
+                    tokio::time::sleep(wait).await;
+                    Ok::<_, std::io::Error>("{}")
+                },
+            )))
+            .send()
+    };
+    let quick_first = TraceId::from_hex("6d1b4a7f9e325c8d0f2a3b4c5d6e7f80")?;
+    let steady = TraceId::from_hex("7e2c5b8a0f436d9e1a3b4c5d6e7f8091")?;
+    lasting(quick_first, Duration::ZERO).await?;
+    lasting(quick_first, Duration::from_millis(2_500)).await?;
+    lasting(steady, Duration::from_millis(1_200)).await?;
+
+    // The tenant's own application exports a span, which stays the tenant's.
+    let started = Utc::now().timestamp_nanos_opt().ok_or("a current time")?;
+    http.post(format!("{base}/v1/traces"))
+        .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
+        .json(&json!({ "resourceSpans": [{
+            "resource": { "attributes": [
+                { "key": "service.name", "value": { "stringValue": "customer-app" } }
+            ] },
+            "scopeSpans": [{ "spans": [{
+                "traceId": CUSTOMER_TRACE,
+                "spanId": CUSTOMER_SPAN,
+                "name": TENANT_SECRET,
+                "kind": 2,
+                "startTimeUnixNano": started.to_string(),
+                "endTimeUnixNano": (started + 1_000_000).to_string(),
+                "attributes": [
+                    { "key": "customer.prompt", "value": { "stringValue": TENANT_SECRET } }
+                ]
+            }] }]
+        }] }))
+        .send()
+        .await?
+        .error_for_status()?;
+    server.settle_bifrost_outbox().await?;
+    let exported = server
+        .retained_span_records(
+            tenant,
+            "name",
+            &format!("encode(trace_id, 'hex') = '{CUSTOMER_TRACE}'"),
+        )
+        .await?;
+    assert_eq!(
+        exported,
+        [[Some(TENANT_SECRET.to_owned())]],
+        "the tenant holds the span it exported"
+    );
+
     let root = server.initialize_platform_root().await?;
     let platform = Platform::connect_with(&client_for(&server, &root)?).await?;
+    let unknown = platform
+        .server_trace(&TraceId::from_hex(CUSTOMER_TRACE)?, None)
+        .await;
+    assert!(
+        matches!(unknown, Err(WyrdError::NotFound { .. })),
+        "a tenant's exported trace is unknown to the platform: {unknown:?}"
+    );
     let status = platform.telemetry_status().await?;
     assert_eq!(status.traces.state, SourceState::Available);
     assert_eq!(status.metrics, SourceState::Unconfigured);
@@ -399,7 +474,7 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         })
         .await?;
     // Newest first lists a trace by its newest entry, slowest first by its
-    // longest, so each trace's longest entry is read from its own spans. A
+    // first, so each trace's first entry is read from its own spans. A
     // span is an entry when it has no parent or its retained OTLP flags mark
     // the parent remote; a `request` span under a local parent is not one.
     let flags: HashMap<String, i64> = server
@@ -418,29 +493,29 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         })
         .collect::<Result<_, _>>()?;
     let remote = |span: &str| flags.get(span).is_some_and(|flags| flags & 0x300 == 0x300);
-    let mut longest = Vec::with_capacity(recent.traces.len());
+    let mut first_entries = Vec::with_capacity(recent.traces.len());
     for trace in &recent.traces {
         let detail = platform.server_trace(&trace.trace_id, None).await?;
-        longest.push(
+        first_entries.push(
             detail
                 .spans
                 .iter()
                 .filter(|span| span.parent_span_id.is_none() || remote(&span.span_id.to_hex()))
+                .min_by_key(|span| (span.start_time, span.span_id.to_hex()))
                 .map(|span| span.duration_ns)
-                .max()
                 .ok_or("a listed trace has an entry span")?,
         );
     }
-    longest.sort_unstable_by_key(|duration| std::cmp::Reverse(*duration));
-    longest.truncate(3);
+    first_entries.sort_unstable_by_key(|duration| std::cmp::Reverse(*duration));
+    first_entries.truncate(3);
     assert_eq!(
         slowest
             .traces
             .iter()
             .map(|trace| trace.duration_ns)
             .collect::<Vec<_>>(),
-        longest,
-        "slowest first is the longest entry spans of the window"
+        first_entries,
+        "slowest first is the longest first entry spans of the window"
     );
     assert!(slowest.next_cursor.is_none(), "slowest first is one page");
     let refused = platform
@@ -549,6 +624,8 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         for private in [
             TENANT_SECRET,
             "customer-app",
+            CUSTOMER_TRACE,
+            CUSTOMER_SPAN,
             tenant_token.as_str(),
             key.expose_secret(),
         ] {
@@ -642,7 +719,7 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
     );
     // One search is one Bifrost statement whatever it returns. Over a fixed
     // window, slowest first finds the same Http traces as newest first, each
-    // once and represented by its longest entry, so the distributed trace's
+    // once and represented by its first entry, so the distributed trace's
     // two remote entries answer once; a limit keeps the leading five.
     server.settle_bifrost_outbox().await?;
     let http_window = TraceSearchRequest {
@@ -676,6 +753,17 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         );
         slowest.push(page.traces);
     }
+    let checkpoint = telemetry.checkpoint()?;
+    platform.server_trace(&caller_trace, None).await?;
+    let (_, trace) = finished_request(&telemetry, &checkpoint, "read_trace").await?;
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|span| span.name == "bifrost.oracle.query")
+            .count(),
+        1,
+        "one selected trace, one Bifrost statement"
+    );
     let (all, five) = (&slowest[0], &slowest[1]);
     assert_eq!(five[..], all[..5], "a limit keeps the five slowest");
     assert!(
@@ -702,10 +790,49 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             .find(|listed| listed.trace_id == trace.trace_id)
             .ok_or("the trace is listed newest first")?;
         assert!(
-            trace.duration_ns >= listed.duration_ns,
-            "a trace is represented by its longest entry"
+            trace.start_time <= listed.start_time,
+            "a trace is represented by its first entry"
         );
     }
+    // Ranked by its longest entry the quick-first trace would lead the steady
+    // one; ranked by its first it follows, and a duration filter that only
+    // its later entry passes leaves it out.
+    let rank = |id: TraceId| all.iter().position(|trace| trace.trace_id == id);
+    let (quick_rank, steady_rank) = (
+        rank(quick_first).ok_or("the quick-first trace is found")?,
+        rank(steady).ok_or("the steady trace is found")?,
+    );
+    let mut entries: Vec<_> = platform
+        .server_trace(&quick_first, None)
+        .await?
+        .spans
+        .into_iter()
+        .filter(|span| span.operation == "request")
+        .collect();
+    entries.sort_unstable_by_key(|span| span.start_time);
+    assert_eq!(entries.len(), 2, "both requests are retained: {entries:?}");
+    assert!(
+        entries[1].duration_ns > all[steady_rank].duration_ns
+            && all[steady_rank].duration_ns > entries[0].duration_ns,
+        "the two rankings disagree: {entries:?}"
+    );
+    assert!(
+        steady_rank < quick_rank,
+        "the first entry ranks a trace, not its longest"
+    );
+    assert_eq!(all[quick_rank].duration_ns, entries[0].duration_ns);
+    let lasting_second = platform
+        .search_traces(&TraceSearchRequest {
+            order: Some(TraceOrder::Slowest),
+            min_duration_ms: Some(1_000),
+            ..http_window.clone()
+        })
+        .await?;
+    let found = ids(&lasting_second.traces);
+    assert!(
+        found.contains(&steady.to_hex()) && !found.contains(&quick_first.to_hex()),
+        "a filter tests the first entry: {found:?}"
+    );
     assert!(
         all.iter().any(|trace| trace.trace_id == distributed),
         "the distributed trace is an Http trace"
@@ -1059,9 +1186,10 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
     );
 
     // Each telemetry route checks the live grant the platform session
-    // resolved and stages its decision with no SQL of its own: no
-    // authorization-only `set_config`, `BEGIN` or `COMMIT` runs under any
-    // handler, while the session's grant is still read on every request.
+    // resolved and stages its decision with no SQL of its own: neither a
+    // product read nor an authorization transaction runs under any handler,
+    // while the session's grant is still read on every request. Status and
+    // metrics reach no Bifrost table; a trace read is one statement.
     let (_, telemetry) = shared_process_telemetry_for_test()?;
     for handler in [
         "telemetry_status",
@@ -1092,15 +1220,18 @@ async fn fleet_metrics_are_safe_and_reauthorized_on_every_read() -> Result<(), S
             }
         }
         let (root, trace) = finished_request(&telemetry, &checkpoint, handler).await?;
-        let authorization: Vec<String> = statements_under(&root, &trace, "wyrd.diagnostic")
-            .into_iter()
-            .filter(|sql| {
-                sql.contains("set_config") || sql.contains("BEGIN") || sql.contains("COMMIT")
-            })
-            .collect();
+        let statements = statements_under(&root, &trace, "wyrd.diagnostic");
         assert!(
-            authorization.is_empty(),
-            "{handler} runs no authorization transaction: {authorization:?}"
+            statements.is_empty(),
+            "{handler} runs no SQL of its own: {statements:?}"
+        );
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|span| span.name == "bifrost.oracle.query")
+                .count(),
+            usize::from(matches!(handler, "search_traces" | "read_trace")),
+            "only a trace read is a Bifrost statement: {handler}"
         );
         let grant_reads = trace
             .iter()

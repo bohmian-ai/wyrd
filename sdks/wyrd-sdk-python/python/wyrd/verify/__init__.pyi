@@ -532,17 +532,17 @@ ExecutionStatus: TypeAlias = Literal[
 """``waiting``: parked until the deferred inputs in ``waiting`` are published."""
 
 class FrozenUid(TypedDict):
-    """A dispatch's frozen Operator Card UID."""
+    """The separately registered Card a retained dispatch named."""
 
     uid: str
 
 class FrozenDigest(TypedDict):
-    """A dispatch's frozen inline Operator spec digest."""
+    """A dispatch's frozen reaction digest."""
 
     digest: str
 
 class OperatorDispatchState(TypedDict):
-    """One Operator dispatch's independent delivery state."""
+    """One reaction dispatch's independent delivery state."""
 
     dispatch_id: str
     operator: FrozenUid | FrozenDigest
@@ -1313,19 +1313,7 @@ JsonInput: TypeAlias = JsonScalar | Sequence[JsonInput] | Mapping[str, JsonInput
 
 PathLike: TypeAlias = str | os.PathLike[str] | pathlib.Path
 
-AnyCard: TypeAlias = (
-    Service
-    | Agent
-    | Verifier
-    | Artifact
-    | Model
-    | Data
-    | Experiment
-    | Mcp
-    | Audit
-    | Trigger
-    | Operator
-)
+AnyCard: TypeAlias = Service | Agent | Verifier | Artifact | Model | Data | Experiment | Mcp
 """Any authored Card; at a reference position it becomes a sibling in the same graph."""
 
 FieldInput: TypeAlias = (
@@ -1487,38 +1475,8 @@ class CardRef:
         ...
 
     @staticmethod
-    def audit(name: str, version: str) -> CardRef:
-        """The exact reference to the Audit Card ``name`` at ``version``.
-
-        Args:
-            name: The Card name.
-            version: The exact Card version; ``None`` lets registration assign it.
-        """
-        ...
-
-    @staticmethod
     def verifier(name: str, version: str) -> CardRef:
         """The exact reference to the Verifier Card ``name`` at ``version``.
-
-        Args:
-            name: The Card name.
-            version: The exact Card version; ``None`` lets registration assign it.
-        """
-        ...
-
-    @staticmethod
-    def trigger(name: str, version: str) -> CardRef:
-        """The exact reference to the Trigger Card ``name`` at ``version``.
-
-        Args:
-            name: The Card name.
-            version: The exact Card version; ``None`` lets registration assign it.
-        """
-        ...
-
-    @staticmethod
-    def operator(name: str, version: str) -> CardRef:
-        """The exact reference to the Operator Card ``name`` at ``version``.
 
         Args:
             name: The Card name.
@@ -2943,394 +2901,6 @@ class Mcp:
         """
         ...
 
-class AuditFields(TypedDict, total=False):
-    """The ``Audit`` fields a constructor takes as keywords, each set as its setter sets it."""
-
-    labels: Mapping[str, str]
-    annotations: Mapping[str, str]
-    description: JsonInput
-    subject_refs: Sequence[FieldInput]
-    policy_refs: Sequence[FieldInput]
-    evidence_refs: Sequence[FieldInput]
-    details: Mapping[str, JsonInput]
-
-class Audit:
-    """An Audit Card: subjects, policies, and evidence."""
-
-    def __init__(
-        self, name: str, version: str | None = None, **fields: Unpack[AuditFields]
-    ) -> None:
-        """An empty Card; nothing is validated until its graph is.
-
-        Args:
-            name: The Card name.
-            version: The exact Card version; ``None`` lets registration assign it.
-            **fields: Spec fields, ``labels`` and ``annotations``, by setter name.
-        """
-        ...
-
-    def card_ref(self) -> CardRef | None:
-        """The exact reference this Card registers as, or ``None`` until registration
-        assigns its version."""
-        ...
-
-    def spec(self) -> dict[str, Any]:
-        """The spec as authored so far, before validation.
-
-        A ``CodeSource.file`` position is ``None`` until validation reads it.
-        """
-        ...
-
-    def validate(self) -> None:
-        """Validate the graph this Card roots exactly as its declaration would.
-
-        Nothing is registered or uploaded; local code files are read now.
-
-        Raises:
-            WyrdError: ``WYRD_LOADER_400_INVALID_ENVELOPE`` naming each refused
-                YAML field path, or ``WYRD_SPEC_409_DUPLICATE_SUBMISSION`` for
-                two different definitions of one identity.
-        """
-        ...
-
-    def labels(self, entries: Mapping[str, str]) -> Self:
-        """Set the whole ``labels`` map, replacing every earlier entry; returns this value.
-
-        Args:
-            entries: The new ``labels`` entries.
-        """
-        ...
-
-    def add_label(self, key: str, value: str) -> Self:
-        """Insert the entry ``key`` into ``labels``; returns this value.
-
-        Args:
-            key: The entry's key.
-            value: The entry's value, captured as it is now.
-        """
-        ...
-
-    def annotations(self, entries: Mapping[str, str]) -> Self:
-        """Set the whole ``annotations`` map, replacing every earlier entry; returns this value.
-
-        Args:
-            entries: The new ``annotations`` entries.
-        """
-        ...
-
-    def add_annotation(self, key: str, value: str) -> Self:
-        """Insert the entry ``key`` into ``annotations``; returns this value.
-
-        Args:
-            key: The entry's key.
-            value: The entry's value, captured as it is now.
-        """
-        ...
-
-    def description(self, value: JsonInput) -> Self:
-        """Set ``description``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``description``.
-        """
-        ...
-
-    def subject_refs(self, items: Iterable[FieldInput]) -> Self:
-        """Set the whole ``subject_refs`` list, replacing every earlier entry; returns this value.
-
-        Args:
-            items: The new ``subject_refs`` entries.
-        """
-        ...
-
-    def add_subject_ref(self, item: FieldInput) -> Self:
-        """Append one entry to ``subject_refs``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
-        """
-        ...
-
-    def policy_refs(self, items: Iterable[FieldInput]) -> Self:
-        """Set the whole ``policy_refs`` list, replacing every earlier entry; returns this value.
-
-        Args:
-            items: The new ``policy_refs`` entries.
-        """
-        ...
-
-    def add_policy_ref(self, item: FieldInput) -> Self:
-        """Append one entry to ``policy_refs``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
-        """
-        ...
-
-    def evidence_refs(self, items: Iterable[FieldInput]) -> Self:
-        """Set the whole ``evidence_refs`` list, replacing every earlier entry; returns this value.
-
-        Args:
-            items: The new ``evidence_refs`` entries.
-        """
-        ...
-
-    def add_evidence_ref(self, item: FieldInput) -> Self:
-        """Append one entry to ``evidence_refs``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
-        """
-        ...
-
-    def details(self, entries: Mapping[str, JsonInput]) -> Self:
-        """Set the whole ``details`` map, replacing every earlier entry; returns this value.
-
-        Args:
-            entries: The new ``details`` entries.
-        """
-        ...
-
-    def add_detail(self, key: str, value: JsonInput) -> Self:
-        """Insert the entry ``key`` into ``details``; returns this value.
-
-        Args:
-            key: The entry's key.
-            value: The entry's value, captured as it is now.
-        """
-        ...
-
-class TriggerFields(TypedDict, total=False):
-    """The ``Trigger`` fields a constructor takes as keywords, each set as its setter sets it."""
-
-    labels: Mapping[str, str]
-    annotations: Mapping[str, str]
-    description: JsonInput
-    kind: JsonInput
-    cron: JsonInput
-    tz: JsonInput
-    after: JsonInput
-
-class Trigger:
-    """A Trigger Card: when a binding's Verifier runs. ``kind`` is ``schedule`` with
-    ``cron`` and optional ``tz``, or ``group_end`` with ``after``."""
-
-    def __init__(
-        self, name: str, version: str | None = None, **fields: Unpack[TriggerFields]
-    ) -> None:
-        """An empty Card; nothing is validated until its graph is.
-
-        Args:
-            name: The Card name.
-            version: The exact Card version; ``None`` lets registration assign it.
-            **fields: Spec fields, ``labels`` and ``annotations``, by setter name.
-        """
-        ...
-
-    def card_ref(self) -> CardRef | None:
-        """The exact reference this Card registers as, or ``None`` until registration
-        assigns its version."""
-        ...
-
-    def spec(self) -> dict[str, Any]:
-        """The spec as authored so far, before validation.
-
-        A ``CodeSource.file`` position is ``None`` until validation reads it.
-        """
-        ...
-
-    def validate(self) -> None:
-        """Validate the graph this Card roots exactly as its declaration would.
-
-        Nothing is registered or uploaded; local code files are read now.
-
-        Raises:
-            WyrdError: ``WYRD_LOADER_400_INVALID_ENVELOPE`` naming each refused
-                YAML field path, or ``WYRD_SPEC_409_DUPLICATE_SUBMISSION`` for
-                two different definitions of one identity.
-        """
-        ...
-
-    def labels(self, entries: Mapping[str, str]) -> Self:
-        """Set the whole ``labels`` map, replacing every earlier entry; returns this value.
-
-        Args:
-            entries: The new ``labels`` entries.
-        """
-        ...
-
-    def add_label(self, key: str, value: str) -> Self:
-        """Insert the entry ``key`` into ``labels``; returns this value.
-
-        Args:
-            key: The entry's key.
-            value: The entry's value, captured as it is now.
-        """
-        ...
-
-    def annotations(self, entries: Mapping[str, str]) -> Self:
-        """Set the whole ``annotations`` map, replacing every earlier entry; returns this value.
-
-        Args:
-            entries: The new ``annotations`` entries.
-        """
-        ...
-
-    def add_annotation(self, key: str, value: str) -> Self:
-        """Insert the entry ``key`` into ``annotations``; returns this value.
-
-        Args:
-            key: The entry's key.
-            value: The entry's value, captured as it is now.
-        """
-        ...
-
-    def description(self, value: JsonInput) -> Self:
-        """Set ``description``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``description``.
-        """
-        ...
-
-    def kind(self, value: JsonInput) -> Self:
-        """Set ``kind``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``kind``.
-        """
-        ...
-
-    def cron(self, value: JsonInput) -> Self:
-        """Set ``cron``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``cron``.
-        """
-        ...
-
-    def tz(self, value: JsonInput) -> Self:
-        """Set ``tz``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``tz``.
-        """
-        ...
-
-    def after(self, value: JsonInput) -> Self:
-        """Set ``after``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``after``.
-        """
-        ...
-
-class OperatorFields(TypedDict, total=False):
-    """The ``Operator`` fields a constructor takes as keywords, each set as its setter sets it."""
-
-    labels: Mapping[str, str]
-    annotations: Mapping[str, str]
-    description: JsonInput
-    action: JsonInput
-    budget: JsonInput
-
-class Operator:
-    """An Operator Card: what runs when a binding's Verifier fails or changes verdict."""
-
-    def __init__(
-        self, name: str, version: str | None = None, **fields: Unpack[OperatorFields]
-    ) -> None:
-        """An empty Card; nothing is validated until its graph is.
-
-        Args:
-            name: The Card name.
-            version: The exact Card version; ``None`` lets registration assign it.
-            **fields: Spec fields, ``labels`` and ``annotations``, by setter name.
-        """
-        ...
-
-    def card_ref(self) -> CardRef | None:
-        """The exact reference this Card registers as, or ``None`` until registration
-        assigns its version."""
-        ...
-
-    def spec(self) -> dict[str, Any]:
-        """The spec as authored so far, before validation.
-
-        A ``CodeSource.file`` position is ``None`` until validation reads it.
-        """
-        ...
-
-    def validate(self) -> None:
-        """Validate the graph this Card roots exactly as its declaration would.
-
-        Nothing is registered or uploaded; local code files are read now.
-
-        Raises:
-            WyrdError: ``WYRD_LOADER_400_INVALID_ENVELOPE`` naming each refused
-                YAML field path, or ``WYRD_SPEC_409_DUPLICATE_SUBMISSION`` for
-                two different definitions of one identity.
-        """
-        ...
-
-    def labels(self, entries: Mapping[str, str]) -> Self:
-        """Set the whole ``labels`` map, replacing every earlier entry; returns this value.
-
-        Args:
-            entries: The new ``labels`` entries.
-        """
-        ...
-
-    def add_label(self, key: str, value: str) -> Self:
-        """Insert the entry ``key`` into ``labels``; returns this value.
-
-        Args:
-            key: The entry's key.
-            value: The entry's value, captured as it is now.
-        """
-        ...
-
-    def annotations(self, entries: Mapping[str, str]) -> Self:
-        """Set the whole ``annotations`` map, replacing every earlier entry; returns this value.
-
-        Args:
-            entries: The new ``annotations`` entries.
-        """
-        ...
-
-    def add_annotation(self, key: str, value: str) -> Self:
-        """Insert the entry ``key`` into ``annotations``; returns this value.
-
-        Args:
-            key: The entry's key.
-            value: The entry's value, captured as it is now.
-        """
-        ...
-
-    def description(self, value: JsonInput) -> Self:
-        """Set ``description``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``description``.
-        """
-        ...
-
-    def action(self, value: JsonInput) -> Self:
-        """Set ``action``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``action``.
-        """
-        ...
-
-    def budget(self, value: JsonInput) -> Self:
-        """Set ``budget``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``budget``.
-        """
-        ...
-
 class ComponentFields(TypedDict, total=False):
     """The ``Component`` fields a constructor takes as keywords, each set as its setter sets it."""
 
@@ -3342,9 +2912,29 @@ class ComponentFields(TypedDict, total=False):
 class BindingFields(TypedDict, total=False):
     """The ``Binding`` fields a constructor takes as keywords, each set as its setter sets it."""
 
-    runs_on: FieldInput
-    on_failure: Sequence[FieldInput]
-    on_verdict_change: Sequence[FieldInput]
+    runs_on: Trigger | Mapping[str, JsonInput]
+    on_failure: Sequence[Reaction | Mapping[str, JsonInput]]
+    on_verdict_change: Sequence[Reaction | Mapping[str, JsonInput]]
+
+class TriggerFields(TypedDict, total=False):
+    """The ``Trigger`` fields a factory takes as keywords, each set as its setter sets it."""
+
+    description: JsonInput
+
+class ReactionFields(TypedDict, total=False):
+    """The ``Reaction`` fields a factory takes as keywords, each set as its setter sets it.
+
+    ``message`` belongs to a destination reaction, every other field to an HTTP one.
+    """
+
+    message: JsonInput
+    description: JsonInput
+    headers: Mapping[str, JsonInput]
+    body: JsonInput
+    auth: JsonInput
+    timeout_seconds: JsonInput
+    expect_status: JsonInput
+    budget: JsonInput
 
 class StepFields(TypedDict, total=False):
     """The ``Step`` fields a constructor takes as keywords, each set as its setter sets it."""
@@ -3499,7 +3089,7 @@ class Component:
         ...
 
 class Binding:
-    """One verification binding: the Verifier, when it runs, and the Operators reacting to it."""
+    """One verification binding: the Verifier, when it runs, and the reactions to it."""
 
     def __init__(self, verifier: FieldInput, **fields: Unpack[BindingFields]) -> None:
         """Bind ``verifier``.
@@ -3510,7 +3100,7 @@ class Binding:
         """
         ...
 
-    def runs_on(self, value: FieldInput) -> Self:
+    def runs_on(self, value: Trigger | Mapping[str, JsonInput]) -> Self:
         """Set ``runs_on``, replacing its earlier value; returns this value.
 
         Args:
@@ -3518,7 +3108,7 @@ class Binding:
         """
         ...
 
-    def on_failure(self, items: Iterable[FieldInput]) -> Self:
+    def on_failure(self, items: Iterable[Reaction | Mapping[str, JsonInput]]) -> Self:
         """Set the whole ``on_failure`` list, replacing every earlier entry; returns this value.
 
         Args:
@@ -3526,7 +3116,7 @@ class Binding:
         """
         ...
 
-    def add_on_failure(self, item: FieldInput) -> Self:
+    def add_on_failure(self, item: Reaction | Mapping[str, JsonInput]) -> Self:
         """Append one entry to ``on_failure``; returns this value.
 
         Args:
@@ -3534,7 +3124,7 @@ class Binding:
         """
         ...
 
-    def on_verdict_change(self, items: Iterable[FieldInput]) -> Self:
+    def on_verdict_change(self, items: Iterable[Reaction | Mapping[str, JsonInput]]) -> Self:
         """Set the whole ``on_verdict_change`` list, replacing every earlier entry; returns this value.
 
         Args:
@@ -3542,11 +3132,150 @@ class Binding:
         """
         ...
 
-    def add_on_verdict_change(self, item: FieldInput) -> Self:
+    def add_on_verdict_change(self, item: Reaction | Mapping[str, JsonInput]) -> Self:
         """Append one entry to ``on_verdict_change``; returns this value.
 
         Args:
             item: The entry, captured as it is now.
+        """
+        ...
+
+class Trigger:
+    """When a binding's Verifier runs, authored inline on its ``runs_on``."""
+
+    @staticmethod
+    def schedule(cron: str, tz: str | None = None, **fields: Unpack[TriggerFields]) -> Trigger:
+        """Run on each occurrence of a cron expression.
+
+        Args:
+            cron: The five-field cron expression, such as ``0 9 * * 1``.
+            tz: The IANA zone the expression is read in; ``None`` means UTC.
+            **fields: Further trigger fields, by setter name.
+        """
+        ...
+
+    @staticmethod
+    def group_end(after: str, **fields: Unpack[TriggerFields]) -> Trigger:
+        """Run once per group, ``after`` past its latest acknowledged evidence.
+
+        Args:
+            after: The quiet period, such as ``30m``.
+            **fields: Further trigger fields, by setter name.
+        """
+        ...
+
+    @staticmethod
+    def pull_request(**fields: Unpack[TriggerFields]) -> Trigger:
+        """Run on each eligible pull request event of the owning Repository.
+
+        Args:
+            **fields: Further trigger fields, by setter name.
+        """
+        ...
+
+    def description(self, value: JsonInput) -> Self:
+        """Set ``description``, replacing its earlier value; returns this value.
+
+        Args:
+            value: The new ``description``.
+        """
+        ...
+
+class Reaction:
+    """What a binding does when its Verifier fails or a group changes verdict."""
+
+    @staticmethod
+    def destination(name: str, **fields: Unpack[ReactionFields]) -> Reaction:
+        """Send through a workspace notification destination.
+
+        Args:
+            name: The destination's name.
+            **fields: ``message`` replaces the destination's default message.
+        """
+        ...
+
+    @staticmethod
+    def http(method: str, url: str, **fields: Unpack[ReactionFields]) -> Reaction:
+        """Send an HTTP request.
+
+        Args:
+            method: The HTTP method, such as ``post``.
+            url: The absolute URL, or a path sent to the origin of the connection
+                ``auth`` names.
+            **fields: Further request fields, by setter name.
+        """
+        ...
+
+    def message(self, value: JsonInput) -> Self:
+        """Set ``message``, replacing its earlier value; returns this value.
+
+        Args:
+            value: The new ``message``.
+        """
+        ...
+
+    def description(self, value: JsonInput) -> Self:
+        """Set ``description``, replacing its earlier value; returns this value.
+
+        Args:
+            value: The new ``description``.
+        """
+        ...
+
+    def headers(self, entries: Mapping[str, JsonInput]) -> Self:
+        """Set the whole ``headers`` map, replacing every earlier entry; returns this value.
+
+        Args:
+            entries: The new ``headers`` entries.
+        """
+        ...
+
+    def add_header(self, key: str, value: JsonInput) -> Self:
+        """Insert the entry ``key`` into ``headers``; returns this value.
+
+        Args:
+            key: The entry's key.
+            value: The entry's value, captured as it is now.
+        """
+        ...
+
+    def body(self, value: JsonInput) -> Self:
+        """Set ``body``, replacing its earlier value; returns this value.
+
+        Args:
+            value: The new ``body``.
+        """
+        ...
+
+    def auth(self, value: JsonInput) -> Self:
+        """Set ``auth``, replacing its earlier value; returns this value.
+
+        Args:
+            value: The new ``auth``.
+        """
+        ...
+
+    def timeout_seconds(self, value: JsonInput) -> Self:
+        """Set ``timeout_seconds``, replacing its earlier value; returns this value.
+
+        Args:
+            value: The new ``timeout_seconds``.
+        """
+        ...
+
+    def expect_status(self, value: JsonInput) -> Self:
+        """Set ``expect_status``, replacing its earlier value; returns this value.
+
+        Args:
+            value: The new ``expect_status``.
+        """
+        ...
+
+    def budget(self, value: JsonInput) -> Self:
+        """Set ``budget``, replacing its earlier value; returns this value.
+
+        Args:
+            value: The new ``budget``.
         """
         ...
 
@@ -4251,7 +3980,6 @@ __all__ = [
     "Artifact",
     "ArtifactFile",
     "ArtifactRef",
-    "Audit",
     "Binding",
     "CardRef",
     "Check",
@@ -4269,10 +3997,10 @@ __all__ = [
     "LeafTransform",
     "Mcp",
     "Model",
-    "Operator",
     "ProbabilityTransform",
     "Prompt",
     "Recorded",
+    "Reaction",
     "Requirement",
     "ResponseFormat",
     "ScoreTransform",

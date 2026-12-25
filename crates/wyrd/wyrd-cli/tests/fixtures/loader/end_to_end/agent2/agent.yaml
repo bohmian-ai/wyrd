@@ -36,14 +36,13 @@ spec:
     timeout_ms: 120000
 
   # Standalone-Agent binding: this Agent carries its own `verified_by`, so it
-  # stays verified wherever it is composed. Both legs name already-registered
-  # Cards by exact identity.
+  # stays verified wherever it is composed. It names an already-registered
+  # Verifier by exact identity and a workspace destination by name.
   verified_by:
     - verifier:
         kind: Verifier
         name: retention-guardrail
         version: "1.0.0"
       on_failure:
-        - kind: Operator
-          name: retention-pager
-          version: "1.0.0"
+        - kind: destination
+          destination: retention-pager

@@ -455,7 +455,7 @@ mod pg_tests {
         // Another mutation group's scope shows that group's writes, never
         // the gateway's: naming a gateway write runs nothing.
         server
-            .seed_role("mcp_operators_only", &[Permission::operators_write()])
+            .seed_role("mcp_operators_only", &[Permission::connections_write()])
             .await?;
         let operator = server
             .bootstrap_service("mcp-gateway-operator", &["mcp_operators_only"])
@@ -486,7 +486,7 @@ mod pg_tests {
                 .iter()
                 .any(|tool| tool.name.starts_with("gateway.put_")
                     || tool.name.starts_with("gateway.delete_")),
-            "an operators:write caller is offered no gateway write"
+            "an connections:write caller is offered no gateway write"
         );
         let before = gateway.capture_policy().await?;
         let crossed = refusal(

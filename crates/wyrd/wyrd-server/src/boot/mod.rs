@@ -1210,6 +1210,7 @@ async fn register_mcp_cards(
             &caller,
             &key,
             request,
+            wyrd_server_registry::cards::resolve::ReactionResources::default(),
         )
         .await
         .map_err(|error| refused(error.to_string()))?;

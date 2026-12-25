@@ -469,13 +469,26 @@ fn issued_invitation(
     row: wyrd_sql::queries::auth::InvitationRow,
     code: &SecretBearer,
 ) -> Result<IssuedUserInvitation, WyrdError> {
+    Ok(IssuedUserInvitation {
+        invitation: invitation_view(row, tenant),
+        invitation_link: enrollment_link(origin, tenant, code)?,
+    })
+}
+
+/// The link that enrolls into `tenant`: its signup page under `origin` with
+/// `code` in the fragment, which browsers never send to a server.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_500_INTERNAL` when the trusted origin cannot form a URL.
+pub(crate) fn enrollment_link(
+    origin: &url::Url,
+    tenant: &TenantSlug,
+    code: &SecretBearer,
+) -> Result<SecretBearer, WyrdError> {
     let mut link =
         url::Url::parse(tenant_page(origin, tenant, "signup")?.as_str()).map_err(internal)?;
     link.set_fragment(Some(&format!("invitation={}", code.expose())));
-    Ok(IssuedUserInvitation {
-        invitation: invitation_view(row, tenant),
-        invitation_link: SecretBearer::new(link.to_string()),
-    })
+    Ok(SecretBearer::new(link.to_string()))
 }
 
 /// Email each freshly committed invitation through the deployment relay and

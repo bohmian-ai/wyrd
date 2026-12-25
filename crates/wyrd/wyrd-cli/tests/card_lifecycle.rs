@@ -1825,7 +1825,6 @@ mod pg_tests {
             .join("tests/fixtures/loader/end_to_end_prerequisites");
         let data_path = prerequisites.join("churn-classifier-data.yaml");
         let verifier_path = prerequisites.join("retention-guardrail-verifier.yaml");
-        let operator_path = prerequisites.join("retention-pager-operator.yaml");
         let model_path = fixture_root.join("model/card.yaml");
         let plan = run_cli_owned(vec![
             "declare".to_owned(),
@@ -1844,7 +1843,7 @@ mod pg_tests {
             String::from_utf8_lossy(&plan.stderr)
         );
         let plan: Value = serde_json::from_slice(&plan.stdout).expect("check output is JSON");
-        assert_eq!(plan["cards"].as_array().map(Vec::len), Some(10));
+        assert_eq!(plan["cards"].as_array().map(Vec::len), Some(8));
 
         let server = WyrdTestServer::builder()
             .with_verification_runtime_for_test()
@@ -1903,7 +1902,25 @@ mod pg_tests {
             assert!(!view.to_string().contains("cli-journey"), "{view}");
         }
 
-        for path in [&data_path, &verifier_path, &operator_path, &model_path] {
+        for (name, channel) in [
+            (
+                "ops-alerts",
+                json!({"kind": "slack", "connection": "ops-slack", "channel_id": "C0123456789",
+                       "text": "[{{verdict}}] {{verifier_ref}} failed on {{subject_ref}}: {{summary}}"}),
+            ),
+            (
+                "retention-pager",
+                json!({"kind": "pager_duty", "connection": "ops-pagerduty", "route": "retention",
+                       "severity": "warning", "summary": "retention guardrail failed"}),
+            ),
+        ] {
+            server
+                .seed_destination(name, &channel)
+                .await
+                .expect("the workspace destination stores");
+        }
+
+        for path in [&data_path, &verifier_path, &model_path] {
             run_cli_json(
                 vec![
                     "declare".to_owned(),
@@ -1937,7 +1954,7 @@ mod pg_tests {
         )
         .await
         .expect("canonical authored directory applies");
-        assert_eq!(receipt["outcomes"].as_array().map(Vec::len), Some(11));
+        assert_eq!(receipt["outcomes"].as_array().map(Vec::len), Some(9));
         wait_baseline_ready(
             &public_cards_client(&base_url, &jwt).await,
             json!({
@@ -1960,7 +1977,7 @@ mod pg_tests {
         .await
         .expect("canonical Service graph pulls");
         assert_eq!(summary["mode"], "complete");
-        assert_eq!(summary["card_count"], 14);
+        assert_eq!(summary["card_count"], 11);
 
         let metadata: Value = serde_yaml::from_slice(
             &std::fs::read(bundle.path().join("metadata.yaml"))
@@ -1975,8 +1992,6 @@ mod pg_tests {
             ("Verifier", "cohort-check"),
             ("Verifier", "churn-classifier-drift"),
             ("Verifier", "retention-guardrail"),
-            ("Trigger", "churn-classifier-drift-schedule"),
-            ("Operator", "retention-pager"),
         ] {
             assert!(
                 cards.iter().any(|card| {

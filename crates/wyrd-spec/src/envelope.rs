@@ -11,18 +11,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::api_version::ApiVersion;
 use crate::card::agent::AgentSpec;
 use crate::card::artifact::ArtifactSpec;
-use crate::card::audit::AuditSpec;
 use crate::card::data::DataSpec;
 use crate::card::experiment::ExperimentSpec;
 use crate::card::mcp::McpSpec;
 use crate::card::model::ModelSpec;
-use crate::card::operator::OperatorSpec;
-use crate::card::policy::PolicySpec;
 use crate::card::prompt::PromptSpec;
 use crate::card::repository::RepositorySpec;
 use crate::card::service::ServiceSpec;
-use crate::card::source::SourceSpec;
-use crate::card::trigger::TriggerSpec;
 use crate::card::verifier::{VerificationStatus, VerifierSpec};
 use crate::ids::{CardName, CardUid};
 use crate::metadata::{Annotations, Labels};
@@ -41,12 +36,34 @@ use wyrd_semver::{VersionBlock, VersionBump, VersionSpec};
 #[serde(transparent)]
 pub struct SpecHash(String);
 
+/// Encode `value` as RFC 8785 canonical JSON.
+///
+/// # Errors
+/// Returns [`SpecCanonicalizationError::Serialize`] when `value` fails JSON
+/// encoding.
+fn canonical_json<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, SpecCanonicalizationError> {
+    let value = serde_json::to_value(value).map_err(SpecCanonicalizationError::Serialize)?;
+    serde_jcs::to_vec(&value).map_err(SpecCanonicalizationError::Serialize)
+}
+
 impl SpecHash {
     /// Compute a [`SpecHash`] from canonicalized JSON bytes.
     #[must_use]
     pub fn from_canonical_bytes(bytes: &[u8]) -> Self {
         let digest = blake3::hash(bytes);
         Self(hex::encode(digest.as_bytes()))
+    }
+
+    /// Hash one typed contract value over its RFC 8785 canonical JSON.
+    ///
+    /// The one digest rule for a whole Card spec and for an activation or
+    /// reaction body embedded in it.
+    ///
+    /// # Errors
+    /// Returns [`SpecCanonicalizationError::Serialize`] when `value` cannot be
+    /// encoded as JSON, including a non-finite float.
+    pub fn of<T: Serialize + ?Sized>(value: &T) -> Result<Self, SpecCanonicalizationError> {
+        Ok(Self::from_canonical_bytes(&canonical_json(value)?))
     }
 
     /// Return the underlying hex string.
@@ -237,22 +254,10 @@ pub enum Spec {
     Verifier(VerifierSpec),
     /// Service card spec.
     Service(ServiceSpec),
-    /// Policy card spec.
-    Policy(PolicySpec),
     /// MCP card spec.
     Mcp(McpSpec),
-    /// Audit card spec.
-    Audit(AuditSpec),
     /// Artifact card spec.
     Artifact(ArtifactSpec),
-    /// Trigger card spec.
-    // source: execution/PLAN_DELTA_LEDGER.md#plan-delta-aah-1
-    Trigger(TriggerSpec),
-    /// Operator card spec.
-    // source: execution/PLAN_DELTA_LEDGER.md#plan-delta-aah-2
-    Operator(OperatorSpec),
-    /// Source card spec.
-    Source(SourceSpec),
     /// Repository card spec.
     Repository(RepositorySpec),
 }
@@ -268,13 +273,8 @@ impl utoipa::PartialSchema for Spec {
             .item(<AgentSpec as utoipa::PartialSchema>::schema())
             .item(<VerifierSpec as utoipa::PartialSchema>::schema())
             .item(<ServiceSpec as utoipa::PartialSchema>::schema())
-            .item(<PolicySpec as utoipa::PartialSchema>::schema())
             .item(<McpSpec as utoipa::PartialSchema>::schema())
-            .item(<AuditSpec as utoipa::PartialSchema>::schema())
             .item(<ArtifactSpec as utoipa::PartialSchema>::schema())
-            .item(<TriggerSpec as utoipa::PartialSchema>::schema())
-            .item(<OperatorSpec as utoipa::PartialSchema>::schema())
-            .item(<SourceSpec as utoipa::PartialSchema>::schema())
             .item(<RepositorySpec as utoipa::PartialSchema>::schema())
             .title(Some("Spec"))
             .description(Some("One typed Wyrd Card spec variant."))
@@ -310,13 +310,8 @@ impl utoipa::ToSchema for Spec {
         add_schema!(AgentSpec);
         add_schema!(VerifierSpec);
         add_schema!(ServiceSpec);
-        add_schema!(PolicySpec);
         add_schema!(McpSpec);
-        add_schema!(AuditSpec);
         add_schema!(ArtifactSpec);
-        add_schema!(TriggerSpec);
-        add_schema!(OperatorSpec);
-        add_schema!(SourceSpec);
         add_schema!(RepositorySpec);
     }
 }
@@ -330,7 +325,7 @@ impl schemars::JsonSchema for Spec {
         "Spec".into()
     }
 
-    /// `anyOf` the fifteen typed Card spec schemas, each registered in
+    /// `anyOf` the ten typed Card spec schemas, each registered in
     /// `generator`'s definitions. Exactly one variant matches the Card's
     /// `kind`, but an object may also match others, so schema consumers such
     /// as MCP clients validating `cards.get` must accept any match; `kind`,
@@ -344,13 +339,8 @@ impl schemars::JsonSchema for Spec {
             generator.subschema_for::<AgentSpec>(),
             generator.subschema_for::<VerifierSpec>(),
             generator.subschema_for::<ServiceSpec>(),
-            generator.subschema_for::<PolicySpec>(),
             generator.subschema_for::<McpSpec>(),
-            generator.subschema_for::<AuditSpec>(),
             generator.subschema_for::<ArtifactSpec>(),
-            generator.subschema_for::<TriggerSpec>(),
-            generator.subschema_for::<OperatorSpec>(),
-            generator.subschema_for::<SourceSpec>(),
             generator.subschema_for::<RepositorySpec>(),
         ];
         schemars::json_schema!({
@@ -373,13 +363,8 @@ impl Spec {
             Self::Agent(_) => CardKind::Agent,
             Self::Verifier(_) => CardKind::Verifier,
             Self::Service(_) => CardKind::Service,
-            Self::Policy(_) => CardKind::Policy,
             Self::Mcp(_) => CardKind::Mcp,
-            Self::Audit(_) => CardKind::Audit,
             Self::Artifact(_) => CardKind::Artifact,
-            Self::Trigger(_) => CardKind::Trigger,
-            Self::Operator(_) => CardKind::Operator,
-            Self::Source(_) => CardKind::Source,
             Self::Repository(_) => CardKind::Repository,
         }
     }
@@ -419,8 +404,7 @@ impl Spec {
 
     /// Return the JCS-canonicalized JSON bytes for this spec.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, SpecCanonicalizationError> {
-        let value = serde_json::to_value(self).map_err(SpecCanonicalizationError::Serialize)?;
-        serde_jcs::to_vec(&value).map_err(SpecCanonicalizationError::Serialize)
+        canonical_json(self)
     }
 }
 
@@ -523,22 +507,10 @@ pub enum CardKind {
     Verifier,
     /// Service Card.
     Service,
-    /// Policy Card.
-    Policy,
     /// MCP Card.
     Mcp,
-    /// Audit Card.
-    Audit,
     /// Artifact Card.
     Artifact,
-    /// Trigger Card.
-    // source: execution/PLAN_DELTA_LEDGER.md#plan-delta-aah-1
-    Trigger,
-    /// Operator Card.
-    // source: execution/PLAN_DELTA_LEDGER.md#plan-delta-aah-2
-    Operator,
-    /// Source Card.
-    Source,
     /// Repository Card.
     Repository,
     /// Unknown/external card kind.
@@ -547,9 +519,9 @@ pub enum CardKind {
 
 impl CardKind {
     /// Total v1 Card kind count including `External`.
-    pub const NATIVE_COUNT: usize = 16;
+    pub const NATIVE_COUNT: usize = 11;
     /// Registrable v1 Card kind count (excludes `External`).
-    pub const REGISTRABLE_COUNT: usize = 15;
+    pub const REGISTRABLE_COUNT: usize = 10;
 
     /// Return every native kind including [`CardKind::External`].
     #[must_use]
@@ -562,13 +534,8 @@ impl CardKind {
             Self::Agent,
             Self::Verifier,
             Self::Service,
-            Self::Policy,
             Self::Mcp,
-            Self::Audit,
             Self::Artifact,
-            Self::Trigger,
-            Self::Operator,
-            Self::Source,
             Self::Repository,
             Self::External,
         ]
@@ -585,13 +552,8 @@ impl CardKind {
             Self::Agent,
             Self::Verifier,
             Self::Service,
-            Self::Policy,
             Self::Mcp,
-            Self::Audit,
             Self::Artifact,
-            Self::Trigger,
-            Self::Operator,
-            Self::Source,
             Self::Repository,
         ]
     }
@@ -607,13 +569,8 @@ impl CardKind {
             Self::Agent => "Agent",
             Self::Verifier => "Verifier",
             Self::Service => "Service",
-            Self::Policy => "Policy",
             Self::Mcp => "Mcp",
-            Self::Audit => "Audit",
             Self::Artifact => "Artifact",
-            Self::Trigger => "Trigger",
-            Self::Operator => "Operator",
-            Self::Source => "Source",
             Self::Repository => "Repository",
             Self::External => "External",
         })
@@ -637,13 +594,8 @@ impl CardKind {
             Self::Agent => "Agent",
             Self::Verifier => "Verifier",
             Self::Service => "Service",
-            Self::Policy => "Policy",
             Self::Mcp => "Mcp",
-            Self::Audit => "Audit",
             Self::Artifact => "Artifact",
-            Self::Trigger => "Trigger",
-            Self::Operator => "Operator",
-            Self::Source => "Source",
             Self::Repository => "Repository",
             Self::External => "External",
         }
@@ -660,15 +612,8 @@ impl CardKind {
             | Self::Agent
             | Self::Service
             | Self::Mcp
-            | Self::Artifact
-            | Self::Source => true,
-            Self::Policy
-            | Self::Audit
-            | Self::Operator
-            | Self::Trigger
-            | Self::Verifier
-            | Self::Repository
-            | Self::External => false,
+            | Self::Artifact => true,
+            Self::Verifier | Self::Repository | Self::External => false,
         }
     }
 }
@@ -695,13 +640,8 @@ fn native_from_str(value: &str) -> Option<CardKind> {
         "Agent" => CardKind::Agent,
         "Verifier" => CardKind::Verifier,
         "Service" => CardKind::Service,
-        "Policy" => CardKind::Policy,
         "Mcp" => CardKind::Mcp,
-        "Audit" => CardKind::Audit,
         "Artifact" => CardKind::Artifact,
-        "Trigger" => CardKind::Trigger,
-        "Operator" => CardKind::Operator,
-        "Source" => CardKind::Source,
         "Repository" => CardKind::Repository,
         "External" => CardKind::External,
         _ => return None,
@@ -737,13 +677,8 @@ impl Serialize for Spec {
             Self::Agent(s) => s.serialize(serializer),
             Self::Verifier(s) => s.serialize(serializer),
             Self::Service(s) => s.serialize(serializer),
-            Self::Policy(s) => s.serialize(serializer),
             Self::Mcp(s) => s.serialize(serializer),
-            Self::Audit(s) => s.serialize(serializer),
             Self::Artifact(s) => s.serialize(serializer),
-            Self::Trigger(s) => s.serialize(serializer),
-            Self::Operator(s) => s.serialize(serializer),
-            Self::Source(s) => s.serialize(serializer),
             Self::Repository(s) => s.serialize(serializer),
         }
     }
@@ -833,16 +768,103 @@ fn spec_from_kind_value(kind: &CardKind, mut value: serde_json::Value) -> Result
         }),
         CardKind::Verifier => decode(value).map(Spec::Verifier),
         CardKind::Service => decode(value).map(Spec::Service),
-        CardKind::Policy => decode(value).map(Spec::Policy),
         CardKind::Mcp => decode(value).map(Spec::Mcp),
-        CardKind::Audit => decode(value).map(Spec::Audit),
         CardKind::Artifact => decode(value).map(Spec::Artifact),
-        CardKind::Trigger => decode(value).map(Spec::Trigger),
-        CardKind::Operator => decode(value).map(Spec::Operator),
-        CardKind::Source => decode(value).map(Spec::Source),
         CardKind::Repository => decode(value).map(Spec::Repository),
         CardKind::External => {
             Err("External is a forward-compatibility variant; use a named card kind".to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod spec_canonicalization_tests {
+    use std::str::FromStr;
+
+    use super::{Spec, SpecHash, SpecHashParseError};
+    use crate::card::service::ServiceSpec;
+
+    #[test]
+    fn test_spec_hash_round_trips_through_text_form() {
+        let bytes = b"hello world";
+        let h = SpecHash::from_canonical_bytes(bytes);
+        let s = h.as_str();
+        assert_eq!(s.len(), 64);
+        let h2 = SpecHash::from_str(s).expect("valid hex");
+        assert_eq!(h, h2);
+    }
+
+    #[test]
+    fn test_spec_hash_rejects_invalid_hex_length() {
+        let err = SpecHash::from_str("abc").unwrap_err();
+        assert!(matches!(err, SpecHashParseError::InvalidLength { len: 3 }));
+
+        let short = "a".repeat(63);
+        let err2 = SpecHash::from_str(&short).unwrap_err();
+        assert!(matches!(
+            err2,
+            SpecHashParseError::InvalidLength { len: 63 }
+        ));
+    }
+
+    #[test]
+    fn test_spec_hash_rejects_uppercase_hex_chars() {
+        let upper = "A".repeat(64);
+        let err = SpecHash::from_str(&upper).unwrap_err();
+        assert!(matches!(err, SpecHashParseError::InvalidChar { pos: 0 }));
+    }
+
+    #[test]
+    fn test_spec_hash_display_matches_as_str() {
+        let bytes = b"test display";
+        let h = SpecHash::from_canonical_bytes(bytes);
+        assert_eq!(format!("{h}"), h.as_str());
+    }
+
+    #[test]
+    fn canonical_hash_is_deterministic() {
+        let spec = Spec::Service(ServiceSpec::default());
+        let h1 = spec
+            .canonical_hash()
+            .expect("canonicalization must succeed");
+        let h2 = spec
+            .canonical_hash()
+            .expect("canonicalization must succeed");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.as_str().len(), 64);
+    }
+
+    #[test]
+    fn canonical_hash_is_field_order_invariant() {
+        let json_a = r#"{"description":"test","components":[]}"#;
+        let json_b = r#"{"components":[],"description":"test"}"#;
+        let spec_a: ServiceSpec = serde_json::from_str(json_a).expect("valid service spec");
+        let spec_b: ServiceSpec = serde_json::from_str(json_b).expect("valid service spec");
+        let h_a = Spec::Service(spec_a)
+            .canonical_hash()
+            .expect("canonicalization must succeed");
+        let h_b = Spec::Service(spec_b)
+            .canonical_hash()
+            .expect("canonicalization must succeed");
+        assert_eq!(
+            h_a, h_b,
+            "JCS must produce the same hash regardless of field order"
+        );
+    }
+
+    #[test]
+    fn canonical_hash_changes_on_spec_mutation() {
+        let spec_a = Spec::Service(ServiceSpec::default());
+        let spec_b = Spec::Service(ServiceSpec {
+            description: Some("mutated".to_owned()),
+            ..Default::default()
+        });
+        let h_a = spec_a
+            .canonical_hash()
+            .expect("canonicalization must succeed");
+        let h_b = spec_b
+            .canonical_hash()
+            .expect("canonicalization must succeed");
+        assert_ne!(h_a, h_b, "mutating a field must change the hash");
     }
 }

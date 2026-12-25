@@ -220,7 +220,7 @@ mod tests {
     use wyrd_spec::card::verifier::VerificationBinding;
     use wyrd_spec::envelope::{CardKind, Metadata, Spec};
     use wyrd_spec::ids::CardName;
-    use wyrd_spec::reference::{CardRef, InlineableRef, Ref};
+    use wyrd_spec::reference::{CardRef, Ref};
 
     /// Reject two `verified_by` bindings to the same Verifier version on one
     /// Service component occurrence before anything is submitted.
@@ -287,13 +287,13 @@ mod tests {
     fn binding(verifier: &CardRef) -> VerificationBinding {
         VerificationBinding {
             verifier: Ref::Ref(verifier.clone()),
-            runs_on: Some(InlineableRef::Inline(Box::new(TriggerSpec {
+            runs_on: Some(TriggerSpec {
                 description: None,
                 activation: TriggerActivation::Schedule {
                     cron: "0 * * * *".to_owned(),
                     tz: None,
                 },
-            }))),
+            }),
             on_failure: Vec::new(),
             on_verdict_change: Vec::new(),
         }
